@@ -8,7 +8,7 @@ import torch
     reason="the packed expert training kernels use CUDA BF16",
 )
 def test_fused_mixture_preserves_order_and_weight_gradients():
-    from loom.mxfp4_moe import _MixExperts
+    from loom.kernels.mxfp4_moe import _MixExperts
 
     torch.manual_seed(23)
     device = "cuda"

@@ -71,13 +71,13 @@ def test_gpt_oss_gqa_window_and_active_experts(
 @pytest.mark.parametrize("rank", [0, 3])
 def test_deepseek_mla_shared_experts_and_adapter_input_paths(rank):
     transformers = pytest.importorskip("transformers")
-    from loom.hf_models import TransformersLM
+    from loom.models.deepseek_v3 import DeepseekV3LM
     from loom.layers import attach_lora
 
     cfg = build_model("deepseek-v3-tiny").model.config
     # Different QK and V dimensions catch using Q's width for the PV GEMM.
     cfg.v_head_dim = 12
-    model = TransformersLM(
+    model = DeepseekV3LM(
         transformers.AutoModelForCausalLM.from_config(cfg, attn_implementation="eager"),
         rank,
     )
@@ -123,7 +123,7 @@ def test_custom_provider_can_supply_or_omit_estimate():
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes():
     pytest.importorskip("transformers")
     from loom.bench import gpt_oss_expert_precision
-    from loom.mxfp4 import PackedExperts
+    from loom.layers.mxfp4 import PackedExperts
 
     model = build_model(
         "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8, lora_scope="qv"
@@ -155,9 +155,9 @@ def test_packed_backend_switching_and_metadata():
     pytest.importorskip("transformers")
     pytest.importorskip("triton")
     from loom.bench import gpt_oss_expert_precision
-    from loom.gpt_oss_experts import configure_experts
-    from loom.mxfp4 import PackedExperts
-    from loom.mxfp4_moe import fused_forward, tile_fused_forward
+    from loom.layers.gpt_oss_experts import configure_experts
+    from loom.layers.mxfp4 import PackedExperts
+    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
 
     model = build_model(
         "gpt-oss-tiny", device="meta", dtype=torch.bfloat16, lora_rank=8

@@ -53,7 +53,7 @@ def grouped_forward(self, hidden_states, router_indices, routing_weights):
 
 
 def eager_adapter_forward(self, hidden_states, router_indices, routing_weights):
-    from .expert_lora import split_mm
+    from ..kernels.grouped_linear import split_mm
 
     return _dense_forward(
         self, hidden_states, router_indices, routing_weights, split_mm
@@ -85,11 +85,11 @@ def configure_experts(backbone, backend: str):
                 "fused GPT-OSS experts require resident packed MXFP4 weights"
             )
         if backend == "fused":
-            from .mxfp4_moe import fused_forward as forward
+            from ..kernels.mxfp4_moe import fused_forward as forward
 
             label = "mxfp4_transient_bf16_grouped_mm_fused"
         else:
-            from .mxfp4_moe import tile_fused_forward as forward
+            from ..kernels.mxfp4_moe import tile_fused_forward as forward
 
             label = "triton_packed_grouped_bf16_fused"
         for bank in banks:

@@ -10,8 +10,8 @@ def compare_fused_expert_lora(rank):
     from test_expert_lora import reference_forward
     from test_mxfp4 import make_packed, tiny_config
 
-    from loom.expert_lora import attach_expert_lora
-    from loom.mxfp4_moe import fused_forward
+    from loom.layers.expert_lora import attach_expert_lora
+    from loom.kernels.mxfp4_moe import fused_forward
 
     torch.manual_seed(842)
     config = tiny_config()

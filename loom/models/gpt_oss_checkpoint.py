@@ -15,7 +15,7 @@ def load_packed_snapshot(directory, device):
     from safetensors import safe_open
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from .mxfp4 import PackedExperts
+    from ..layers.mxfp4 import PackedExperts
 
     directory = Path(directory)
     config = AutoConfig.from_pretrained(directory, local_files_only=True)

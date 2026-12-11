@@ -18,6 +18,8 @@ from .engine import Microbatch, train_step
 from .flops import estimate_model_flops
 from .hardware import resolve_peak
 from .models import GPT_OSS_PRESETS, MODEL_NAMES, build_model, resolve_lora_scope
+from .numerics import DType, UnrepresentedDType
+from .parallelism import Parallelism
 from .token_file import (
     RaggedRows,
     file_microbatches,
@@ -49,7 +51,35 @@ def parse_args():
         help="resident format of the released GPT-OSS expert projections",
     )
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--dtype", choices=["auto", "fp32", "bf16"], default="auto")
+    parser.add_argument(
+        "--dp",
+        type=int,
+        help="replicated data-parallel degree (default: torchrun WORLD_SIZE)",
+    )
+    parser.add_argument(
+        "--fsdp",
+        type=int,
+        default=1,
+        help="dense weight-sharding degree (current backend: 1)",
+    )
+    parser.add_argument(
+        "--ep",
+        type=int,
+        default=1,
+        help="expert-parallel degree on the dense ranks (current backend: 1)",
+    )
+    parser.add_argument(
+        "--cp", type=int, default=1, help="context-parallel degree (current backend: 1)"
+    )
+    parser.add_argument(
+        "--dtype", choices=["auto", "fp32", "fp16", "bf16"], default="auto"
+    )
+    parser.add_argument(
+        "--numerics",
+        type=Path,
+        metavar="FILE",
+        help="JSON object mapping parameter names or glob patterns to precision settings",
+    )
     parser.add_argument(
         "--peak-tflops",
         type=float,
@@ -177,6 +207,24 @@ def parse_args():
         "--output", type=Path, help="also write the rank-zero JSON report here"
     )
     args = parser.parse_args()
+    if args.numerics is not None:
+        try:
+            args.numerics = json.loads(args.numerics.read_text())
+            if not isinstance(args.numerics, dict):
+                raise ValueError("expected a JSON object of parameter rules")
+        except (OSError, ValueError) as error:
+            parser.error(f"--numerics: {error}")
+    try:
+        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        args.parallelism = Parallelism(
+            dp=world_size if args.dp is None else args.dp,
+            fsdp=args.fsdp,
+            ep=args.ep,
+            cp=args.cp,
+        )
+        args.parallelism.validate_runtime(world_size)
+    except ValueError as error:
+        parser.error(str(error))
     if (
         args.trace_mode != "operators" or args.trace_activities or args.trace_stacks
     ) and not args.trace_dir:
@@ -497,6 +545,7 @@ def gpt_oss_expert_precision(model, backend, pretrained):
 
 
 def benchmark(args, device, rank, world_size):
+    args.parallelism.validate_runtime(world_size)
     rows = None
     widths = None
     packed_widths = None
@@ -587,11 +636,10 @@ def benchmark(args, device, rank, world_size):
     )
     if args.dtype == "bf16" and device.type == "cuda" and not use_bf16:
         raise ValueError("This GPU lacks native BF16. Use --dtype fp32.")
-    dtype = (
-        torch.bfloat16
-        if args.dtype == "bf16" or (args.dtype == "auto" and use_bf16)
-        else torch.float32
-    )
+    base_format = DType.BF16 if use_bf16 else DType.FP32
+    if args.dtype != "auto":
+        base_format = DType(args.dtype)
+    dtype = base_format.as_torch()
     if args.attention in {"flex", "fa4"} and device.type != "cuda":
         raise ValueError(
             f"GPT-OSS {args.attention} attention requires CUDA for attention sinks"
@@ -622,6 +670,20 @@ def benchmark(args, device, rank, world_size):
         weights=args.weights,
         expert_weights=args.expert_weights,
     )
+    from .parameter_policy import configure_parameter_numerics
+
+    try:
+        policies = configure_parameter_numerics(
+            model, args.numerics, parallelism=args.parallelism
+        )
+        numerics = {name: policy.to_dict() for name, policy in policies.items()}
+        numerics_unavailable = None
+    except UnrepresentedDType as error:
+        if args.numerics is not None or ":" not in args.model:
+            raise
+        # A custom provider can train with its own unmodeled formats.
+        numerics = None
+        numerics_unavailable = str(error)
     if args.head_backend == "fused":
         if (
             not isinstance(model.lm_head, torch.nn.Linear)
@@ -637,7 +699,7 @@ def benchmark(args, device, rank, world_size):
         or args.experts != "eager"
         or args.fuse_dense
     ):
-        from .hf_models import configure_gpt_oss_training
+        from .models.gpt_oss import configure_gpt_oss_training
 
         configure_gpt_oss_training(
             model,
@@ -796,6 +858,7 @@ def benchmark(args, device, rank, world_size):
         "weights": args.weights,
         "seed": args.seed,
         "base_dtype": str(dtype),
+        "numerics": numerics,
         "parameters": sum(p.numel() for p in model.parameters()) + packed_elements,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
@@ -813,10 +876,8 @@ def benchmark(args, device, rank, world_size):
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
         "parallelism": {
-            "dp_replicas": world_size,
-            "fsdp": 1,
-            "ep": 1,
-            "cp": 1,
+            **args.parallelism.to_dict(),
+            "dp_replicas": args.parallelism.dp,
             "pp": 1,
             "tp": 1,
         },
@@ -839,6 +900,8 @@ def benchmark(args, device, rank, world_size):
         "mfu": summarize_mfu(ranks, averages),
         "steps": steps,
     }
+    if numerics_unavailable is not None:
+        report["numerics_unavailable_reason"] = numerics_unavailable
     if (
         args.global_batch_tokens is None
         and padded_tokens is None
@@ -863,7 +926,7 @@ def benchmark(args, device, rank, world_size):
                 r["max_documents_per_pack"] for r in ranks
             )
     if args.weights == "pretrained" and args.model == "gpt-oss-20b":
-        from .gpt_oss_checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
+        from .models.gpt_oss_checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 
         report.update(checkpoint=CHECKPOINT_ID, revision=CHECKPOINT_REVISION)
     if args.head_backend == "fused":

@@ -1,0 +1,54 @@
+"""Expert-sorted linear projections and their weight and input gradients."""
+
+import torch
+from torch.nn import functional as F
+
+from ..tracing import adapter_range
+
+
+def split_mm(rows, bank, *, offs):
+    """Reference grouped multiplication, including zero-row experts."""
+    parts = rows.tensor_split(offs[:-1].tolist())
+    return torch.cat([part @ matrix for part, matrix in zip(parts, bank, strict=True)])
+
+
+class _GroupedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weights, ends):
+        ctx.save_for_backward(x, weights, ends)
+        return F.grouped_mm(x, weights.transpose(1, 2), offs=ends)
+
+    @staticmethod
+    def backward(ctx, grad):
+        # A sliced/interleaved caller can supply a non-GEMM-compatible stride.
+        x, weights, ends = ctx.saved_tensors
+        grad = grad.contiguous()
+        with adapter_range("expert_grouped_backward"):
+            dx = (
+                F.grouped_mm(grad, weights, offs=ends)
+                if ctx.needs_input_grad[0]
+                else None
+            )
+            dw = F.grouped_mm(grad.T, x, offs=ends) if ctx.needs_input_grad[1] else None
+        return dx, dw, None
+
+
+def grouped_linear(x, weights, ends):
+    """Apply [expert, out, in] to sorted rows; never gather a matrix per row."""
+    w = weights.to(x.dtype)
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and hasattr(F, "grouped_mm")
+        and torch.cuda.get_device_capability(x.device)[0] >= 9
+    ):
+        # Grouped BF16 GEMMs require 16-byte aligned strides. Pad odd ranks
+        # inside the operation; the registered parameters retain their real rank.
+        outputs = w.size(1)
+        pad_in, pad_out = (-w.size(2)) % 8, (-outputs) % 8
+        if pad_in or pad_out:
+            w = F.pad(w, (0, pad_in, 0, pad_out))
+        if pad_in:
+            x = F.pad(x, (0, pad_in))
+        return _GroupedLinear.apply(x.contiguous(), w.contiguous(), ends)[:, :outputs]
+    return split_mm(x, w.transpose(1, 2), offs=ends)

@@ -10,7 +10,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import (
     eager_attention_forward,
 )
 
-from .layers import LoRALinear
+from . import LoRALinear
 
 
 _OPTIONS = {

@@ -11,7 +11,7 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from loom.gpt_oss_checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
+from loom.models.gpt_oss_checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 
 
 DATASET = "anon8231489123/ShareGPT_Vicuna_unfiltered"

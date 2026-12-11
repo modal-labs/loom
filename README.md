@@ -4,7 +4,7 @@ Loom is a training backend for Miles, intended for use with [Spindle](https://gi
 
 ## Philosophy
 
-- Only FSDP, EP, CP are supported. No PP or TP.
+- Use replicated data parallelism today and design for FSDP, EP and CP.
 - Always LoRA-first, and use combined batches with masks.
 - Keep model architectures independent from each other.
 - Focus on Blackwell performance (B200/B300, GB200/GB300).
@@ -44,7 +44,7 @@ The default Modal request is one H200. Use `LOOM_GPU=B300` for Blackwell Ultra. 
 | `gpt-oss-20b` | Published 24-layer, 32-expert architecture. Pretrained LoRA runs keep the released expert weights packed in MXFP4 |
 | `deepseek-v3-tiny` | Two DeepSeek-V3 blocks exercising compressed Q/KV, grouped routing and a shared expert |
 
-All presets default to random weights. Install `.[models,pretrained]` locally for released weights and `.[fa4-cu13]` for the CUDA 13 FlashAttention-4 backend. The pinned Modal image includes both. The loader streams the original packed expert tensors from safetensors. Attention, embeddings, the output head and expert biases use BF16. LoRA uses FP32 master parameters, gradients and AdamW moments. Adapter matrix multiplies use BF16 on the accelerator. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json)
+All presets default to random weights. Install `.[models,pretrained]` locally for released weights and `.[fa4-cu13]` for the CUDA 13 FlashAttention-4 backend. The pinned Modal image includes both. The loader streams the original packed expert tensors from safetensors. Attention, embeddings, the output head and expert biases use BF16. LoRA uses FP32 master parameters, gradients and AdamW moments. The standard B300 recipe uses BF16 for adapter matrix multiplies. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json)
 
 On GPT-OSS, `--lora-scope all` adapts Q/K/V/O and the gate, up and down projections of every routed expert. Gate and up each share A across experts and learn a separate B per expert. Down learns a separate A per expert and shares B. The router, embeddings, output head and base weights stay frozen. Rank 64 trains 31,850,496 attention and 437,944,320 expert parameters. FP32 factors, gradients and both AdamW moments together take 7.00 GiB per replica. To reproduce the earlier 37.33% B300 result, set `--lora-scope qv --lora-rank 8` with one B300, 32K packing and decoder checkpointing off. [Tinker expert sharing](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/hyperparam_utils/get_lora_param_count/) · [Thinking Machines layer ablation](https://thinkingmachines.ai/blog/lora/#layers-where-lora-is-applied)
 
@@ -55,9 +55,46 @@ On GPT-OSS, `--lora-scope all` adapts Q/K/V/O and the gate, up and down projecti
 | `--expert-weights mxfp4 --experts eager` | Packed correctness reference with temporary BF16 projections and eager pointwise operations. |
 | `--expert-weights bf16` | Keeps expanded BF16 experts resident. Select eager experts for the historical baseline, or `--experts grouped` for frozen native grouped GEMMs. Full-weight training uses the eager path. |
 
-`--attention fa4` uses native per-head sinks and full or causal sliding-window attention on independent rows. `--attention flex` selects the Transformers FlexAttention implementation. `--checkpoint-layers` recomputes each decoder block during backward to reduce retained activations. [Attention provider](loom/fa4.py)
+`--attention fa4` uses native per-head sinks and full or causal sliding-window attention on independent rows. `--attention flex` selects the Transformers FlexAttention implementation. `--checkpoint-layers` recomputes each decoder block during backward to reduce retained activations. [Attention provider](loom/kernels/fa4.py)
 
 `--fuse-dense` fuses RMSNorm and rotary embedding operations with Inductor. `--head-backend fused --head-chunk-size 2048` computes each target log probability and its gradient with respect to the hidden state while the logits are available. Backward multiplies that stored gradient by the upstream loss weight. This moves output-head gradient work into the forward phase and bounds the workspace by the chunk size. The frozen head and fused expert paths both preserve FP32 adapter training.
+
+## Package layout and configuration
+
+| Package | What belongs here |
+| --- | --- |
+| [`loom.models`](loom/models/) | Architecture definitions, checkpoint loading and model factories. GPT-OSS and DeepSeek-V3 each own their model integration. |
+| [`loom.layers`](loom/layers/) | Composable PyTorch modules with parameters, including attention, linear projections, LoRA factors and packed expert banks. |
+| [`loom.kernels`](loom/kernels/) | Kernel launches and autograd wrappers for FA4, MXFP4 projections, expert dispatch and the output head. |
+
+`Parallelism` describes the dense mesh with `dp × fsdp × cp` ranks. An EP group reuses ranks from that mesh, so `ep` must divide its world size. All counts default to one. The benchmark executes replicated DDP. Its `--dp` defaults to the torchrun world size, and it checks all four degrees before initializing a process group.
+
+```python
+from loom import DType, Parallelism
+from loom.models import build_model
+from loom.parameter_policy import configure_parameter_numerics
+
+layout = Parallelism(dp=2)
+assert Parallelism.from_dict(layout.to_dict()) == layout
+
+rules = {"*.q_proj.lora_A.weight": {"forward": "fp32"}}
+model = build_model("gpt-oss-tiny", dtype=DType.BF16, lora_rank=8,
+                    numerics=rules, parallelism=layout)
+policies = configure_parameter_numerics(model, parallelism=layout)
+query_a = policies["model.layers.0.self_attn.q_proj.lora_A.weight"].to_dict()
+```
+
+Pass the same rules as a JSON file with `--numerics FILE` locally or on Modal. Keys are canonical parameter names or case-sensitive glob patterns. Each name may match one rule. A partial rule inherits the other fields, and setting `forward` alone requests the same operand dtype for backward. The report’s `numerics` object contains the resolved rules and can be saved as a new rules file for the same topology. Reapply the rules when constructing a model to resume a checkpoint. The two buffers of each packed expert projection are represented by one logical MXFP4 weight. Expert adapter keys use the same logical paths as adapter snapshots.
+
+| `ParameterNumerics` field | Meaning |
+| --- | --- |
+| `storage`, `master` | Resident weight format and FP32 optimizer master. An FP32 trainable parameter can be its own master. Frozen weights and legacy full-training leaves updated directly in BF16/FP16 have a null master. |
+| `forward`, `backward` | Weight operand formats. Bias-free `loom.layers.Linear` projections and individual dense or expert LoRA factors support FP32, FP16 and BF16 operands. LoRA leaf gradients remain FP32. |
+| `gradient` | Accumulated parameter gradient dtype, or null for frozen weights. |
+| `forward_all_gather`, `backward_all_to_all` | Wire formats for gathering weights and exchanging activation adjoints. |
+| `gradient_reduce_scatter`, `gradient_all_reduce` | Wire formats for the corresponding parameter-gradient reductions. DDP uses the leaf gradient dtype for all-reduce. |
+
+A null communication field means the collective is absent. `DType` serializes to `fp32`, `fp16`, `bf16`, `mxfp8`, `mxfp4` or `nvfp4`. Block-scaled formats describe values plus scales. The current packed GPT-OSS backend reads MXFP4 weights and uses BF16 operands. A model provider can declare fixed exceptions through `weight_operand_dtypes`, as DeepSeek-V3 does for its FP32 router. The config can describe future formats and layouts offline. An executable request for an unavailable kernel or collective raises an error. [Numerics schema](loom/numerics.py) · [Policy resolution](loom/parameter_policy.py) · [Parallelism](loom/parallelism.py)
 
 ## Trainer and models
 
@@ -76,7 +113,7 @@ metrics = runner.apply_step()  # Includes pre-update gradient L2 norm.
 
 The Miles callback supports text with one adapter at CP=1. Routing replay is a future integration. Independent padded rows pass through directly. For packed THD batches it pads documents into separate rows for one model call, then restores the packed order before handing full logits to Miles. This preserves document boundaries and position resets. A native packed-attention kernel and a chunk-aware Miles loss callback are future optimizations. Actor registration and sampler publication remain integration work. [Batch adapter](loom/miles.py)
 
-Architecture authors can use the shared PyTorch layers or supply an independent implementation. To benchmark an importable model, pass `--model mypkg.decoder:build`. The factory takes keyword arguments `device` and `dtype` and returns an `nn.Module` exposing `vocab_size`. Its normal forward takes integer IDs shaped `[B,S]` and produces logits shaped `[B,S,V]`. Optional `lora_targets` lists linear layer names. A custom factory can also accept `weights="pretrained"`. Set `LOOM_MODEL_PACKAGE=mypkg` to include the local package in the Modal image. The runner can use a model directly without the benchmark factory. [Factory and optional model interface](loom/models.py) · [Shared layers](loom/layers.py) · [Native models](loom/tiny_models.py) · [HF reference provider](loom/hf_models.py)
+Architecture authors can use the shared PyTorch layers or supply an independent implementation. To benchmark an importable model, pass `--model mypkg.decoder:build`. The factory takes keyword arguments `device` and `dtype` and returns an `nn.Module` exposing `vocab_size`. Its normal forward takes integer IDs shaped `[B,S]` and produces logits shaped `[B,S,V]`. Optional `lora_targets` lists linear layer names. A custom factory can also accept `weights="pretrained"`. Set `LOOM_MODEL_PACKAGE=mypkg` to include the local package in the Modal image. The runner can use a model directly without the benchmark factory. [Factory and optional model interface](loom/models/__init__.py) · [Shared layers](loom/layers/__init__.py) · [Native models](loom/models/tiny.py) · [HF reference provider](loom/models/transformers.py)
 
 ## Checkpoint names
 
@@ -186,7 +223,7 @@ The 32K packed B300 run reached 40,096 real input tokens/s. Its 41 microbatches 
 
 Each replica holds 9.46 GiB of frozen MXFP4 expert values and scales and 3.36 GiB of other frozen BF16 parameters. With 1,990,656 trainable Q/V LoRA parameters, the FP32 master weights and gradients occupy 7.59 MiB each. The two FP32 AdamW moments occupy another 15.19 MiB. All weights, gradients and optimizer state together occupy 12.85 GiB. Across the full 1 Mi-token update, input IDs, position IDs and loss masks occupy 17 MiB, plus document offsets. Each backward pass releases that microbatch's activations. [Data layout](loom/token_file.py)
 
-The largest actual packs in the single-B300 runs were 32,450 and 64,393 token slots. Peak PyTorch allocation rose from 91.48 to 168.23 GiB, or **2.46 MiB per additional concurrent token**. This two-point estimate includes saved activations and temporary workspace for the uncheckpointed execution path. The corresponding allocator reservation peaks were 128.60 and 173.78 GiB. For scale, one BF16 output of width 2,880 saved for each of four routed experts in 24 layers costs 540 KiB per token on its own. [Expert reduction](loom/mxfp4_moe.py)
+The largest actual packs in the single-B300 runs were 32,450 and 64,393 token slots. Peak PyTorch allocation rose from 91.48 to 168.23 GiB, or **2.46 MiB per additional concurrent token**. This two-point estimate includes saved activations and temporary workspace for the uncheckpointed execution path. The corresponding allocator reservation peaks were 128.60 and 173.78 GiB. For scale, one BF16 output of width 2,880 saved for each of four routed experts in 24 layers costs 540 KiB per token on its own. [Expert reduction](loom/kernels/mxfp4_moe.py)
 
 The two-B300 replicated DDP runs used the same rank-8 Q/V adapters and fixed global update. With a 65,536-token cap per GPU, each rank ran 11 forward/backward passes. The update took 14.62 s at 33.34% whole-step BF16-equivalent MFU, with peak allocation of 167.92 and 159.40 GiB on the two ranks. At 131,072 tokens per GPU, checkpointing every decoder block reduced the peaks to 46.20 and 49.74 GiB. Each rank ran five passes, and the update took 19.71 s at 24.73% MFU.
 

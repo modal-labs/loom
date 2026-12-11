@@ -114,8 +114,8 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
     monkeypatch,
 ):
     transformers = pytest.importorskip("transformers")
-    from loom import gpt_oss_checkpoint
-    from loom.hf_models import _transformer_config
+    from loom.models import gpt_oss_checkpoint
+    from loom.models.gpt_oss import gpt_oss_config
 
     formats = []
 
@@ -123,7 +123,7 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
         formats.append(expert_weights)
         with torch.device(device):
             return transformers.AutoModelForCausalLM.from_config(
-                _transformer_config("gpt-oss-tiny"), dtype=dtype
+                gpt_oss_config("gpt-oss-tiny"), dtype=dtype
             )
 
     monkeypatch.setattr(gpt_oss_checkpoint, "load_pretrained", load_small_model)
@@ -149,11 +149,15 @@ def test_native_external_factory_without_optional_packages(tmp_path):
 
     (tmp_path / "external_model.py").write_text(
         dedent("""
+        import torch
         from torch import nn
 
         def build(*, device, dtype):
             # No Loom base class or model library is required.
             model = nn.Embedding(7, 7, device=device, dtype=dtype)
+            model.calibration = nn.Parameter(
+                torch.ones((), dtype=torch.float64, device=device), requires_grad=False
+            )
             model.vocab_size = 7
             return model
     """)
@@ -173,8 +177,10 @@ def test_native_external_factory_without_optional_packages(tmp_path):
                         "--steps", "1", "--microbatches", "1", "--seq-len", "4"]
         main()
         assert build_model("tiny-moe").vocab_size == 512
-        assert "loom.hf_models" not in sys.modules
-        assert "loom.gpt_oss_checkpoint" not in sys.modules
+        assert "loom.models.gpt_oss" not in sys.modules
+        assert "loom.models.deepseek_v3" not in sys.modules
+        assert "loom.models.transformers" not in sys.modules
+        assert "loom.models.gpt_oss_checkpoint" not in sys.modules
     """)
     paths = [
         str(tmp_path),
@@ -191,6 +197,8 @@ def test_native_external_factory_without_optional_packages(tmp_path):
     report = json.loads(completed.stdout)
     assert report["steps"][0]["target_tokens"] == 3
     assert report["transformers"] is None
+    assert report["numerics"] is None
+    assert "float64" in report["numerics_unavailable_reason"]
 
 
 def test_custom_factory_options(monkeypatch):

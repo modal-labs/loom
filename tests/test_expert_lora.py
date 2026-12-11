@@ -2,8 +2,9 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.expert_lora import attach_expert_lora
-from loom.mxfp4 import PackedExperts, decode_weight
+from loom.layers.expert_lora import attach_expert_lora
+from loom.kernels.mxfp4_reference import decode_weight
+from loom.layers.mxfp4 import PackedExperts
 
 
 def reference_forward(bank, hidden, indices, weights):

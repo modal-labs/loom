@@ -18,5 +18,5 @@ adapters = ["safetensors>=0.4.3"]
 modal = ["modal>=1.7,<2"]
 test = ["pytest>=8"]
 
-[tool.setuptools]
-packages = ["loom"]
+[tool.setuptools.packages.find]
+include = ["loom", "loom.*"]

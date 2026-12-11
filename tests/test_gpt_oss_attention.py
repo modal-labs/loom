@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 import torch
 
-from loom.hf_models import configure_gpt_oss_training
+from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.models import build_model
 
 

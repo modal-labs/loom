@@ -239,7 +239,7 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
         )
         down_bias = None
     else:
-        from .mxfp4 import reference_projection
+        from .mxfp4_reference import reference_projection
 
         gate_up = reference_projection(
             rows, ends, self.gate_up_proj_blocks, self.gate_up_proj_scales

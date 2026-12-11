@@ -3,8 +3,9 @@ import json
 import pytest
 import torch
 
-from loom.mxfp4 import PackedExperts, decode_weight
-from loom.gpt_oss_checkpoint import load_packed_snapshot
+from loom.kernels.mxfp4_reference import decode_weight
+from loom.layers.mxfp4 import PackedExperts
+from loom.models.gpt_oss_checkpoint import load_packed_snapshot
 
 
 def tiny_config():

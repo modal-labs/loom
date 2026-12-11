@@ -5,7 +5,7 @@ import torch
 
 
 def _initialize_experts(reference):
-    from loom.mxfp4 import PackedExperts
+    from loom.layers.mxfp4 import PackedExperts
     from transformers import GptOssConfig
     from transformers.integrations.mxfp4 import convert_moe_packed_tensors
 
@@ -42,8 +42,8 @@ def _error(actual, expected):
 def compare_packed_experts(width, backend):
     from transformers import GptOssConfig
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
-    from loom.mxfp4_grouped import grouped_projection
-    from loom.mxfp4_moe import fused_forward, tile_fused_forward
+    from loom.kernels.mxfp4_grouped import grouped_projection
+    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
 
     torch.manual_seed(31)
     cfg = GptOssConfig(hidden_size=width, intermediate_size=width, num_local_experts=6)
@@ -106,9 +106,9 @@ def compare_packed_experts(width, backend):
 
 
 def compare_packed_adapter_model(backend):
-    from loom.hf_models import configure_gpt_oss_training
+    from loom.models.gpt_oss import configure_gpt_oss_training
     from loom.models import build_model
-    from loom.mxfp4_moe import fused_forward, tile_fused_forward
+    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
 
     torch.manual_seed(39)
     reference = build_model(

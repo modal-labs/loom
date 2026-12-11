@@ -3,8 +3,8 @@
 import torch
 from torch import Tensor, nn
 
-from .layers import CausalAttention, RoutedMLP, feed_forward
-from .models import BenchmarkLM, _count_expert_rows
+from ..layers import CausalAttention, RoutedMLP, feed_forward
+from . import BenchmarkLM, _count_expert_rows
 
 
 class TinyBlock(nn.Module):
@@ -42,7 +42,7 @@ class TinyLM(BenchmarkLM):
         return self.norm(self.layers(x))
 
     def estimate_flops(self, sequence_lengths):
-        from .flops import tiny_model_flops
+        from ..flops import tiny_model_flops
 
         return tiny_model_flops(self, sequence_lengths)
 

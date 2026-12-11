@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import torch
 
-from loom.hf_models import TransformersLM, configure_gpt_oss_training
+from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
 from loom.layers import attach_lora
 
 
@@ -28,7 +28,7 @@ def compare_dense(attention):
         hf = AutoModelForCausalLM.from_config(
             config, attn_implementation="eager", dtype=torch.bfloat16
         )
-    eager = TransformersLM(hf, 8).train()
+    eager = GptOssLM(hf).train()
     attach_lora(eager, 8)
     with torch.no_grad():
         for name, p in eager.named_parameters():

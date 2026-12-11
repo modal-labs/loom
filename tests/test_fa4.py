@@ -6,7 +6,7 @@ import torch
 from loom.engine import train_step
 from loom.token_file import RaggedRows, file_microbatches
 
-from loom.hf_models import configure_gpt_oss_training
+from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.models import build_model
 
 

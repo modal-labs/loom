@@ -7,7 +7,9 @@ from inspect import signature
 import torch
 from torch import Tensor, nn
 
-from .layers import attach_lora
+from ..layers import attach_lora
+from ..numerics import DType, ParameterNumerics
+from ..parallelism import Parallelism
 
 MODEL_NAMES = (
     "tiny-dense",
@@ -50,7 +52,7 @@ class BenchmarkLM(nn.Module):
             else self.forward_hidden(input_ids, packed=packed)
         )
         if head_chunk_size:
-            from .engine import chunked_target_logprobs
+            from ..engine import chunked_target_logprobs
 
             return chunked_target_logprobs(
                 hidden, self.lm_head, input_ids, head_chunk_size
@@ -114,20 +116,28 @@ def build_model(
     name: str,
     *,
     device: str | torch.device = "cpu",
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype | DType = torch.float32,
     lora_rank: int = 0,
     lora_scope: str | None = None,
     weights: str = "random",
     expert_weights: str | None = None,
+    numerics: dict[str, ParameterNumerics | dict] | None = None,
+    parallelism: Parallelism | None = None,
 ) -> nn.Module:
     """Build a preset or 'module:factory'. A factory receives device and dtype keywords.
 
     A factory returns a PyTorch module with a positive int vocab_size and forward(ids)
     producing [batch, sequence, vocab] logits. It can expose lora_targets to opt in
     to Loom's linear adapters. Only pretrained loads receive a weights keyword.
+    Numerics rules use canonical parameter names. Parallelism describes the
+    intended trainer layout; the trainer owns distributed initialization.
     """
+    if parallelism is not None:
+        parallelism.validate_runtime()
     if lora_rank < 0:
         raise ValueError("lora_rank must be nonnegative")
+    if isinstance(dtype, DType):
+        dtype = dtype.as_torch()
     lora_scope = resolve_lora_scope(name, lora_rank, lora_scope)
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
@@ -151,20 +161,28 @@ def build_model(
     elif weights == "pretrained" and name != "gpt-oss-20b":
         raise ValueError("Pretrained preset weights are only available for gpt-oss-20b")
     elif name in ("tiny-dense", "tiny-moe"):
-        from .tiny_models import TinyLM
+        from .tiny import TinyLM
 
         with torch.device(device):
             model = TinyLM(routed=name == "tiny-moe").to(dtype=dtype)
-    else:
-        from .hf_models import build_transformers_model
+    elif name in GPT_OSS_PRESETS:
+        from .gpt_oss import build_gpt_oss
 
-        model = build_transformers_model(
-            name, device, dtype, weights, lora_rank, expert_weights=expert_weights
+        model = build_gpt_oss(
+            name, device, dtype, weights, expert_weights=expert_weights
         )
+    else:
+        from .deepseek_v3 import build_deepseek_v3
+
+        model = build_deepseek_v3(device, dtype, lora_rank)
     if lora_scope:
-        from .hf_models import attach_gpt_oss_lora
+        from .gpt_oss import attach_gpt_oss_lora
 
         attach_gpt_oss_lora(model, lora_rank, lora_scope)
     elif lora_rank:
         attach_lora(model, lora_rank)
+    if numerics is not None:
+        from ..parameter_policy import configure_parameter_numerics
+
+        configure_parameter_numerics(model, numerics, parallelism=parallelism)
     return model.train()

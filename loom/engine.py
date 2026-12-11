@@ -175,7 +175,7 @@ def chunked_target_logprobs(
     if head_chunk_size <= 0:
         raise ValueError("head_chunk_size must be positive")
     if getattr(lm_head, "loom_head_backend", "eager") == "fused":
-        from .head import frozen_target_logprobs
+        from .kernels.head import frozen_target_logprobs
 
         return frozen_target_logprobs(hidden, lm_head, input_ids, head_chunk_size)
 
