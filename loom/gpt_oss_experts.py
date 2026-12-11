@@ -7,9 +7,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 
-def grouped_forward(
-    self, hidden_states: Tensor, router_indices: Tensor, routing_weights: Tensor
-):
+def _dense_forward(self, hidden_states, router_indices, routing_weights, matmul):
     """Use the original [expert, in, out] parameters and the HF top-k router scores."""
     states = hidden_states.reshape(-1, self.hidden_size)
     top_k = router_indices.size(1)
@@ -21,13 +19,21 @@ def grouped_forward(
     boundaries = torch.arange(1, self.num_experts + 1, device=states.device)
     offsets = torch.searchsorted(expert_ids, boundaries).int()
     x = states.index_select(0, token_ids)
-    gate_up = F.grouped_mm(x, self.gate_up_proj, offs=offsets)
+    gate_up = matmul(x, self.gate_up_proj, offs=offsets)
     gate_up = gate_up + self.gate_up_proj_bias.index_select(0, expert_ids)
-    gate = gate_up[:, ::2].clamp(max=self.limit)
-    up = gate_up[:, 1::2].clamp(min=-self.limit, max=self.limit)
+    gate, up = gate_up[:, ::2], gate_up[:, 1::2]
+    adapter = getattr(self, "expert_lora", None)
+    if adapter is not None:
+        gate_delta, up_delta = adapter.gate_up(states, token_ids, offsets)
+        gate, up = gate + gate_delta, up + up_delta
+    gate = gate.clamp(max=self.limit)
+    up = up.clamp(min=-self.limit, max=self.limit)
     glu = gate * torch.sigmoid(gate * self.alpha)
-    y = F.grouped_mm((up + 1) * glu, self.down_proj, offs=offsets)
+    activated = (up + 1) * glu
+    y = matmul(activated, self.down_proj, offs=offsets)
     y = y + self.down_proj_bias.index_select(0, expert_ids)
+    if adapter is not None:
+        y = y + adapter.down(activated, offsets)
     y = (y * routing_weights[token_ids, expert_ids, None]).to(states.dtype)
     by_token = (
         torch.empty_like(y)
@@ -40,6 +46,20 @@ def grouped_forward(
     return result.reshape_as(hidden_states)
 
 
+def grouped_forward(self, hidden_states, router_indices, routing_weights):
+    return _dense_forward(
+        self, hidden_states, router_indices, routing_weights, F.grouped_mm
+    )
+
+
+def eager_adapter_forward(self, hidden_states, router_indices, routing_weights):
+    from .expert_lora import split_mm
+
+    return _dense_forward(
+        self, hidden_states, router_indices, routing_weights, split_mm
+    )
+
+
 def configure_experts(backbone, backend: str):
     banks = [layer.mlp.experts for layer in backbone.layers]
     if backend == "eager":
@@ -50,7 +70,10 @@ def configure_experts(backbone, backend: str):
                 "triton_packed_grouped_bf16_fused",
                 "mxfp4_transient_bf16_grouped_mm_fused",
             }:
-                del bank.forward
+                if hasattr(bank, "expert_lora") and hasattr(bank, "gate_up_proj"):
+                    bank.forward = MethodType(eager_adapter_forward, bank)
+                else:
+                    del bank.forward
                 if hasattr(bank, "projection_backend"):
                     bank.projection_backend = "triton_decode_bf16_grouped_mm"
         return
@@ -75,7 +98,7 @@ def configure_experts(backbone, backend: str):
         return
     if backend != "grouped":
         raise ValueError("GPT-OSS experts must be eager, grouped, fused or fused-tiles")
-    if any(p.requires_grad for bank in banks for p in bank.parameters()):
+    if any(p.requires_grad for bank in banks for p in bank.parameters(recurse=False)):
         raise ValueError("grouped GPT-OSS experts require frozen expert weights (LoRA)")
     for bank in banks:
         for name in ("gate_up_proj", "down_proj"):

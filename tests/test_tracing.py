@@ -23,6 +23,9 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path):
     names = [e.get("name") for e in events if e.get("ph") == "X"]
     assert names.count("loom.forward") == names.count("loom.backward") == 2
     assert names.count("loom.optimizer") == 1
+    for projection in ("q_proj", "v_proj"):
+        for factor in ("A", "B"):
+            assert names.count(f"loom.lora.{projection}.{factor}") == 4
     assert optimizer.state and all(
         s["step"].item() == 1 for s in optimizer.state.values()
     )

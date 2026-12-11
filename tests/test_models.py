@@ -22,8 +22,12 @@ def test_lora_update_and_causal_chunked_head(name):
     expected = logits[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
     torch.testing.assert_close(logprobs, expected)
     (-logprobs.mean()).backward()
-    adapters = [p for path, p in model.named_parameters() if ".lora_" in path]
-    frozen = [p for path, p in model.named_parameters() if ".lora_" not in path]
+
+    def adapter_name(path):
+        return ".lora_" in path or ".expert_lora." in path
+
+    adapters = [p for path, p in model.named_parameters() if adapter_name(path)]
+    frozen = [p for path, p in model.named_parameters() if not adapter_name(path)]
     assert all(not p.requires_grad and p.grad is None for p in frozen)
     assert (
         len(adapters) == 2 * len(model.lora_targets) * 2
@@ -62,6 +66,20 @@ def test_gpt_oss_20b_dimensions_without_allocating_weights():
     assert (config.num_local_experts, config.num_experts_per_tok) == (32, 4)
     assert config.layer_types == ["sliding_attention", "full_attention"] * 12
     assert config.sliding_window == 128
+
+
+def test_20b_rank_64_adapter_counts_and_frozen_base():
+    pytest.importorskip("transformers")
+    model = build_model(
+        "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=64
+    )
+    assert model.lora_scope == "all"
+    trainables = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    expert = sum(p.numel() for n, p in trainables.items() if ".expert_lora." in n)
+    attention = sum(p.numel() for n, p in trainables.items() if ".self_attn." in n)
+    assert (expert, attention) == (437_944_320, 31_850_496)
+    assert sum(p.numel() for p in trainables.values()) == 469_794_816
+    assert all(p.dtype == torch.float32 for p in trainables.values())
 
 
 def test_deepseek_v3_routed_and_shared_gradients():
@@ -233,7 +251,7 @@ def test_lora_base_keys_and_gradients_match_merged_reference():
     from loom.layers import LoRALinear
 
     torch.manual_seed(11)
-    adapted = build_model("gpt-oss-tiny", lora_rank=2)
+    adapted = build_model("gpt-oss-tiny", lora_rank=2, lora_scope="qv")
     stock = transformers.AutoModelForCausalLM.from_config(
         adapted.backbone.config, attn_implementation="eager"
     )

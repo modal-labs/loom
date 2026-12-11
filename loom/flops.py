@@ -3,7 +3,7 @@
 Count two FLOPs per multiply-add. Each block processes S input rows. Both head
 implementations receive credit for S-1 next-token predictions. Padding, unused
 last-position logits, recompute, optimizer, communication, lookup and elementwise
-work are excluded. Counts model the full-training and attention-LoRA graphs.
+work are excluded. Counts model full training and the active adapter graph.
 """
 
 from collections.abc import Sequence
@@ -162,6 +162,18 @@ def transformers_model_flops(model, lengths) -> FlopCount:
                         True,
                         w.requires_grad,
                     )
+            adapter = getattr(experts, "expert_lora", None)
+            if adapter is not None:
+                # Shared gate/up A project each token once before dispatch.
+                # All inner factors and the shared down B run on routed rows.
+                shared_input = adapter.gate_A.numel() + adapter.up_A.numel()
+                expert_inner = (
+                    adapter.gate_B[0].numel()
+                    + adapter.up_B[0].numel()
+                    + adapter.down_A[0].numel()
+                )
+                _gemm(c, rows, shared_input, True, True)
+                _gemm(c, assignments, expert_inner + adapter.down_B.numel(), True, True)
         elif hasattr(mlp, "experts"):
             _project(c, mlp.gate, rows)
             _swiglu(c, mlp.shared_experts, rows)

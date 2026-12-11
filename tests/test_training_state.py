@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 
@@ -6,12 +7,15 @@ from loom.models import build_model
 from loom.training_state import TrainingState
 
 
-def test_dcp_restores_weights_adamw_and_next_update(tmp_path):
+@pytest.mark.parametrize("name", ["tiny-moe", "gpt-oss-tiny"])
+def test_dcp_restores_weights_adamw_and_next_update(tmp_path, name):
+    if name == "gpt-oss-tiny":
+        pytest.importorskip("transformers")
     torch.manual_seed(88)
     batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
 
     def new_state():
-        model = build_model("tiny-moe", lora_rank=2)
+        model = build_model(name, lora_rank=2)
         opt = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad), lr=0.01
         )

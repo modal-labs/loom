@@ -16,6 +16,18 @@ MODEL_NAMES = (
     "gpt-oss-20b",
     "deepseek-v3-tiny",
 )
+GPT_OSS_PRESETS = {"gpt-oss-20b", "gpt-oss-tiny"}
+
+
+def resolve_lora_scope(name: str, rank: int, scope: str | None) -> str | None:
+    """GPT-OSS defaults to adapting attention and experts when LoRA is enabled."""
+    if name in GPT_OSS_PRESETS and rank > 0 and scope in (None, "all", "qv"):
+        return scope or "all"
+    if scope is not None:
+        raise ValueError(
+            "lora_scope must be all or qv and requires GPT-OSS with a positive LoRA rank"
+        )
+    return None
 
 
 class BenchmarkLM(nn.Module):
@@ -104,6 +116,7 @@ def build_model(
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float32,
     lora_rank: int = 0,
+    lora_scope: str | None = None,
     weights: str = "random",
     expert_weights: str | None = None,
 ) -> nn.Module:
@@ -115,6 +128,7 @@ def build_model(
     """
     if lora_rank < 0:
         raise ValueError("lora_rank must be nonnegative")
+    lora_scope = resolve_lora_scope(name, lora_rank, lora_scope)
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
     if expert_weights is not None and (
@@ -147,6 +161,10 @@ def build_model(
         model = build_transformers_model(
             name, device, dtype, weights, lora_rank, expert_weights=expert_weights
         )
-    if lora_rank:
+    if lora_scope:
+        from .hf_models import attach_gpt_oss_lora
+
+        attach_gpt_oss_lora(model, lora_rank, lora_scope)
+    elif lora_rank:
         attach_lora(model, lora_rank)
     return model.train()

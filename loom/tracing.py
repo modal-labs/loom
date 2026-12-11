@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Sequence
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gzip
 import json
 from pathlib import Path
@@ -14,6 +14,17 @@ from torch import nn
 from torch.profiler import ProfilerActivity, profile, supported_activities
 
 from .engine import Microbatch, train_step
+
+
+# Autograd can execute backward and checkpoint recomputation on worker threads.
+_cpu_operator_traces: set[object] = set()
+
+
+def adapter_range(name: str):
+    """Label adapter compute only during a CPU operator trace."""
+    if _cpu_operator_traces:
+        return torch.profiler.record_function(f"loom.lora.{name}")
+    return nullcontext()
 
 
 def _capture_phases(
@@ -240,13 +251,18 @@ def capture_trace(
     if with_stack:
         extra["experimental_config"] = torch.profiler._ExperimentalConfig(verbose=True)
     with profile(activities=requested, with_stack=with_stack, **extra) as profiler:
-        train_step(
-            model,
-            optimizer,
-            batches,
-            head_chunk_size=head_chunk_size,
-            trace_phases="cpu" in names,
-        )
+        if "cpu" in names:
+            _cpu_operator_traces.add(profiler)
+        try:
+            train_step(
+                model,
+                optimizer,
+                batches,
+                head_chunk_size=head_chunk_size,
+                trace_phases="cpu" in names,
+            )
+        finally:
+            _cpu_operator_traces.discard(profiler)
     with TemporaryDirectory(dir=path.parent) as staging:
         trace = Path(staging) / path.name
         profiler.export_chrome_trace(str(trace))

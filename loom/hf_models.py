@@ -8,6 +8,26 @@ from torch import Tensor
 from .models import BenchmarkLM, _count_expert_rows
 
 
+def attach_gpt_oss_lora(model, rank, scope):
+    """Freeze base weights, then install attention and optionally expert factors."""
+    from .layers import attach_lora
+
+    if scope == "all":
+        model.lora_targets = ("q_proj", "k_proj", "v_proj", "o_proj")
+    attach_lora(model, rank)
+    if scope == "all":
+        from .expert_lora import attach_expert_lora
+
+        for layer in model.model.layers:
+            attach_expert_lora(layer.mlp.experts, rank)
+        model.lora_targets += (
+            "experts.gate_proj",
+            "experts.up_proj",
+            "experts.down_proj",
+        )
+    model.lora_scope = scope
+
+
 def _transformer_config(name: str):
     try:
         from transformers import DeepseekV3Config, GptOssConfig

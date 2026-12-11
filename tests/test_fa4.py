@@ -56,7 +56,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients(checkpoint)
     )
     with torch.no_grad():
         for name, p in model.named_parameters():
-            if "lora_B." in name:
+            if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
                 p.normal_(std=0.01)
     configure_gpt_oss_training(model, attention="fa4", checkpoint_layers=checkpoint)
     model.lm_head.loom_head_backend = "fused"

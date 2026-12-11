@@ -4,6 +4,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .tracing import adapter_range
+
 
 class CausalAttention(nn.Module):
     def __init__(self, width: int, heads: int):
@@ -67,7 +69,7 @@ class RoutedMLP(nn.Module):
 class LoRALinear(nn.Module):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
-    def __init__(self, base: nn.Linear, rank: int):
+    def __init__(self, base: nn.Linear, rank: int, *, projection: str = "linear"):
         super().__init__()
         if rank < 1:
             raise ValueError("LoRA rank must be positive")
@@ -91,14 +93,17 @@ class LoRALinear(nn.Module):
         self.weight = base.weight
         self.register_parameter("bias", base.bias)
         self.lora_alpha = rank
+        self.projection = projection
         options = {"bias": False, "dtype": torch.float32, "device": base.weight.device}
         self.lora_A = nn.Linear(base.in_features, rank, **options)
         self.lora_B = nn.Linear(rank, base.out_features, **options)
         nn.init.zeros_(self.lora_B.weight)
 
     def forward(self, x: Tensor) -> Tensor:
-        reduced = F.linear(x, self.lora_A.weight.to(x.dtype))
-        update = F.linear(reduced, self.lora_B.weight.to(x.dtype))
+        with adapter_range(f"{self.projection}.A"):
+            reduced = F.linear(x, self.lora_A.weight.to(x.dtype))
+        with adapter_range(f"{self.projection}.B"):
+            update = F.linear(reduced, self.lora_B.weight.to(x.dtype))
         return F.linear(x, self.weight, self.bias) + update
 
 
@@ -115,7 +120,10 @@ def attach_lora(model: nn.Module, rank: int) -> None:
     missing = set(targets) - {path.rsplit(".", 1)[-1] for path in layers}
     if missing:
         raise ValueError(f"LoRA targets did not match linear layers: {sorted(missing)}")
-    replacements = {path: LoRALinear(base, rank) for path, base in layers.items()}
+    replacements = {
+        path: LoRALinear(base, rank, projection=path.rsplit(".", 1)[-1])
+        for path, base in layers.items()
+    }
     model.requires_grad_(False)
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)

@@ -26,7 +26,7 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention):
         sinks.requires_grad_(True)
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if ".lora_B." in name:
+            if ".lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
                 param.normal_(std=0.05)
 
     checkpointed = deepcopy(model)

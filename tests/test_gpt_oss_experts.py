@@ -53,7 +53,7 @@ def compare_adapter_model():
     base = build_model("gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=8)
     with torch.no_grad():
         for name, p in base.named_parameters():
-            if ".lora_B.weight" in name:
+            if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
     grouped = deepcopy(base)
     configure_gpt_oss_training(

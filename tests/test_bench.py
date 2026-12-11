@@ -225,6 +225,20 @@ def test_gpt_oss_cli_preserves_eager_expert_default(monkeypatch, tmp_path):
         bench.main()
         report = json.loads((tmp_path / "report.json").read_text())
         assert report["experts"] == "eager"
+        assert report["lora_scope"] == "all"
+        assert set(report["lora_targets"]) == {
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "experts.gate_proj",
+            "experts.up_proj",
+            "experts.down_proj",
+        }
+        assert (
+            report["expert_precision"]["expert_adapter_parameters"]
+            == 3 * 8 * (64 + 4 * 64) * 2
+        )
         row = report["steps"][0]
         outputs.append((row["loss"], row["grad_norm"], row["target_tokens"]))
     assert outputs[0] == outputs[1]
@@ -236,6 +250,7 @@ def test_pretrained_cli_resolves_resident_expert_format(monkeypatch):
     base = ["loom.bench", "--model", "gpt-oss-20b", "--weights", "pretrained"]
     for flags, expected in (
         ([], ("mxfp4", "fused")),
+        (["--lora-scope", "qv"], ("mxfp4", "fused")),
         (["--expert-weights", "bf16"], ("bf16", "eager")),
         (["--lora-rank", "0"], ("bf16", "eager")),
         (["--experts", "eager"], ("mxfp4", "eager")),
@@ -244,7 +259,11 @@ def test_pretrained_cli_resolves_resident_expert_format(monkeypatch):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         args = parse_args()
         assert (args.expert_weights, args.experts) == expected
+        assert args.lora_scope == (
+            None if args.lora_rank == 0 else "qv" if "--lora-scope" in flags else "all"
+        )
     for flags in (
+        ["--lora-scope", "all", "--lora-rank", "0"],
         ["--expert-weights", "mxfp4", "--experts", "grouped"],
         ["--expert-weights", "mxfp4", "--lora-rank", "0"],
         ["--expert-weights", "bf16", "--experts", "fused"],

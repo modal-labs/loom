@@ -116,13 +116,14 @@ def compare_packed_adapter_model(backend):
     )
     with torch.no_grad():
         for name, p in reference.named_parameters():
-            if ".lora_B.weight" in name:
+            if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
     grouped = deepcopy(reference)
     for source, dest in zip(
         reference.backbone.layers, grouped.backbone.layers, strict=True
     ):
         bank = _initialize_experts(source.mlp.experts)
+        bank.expert_lora = dest.mlp.experts.expert_lora
         implementation = {"fused": fused_forward, "fused-tiles": tile_fused_forward}[
             backend
         ]

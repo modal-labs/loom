@@ -133,13 +133,21 @@ class PackedExperts(nn.Module):
             x, ends, self.gate_up_proj_blocks, self.gate_up_proj_scales
         )
         gate_up = gate_up + self.gate_up_proj_bias.index_select(0, experts)
-        gate = gate_up[:, ::2].clamp(max=self.limit)
-        up = gate_up[:, 1::2].clamp(min=-self.limit, max=self.limit)
+        gate, up = gate_up[:, ::2], gate_up[:, 1::2]
+        adapter = getattr(self, "expert_lora", None)
+        if adapter is not None:
+            gate_delta, up_delta = adapter.gate_up(states, tokens, ends)
+            gate, up = gate + gate_delta, up + up_delta
+        gate = gate.clamp(max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
         glu = gate * torch.sigmoid(gate * self.alpha)
+        activated = (up + 1) * glu
         out = reference_projection(
-            (up + 1) * glu, ends, self.down_proj_blocks, self.down_proj_scales
+            activated, ends, self.down_proj_blocks, self.down_proj_scales
         )
         out = out + self.down_proj_bias.index_select(0, experts)
+        if adapter is not None:
+            out = out + adapter.down(activated, ends)
         out = (out * routing_weights[tokens, experts, None]).to(states.dtype)
         ordered = (
             torch.empty_like(out)

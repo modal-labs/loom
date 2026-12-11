@@ -17,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 from .engine import Microbatch, train_step
 from .flops import estimate_model_flops
 from .hardware import resolve_peak
-from .models import MODEL_NAMES, build_model
+from .models import GPT_OSS_PRESETS, MODEL_NAMES, build_model, resolve_lora_scope
 from .token_file import (
     RaggedRows,
     file_microbatches,
@@ -28,7 +28,6 @@ from .token_file import (
 )
 
 DEFAULT_MICROBATCHES = 4
-GPT_OSS_PRESETS = {"gpt-oss-20b", "gpt-oss-tiny"}
 
 
 def parse_args():
@@ -143,7 +142,12 @@ def parse_args():
     parser.add_argument(
         "--lora-rank",
         type=int,
-        help="attention adapter rank, 0 for full training (default 8 on presets, 0 on custom factories)",
+        help="adapter rank, 0 for full training (default 8 on presets, 0 on custom factories)",
+    )
+    parser.add_argument(
+        "--lora-scope",
+        choices=["all", "qv"],
+        help="GPT-OSS adapter targets: all adapts Q/K/V/O and expert gate/up/down (default), qv adapts Q/V",
     )
     parser.add_argument(
         "--head-chunk-size",
@@ -233,6 +237,12 @@ def parse_args():
         parser.error("step count, batch size and microbatch size must be positive")
     if args.lora_rank is None:
         args.lora_rank = 8 if args.model in MODEL_NAMES else 0
+    try:
+        args.lora_scope = resolve_lora_scope(
+            args.model, args.lora_rank, args.lora_scope
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if args.fuse_dense and (args.model not in GPT_OSS_PRESETS or args.lora_rank < 1):
         parser.error("--fuse-dense requires a GPT-OSS LoRA preset")
     if args.head_backend == "fused" and (
@@ -476,6 +486,12 @@ def gpt_oss_expert_precision(model, backend, pretrained):
         ),
         expert_projection_weight_gradients=not packed
         and banks[0].gate_up_proj.requires_grad,
+        expert_adapter_parameters=sum(
+            p.numel()
+            for bank in banks
+            if hasattr(bank, "expert_lora")
+            for p in bank.expert_lora.parameters()
+        ),
     )
     return metadata, logical_elements if packed else 0
 
@@ -602,6 +618,7 @@ def benchmark(args, device, rank, world_size):
         device=device,
         dtype=dtype,
         lora_rank=args.lora_rank,
+        lora_scope=args.lora_scope,
         weights=args.weights,
         expert_weights=args.expert_weights,
     )
@@ -782,6 +799,7 @@ def benchmark(args, device, rank, world_size):
         "parameters": sum(p.numel() for p in model.parameters()) + packed_elements,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
+        "lora_scope": args.lora_scope,
         "lora_targets": list(model.lora_targets) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "head_backend": args.head_backend,

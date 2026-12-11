@@ -6,13 +6,16 @@ import triton.language as tl
 
 
 @torch.compile(fullgraph=True, dynamic=True, options={"emulate_precision_casts": True})
-def _swiglu(gate_up, alpha, limit, bias, expert_ids):
+def _swiglu(gate_up, alpha, limit, bias, expert_ids, gate_delta, up_delta):
     # The released gate and up features are interleaved. Preserve BF16 rounding
     # at the boundaries used by the reference even when Inductor fuses the ops.
     if bias is not None:
         gate_up = gate_up + bias[expert_ids]
-    gate = gate_up[:, ::2].clamp(max=limit)
-    up = gate_up[:, 1::2].clamp(min=-limit, max=limit)
+    gate, up = gate_up[:, ::2], gate_up[:, 1::2]
+    if gate_delta is not None:
+        gate, up = gate + gate_delta, up + up_delta
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
     return (up + 1) * (gate * torch.sigmoid(gate * alpha))
 
 
@@ -208,6 +211,12 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
         0, permutation, torch.arange(permutation.numel(), device=states.device)
     )
     rows = _DispatchExperts.apply(states, permutation, inverse, ordered.size(1))
+    adapter = getattr(self, "expert_lora", None)
+    gate_delta = up_delta = None
+    if adapter is not None:
+        gate_delta, up_delta = adapter.gate_up(
+            states, permutation // ordered.size(1), ends
+        )
     if decode_tiles:
         from .mxfp4_grouped import grouped_projection
 
@@ -218,7 +227,9 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
             self.gate_up_proj_scales,
             self.gate_up_proj_bias,
         )
-        activated = _swiglu(gate_up, self.alpha, self.limit, None, expert_ids)
+        activated = _swiglu(
+            gate_up, self.alpha, self.limit, None, expert_ids, gate_delta, up_delta
+        )
         projected = grouped_projection(
             activated,
             ends,
@@ -234,12 +245,23 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
             rows, ends, self.gate_up_proj_blocks, self.gate_up_proj_scales
         )
         activated = _swiglu(
-            gate_up, self.alpha, self.limit, self.gate_up_proj_bias, expert_ids
+            gate_up,
+            self.alpha,
+            self.limit,
+            self.gate_up_proj_bias,
+            expert_ids,
+            gate_delta,
+            up_delta,
         )
         projected = reference_projection(
             activated, ends, self.down_proj_blocks, self.down_proj_scales
         )
         down_bias = self.down_proj_bias
+    if adapter is not None:
+        if down_bias is not None:
+            projected = projected + down_bias.index_select(0, expert_ids)
+            down_bias = None
+        projected = projected + adapter.down(activated, ends)
     weights = routing_weights.gather(1, ordered)
     return _MixExperts.apply(
         projected, weights, permutation, inverse, down_bias, ordered

@@ -23,9 +23,10 @@ The standard Modal benchmark uses variable-length ShareGPT sequences and exactly
 ```bash
 python -m pip install -e '.[data,modal]'
 python -m loom.prepare_data --context-length 32768 --output .bench-data/sharegpt-long.npz
-LOOM_GPU=B300 modal run modal_bench.py --model gpt-oss-20b --weights pretrained \
+LOOM_GPU=B300:2 modal run modal_bench.py --model gpt-oss-20b --weights pretrained \
     --token-file .bench-data/sharegpt-long.npz \
-    --microbatch-size 1 --pack-tokens 32768 --lora-rank 8 --expert-weights mxfp4 --experts fused \
+    --microbatch-size 1 --pack-tokens 131072 --lora-scope all --lora-rank 64 \
+    --expert-weights mxfp4 --experts fused --checkpoint-layers \
     --head-backend fused --head-chunk-size 2048 --attention fa4 --fuse-dense \
     --warmup 1 --steps 2 --output result.json
 
@@ -43,7 +44,9 @@ The default Modal request is one H200. Use `LOOM_GPU=B300` for Blackwell Ultra. 
 | `gpt-oss-20b` | Published 24-layer, 32-expert architecture. Pretrained LoRA runs keep the released expert weights packed in MXFP4 |
 | `deepseek-v3-tiny` | Two DeepSeek-V3 blocks exercising compressed Q/KV, grouped routing and a shared expert |
 
-All presets default to random weights. Install `.[models,pretrained]` locally for released weights and `.[fa4-cu13]` for the CUDA 13 FlashAttention-4 backend. The pinned Modal image includes both. The loader streams the original packed expert tensors from safetensors. Attention, embeddings, the output head and expert biases use BF16. Rank-8 Q/V LoRA has 1,990,656 FP32 master parameters, FP32 gradients and FP32 AdamW state. Its matrix multiplies use BF16 activations. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json)
+All presets default to random weights. Install `.[models,pretrained]` locally for released weights and `.[fa4-cu13]` for the CUDA 13 FlashAttention-4 backend. The pinned Modal image includes both. The loader streams the original packed expert tensors from safetensors. Attention, embeddings, the output head and expert biases use BF16. LoRA uses FP32 master parameters, gradients and AdamW moments. Adapter matrix multiplies use BF16 on the accelerator. [GPT-OSS configuration](https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json)
+
+On GPT-OSS, `--lora-scope all` adapts Q/K/V/O and the gate, up and down projections of every routed expert. Gate and up each share A across experts and learn a separate B per expert. Down learns a separate A per expert and shares B. The router, embeddings, output head and base weights stay frozen. Rank 64 trains 31,850,496 attention and 437,944,320 expert parameters. FP32 factors, gradients and both AdamW moments together take 7.00 GiB per replica. To reproduce the earlier 37.33% B300 result, set `--lora-scope qv --lora-rank 8` with one B300, 32K packing and decoder checkpointing off. [Tinker expert sharing](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/hyperparam_utils/get_lora_param_count/) · [Thinking Machines layer ablation](https://thinkingmachines.ai/blog/lora/#layers-where-lora-is-applied)
 
 | Expert configuration | Execution on CUDA |
 | --- | --- |
@@ -87,7 +90,8 @@ Use the published architecture's Hugging Face parameter path for each logical ba
 
 The PEFT file prefix is `base_model.model.` followed by the complete architecture path. In memory and in the DCP model state, Loom attaches `lora_A.weight` and `lora_B.weight` directly to the projection. Ranks, adapter slot names, fused QKV slices and PEFT's runtime adapter name are absent from the portable keys. For packed GPT-OSS weights, the checkpoint stores the published `*_blocks` and `*_scales` names. The loader preserves those names and bytes. [PEFT checkpoint format](https://huggingface.co/docs/peft/developer_guides/checkpoint)
 
-- **Serving or exchanging an adapter.** Install `.[adapters]` and call `loom.checkpoint.save_adapter(model, directory)` on one rank. A pretrained model supplies its base ID and revision. For custom weights, pass `base_model_name_or_path` and the corresponding revision. The directory contains `adapter_model.safetensors` and `adapter_config.json`. `load_adapter` validates the base identity, target names, rank, scaling and tensor shapes before applying weights. FP32 factors use unit scaling (`lora_alpha == r`). [Adapter I/O](loom/checkpoint.py)
+- **Exchanging a linear-only adapter.** Install `.[adapters]` and call `loom.checkpoint.save_adapter(model, directory)` on one rank. A pretrained model supplies its base ID and revision. For custom weights, pass `base_model_name_or_path` and the corresponding revision. The directory contains `adapter_model.safetensors` and `adapter_config.json`. `load_adapter` validates the base identity, target names, rank, scaling and tensor shapes before applying weights. FP32 factors use unit scaling (`lora_alpha == r`). [Adapter I/O](loom/checkpoint.py)
+- **Saving shared expert adapters.** With GPT-OSS `--lora-scope all`, `save_adapter` writes `loom_adapter_config.json` and `loom_adapter.safetensors` for loading in Loom. For example, `model.layers.0.mlp.experts.gate_proj.lora_A.weight` is a shared matrix shaped `[rank, hidden]`. The matching `lora_B.weight` is shaped `[experts, intermediate, rank]`. The manifest identifies the expert axis for each projection and factor. Serving this layout requires loader support or conversion.
 - **Resuming Loom.** Pass `{"train": TrainingState(model, optimizer, step)}` to PyTorch DCP save/load on all ranks. It stores the base and adapter tensors, optimizer moments and update count under canonical parameter names. Data position and RNG state belong to the caller. Spindle's Miles-native resume directory requires its parametrization metadata and sharded adapter state. Megatron's `torch_dist` format likewise has its own sharded state dictionary and optimizer mappings. [Loom training state](loom/training_state.py) · [PyTorch DCP](https://docs.pytorch.org/docs/2.9/distributed.checkpoint.html) · [Megatron distributed checkpointing](https://docs.nvidia.com/megatron/api-guide/core/dist-checkpointing) · [Spindle checkpoint reader](https://github.com/modal-labs/spindle/blob/798e4a2943476d11cb9198637977f2013a4af632/src/spindle/backends/miles_runtime/native_checkpoint.py#L14-L51)
 
 For GPT-OSS Q/V, Spindle's sampler validator accepted a Loom adapter directory. Its pinned SGLang CPU loader read the prefixed PEFT keys and stacked Q, zero K and V slices exactly. This CPU check exercised file parsing and QKV packing with unused GPU runtime types stubbed. Live serving, expert adapters and other architectures still need end-to-end validation. Miles also has a sampler-specific export that omits the PEFT prefix. [Miles export mapping](https://github.com/modal-projects/miles/blob/e8142459617f8220825ddbacf054b8b17cabdd82/miles/backends/training_utils/checkpoint/adapter/key_mapping.py#L64-L74) · [SGLang QKV handling](https://github.com/modal-projects/sglang/blob/e003cf90c44c78249ce4ed3db3cf2f768af724a8/python/sglang/srt/lora/lora.py#L293-L336)
@@ -140,7 +144,7 @@ LOOM_GPU=B300 modal run modal_bench.py --model tiny-moe \
 
 On a GPU the default is CPU and CUDA. CUDA-only traces show the kernel timeline and runtime correlations. CPU activity adds `loom.forward`, `loom.backward` and `loom.optimizer` ranges. `--trace-stacks` adds host call sites to CPU events, which can be followed to their CUDA kernels. Use `--trace-activities cpu` for CPU-only traces. The local `python -m loom.bench` command accepts the same flags.
 
-For a long training step use `--trace-mode phases` to record CPU and CUDA stream intervals for every microbatch and the optimizer. The spans contain sequence lengths and real and padded counts. For individual operator and kernel details use the default `--trace-mode operators`. A focused replay with `--microbatches 1 --microbatch-size 1` uses the first row of the same corpus.
+For a long training step use `--trace-mode phases` to record CPU and CUDA stream intervals for every microbatch and the optimizer. The spans contain sequence lengths and real and padded counts. For individual operator and kernel details use the default `--trace-mode operators`. With CPU and CUDA enabled, search for `loom.lora.` to locate the attention factors and expert adapter operations on the timeline. A focused replay with `--microbatches 1 --microbatch-size 1` uses the first row of the same corpus.
 
 ## ShareGPT benchmarks on Modal
 
@@ -162,7 +166,7 @@ On the same row, 12 full-attention backward kernels accounted for 1,017 ms and 1
 
 ### B300 whole-step optimization
 
-Every row below replays the same 62 conversations, 1,048,576 physical slots and 21.932 PFLOPs of useful model work per optimizer update. Each timing is the mean of two complete updates after one warmup. At the B300 dense BF16 peak of 2.25 PFLOP/s, 30% MFU requires a step time of 32.492 s or less.
+Every row below uses rank-8 Q/V LoRA and replays the same 62 conversations, 1,048,576 physical slots and 21.932 PFLOPs of useful model work per optimizer update. Each timing is the mean of two complete updates after one warmup. At the B300 dense BF16 peak of 2.25 PFLOP/s, 30% MFU requires a step time of 32.492 s or less.
 
 | Expert weights and execution | Attention | Decoder checkpointing | Head | Step s | BF16-equivalent MFU |
 | --- | --- | --- | --- | ---: | ---: |
@@ -185,6 +189,17 @@ Each replica holds 9.46 GiB of frozen MXFP4 expert values and scales and 3.36 Gi
 The largest actual packs in the single-B300 runs were 32,450 and 64,393 token slots. Peak PyTorch allocation rose from 91.48 to 168.23 GiB, or **2.46 MiB per additional concurrent token**. This two-point estimate includes saved activations and temporary workspace for the uncheckpointed execution path. The corresponding allocator reservation peaks were 128.60 and 173.78 GiB. For scale, one BF16 output of width 2,880 saved for each of four routed experts in 24 layers costs 540 KiB per token on its own. [Expert reduction](loom/mxfp4_moe.py)
 
 The two-B300 replicated DDP runs used the same rank-8 Q/V adapters and fixed global update. With a 65,536-token cap per GPU, each rank ran 11 forward/backward passes. The update took 14.62 s at 33.34% whole-step BF16-equivalent MFU, with peak allocation of 167.92 and 159.40 GiB on the two ranks. At 131,072 tokens per GPU, checkpointing every decoder block reduced the peaks to 46.20 and 49.74 GiB. Each rank ran five passes, and the update took 19.71 s at 24.73% MFU.
+
+### Rank-64 attention and expert LoRA on two B300s
+
+Both runs trained all seven projections on the same 62 conversations. Each AdamW update consumed 1,047,068 real tokens in 1,048,576 physical slots. MFU uses 22.620 PFLOPs of useful work per update and a dense BF16 peak of 4.50 PFLOP/s across the two GPUs. The table gives the mean of two timed updates after one warmup. Layer checkpointing uses additional forward computation during backward.
+
+| Token cap per GPU | Decoder checkpointing | Passes per GPU | Step s | Real inputs/s across both GPUs | Whole-step MFU | Peak allocated GiB per rank |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 65,536 | Off | 11 | 16.35 | 64,022 | **30.73%** | 227.86 / 216.52 |
+| 131,072 | All 24 layers | 5 | 22.94 | 45,648 | **21.91%** | 69.79 / 74.91 |
+
+At the 65,536 cap, two replicas together can process up to 131,072 token slots per forward/backward pass. At the 131,072 cap, rank 1's largest individual pack contained 131,058 slots. In both runs the longest conversation was 32,444 tokens, with attention isolated at each conversation boundary.
 
 ### Matched packed runs
 

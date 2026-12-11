@@ -125,7 +125,9 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes():
     from loom.bench import gpt_oss_expert_precision
     from loom.mxfp4 import PackedExperts
 
-    model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
+    model = build_model(
+        "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8, lora_scope="qv"
+    )
     dense_count = estimate_model_flops(model, [512, 514])
     dense, extra = gpt_oss_expert_precision(model, "eager", pretrained=True)
     assert extra == 0
