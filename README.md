@@ -1,6 +1,6 @@
 # Loom
 
-Loom is a training backend for Miles, intended for use with [Spindle](https://github.com/modal-labs/spindle).
+Loom is a multi-LoRA training backend for [Spindle](https://github.com/modal-labs/spindle).
 
 ## Philosophy
 
