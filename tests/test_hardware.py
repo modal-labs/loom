@@ -1,0 +1,52 @@
+import pytest
+
+from loom.hardware import resolve_peak
+
+
+@pytest.mark.parametrize(
+    ("device", "dense_tflops"),
+    [
+        ("NVIDIA H100 80GB HBM3", 989.5),
+        ("NVIDIA H200", 989.5),
+        ("NVIDIA H200 NVL", 835.5),
+        ("NVIDIA B300 SXM6 AC", 2250),
+        ("NVIDIA GB200", 2500),
+        ("NVIDIA L4", 121),
+    ],
+)
+def test_published_dense_peak_per_gpu(device, dense_tflops):
+    result = resolve_peak(device, "torch.bfloat16")
+    assert result["tflops_per_gpu"] == dense_tflops
+    assert result["peak_dtype"] == "bfloat16" and result["peak_density"] == "dense"
+    assert result["source"] == "NVIDIA" and result["source_url"].startswith("https://")
+    assert result["derivation"]
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [
+        ("NVIDIA H200 MIG 1g.18gb", "bf16"),
+        ("NVIDIA H100", "bf16"),
+        ("Unrecognized accelerator", "float32"),
+    ],
+)
+def test_ambiguous_device_requires_an_explicit_peak(device, dtype):
+    missing = resolve_peak(device, dtype)
+    assert missing["tflops_per_gpu"] is None and missing["derivation"]
+    override = resolve_peak(device, dtype, 100)
+    assert override["source"] == "user" and override["tflops_per_gpu"] == 100
+
+
+@pytest.mark.parametrize("dtype", ["torch.float32", "torch.bfloat16", "mxfp4"])
+def test_b300_mfu_reference_is_dense_bf16_independent_of_precision(dtype):
+    peak = resolve_peak("NVIDIA B300 SXM6 AC", dtype)
+    assert peak["tflops_per_gpu"] == 2250
+    assert peak["peak_dtype"] == "bfloat16"
+    assert peak["dtype"] == dtype.removeprefix("torch.")
+    assert resolve_peak("cpu", dtype)["tflops_per_gpu"] is None
+
+
+@pytest.mark.parametrize("invalid", [0, -1, float("nan"), float("inf")])
+def test_invalid_override_rejected(invalid):
+    with pytest.raises(ValueError, match="finite and positive"):
+        resolve_peak("NVIDIA H200", "bfloat16", invalid)

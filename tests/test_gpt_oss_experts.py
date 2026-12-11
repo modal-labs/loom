@@ -1,0 +1,112 @@
+from copy import deepcopy
+
+import torch
+
+from loom.gpt_oss_experts import grouped_forward
+from loom.hf_models import configure_gpt_oss_training
+from loom.models import build_model
+
+
+def relative_error(actual, expected):
+    actual, expected = actual.detach().float(), expected.detach().float()
+    return {
+        "relative_l2": ((actual - expected).norm() / expected.norm()).item(),
+        "max_abs": (actual - expected).abs().max().item(),
+    }
+
+
+def compare_expert_bank(device, dtype, width):
+    from transformers import GptOssConfig
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+
+    torch.manual_seed(19)
+    config = GptOssConfig(
+        hidden_size=width, intermediate_size=width, num_local_experts=6
+    )
+    with torch.device(device):
+        experts = GptOssExperts(config).to(dtype=dtype)
+    experts.requires_grad_(False)
+    for weight in experts.parameters():
+        weight.normal_(std=width**-0.5)
+    experts.gate_up_proj_bias[:, :4] = torch.tensor(
+        [8, -9, -8, 9], device=device, dtype=dtype
+    )
+    patterns = torch.tensor([[3, 1, 0, 2], [4, 0, 2, 1], [2, 4, 1, 3]], device=device)
+    routes = patterns[torch.arange(37, device=device).clamp(max=20) % 3]
+    x = torch.randn(1, 37, width, device=device, dtype=dtype, requires_grad=True)
+    scores = torch.randn(37, 6, device=device, dtype=dtype, requires_grad=True)
+    grad = torch.randn_like(x)
+    expected = experts(x, routes, scores)
+    wanted = torch.autograd.grad(expected, (x, scores), grad)
+    actual = grouped_forward(experts, x, routes, scores)
+    observed = torch.autograd.grad(actual, (x, scores), grad)
+    return {
+        "expert_rows": torch.bincount(routes.flatten(), minlength=6).tolist(),
+        "output": relative_error(actual, expected),
+        "hidden_gradient": relative_error(observed[0], wanted[0]),
+        "routing_score_gradient": relative_error(observed[1], wanted[1]),
+    }
+
+
+def compare_adapter_model():
+    torch.manual_seed(29)
+    base = build_model("gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=8)
+    with torch.no_grad():
+        for name, p in base.named_parameters():
+            if ".lora_B.weight" in name:
+                p.normal_(std=0.01)
+    grouped = deepcopy(base)
+    configure_gpt_oss_training(
+        grouped, attention="eager", checkpoint_layers=True, experts="grouped"
+    )
+    configure_gpt_oss_training(base, attention="eager", checkpoint_layers=True)
+    assert grouped.state_dict().keys() == base.state_dict().keys()
+    ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
+
+    def evaluate(model):
+        vals = model(ids, head_chunk_size=43)
+        vals.float().mean().backward()
+        return vals, {k: p.grad for k, p in model.named_parameters() if p.requires_grad}
+
+    expected, wanted = evaluate(base)
+    actual, observed = evaluate(grouped)
+    assert observed.keys() == wanted.keys()
+    return {
+        "logprobs": relative_error(actual, expected),
+        "adapter_gradients": {
+            k: relative_error(observed[k], wanted[k]) for k in wanted
+        },
+    }
+
+
+def test_grouped_dispatch_matches_eager_with_empty_and_uneven_experts(monkeypatch):
+    import pytest
+
+    pytest.importorskip("transformers")
+
+    # Test routing and autograd independently of a CUDA-specific grouped kernel.
+    def grouped_mm(x, w, *, offs):
+        chunks = x.tensor_split(offs[:-1].tolist())
+        return torch.cat(
+            [rows @ matrix for rows, matrix in zip(chunks, w, strict=True)]
+        )
+
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", grouped_mm, raising=False)
+    errors = compare_expert_bank("cpu", torch.float32, 64)
+    assert errors["expert_rows"][-1] == 0
+    for k in ("output", "hidden_gradient", "routing_score_gradient"):
+        assert errors[k]["relative_l2"] < 1e-5
+
+
+def test_native_grouped_bf16_cuda():
+    import pytest
+
+    if not torch.cuda.is_available() or not hasattr(torch.nn.functional, "grouped_mm"):
+        pytest.skip("requires CUDA and native torch.nn.functional.grouped_mm")
+    pytest.importorskip("transformers")
+    bank = compare_expert_bank("cuda", torch.bfloat16, 2880)
+    for k in ("output", "hidden_gradient", "routing_score_gradient"):
+        assert bank[k]["relative_l2"] < 0.02
+    model = compare_adapter_model()
+    assert model["logprobs"]["relative_l2"] < 0.005
+    assert max(x["relative_l2"] for x in model["adapter_gradients"].values()) < 0.05
