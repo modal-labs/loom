@@ -130,6 +130,7 @@ def routed_moe(
     projection_stream=None,
     backend="auto",
     persistent_plan=None,
+    scatter_plan=None,
     peer_plan=None,
     local_mlp: Callable | None = None,
     kernel_options=None,
@@ -149,6 +150,45 @@ def routed_moe(
     be frozen InklingPackedWeight objects. All ranks must use matching schedules.
     """
     activation = MoEActivation(activation)
+    if backend == "scatter":
+        if scatter_plan is None or group is None or scatter_plan.group is not group:
+            raise ValueError("prepare a scatter plan for this EP process group")
+        if (
+            any(
+                v is not None
+                for v in (
+                    persistent_plan,
+                    peer_plan,
+                    local_mlp,
+                    gate_up_bias,
+                    down_bias,
+                    lora,
+                    projection_stream,
+                    events,
+                )
+            )
+            or wire_dtype != "bf16"
+            or schedule != "serial"
+            or set(kernel_options or {}) - {"scatter_forward"}
+        ):
+            raise ValueError(
+                "the scatter backend takes bias-free BF16 banks, owns communication "
+                "and accepts the scatter_forward kernel option"
+            )
+        from ..kernels.scatter_moe import scatter_moe
+
+        return scatter_moe(
+            states,
+            expert_ids,
+            scores,
+            gate_up,
+            down,
+            plan=scatter_plan,
+            activation=activation,
+            **(kernel_options or {}),
+        )
+    if scatter_plan is not None:
+        raise ValueError("scatter_plan requires the scatter backend")
     if backend == "persistent":
         from ..kernels.persistent_moe import persistent_moe
 
@@ -202,7 +242,7 @@ def routed_moe(
             "expected expert IDs and route scores of shape [source tokens, top_k]"
         )
     if backend not in ("auto", "torch", "cute"):
-        raise ValueError("backend must be auto, torch, cute or persistent")
+        raise ValueError("backend must be auto, torch, cute, persistent or scatter")
     if local_mlp is None:
         if backend == "auto":
             sm100 = (

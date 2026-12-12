@@ -47,11 +47,13 @@ def layer_bench(args):
     else:
         scores = selected.softmax(dim=1)
     scores.requires_grad_()
+    training_mx = args.train_base and args.storage == "mxfp8"
+    bank_dtype = torch.float32 if training_mx else torch.bfloat16
     banks = [
-        sample((experts, 2 * i, h), h**-0.5, grad=args.train_base),
-        sample((experts, h, i), i**-0.5, grad=args.train_base),
+        sample((experts, 2 * i, h), h**-0.5, bank_dtype, grad=args.train_base),
+        sample((experts, h, i), i**-0.5, bank_dtype, grad=args.train_base),
     ]
-    if args.storage != "bf16":
+    if args.storage != "bf16" and not training_mx:
         from loom.kernels.inkling_quant import InklingPackedWeight
 
         banks = [InklingPackedWeight.quantize(w, args.storage) for w in banks]
@@ -103,7 +105,11 @@ def layer_bench(args):
             max_slots=t * k,
         )
     native_banks = None
-    if any(p.endswith("blockscaled") for p in providers):
+    if training_mx:
+        from loom.kernels.mxfp8_training import MXFP8TrainingWeight
+
+        native_banks = [MXFP8TrainingWeight(master) for master in banks]
+    elif any(p.endswith("blockscaled") for p in providers):
         from loom.kernels.blockscaled_moe import NativeMXFP8Weight, NativeNVFP4Weight
 
         if args.storage == "bf16":
@@ -128,6 +134,12 @@ def layer_bench(args):
         zip(("tile_m", "tile_n", "cluster_m", "cluster_n"), args.tile, strict=True)
     )
 
+    def bf16_from_masters(rows, ends, w13, w2, **options):
+        from loom.kernels.cute_moe import routed_mlp
+
+        # Charge both reference-weight casts to the same forward as native MXFP8.
+        return routed_mlp(rows, ends, w13.to(rows.dtype), w2.to(rows.dtype), **options)
+
     def run(provider, schedule, timings, wire=None):
         for tensor in leaves:
             tensor.grad = None
@@ -144,6 +156,9 @@ def layer_bench(args):
                     "peer_plan": peer_plan if provider.startswith("peer") else None,
                 },
             )
+        local_mlp = native_layer if provider == "native" else None
+        if training_mx and local_mlp is None and not provider.endswith("blockscaled"):
+            local_mlp = bf16_from_masters
         forward = layer(
             x,
             ids,
@@ -156,7 +171,7 @@ def layer_bench(args):
             lora=lora,
             schedule=schedule,
             wire_dtype=args.wire_dtype if wire is None else wire,
-            local_mlp=native_layer if provider == "native" else None,
+            local_mlp=local_mlp,
             kernel_options={
                 **tile,
                 "schedule": "adapter"
@@ -294,7 +309,11 @@ def layer_bench(args):
                 provider=p,
                 schedule=s,
                 math=(
-                    f"{args.storage} forward, mxfp8 dX"
+                    (
+                        "mxfp8 forward, dX and dW"
+                        if training_mx
+                        else f"{args.storage} forward, mxfp8 dX"
+                    )
                     if p.endswith("blockscaled")
                     else "bf16"
                 ),
@@ -330,6 +349,11 @@ def layer_bench(args):
         intermediate=i,
         top_k=k,
         train_base=args.train_base,
+        master_dtype="float32"
+        if training_mx
+        else "bfloat16"
+        if args.train_base
+        else None,
         lora_rank=r,
         storage=args.storage,
         wire_dtype=args.wire_dtype,
@@ -381,10 +405,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--steps", type=int, default=5)
     args = parser.parse_args()
-    if args.train_base and args.storage != "bf16":
-        parser.error(
-            "the distributed full weight gradient comparison requires BF16 banks"
-        )
+    if args.train_base and args.storage == "nvfp4":
+        parser.error("full training requires BF16 or MXFP8 base weights")
     if args.trace_stacks and args.trace_activities == "cuda":
         parser.error("tracebacks require CPU activity")
     if (

@@ -1,4 +1,4 @@
-"""Compare both MXFP8 weight orientations with independent rowwise encoders."""
+"""Check merged expert weights, both GEMM directions and shared LoRA gradients."""
 
 import pytest
 import torch
@@ -27,8 +27,14 @@ def test_rowwise_weight_and_adjoint_match_separate_casts():
         assert torch.equal(scales, rs.view_as(scales).view(torch.uint8))
 
 
-@pytest.mark.parametrize("precision,limit", [("bf16", 0.02), ("mxfp8", 0.13)])
-def test_prepared_shared_factors_across_chunks(precision, limit):
+@pytest.mark.parametrize(
+    "precision,limit,trainable",
+    [
+        ("mxfp8", 0.13, "all"),
+        *(("bf16", 0.02, group) for group in ("all", "states", "gate", "down")),
+    ],
+)
+def test_prepared_shared_factors_across_chunks(precision, limit, trainable):
     pytest.importorskip("quack")
     from loom.kernels.merged_moe import prepare_merged
     from loom.layers.moe import routed_moe
@@ -37,22 +43,29 @@ def test_prepared_shared_factors_across_chunks(precision, limit):
     e, h, i, r = 3, 256, 128, 16
     device = torch.device("cuda", torch.cuda.current_device())
 
-    def factor(shape):
-        return (0.05 * torch.randn(shape, device=device)).requires_grad_()
-
+    shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
     factors = tuple(
-        factor(s) for s in ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
+        (0.05 * torch.randn(shape, device=device)).requires_grad_(
+            trainable in ("all", "gate" if n < 4 else "down")
+        )
+        for n, shape in enumerate(shapes)
     )
     banks = tuple(
         torch.randn(*s, device=device, dtype=torch.bfloat16) * s[-1] ** -0.5
         for s in ((e, 2 * i, h), (e, h, i))
     )
-    x = torch.randn(67, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(
+        67,
+        h,
+        device=device,
+        dtype=torch.bfloat16,
+        requires_grad=trainable in ("all", "states"),
+    )
     dy = torch.randn_like(x)
     # One empty expert, differing per-chunk sizes, and nonzero route gradients.
     ids = torch.randint(0, 2, (x.size(0), 1), device=device)
     scores = torch.rand(x.size(0), 1, device=device, requires_grad=True)
-    leaves = (x, scores, *factors)
+    leaves = tuple(t for t in (x, scores, *factors) if t.requires_grad)
     baseline = routed_moe(x, ids, scores, *banks, lora=factors, backend="torch")
     expected = torch.autograd.grad(baseline, leaves, dy)
     local = prepare_merged(
@@ -68,4 +81,5 @@ def test_prepared_shared_factors_across_chunks(precision, limit):
     actual = torch.autograd.grad(y, leaves, dy)
     for v, ref in zip((y, *actual), (baseline, *expected), strict=True):
         assert (v.float() - ref.float()).norm() <= limit * ref.float().norm()
-    assert actual[3][2].count_nonzero() == 0
+    if trainable == "all":
+        assert actual[3][2].count_nonzero() == 0

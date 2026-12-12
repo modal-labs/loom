@@ -313,7 +313,7 @@ def _device_routes(ids, experts, plan):
         order.numel(), device=ids.device
     )
     # Clamp for address safety in case a device-side capacity assertion fires.
-    addresses = ((keys // experts) << 32) + dest_rows.clamp(
+    addresses = ((keys.long() // experts) << 32) + dest_rows.clamp(
         min=0, max=plan.max_rows - 1
     )
     dest = torch.empty_like(addresses).scatter_(0, order, addresses).view_as(ids)

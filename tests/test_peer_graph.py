@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 
 
-def _worker(rank, store):
+def _worker(rank, store, provider):
     from loom.kernels.nvlink_moe import prepare_peer_plan
     from loom.layers import routed_moe
 
@@ -28,25 +28,43 @@ def _worker(rank, store):
         with torch.cuda.stream(stream):
             x, w, d = value((t, h)), value((e, 2 * i, h)), value((e, h, i))
             dy = torch.randn_like(x)
-            ids = torch.rand(t, 2 * e, device=dev).topk(k).indices
+            ids = torch.rand(t, 2 * e, device=dev).topk(k).indices.int()
             scores = torch.rand(t, k, device=dev, requires_grad=True)
             args = x, ids, scores, w, d
             leaves = x, scores, w, d
-            plan = prepare_peer_plan(
-                dist.group.WORLD,
-                dev,
-                max_rows=2 * t * k,
-                max_slots=t * k,
-                max_width=h,
-                graphable=True,
-            )
+            if provider == "peer":
+                plan = prepare_peer_plan(
+                    dist.group.WORLD,
+                    dev,
+                    max_rows=2 * t * k,
+                    max_slots=t * k,
+                    max_width=h,
+                    graphable=True,
+                )
+                options = {"backend": "cute", "peer_plan": plan}
+            else:
+                from loom.kernels.scatter_moe import prepare_scatter_moe
+
+                plan = prepare_scatter_moe(
+                    dist.group.WORLD,
+                    dev,
+                    tokens=t,
+                    topk=k,
+                    hidden=h,
+                    experts_per_rank=e,
+                    capacity=2 * t * k,
+                )
+                options = {
+                    "backend": "scatter",
+                    "scatter_plan": plan,
+                    "kernel_options": {"scatter_forward": provider == "scatter"},
+                }
 
             def run(peer):
                 y = routed_moe(
                     *args,
                     group=dist.group.WORLD,
-                    backend="cute" if peer else "torch",
-                    peer_plan=plan if peer else None,
+                    **(options if peer else {"backend": "torch"}),
                 )
                 return (y, *torch.autograd.grad(y, leaves, dy))
 
@@ -69,6 +87,28 @@ def _worker(rank, store):
                 check(replayed, run(False))
             stream.synchronize()
             graph.reset()
+            if provider != "peer":
+
+                def two_passes(opt):
+                    # A second forward may reuse the FABRIC slots before the
+                    # first backward reads its scores' saved expert outputs.
+                    y1 = routed_moe(*args, group=dist.group.WORLD, **opt)
+                    y2 = routed_moe(
+                        x,
+                        (ids + e) % (2 * e),
+                        scores,
+                        w,
+                        d,
+                        group=dist.group.WORLD,
+                        **opt,
+                    )
+                    return torch.autograd.grad((y1, y2), leaves, (dy, -dy))
+
+                check(two_passes(options), two_passes({"backend": "torch"}))
+                plan.close()
+                plan.close()
+                with pytest.raises(RuntimeError, match="plan is closed"):
+                    run(True)
     except Exception:
         # Let spawn tear down the peer if an ongoing capture failed. NCCL
         # communicator destruction can block on work in the invalid graph.
@@ -83,6 +123,9 @@ def _worker(rank, store):
     or torch.cuda.get_device_capability()[0] != 10,
     reason="requires two peer-addressable Blackwell GPUs",
 )
-def test_dynamic_peer_routes_cuda_graph(tmp_path):
+@pytest.mark.parametrize("provider", ["peer", "scatter", "scatter_dx"])
+def test_dynamic_peer_routes_cuda_graph(tmp_path, provider):
     pytest.importorskip("quack")
-    torch.multiprocessing.spawn(_worker, args=(str(tmp_path / "store"),), nprocs=2)
+    torch.multiprocessing.spawn(
+        _worker, args=(str(tmp_path / "store"), provider), nprocs=2
+    )
