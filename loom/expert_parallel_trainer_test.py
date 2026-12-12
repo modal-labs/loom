@@ -7,8 +7,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-import torch.multiprocessing as mp
 
+from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
 from loom.models import build_model
 from loom.parallelism import Parallelism
@@ -169,4 +169,4 @@ def _train_resume(rank: int, root: str, world: int) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize("world", [2, 4], ids=["one-replica", "two-replicas"])
 def test_gpt_oss_cp2_ep2_matches_serial_and_resumes(tmp_path: Path, world: int) -> None:
-    mp.spawn(_train_resume, args=(str(tmp_path), world), nprocs=world)
+    run_cpu_workers(_train_resume, str(tmp_path), world, nprocs=world)

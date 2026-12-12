@@ -6,6 +6,7 @@ import torch
 from torch import distributed as dist
 from torch.nn import functional as F
 
+from loom._testing import run_cpu_workers
 from loom.layers.moe import reduce_shared_lora_grads, routed_moe
 
 
@@ -124,4 +125,4 @@ def _worker(rank: int, path: str) -> None:
 
 
 def test_two_rank_routes_match_unsharded_forward_and_grads(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(_worker, args=(str(tmp_path / "store"),), nprocs=2)
+    run_cpu_workers(_worker, str(tmp_path / "store"))

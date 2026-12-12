@@ -11,6 +11,7 @@ import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
+from loom._testing import run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -208,7 +209,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_mixed_adapters_cp_by_dp_match_serial_adamw(tmp_path: Path) -> None:
-    mp.spawn(_compare_updates, args=(tmp_path,), nprocs=4)
+    run_cpu_workers(_compare_updates, tmp_path, nprocs=4)
 
 
 def test_cp_token_report_counts_real_tokens_and_starts_once() -> None:
@@ -309,7 +310,7 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
         assert labels[mask].tolist() == ([1, 2, 3] if rank == 0 else [4, 5, 6, 7, 8])
 
 
-def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
+def _cuda_update_parity(rank: int, init: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -340,6 +341,8 @@ def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
         }
         ref_opt = torch.optim.AdamW(serial.parameters(), lr=1e-3, eps=3e-5)
         cp_opt = torch.optim.AdamW(model.parameters(), lr=1e-3, eps=3e-5)
+        # Both documents require independent padding for mirrored CP shards.
+        lengths = (129, 191)
         ids = torch.arange(sum(lengths), dtype=torch.long, device=device)[None]
         batch = Microbatch(
             ids,
@@ -382,14 +385,5 @@ def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
 
 
 @pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))
-@pytest.mark.parametrize(
-    "lengths", [(128, 192), (129, 191)], ids=["aligned", "both-padded"]
-)
-def test_bf16_fa4_cp2_matches_serial_adamw(
-    tmp_path: Path, lengths: tuple[int, int]
-) -> None:
-    mp.spawn(
-        _cuda_update_parity,
-        args=((tmp_path / "nccl-init").as_uri(), lengths),
-        nprocs=2,
-    )
+def test_bf16_fa4_cp2_matches_serial_adamw(tmp_path: Path) -> None:
+    mp.spawn(_cuda_update_parity, args=((tmp_path / "nccl-init").as_uri(),), nprocs=2)

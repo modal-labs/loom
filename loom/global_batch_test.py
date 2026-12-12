@@ -1,18 +1,40 @@
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
-import subprocess
+import runpy
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import pytest
+from torch.distributed import TCPStore
 
+from loom._testing import run_cpu_workers
 from loom.flops import estimate_model_flops
 from loom.models import build_model
 from loom.parallelism import Parallelism
+
+
+def _bench_worker(rank: int, port: int, args: list[str]) -> None:
+    # Use the parent's store for env://, as torchrun does.
+    os.environ.update(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(port),
+        RANK=str(rank),
+        LOCAL_RANK=str(rank),
+        WORLD_SIZE="2",
+        LOCAL_WORLD_SIZE="2",
+        TORCHELASTIC_USE_AGENT_STORE="True",
+    )
+    sys.argv = ["loom.bench", *args]
+    faulthandler.dump_traceback_later(90, exit=True)
+    try:
+        runpy.run_module("loom.bench", run_name="__main__", alter_sys=True)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.parametrize("fsdp", [1, 2])
@@ -24,15 +46,11 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
     offsets = np.cumsum([0, 7, 7, 7, 7, 2, 7, 7, 6, 4, 3, 6], dtype=np.int64)
     np.savez(path, tokens=np.arange(offsets[-1], dtype=np.int32), offsets=offsets)
     output = tmp_path / "report.json"
-    subprocess.run(
+    store = TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    run_cpu_workers(
+        _bench_worker,
+        store.port,
         [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            "--nproc-per-node=2",
-            "--module",
-            "loom.bench",
             "--device",
             "cpu",
             "--fsdp",
@@ -58,11 +76,6 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
             "--output",
             str(output),
         ],
-        check=True,
-        env={**os.environ, "OMP_NUM_THREADS": "1"},
-        capture_output=True,
-        text=True,
-        timeout=90,
     )
     report = json.loads(output.read_text())
     assert report["global_batch_tokens"] == 60

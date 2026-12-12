@@ -5,11 +5,11 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
+from loom._testing import run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -201,7 +201,7 @@ def _distributed_adapter_update(rank: int, store: str) -> None:
 
 
 def test_adapter_gradients_accumulate_across_disjoint_ddp_ranks(tmp_path: Path) -> None:
-    mp.spawn(_distributed_adapter_update, args=(str(tmp_path / "store"),), nprocs=2)
+    run_cpu_workers(_distributed_adapter_update, str(tmp_path / "store"))
 
 
 def _run_distributed_update(rank: int, rendezvous: str) -> None:
@@ -231,9 +231,7 @@ def _run_distributed_update(rank: int, rendezvous: str) -> None:
 
 
 def test_two_rank_accumulation_with_empty_local_targets(tmp_path: Path) -> None:
-    mp.spawn(
-        _run_distributed_update, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
-    )
+    run_cpu_workers(_run_distributed_update, (tmp_path / "rendezvous").as_uri())
 
 
 def test_actor_callbacks_control_objective_and_update() -> None:

@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
+from loom._testing import run_cpu_workers
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
 from loom.models import build_model
@@ -179,7 +179,7 @@ def _worker(rank: int, rendezvous: str) -> None:
 
 
 def test_ddp_aligned_calls_match_independent_document_adamw(tmp_path: Path) -> None:
-    mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+    run_cpu_workers(_worker, (tmp_path / "gloo").as_uri())
 
 
 def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
+from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.models import build_model
 from loom.parallelism import Parallelism
@@ -174,11 +175,7 @@ def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
 
 
 def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(
-        _rounding_resume,
-        args=(str(tmp_path / "store"), str(tmp_path / "ckpt")),
-        nprocs=2,
-    )
+    run_cpu_workers(_rounding_resume, str(tmp_path / "store"), str(tmp_path / "ckpt"))
 
 
 def _fsdp_resume(rank: int, root: Path) -> None:
@@ -232,4 +229,4 @@ def _fsdp_resume(rank: int, root: Path) -> None:
 
 
 def test_dcp_reshards_between_fsdp_and_plain_models(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(_fsdp_resume, args=(tmp_path,), nprocs=2)
+    run_cpu_workers(_fsdp_resume, tmp_path)

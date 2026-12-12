@@ -16,9 +16,9 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard
-from torch.multiprocessing import start_processes
 
 from loom import BlockScaledTensor, DType
+from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, prepare_block_scaled_fsdp
 from loom.train import training_optimizer
 
@@ -149,4 +149,4 @@ def _worker(rank: int, root: Path) -> None:
 
 
 def test_ddp_sync_fsdp_gather_and_checkpoint_reshard(tmp_path: Path) -> None:
-    start_processes(_worker, (tmp_path,), nprocs=2, start_method="spawn")
+    run_cpu_workers(_worker, tmp_path)

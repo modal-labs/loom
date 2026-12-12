@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
+from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.cp_attention import context_parallel_attention
 
@@ -172,6 +173,55 @@ def _check_case(
             torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-11)
 
 
+def _check_cpu_layouts(rank: int) -> None:
+    device = torch.device("cpu")
+    for strategy in ("ulysses", "all-gather"):
+        # Rank 0 must contribute its upstream gradient to remote KV owners
+        # even when every local projection is frozen. MQA has one KV head.
+        _check_case(
+            rank,
+            device,
+            (32, 32),
+            (64,),
+            (3, 1),
+            strategy=strategy,
+            batch=2,
+            mixed_requires_grad=True,
+        )
+        _check_case(
+            rank,
+            device,
+            (47, 42),
+            (26, 63),
+            (4, 1),
+            strategy=strategy,
+            sink_mode="trainable",
+            deterministic=True,
+        )
+    # Each rank owns two mirrored pieces of every physical document.
+    _check_case(
+        rank,
+        device,
+        (80, 80),
+        (32, 60, 68),
+        (8, 2),
+        strategy="all-gather",
+        sequence_layout="zigzag",
+        window=47,
+        sink_mode="trainable",
+    )
+    _check_case(
+        rank,
+        device,
+        (64, 64),
+        (128,),
+        (3, 1),
+        strategy="all-gather",
+        sequence_layout="zigzag",
+        batch=2,
+    )
+
+
 def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
     torch.set_num_threads(1)
     if cuda:
@@ -197,54 +247,13 @@ def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
                 window=53,
                 sink_mode="trainable",
             )
-            # Rank 0 must contribute its upstream gradient to remote KV owners
-            # even when every local projection is frozen. MQA has one KV head.
-            _check_case(
-                rank,
-                device,
-                (32, 32),
-                (64,),
-                (3, 1),
-                strategy=strategy,
-                batch=2,
-                mixed_requires_grad=True,
-            )
-            _check_case(
-                rank,
-                device,
-                (47, 42),
-                (26, 63),
-                (4, 1),
-                strategy=strategy,
-                sink_mode="trainable",
-                deterministic=True,
-            )
-        # Each rank owns two mirrored pieces of every physical document.
-        _check_case(
-            rank,
-            device,
-            (80, 80),
-            (32, 60, 68),
-            (8, 2),
-            strategy="all-gather",
-            sequence_layout="zigzag",
-            window=47,
-            sink_mode="trainable",
-        )
-        _check_case(
-            rank,
-            device,
-            (64, 64),
-            (128,),
-            (3, 1),
-            strategy="all-gather",
-            sequence_layout="zigzag",
-            batch=2,
-        )
-        # Mix partial tiles with enough independent sequences to pack full
-        # query groups on Blackwell. Exercise two different GQA ratios.
-        docs = (4,) * 40 + (32, 60, 524)
-        for window, heads in ((None, (16, 2)), (128, (16, 4))):
+        # Gloo covers additional layouts without compiling more FA4 variants.
+        if not cuda:
+            _check_cpu_layouts(rank)
+        # Only FA4 needs enough tiles to trigger packing full query groups.
+        # Keep the same GQA ratios, mirrored shards and window crossing on CPU.
+        docs = (4,) * 40 + (32, 60, 524) if cuda else (4, 12, 68)
+        for window, heads in ((None, (16, 2)), (128 if cuda else 16, (16, 4))):
             _check_case(
                 rank,
                 device,
@@ -263,7 +272,7 @@ def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
 
 
 def test_context_parallel_attention_gloo(tmp_path: Path) -> None:
-    mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(), False), nprocs=2)
+    run_cpu_workers(_worker, (tmp_path / "gloo").as_uri(), False)
 
 
 @pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))

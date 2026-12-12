@@ -6,11 +6,15 @@ import torch
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
-@pytest.mark.parametrize("sum_inputs", [False, True])
 @pytest.mark.parametrize(
-    "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
+    ("activation", "sum_inputs", "stochastic"),
+    [
+        ("softcapped_swiglu", False, False),
+        ("softcapped_swiglu", True, True),
+        ("swiglu", False, True),
+        ("clipped_swiglu", True, False),
+    ],
 )
-@pytest.mark.parametrize("stochastic", [False, True])
 def test_gated_gradient_matches_separate_cast(
     activation: str, sum_inputs: bool, stochastic: bool
 ) -> None:

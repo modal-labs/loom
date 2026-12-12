@@ -1,6 +1,5 @@
 import json
 import math
-import subprocess
 import sys
 from pathlib import Path
 
@@ -73,26 +72,28 @@ def test_cli_rejects_malformed_policy_file(
     assert rejected.value.code == 2 and "--numerics:" in capsys.readouterr().err
 
 
-def test_cli_policy_report_can_rebuild_trainable_model(tmp_path: Path) -> None:
+def test_cli_policy_report_can_rebuild_trainable_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loom import bench
+
     config = tmp_path / "numerics.json"
     config.write_text(
         json.dumps({"*.q_proj.lora_A.weight": {"forward": "bf16", "backward": "bf16"}})
     )
-    output = subprocess.run(
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            "-m",
             "loom.bench",
             *"--model tiny-dense --device cpu --dtype fp32 --lora-rank 3".split(),
             *"--microbatches 1 --seq-len 5 --warmup 0 --steps 1".split(),
             "--numerics",
             str(config),
         ],
-        capture_output=True,
-        text=True,
-        check=True,
     )
-    report = json.loads(output.stdout)
+    bench.main()
+    report = json.loads(capsys.readouterr().out)
     step = report["steps"][0]
     assert (
         step["target_tokens"] == 4

@@ -10,9 +10,9 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-import torch.multiprocessing as mp
 from torch.distributed.tensor import DTensor
 
+from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.models import build_model
 from loom.models.gpt_oss.packed_test import make_packed
@@ -70,11 +70,11 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
     """Restore packed components from E-FSDP into the corresponding EP owner."""
 
     def model() -> torch.nn.Module:
-        net = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        # The training case above already round-trips expert AdamW moments.
+        # Keep just Q/V adapters here to exercise the frozen packed weights.
+        net = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="qv")
         for layer in net.backbone.layers:
-            bank = make_packed(net.backbone.config)
-            bank.expert_lora = layer.mlp.experts.expert_lora
-            layer.mlp.experts = bank
+            layer.mlp.experts = make_packed(net.backbone.config)
         return net
 
     def state(net: torch.nn.Module, layout: Parallelism) -> TrainingState:
@@ -180,4 +180,4 @@ def _compare(rank: int, root: Path) -> None:
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_fsdp_cp_ep_matches_serial_adamw(tmp_path: Path) -> None:
-    mp.spawn(_compare, args=(tmp_path,), nprocs=4)
+    run_cpu_workers(_compare, tmp_path, nprocs=4)

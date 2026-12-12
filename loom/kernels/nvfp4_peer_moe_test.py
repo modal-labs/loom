@@ -11,18 +11,18 @@ from torch import Tensor
 
 from loom.numerics import DType
 
-GateUpBackend = Literal["peer", "staged", "dist-moe"]
+GateUpBackend = Literal["peer", "staged"]
 FP4 = Literal["mxfp4", "nvfp4"]
 
 pytestmark = pytest.mark.gpu(count=2, sm=(100, 103))
 
 
-def _worker(
-    rank: int,
-    store: str,
-    backend: GateUpBackend,
-    align_experts: bool,
-    fuse_gate_grad_cast: bool,
+def _check_peer(
+    dev: torch.device,
+    *,
+    backend: GateUpBackend = "staged",
+    align_experts: bool = False,
+    fuse_gate_grad_cast: bool = False,
     mixed: bool = False,
     biased: FP4 | None = None,
 ) -> None:
@@ -32,11 +32,7 @@ def _worker(
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers import moe_fn
 
-    torch.cuda.set_device(rank)
-    dev = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
-    )
+    rank = dist.get_rank()
     group = dist.group.WORLD
     t, k, e, h, i = 131, 2, 3, 256, 128
     r = 5 if biased else 16
@@ -58,10 +54,6 @@ def _worker(
             plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
         plan.gate_up_backend = backend
         plan.fuse_gate_grad_cast = fuse_gate_grad_cast
-        if backend != "peer":
-            plan.scatter_dx = True
-            plan.gather_dy = True
-            plan.fuse_activation_cast = True
         torch.manual_seed(4801 + rank)
 
         def packed_weight(n: int, width: int) -> InklingPackedWeight:
@@ -117,26 +109,6 @@ def _worker(
             (row >= (t + rank) // 2).to(row.dtype),
             (row >= t // 3).to(row.dtype) if rank == 0 else torch.ones_like(row),
         )
-
-        if backend == "dist-moe" and align_experts:
-            from loom.kernels.dist_nvfp4_dispatch import gather_gate_up_dist
-            from loom.kernels.nvfp4_peer_gather import publish_nvfp4_rows
-            from loom.kernels.nvlink_moe import _device_routes
-
-            source, _, ends = _device_routes(
-                routes[0], e, plan.route, row_alignment=128
-            )
-            cu = torch.nn.functional.pad(ends, (1, 0))
-            assert not (cu % 128).any()
-            with torch.no_grad():
-                publish_nvfp4_rows(xs[0], plan.route, dist_layout=True)
-                plan.route.synchronize()
-                pre = gather_gate_up_dist(
-                    xs[0], source, cu, gu, plan.route, k, assume_aligned=True
-                )
-                assert (source < 0).any()
-                assert (pre[source < 0] == 0).all()
-                plan.route.synchronize()
 
         # Exercise a frozen pass and an odd rank in the same padded workspace.
         adapters = (None if biased else factors, factors)
@@ -287,49 +259,24 @@ def _worker(
                 compare(run(True), first)
     finally:
         plan.close()
+
+
+def _worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    try:
+        # Reuse the same ranks and compiled kernels, with fresh buffers per case.
+        _check_peer(dev, backend="peer")
+        _check_peer(dev, fuse_gate_grad_cast=True)
+        _check_peer(dev, biased="mxfp4")
+        _check_peer(dev, biased="nvfp4")
+        _check_peer(dev, mixed=True, align_experts=True, fuse_gate_grad_cast=True)
+    finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(
-    ("backend", "align_experts", "fuse_gate_grad_cast"),
-    [
-        ("peer", False, False),
-        ("staged", False, False),
-        ("staged", False, True),
-        ("dist-moe", False, False),
-        ("dist-moe", True, False),
-    ],
-)
-def test_nvfp4_peer_reuse_matches_native_all_to_all(
-    peer_store: str,
-    backend: GateUpBackend,
-    align_experts: bool,
-    fuse_gate_grad_cast: bool,
-) -> None:
-    if backend == "dist-moe":
-        pytest.importorskip("dist_moe")
-    torch.multiprocessing.spawn(
-        _worker,
-        args=(peer_store, backend, align_experts, fuse_gate_grad_cast),
-        nprocs=2,
-    )
-
-
-@pytest.mark.parametrize("precision", ["mxfp4", "nvfp4"])
-def test_biased_peer_with_unequal_inputs(peer_store: str, precision: FP4) -> None:
-    torch.multiprocessing.spawn(
-        _worker,
-        args=(peer_store, "staged", False, False, False, precision),
-        nprocs=2,
-    )
-
-
-@pytest.mark.parametrize("align_experts", [False, True])
-def test_mixed_adapter_slots_match_independent_lora(
-    peer_store: str, align_experts: bool
-) -> None:
-    torch.multiprocessing.spawn(
-        _worker,
-        args=(peer_store, "staged", align_experts, True, True),
-        nprocs=2,
-    )
+def test_fp4_peer_reuse_matches_native_all_to_all(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)

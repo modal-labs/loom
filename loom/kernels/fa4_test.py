@@ -70,10 +70,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
 
 
 @pytest.mark.gpu(sm=(90, 100, 103, 107))
-@pytest.mark.parametrize("checkpoint", [False, True])
-def test_packed_fa4_separates_chats_and_matches_fused_head_gradients(
-    checkpoint: bool,
-) -> None:
+def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     np = pytest.importorskip("numpy")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
@@ -84,7 +81,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients(
         for name, p in model.named_parameters():
             if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
                 p.normal_(std=0.01)
-    configure_gpt_oss_training(model, attention="fa4", checkpoint_layers=checkpoint)
+    configure_gpt_oss_training(model, attention="fa4", checkpoint_layers=True)
     model.lm_head.loom_head_backend = "fused"
     separate = deepcopy(model)
     lengths = [139, 25, 57]

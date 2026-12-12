@@ -1,18 +1,25 @@
 """B300 packed-expert LoRA backward against ordinary per-expert PyTorch autograd."""
 
+from __future__ import annotations
+
 from copy import deepcopy
 
 import pytest
 import torch
 
 
-def compare_fused_expert_lora(rank: int) -> dict[str, object]:
-    from loom.kernels.mxfp4_moe import fused_forward
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(("rank", "tiles"), [(8, False), (5, True)])
+def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
+    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
     from loom.models.gpt_oss.experts import attach_expert_lora
 
     from .expert_lora_test import reference_forward
     from .packed_test import make_packed, tiny_config
 
+    if not tiles and not hasattr(torch.nn.functional, "grouped_mm"):
+        pytest.skip("the native grouped GEMM path requires Torch grouped_mm")
+    packed_forward = tile_fused_forward if tiles else fused_forward
     torch.manual_seed(842)
     config = tiny_config()
     config.hidden_size, config.intermediate_size = 128, 96
@@ -37,7 +44,7 @@ def compare_fused_expert_lora(rank: int) -> dict[str, object]:
     )
     upstream[:, ::11, :] = 0
     runs = []
-    for model, forward in ((reference, reference_forward), (bank, fused_forward)):
+    for model, forward in ((reference, reference_forward), (bank, packed_forward)):
         x = states.detach().clone().requires_grad_()
         w = gates.detach().clone().requires_grad_()
         y = forward(model, x, indices, w)
@@ -74,23 +81,7 @@ def compare_fused_expert_lora(rank: int) -> dict[str, object]:
         assert (w.grad.masked_select(gates == 0) == 0).all()
         runs.append(values)
     expected, actual = runs
-    errors = {}
     for name in expected:
         a, b = expected[name].float(), actual[name].float()
-        errors[name] = ((b - a).norm() / a.norm()).item()
-        assert errors[name] < 0.03, (name, errors[name])
-    return {
-        "rank": rank,
-        "rows": rows,
-        "grouped_adapter_projections": grouped_nodes,
-        "routing_counts": indices.flatten().bincount(minlength=4).tolist(),
-        "relative_l2_errors": errors,
-    }
-
-
-@pytest.mark.gpu(sm_min=90)
-@pytest.mark.parametrize("rank", [8, 5])
-def test_packed_fused_expert_lora_backward(rank: int) -> None:
-    if not hasattr(torch.nn.functional, "grouped_mm"):
-        pytest.skip("the native grouped GEMM path requires Torch grouped_mm")
-    compare_fused_expert_lora(rank)
+        error = (b - a).norm() / a.norm()
+        assert error < 0.03, (name, error.item())

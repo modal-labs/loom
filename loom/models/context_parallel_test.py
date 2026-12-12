@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
+from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.models import build_model
 from loom.parallelism import ContextShard
@@ -99,7 +99,7 @@ def _compare_packed_models(rank: int, rendezvous: str) -> None:
 def test_packed_cp_models_match_independent_documents_and_adapter_gradients(
     tmp_path: Path,
 ) -> None:
-    mp.spawn(_compare_packed_models, args=((tmp_path / "init").as_uri(),), nprocs=2)
+    run_cpu_workers(_compare_packed_models, (tmp_path / "init").as_uri())
 
 
 @pytest.mark.parametrize("name", ["tiny-moe", "gpt-oss-tiny", "deepseek-v3-tiny"])

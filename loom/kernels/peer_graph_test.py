@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 
-def _worker(rank: int, store: str, provider: str) -> None:
+def _worker(rank: int, store: str) -> None:
     from loom.kernels.nvlink_moe import prepare_peer_plan
     from loom.layers import routed_moe
 
@@ -18,7 +18,8 @@ def _worker(rank: int, store: str, provider: str) -> None:
     dist.init_process_group(
         "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
     )
-    try:
+    # Reuse the CUDA contexts and compiled kernels across graph captures.
+    for provider in ("peer", "mxfp8", "scatter", "scatter_dx"):
         e, h, i, t, k = 4, 256, 128, 257, 2
         torch.manual_seed(654 + rank)
 
@@ -100,7 +101,7 @@ def _worker(rank: int, store: str, provider: str) -> None:
                     error = (a.float() - b.float()).norm() / b.float().norm().clamp_min(
                         1.0e-12
                     )
-                    assert error < 0.02, error.item()
+                    assert error < 0.02, (provider, error.item())
 
             for _ in range(2):
                 check(run(True), run(False))
@@ -140,16 +141,12 @@ def _worker(rank: int, store: str, provider: str) -> None:
                 plan.close()
                 with pytest.raises(RuntimeError, match="plan is closed"):
                     run(True)
-    except Exception:
-        # Let spawn tear down the peer if an ongoing capture failed. NCCL
-        # communicator destruction can block on work in the invalid graph.
-        raise
-    else:
-        dist.destroy_process_group()
+    # On capture failure, let spawn tear down the peer. Destroying NCCL
+    # communicators can block on work in an invalid graph.
+    dist.destroy_process_group()
 
 
 @pytest.mark.gpu(count=2, sm=(100, 103))
-@pytest.mark.parametrize("provider", ["peer", "mxfp8", "scatter", "scatter_dx"])
-def test_dynamic_peer_routes_cuda_graph(peer_store: str, provider: str) -> None:
+def test_dynamic_peer_routes_cuda_graph(peer_store: str) -> None:
     pytest.importorskip("quack")
-    torch.multiprocessing.spawn(_worker, args=(peer_store, provider), nprocs=2)
+    torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)

@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from loom._testing import run_cpu_workers
 from loom.layers import MoEActivation, routed_moe
 from loom.layers.moe import reduce_shared_lora_grads
 
@@ -196,9 +197,7 @@ def _mixed_worker(rank: int, store: str) -> None:
 
 
 def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(
-        _mixed_worker, args=(str(tmp_path / "mixed"),), nprocs=2
-    )
+    run_cpu_workers(_mixed_worker, str(tmp_path / "mixed"))
 
 
 @pytest.mark.gpu(sm=(100, 103))

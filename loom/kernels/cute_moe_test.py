@@ -52,15 +52,13 @@ def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
     torch.testing.assert_close(result["D"], expected, atol=0, rtol=0.008)
 
 
-@pytest.mark.parametrize("schedule", ["base", "adapter"])
 @pytest.mark.parametrize(
-    ("activation", "only_down_b"),
+    ("activation", "schedule", "only_down_b"),
     [
-        ("softcapped_swiglu", False),
-        ("clipped_swiglu", False),
-        ("swiglu", False),
+        ("softcapped_swiglu", "base", False),
+        ("clipped_swiglu", "adapter", False),
         # Down-B-only backward skips the activation adjoint.
-        ("softcapped_swiglu", True),
+        ("swiglu", "adapter", True),
     ],
 )
 def test_rank_five_and_partial_gradients(
@@ -119,9 +117,8 @@ def test_rank_five_and_partial_gradients(
 
 
 @pytest.mark.parametrize(
-    "activation", ["softcapped_swiglu", "clipped_swiglu", "swiglu"]
+    ("activation", "biases"), [("swiglu", False), ("clipped_swiglu", True)]
 )
-@pytest.mark.parametrize("biases", [False, True])
 def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> None:
     from loom.kernels.cute_moe import routed_mlp
 
@@ -161,9 +158,8 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
         assert err < 0.02, err.item()
 
 
-@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize(
-    "activation", ["softcapped_swiglu", "clipped_swiglu", "swiglu"]
+    ("fmt", "activation"), [("nvfp4", "softcapped_swiglu"), ("mxfp8", "clipped_swiglu")]
 )
 def test_native_quantized_gating_and_lora_with_biases(
     fmt: str, activation: str

@@ -11,6 +11,22 @@ import pytest
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 
+def pytest_make_collect_report(collector: pytest.Collector) -> None:
+    # Overlap the fork server's imports with collection of the full suite.
+    # Start under pytest's output capture so child processes inherit it too.
+    config = collector.config
+    if (
+        isinstance(collector, pytest.Module)
+        and config.args_source == pytest.Config.ArgsSource.TESTPATHS
+        and not config.option.collectonly
+        and not config.option.keyword
+        and config.option.markexpr in ("", "not gpu")
+    ):
+        from loom._testing import preload_cpu_workers
+
+        preload_cpu_workers()
+
+
 def _require_gpu(
     *, count: int = 1, sm: tuple[int, ...] | None = None, sm_min: int = 0
 ) -> None:

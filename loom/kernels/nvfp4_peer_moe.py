@@ -51,7 +51,7 @@ class NativePeerPlan:
     stochastic_rounding: bool = True
     cache_tiles: bool | None = None
     use_tma_gather: bool = False
-    gate_up_backend: Literal["peer", "staged", "dist-moe"] = "staged"
+    gate_up_backend: Literal["peer", "staged"] = "staged"
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
     scatter_dx: bool = True
     gather_dy: bool = True
@@ -199,12 +199,7 @@ def _dispatch_gate_up(
     if isinstance(bank, NativeMXFP4Weight):
         publish_mxfp4_rows(x.contiguous(), route)
     else:
-        publish_nvfp4_rows(
-            x.contiguous(),
-            route,
-            peer_slots=peer_slots,
-            dist_layout=plan.gate_up_backend == "dist-moe",
-        )
+        publish_nvfp4_rows(x.contiguous(), route, peer_slots=peer_slots)
     main = torch.cuda.current_stream(x.device)
     main.wait_stream(plan.projection_stream)
     low.record_stream(main)
@@ -229,12 +224,6 @@ def _dispatch_gate_up(
             gather_stream=plan.projection_stream,
             chunk_rows=plan.gate_chunk_rows,
         )
-    elif plan.gate_up_backend == "dist-moe":
-        from .dist_nvfp4_dispatch import gather_gate_up_dist
-
-        pre = gather_gate_up_dist(
-            x, source, cu, bank, route, plan.topk, assume_aligned=plan.align_experts
-        )
     else:
         pre = gather_gate_up(
             source,
@@ -245,16 +234,16 @@ def _dispatch_gate_up(
             cache_tiles=plan.cache_tiles,
             peer_slots=peer_slots,
         )
-    if plan.gate_up_backend != "staged" and low.size(1):
-        tile = min(2048, triton.next_power_of_2(low.size(1)))
-        _pull[(source.numel(), triton.cdiv(low.size(1), tile))](
-            route.pointers + offset * x.element_size(),
-            source,
-            local_low,
-            low.size(1),
-            plan.topk,
-            tile,
-        )
+        if low.size(1):
+            tile = min(2048, triton.next_power_of_2(low.size(1)))
+            _pull[(source.numel(), triton.cdiv(low.size(1), tile))](
+                route.pointers + offset * x.element_size(),
+                source,
+                local_low,
+                low.size(1),
+                plan.topk,
+                tile,
+            )
     if events is not None:
         events["gate_up_end"] = torch.cuda.Event(enable_timing=True)
         events["gate_up_end"].record()
@@ -667,6 +656,8 @@ def fp4_peer_moe(
     """Run one routed layer. All ranks participate in each forward and backward."""
     if plan.slots.owner is None:
         raise RuntimeError("the native FP4 peer plan has been closed")
+    if plan.gate_up_backend not in ("peer", "staged"):
+        raise ValueError("gate_up_backend must be 'peer' or 'staged'")
     if plan.use_tma_gather and plan.gate_up_backend != "peer":
         raise ValueError("TMA gather4 requires gate_up_backend='peer'")
     recompute = plan.save_preactivation is not None

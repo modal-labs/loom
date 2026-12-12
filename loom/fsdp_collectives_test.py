@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 from torch import Tensor, nn
 from torch.distributed.tensor import Shard
 
+from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
 from loom.kernels.rounding_rng import SeedGenerator
@@ -139,4 +140,7 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
     ],
 )
 def test_mixed_mxfp8_wire_format(tmp_path: Path, backend: str) -> None:
-    mp.spawn(_wire_oracle, args=(tmp_path, backend), nprocs=2)
+    if backend == "nccl":
+        mp.spawn(_wire_oracle, args=(tmp_path, backend), nprocs=2)
+    else:
+        run_cpu_workers(_wire_oracle, tmp_path, backend)

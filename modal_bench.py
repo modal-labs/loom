@@ -27,7 +27,15 @@ base_image = (
     .pip_install_from_pyproject(str(Path(__file__).with_name("pyproject.toml")))
 )
 image = base_image.add_local_python_source(
-    "loom", ignore=["**", "!**/*.py", "**/*_test.py", "**/.*", "**/__pycache__"]
+    "loom",
+    ignore=[
+        "**",
+        "!**/*.py",
+        "**/*_test.py",
+        "**/_testing.py",
+        "**/.*",
+        "**/__pycache__",
+    ],
 )
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)

@@ -22,7 +22,7 @@ LOOM_GPU=GB200:2 uv run modal run -m modal_train::main --num-gpus 2 \
 ```
 
 - `--batch-tokens` caps the optimizer update across all `num_gpus / cp` data ranks at 1,048,576 tokens by default. Loom stops before the next sampled document would exceed the cap after CP alignment. Unused capacity stays empty.
-- `--microbatch-tokens` limits each packed microbatch on one data rank, including padding, before CP sharding. The general target is 262,144 tokens. The default grows to fit a CP-aligned document and stays within the global batch.
+- `--microbatch-tokens` limits each packed microbatch on one data rank, including padding, before CP sharding. The general long-context target is 262,144 tokens. The default grows to fit a CP-aligned document and stays within the global batch.
 - `--context-length` caps each independent document. GPT-OSS-20B defaults to 32,768 and supports up to 131,072. Several shorter documents can share a microbatch. Attention stays within document boundaries.
 - `--head-chunk-size` defaults to 4,096 tokens for GPT-OSS-20B and CP. Each rank projects its own tokens over the full vocabulary. SFT immediately backpropagates each chunk's masked cross-entropy, then sends one assembled hidden-state gradient through the decoder. The GPT-OSS-20B trainer combines the frozen head and LoRA B in one BF16 matrix multiply with FP32 output. Backward writes scaled BF16 logit gradients for the projection GEMMs. Head backward work falls inside the reported forward phase.
 - The GPT-OSS-20B trainer uses one policy for all 24 layers. With FP4 peer EP it saves combined BF16 gate/up values and recomputes SwiGLU up to 49,152 tokens per CP rank (98,304 total with CP2). This is the default for the example above. For a larger requested microbatch or longer document it checkpoints every decoder layer. Other GPT-OSS-20B training configurations default to whole-layer checkpoints.
@@ -581,13 +581,20 @@ Install the development tools with `uv sync --extra dev`. Run **`pytest`** in th
 ```bash
 uv run pytest
 uv run pytest -m 'not gpu'                 # CPU only
+uv run pytest -m 'not gpu' -n 4            # Run the CPU suite in four pytest workers
 uv run pytest -m gpu --collect-only -q     # List GPU cases, even on a CPU host
 LOOM_GPU=H200 uv run modal run modal_test.py -q -rs
-LOOM_GPU=B300:2 uv run modal run modal_test.py -m gpu -q -rs
+LOOM_GPU=B300:2 uv run modal run modal_test.py -m gpu -n 6 --maxschedchunk=1 -q -rs
 LOOM_GPU=B300 uv run modal run modal_test.py loom/kernels/logprobs_test.py
 ```
 
-The [Modal runner](modal_test.py) forwards pytest arguments to one node. Distributed tests launch their own workers. The default request is one H200. Two peer-accessible B300s cover the two-GPU Blackwell tests. Optional dependencies and cached data can also affect which cases run.
+The [Modal runner](modal_test.py) forwards pytest arguments to one node. The default request is one H200. Two peer-accessible B300s cover the two-GPU Blackwell tests. Optional dependencies and cached data can also affect which cases run.
+
+Modal tests reuse CUDA driver, Inductor, QuACK, CuTe, FA4 and MoK caches through the `loom-test-kernels` Volume, separated by host architecture and GPU compute capability. Triton's many small files stay local to each host and are shared by its workers. Only grant write access to trusted code, since tests load executables from this cache.
+
+The six-worker B300 command runs correctness tests concurrently on the same two GPUs. `--maxschedchunk=1` helps spread expensive tests across workers. Omit `-n` and `--maxschedchunk` for isolated runs. Use `--durations=10` to see the slowest cases, including worker startup and kernel compilation.
+
+Distributed tests launch their own ranks. On Linux the CPU ranks share preloaded imports through a fork server. CUDA ranks use `spawn`. The peer MoE and CUDA graph tests each reuse one pair of ranks across their cases.
 
 Keep tests beside the code they exercise in `*_test.py` files. Leave CPU cases unmarked. Use the single `gpu` mark on a test, a module (`pytestmark = pytest.mark.gpu`), or a parameter (`pytest.param("cuda", marks=pytest.mark.gpu)`). The `sm` tuple lists exact compute capabilities. The `sm_min` threshold is inclusive. Pytest checks each of the first `count` visible devices.
 

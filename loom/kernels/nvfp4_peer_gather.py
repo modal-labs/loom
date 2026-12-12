@@ -20,7 +20,6 @@ def _pack_source_rows(
     K: tl.constexpr,
     STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
-    DIST_LAYOUT: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, WIDTH)
@@ -44,8 +43,7 @@ def _pack_source_rows(
     record = Packed.to(tl.pointer_type(tl.uint8)) + row * STRIDE
     tl.store(record + pair, packed, pair < K // 2)
     tl.store(record + K // 2 + group, tl.where(use4, s4, s6), group < K // 16)
-    offset: tl.constexpr = K // 2 + K // 16 if DIST_LAYOUT else STRIDE - 4
-    tl.store((record + offset).to(tl.pointer_type(tl.float32)), outer)
+    tl.store((record + STRIDE - 4).to(tl.pointer_type(tl.float32)), outer)
 
 
 def _record_stride(k: int, *, mxfp4: bool = False) -> int:
@@ -80,7 +78,6 @@ def publish_nvfp4_rows(
     plan: PeerPlan,
     *,
     peer_slots: PeerSlots | None = None,
-    dist_layout: bool = False,
 ) -> None:
     """Write local packed tokens. Caller fences old readers and publishes to peers."""
     m, k = x.shape
@@ -110,7 +107,6 @@ def publish_nvfp4_rows(
             k,
             stride,
             triton.next_power_of_2(k),
-            dist_layout,
             num_warps=8,
             enable_fp_fusion=False,
         )
