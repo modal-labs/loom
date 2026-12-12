@@ -3,9 +3,20 @@
 import math
 
 
+_A100 = (
+    312,
+    "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf",
+    "The A100 datasheet lists 312 dense BF16 TFLOP/s for both memory capacities and form factors.",
+)
+
 # Match reported product names, never a requested accelerator or a family substring.
 # Each number is for one physical GPU. The HGX and NVL72 tables quote system totals.
+# Driver product names: https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/README/supportedchips.html
 _BF16_PEAKS = {
+    "NVIDIA A100-SXM4-40GB": _A100,
+    "NVIDIA A100-SXM4-80GB": _A100,
+    "NVIDIA A100-PCIE-40GB": _A100,
+    "NVIDIA A100 80GB PCIe": _A100,
     "NVIDIA H100 80GB HBM3": (
         1979 / 2,
         "https://www.nvidia.com/en-us/data-center/h100/",
@@ -21,6 +32,11 @@ _BF16_PEAKS = {
         "https://www.nvidia.com/en-us/data-center/h200/",
         "H200 NVL: 1,671 sparse TFLOP/s per GPU divided by 2.",
     ),
+    "NVIDIA B200": (
+        36000 / 2 / 8,
+        "https://www.nvidia.com/en-us/data-center/hgx/",
+        "HGX B200 publishes 36 sparse PFLOP/s across eight GPUs. Dense throughput is half.",
+    ),
     "NVIDIA B300 SXM6 AC": (
         36000 / 2 / 8,
         "https://www.nvidia.com/en-us/data-center/hgx/",
@@ -31,10 +47,25 @@ _BF16_PEAKS = {
         "https://www.nvidia.com/en-us/data-center/gb200-nvl72/",
         "GB200 NVL72: 360 sparse PFLOP/s divided by 2 and by 72 GPUs.",
     ),
+    "NVIDIA GB300": (
+        360000 / 2 / 72,
+        "https://www.nvidia.com/en-us/data-center/gb300-nvl72/",
+        "GB300 NVL72 publishes 360 sparse PFLOP/s across 72 GPUs. Dense throughput is half.",
+    ),
+    "NVIDIA GB300-252": (
+        5000 / 2,
+        "https://www.nvidia.com/en-us/products/workstations/dgx-station/",
+        "The 252 GB GB300 Desktop Superchip lists 5 sparse BF16 PFLOP/s for one GPU. Dense throughput is half.",
+    ),
     "NVIDIA L4": (
         242 / 2,
         "https://resources.nvidia.com/en-us-gpu-resources/l4-tensor-datasheet",
         "L4: 242 sparse TFLOP/s per GPU divided by 2.",
+    ),
+    "NVIDIA L40S": (
+        362.05,
+        "https://www.nvidia.com/en-us/data-center/l40s/",
+        "NVIDIA lists 362.05 dense BFLOAT16 Tensor Core TFLOP/s for one L40S.",
     ),
 }
 

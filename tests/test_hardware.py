@@ -6,12 +6,20 @@ from loom.hardware import resolve_peak
 @pytest.mark.parametrize(
     ("device", "dense_tflops"),
     [
+        ("NVIDIA A100-SXM4-40GB", 312),
+        ("NVIDIA A100-SXM4-80GB", 312),
+        ("NVIDIA A100-PCIE-40GB", 312),
+        ("NVIDIA A100 80GB PCIe", 312),
         ("NVIDIA H100 80GB HBM3", 989.5),
         ("NVIDIA H200", 989.5),
         ("NVIDIA H200 NVL", 835.5),
+        ("NVIDIA B200", 2250),
         ("NVIDIA B300 SXM6 AC", 2250),
         ("NVIDIA GB200", 2500),
+        ("NVIDIA GB300", 2500),
+        ("NVIDIA GB300-252", 2500),
         ("NVIDIA L4", 121),
+        ("NVIDIA L40S", 362.05),
     ],
 )
 def test_published_dense_peak_per_gpu(device, dense_tflops):
@@ -25,6 +33,11 @@ def test_published_dense_peak_per_gpu(device, dense_tflops):
 @pytest.mark.parametrize(
     ("device", "dtype"),
     [
+        ("A100-80GB", "bf16"),
+        ("NVIDIA A100-SXM4-80GB MIG 1g.10gb", "bf16"),
+        ("B200", "bf16"),
+        ("NVIDIA GB300 NVL72", "bf16"),
+        ("NVIDIA L40", "bf16"),
         ("NVIDIA H200 MIG 1g.18gb", "bf16"),
         ("NVIDIA H100", "bf16"),
         ("Unrecognized accelerator", "float32"),

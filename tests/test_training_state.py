@@ -33,3 +33,42 @@ def test_dcp_restores_weights_adamw_and_next_update(tmp_path, name):
     torch.testing.assert_close(
         original.model.state_dict(), restored.model.state_dict(), rtol=0, atol=0
     )
+
+
+def _rounding_resume(rank, store, checkpoint):
+    import torch.distributed as dist
+    from loom.kernels.rounding_rng import RoundingGenerator
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
+    )
+    try:
+
+        def state(seed):
+            model = torch.nn.Linear(2, 2)
+            optim = torch.optim.AdamW(model.parameters())
+            model(torch.ones(1, 2)).sum().backward()
+            optim.step()
+            return TrainingState(
+                model, optim, rounding_rng=RoundingGenerator(seed, device="cpu")
+            )
+
+        original = state(9 + rank)
+        original.rounding_rng.reserve(19 + 11 * rank)
+        dcp.save({"train": original}, checkpoint_id=checkpoint)
+        expected = original.rounding_rng.reserve(7).uniform()
+        restored = state(0)
+        dcp.load({"train": restored}, checkpoint_id=checkpoint)
+        torch.testing.assert_close(
+            restored.rounding_rng.reserve(7).uniform(), expected, atol=0, rtol=0
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path):
+    torch.multiprocessing.spawn(
+        _rounding_resume,
+        args=(str(tmp_path / "store"), str(tmp_path / "ckpt")),
+        nprocs=2,
+    )
