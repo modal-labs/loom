@@ -14,11 +14,33 @@ y = routed_moe(x, ids, scores, gate_up, down, activation=MoEActivation.SWIGLU)
 
 | Activation | Formula for gate `g` and up `u` | Backends |
 | --- | --- | --- |
-| `swiglu` (default) | `silu(g) * u` | PyTorch, CuTe, persistent |
-| `gpt_oss` | `g' * sigmoid(1.702*g') * (clamp(u,-7,7)+1)`, with `g'=min(g,7)` | PyTorch, CuTe |
-| `softcapped_swiglu` | `4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25)` | PyTorch, CuTe, persistent |
+| `swiglu` (default) | `silu(g) * u` | PyTorch, CuTe, scatter, persistent |
+| `gpt_oss` | `g' * sigmoid(1.702*g') * (clamp(u,-7,7)+1)`, with `g'=min(g,7)` | PyTorch, CuTe, scatter |
+| `softcapped_swiglu` | `4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25)` | PyTorch, CuTe, scatter, persistent |
 
 The PyTorch and CuTe paths accept optional per-expert projection biases and shared-outer LoRA. The CuTe forward/backward specialize the activation. Biased projections and native block-scaled projections use a separate fused pointwise activation kernel. The persistent provider takes bias-free banks and owns the entire dispatch and combine. Select it with `backend="persistent", persistent_plan=plan` after preparing the plan for the group and activation. The regular path chooses CuTe on SM100-series GPUs with QuACK installed and PyTorch elsewhere.
+
+For training bias-free BF16 experts on a single Blackwell NVLink fabric, the scatter backend writes W13 input gradients straight into each source GPU's unique route slots and reduces top-k locally. It can also write W2 outputs to the same slots (`scatter_forward=True`, the default). Set it to `False` to use the regular peer gather for W2 and direct GEMM stores for W13 dX. The two choices share weights and workspace, so they can be compared on the same routes.
+
+```python
+from loom.kernels.scatter_moe import prepare_scatter_moe
+from loom.layers import routed_moe
+
+# Each rank calls prepare once and uses the plan serially on one CUDA stream.
+plan = prepare_scatter_moe(
+    group, x.device, tokens=x.size(0), topk=ids.size(1), hidden=x.size(1),
+    experts_per_rank=gate_up.size(0), capacity=max_incoming_rows,
+)
+try:
+    y = routed_moe(x, ids, scores, gate_up, down, group=group, backend="scatter",
+                   scatter_plan=plan, activation="softcapped_swiglu",
+                   kernel_options={"scatter_forward": False})
+    y.backward(dy)
+finally:
+    plan.close()  # Collective, after the last backward and CUDA graph replay.
+```
+
+The plan fixes the source token count per rank and top-k. Its capacity bounds all routed rows received by any one rank. The planner checks this limit on-device on every replay. For unconstrained routing, `group.size() * tokens * topk` always suffices. A smaller bound needs a balancing guarantee or headroom for skew. Exceeding it raises a device assertion. This backend requires CUDA FABRIC handle sharing, FP32 scores, and BF16 inputs and expert weights; the trainable parameters include both expert projections.
 
 ## Inkling 2 Small workload
 
@@ -51,7 +73,7 @@ modal run experiments/modal_moe_ep.py --tokens-per-rank 65536 --lora-rank 64 \
     --trace-output benchmarks/ep16-rank0.json.gz
 ```
 
-Set `--wire-dtype fp8` to test scaled E4M3 transfer in both directions. The FP8 benchmark reports output, input, router-score and individual LoRA gradient errors against the BF16-wire/BF16-compute reference, in addition to the same-precision scheduling comparison. Use `--trace-activities cuda` for CUDA-only events, or add `--trace-stacks` to the default CPU+CUDA trace. Profiling runs after timing. Open the compressed Chrome trace in Perfetto.
+Set `--wire-dtype fp8` to test scaled E4M3 transfer in both directions. The FP8 benchmark reports output, input, router-score and individual LoRA gradient errors against the BF16-wire/BF16-compute reference, in addition to the same-precision scheduling comparison. Use `--trace-activities cuda` for CUDA-only events, or add `--trace-stacks` to the default CPU+CUDA trace. Profiling runs after timing. Eager CPU+CUDA captures can include Python call stacks. A CUDA graph replay shows the host launch and the device kernels in the captured graph. Open the compressed Chrome trace in Perfetto.
 
 ## Compute and communication
 
@@ -110,6 +132,14 @@ Wrap each optimizer-owned FP32 bank in `loom.kernels.mxfp8_training.MXFP8Trainin
 
 The 32,768-row trainable comparison includes weight casts from identical masters in both timers and six measured forward/backward pairs. Output and dX relative L2 differences from BF16 were 6.41% and 6.60%. Independent projection tests compare to explicitly quantized operands, including empty experts, groups crossing a 32-row boundary and optimizer mutations. [Full training replay](https://modal.com/apps/modal-labs/main/ap-O6LctLer4iUE7OOVmJo7Kc) · [Quantized-operand tests](https://modal.com/apps/modal-labs/main/ap-fYz0j5uFClDXdsXUxbjPXV)
 
+At EP16 with random top-8 routing and 1,048,576 source tokens, the fully trainable MXFP8 layer took 55.18 ms forward, 61.20 ms backward and 115.21 ms combined (34.79% dense BF16 MFU). The BF16 CuTe comparison took 122.59 ms combined from the same FP32 masters. Both timings include weight casts, BF16 communication and the two base-weight gradients. Across output and four gradient tensors, native MXFP8 differed by at most 6.80% relative L2 from the BF16 PyTorch reference. [Seven-sample EP16 run](https://modal.com/apps/modal-labs/main/ap-omrGiykxfiVcIHD99TVAp9)
+
+```sh
+modal run experiments/modal_moe_ep.py --tokens-per-rank 65536 --lora-rank 0 \
+    --train-base --storage mxfp8 --providers cute,blockscaled --warmup 2 --steps 7 \
+    --output benchmarks/mxfp8-ep16-full.json
+```
+
 ## Scheduling and peer traffic
 
 A rank-0 CUPTI trace shows the shared gate/up A GEMM taking 0.127 ms, entirely inside the 58.36 ms NCCL dispatch on a different stream on the unconstrained four-host placement. A second grid dimension is optional for independent A work. The main stream waits at the first consumer of the reduced rows. Explicit single-fabric placement reduced the 1Mi rank-64 BF16-compute layer from 322.53 ms to 128.26 ms on the earlier routing implementation. Replacing backward scatter-adds with inverse gathers, and fusing the contiguous hidden-channel reductions across top-k, further reduced routing time. [CUDA overlap trace](https://frontier.tail5292b.ts.net/traces/tr-LtymMeawWabm) · [Single-fabric measurements](https://modal.com/apps/modal-labs/main/ap-V8HmeQvWrL698EMs1vjZCZ)
@@ -166,16 +196,16 @@ Each precision below used one EP16 allocation for all providers and 1,048,576 so
 
 | Compute | Provider | Forward ms | Backward ms | Combined ms | BF16-equivalent MFU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BF16 | MoK 40×28 | 35.73 | 73.97 | 109.21 | 25.40% |
-| BF16 | Loom unmerged, two chunks | 51.87 | 51.05 | 102.05 | 27.18% |
-| BF16 | Loom merged, two chunks | 45.91 | 53.43 | 98.44 | 28.18% |
+| BF16 | MoK 40×28 | 37.40 | 73.46 | 109.36 | 25.36% |
+| BF16 | Loom unmerged, two chunks | 50.76 | 50.01 | 100.20 | 27.68% |
+| BF16 | Loom merged, two chunks | 41.55 | 49.17 | 89.97 | 30.83% |
 | MXFP8 | MoK 32×20 | 30.65 | 51.72 | 82.19 | 33.75% |
 | MXFP8 | Loom unmerged, two chunks | 39.15 | 44.95 | 84.04 | 33.01% |
 | MXFP8 | Loom merged, two chunks | 37.82 | 43.58 | 80.77 | 34.34% |
 
-The largest relative L2 difference between merged Loom and MoK across output, input gradient, router gradient and six factor gradients was 0.53% for BF16 and 5.49% for MXFP8. Incremental PyTorch peak allocation in the MXFP8 run was 26.91 GiB for merged Loom and 10.74 GiB for MoK. Both measurements exclude the shared persistent plan and external NCCL allocations. The BF16 run used nine measured rounds. The MXFP8 run used eleven and swept 40×28, 32×20 and 48×36 MoK communication SMs. A separate sweep of one to four Loom chunks also found two fastest at 80.47 ms. [BF16 run](https://modal.com/apps/modal-labs/main/ap-2rT88fwgO9MiYfYinezkqs) · [MXFP8 run](https://modal.com/apps/modal-labs/main/ap-mVsPgiWAJOlICwHAGDgtXu) · [Chunk sweep](https://modal.com/apps/modal-labs/main/ap-SQmtAUQXOpAGjW54zX0bWU)
+The largest relative L2 difference between merged Loom and MoK across output, input gradient, router gradient and six factor gradients was 0.53% for BF16 and 5.49% for MXFP8. Incremental PyTorch peak allocation in the MXFP8 run was 26.91 GiB for merged Loom and 10.74 GiB for MoK. Both measurements exclude the shared persistent plan and external NCCL allocations. Both runs used eleven measured rounds. The MXFP8 run swept 40×28, 32×20 and 48×36 MoK communication SMs. A separate sweep of one to four Loom chunks also found two fastest at 80.47 ms. [BF16 run](https://modal.com/apps/modal-labs/main/ap-PUqNYdgdJwjBlw54Ix7qxG) · [MXFP8 run](https://modal.com/apps/modal-labs/main/ap-mVsPgiWAJOlICwHAGDgtXu) · [Chunk sweep](https://modal.com/apps/modal-labs/main/ap-SQmtAUQXOpAGjW54zX0bWU)
 
-Add `--trace-provider loom-merged-2 --trace-output benchmarks/merged-rank0.json.gz` to profile Loom after timing. [Loom CPU and CUDA trace](https://frontier.tail5292b.ts.net/traces/tr-PZ-zqYGhnjg8)
+For BF16 merged weights, Loom fuses the gate activation into W13 forward and its adjoint into W2 backward. Across 12 alternating rank-local pairs at 524,288 routed rows, this reduced the median forward/backward time from 60.12 ms to 54.36 ms. Output was bit-identical and the maximum relative L2 difference across gradients was 0.14%. Add `--trace-provider loom-merged-2 --trace-output benchmarks/merged-rank0.json.gz` to profile an EP run after timing. [Fused epilogue comparison](https://modal.com/apps/modal-labs/main/ap-JNV497jKDoPETqZBMwzQHy) · [BF16 trace](https://frontier.tail5292b.ts.net/traces/tr-E8li1r2pxw6A) · [MXFP8 trace](https://frontier.tail5292b.ts.net/traces/tr-PZ-zqYGhnjg8)
 
 ### Meta Dist-MoE
 
@@ -201,11 +231,30 @@ modal run experiments/modal_dist_moe_compare.py --gpus 16 --tokens 65536 --exper
   --steps 11 --output benchmarks/modal-gb200/dist-moe-full.json
 ```
 
-**Rank-64 LoRA on frozen NVFP4 experts.** The paired fixture quantizes the same generated BF16 expert banks into Inkling's packed NVFP4 layout before timing. Every forward decodes both frozen banks and forms BF16 effective weights from six FP32 adapter masters. Each expert has its own gate/up B and down A. Gate/up A and down B are shared across all 384 experts. Both implementations include the three FP32 gradient all-reduces. The Dist-MoE wrapper differentiates through its dense expert weight gradients to all six factors. Loom computes factor gradients using rank-sized projections. The common PyTorch reference checks the layer output, dX, dScores and each factor gradient. The useful-FLOP count is 69.35 TFLOPs per participating GPU for this shape. BF16-equivalent MFU counts the same useful work for both implementations.
+The fused BF16 backend writes W2 outputs and W13 input gradients directly to source-owned slots through the GEMM epilogue. The final random-route run rotated three complete forward/backward steps in each of 11 measurement rounds. The vendor graph and Loom graph both stayed resident. Each implementation reread route metadata on the GPU. Changing the routes reproduced all five eager tensors exactly in both graphs.
+
+| Fully trainable BF16, random top-8 | Forward ms | Backward ms | Combined ms | BF16 MFU |
+| --- | ---: | ---: | ---: | ---: |
+| Loom fused scatter, CUDA graph | 39.58 | 56.74 | 96.37 | 41.59% |
+| Dist-MoE, interleaved eager | 33.94 | 60.45 | 94.23 | 42.53% |
+| Dist-MoE, interleaved CUDA graph | 31.87 | 61.13 | 92.41 | 43.37% |
+
+Loom took **4.25% longer than the vendor graph and 4.08% longer than vendor eager**, using the median within-round latency ratios. Against the vendor graph, Loom forward took 24.2% longer and backward took 7.2% less time. The maximum relative L2 error over output and gradients was 0.000760 for Loom. A separate measurement window with scattering confined to W13 input gradients achieved 97.80 ms for Loom and 91.05 ms for the vendor graph. Comparing the fastest medians across the two windows gives a 5.85% gap. The CUDA fabric slot allocation uses 4.5 GiB of physical GPU memory per rank, outside the PyTorch caching allocator. [Full BF16 three-way comparison](https://modal.com/apps/modal-labs/main/ap-XEXXEptDkwfJ33UODSKMWb)
+
+```sh
+modal run experiments/modal_dist_moe_compare.py --gpus 16 --tokens 65536 --experts 384 \
+  --routing random --providers dist_moe,scatter,scatter_dX,peergraph \
+  --graph-providers dist_moe,scatter,scatter_dX --pair-graph-with dist_moe_both \
+  --warmup 3 --steps 11 --output benchmarks/modal-gb200/dist-moe-full-scatter.json
+```
+
+Add `--trace-provider scatter --trace-output benchmarks/modal-gb200/scatter-rank0.json.gz` to export one additional rank-zero step after timing. A provider selected for capture exports its graph replay. An eager-only provider exports its ordinary forward and backward. Select `--trace-activities cpu,cuda` or `cuda`. With CPU activity enabled, `--trace-stacks` records host launch stacks. A graph replay's CPU stack points to the graph launch. The published CPU+CUDA trace contains 93 CUDA kernels and the actual CUDA graph launch on rank zero. Its separate three-round timing check recorded 94.58 ms for Loom. The median paired ratios were 1.009 against vendor eager and 1.077 against the vendor graph. [Open the scatter replay in Perfetto](https://frontier.tail5292b.ts.net/traces/tr-8KeFvZNGcGw3) · [Trace run](https://modal.com/apps/modal-labs/main/ap-xvASEEUutlGRG9pj4rhEeg)
+
+**Rank-64 LoRA on frozen NVFP4 experts.** The paired fixture quantizes the same generated BF16 expert banks into Inkling's packed NVFP4 layout before timing. Every forward decodes both frozen banks and forms BF16 effective weights from six FP32 adapter masters. The adapters start with nonzero values so every factor receives a gradient. Each expert has its own gate/up B and down A. Gate/up A and down B are shared across all 384 experts. Both implementations include the three FP32 gradient all-reduces. The Dist-MoE wrapper differentiates through its dense expert weight gradients to all six factors. Loom computes factor gradients using rank-sized projections. The common PyTorch reference checks the layer output, dX, dScores and each factor gradient. The useful-FLOP count is 69.35 TFLOPs per participating GPU for this shape. BF16-equivalent MFU counts the same useful work for both implementations.
 
 With 1,048,576 source tokens and random top-8 routing, isolated decode of both expert banks took 0.97 ms. Decode plus weight merging took 2.05 ms for Dist-MoE and 1.96 ms for Loom. The full-layer forward timings include that work. The initial Loom merged graph took 94.83 ms, including 43.51 ms forward and 51.37 ms backward. Dist-MoE took 94.05 ms graphed and 86.01 ms eager. Loom's maximum relative L2 errors were 0.00079 for the output, 0.00012 for dX, 0.00047 for dScores and 0.00364 across the six adapter gradients. Both graphs matched their eager results exactly after changing route assignments. [Rank-64 paired run](https://modal.com/apps/modal-labs/main/ap-Hy3FFOA3yYvrF4WOcfXWtb)
 
-Loom then fused the gate activation into W13 forward and its adjoint into W2's input-gradient GEMM. The next run alternated each CUDA graph replay with a complete eager Dist-MoE call, reversing the order every round. Both still decoded frozen NVFP4 experts, merged adapters, computed every gradient, and reduced the three shared factors. Each row below has 11 paired samples.
+Loom then fused the gate activation into W13 forward and its adjoint into W2's input-gradient GEMM. The next run alternated each CUDA graph replay with a complete eager Dist-MoE call, reversing the order every round. Both still decoded frozen NVFP4 experts, merged adapters, computed every gradient, and reduced the three shared factors. Each row below has 11 paired samples. The ratio column takes the median of the 11 within-round latency ratios.
 
 | Loom schedule, random rank-64 LoRA | Loom forward / backward / combined ms | Interleaved Dist-MoE eager forward / backward / combined ms | Median paired Loom / Dist-MoE time | Loom BF16 MFU |
 | --- | --- | --- | ---: | ---: |
