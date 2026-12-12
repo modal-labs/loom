@@ -12,10 +12,8 @@ from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 uses CUDA")
+@pytest.mark.gpu(sm=(100, 103))
 def test_fa4_wide_mqa_backward_is_repeatable() -> None:
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("Blackwell FA4 backward packing regression")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(73)
     # Enough KV work to trigger full packing, but a 128-head pack in FA4
@@ -40,10 +38,8 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
             assert torch.equal(first, second)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 uses CUDA")
+@pytest.mark.gpu(sm=(90, 100, 103, 107))
 def test_gpt_oss_fa4_forward_and_backward() -> None:
-    if torch.cuda.get_device_capability()[0] not in (9, 10, 11):
-        pytest.skip("FA4 training with sinks needs Hopper or datacenter Blackwell")
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(71)
@@ -73,15 +69,13 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
             assert relative_l2(grad, baseline) < 0.06
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 uses CUDA")
+@pytest.mark.gpu(sm=(90, 100, 103, 107))
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_packed_fa4_separates_chats_and_matches_fused_head_gradients(
     checkpoint: bool,
 ) -> None:
     np = pytest.importorskip("numpy")
     pytest.importorskip("flash_attn.cute")
-    if torch.cuda.get_device_capability()[0] not in (9, 10, 11):
-        pytest.skip("FA4 sink backward requires Hopper or datacenter Blackwell")
     torch.manual_seed(83)
     model = build_model(
         "gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=2

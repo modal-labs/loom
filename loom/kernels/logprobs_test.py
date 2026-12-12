@@ -3,8 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+pytestmark = pytest.mark.gpu
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 @pytest.mark.parametrize(("index_dtype", "k"), [(torch.int64, 1), (torch.int32, 3)])
 def test_logprobs_extract(index_dtype: torch.dtype, k: int) -> None:
     from loom import logprobs_extract
@@ -38,7 +39,6 @@ def test_logprobs_extract(index_dtype: torch.dtype, k: int) -> None:
         assert torch.equal(g.view(torch.int32), dx[part].view(torch.int32))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_logprobs_extract_requires_fp32_and_matrix_targets() -> None:
     from loom import logprobs_extract
 

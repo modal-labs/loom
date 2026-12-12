@@ -9,11 +9,11 @@ from loom.models import build_model
 from loom.models.gpt_oss import configure_gpt_oss_training
 
 
-@pytest.mark.parametrize("attention", ["eager", "flex"])
+@pytest.mark.parametrize(
+    "attention", ["eager", pytest.param("flex", marks=pytest.mark.gpu)]
+)
 def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> None:
     pytest.importorskip("transformers")
-    if attention == "flex" and not torch.cuda.is_available():
-        pytest.skip("the HF sink-aware FlexAttention implementation requires CUDA")
     device = "cuda" if attention == "flex" else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
     torch.manual_seed(21)

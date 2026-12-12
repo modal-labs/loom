@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import pytest
 import torch
-import triton
-
-from loom.kernels.nvlink_moe import _route_offsets, _route_slots
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA route planner")
+@pytest.mark.gpu
 @pytest.mark.parametrize(
     ("world", "experts", "align", "slots"),
     [(1, 1, 1, 0), (3, 5, 1, 37), (16, 24, 128, 277), (33, 129, 8, 13)],
 )
 def test_route_maps(world: int, experts: int, align: int, slots: int) -> None:
+    import triton
+
+    from loom.kernels.nvlink_moe import _route_offsets, _route_slots
+
     rng = torch.Generator().manual_seed(1709)
     ids = torch.randint(world * experts, (world, slots), generator=rng)
     counts = torch.stack(

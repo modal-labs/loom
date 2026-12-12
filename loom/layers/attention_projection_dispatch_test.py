@@ -17,13 +17,15 @@ from loom.parallelism import ContextShard
 
 @pytest.mark.parametrize(
     ("name", "device"),
-    [("tiny-dense", "cpu"), ("tiny-dense", "cuda"), ("gpt-oss-tiny", "cuda")],
+    [
+        ("tiny-dense", "cpu"),
+        pytest.param("tiny-dense", "cuda", marks=pytest.mark.gpu),
+        pytest.param("gpt-oss-tiny", "cuda", marks=pytest.mark.gpu),
+    ],
 )
 def test_cp_model_stacks_routed_qkv_when_eligible(
     name: str, device: str, tmp_path: Path
 ) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA BF16 attention required")
     torch.manual_seed(381)
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     model = build_model(

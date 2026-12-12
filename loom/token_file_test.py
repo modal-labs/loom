@@ -70,29 +70,26 @@ def test_ordered_file_packing_keeps_source_tokens_and_labels_across_dp() -> None
     assert recovered == [1, 4, 2, 5, 0, 3]
 
 
-def test_repartitioning_file_preserves_row_ids(tmp_path: Path) -> None:
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_repartitioning_file_preserves_row_ids(tmp_path: Path, device: str) -> None:
     path = tmp_path / "tokens.npy"
     rows = np.arange(32, dtype=np.int32).reshape(8, 4)
     np.save(path, rows)
     array, _ = load_token_file(path, 4)
-    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-    for device in devices:
-        for world_size in (1, 2):
-            seen = []
-            for rank in range(world_size):
-                layout, (start, stop) = plan_file_batches(
-                    array.shape, 27, None, 2, world_size, rank
-                )
-                batches = file_microbatches(
-                    array, layout, start, 32, torch.device(device)
-                )
-                ids = torch.cat([b.input_ids for b in batches])
-                assert ids.device.type == device
-                assert ids.dtype == torch.long
-                assert all(b.loss_mask.all() for b in batches)
-                assert ids.tolist() == rows[start:stop].tolist()
-                seen.extend(ids.tolist())
-            assert seen == rows[:6].tolist()
+    for world_size in (1, 2):
+        seen = []
+        for rank in range(world_size):
+            layout, (start, stop) = plan_file_batches(
+                array.shape, 27, None, 2, world_size, rank
+            )
+            batches = file_microbatches(array, layout, start, 32, torch.device(device))
+            ids = torch.cat([b.input_ids for b in batches])
+            assert ids.device.type == device
+            assert ids.dtype == torch.long
+            assert all(b.loss_mask.all() for b in batches)
+            assert ids.tolist() == rows[start:stop].tolist()
+            seen.extend(ids.tolist())
+        assert seen == rows[:6].tolist()
 
 
 def test_token_file_cli_trains_on_corpus_rows(

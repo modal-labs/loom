@@ -6,7 +6,7 @@ import torch
 from .mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
 from .rounding_rng import SeedGenerator
 
-_DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+_DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 
 
 @pytest.mark.parametrize("device", _DEVICES)

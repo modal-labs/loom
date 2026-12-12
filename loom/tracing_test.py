@@ -45,10 +45,11 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> N
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_default_trace_labels_layers_head_chunks_and_optimizer(
     tmp_path: Path,
+    device: str,
 ) -> None:
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_model("tiny-dense", device=device, lora_rank=2, lora_scope="tinker")
     batch = Microbatch(torch.arange(1, 7, device=device).view(1, -1))
     path = tmp_path / "trace.json.gz"
@@ -82,13 +83,18 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
         assert all(a["ts"] + a["dur"] <= b["ts"] for a, b in zip(spans, spans[1:]))
 
 
-@pytest.mark.parametrize("activities", ["cpu", "cuda", "cpu,cuda"])
+@pytest.mark.parametrize(
+    "activities",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.gpu),
+        pytest.param("cpu,cuda", marks=pytest.mark.gpu),
+    ],
+)
 def test_phase_trace_brackets_microbatches_and_updates_once(
     tmp_path: Path, activities: str
 ) -> None:
     device = "cuda" if "cuda" in activities else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA timing events require a CUDA device")
     model = build_model("tiny-dense", device=device, lora_rank=2)
     opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)

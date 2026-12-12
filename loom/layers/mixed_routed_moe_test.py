@@ -201,10 +201,7 @@ def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native CuTe mixed adapter GEMMs require Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
     torch.manual_seed(42)
 

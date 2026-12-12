@@ -9,16 +9,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from loom.kernels.cute_moe import routed_mlp
-
 if TYPE_CHECKING:
     from loom.kernels.blockscaled_moe import NativeMXFP8Weight, NativeNVFP4Weight
 
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires SM100 or SM103",
-)
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 def _gate(g: torch.Tensor, u: torch.Tensor, activation: str) -> torch.Tensor:
@@ -71,6 +66,8 @@ def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
 def test_rank_five_and_partial_gradients(
     schedule: str, only_down_b: bool, activation: str
 ) -> None:
+    from loom.kernels.cute_moe import routed_mlp
+
     pytest.importorskip("quack")
     torch.manual_seed(2026)
     e, h, i, rank = 3, 256, 256, 5
@@ -126,6 +123,8 @@ def test_rank_five_and_partial_gradients(
 )
 @pytest.mark.parametrize("biases", [False, True])
 def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> None:
+    from loom.kernels.cute_moe import routed_mlp
+
     pytest.importorskip("quack")
     torch.manual_seed(123)
     e, h, i = 3, 256, 128
@@ -169,6 +168,8 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
 def test_native_quantized_gating_and_lora_with_biases(
     fmt: str, activation: str
 ) -> None:
+    from loom.kernels.cute_moe import routed_mlp
+
     pytest.importorskip("quack")
     from loom.kernels.blockscaled_moe import NativeMXFP8Weight, NativeNVFP4Weight
     from loom.kernels.inkling_quant import InklingPackedWeight

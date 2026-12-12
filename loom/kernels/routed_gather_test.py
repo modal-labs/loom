@@ -3,7 +3,7 @@ import torch
 
 from loom.kernels.routed_rows import CombineRows, DispatchRows
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.gpu
 
 
 @pytest.mark.parametrize(

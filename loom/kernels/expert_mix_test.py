@@ -2,11 +2,7 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not torch.cuda.is_bf16_supported(including_emulation=False),
-    reason="the packed expert training kernels use CUDA BF16",
-)
+@pytest.mark.gpu(sm_min=80)
 def test_fused_mixture_preserves_order_and_weight_gradients() -> None:
     from loom.kernels.expert_mix import MixExperts
 

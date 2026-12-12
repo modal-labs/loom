@@ -44,15 +44,7 @@ def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path, name: str) -
 @pytest.mark.parametrize("active", [(), (0, 0, 2)])
 @pytest.mark.parametrize(
     "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="requires CUDA"
-            ),
-        ),
-    ],
+    ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)],
 )
 def test_dcp_restores_lazy_adamw_slots(
     tmp_path: Path, active: tuple[int, ...], device: str

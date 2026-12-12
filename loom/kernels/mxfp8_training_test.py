@@ -4,12 +4,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.kernels.mxfp8_training import MXFP8TrainingWeight
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires a Blackwell SM100/SM103 GPU",
-)
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
@@ -34,6 +29,8 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 def test_projection_matches_quantized_operands(
     requires_x: bool, requires_w: bool
 ) -> None:
+    from loom.kernels.mxfp8_training import MXFP8TrainingWeight
+
     pytest.importorskip("quack")
     torch.manual_seed(18)
     n, k = 160, 96
@@ -84,6 +81,8 @@ def test_projection_matches_quantized_operands(
 
 
 def test_empty_master_gradient_and_updates() -> None:
+    from loom.kernels.mxfp8_training import MXFP8TrainingWeight
+
     pytest.importorskip("quack")
     w = torch.ones(2, 64, 64, device="cuda", requires_grad=True)
     bank = MXFP8TrainingWeight(w)
@@ -128,6 +127,8 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
 
 
 def test_frozen_master_saves_only_weight_transpose_and_offsets() -> None:
+    from loom.kernels.mxfp8_training import MXFP8TrainingWeight
+
     pytest.importorskip("quack")
     x = torch.randn(17, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     cu = torch.tensor([0, 3, 17], device=x.device, dtype=torch.int32)
@@ -146,6 +147,8 @@ def test_frozen_master_saves_only_weight_transpose_and_offsets() -> None:
 
 
 def test_public_routed_layer_master_and_lora_grads() -> None:
+    from loom.kernels.mxfp8_training import MXFP8TrainingWeight
+
     pytest.importorskip("quack")
     from loom.layers import routed_moe
 

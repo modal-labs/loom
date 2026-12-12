@@ -24,10 +24,8 @@ def test_persistent_rejects_unsupported_gpt_oss() -> None:
         )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires SM100 or SM103",
-)
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.skipif(not dist.is_nccl_available(), reason="requires NCCL")
 @pytest.mark.parametrize(
     "activation", [MoEActivation.SWIGLU, MoEActivation.SOFTCAPPED_SWIGLU]
 )

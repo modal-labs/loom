@@ -393,10 +393,12 @@ def moe_fn(
             from ..kernels.cute_moe import routed_mlp as local_mlp
     options = {**(kernel_options or {}), "activation": activation}
     if adapter_slots is not None:
-        from ..kernels.cute_moe import routed_mlp
         from ..kernels.torch_moe import torch_mlp
 
-        if local_mlp in (torch_mlp, routed_mlp):
+        if states.is_cuda:
+            from ..kernels.cute_moe import routed_mlp
+
+        if local_mlp is torch_mlp or (states.is_cuda and local_mlp is routed_mlp):
             from .mixed_lora import mixed_mlp
 
             options["backend"] = "torch" if local_mlp is torch_mlp else "cute"

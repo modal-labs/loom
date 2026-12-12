@@ -266,10 +266,8 @@ def test_context_parallel_attention_gloo(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(), False), nprocs=2)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
+@pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))
 def test_context_parallel_attention_fa4_nccl(tmp_path: Path) -> None:
-    if torch.cuda.get_device_capability()[0] not in (9, 10, 11):
-        pytest.skip("FA4 training requires Hopper or datacenter Blackwell")
     pytest.importorskip("flash_attn.cute")
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), True), nprocs=2)
 

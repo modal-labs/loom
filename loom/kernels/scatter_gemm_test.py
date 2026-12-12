@@ -5,10 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires Blackwell TMA scatter4",
-)
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 @pytest.mark.parametrize("transpose", [False, True])

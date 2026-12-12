@@ -10,10 +10,7 @@ def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
     return torch.tensor(list(bytes.fromhex(data)), dtype=torch.uint8).view(dtype)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native MXFP8 quantization requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
@@ -222,10 +219,7 @@ def test_checkpoint_rejects_incorrect_layout_and_missing_sidecars() -> None:
         InklingPackedWeight.quantize(torch.zeros(1, 2, 15), "nvfp4")
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="the native grouped MXFP8 implementation requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     pytest.importorskip("quack")
     from torch.nn import functional as F
@@ -300,10 +294,7 @@ def nvfp4_activation_reference(
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native NVFP4 requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_native_nvfp4_ragged_both_directions() -> None:
     from torch.nn import functional as F
 
@@ -364,10 +355,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
         assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.001
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native NVFP4 weight replay requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
     pytest.importorskip("quack")
     from loom import SeedGenerator
@@ -413,9 +401,7 @@ def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
         torch.testing.assert_close(dx, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="pointwise fusion requires CUDA"
-)
+@pytest.mark.gpu
 @pytest.mark.parametrize("with_delta", [False, True])
 @pytest.mark.parametrize(
     "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
@@ -461,10 +447,7 @@ def test_fused_gates_and_adjoint_at_saturation(
         torch.testing.assert_close(actual, expected, rtol=0.009, atol=1e-5)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="fused native NVFP4 encoding requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize(
     "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
 )
@@ -502,10 +485,7 @@ def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> No
         assert torch.equal(a, b)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="streamed native Inkling projections require Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
     from torch.nn import functional as F

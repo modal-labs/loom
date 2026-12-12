@@ -4,6 +4,7 @@ from copy import deepcopy
 from types import MethodType
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 
 if TYPE_CHECKING:
@@ -145,11 +146,8 @@ def _check_packed_adapter_model(backend: PackedForward) -> None:
         assert _relative_l2(actual[name], gradient) < 0.05, name
 
 
+@pytest.mark.gpu(sm_min=90)
 def test_packed_projection_and_fused_expert_gradients() -> None:
-    import pytest
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("requires Hopper or newer for native BF16 CUDA")
     pytest.importorskip("transformers")
     pytest.importorskip("triton")
     from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward

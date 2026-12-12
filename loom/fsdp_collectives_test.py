@@ -128,8 +128,15 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
 
 @pytest.mark.parametrize(
     "backend",
-    (["gloo"] if dist.is_gloo_available() else [])
-    + (["nccl"] if dist.is_nccl_available() and torch.cuda.device_count() >= 2 else []),
+    [
+        pytest.param(
+            "gloo",
+            marks=pytest.mark.skipif(
+                not dist.is_gloo_available(), reason="requires Gloo"
+            ),
+        ),
+        pytest.param("nccl", marks=pytest.mark.gpu(count=2)),
+    ],
 )
 def test_mixed_mxfp8_wire_format(tmp_path: Path, backend: str) -> None:
     mp.spawn(_wire_oracle, args=(tmp_path, backend), nprocs=2)

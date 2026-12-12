@@ -7,7 +7,7 @@ from torch import Tensor
 from loom.kernels.cp_gather import Layout, arrange_kv, pack_kv, pack_kv_grads
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
 @pytest.mark.parametrize(
     ("lengths", "layout", "spans"),
     [
@@ -61,7 +61,7 @@ def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
     ]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
 @pytest.mark.parametrize(("world", "window"), [(2, None), (4, 5)])
 def test_fused_document_prefix_gather_and_adjoint(
     world: int, window: int | None
@@ -124,7 +124,7 @@ def test_fused_document_prefix_gather_and_adjoint(
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
 def test_document_map_handles_more_than_65535_documents() -> None:
     from loom.kernels.cp_gather_layout import document_indices
 

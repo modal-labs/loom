@@ -3,17 +3,15 @@ from __future__ import annotations
 from contextlib import nullcontext
 from copy import deepcopy
 
+import pytest
 import torch
 
 from loom.layers import attach_lora
 from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
 
 
+@pytest.mark.gpu(sm_min=90)
 def test_split_half_rotary_matches_bf16_forward_and_backward() -> None:
-    import pytest
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("requires Hopper or newer")
     from transformers.models.gpt_oss.modeling_gpt_oss import apply_rotary_pos_emb
 
     from loom.kernels.rotary import rotary
@@ -180,11 +178,8 @@ def compare_dense(attention: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.gpu(sm_min=90)
 def test_fused_gpt_oss_dense_parity() -> None:
-    import pytest
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("requires Hopper or newer")
     pytest.importorskip("transformers")
     result = compare_dense("eager")
     assert result["logprob_relative_l2"] < 0.001

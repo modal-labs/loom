@@ -574,6 +574,31 @@ Loom starts at PP=1. Small, variable RL batches can have too few microbatches to
 
 The next large-model milestones are a reduced DeepSeek-V4.1-Flash causal encoder/decoder with compressed sparse attention and a reduced Kimi-K3.1-Pro with KDA and gated sparse attention. Compare each against its reference on masked token scores, gradients and an update before scaling it. The full checkpoints need sharded model state and architecture-specific kernels. A captured rollout with the production routing distribution is the next workload for choosing between work on packing, grouped expert GEMMs, EP dispatch and recomputation. [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) · [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
 
-Keep tests beside the code they exercise in `*_test.py` files, such as [the GPT-OSS checkpoint tests](loom/models/gpt_oss/checkpoint_test.py). Run a package with `python -m pytest loom/models/gpt_oss`. Wheels, source distributions and the default Modal image exclude these tests.
+## Testing
 
-Install the development tools with `uv sync --extra dev` or `python -m pip install -e '.[dev]'`. Run `ruff check .` to check lint and function annotations, and `OMP_NUM_THREADS=1 python -m pytest -q` for the test suite. The suite covers corpus window selection, real-token loading and sharding, masked microbatch and DDP update parity, Miles callback semantics, packed boundaries, checkpoint names, DCP resume and exchange with PEFT.
+Install the development tools with `uv sync --extra dev`. Run **`pytest`** in that environment. CPU tests include multi-process Gloo checks for CP, EP, FSDP and checkpoint resume. [Pytest checks CUDA requirements](conftest.py) before each GPU test and skips unsupported cases. Use `pytest -rs` to see why a case skipped.
+
+```bash
+uv run pytest
+uv run pytest -m 'not gpu'                 # CPU only
+uv run pytest -m gpu --collect-only -q     # List GPU cases, even on a CPU host
+LOOM_GPU=H200 uv run modal run modal_test.py -q -rs
+LOOM_GPU=B300:2 uv run modal run modal_test.py -m gpu -q -rs
+LOOM_GPU=B300 uv run modal run modal_test.py loom/kernels/logprobs_test.py
+```
+
+The [Modal runner](modal_test.py) forwards pytest arguments to one node. Distributed tests launch their own workers. The default request is one H200. Two peer-accessible B300s cover the two-GPU Blackwell tests. Optional dependencies and cached data can also affect which cases run.
+
+Keep tests beside the code they exercise in `*_test.py` files. Leave CPU cases unmarked. Use the single `gpu` mark on a test, a module (`pytestmark = pytest.mark.gpu`), or a parameter (`pytest.param("cuda", marks=pytest.mark.gpu)`). The `sm` tuple lists exact compute capabilities. The `sm_min` threshold is inclusive. Pytest checks each of the first `count` visible devices.
+
+| Mark | Requirement |
+| --- | --- |
+| `@pytest.mark.gpu` | One CUDA GPU |
+| `@pytest.mark.gpu(sm_min=90)` | Compute capability 9.0 or newer |
+| `@pytest.mark.gpu(sm=(100, 103))` | Exactly SM100 or SM103 |
+| `@pytest.mark.gpu(count=2)` | Two local CUDA GPUs |
+| `@pytest.mark.gpu(count=2, sm=(100, 103))` | Two local GPUs, each SM100 or SM103 |
+
+The distributed GPU tests use NCCL. Tests that exchange GPU memory directly request the `peer_store` fixture, which checks bidirectional access before spawning workers. Other two-GPU tests can run without peer access.
+
+Run `ruff format` and `ruff check` before committing. The wheel, source distribution and training image exclude the tests.

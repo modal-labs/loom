@@ -50,3 +50,6 @@ source-exclude = ["*_test.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["loom"]
+markers = [
+    "gpu(count=1, sm=None, sm_min=0): require local CUDA GPUs with an exact SM from a tuple or a minimum SM",
+]

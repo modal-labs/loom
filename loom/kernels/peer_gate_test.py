@@ -8,10 +8,7 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires Blackwell blockscaled matrix multiply",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_staged_gate_replays_changing_routes_and_offsets() -> None:
     from loom.kernels.blockscaled_moe import NativeNVFP4Weight
     from loom.kernels.inkling_quant import InklingPackedWeight

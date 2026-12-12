@@ -5,10 +5,7 @@ import torch
 
 from loom.numerics import DType
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="the native NVFP4 adjoint cast requires Blackwell",
-)
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 @pytest.mark.parametrize("n,k", [(32, 32), (160, 224), (256, 384)])

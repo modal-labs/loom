@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 
 import pytest
 import torch
@@ -149,15 +148,8 @@ def _worker(rank: int, store: str, provider: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires two peer-addressable Blackwell GPUs",
-)
+@pytest.mark.gpu(count=2, sm=(100, 103))
 @pytest.mark.parametrize("provider", ["peer", "mxfp8", "scatter", "scatter_dx"])
-def test_dynamic_peer_routes_cuda_graph(tmp_path: Path, provider: str) -> None:
+def test_dynamic_peer_routes_cuda_graph(peer_store: str, provider: str) -> None:
     pytest.importorskip("quack")
-    torch.multiprocessing.spawn(
-        _worker, args=(str(tmp_path / "store"), provider), nprocs=2
-    )
+    torch.multiprocessing.spawn(_worker, args=(peer_store, provider), nprocs=2)

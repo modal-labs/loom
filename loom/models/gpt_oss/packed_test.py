@@ -43,7 +43,8 @@ def make_packed(config: GptOssConfig) -> PackedExperts:
     return bank
 
 
-def test_nibble_order_and_power_of_two_scales() -> None:
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_nibble_order_and_power_of_two_scales(device: str) -> None:
     # Nibble IDs increase from zero to 15 twice in source coefficient order.
     pairs = [low + ((low + 1) << 4) for low in range(0, 16, 2)] * 2
     blocks = (
@@ -58,9 +59,8 @@ def test_nibble_order_and_power_of_two_scales() -> None:
         dtype=torch.bfloat16,
     )
     reference = torch.stack([expect * 0.5, expect * 2]).unsqueeze(0)
-    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
-        actual = decode_weight(blocks.to(device), scales.to(device)).cpu()
-        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    actual = decode_weight(blocks.to(device), scales.to(device)).cpu()
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
 def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
@@ -145,10 +145,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         torch.testing.assert_close(value, expected, atol=0, rtol=0, msg=name)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native MXFP4 MMA requires Blackwell",
-)
+@pytest.mark.gpu(sm=(100, 103))
 def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     from quack.blockscaled.quantize import to_mxfp4
 

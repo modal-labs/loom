@@ -88,10 +88,9 @@ def compare_fused_expert_lora(rank: int) -> dict[str, object]:
     }
 
 
+@pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("rank", [8, 5])
 def test_packed_fused_expert_lora_backward(rank: int) -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("BF16 grouped GEMMs require Hopper or Blackwell CUDA")
     if not hasattr(torch.nn.functional, "grouped_mm"):
         pytest.skip("the native grouped GEMM path requires Torch grouped_mm")
     compare_fused_expert_lora(rank)

@@ -55,10 +55,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
             torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_bf16_supported(including_emulation=False),
-    reason="requires native CUDA BF16",
-)
+@pytest.mark.gpu(sm_min=80)
 def test_combined_head_mixed_adapters_and_updated_weights() -> None:
     torch.manual_seed(610)
     base = torch.nn.Linear(64, 2301, bias=False, device="cuda", dtype=torch.bfloat16)
@@ -116,10 +113,7 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_bf16_supported(including_emulation=False),
-    reason="requires native CUDA BF16",
-)
+@pytest.mark.gpu(sm_min=80)
 def test_combined_head_preserves_tiny_confident_target_gradient() -> None:
     base = torch.nn.Linear(32, 2301, bias=False, device="cuda", dtype=torch.bfloat16)
     head = LoRALinear(base.requires_grad_(False), 8)
@@ -140,9 +134,7 @@ def test_combined_head_preserves_tiny_confident_target_gradient() -> None:
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="fused classifier requires CUDA"
-)
+@pytest.mark.gpu
 def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
     torch.manual_seed(273)
     dtype = (

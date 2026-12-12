@@ -381,11 +381,7 @@ def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability()[0] not in (9, 10, 11),
-    reason="requires two FA4-capable GPUs",
-)
+@pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))
 @pytest.mark.parametrize(
     "lengths", [(128, 192), (129, 191)], ids=["aligned", "both-padded"]
 )

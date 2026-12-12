@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -15,12 +14,7 @@ from loom.numerics import DType
 GateUpBackend = Literal["peer", "staged", "dist-moe"]
 FP4 = Literal["mxfp4", "nvfp4"]
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability()[0] != 10,
-    reason="requires two peer-addressable Blackwell GPUs",
-)
+pytestmark = pytest.mark.gpu(count=2, sm=(100, 103))
 
 
 def _worker(
@@ -307,7 +301,7 @@ def _worker(
     ],
 )
 def test_nvfp4_peer_reuse_matches_native_all_to_all(
-    tmp_path: Path,
+    peer_store: str,
     backend: GateUpBackend,
     align_experts: bool,
     fuse_gate_grad_cast: bool,
@@ -316,26 +310,26 @@ def test_nvfp4_peer_reuse_matches_native_all_to_all(
         pytest.importorskip("dist_moe")
     torch.multiprocessing.spawn(
         _worker,
-        args=(str(tmp_path / "store"), backend, align_experts, fuse_gate_grad_cast),
+        args=(peer_store, backend, align_experts, fuse_gate_grad_cast),
         nprocs=2,
     )
 
 
 @pytest.mark.parametrize("precision", ["mxfp4", "nvfp4"])
-def test_biased_peer_with_unequal_inputs(tmp_path: Path, precision: FP4) -> None:
+def test_biased_peer_with_unequal_inputs(peer_store: str, precision: FP4) -> None:
     torch.multiprocessing.spawn(
         _worker,
-        args=(str(tmp_path / "store"), "staged", False, False, False, precision),
+        args=(peer_store, "staged", False, False, False, precision),
         nprocs=2,
     )
 
 
 @pytest.mark.parametrize("align_experts", [False, True])
 def test_mixed_adapter_slots_match_independent_lora(
-    tmp_path: Path, align_experts: bool
+    peer_store: str, align_experts: bool
 ) -> None:
     torch.multiprocessing.spawn(
         _worker,
-        args=(str(tmp_path / "store"), "staged", align_experts, True, True),
+        args=(peer_store, "staged", align_experts, True, True),
         nprocs=2,
     )

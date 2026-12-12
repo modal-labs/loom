@@ -3,11 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native MXFP8 comparisons require Blackwell",
-)
+
 @pytest.mark.parametrize("sum_inputs", [False, True])
 @pytest.mark.parametrize(
     "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
@@ -51,10 +49,6 @@ def test_gated_gradient_matches_separate_cast(
         assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native MXFP8 comparisons require Blackwell",
-)
 @pytest.mark.parametrize("activation", ["clipped_swiglu", "softcapped_swiglu"])
 def test_saved_preactivation_replay(activation: str) -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
@@ -120,10 +114,6 @@ def test_saved_preactivation_replay(activation: str) -> None:
             )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native stochastic E4M3 conversion requires Blackwell",
-)
 def test_row_cast_consumes_all_four_philox_words() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
@@ -139,10 +129,6 @@ def test_row_cast_consumes_all_four_philox_words() -> None:
     assert codes[0, :16].view(torch.uint8).tolist() == list(expected)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="native stochastic E4M3 conversion requires Blackwell",
-)
 def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     from loom.kernels.gated_mxfp8_backward import gated_mxfp8_backward
     from loom.kernels.rounding_rng import SeedGenerator

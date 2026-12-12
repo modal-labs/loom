@@ -1,20 +1,15 @@
 import pytest
 import torch
 
-from loom.kernels.ep_transport import decode_rows, encode_rows
 
-requires_e4m3 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
-    reason="CUDA SM89+ required for native E4M3",
-)
-
-
-@requires_e4m3
+@pytest.mark.gpu(sm_min=89)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 17, 4608])
 def test_wire_bytes_scales_padding_and_roundtrip(
     width: int, dtype: torch.dtype
 ) -> None:
+    from loom.kernels.ep_transport import decode_rows, encode_rows
+
     torch.manual_seed(73)
     # A column-strided source exercises matrices taken from larger buffers.
     x = torch.randn(4, 2 * width, device="cuda", dtype=dtype)[:, 1::2]
@@ -45,8 +40,10 @@ def test_wire_bytes_scales_padding_and_roundtrip(
     )
 
 
-@requires_e4m3
+@pytest.mark.gpu(sm_min=89)
 def test_moved_rows_and_unaligned_wire() -> None:
+    from loom.kernels.ep_transport import decode_rows, encode_rows
+
     x = torch.tensor([[448.0, 1.0625, -0.0], [0.5, -0.5, 0], [2, 3, 4]], device="cuda")
     wire = encode_rows(x)
     # A pitch-wide, contiguous view can have an unaligned base address, and
@@ -64,8 +61,10 @@ def test_moved_rows_and_unaligned_wire() -> None:
     assert wire[0, :3].tolist() == [0x7E, 0x38, 0x80]
 
 
-@requires_e4m3
+@pytest.mark.gpu(sm_min=89)
 def test_empty_rows_and_nonfinite_policy() -> None:
+    from loom.kernels.ep_transport import decode_rows, encode_rows
+
     empty = torch.empty(0, 5, device="cuda", dtype=torch.bfloat16)
     assert encode_rows(empty).shape == (0, 12)
     assert decode_rows(encode_rows(empty), 5, empty.dtype).shape == (0, 5)
@@ -81,8 +80,10 @@ def test_empty_rows_and_nonfinite_policy() -> None:
     assert result[1].count_nonzero() == 0
 
 
-@requires_e4m3
+@pytest.mark.gpu(sm_min=89)
 def test_extreme_finite_scales() -> None:
+    from loom.kernels.ep_transport import decode_rows, encode_rows
+
     tiny = torch.finfo(torch.float32).tiny
     max_float = torch.finfo(torch.float32).max
     x = torch.tensor([[tiny, -tiny], [max_float, -max_float]], device="cuda")
@@ -95,6 +96,9 @@ def test_extreme_finite_scales() -> None:
 
 
 def test_invalid_input_rejected_before_launch() -> None:
+    pytest.importorskip("triton")
+    from loom.kernels.ep_transport import decode_rows, encode_rows
+
     with pytest.raises(ValueError, match="2D BF16 or FP32"):
         encode_rows(torch.ones(4))
     with pytest.raises(ValueError, match="2D BF16 or FP32"):

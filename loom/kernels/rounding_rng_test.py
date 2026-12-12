@@ -59,7 +59,7 @@ def test_packed_rounding_and_full_word_draws_share_disjoint_blocks() -> None:
         gen.reserve_rounding(16 * ((1 << 64) - 1) + 1)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+@pytest.mark.gpu
 def test_cuda_graph_reservation_advances_and_checkpoint_replays_exactly() -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     start = {"seed": (1 << 64) - 7, "block_offset": (1 << 32) - 2}
@@ -98,7 +98,7 @@ def test_cuda_graph_reservation_advances_and_checkpoint_replays_exactly() -> Non
     assert gen.state_dict() == reference.state_dict()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA streams")
+@pytest.mark.gpu
 def test_concurrent_streams_reserve_disjoint_blocks() -> None:
     gen = SeedGenerator(19, "cuda")
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]

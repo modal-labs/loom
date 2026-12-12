@@ -15,7 +15,7 @@ platform = "linux/arm64" if gpu.split(":")[0] == "GB200" else None
 if modal.is_local() and gpu.split(":")[0] in ("B300", "GB200"):
     # Grace hosts use runc. B300 peers exchange CUDA allocation FDs locally.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
-image = (
+base_image = (
     modal.Image.from_registry(
         "nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.14", platform=platform
     )
@@ -25,9 +25,9 @@ image = (
     .apt_install("build-essential")  # Triton compiles host launchers for FlexAttention.
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})
     .pip_install_from_pyproject(str(Path(__file__).with_name("pyproject.toml")))
-    .add_local_python_source(
-        "loom", ignore=["**", "!**/*.py", "**/*_test.py", "**/.*", "**/__pycache__"]
-    )
+)
+image = base_image.add_local_python_source(
+    "loom", ignore=["**", "!**/*.py", "**/*_test.py", "**/.*", "**/__pycache__"]
 )
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)

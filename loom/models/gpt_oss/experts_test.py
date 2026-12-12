@@ -89,8 +89,6 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> dict[str, 
 def test_grouped_dispatch_matches_eager_with_empty_and_uneven_experts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pytest
-
     pytest.importorskip("transformers")
 
     # Test routing and autograd independently of a CUDA-specific grouped kernel.
@@ -109,11 +107,10 @@ def test_grouped_dispatch_matches_eager_with_empty_and_uneven_experts(
         assert errors[k]["relative_l2"] < 1e-5
 
 
+@pytest.mark.gpu
 def test_native_grouped_bf16_cuda() -> None:
-    import pytest
-
-    if not torch.cuda.is_available() or not hasattr(torch.nn.functional, "grouped_mm"):
-        pytest.skip("requires CUDA and native torch.nn.functional.grouped_mm")
+    if not hasattr(torch.nn.functional, "grouped_mm"):
+        pytest.skip("requires torch.nn.functional.grouped_mm")
     pytest.importorskip("transformers")
     bank = compare_expert_bank("cuda", torch.bfloat16, 2880)
     for k in ("output", "hidden_gradient", "routing_score_gradient"):
@@ -123,11 +120,8 @@ def test_native_grouped_bf16_cuda() -> None:
     assert max(x["relative_l2"] for x in model["adapter_gradients"].values()) < 0.05
 
 
+@pytest.mark.gpu(sm=(100, 103))
 def test_cute_gpt_oss_model_forward_backward() -> None:
-    import pytest
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("requires Blackwell SM100/SM103")
     pytest.importorskip("quack")
     pytest.importorskip("transformers")
     # Full training checks both checkpoint-native base matrices and the two
@@ -140,8 +134,6 @@ def test_cute_gpt_oss_model_forward_backward() -> None:
 
 
 def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
-    import pytest
-
     from loom.models.gpt_oss.experts import cute_forward
 
     pytest.importorskip("transformers")

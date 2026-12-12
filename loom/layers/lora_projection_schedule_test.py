@@ -57,7 +57,7 @@ def test_stacked_adapter_projections_read_input_once_per_slot() -> None:
     assert list(layers.state_dict()) == list(reference.state_dict())
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA streams required")
+@pytest.mark.gpu
 @pytest.mark.parametrize("stacked", [False, True])
 @pytest.mark.parametrize("fused", [False, True])
 def test_adapter_streams_on_nondefault_caller(stacked: bool, fused: bool) -> None:
@@ -78,7 +78,7 @@ def test_adapter_streams_on_nondefault_caller(stacked: bool, fused: bool) -> Non
             torch.testing.assert_close(t, ref, rtol=3e-4, atol=3e-5)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel required")
+@pytest.mark.gpu
 @pytest.mark.parametrize("sizes", [(19, 2), (1, 64, 3), (31, 1, 8, 17)])
 def test_fused_adapter_add_matches_cat_with_strided_adjoint(
     sizes: tuple[int, ...],
@@ -105,9 +105,7 @@ def test_fused_adapter_add_matches_cat_with_strided_adjoint(
         torch.testing.assert_close(t, ref, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA BF16 QKV projections required"
-)
+@pytest.mark.gpu
 def test_single_active_adapter_uses_stacked_qkv() -> None:
     device = torch.device("cuda")
     layers = _projections(device, torch.bfloat16)
