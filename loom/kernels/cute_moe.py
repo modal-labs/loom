@@ -1,0 +1,540 @@
+"""Rank-local Blackwell gated MoE. Input and output rows are expert-sorted.
+
+QuACK supplies the CuTeDSL grouped GEMM mainloops. Loom supplies the W13
+projection/activation and W2 input-gradient/activation-adjoint epilogues.
+Optional shared-outer LoRA uses the same interleaved preactivation/dpreact.
+"""
+
+from dataclasses import replace
+from functools import lru_cache
+
+import torch
+from torch.nn import functional as F
+
+from ..layers.moe_config import MoEActivation
+
+
+@lru_cache(maxsize=32)
+def _config(device, tile_m, tile_n, cluster_m, cluster_n):
+    from quack.gemm_config import default_config
+
+    return replace(
+        default_config(device),
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+    )
+
+
+def _values(bank):
+    # Keep only resident low-precision weights between forward and backward.
+    return bank if isinstance(bank, torch.Tensor) else bank.dequantize()
+
+
+def _project(x, weights, cu, config, residual=None):
+    from quack.gemm_interface import gemm_tuned
+
+    out = x.new_empty((x.size(0), weights.size(-1)))
+    gemm_tuned.fn(x, weights, out, C=residual, cu_seqlens_m=cu, config=config)
+    return out
+
+
+class _FactorProjection(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, bank, cu):
+        from quack.gemm_interface import gemm
+
+        ctx.save_for_backward(x, bank, cu)
+        return gemm(x, bank.mT, cu_seqlens_m=cu, tuned=False)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from quack.gemm_interface import gemm
+
+        x, bank, cu = ctx.saved_tensors
+        grad = grad.contiguous()
+        dx = (
+            gemm(grad, bank, cu_seqlens_m=cu, tuned=False)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dw = (
+            gemm(grad.T, x, cu_seqlens_k=cu, tuned=False)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return dx, dw, None
+
+
+class _ExpertProjection(torch.autograd.Function):
+    """Grouped BF16 expert projection with input and optional base-weight gradients."""
+
+    @staticmethod
+    def forward(ctx, rows, bank, cu, config):
+        ctx.packed = None if isinstance(bank, torch.Tensor) else bank
+        ctx.config = config
+        ctx.save_for_backward(
+            rows if ctx.needs_input_grad[1] else None,
+            bank if ctx.packed is None else None,
+            cu,
+        )
+        return _project(rows, _values(bank).mT, cu, config)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from quack.gemm_interface import gemm
+
+        rows, bank, cu = ctx.saved_tensors
+        if bank is None:
+            bank = ctx.packed
+        grad = grad.contiguous()
+        dx = (
+            _project(grad, _values(bank), cu, ctx.config)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dw = (
+            gemm(grad.T, rows, cu_seqlens_k=cu, tuned=False)
+            if rows is not None
+            else None
+        )
+        return dx, dw, None, None
+
+
+class _InterleaveFactors(torch.autograd.Function):
+    """Combine two rank-r expands into one rank-2r interleaved expansion."""
+
+    @staticmethod
+    def forward(ctx, gate, up, dtype):
+        experts, intermediate, rank = gate.shape
+        w = torch.zeros(
+            (experts, 2 * intermediate, 2 * rank), device=gate.device, dtype=dtype
+        )
+        w[:, ::2, :rank].copy_(gate)
+        w[:, 1::2, rank:].copy_(up)
+        return w
+
+    @staticmethod
+    def backward(ctx, grad):
+        rank = grad.size(-1) // 2
+        return grad[:, ::2, :rank], grad[:, 1::2, rank:], None
+
+
+class _RoutedMLP(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        rows,
+        cu,
+        gate_up,
+        down,
+        gate_delta,
+        down_a,
+        down_b,
+        config,
+        shared,
+        factor_bank,
+        projection_stream,
+        activation,
+    ):
+        from quack.gemm_interface import gemm
+
+        from .cute_moe_epilogues import expert_epilogues
+
+        gate_up_act, gate_up_lora_act, _, _ = expert_epilogues(activation)
+        ctx.activation = activation
+
+        if factor_bank is not None:
+            # The base result is available as C; the completed shared-A program
+            # and its expansion are first consumed by this fused activation.
+            if projection_stream is not None:
+                main = torch.cuda.current_stream(shared.device)
+                main.wait_stream(projection_stream)
+                shared.record_stream(main)
+            activations = gate_up_lora_act(
+                shared,
+                factor_bank.mT,
+                gate_delta,
+                cu_seqlens_m=cu,
+                config=config,
+                tuned=False,
+            )
+        else:
+            epilogue = gate_up_act if gate_delta is None else gate_up_lora_act
+            activations = epilogue(
+                rows,
+                _values(gate_up).mT,
+                gate_delta,
+                cu_seqlens_m=cu,
+                config=config,
+                tuned=False,
+            )
+        act = activations["activated"]
+        reduced = None
+        if down_a is None:
+            out = _project(act, _values(down).mT, cu, config)
+        elif factor_bank is not None:
+            base = _project(act, _values(down).mT, cu, config)
+            reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
+            out = torch.addmm(base, reduced, down_b.T)
+        else:
+            reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
+            residual = F.linear(reduced, down_b)
+            out = _project(act, _values(down).mT, cu, config, residual=residual)
+        # Tensor banks use save_for_backward for normal pytorch version checks.
+        # Packed banks are immutable descriptors of non-trainable tensors.
+        ctx.packed_gate_up = None if isinstance(gate_up, torch.Tensor) else gate_up
+        ctx.packed_down = None if isinstance(down, torch.Tensor) else down
+        ctx.config = config
+        ctx.save_for_backward(
+            cu,
+            activations["D"],
+            rows if ctx.needs_input_grad[2] else None,
+            act if ctx.needs_input_grad[3] or ctx.needs_input_grad[5] else None,
+            gate_up if ctx.packed_gate_up is None else None,
+            down if ctx.packed_down is None else None,
+            down_a,
+            down_b,
+            reduced if ctx.needs_input_grad[6] else None,
+            shared if ctx.needs_input_grad[9] else None,
+            factor_bank if ctx.needs_input_grad[8] else None,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        from quack.gemm_interface import gemm
+
+        from .cute_moe_epilogues import expert_epilogues
+
+        _, _, down_dgrad_act, down_lora_dgrad_act = expert_epilogues(ctx.activation)
+
+        (
+            cu,
+            preact,
+            rows,
+            act,
+            gate_up,
+            down,
+            down_a,
+            down_b,
+            reduced,
+            shared,
+            factor_bank,
+        ) = ctx.saved_tensors
+        grad = grad.contiguous()
+        if gate_up is None:
+            gate_up = ctx.packed_gate_up
+        if down is None:
+            down = ctx.packed_down
+        kwargs = {"cu_seqlens_m": cu, "config": ctx.config, "tuned": False}
+        need = ctx.needs_input_grad
+        need_preact = any(need[j] for j in (0, 2, 4, 8, 9))
+        dpre = d_down_a = d_down_b = None
+        if down_a is not None:
+            if need[6]:
+                d_down_b = grad.T @ reduced
+            if need[5] or need_preact:
+                d_reduced = grad @ down_b
+                if need[5]:
+                    d_down_a = gemm(d_reduced.T, act, cu_seqlens_k=cu, tuned=False)
+                if need_preact:
+                    delta = gemm(d_reduced, down_a, cu_seqlens_m=cu, tuned=False)
+                    dpre = down_lora_dgrad_act(
+                        grad, _values(down), preact, delta=delta, **kwargs
+                    )["D"]
+        elif need_preact:
+            dpre = down_dgrad_act(grad, _values(down), preact, **kwargs)["D"]
+        dx = _project(dpre, _values(gate_up), cu, ctx.config) if need[0] else None
+        d_gate_up = (
+            gemm(dpre.T, rows, cu_seqlens_k=cu, tuned=False) if need[2] else None
+        )
+        d_down = gemm(grad.T, act, cu_seqlens_k=cu, tuned=False) if need[3] else None
+        return (
+            dx,
+            None,
+            d_gate_up,
+            d_down,
+            dpre if need[4] else None,
+            d_down_a,
+            d_down_b,
+            None,
+            gemm(dpre, factor_bank, cu_seqlens_m=cu, tuned=False) if need[8] else None,
+            gemm(dpre.T, shared, cu_seqlens_k=cu, tuned=False) if need[9] else None,
+            None,
+            None,
+        )
+
+
+def _pointwise_mlp(
+    rows,
+    cu,
+    gate_up,
+    down,
+    deltas,
+    down_a,
+    down_b,
+    config,
+    activation,
+    preactivation,
+    gate_up_bias,
+    down_bias,
+):
+    from .moe_activation import gated_activation
+
+    def project(x, bank):
+        if getattr(bank, "native_blockscaled", False):
+            return bank.project(x, cu)
+        return _ExpertProjection.apply(x, bank, cu, config)
+
+    expert_ids = None
+    if gate_up_bias is not None or down_bias is not None:
+        expert_ids = torch.searchsorted(
+            cu[1:],
+            torch.arange(rows.size(0), device=rows.device, dtype=cu.dtype),
+            right=True,
+        )
+    if preactivation is None:
+        preactivation = project(rows, gate_up)
+    if gate_up_bias is not None:
+        preactivation = preactivation + gate_up_bias.index_select(0, expert_ids).to(
+            rows.dtype
+        )
+    act = gated_activation(preactivation, *(deltas or ()), activation=activation)
+    out = project(act, down)
+    if down_bias is not None:
+        out = out + down_bias.index_select(0, expert_ids).to(rows.dtype)
+    if down_a is not None:
+        low = _FactorProjection.apply(act, down_a, cu)
+        out = out + F.linear(low, down_b)
+    return out
+
+
+def routed_mlp(
+    rows,
+    ends,
+    gate_up,
+    down,
+    *,
+    lora=None,
+    shared_reduced=None,
+    activation=MoEActivation.SWIGLU,
+    gate_up_bias=None,
+    down_bias=None,
+    schedule="base",
+    projection_stream=None,
+    tile_m=128,
+    tile_n=128,
+    cluster_m=1,
+    cluster_n=1,
+):
+    """Apply one MoE layer's local experts to sorted BF16 rows on Blackwell.
+
+    ends contains exclusive row ends in expert order. It must be int32,
+    nondecreasing, and end at M. Repeated ends denote empty experts. gate_up is [E,2I,H] with interleaved
+    gate/up rows and down is [E,H,I]. Each bank is a BF16 tensor (trainable or
+    frozen), a frozen InklingPackedWeight, or a prepared native block-scaled
+    bank. The caller owns routing and combine.
+
+    activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
+    or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
+    Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] use a
+    separate activation kernel and are added before their BF16 LoRA residuals.
+
+    lora contains gate_A [r,H], gate_B [E,I,r], up_A [r,H], up_B [E,I,r],
+    down_A [E,r,I], and down_B [H,r], in that order. FP32 master tensors
+    compute in BF16. shared_reduced optionally supplies the routed [M,2r]
+    gate-A/up-A result already computed before dispatch; gradients flow back
+    through it to the source inputs and shared factors.
+
+    For BF16 GEMMs, the base schedule fuses gating into the wide W13 projection.
+    The adapter schedule runs W13 first and gates inside a rank-2r expansion GEMM.
+    An optional CUDA projection_stream overlaps the shared-A projection with
+    W13 on the caller's stream; with a precomputed shared_reduced the stream
+    identifies its producer. The native block-scaled base schedule also overlaps
+    W13 and shared A; its pointwise kernel combines LoRA residuals and activation,
+    and its adjoint computes all three input gradients in one launch.
+    """
+    activation = MoEActivation(activation).value
+    if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
+        raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
+    if torch.cuda.get_device_capability(rows.device)[0] != 10:
+        raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
+    experts, width, hidden = gate_up.shape
+    intermediate = width // 2
+    if (
+        width % 2
+        or rows.size(1) != hidden
+        or tuple(down.shape) != (experts, hidden, intermediate)
+        or ends.dtype != torch.int32
+        or ends.shape != (experts,)
+        or ends.device != rows.device
+    ):
+        raise ValueError("incompatible expert projection shapes or cumulative ends")
+    for weight in (gate_up, down):
+        if weight.device != rows.device or (
+            isinstance(weight, torch.Tensor) and weight.dtype != rows.dtype
+        ):
+            raise ValueError("expert banks must be BF16 or packed, on the input device")
+    for bias, channels in ((gate_up_bias, width), (down_bias, hidden)):
+        if bias is not None and (
+            bias.shape != (experts, channels)
+            or bias.device != rows.device
+            or not bias.is_floating_point()
+        ):
+            raise ValueError(
+                "expert biases must be floating [experts, output_channels] on the input device"
+            )
+    native = getattr(gate_up, "native_blockscaled", False)
+    pointwise = native or gate_up_bias is not None or down_bias is not None
+    if native != getattr(down, "native_blockscaled", False) or (
+        native and type(gate_up) is not type(down)
+    ):
+        raise ValueError("both expert banks must use the same native block-scaled path")
+    if native and schedule != "base":
+        raise ValueError("native block-scaled MMA currently uses the base schedule")
+    if schedule not in ("base", "adapter"):
+        raise ValueError("schedule must be 'base' or 'adapter'")
+    if schedule == "adapter" and lora is None:
+        raise ValueError("the adapter schedule requires LoRA factors")
+    if projection_stream is not None and (
+        (schedule != "adapter" and not pointwise)
+        or lora is None
+        or projection_stream.device != rows.device
+    ):
+        raise ValueError(
+            "projection_stream requires LoRA, the adapter or separate activation schedule, and the input device"
+        )
+    if shared_reduced is not None and lora is None:
+        raise ValueError("shared_reduced requires LoRA factors")
+    if lora is not None:
+        gate_a, gate_b, up_a, up_b, down_a, down_b = lora
+        rank = gate_a.size(0)
+        expected = ((rank, hidden), (experts, intermediate, rank)) * 2 + (
+            (experts, rank, intermediate),
+            (hidden, rank),
+        )
+        if rank < 1 or any(
+            v.shape != s or v.device != rows.device or not v.is_floating_point()
+            for v, s in zip(lora, expected, strict=True)
+        ):
+            raise ValueError("invalid shapes or devices for shared-outer LoRA factors")
+        if shared_reduced is not None and (
+            shared_reduced.shape != (rows.size(0), 2 * rank)
+            or shared_reduced.device != rows.device
+            or shared_reduced.dtype != rows.dtype
+        ):
+            raise ValueError(
+                "shared_reduced must be BF16 [rows, 2*rank] on the input device"
+            )
+
+    if not rows.size(0):
+        # All-to-all can deliver no tokens to this rank. Retain zero gradients
+        # for every differentiable input without launching a zero-tile GEMM.
+        if projection_stream is not None and shared_reduced is not None:
+            stream = torch.cuda.current_stream(rows.device)
+            stream.wait_stream(projection_stream)
+            shared_reduced.record_stream(stream)
+        out = rows
+        tensors = [
+            gate_up,
+            down,
+            gate_up_bias,
+            down_bias,
+            *(lora or ()),
+            shared_reduced,
+        ]
+        for value in tensors:
+            value = getattr(value, "master", value)
+            if isinstance(value, torch.Tensor) and value.requires_grad:
+                out = out + value.narrow(0, 0, 0).sum().to(rows.dtype)
+        return out
+
+    cu = F.pad(ends, (1, 0))
+    config = (
+        None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
+    )
+    delta = down_a = down_b = factor_bank = shared = preactivation = None
+    if lora is not None:
+        gate_a, gate_b, up_a, up_b, down_a, down_b = lora
+        if schedule == "adapter" or (pointwise and projection_stream is not None):
+            if projection_stream is not None and shared_reduced is None:
+                # Capture input readiness BEFORE enqueuing W13. Waiting on
+                # the main stream after the base launch would serialize A.
+                projection_stream.wait_stream(torch.cuda.current_stream(rows.device))
+            if native:
+                preactivation = gate_up.project(rows, cu)
+            elif pointwise:
+                preactivation = _ExpertProjection.apply(rows, gate_up, cu, config)
+            else:
+                delta = _ExpertProjection.apply(rows, gate_up, cu, config)
+        if shared_reduced is None:
+            with torch.cuda.stream(projection_stream):
+                shared_reduced = F.linear(
+                    rows, torch.cat((gate_a, up_a)).to(rows.dtype)
+                )
+                if projection_stream is not None:
+                    for tensor in (rows, gate_a, up_a):
+                        tensor.record_stream(projection_stream)
+        # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
+        # Pad operands only; checkpoint tensors and their gradients retain r.
+        extra = -rank % 8
+        if extra:
+            with torch.cuda.stream(projection_stream):
+                shared_reduced = F.pad(
+                    shared_reduced.reshape(-1, 2, rank), (0, extra)
+                ).flatten(1)
+            gate_b, up_b = F.pad(gate_b, (0, extra)), F.pad(up_b, (0, extra))
+            down_a = F.pad(down_a, (0, 0, 0, extra))
+            down_b = F.pad(down_b, (0, extra))
+        if schedule == "adapter" and not pointwise:
+            shared = shared_reduced
+            factor_bank = _InterleaveFactors.apply(gate_b, up_b, rows.dtype)
+            # Gradients for the wide gate projection flow through _ExpertProjection.
+            gate_up = rows = None
+        else:
+            if projection_stream is not None:
+                # W13 has already launched; only the low-rank expansions need A.
+                stream = torch.cuda.current_stream(rows.device)
+                stream.wait_stream(projection_stream)
+                shared_reduced.record_stream(stream)
+            gate_r, up_r = shared_reduced.chunk(2, dim=-1)
+            gate = _FactorProjection.apply(
+                gate_r.contiguous(), gate_b.to(rows.dtype), cu
+            )
+            up = _FactorProjection.apply(up_r.contiguous(), up_b.to(rows.dtype), cu)
+            delta = (
+                (gate, up) if pointwise else torch.stack((gate, up), dim=-1).flatten(1)
+            )
+        down_a = down_a.to(shared_reduced.dtype)
+        down_b = down_b.to(shared_reduced.dtype)
+    if pointwise:
+        return _pointwise_mlp(
+            rows,
+            cu,
+            gate_up,
+            down,
+            delta,
+            down_a,
+            down_b,
+            config,
+            activation,
+            preactivation,
+            gate_up_bias,
+            down_bias,
+        )
+    return _RoutedMLP.apply(
+        rows,
+        cu,
+        gate_up,
+        down,
+        delta,
+        down_a,
+        down_b,
+        config,
+        shared,
+        factor_bank,
+        projection_stream,
+        activation,
+    )

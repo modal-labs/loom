@@ -1,0 +1,169 @@
+"""Gated activations and adjoints for native block-scaled expert GEMMs."""
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+from ..layers.moe_config import MoEActivation
+
+
+@triton.jit
+def _tanh(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        constraints="=f,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _swiglu(
+    P,
+    DG,
+    DU,
+    DY,
+    OUT,
+    GD,
+    UD,
+    size,
+    ACTIVATION: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    RESIDUAL: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
+    # Load/store gate and up as neighboring BF16 lanes in one transaction.
+    pair = tl.program_id(0).to(tl.int64) * (2 * TILE) + tl.arange(0, 2 * TILE)
+    pair_valid = (pair // 2) < size
+    g, u = tl.split(tl.load(P + pair, pair_valid, 0).reshape(TILE, 2).to(tl.float32))
+    if RESIDUAL:
+        # Preserve the BF16 projection/add boundaries used in the reference.
+        g = (
+            (g + tl.load(DG + idx, idx < size, 0).to(tl.float32))
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        u = (
+            (u + tl.load(DU + idx, idx < size, 0).to(tl.float32))
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+    if ACTIVATION == "softcapped_swiglu":
+        if BACKWARD:
+            # The adjoint subtracts tanh² from one. Preserve the residual
+            # derivative close to saturation with full-accuracy FP32 tanh.
+            gate_tanh = libdevice.tanh(g * 0.25)
+            up_tanh = libdevice.tanh(u * 0.04)
+        else:
+            gate_tanh = _tanh(g * 0.25)
+            up_tanh = _tanh(u * 0.04)
+        sigmoid = tl.sigmoid(g)
+        gate = 4.0 * gate_tanh * sigmoid
+        up = 25.0 * up_tanh
+        if BACKWARD:
+            dg = (1.0 - gate_tanh * gate_tanh) * sigmoid + gate * (1.0 - sigmoid)
+            du = 1.0 - up_tanh * up_tanh
+    elif ACTIVATION == "gpt_oss":
+        clipped = tl.minimum(g, 7.0)
+        sigmoid = tl.sigmoid(1.702 * clipped)
+        gate = clipped * sigmoid
+        up = tl.maximum(-7.0, tl.minimum(7.0, u)) + 1.0
+        if BACKWARD:
+            # torch.clamp includes each endpoint in its straight-through interval.
+            dg = tl.where(g <= 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
+            du = tl.where(tl.abs(u) <= 7.0, 1.0, 0.0)
+    else:
+        sigmoid = tl.sigmoid(g)
+        gate = g * sigmoid
+        up = u
+        if BACKWARD:
+            dg = sigmoid + gate * (1.0 - sigmoid)
+            du = 1.0
+    if BACKWARD:
+        dy = tl.load(DY + idx, idx < size, 0).to(tl.float32)
+        dgate = dy * up * dg
+        dup = dy * gate * du
+        tl.store(OUT + pair, tl.join(dgate, dup).reshape(2 * TILE), pair_valid)
+        if RESIDUAL:
+            tl.store(GD + idx, dgate, idx < size)
+            tl.store(UD + idx, dup, idx < size)
+    else:
+        tl.store(OUT + idx, gate * up, idx < size)
+
+
+class _GatedActivation(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pre, gate_delta, up_delta, activation):
+        ctx.activation = activation
+        ctx.save_for_backward(pre, gate_delta, up_delta)
+        m, width = pre.shape
+        out = pre.new_empty((m, width // 2))
+        with torch.cuda.device(pre.device):
+            _swiglu[(triton.cdiv(out.numel(), 512),)](
+                pre,
+                gate_delta,
+                up_delta,
+                None,
+                out,
+                None,
+                None,
+                out.numel(),
+                activation,
+                False,
+                gate_delta is not None,
+                512,
+            )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        pre, gate_delta, up_delta = ctx.saved_tensors
+        out = torch.empty_like(pre)
+        gd = torch.empty_like(gate_delta) if gate_delta is not None else None
+        ud = torch.empty_like(up_delta) if up_delta is not None else None
+        with torch.cuda.device(pre.device):
+            _swiglu[(triton.cdiv(grad.numel(), 512),)](
+                pre,
+                gate_delta,
+                up_delta,
+                grad.contiguous(),
+                out,
+                gd,
+                ud,
+                grad.numel(),
+                ctx.activation,
+                True,
+                gate_delta is not None,
+                512,
+            )
+        return out, gd, ud, None
+
+
+def gated_activation(
+    pre, gate_delta=None, up_delta=None, *, activation=MoEActivation.SWIGLU
+):
+    """Interleaved BF16 gate/up projection with optional per-projection LoRA residuals."""
+    if (
+        pre.ndim != 2
+        or pre.size(1) % 2
+        or not pre.is_cuda
+        or pre.dtype != torch.bfloat16
+    ):
+        raise ValueError("expected a CUDA BF16 [rows, 2*intermediate] projection")
+    if (gate_delta is None) != (up_delta is None):
+        raise ValueError("gate and up LoRA residuals must be supplied together")
+    if gate_delta is not None:
+        shape = (pre.size(0), pre.size(1) // 2)
+        if any(
+            t.shape != shape or t.dtype != pre.dtype or t.device != pre.device
+            for t in (gate_delta, up_delta)
+        ):
+            raise ValueError("gate/up residuals must match the BF16 projection halves")
+        gate_delta, up_delta = gate_delta.contiguous(), up_delta.contiguous()
+    return _GatedActivation.apply(
+        pre.contiguous(), gate_delta, up_delta, MoEActivation(activation).value
+    )
