@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.nn.parallel import DistributedDataParallel
 
 from .layers import LoRALinear
@@ -55,6 +56,14 @@ def _adapter(
 ) -> tuple[dict[str, Any], dict[str, Tensor], tuple[str, str]]:
     if isinstance(model, DistributedDataParallel):
         model = model.module
+    if (
+        isinstance(model, FSDPModule)
+        or getattr(model, "expert_parallel", None) is not None
+    ):
+        raise ValueError(
+            "Adapter files require unsharded weights. Use TrainingState with "
+            "torch.distributed.checkpoint on all ranks for FSDP or EP."
+        )
     known_base = getattr(model, "base_model_name_or_path", None)
     known_revision = getattr(model, "base_model_revision", None)
     if (

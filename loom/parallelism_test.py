@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import sys
 
@@ -8,34 +10,35 @@ from loom import bench
 from loom.parallelism import Parallelism
 
 
-def test_expert_mesh_overlays_dense_ranks() -> None:
-    mesh = Parallelism(dp=2, fsdp=4, ep=8, cp=2)
-    assert mesh.world_size == 16
-    assert Parallelism.from_dict(json.loads(json.dumps(mesh.to_dict()))) == mesh
-    with pytest.raises(ValueError, match="must divide dense world size"):
-        Parallelism(dp=2, fsdp=4, ep=3)
+def test_data_dense_and_expert_layouts_use_the_same_ranks() -> None:
+    mesh = Parallelism(num_gpus=16, cp=4, ep=2, fsdp=8)
+    assert mesh.dp == 4
+    assert mesh.dense_replicas == mesh.expert_replicas == 2
+    assert mesh.efsdp == 4
+    config = {"num_gpus": 16, "cp": 4, "ep": 2, "fsdp": 8}
+    assert json.loads(json.dumps(mesh.to_dict())) == config
+    assert Parallelism.from_dict(config) == Parallelism.from_dict(mesh.report()) == mesh
 
+    wider_ep = Parallelism(num_gpus=16, cp=4, ep=8, fsdp=2)
+    assert wider_ep.dp == mesh.dp
+    assert wider_ep.efsdp == 1
+    assert wider_ep.dense_replicas == 8
+    assert wider_ep.expert_replicas == 2
 
-def test_legacy_report_config() -> None:
-    legacy = {"dp_replicas": 2, "fsdp": 1, "ep": 1, "cp": 1, "pp": 1, "tp": 1}
-    config = Parallelism.from_dict(legacy)
-    assert config == Parallelism(dp=2)
-    assert config.to_dict() == {"dp": 2, "fsdp": 1, "ep": 1, "cp": 1}
-    assert Parallelism.from_dict({"dp": 2, **legacy}) == config
-    with pytest.raises(ValueError, match="disagree"):
-        Parallelism.from_dict({"dp": 3, **legacy})
+    with pytest.raises(ValueError, match="ep=4 must divide fsdp=6"):
+        Parallelism(num_gpus=12, cp=3, ep=4, fsdp=6)
+    with pytest.raises(ValueError, match="ep=3 must divide num_gpus=16"):
+        Parallelism(num_gpus=16, ep=3)
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("dp", True),
+        ("num_gpus", True),
+        ("num_gpus", "2"),
         ("fsdp", 0),
         ("ep", -1),
         ("cp", 2.0),
-        ("dp_replicas", True),
-        ("dp_replicas", "2"),
-        ("dp_replicas", 0),
     ],
 )
 def test_degrees_are_strict_positive_integers(
@@ -45,7 +48,9 @@ def test_degrees_are_strict_positive_integers(
         Parallelism.from_dict({field: value})
 
 
-@pytest.mark.parametrize("config", [{"pp": 2}, {"tp": True}, {"fspd": 1}])
+@pytest.mark.parametrize(
+    "config", [{"pp": 2}, {"tp": True}, {"fspd": 1}, {"dp": 2}, {"efsdp": 2}]
+)
 def test_unrecognized_layout(config: dict[str, int]) -> None:
     with pytest.raises(ValueError):
         Parallelism.from_dict(config)
@@ -54,10 +59,13 @@ def test_unrecognized_layout(config: dict[str, int]) -> None:
 def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setattr(sys, "argv", ["bench"])
-    assert bench.parse_args().parallelism == Parallelism(dp=2)
-    monkeypatch.setattr(sys, "argv", ["bench", "--cp", "2"])
+    assert bench.parse_args().parallelism == Parallelism(num_gpus=2)
+    monkeypatch.setattr(sys, "argv", ["bench", "--fsdp", "2"])
+    assert bench.parse_args().parallelism == Parallelism(num_gpus=2, fsdp=2)
+    monkeypatch.setattr(sys, "argv", ["bench", "--cp", "2", "--fsdp", "2"])
     cp_args = bench.parse_args()
-    assert cp_args.parallelism == Parallelism(cp=2)
+    assert cp_args.parallelism == Parallelism(num_gpus=2, cp=2, fsdp=2)
+    assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
     monkeypatch.setattr(sys, "argv", ["bench", "--cp", "2", "--head-chunk-size", "0"])
     assert bench.parse_args().head_chunk_size == 0
@@ -100,10 +108,10 @@ def test_peer_default_requires_a_local_blackwell_fabric(
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (["--dp", "1"], "torchrun WORLD_SIZE is 2"),
+        (["--dp", "1"], "unrecognized arguments: --dp"),
         (["--ep", "2"], "does not support expert parallelism"),
-        (["--cp", "3"], "torchrun WORLD_SIZE is 2"),
-        (["--fsdp", "2"], "requires fsdp=1"),
+        (["--cp", "3"], "cp=3 must divide num_gpus=2"),
+        (["--fsdp", "3"], "fsdp=3 must divide num_gpus=2"),
     ],
 )
 def test_layout_rejected_before_process_group(

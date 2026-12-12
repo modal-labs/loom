@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from loom import bench
+from loom.prepare_data import sample_lengths
 from loom.token_file import (
     RaggedRows,
     file_microbatches,
@@ -20,16 +21,20 @@ from loom.token_file import (
 np = pytest.importorskip("numpy")
 
 
+def _ragged_rows(lengths: Sequence[int]) -> RaggedRows:
+    offsets = np.cumsum([0, *lengths], dtype=np.int64)
+    return RaggedRows(np.arange(offsets[-1], dtype=np.int32), offsets)
+
+
 def test_ordered_file_packing_keeps_source_tokens_and_labels_across_dp() -> None:
     sizes = [3, 6, 5, 4, 3, 5]
-    offsets = np.cumsum([0, *sizes], dtype=np.int64)
-    rows = RaggedRows(np.arange(offsets[-1], dtype=np.int32), offsets)
+    rows = _ragged_rows(sizes)
+    offsets = rows.offsets
     slots = [2, 0, 1, 2, 0, 1]
     order = sorted(range(len(sizes)), key=slots.__getitem__)
     layout, widths, _ = plan_ragged_batches(
         rows,
         global_tokens=int(offsets[-1]),
-        padded_tokens=None,
         microbatches=1,
         microbatch_size=1,
         world_size=1,
@@ -76,7 +81,7 @@ def test_repartitioning_file_preserves_row_ids(tmp_path: Path) -> None:
             seen = []
             for rank in range(world_size):
                 layout, (start, stop) = plan_file_batches(
-                    array.shape, 24, None, 2, world_size, rank
+                    array.shape, 27, None, 2, world_size, rank
                 )
                 batches = file_microbatches(
                     array, layout, start, 32, torch.device(device)
@@ -148,9 +153,9 @@ def test_token_file_validates_shape_row_count_and_token_range(tmp_path: Path) ->
     with pytest.raises(ValueError):
         load_token_file(path, 5)
     with pytest.raises(ValueError):
-        plan_file_batches(rows.shape, 16, None, 2, 1, 0)
+        plan_file_batches(rows.shape, None, 2, 2, 1, 0)
     with pytest.raises(ValueError):
-        plan_file_batches(rows.shape, 11, None, 2, 1, 0)
+        plan_file_batches(rows.shape, 7, None, 2, 2, 0)
     for invalid in [-1, 10]:
         rows[0, -1] = invalid
         with pytest.raises(ValueError):
@@ -163,46 +168,6 @@ def test_token_file_rejects_stale_provenance(tmp_path: Path) -> None:
     path.with_suffix(".json").write_text(json.dumps({"sha256": "0" * 64}))
     with pytest.raises(ValueError, match="SHA-256"):
         load_token_file(path, 4)
-
-
-@pytest.mark.parametrize("ranks", [1, 2])
-def test_ragged_rows_pad_to_exact_global_capacity(tmp_path: Path, ranks: int) -> None:
-    path = tmp_path / "rows.npz"
-    offsets = np.array([0, 3, 8, 12, 18, 25, 28], dtype=np.int64)
-    tokens = np.arange(28, dtype=np.int32)
-    np.savez(path, tokens=tokens, offsets=offsets)
-    rows, _ = load_token_file(path)
-
-    ids, physical, targets, calls = [], 0, 0, []
-    for rank in range(ranks):
-        layout, widths, (start, stop) = plan_ragged_batches(
-            rows,
-            global_tokens=None,
-            padded_tokens=42,
-            microbatches=None,
-            microbatch_size=2,
-            world_size=ranks,
-            rank=rank,
-            context=8,
-            pad_to_longest=False,
-        )
-        batches = file_microbatches(
-            rows, layout, start, 32, "cpu", widths, pad_token_id=30
-        )
-        assert sum(len(b.input_ids) for b in batches) == stop - start
-        calls.append(len(batches))
-        for b in batches:
-            assert b.input_ids.shape[1] <= 8
-            assert (b.input_ids[~b.loss_mask] == 30).all()
-            ids.extend(
-                [row[mask].tolist() for row, mask in zip(b.input_ids, b.loss_mask)]
-            )
-            physical += b.input_ids.numel()
-            targets += b.loss_mask[:, 1:].sum().item()
-    assert len(set(calls)) == 1
-    assert ids == [tokens[a:b].tolist() for a, b in zip(offsets[:-1], offsets[1:])]
-    assert physical == 42
-    assert targets == 28 - 6
 
 
 @pytest.mark.parametrize(
@@ -248,8 +213,8 @@ def test_ragged_cli_reports_real_work(
             "loom.bench",
             "--token-file",
             str(path),
-            "--padded-batch-tokens",
-            "15",
+            "--global-batch-tokens",
+            "12",
             "--seq-len",
             "6",
             "--microbatch-size",
@@ -266,11 +231,10 @@ def test_ragged_cli_reports_real_work(
     )
     bench.main()
     report = json.loads(report_path.read_text())
-    assert (
-        report["physical_input_tokens_per_step"] == report["padded_batch_tokens"] == 15
-    )
+    # The first two rows share a width of five. The final row needs no padding.
+    assert report["physical_input_tokens_per_step"] == 14
     assert report["real_input_tokens_per_step"] == 12
-    assert report["padding_tokens_per_step"] == 3
+    assert report["padding_tokens_per_step"] == 2
     assert report["steps"][0]["target_tokens"] == 9
     useful = estimate_model_flops(
         build_model("tiny-dense", lora_rank=report["lora_rank"]), [3, 5, 4]
@@ -281,47 +245,47 @@ def test_ragged_cli_reports_real_work(
     )
 
 
-def test_padding_can_require_two_cheaper_columns(tmp_path: Path) -> None:
-    # Three ranks get 3, 2, and 2 sequences. Four spare tokens must pay
-    # for two columns of cost two, even though one column of cost three fits.
-    path = tmp_path / "rows.npz"
-    np.savez(
-        path,
-        tokens=np.arange(14, dtype=np.int32),
-        offsets=np.arange(0, 15, 2, dtype=np.int64),
-    )
-    rows, _ = load_token_file(path)
-    physical = 0
-    for rank in range(3):
-        layout, widths, _ = plan_ragged_batches(
-            rows,
-            global_tokens=None,
-            padded_tokens=18,
-            microbatches=None,
-            microbatch_size=3,
-            world_size=3,
-            rank=rank,
-            context=4,
-            pad_to_longest=False,
+def test_cp2_packs_whole_documents_before_partitioning_across_dp() -> None:
+    # An equal document split needs three calls on one rank and two on the other.
+    budget, cap = 1 << 20, 1 << 18
+    lengths = sample_lengths(8192, budget, 43, cp=2)
+    cursor = 0
+    loads = []
+    for rank in range(2):
+        layout, widths, (start, stop) = pack_file_rows(
+            lengths, lengths, cap, 2, rank, alignment=4
         )
-        assert len(layout) == 1
-        assert max(widths) <= 4
-        physical += len(layout[0]) * widths[0]
-    assert physical == 18
+        assert start == cursor
+        assert [n for pack in layout for n in pack] == lengths[start:stop]
+        assert len(layout) == 2
+        loads.append(list(map(sum, widths)))
+        cursor = stop
+    assert cursor == len(lengths)
+    assert loads == [[261_132, 261_264], [260_892, 260_268]]
+    assert sum(map(sum, loads)) == 1_043_556
+
+
+def test_partial_packs_balance_concurrent_calls_across_dp() -> None:
+    # Three greedy packs need four nonempty calls, with six tokens per pack possible.
+    lengths = [2] * 6 + [6, 6]
+    loads = []
+    seen = []
+    for rank in range(2):
+        layout, widths, (start, stop) = pack_file_rows(lengths, lengths, 10, 2, rank)
+        assert start == len(seen)
+        seen.extend(n for pack in layout for n in pack)
+        assert stop == len(seen)
+        assert len(layout) == 2
+        loads.append(list(map(sum, widths)))
+    assert seen == lengths
+    assert all(abs(a - b) <= 2 for a, b in zip(*loads, strict=True))
 
 
 @pytest.mark.parametrize("world", [1, 2, 3])
-def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(
-    tmp_path: Path, world: int
-) -> None:
-    # The second worker needs more greedy packs than the first one.
+def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(world: int) -> None:
     lengths = [2, 3, 2, 3, 3, 6, 5, 6, 2]
     widths = [3, 3, 3, 3, 3, 6, 5, 6, 2]
-    offsets = np.cumsum([0, *lengths], dtype=np.int64)
-    tokens = np.arange(sum(lengths), dtype=np.int32)
-    path = tmp_path / "ragged.npz"
-    np.savez(path, tokens=tokens, offsets=offsets)
-    rows, _ = load_token_file(path)
+    rows = _ragged_rows(lengths)
     seen = []
     calls = []
     capacity = 0
@@ -354,19 +318,20 @@ def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(
             capacity += n
             targets += batch.loss_mask[:, 1:].sum().item()
     assert calls == [calls[0]] * world
-    assert seen == tokens.tolist() and capacity == sum(widths)
+    assert seen == rows.tokens.tolist() and capacity == sum(widths)
     assert targets == sum(lengths) - len(lengths)
 
 
 @pytest.mark.parametrize(
-    ("manifest", "options", "rows", "physical", "capacity"),
+    ("manifest", "options", "rows", "tokens"),
     [
-        ({"global_batch_tokens": 22}, [], 5, 22, 22),
-        ({"padded_batch_tokens": 23, "global_batch_tokens": 22}, [], 5, 23, 23),
-        ({"padded_batch_tokens": 22}, ["--microbatches", "4"], 4, 15, None),
-        ({"padded_batch_tokens": 22}, ["--global-batch-tokens", "8"], 2, 8, None),
-        ({"padded_batch_tokens": 22}, ["--padded-batch-tokens", "21"], 5, 21, 21),
-        ({}, [], 4, 15, None),
+        ({"batch_tokens": 22}, [], 5, 19),
+        ({"global_batch_tokens": 22}, [], 5, 19),
+        ({"padded_batch_tokens": 23}, [], 5, 19),
+        ({"batch_tokens": 22}, ["--microbatches", "3"], 3, 12),
+        ({"batch_tokens": 22}, ["--global-batch-tokens", "11"], 2, 8),
+        ({}, ["--global-batch-tokens", "24"], 5, 19),
+        ({}, [], 4, 15),
     ],
 )
 def test_ragged_manifest_batch_defaults(
@@ -375,8 +340,7 @@ def test_ragged_manifest_batch_defaults(
     manifest: dict[str, int],
     options: list[str],
     rows: int,
-    physical: int,
-    capacity: int | None,
+    tokens: int,
 ) -> None:
     path = tmp_path / "rows.npz"
     np.savez(
@@ -384,11 +348,12 @@ def test_ragged_manifest_batch_defaults(
         tokens=np.arange(19, dtype=np.int32),
         offsets=np.array([0, 3, 8, 12, 15, 19], dtype=np.int64),
     )
-    path.with_suffix(".json").write_text(
-        json.dumps(
-            {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), **manifest}
+    if manifest:
+        path.with_suffix(".json").write_text(
+            json.dumps(
+                {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), **manifest}
+            )
         )
-    )
     report_path = tmp_path / "report.json"
     monkeypatch.setattr(
         sys,
@@ -411,42 +376,26 @@ def test_ragged_manifest_batch_defaults(
     bench.main()
     report = json.loads(report_path.read_text())
     assert report["sequences_per_step"] == rows
-    assert report["physical_input_tokens_per_step"] == physical
-    assert report.get("padded_batch_tokens") == capacity
+    assert report["real_input_tokens_per_step"] == tokens
+    assert report["physical_input_tokens_per_step"] == tokens
+    assert "padded_batch_tokens" not in report
 
 
 @pytest.mark.parametrize("dp", [1, 2, 3])
-def test_cp_pack_aligns_every_document_and_preserves_global_budget(
-    tmp_path: Path, dp: int
+def test_cp_pack_aligns_each_document_and_masks_only_padding_and_boundaries(
+    dp: int,
 ) -> None:
     lengths = [3, 7, 3, 3, 5, 3, 2, 5, 3, 2, 3, 2]
-    tokens = np.arange(sum(lengths), dtype=np.int32)
-    path = tmp_path / "odd.npz"
-    np.savez(path, tokens=tokens, offsets=np.cumsum([0, *lengths], dtype=np.int64))
-    rows, _ = load_token_file(path)
-    document_rows, widths, _ = plan_ragged_batches(
-        rows,
-        global_tokens=None,
-        padded_tokens=64,
-        microbatches=1,
-        microbatch_size=1,
-        world_size=1,
-        rank=0,
-        context=7,
-        pad_to_longest=False,
-        defer_packed_padding=True,
-    )
-    assert [d[0] for d in document_rows] == widths == lengths
+    rows = _ragged_rows(lengths)
     seen, calls, count, targets = [], [], 0, 0
     for rank in range(dp):
         layout, physical, (start, _) = pack_file_rows(
             lengths,
-            widths,
+            lengths,
             17,
             dp,
             rank,
             alignment=4,
-            padded_tokens=64,
         )
         batches = file_microbatches(
             rows,
@@ -469,181 +418,74 @@ def test_cp_pack_aligns_every_document_and_preserves_global_budget(
             assert batch.packed.position_ids.max() < 7
             count += n
             targets += batch.loss_mask.sum().item()
-    assert seen == tokens.tolist() and count == 64
+    assert seen == rows.tokens.tolist()
+    assert count == sum(n + (-n % 4) for n in lengths)
     assert calls.count(calls[0]) == dp
     assert targets == sum(lengths) - len(lengths)
 
 
-def test_cp_pack_accounts_for_alignment_of_every_document_before_packing() -> None:
-    lengths = [2, 2, 3, 9]
-    with pytest.raises(ValueError, match="aligned documents require 24"):
-        pack_file_rows(lengths, lengths, 12, 1, 0, alignment=4, padded_tokens=16)
-    layout, widths, span = pack_file_rows(
-        lengths, lengths, 12, 1, 0, alignment=4, padded_tokens=24
-    )
-    assert layout == [(2, 2, 3), (9,)] and span == (0, 4)
-    assert widths == [(4, 4, 4), (12,)]
-    assert pack_file_rows(lengths, lengths, 12, 1, 0, alignment=4)[1] == widths
+def test_packing_rejects_oversized_documents_and_impossible_call_counts() -> None:
+    with pytest.raises(ValueError, match="longest document"):
+        pack_file_rows([9], [9], 11, 1, 0, alignment=4)
+    with pytest.raises(ValueError, match="equal nonempty"):
+        pack_file_rows([6] * 3, [6] * 3, 10, 2, 0)
 
 
-def test_cp_pack_preserves_aligned_layout_and_rejects_impossible_budget() -> None:
-    lengths = [8] * 12
-    for rank in range(2):
-        assert pack_file_rows(lengths, lengths, 16, 2, rank) == pack_file_rows(
-            lengths, lengths, 16, 2, rank, alignment=8, padded_tokens=96
-        )
-    with pytest.raises(ValueError, match="multiple of 4"):
-        pack_file_rows([3, 6], [3, 6], 12, 1, 0, alignment=4, padded_tokens=9)
-    with pytest.raises(ValueError, match="increase --padded-batch-tokens"):
-        pack_file_rows([7, 5], [7, 5], 8, 1, 0, alignment=4, padded_tokens=12)
-
-
-def test_aligned_pack_keeps_pad_to_longest_floor_and_spends_physical_budget_once(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "rows.npz"
-    np.savez(
-        path,
-        tokens=np.arange(12, dtype=np.int32),
-        offsets=np.array([0, 3, 8, 12], dtype=np.int64),
-    )
-    rows, _ = load_token_file(path)
-    layout, widths, _ = plan_ragged_batches(
-        rows,
+def test_packed_pad_to_longest_applies_before_cp_alignment() -> None:
+    lengths = [3, 5, 4]
+    _, widths, _ = plan_ragged_batches(
+        _ragged_rows(lengths),
         global_tokens=None,
-        padded_tokens=24,
-        microbatches=1,
+        microbatches=None,
         microbatch_size=1,
         world_size=1,
         rank=0,
         context=5,
         pad_to_longest=True,
-        defer_packed_padding=True,
     )
-    lengths = [d[0] for d in layout]
-    assert lengths == [3, 5, 4] and widths == [5, 5, 5]
-    docs, physical, _ = pack_file_rows(
-        lengths,
-        widths,
-        12,
-        1,
-        0,
-        alignment=4,
-        padded_tokens=24,
-        keep_doc_padding=True,
-    )
-    assert docs == [(3,), (5,), (4,)] and physical == [(8,), (8,), (8,)]
-    assert (
-        pack_file_rows(lengths, widths, 12, 1, 0, alignment=4, keep_doc_padding=True)[1]
-        == physical
-    )
+    assert widths == [5, 5, 5]
+    docs, physical, _ = pack_file_rows(lengths, widths, 12, 1, 0, alignment=4)
+    assert docs == [(3,), (5,), (4,)]
+    assert physical == [(8,), (8,), (8,)]
 
 
 @pytest.mark.parametrize("pad_to_longest", [False, True])
-@pytest.mark.parametrize("budget", [48, 56])
-def test_dense_cp_rows_budget_and_learned_positions(
-    tmp_path: Path, pad_to_longest: bool, budget: int
+def test_sorted_dense_rows_preserve_source_order_and_aligned_widths(
+    pad_to_longest: bool,
 ) -> None:
-    path = tmp_path / "rows.npz"
-    lengths = [3, 5, 3, 7, 4, 2, 3]
-    offsets = np.cumsum([0, *lengths], dtype=np.int64)
-    np.savez(path, tokens=np.arange(sum(lengths), dtype=np.int32), offsets=offsets)
-    rows, _ = load_token_file(path)
+    rows = _ragged_rows([3, 5, 3, 7, 4, 2, 3])
+    order = [0, 6, 1, 2, 3, 4, 5]
     seen = []
-    physical = 0
-    for rank in range(3):
-        layout, widths, (start, _) = plan_ragged_batches(
+    for rank in range(2):
+        layout, widths, (start, stop) = plan_ragged_batches(
             rows,
             global_tokens=None,
-            padded_tokens=budget,
-            microbatches=1,
-            microbatch_size=3,
-            world_size=3,
+            microbatches=None,
+            microbatch_size=2,
+            world_size=2,
             rank=rank,
             context=7,
             row_alignment=4,
             pad_to_longest=pad_to_longest,
-        )
-        batches = file_microbatches(
-            rows, layout, start, 100, "cpu", widths, position_limit=7
-        )
-        for batch, width in zip(batches, widths, strict=True):
-            prepared_width = batch.input_ids.shape[1]
-            assert prepared_width <= 7
-            assert width == prepared_width + (-prepared_width) % 4
-            seen.extend(batch.input_ids[batch.loss_mask].tolist())
-            physical += batch.input_ids.shape[0] * width
-    assert seen == list(range(sum(lengths))) and physical == budget
-
-
-@pytest.mark.parametrize(
-    ("budget", "error"),
-    [(19, "multiple of 4"), (16, "cannot place"), (8, "over --padded-batch-tokens")],
-)
-def test_dense_cp_rows_reject_unplaceable_padding(
-    tmp_path: Path, budget: int, error: str
-) -> None:
-    path = tmp_path / "rows.npz"
-    np.savez(
-        path,
-        tokens=np.arange(9, dtype=np.int32),
-        offsets=np.array([0, 3, 6, 9], dtype=np.int64),
-    )
-    rows, _ = load_token_file(path)
-    with pytest.raises(ValueError, match=error):
-        plan_ragged_batches(
-            rows,
-            global_tokens=None,
-            padded_tokens=budget,
-            microbatches=1,
-            microbatch_size=3,
-            world_size=1,
-            rank=0,
-            context=7,
-            row_alignment=4,
-            pad_to_longest=False,
-        )
-
-
-@pytest.mark.parametrize(
-    ("lengths", "order", "dp", "alignment", "budget"),
-    [
-        ([2, 2, 8, 8], [0, 2, 1, 3], 1, 1, 20),
-        ([3, 3, 7, 7] * 2, [0, 2, 5, 7, 1, 3, 4, 6], 2, 4, 48),
-        ([2, 2, 2, 8, 8, 8, 8], [0, 3, 4, 1, 2, 5, 6], 2, 1, 38),
-    ],
-)
-def test_sorted_dense_rows_respect_exact_file_budget(
-    lengths: list[int], order: list[int], dp: int, alignment: int, budget: int
-) -> None:
-    offsets = np.cumsum([0, *lengths], dtype=np.int64)
-    rows = RaggedRows(np.arange(offsets[-1], dtype=np.int32), offsets)
-    tokens = []
-    calls = []
-    physical = 0
-    for rank in range(dp):
-        layout, widths, (start, _) = plan_ragged_batches(
-            rows,
-            global_tokens=None,
-            padded_tokens=budget,
-            microbatches=1,
-            microbatch_size=2,
-            world_size=dp,
-            rank=rank,
-            context=8,
-            pad_to_longest=False,
-            row_alignment=alignment,
             document_order=order,
         )
-        assert max(map(len, layout)) <= 2
-        assert all(w % alignment == 0 for w in widths)
+        assert len(layout) == 2 and sum(map(len, layout)) == stop - start
+        assert widths == ([8, 8] if pad_to_longest else [[4, 8], [8, 4]][rank])
         batches = file_microbatches(
-            rows, layout, start, 100, "cpu", widths, document_order=order
+            rows,
+            layout,
+            start,
+            100,
+            "cpu",
+            widths,
+            pad_token_id=99,
+            position_limit=7,
+            document_order=order,
         )
-        calls.append(len(batches))
-        for batch in batches:
-            physical += batch.input_ids.numel()
-            tokens.extend(batch.input_ids[batch.loss_mask].tolist())
-    assert physical == budget
-    assert len(set(calls)) == 1
-    assert tokens == [i for doc in order for i in range(offsets[doc], offsets[doc + 1])]
+        for batch, width in zip(batches, widths, strict=True):
+            assert batch.input_ids.size(1) == min(width, 7)
+            assert (batch.input_ids[~batch.loss_mask] == 99).all()
+            seen.extend(batch.input_ids[batch.loss_mask].tolist())
+    assert seen == [
+        i for doc in order for i in range(rows.offsets[doc], rows.offsets[doc + 1])
+    ]

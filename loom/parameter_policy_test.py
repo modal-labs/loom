@@ -18,6 +18,22 @@ def adapted_layer() -> LoRALinear:
     return LoRALinear(base, 2)
 
 
+def test_fsdp_wire_formats_follow_storage_and_gradient() -> None:
+    model = adapted_layer()
+    policies = configure_parameter_numerics(
+        model, parallelism=Parallelism(num_gpus=2, fsdp=2)
+    )
+    base, adapter = policies["weight"], policies["lora_A.weight"]
+    assert base.forward_all_gather == DType.BF16
+    assert base.gradient_reduce_scatter is base.gradient_all_reduce is None
+    assert adapter.forward_all_gather == adapter.gradient_reduce_scatter == DType.FP32
+    assert adapter.gradient_all_reduce is None
+    hybrid = configure_parameter_numerics(
+        model, parallelism=Parallelism(num_gpus=4, fsdp=2, cp=2)
+    )
+    assert hybrid["lora_A.weight"].gradient_all_reduce == DType.FP32
+
+
 def test_discover_packed_and_trainable_storage() -> None:
     model = nn.Module()
     model.mlp = nn.Module()
@@ -29,9 +45,9 @@ def test_discover_packed_and_trainable_storage() -> None:
     model.q_proj = adapted_layer()
     model.low_precision = nn.Parameter(torch.ones(3, dtype=torch.float16))
     model.register_buffer("position_ids", torch.arange(3))
-    policies = configure_parameter_numerics(model, parallelism=Parallelism(dp=2))
+    policies = configure_parameter_numerics(model, parallelism=Parallelism(num_gpus=2))
 
-    assert len(policies) == len(list(model.parameters())) + 2
+    assert len(policies) == len(list(model.parameters()))
     assert "position_ids" not in policies
     assert not any(
         "expert_lora." in k or "_blocks" in k or "_scales" in k for k in policies
@@ -69,6 +85,16 @@ def test_discover_packed_and_trainable_storage() -> None:
     assert bank.expert_lora.compute_dtypes == {"gate_B": torch.float32}
     assert policies["mlp.experts.gate_proj.lora_B.weight"].backward == DType.FP32
     assert configure_parameter_numerics(model) == policies
+
+    layout = Parallelism(num_gpus=2, fsdp=2)
+    sharded = configure_parameter_numerics(model, parallelism=layout)
+    assert sharded["mlp.experts.down_proj"].forward_all_gather == DType.MXFP4
+    bank.forward_dtype = DType.MXFP4
+    native = configure_parameter_numerics(model, parallelism=layout)[
+        "mlp.experts.down_proj"
+    ]
+    assert native.forward == native.storage == native.forward_all_gather == DType.MXFP4
+    assert native.backward == DType.MXFP8
 
 
 def test_apply_glob_and_full_policy_executes_declared_arithmetic() -> None:
@@ -146,7 +172,7 @@ def test_native_linear_fp32_master_bf16_compute() -> None:
     policies = configure_parameter_numerics(
         model,
         {"proj.weight": {"forward": "bf16"}, "frozen.weight": {"forward": "fp32"}},
-        parallelism=Parallelism(dp=2),
+        parallelism=Parallelism(num_gpus=2),
     )
     assert policies["proj.weight"] == ParameterNumerics(gradient_all_reduce=DType.FP32)
     assert model.proj.compute_dtypes["weight"] == torch.bfloat16
@@ -155,7 +181,8 @@ def test_native_linear_fp32_master_bf16_compute() -> None:
     assert policies["frozen.weight"].storage == DType.BF16
     assert policies["frozen.lora_A.weight"].forward == DType.BF16
     assert (
-        configure_parameter_numerics(model, parallelism=Parallelism(dp=2)) == policies
+        configure_parameter_numerics(model, parallelism=Parallelism(num_gpus=2))
+        == policies
     )
     with pytest.raises(ValueError, match="biased.weight: forward"):
         configure_parameter_numerics(model, {"biased.weight": {"forward": "bf16"}})

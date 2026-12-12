@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -56,14 +58,13 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
         hidden_size=32, intermediate_size=64, num_local_experts=5
     )
     if packed:
-        bank = PackedExperts(config)
-        for name, b in bank.named_buffers():
-            b.random_(0, 256) if name.endswith("_blocks") else b.random_(119, 124)
+        from .packed_test import make_packed
+
+        bank = make_packed(config)
     else:
-        bank = GptOssExperts(config)
-    bank.requires_grad_(False)
-    for p in bank.parameters():
-        p.normal_(std=0.05)
+        bank = GptOssExperts(config).requires_grad_(False)
+        for p in bank.parameters():
+            p.normal_(std=0.05)
     dtype = bank.down_proj_bias.dtype
     indices = torch.tensor([[0, 1], [3, 0], [2, 0], [0, 1], [0, 3], [0, 1]])
     x = torch.randn(2, 3, 32, dtype=dtype).requires_grad_()

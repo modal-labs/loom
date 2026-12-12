@@ -18,6 +18,8 @@ from loom.layers.adapter_routing import (
 from loom.layers.expert_lora import ExpertLoRA
 from loom.numerics import DType
 
+from .packed import PackedExperts
+
 
 def attach_expert_lora(
     bank: nn.Module,
@@ -44,18 +46,25 @@ def attach_expert_lora(
     )
     # PackedExperts' native forward already handles the adapter. Transformers'
     # reference bank stores raw Parameters, so install our adapter-aware forward.
-    if hasattr(bank, "gate_up_proj") and "forward" not in vars(bank):
+    if not isinstance(bank, PackedExperts) and "forward" not in vars(bank):
         bank.forward = MethodType(eager_adapter_forward, bank)
 
 
-def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
-    """Parameters whose leading axis enumerates experts, in checkpoint order."""
-    yield from bank.parameters(recurse=False)
+def _expert_leaves(bank: nn.Module) -> Iterator[tuple[nn.Module, str]]:
+    """Only these parameters have a leading expert dimension."""
+    for name, _ in bank.named_parameters(recurse=False):
+        yield bank, name
     adapters = getattr(bank, "expert_lora", None)
     if adapters is not None:
         for slot in range(adapters.num_adapters):
             adapter = adapters.adapter_for_slot(slot)
-            yield from (adapter.gate_B, adapter.up_B, adapter.down_A)
+            for name in ("gate_B", "up_B", "down_A"):
+                yield adapter, name
+
+
+def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
+    for module, name in _expert_leaves(bank):
+        yield getattr(module, name)
 
 
 def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
@@ -128,6 +137,8 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
                 **lora_kwargs,
             )
         local_y = PermuteRows.apply(y.reshape_as(x), recv_inverse, routes.local_order)
+    elif hasattr(bank, "empty_forward"):
+        local_y = bank.empty_forward(local_y)
     returned = _Exchange.apply(local_y, routes.receive, routes.send, group, False)
     values = returned.index_select(0, inverse).reshape(*indices.shape, rows.size(1))
     weighted = (values * scores.gather(1, indices).unsqueeze(-1)).to(rows.dtype)
@@ -139,8 +150,6 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
 
 @torch.no_grad()
 def shard_experts(backbone: nn.Module, group: dist.ProcessGroup) -> None:
-    from .packed import PackedExperts
-
     world, rank = dist.get_world_size(group), dist.get_rank(group)
     total = backbone.config.num_local_experts
     if total % world:
@@ -156,13 +165,15 @@ def shard_experts(backbone: nn.Module, group: dist.ProcessGroup) -> None:
             raise ValueError("loaded GPT-OSS expert interval differs from the EP group")
     for layer in backbone.layers:
         bank = layer.mlp.experts
-        streamed = getattr(bank, "loaded_expert_range", None) is not None
-        for param in expert_shards(bank):
+        for module, name in _expert_leaves(bank):
+            param = getattr(module, name)
             if param.size(0) == total:
-                param.data = param.narrow(0, start, count).clone()
-        if not streamed:
-            for name, buf in bank.named_buffers(recurse=False):
-                setattr(bank, name, buf.narrow(0, start, count).clone())
+                # Replace the whole parameter before optimizer construction so
+                # a packed projection slices both its values and its scales.
+                shard = param.narrow(0, start, count).clone()
+                setattr(
+                    module, name, nn.Parameter(shard, requires_grad=param.requires_grad)
+                )
         bank.num_experts = count
         if isinstance(bank, PackedExperts):
             bank.clear_native_operands()
@@ -299,8 +310,6 @@ def cute_forward(
 def configure_experts(
     backbone: nn.Module, backend: str, *, compute: DType = DType.BF16
 ) -> None:
-    from .packed import PackedExperts
-
     banks = [layer.mlp.experts for layer in backbone.layers]
     # Validate every layer before replacing any kernel on a live model.
     forward = None
@@ -318,9 +327,8 @@ def configure_experts(
             )
         for bank in banks:
             if (
-                not bank.down_proj_blocks.is_cuda
-                or torch.cuda.get_device_capability(bank.down_proj_blocks.device)[0]
-                != 10
+                not bank.down_proj.is_cuda
+                or torch.cuda.get_device_capability(bank.down_proj.device)[0] != 10
             ):
                 raise ValueError("packed CuTe experts require Blackwell SM100/SM103")
             if (bank.alpha, bank.limit) != (1.702, 7):
@@ -355,7 +363,8 @@ def configure_experts(
             for name in ("gate_up_proj", "down_proj"):
                 weight = getattr(bank, name, None)
                 if (
-                    not isinstance(weight, Tensor)
+                    isinstance(bank, PackedExperts)
+                    or not isinstance(weight, Tensor)
                     or not weight.is_cuda
                     or weight.dtype != torch.bfloat16
                 ):
@@ -388,7 +397,7 @@ def configure_experts(
             bank.projection_backend = label
         if forward is not None:
             bank.forward = MethodType(forward, bank)
-        elif hasattr(bank, "gate_up_proj") and hasattr(bank, "expert_lora"):
+        elif not isinstance(bank, PackedExperts) and hasattr(bank, "expert_lora"):
             bank.forward = MethodType(eager_adapter_forward, bank)
         else:
             bank.__dict__.pop("forward", None)

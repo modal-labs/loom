@@ -19,30 +19,36 @@ if "expandable_segments" not in _allocator:
     )
 
 if TYPE_CHECKING:
-    from .kernels.logprobs import fused_logprobs_extract
+    from .block_scaled_tensor import BlockScaledTensor
+    from .kernels.logprobs import logprobs_extract
     from .kernels.rounding_rng import SeedGenerator
     from .layers.lora_config import LoRAConfig
 
 __all__ = [
+    "BlockScaledTensor",
     "DType",
     "LoRAConfig",
     "Parallelism",
     "ParameterNumerics",
     "SeedGenerator",
-    "fused_logprobs_extract",
+    "logprobs_extract",
 ]
 
 
 def __getattr__(name: str) -> object:
     # Configuration and Modal launchers can import Loom without loading Torch.
+    if name == "BlockScaledTensor":
+        from .block_scaled_tensor import BlockScaledTensor
+
+        return BlockScaledTensor
     if name == "LoRAConfig":
         from .layers.lora_config import LoRAConfig
 
         return LoRAConfig
-    if name == "fused_logprobs_extract":
-        from .kernels.logprobs import fused_logprobs_extract
+    if name == "logprobs_extract":
+        from .kernels.logprobs import logprobs_extract
 
-        return fused_logprobs_extract
+        return logprobs_extract
     if name == "SeedGenerator":
         from .kernels.rounding_rng import SeedGenerator
 

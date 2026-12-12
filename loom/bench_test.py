@@ -102,9 +102,10 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--trace-mode", "phases"], "--trace-dir"),
         (["--trace-dir", ".", "--trace-mode", "phases", "--trace-stacks"], "operators"),
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
+        (["--global-batch-tokens", "1024"], "--token-file"),
     ],
 )
-def test_trace_cli_rejects_incompatible_options(
+def test_cli_rejects_incompatible_options(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     options: list[str],
@@ -119,7 +120,7 @@ def test_trace_cli_rejects_incompatible_options(
 
 
 @pytest.mark.parametrize("flag", ["--microbatch-tokens", "--pack-tokens"])
-def test_microbatch_token_limit_parses_to_existing_budget(
+def test_microbatch_token_limit_without_global_budget(
     monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
     from loom.bench import parse_args
@@ -135,8 +136,6 @@ def test_microbatch_token_limit_parses_to_existing_budget(
             "fa4",
             "--token-file",
             "rows.npz",
-            "--padded-batch-tokens",
-            "2048",
             flag,
             "1024",
         ],

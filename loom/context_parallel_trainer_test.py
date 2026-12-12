@@ -75,7 +75,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
         "gloo", init_method=(directory / "rendezvous").as_uri(), world_size=4, rank=rank
     )
     try:
-        mesh = Parallelism(dp=2, cp=2)
+        mesh = Parallelism(num_gpus=4, cp=2)
         cp_group = mesh.create_context_group()
         dp_rank, cp_rank = divmod(rank, mesh.cp)
         assert dist.get_rank(cp_group) == cp_rank
@@ -122,7 +122,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
         for step, chunk in enumerate((0, 3, None)):
             if step == 2:
                 local = global_batches = [Microbatch(torch.tensor([[9, 6]]))]
-                group = Parallelism(cp=4).create_context_group()
+                group = Parallelism(num_gpus=4, cp=4).create_context_group()
                 count = 1
             else:
                 local = _logical_batches(dp_rank, step)
@@ -329,7 +329,7 @@ def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
                 if param.requires_grad:
                     param.normal_(0, 0.03)
         model = deepcopy(serial)
-        group = Parallelism(cp=2).create_context_group()
+        group = Parallelism(num_gpus=2, cp=2).create_context_group()
         runner = DistributedDataParallel(
             model, device_ids=[rank], find_unused_parameters=True
         )

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -5,54 +7,22 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from loom.bench import plan_token_batches
 from loom.flops import estimate_model_flops
 from loom.models import build_model
 from loom.parallelism import Parallelism
 
 
-@pytest.mark.parametrize("world_size", [1, 4])
-def test_power_of_two_token_batch(world_size: int) -> None:
-    layouts = [
-        plan_token_batches(2**20, 512, 16, world_size, rank)
-        for rank in range(world_size)
-    ]
-    for layout in layouts:
-        assert len(layout) == 128 // world_size
-        assert all(tuple(lengths) == (512,) * 16 for lengths in layout)
-    assert (
-        sum(sum(n - 1 for n in batch) for layout in layouts for batch in layout)
-        == 1_046_528
-    )
-
-
-def test_even_length_documents_with_uneven_rank_budgets() -> None:
-    layouts = [plan_token_batches(10, 2, 2, 2, rank) for rank in range(2)]
-    assert len(layouts[0]) == len(layouts[1])
-    assert sorted(sum(map(sum, layout)) for layout in layouts) == [4, 6]
-    assert all(1 <= len(batch) <= 2 for layout in layouts for batch in layout)
-    assert all(n == 2 for layout in layouts for batch in layout for n in batch)
-
-
-@pytest.mark.parametrize(
-    ("tokens", "length", "world_size"),
-    [
-        (9, 2, 1),  # All documents contain exactly two tokens.
-        (3, 8, 2),  # Each DDP rank needs a document with a next-token target.
-    ],
-)
-def test_unrepresentable_budget_is_rejected(
-    tokens: int, length: int, world_size: int
+@pytest.mark.parametrize("fsdp", [1, 2])
+def test_distributed_cli_reports_real_targets_padding_and_flops(
+    tmp_path: Path, fsdp: int
 ) -> None:
-    with pytest.raises(ValueError):
-        plan_token_batches(tokens, length, 2, world_size, 0)
-
-
-def test_distributed_cli_reports_real_targets_padding_and_flops(tmp_path: Path) -> None:
-    # Rank quotas straddle a whole microbatch boundary (28 and 29 tokens).
-    # Both ranks still need the same number of backward calls.
+    # The last row exceeds the cap. The two ranks train on 30 and 27 tokens.
+    path = tmp_path / "rows.npz"
+    offsets = np.cumsum([0, 7, 7, 7, 7, 2, 7, 7, 6, 4, 3, 6], dtype=np.int64)
+    np.savez(path, tokens=np.arange(offsets[-1], dtype=np.int32), offsets=offsets)
     output = tmp_path / "report.json"
     subprocess.run(
         [
@@ -65,12 +35,16 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(tmp_path: Path) 
             "loom.bench",
             "--device",
             "cpu",
+            "--fsdp",
+            str(fsdp),
             "--model",
             "tiny-moe",
             "--lora-rank",
             "2",
+            "--token-file",
+            str(path),
             "--global-batch-tokens",
-            "57",
+            "60",
             "--seq-len",
             "7",
             "--microbatch-size",
@@ -91,11 +65,17 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(tmp_path: Path) 
         timeout=90,
     )
     report = json.loads(output.read_text())
-    assert report["global_batch_tokens"] == report["real_input_tokens_per_step"] == 57
+    assert report["global_batch_tokens"] == 60
+    assert report["real_input_tokens_per_step"] == 57
     layout = report["parallelism"]
-    assert layout["dp"] == layout["dp_replicas"] == len(report["ranks"]) == 2
+    assert layout["dp"] == layout["num_gpus"] == 2
+    assert layout["efsdp"] == fsdp
+    assert layout["dense_replicas"] == layout["expert_replicas"] == 2 // fsdp
     assert layout["pp"] == layout["tp"] == 1
-    assert Parallelism.from_dict(layout) == Parallelism(dp=2)
+    assert Parallelism.from_dict(layout) == Parallelism(num_gpus=2, fsdp=fsdp)
+    assert [(r["dp_rank"], r["fsdp_rank"]) for r in report["ranks"]] == [
+        (i, i % fsdp) for i in range(2)
+    ]
     lengths = []
     for rank in report["ranks"]:
         calls = rank["microbatch_layout"]

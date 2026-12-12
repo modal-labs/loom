@@ -108,10 +108,10 @@ def sharegpt_batches(
     seed: int,
     device: torch.device,
 ) -> Iterator[list[Microbatch]]:
-    """Yield whole optimizer updates. CP peers read identical rows, DP replicas disjoint rows."""
-    if not 0 <= rank < parallelism.world_size:
+    """Yield distinct documents per data rank, shared only among CP peers."""
+    if not 0 <= rank < parallelism.num_gpus:
         raise ValueError("rank outside the training mesh")
-    dp_rank = rank // (parallelism.fsdp * parallelism.cp)
+    data_rank = rank // parallelism.cp
     encoder = _chat_encoder(model_name)
     if data is None:
         from huggingface_hub import hf_hub_download
@@ -137,9 +137,8 @@ def sharegpt_batches(
                 lengths,
                 pack_tokens,
                 parallelism.dp,
-                dp_rank,
+                data_rank,
                 alignment=2 * parallelism.cp if parallelism.cp > 1 else 1,
-                padded_tokens=batch_tokens,
             )
             offsets = np.cumsum([0, *lengths], dtype=np.int64)
             tokens = np.empty(offsets[-1], dtype=np.int32)

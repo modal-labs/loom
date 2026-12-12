@@ -14,6 +14,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.checkpoint import checkpoint
 
@@ -26,13 +28,18 @@ def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
         if getattr(model.module, "expert_parallel", None) is not None:
             raise ValueError("expert-parallel models must be optimized without DDP")
         return model.process_group
-    if getattr(model, "expert_parallel", None) is not None:
+    if (
+        isinstance(model, FSDPModule)
+        or getattr(model, "expert_parallel", None) is not None
+    ):
         return dist.group.WORLD
     return None
 
 
-def _synchronize_expert_gradients(
-    parameters: list[nn.Parameter], sharded: set[nn.Parameter], ep: ExpertParallel
+def _synchronize_local_gradients(
+    parameters: list[nn.Parameter],
+    sharded: set[nn.Parameter],
+    ep: ExpertParallel | None,
 ) -> None:
     """Match DDP's world average while summing each expert shard only with its copies."""
     if not parameters:
@@ -57,7 +64,7 @@ def _synchronize_expert_gradients(
     world_size = dist.get_world_size()
     for grads, group in (
         (replicated_grads, dist.group.WORLD),
-        (shard_grads, ep.replica_group),
+        (shard_grads, ep.replica_group if ep else None),
     ):
         if not grads:
             continue
@@ -96,6 +103,24 @@ def _deterministic_training() -> Iterator[None]:
         torch.set_deterministic_debug_mode(previous)
 
 
+@contextmanager
+def _accumulate_gradients(model: nn.Module) -> Iterator[None]:
+    """Accumulate LoRA locally in microbatch order before the final reduction."""
+    if isinstance(model, DistributedDataParallel):
+        with model.no_sync():
+            yield
+    elif isinstance(model, FSDPModule) and getattr(model, "num_adapters", 0):
+        # Deferred reduction keeps the unsharded gradients alive. For full
+        # training, reduce-scatter every backward to bound that memory instead.
+        model.set_requires_gradient_sync(False)
+        try:
+            yield
+        finally:
+            model.set_requires_gradient_sync(True)
+    else:
+        yield
+
+
 class StepRunner:
     """Miles-compatible runner. The caller owns the objective and its normalization."""
 
@@ -129,10 +154,9 @@ class StepRunner:
         # A Miles actor may yield a batch from inside a profiler/replay scope.
         # Only defer synchronization when the last batch is known without lookahead.
         size = len(batches) if isinstance(batches, Sized) else 0
-        ddp = isinstance(self.model, DistributedDataParallel)
         logs = []
         for i, batch in enumerate(batches):
-            with self.model.no_sync() if ddp and i + 1 < size else nullcontext():
+            with _accumulate_gradients(self.model) if i + 1 < size else nullcontext():
                 with self._measure("forward"):
                     loss, log = loss_closure(self.forward_fn(self.model, batch), batch)
                 with self._measure("backward"):
@@ -158,18 +182,28 @@ class StepRunner:
                 if p.requires_grad or p.grad is not None
             ]
             ep = getattr(self.model, "expert_parallel", None)
-            sharded: set[nn.Parameter] = set()
-            if ep is not None:
-                sharded = set(self.model.expert_sharded_parameters())
-                _synchronize_expert_gradients(parameters, sharded, ep)
+            fsdp = isinstance(self.model, FSDPModule)
+            sharded = set(self.model.expert_sharded_parameters()) if ep else set()
+            if ep or fsdp:
+                # FSDP has already reduced its DTensor gradients in backward.
+                local = [p for p in parameters if not isinstance(p, DTensor)]
+                _synchronize_local_gradients(local, sharded, ep)
 
-            # Each EP group holds the complete logical model. Count replicated
-            # weights once, and count each expert shard on the rank that owns it.
-            count_replicated = ep is None or dist.get_rank(ep.group) == 0
+            # Count one copy of every shard. EP groups and FSDP groups may
+            # intersect, so use a world reduction when both are present.
+            group = dist.group.WORLD if fsdp else ep.group if ep else None
+            rank = dist.get_rank(group) if group is not None else 0
             norms = []
             for p in parameters:
                 grad = p.grad
-                if grad is None or (not count_replicated and p not in sharded):
+                if grad is None:
+                    continue
+                if isinstance(grad, DTensor):
+                    mesh = grad.device_mesh
+                    if mesh.ndim == 2 and mesh.get_local_rank(0) != 0:
+                        continue
+                    grad = grad.to_local()
+                elif rank >= (ep.group.size() if p in sharded else 1):
                     continue
                 if grad.is_sparse:
                     grad = grad.coalesce().values()
@@ -177,7 +211,7 @@ class StepRunner:
                 norm = torch.linalg.vector_norm(grad, dtype=dtype)
                 norms.append(norm.to(parameters[0].device))
             total_norm = torch.linalg.vector_norm(torch.stack(norms)) if norms else None
-            if ep is not None and parameters:
+            if group is not None and parameters:
                 square = (
                     total_norm.double().square()
                     if total_norm is not None
@@ -185,7 +219,7 @@ class StepRunner:
                         (), dtype=torch.float64, device=parameters[0].device
                     )
                 )
-                dist.all_reduce(square, group=ep.group)
+                dist.all_reduce(square, group=group)
                 total_norm = square.sqrt()
             self.optimizer.step()
             grad_norm = total_norm.item() if total_norm is not None else 0.0
@@ -532,7 +566,7 @@ def context_token_counts(
 
 @dataclass(frozen=True)
 class StepResult:
-    """Loss and target count are global over DP × CP. Timings are local milliseconds."""
+    """Loss and target count are global over all training ranks. Timings are local milliseconds."""
 
     loss: float
     grad_norm: float
@@ -832,7 +866,7 @@ def train_step(
     selected targets on some ranks. Inputs must already be on the model device.
     CP presets chunk the vocabulary projection by default. Zero selects full logits.
     CP ranks receive identical logical microbatches within each context group.
-    Use DDP for replicated models or configure the model's EP mesh before the step.
+    Configure EP and FSDP before constructing the optimizer, or use DDP for replicas.
     """
     if len(microbatches) == 0:
         raise ValueError("a step requires at least one microbatch")
@@ -883,7 +917,7 @@ def train_step(
             "an optimizer step needs at least one selected next-token target"
         )
 
-    # Both DDP and the EP reducer average over the full training group.
+    # DDP, FSDP and the EP reducer all average over the full training group.
     scale = world_size / target_tokens
     chunked_sft = (
         head_chunk_size > 0

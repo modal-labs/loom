@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from loom import BlockScaledTensor, DType
 from loom.kernels.mxfp4_reference import decode_weight
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
@@ -34,13 +35,11 @@ def tiny_config() -> GptOssConfig:
 def make_packed(config: GptOssConfig) -> PackedExperts:
     bank = PackedExperts(config)
     with torch.no_grad():
-        for n, v in bank.named_buffers():
-            if n.endswith("_blocks"):
-                v.random_(0, 256)
-            else:
-                v.random_(119, 125)
-        for p in bank.parameters():
-            p.normal_(std=0.03)
+        for p in (bank.gate_up_proj, bank.down_proj):
+            p.blocks.random_(0, 256)
+            p.scales.random_(119, 125)
+        bank.gate_up_proj_bias.normal_(std=0.03)
+        bank.down_proj_bias.normal_(std=0.03)
     return bank
 
 
@@ -93,12 +92,16 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
     for a, b in zip(*results, strict=True):
         torch.testing.assert_close(a, b, atol=0.003, rtol=0.02)
     assert packed.logical_weight_elements == 4 * 3 * 32**2
-    assert set(dict(packed.named_buffers())) == {
-        "gate_up_proj_blocks",
-        "gate_up_proj_scales",
-        "down_proj_blocks",
-        "down_proj_scales",
-    }
+    assert packed.resident_projection_bytes == packed.logical_weight_elements // 32 * 17
+    assert not list(packed.buffers())
+    checkpoint = packed.state_dict()
+    for key in ("gate_up_proj", "down_proj"):
+        weight = packed.get_parameter(key)
+        assert isinstance(weight, BlockScaledTensor)
+        assert not weight.requires_grad and weight.format == DType.MXFP4
+        assert key not in checkpoint
+        assert checkpoint[key + "_blocks"].data_ptr() == weight.blocks.data_ptr()
+        assert checkpoint[key + "_scales"].data_ptr() == weight.scales.data_ptr()
 
 
 def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(

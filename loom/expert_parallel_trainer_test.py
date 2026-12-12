@@ -101,7 +101,7 @@ def _compare_local_shard(
 def _train_resume(rank: int, root: str, world: int) -> None:
     torch.set_num_threads(1)
     path = Path(root)
-    mesh = Parallelism(dp=world // 2, cp=2, ep=2)
+    mesh = Parallelism(num_gpus=world, cp=2, ep=2)
     replica, owner = divmod(rank, mesh.ep)
 
     def initialize(name: str) -> None:

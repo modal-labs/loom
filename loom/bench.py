@@ -17,6 +17,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from .engine import (
     Microbatch,
@@ -53,6 +54,7 @@ from .train import (
     DEFAULT_LORA_RANK,
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
+    add_parallelism_arguments,
     default_microbatch_tokens,
     training_device,
     training_optimizer,
@@ -92,39 +94,14 @@ def parse_args() -> argparse.Namespace:
         help="resident format of the released GPT-OSS expert projections",
     )
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument(
-        "--dp",
-        type=int,
-        help="replicated data-parallel degree (default: torchrun WORLD_SIZE divided by CP)",
-    )
-    parser.add_argument(
-        "--fsdp",
-        type=int,
-        default=1,
-        help="dense weight-sharding degree (current backend: 1)",
-    )
-    parser.add_argument(
-        "--ep",
-        type=int,
-        default=1,
-        help="expert-parallel degree on the dense ranks",
-    )
+    add_parallelism_arguments(parser)
     parser.add_argument(
         "--ep-backend",
         choices=("torch", "peer", "nvfp4-peer"),
         help="defaults to peer for local CuTe experts on peer-addressable Blackwell GPUs",
     )
     parser.add_argument(
-        "--cp", type=int, default=1, help="context-parallel ranks per replica"
-    )
-    parser.add_argument(
         "--dtype", choices=["auto", "fp32", "fp16", "bf16"], default="auto"
-    )
-    parser.add_argument(
-        "--numerics",
-        type=Path,
-        metavar="FILE",
-        help="JSON object mapping parameter names or glob patterns to precision settings",
     )
     parser.add_argument(
         "--peak-tflops",
@@ -136,17 +113,12 @@ def parse_args() -> argparse.Namespace:
     step_size.add_argument(
         "--microbatches",
         type=int,
-        help="per rank per optimizer step (default 4 without a manifest capacity)",
+        help="per rank per optimizer step (default 4 without a generated fixture)",
     )
     step_size.add_argument(
         "--global-batch-tokens",
         type=int,
-        help="exact unpadded input tokens across all ranks per optimizer step",
-    )
-    step_size.add_argument(
-        "--padded-batch-tokens",
-        type=int,
-        help="exact input tokens including padding per update, replaying every row of a ragged .npz (default from its manifest)",
+        help="maximum real input tokens across ranks from --token-file, in whole rows",
     )
     parser.add_argument(
         "--microbatch-size",
@@ -235,24 +207,11 @@ def parse_args() -> argparse.Namespace:
         "--output", type=Path, help="also write the rank-zero JSON report here"
     )
     args = parser.parse_args()
-    if args.numerics is not None:
-        try:
-            args.numerics = json.loads(args.numerics.read_text())
-            if not isinstance(args.numerics, dict):
-                raise ValueError("expected a JSON object of parameter rules")
-        except (OSError, ValueError) as error:
-            parser.error(f"--numerics: {error}")
     try:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         args.parallelism = Parallelism(
-            dp=max(1, world_size // max(1, args.cp * args.fsdp))
-            if args.dp is None
-            else args.dp,
-            fsdp=args.fsdp,
-            ep=args.ep,
-            cp=args.cp,
+            num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp
         )
-        args.parallelism.validate_runtime(world_size)
     except ValueError as error:
         parser.error(str(error))
     if args.ep > 1 and args.model in MODEL_NAMES and args.model not in GPT_OSS_PRESETS:
@@ -284,8 +243,6 @@ def parse_args() -> argparse.Namespace:
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
-    if args.padded_batch_tokens is not None and not args.token_file:
-        parser.error("--padded-batch-tokens requires a ragged --token-file")
     if args.pack_tokens is not None and (
         args.pack_tokens < 2
         or (args.cp == 1 and args.attention != "fa4")
@@ -294,7 +251,7 @@ def parse_args() -> argparse.Namespace:
         or args.microbatches is not None
     ):
         parser.error(
-            "--microbatch-tokens requires a cap >= 2, --attention fa4 or CP, a ragged --token-file and a token budget; omit --microbatches and use --microbatch-size 1"
+            "--microbatch-tokens requires a cap >= 2, --attention fa4 or CP, a ragged --token-file; omit --microbatches and use --microbatch-size 1"
         )
     if args.expert_compute != "bf16":
         if (
@@ -337,18 +294,17 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "nondefault attention/expert backends and decoder checkpointing require a GPT-OSS preset"
         )
-    if (
-        args.token_file is None
-        and args.global_batch_tokens is None
-        and args.padded_batch_tokens is None
-        and args.microbatches is None
-    ):
-        args.microbatches = DEFAULT_MICROBATCHES
+    if args.token_file is None:
+        if args.global_batch_tokens is not None:
+            parser.error(
+                "--global-batch-tokens requires --token-file. Set --microbatches and --seq-len for synthetic data."
+            )
+        if args.microbatches is None:
+            args.microbatches = DEFAULT_MICROBATCHES
     sizes = (
         args.steps,
         args.microbatches,
         args.global_batch_tokens,
-        args.padded_batch_tokens,
         args.microbatch_size,
     )
     if any(size is not None and size < 1 for size in sizes):
@@ -440,9 +396,6 @@ def parse_args() -> argparse.Namespace:
     if args.token_file:
         if len(lengths) > 1:
             parser.error("--token-file expects a single --seq-len")
-    elif args.global_batch_tokens is not None:
-        if len(lengths) != 1:
-            parser.error("--global-batch-tokens requires a single --seq-len")
     elif len(lengths) == 1:
         lengths *= args.microbatches
     elif len(lengths) != args.microbatches:
@@ -463,43 +416,6 @@ def parse_args() -> argparse.Namespace:
             "--weights pretrained requires gpt-oss-20b or a factory that loads weights"
         )
     return args
-
-
-def plan_token_batches(
-    global_tokens: int, seq_len: int, microbatch_size: int, world_size: int, rank: int
-) -> list[tuple[int, ...]]:
-    """Real document lengths for each backward call on one rank."""
-    if (
-        min(global_tokens, microbatch_size, world_size) < 1
-        or seq_len < 2
-        or not 0 <= rank < world_size
-    ):
-        raise ValueError("expected positive sizes, seq_len >= 2 and a valid rank")
-    # With length two every document contributes an even number of inputs.
-    unit = 2 if seq_len == 2 else 1
-    if global_tokens % unit:
-        raise ValueError(
-            "an odd global token budget cannot be split into length-2 sequences"
-        )
-    units, extras = divmod(global_tokens // unit, world_size)
-    local_tokens = unit * (units + int(rank < extras))
-    capacity = seq_len * microbatch_size
-    global_capacity = capacity * world_size
-    calls = (global_tokens + global_capacity - 1) // global_capacity
-    if unit * units < 2 * calls:
-        raise ValueError(
-            "global token budget cannot provide a sequence of length >= 2 for every rank and backward call"
-        )
-
-    layout = []
-    for calls_left in range(calls - 1, -1, -1):
-        # Reserve a legal document for each remaining synchronized backward call.
-        tokens = min(capacity, local_tokens - 2 * calls_left)
-        rows = (tokens + seq_len - 1) // seq_len
-        width, longer = divmod(tokens, rows)
-        layout.append((width + 1,) * longer + (width,) * (rows - longer))
-        local_tokens -= tokens
-    return layout
 
 
 def materialize_batches(
@@ -604,10 +520,13 @@ def summarize_mfu(
 
 def gpt_oss_expert_precision(
     model: nn.Module, backend: str, pretrained: bool
-) -> tuple[dict[str, Any], int]:
+) -> dict[str, Any]:
     banks = [layer.mlp.experts for layer in model.backbone.layers]
-    packed = hasattr(banks[0], "logical_weight_elements")
-    if packed:
+    projection_tensors = [
+        w for bank in banks for w in (bank.gate_up_proj, bank.down_proj)
+    ]
+    logical_elements = sum(w.numel() for w in projection_tensors)
+    if hasattr(banks[0], "precision_metadata"):
         metadata = dict(banks[0].precision_metadata)
         metadata["weight_decode"] = (
             "native_blockscaled_mma"
@@ -616,14 +535,12 @@ def gpt_oss_expert_precision(
             if backend == "fused-tiles"
             else "temporary_bf16_projection"
         )
-        logical_elements = sum(bank.logical_weight_elements for bank in banks)
         resident_bytes = sum(bank.resident_projection_bytes for bank in banks)
     else:
-        projection_tensors = [
-            w for bank in banks for w in (bank.gate_up_proj, bank.down_proj)
-        ]
-        logical_elements = sum(w.numel() for w in projection_tensors)
-        resident_bytes = sum(w.nbytes for w in projection_tensors)
+        resident_bytes = sum(
+            w.to_local().nbytes if isinstance(w, DTensor) else w.nbytes
+            for w in projection_tensors
+        )
         dtype = str(projection_tensors[0].dtype).removeprefix("torch.")
         metadata = {
             "resident_format": dtype,
@@ -643,8 +560,7 @@ def gpt_oss_expert_precision(
         checkpoint_format="mxfp4_e2m1_e8m0" if pretrained else None,
         logical_projection_elements=logical_elements,
         resident_projection_bytes=resident_bytes,
-        expert_projection_weight_gradients=not packed
-        and banks[0].gate_up_proj.requires_grad,
+        expert_projection_weight_gradients=banks[0].gate_up_proj.requires_grad,
         expert_adapter_parameters=sum(
             p.numel() * (degree if p in sharded else 1)
             for bank in banks
@@ -652,7 +568,7 @@ def gpt_oss_expert_precision(
             for p in bank.expert_lora.parameters()
         ),
     )
-    return metadata, logical_elements if packed else 0
+    return metadata
 
 
 def benchmark(
@@ -666,53 +582,34 @@ def benchmark(
     rows = None
     widths = None
     packed_widths = None
-    padded_tokens = args.padded_batch_tokens
     context = args.seq_len[0] if args.seq_len else None
     data = {"kind": "synthetic"}
     if args.token_file is not None:
         rows, data = load_token_file(args.token_file, context)
         microbatches = args.microbatches or DEFAULT_MICROBATCHES
         if isinstance(rows, RaggedRows):
-            if (
-                padded_tokens is None
-                and args.global_batch_tokens is None
-                and args.microbatches is None
-            ):
-                padded_tokens = data.get("padded_batch_tokens")
-                if padded_tokens is not None and (
-                    type(padded_tokens) is not int or padded_tokens < 1
-                ):
-                    raise ValueError(
-                        "the manifest padded token capacity must be a positive integer"
-                    )
+            if args.pack_tokens or "real_input_tokens" in data:
+                microbatches = args.microbatches  # None selects the whole fixture.
             observed_max = int((rows.offsets[1:] - rows.offsets[:-1]).max())
             context = context or data.get("max_seq_len", observed_max)
             if not isinstance(context, int) or context < observed_max:
                 raise ValueError("context cap must cover every sequence in the file")
-            budget = padded_tokens or args.global_batch_tokens
-            if args.pack_tokens is not None and budget is None:
-                raise ValueError(
-                    "--microbatch-tokens requires an explicit global token budget or a manifest capacity"
-                )
             if (
                 args.pack_tokens is None
-                and budget is not None
+                and (microbatches is None or args.global_batch_tokens is not None)
                 and args.microbatch_size == 1
                 and not args.pad_to_longest
                 and (cp > 1 or args.attention == "fa4")
             ):
                 args.pack_tokens = default_microbatch_tokens(
                     context,
-                    padded_tokens,
+                    None,
                     cp,
                     preactivation=args.moe_save_preactivation,
                 )
         else:
-            if args.padded_batch_tokens is not None or args.pack_tokens:
-                raise ValueError(
-                    "--padded-batch-tokens and --microbatch-tokens require a ragged .npz file"
-                )
-            context = rows.shape[1]
+            if args.pack_tokens:
+                raise ValueError("--microbatch-tokens requires a ragged .npz file")
             layout, row_range = plan_file_batches(
                 rows.shape,
                 args.global_batch_tokens,
@@ -721,16 +618,8 @@ def benchmark(
                 dp,
                 dp_rank,
             )
-    elif args.global_batch_tokens is None:
-        layout = [(length,) * args.microbatch_size for length in args.seq_len]
     else:
-        layout = plan_token_batches(
-            args.global_batch_tokens,
-            args.seq_len[0],
-            args.microbatch_size,
-            dp,
-            dp_rank,
-        )
+        layout = [(length,) * args.microbatch_size for length in args.seq_len]
     activities = args.trace_activities or (
         "cpu,cuda" if device.type == "cuda" else "cpu"
     )
@@ -893,7 +782,6 @@ def benchmark(
             doc_count = selected_ragged_rows(
                 rows,
                 global_tokens=args.global_batch_tokens,
-                padded_tokens=padded_tokens,
                 microbatches=microbatches,
                 microbatch_size=args.microbatch_size,
                 world_size=1 if args.pack_tokens else dp,
@@ -901,7 +789,7 @@ def benchmark(
         else:
             doc_count = (row_range[1] - row_range[0]) * dp
         # Attach the benchmark's round-robin IDs in original source order.
-        # Every replica then plans from the same sorted descriptors before DP slicing.
+        # All ranks plan from the same sorted descriptors before data sharding.
         per_rank, extra = divmod(doc_count, dp)
         source_slots = [
             (worker + i) % args.num_adapters
@@ -913,14 +801,12 @@ def benchmark(
         layout, widths, row_range = plan_ragged_batches(
             rows,
             global_tokens=args.global_batch_tokens,
-            padded_tokens=padded_tokens,
             microbatches=microbatches,
             microbatch_size=args.microbatch_size,
             world_size=1 if args.pack_tokens else dp,
             rank=0 if args.pack_tokens else dp_rank,
             context=min(context, args.pack_tokens) if args.pack_tokens else context,
             pad_to_longest=args.pad_to_longest,
-            defer_packed_padding=bool(args.pack_tokens and cp_alignment > 1),
             row_alignment=1 if args.pack_tokens else cp_alignment,
             document_order=document_order,
         )
@@ -932,8 +818,6 @@ def benchmark(
                 dp,
                 dp_rank,
                 alignment=cp_alignment,
-                padded_tokens=padded_tokens if cp_alignment > 1 else None,
-                keep_doc_padding=args.pad_to_longest,
             )
             widths = None
     real_lengths = [length for microbatch in layout for length in microbatch]
@@ -993,7 +877,11 @@ def benchmark(
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
     runner, optimizer = training_optimizer(
-        model, device, args.lr, broadcast_buffers=args.expert_weights != "mxfp4"
+        model,
+        device,
+        args.lr,
+        parallelism=args.parallelism,
+        broadcast_buffers=args.expert_weights != "mxfp4",
     )
 
     def run_step() -> StepResult:
@@ -1026,6 +914,9 @@ def benchmark(
     local = {
         "rank": rank,
         "dp_rank": dp_rank,
+        "fsdp_rank": rank % args.parallelism.fsdp,
+        "ep_rank": rank % args.ep,
+        "efsdp_rank": rank // args.ep % args.parallelism.efsdp,
         "cp_rank": cp_rank,
         "device": torch.cuda.get_device_name(device)
         if device.type == "cuda"
@@ -1067,7 +958,7 @@ def benchmark(
         local["max_physical_tokens_per_pack"] = max(map(sum, packed_widths))
     flop_slots = document_slots if args.lora_adapters is not None else None
     count = estimate_model_flops(model, real_lengths, adapter_slots=flop_slots)
-    # A sequence spans CP ranks. Credit its useful FLOPs once per replica.
+    # Only CP peers share sequences. Credit their useful FLOPs once.
     local["useful_flops_per_step"] = (
         {key: n // cp + int(cp_rank < n % cp) for key, n in asdict(count).items()}
         if count is not None
@@ -1095,7 +986,7 @@ def benchmark(
             options = {"packed": batch["packed"]} if batch["packed"] is not None else {}
             if context_group is not None:
                 options["context_parallel"] = batch["context_parallel"]
-            with use_adapter_routing(routing):
+            with torch.no_grad(), use_adapter_routing(routing):
                 counts.append(model.expert_row_counts(batch["input_ids"], **options))
         local["expert_rows_by_layer"] = torch.stack(counts).sum(0).tolist()
     if args.trace_dir:
@@ -1135,9 +1026,8 @@ def benchmark(
     if device.type == "cpu":
         averages = {k.replace("_per_gpu", "_per_rank"): v for k, v in averages.items()}
     expert_precision = None
-    packed_elements = 0
     if args.model in GPT_OSS_PRESETS:
-        expert_precision, packed_elements = gpt_oss_expert_precision(
+        expert_precision = gpt_oss_expert_precision(
             model, args.experts, args.weights == "pretrained"
         )
     report = {
@@ -1147,7 +1037,7 @@ def benchmark(
         "seed": args.seed,
         "base_dtype": str(dtype),
         "numerics": numerics,
-        "parameters": parameter_count + packed_elements,
+        "parameters": parameter_count,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
         "num_adapters": args.num_adapters,
@@ -1177,12 +1067,7 @@ def benchmark(
         "optimizer": "AdamW",
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
-        "parallelism": {
-            **args.parallelism.to_dict(),
-            "dp_replicas": args.parallelism.dp,
-            "pp": 1,
-            "tp": 1,
-        },
+        "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda if device.type == "cuda" else None,
         "transformers": getattr(model, "transformers_version", None),
@@ -1204,11 +1089,7 @@ def benchmark(
     }
     if numerics_unavailable is not None:
         report["numerics_unavailable_reason"] = numerics_unavailable
-    if (
-        args.global_batch_tokens is None
-        and padded_tokens is None
-        and not isinstance(rows, RaggedRows)
-    ):
+    if args.global_batch_tokens is None and not isinstance(rows, RaggedRows):
         report.update(
             sequences_per_microbatch=args.microbatch_size,
             sequence_lengths=[group[0] for group in layout],
@@ -1220,8 +1101,6 @@ def benchmark(
         )
         if args.global_batch_tokens is not None:
             report["global_batch_tokens"] = args.global_batch_tokens
-        if padded_tokens is not None:
-            report["padded_batch_tokens"] = padded_tokens
         if args.pack_tokens:
             report["microbatch_tokens"] = args.pack_tokens
             report["pack_tokens"] = args.pack_tokens

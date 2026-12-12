@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .checkpoint import save_adapter
@@ -58,14 +59,35 @@ def training_device(kind: str) -> Iterator[torch.device]:
 
 
 def training_optimizer(
-    model: nn.Module, device: torch.device, lr: float, *, broadcast_buffers: bool = True
+    model: nn.Module,
+    device: torch.device,
+    lr: float,
+    *,
+    broadcast_buffers: bool = True,
+    parallelism: Parallelism | None = None,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
+    from .fsdp import local_parameters
+
     runner = model
-    if (
+    configured = getattr(model, "loom_parallelism", None)
+    layout = (
+        parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
+    )
+    if layout != getattr(model, "_fsdp_wire_layout", layout):
+        raise ValueError("optimizer parallelism differs from the FSDP wire layout")
+    if configured is not None and layout != configured:
+        raise ValueError("optimizer parallelism differs from the model's FSDP mesh")
+    if layout.fsdp > 1:
+        if configured is None:
+            layout.configure_fsdp(model)
+    elif (
         dist.is_initialized()
         and dist.get_world_size() > 1
         and getattr(model, "expert_parallel", None) is None
     ):
+        from .block_scaled_tensor import prepare_block_scaled_ddp
+
+        prepare_block_scaled_ddp(model)
         runner = DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
@@ -73,9 +95,26 @@ def training_optimizer(
             gradient_as_bucket_view=True,
             find_unused_parameters=getattr(model, "ddp_find_unused_parameters", False),
         )
-    params = (p for p in model.parameters() if p.requires_grad)
+    # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
+    # Keep the same split when saving or loading at a different FSDP degree.
+    local = local_parameters(model, layout)
+    owners = (
+        set(model.expert_sharded_parameters())
+        if getattr(model, "expert_parallel", None) is not None
+        else set()
+    )
+    params = [p for p in model.parameters() if p.requires_grad]
+    groups = [
+        {"params": group}
+        for group in (
+            [p for p in params if p not in owners and p not in local],
+            [p for p in params if p in owners],
+            [p for p in params if p not in owners and p in local],
+        )
+        if group
+    ]
     optimizer = torch.optim.AdamW(
-        params, lr=lr, fused=device.type == "cuda", foreach=False
+        groups, lr=lr, fused=device.type == "cuda", foreach=False
     )
     return runner, optimizer
 
@@ -86,9 +125,16 @@ def temporary_update(
 ) -> Iterator[torch.optim.AdamW]:
     """Isolate a warmup or trace replay from the adapter, AdamW and RNG state."""
     model = runner.module if isinstance(runner, DistributedDataParallel) else runner
-    rng = getattr(model, "rounding_rng", None)
-    cursor = rng.state_dict() if rng is not None else None
-    params = [p for group in optimizer.param_groups for p in group["params"]]
+    cursors = [
+        (rng, rng.state_dict())
+        for name in ("rounding_rng", "fsdp_rounding_rng")
+        if (rng := getattr(model, name, None)) is not None
+    ]
+    params = [
+        p.detach().to_local() if isinstance(p, DTensor) else p.detach()
+        for group in optimizer.param_groups
+        for p in group["params"]
+    ]
     saved = [p.detach().clone() for p in params]
     # Use temporary moments. Only the adapters need a copy, even for a sharded base.
     scratch = torch.optim.AdamW([dict(group) for group in optimizer.param_groups])
@@ -103,7 +149,7 @@ def temporary_update(
             scratch.state.clear()
             with torch.no_grad():
                 torch._foreach_copy_(params, saved)
-            if rng is not None:
+            for rng, cursor in cursors:
                 rng.load_state_dict(cursor)
 
 
@@ -224,8 +270,12 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     )
     if args.moe_save_preactivation:
         model.configure_moe_recompute(DType(args.moe_save_preactivation))
+    if args.numerics is not None:
+        from .parameter_policy import configure_parameter_numerics
+
+        configure_parameter_numerics(model, args.numerics, parallelism=layout)
     runner, optimizer = training_optimizer(
-        model, device, args.lr, broadcast_buffers=not pretrained
+        model, device, args.lr, broadcast_buffers=not pretrained, parallelism=layout
     )
     batches = sharegpt_batches(
         data=args.data,
@@ -287,7 +337,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
-                        parallelism=layout.to_dict(),
+                        parallelism=layout.report(),
                         microbatch_tokens=args.pack_tokens,
                         microbatches_per_rank=len(microbatches),
                         head_chunk_size=head_chunk_size,
@@ -307,7 +357,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                 ),
                 flush=True,
             )
-    if args.output_dir and layout.ep > 1:
+    if args.output_dir and (layout.ep > 1 or layout.fsdp > 1):
         import torch.distributed.checkpoint as dcp
 
         from .training_state import TrainingState
@@ -350,6 +400,37 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         model.close_expert_parallel()
 
 
+def _read_numerics(path: str) -> dict:
+    try:
+        rules = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    if not isinstance(rules, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object of parameter rules")
+    return rules
+
+
+def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--numerics",
+        type=_read_numerics,
+        metavar="FILE",
+        help="JSON object mapping parameter names or glob patterns to precision settings",
+    )
+    parser.add_argument(
+        "--cp", type=int, default=1, help="ranks splitting each logical microbatch"
+    )
+    parser.add_argument(
+        "--ep", type=int, default=1, help="ranks distributing the model's experts"
+    )
+    parser.add_argument(
+        "--fsdp",
+        type=int,
+        default=1,
+        help="dense weight shards per replica, with expert sharding across FSDP / EP ranks when FSDP exceeds EP",
+    )
+
+
 def add_microbatch_tokens_argument(parser: argparse.ArgumentParser) -> None:
     """Use the same physical microbatch budget and historical destination on both CLIs."""
     parser.add_argument(
@@ -358,8 +439,9 @@ def add_microbatch_tokens_argument(parser: argparse.ArgumentParser) -> None:
         metavar="TOKENS",
         type=int,
         help=(
-            "maximum tokens including padding per packed microbatch per data-parallel replica, "
-            "before context sharding. Defaults fit a whole aligned document and the global batch."
+            "maximum tokens including padding per packed microbatch in a CP group, "
+            "before context sharding. Defaults fit a whole aligned document "
+            "and the global batch."
         ),
     )
     parser.add_argument(
@@ -387,7 +469,7 @@ def add_checkpoint_arguments(parser: argparse.ArgumentParser) -> None:
 
 def default_microbatch_tokens(
     context: int,
-    padded_tokens: int | None,
+    batch_tokens: int | None,
     cp: int,
     *,
     preactivation: str | None = None,
@@ -401,7 +483,7 @@ def default_microbatch_tokens(
             cp * (65536 if preactivation == DType.MXFP8 else BF16_MOE_TOKENS_PER_RANK),
         )
     cap = max(_document_width(context, cp), cap)
-    return min(padded_tokens, cap) if padded_tokens is not None else cap
+    return min(batch_tokens, cap) if batch_tokens is not None else cap
 
 
 def _training_defaults(args: argparse.Namespace, cp: int) -> None:
@@ -440,8 +522,7 @@ def main() -> None:
         type=int,
         help="local GPU workers; 0 selects CPU, default is one available GPU or CPU",
     )
-    parser.add_argument("--cp", type=int, default=1)
-    parser.add_argument("--ep", type=int, default=1)
+    add_parallelism_arguments(parser)
     parser.add_argument(
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
@@ -460,7 +541,6 @@ def main() -> None:
         choices=("torch", "peer"),
         help="defaults to peer on local, peer-addressable Blackwell GPUs",
     )
-    parser.add_argument("--fsdp", type=int, default=1)
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument(
         "--head-chunk-size",
@@ -471,7 +551,7 @@ def main() -> None:
         "--batch-tokens",
         type=int,
         default=1 << 20,
-        help="tokens including padding per global optimizer update",
+        help="maximum tokens per global optimizer update, including CP alignment",
     )
     parser.add_argument(
         "--context-length",
@@ -489,7 +569,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        help="write a LoRA snapshot, or a distributed training checkpoint with EP",
+        help="write a LoRA snapshot, or a distributed training checkpoint with EP or FSDP",
     )
     add_trace_arguments(parser, default_dir=Path("traces"))
     args = parser.parse_args()
@@ -505,10 +585,12 @@ def main() -> None:
         and args.num_gpus != int(os.environ["LOCAL_WORLD_SIZE"])
     ):
         parser.error("--num-gpus must match the local torchrun worker count")
-    if min(args.cp, args.ep, args.fsdp, args.lora_rank, args.steps) < 1:
-        parser.error("parallelism degrees, LoRA rank and steps must be positive")
-    if world % (args.cp * args.fsdp):
-        parser.error(f"{world} workers must be divisible by cp × fsdp")
+    try:
+        layout = Parallelism(num_gpus=world, cp=args.cp, ep=args.ep, fsdp=args.fsdp)
+    except ValueError as error:
+        parser.error(str(error))
+    if min(args.lora_rank, args.steps) < 1:
+        parser.error("LoRA rank and steps must be positive")
     if args.ep > 1 and args.model not in GPT_OSS_PRESETS:
         parser.error("EP training requires a GPT-OSS architecture")
     if args.ep_backend is None:
@@ -528,13 +610,6 @@ def main() -> None:
         parser.error(
             "native block-scaled compute requires the pretrained GPT-OSS-20B checkpoint"
         )
-    try:
-        layout = Parallelism(
-            dp=world // (args.cp * args.fsdp), cp=args.cp, ep=args.ep, fsdp=args.fsdp
-        )
-        layout.validate_runtime(world)
-    except ValueError as error:
-        parser.error(str(error))
     if args.num_gpus and args.num_gpus > torch.cuda.device_count():
         parser.error(
             f"requested {args.num_gpus} GPUs but only {torch.cuda.device_count()} visible"
@@ -550,6 +625,8 @@ def main() -> None:
             args.pack_tokens or args.batch_tokens,
             32768 if pretrained else 1024,
         )
+        if layout.cp > 1:
+            args.context_length -= args.context_length % (2 * layout.cp)
     if args.context_length < 512:
         parser.error("--context-length must be at least 512 tokens")
     document_width = _document_width(args.context_length, layout.cp)

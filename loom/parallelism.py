@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -58,74 +58,97 @@ class ExpertParallel:
     replica_group: dist.ProcessGroup | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Parallelism:
-    """DP replicas, dense FSDP shards, expert parallelism and context parallelism.
+    """Three views of the same ranks, with the last axis varying fastest.
 
-    The dense mesh has shape (dp, fsdp, cp). EP groups reuse ranks from that
-    mesh. A layout describes degrees independently of backend support.
+    Data uses (dp, cp), dense weights use (*, fsdp), and experts use
+    (*, efsdp, ep). Only CP peers share input documents.
+
+    - CP, EP, FSDP are independent values dividing into `num_gpus`.
+    - If FSDP is greater than EP, the remaining mesh is E-FSDP.
+    - Each CP group can run microbatches up to `microbatch_tokens`, limited by
+      activation memory. A sequence must fit into one microbatch.
     """
 
-    dp: int = 1
-    fsdp: int = 1
-    ep: int = 1
+    num_gpus: int = 1
     cp: int = 1
+    ep: int = 1
+    fsdp: int = 1
 
     def __post_init__(self) -> None:
         for field, degree in self.to_dict().items():
             if type(degree) is not int or degree < 1:
                 raise ValueError(f"{field} must be a positive integer")
-        if self.world_size % self.ep:
+            if self.num_gpus % degree:
+                raise ValueError(
+                    f"{field}={degree} must divide num_gpus={self.num_gpus}"
+                )
+        if self.fsdp > self.ep and self.fsdp % self.ep:
             raise ValueError(
-                f"ep={self.ep} must divide dense world size {self.world_size}"
+                f"ep={self.ep} must divide fsdp={self.fsdp} when fsdp > ep"
             )
 
     @property
-    def world_size(self) -> int:
-        return self.dp * self.fsdp * self.cp
+    def dp(self) -> int:
+        """Number of independent microbatches processed concurrently."""
+        return self.num_gpus // self.cp
+
+    @property
+    def efsdp(self) -> int:
+        """Expert shards per EP owner after distributing whole experts."""
+        return max(1, self.fsdp // self.ep)
+
+    @property
+    def dense_replicas(self) -> int:
+        return self.num_gpus // self.fsdp
+
+    @property
+    def expert_replicas(self) -> int:
+        return self.num_gpus // (self.ep * self.efsdp)
 
     def to_dict(self) -> dict[str, int]:
         return asdict(self)
+
+    def report(self) -> dict[str, int]:
+        """Include derived degrees in training and benchmark metrics."""
+        return self.to_dict() | {
+            "dp": self.dp,
+            "efsdp": self.efsdp,
+            "dense_replicas": self.dense_replicas,
+            "expert_replicas": self.expert_replicas,
+        }
 
     @classmethod
     def from_dict(cls, config: dict) -> Parallelism:
         """Read a canonical config or the parallelism block from a benchmark report."""
         if not isinstance(config, dict):
             raise ValueError("parallelism must be a JSON object")
-        values = config.copy()
-        for key in ("pp", "tp"):
-            unit = values.pop(key, 1)
-            if type(unit) is not int or unit != 1:
-                raise ValueError(f"parallelism requires {key}=1")
-        if "dp_replicas" in values:
-            replicas = values.pop("dp_replicas")
-            if type(replicas) is not int or replicas < 1:
-                raise ValueError("dp_replicas must be a positive integer")
-            if values.setdefault("dp", replicas) != replicas:
-                raise ValueError("dp and legacy dp_replicas disagree")
-        unknown = values.keys() - {"dp", "fsdp", "ep", "cp"}
-        if unknown:
-            raise ValueError(
-                f"unknown parallelism fields: {', '.join(sorted(unknown))}"
-            )
-        return cls(**values)
+        layout = cls(
+            **{f.name: config[f.name] for f in fields(cls) if f.name in config}
+        )
+        expected = layout.report() | {"pp": 1, "tp": 1}
+        for key, value in config.items():
+            if key not in expected:
+                raise ValueError(f"unknown parallelism field: {key}")
+            if type(value) is not int or value != expected[key]:
+                raise ValueError(f"parallelism requires {key}={expected[key]}")
+        return layout
 
     def validate_runtime(self, world_size: int | None = None) -> None:
         """Check backend support and, when supplied, the launcher's rank count."""
-        if self.fsdp != 1:
-            raise ValueError("the current trainer requires fsdp=1")
         if world_size is None:
             return
         if type(world_size) is not int or world_size < 1:
             raise ValueError("WORLD_SIZE must be a positive integer")
-        if self.world_size != world_size:
+        if self.num_gpus != world_size:
             raise ValueError(
-                f"parallelism requires {self.world_size} ranks, "
+                f"parallelism requires {self.num_gpus} ranks, "
                 f"but torchrun WORLD_SIZE is {world_size}"
             )
 
     def create_context_group(self) -> dist.ProcessGroup | None:
-        """Create contiguous CP groups within DP replicas. All ranks must call once."""
+        """Create contiguous CP groups for each data rank. All ranks call once."""
         if self.cp == 1:
             return None
         import torch.distributed as dist
@@ -134,6 +157,14 @@ class Parallelism:
         group, _ = dist.new_subgroups(group_size=self.cp, group_desc="loom_cp")
         return group
 
+    def configure_fsdp(self, model: nn.Module) -> None:
+        """Shard the decoder and root in place after EP and before the optimizer."""
+        if self.fsdp == 1:
+            return
+        from .fsdp import shard_model
+
+        shard_model(model, self)
+
     def create_expert_groups(self) -> ExpertParallel | None:
         """Partition the world into contiguous expert groups. All ranks call together."""
         if self.ep == 1:
@@ -141,11 +172,11 @@ class Parallelism:
         import torch.distributed as dist
 
         self.validate_runtime(dist.get_world_size())
-        if self.ep == self.world_size:
+        if self.ep == self.num_gpus:
             return ExpertParallel(dist.group.WORLD, None)
         group, _ = dist.new_subgroups(group_size=self.ep, group_desc="loom_ep")
         copies = [
-            list(range(shard, self.world_size, self.ep)) for shard in range(self.ep)
+            list(range(shard, self.num_gpus, self.ep)) for shard in range(self.ep)
         ]
         replica_group, _ = dist.new_subgroups_by_enumeration(
             copies, group_desc="loom_expert_replicas"

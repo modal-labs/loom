@@ -16,6 +16,7 @@ def main(*args: str) -> None:
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--num-gpus", type=int)
     parser.add_argument("--data", type=Path)
+    parser.add_argument("--numerics", type=Path)
     parser.add_argument("--output-dir", type=Path)
     traces = parser.add_mutually_exclusive_group()
     traces.add_argument("--trace-dir", type=Path, default=Path("traces"))
@@ -35,10 +36,15 @@ def main(*args: str) -> None:
         parser.error("--output-dir must be a new or empty directory for the download")
 
     with modal.Volume.ephemeral() as files:
-        if options.data is not None:
+        if options.data is not None or options.numerics is not None:
             with files.batch_upload() as upload:
-                upload.put_file(options.data, "/sharegpt.json")
-            forwarded.extend(["--data", "/loom-run/sharegpt.json"])
+                for flag, path, filename in (
+                    ("--data", options.data, "sharegpt.json"),
+                    ("--numerics", options.numerics, "numerics.json"),
+                ):
+                    if path is not None:
+                        upload.put_file(path, f"/{filename}")
+                        forwarded.extend([flag, f"/loom-run/{filename}"])
         if options.output_dir:
             forwarded.extend(["--output-dir", "/loom-run/output"])
         if options.trace_dir:

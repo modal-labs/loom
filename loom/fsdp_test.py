@@ -1,0 +1,183 @@
+"""Serial oracle for data, context and expert sharding in a single update."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+import torch.multiprocessing as mp
+from torch.distributed.tensor import DTensor
+
+from loom.engine import Microbatch, train_step
+from loom.models import build_model
+from loom.models.gpt_oss.packed_test import make_packed
+from loom.parallelism import Parallelism
+from loom.train import temporary_update, training_optimizer
+from loom.training_state import TrainingState
+
+
+def _batches(replica: int) -> list[Microbatch]:
+    # Different documents and target counts along the weight sharding axis.
+    ids = torch.arange(16).view(1, -1) + 17 * replica
+    return [
+        Microbatch(ids[:, :9]),
+        Microbatch(ids[:, 9:], ids[:, 9:] > 11),
+    ]
+
+
+def _check_expert_resume(
+    model: torch.nn.Module, optimizer: torch.optim.AdamW, mesh: Parallelism, root: Path
+) -> None:
+    """Reuse the four-rank training oracle to reshard experts in both directions."""
+
+    def experts(state: TrainingState) -> dict:
+        def full(value: torch.Tensor) -> torch.Tensor:
+            return value.full_tensor() if isinstance(value, DTensor) else value
+
+        owned = set(state.model.expert_sharded_parameters())
+        return {
+            name: (
+                full(p),
+                {k: full(t) for k, t in state.optimizer.state.get(p, {}).items()},
+            )
+            for name, p in state.model.named_parameters()
+            if p in owned
+        }
+
+    source = TrainingState(model, optimizer, step=1)
+    expected = experts(source)
+    for layout in (replace(mesh, fsdp=1), mesh):
+        path = root / f"restore-fsdp-{layout.fsdp}"
+        dcp.save({"train": source}, checkpoint_id=path)
+        target = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        target.configure_context_parallel("torch")
+        layout.configure_experts(target)
+        restored = TrainingState(
+            *training_optimizer(target, torch.device("cpu"), 0.001, parallelism=layout)
+        )
+        dcp.load({"train": restored}, checkpoint_id=path)
+        assert restored.step == 1
+        torch.testing.assert_close(experts(restored), expected, rtol=0, atol=0)
+        source = restored
+
+
+def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
+    """Restore packed components from E-FSDP into the corresponding EP owner."""
+
+    def model() -> torch.nn.Module:
+        net = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        for layer in net.backbone.layers:
+            bank = make_packed(net.backbone.config)
+            bank.expert_lora = layer.mlp.experts.expert_lora
+            layer.mlp.experts = bank
+        return net
+
+    def state(net: torch.nn.Module, layout: Parallelism) -> TrainingState:
+        layout.configure_experts(net)
+        return TrainingState(
+            *training_optimizer(net, torch.device("cpu"), 0.001, parallelism=layout)
+        )
+
+    torch.manual_seed(17)
+    source = model()
+    expected = {
+        k: t.chunk(mesh.ep)[dist.get_rank() % mesh.ep]
+        for k, t in source.state_dict().items()
+        if k.endswith(("_blocks", "_scales"))
+    }
+    path = root / "packed"
+    dcp.save({"train": state(source, mesh)}, checkpoint_id=path)
+    restored = state(model(), replace(mesh, fsdp=1))
+    dcp.load({"train": restored}, checkpoint_id=path)
+    actual = restored.model.state_dict()
+    assert expected
+    for key, part in expected.items():
+        torch.testing.assert_close(actual[key], part, rtol=0, atol=0)
+
+
+def _compare(rank: int, root: Path) -> None:
+    mesh = Parallelism(num_gpus=4, fsdp=4, cp=2, ep=2)
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=mesh.num_gpus,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        cp = mesh.create_context_group()
+        torch.manual_seed(71)
+        model = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        torch.manual_seed(71)
+        reference = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        # Make one EP owner empty in the first group while its E-FSDP peer
+        # receives tokens, forcing a matching zero-gradient reduction.
+        with torch.no_grad():
+            for net in (model, reference):
+                layer = net.backbone.layers[0]
+                net.backbone.embed_tokens.weight[:16, 0] = 1
+                net.backbone.embed_tokens.weight[16:, 0] = -1
+                layer.self_attn.o_proj.weight.zero_()
+                layer.mlp.router.weight.zero_()
+                layer.mlp.router.weight[:2, 0] = 1
+                layer.mlp.router.weight[2:, 0] = -1
+        reference.configure_context_parallel("torch")
+        model.configure_context_parallel("torch")
+        mesh.configure_experts(model)
+        runner, optimizer = training_optimizer(
+            model, torch.device("cpu"), 0.001, parallelism=mesh
+        )
+        dense = model.lm_head.lora_B.weight
+        assert isinstance(dense, DTensor)
+        assert dense.to_local().numel() * mesh.fsdp == dense.numel()
+        inputs = _batches(rank // mesh.cp)
+        before = dense.to_local().detach().clone()
+        with temporary_update(runner, optimizer) as scratch:
+            train_step(runner, scratch, inputs, context_group=cp, head_chunk_size=3)
+        torch.testing.assert_close(dense.to_local(), before, atol=0, rtol=0)
+        assert not optimizer.state
+
+        # Avoid magnifying tiny reduction differences in the first AdamW update.
+        for group in optimizer.param_groups:
+            group["eps"] = 1e-4
+        serial = torch.optim.AdamW(reference.parameters(), lr=0.001, eps=1e-4)
+        ref = train_step(
+            reference, serial, _batches(0) + _batches(1), head_chunk_size=3
+        )
+        actual = train_step(
+            runner, optimizer, inputs, context_group=cp, head_chunk_size=3
+        )
+        assert actual.target_tokens == ref.target_tokens
+        assert actual.loss == pytest.approx(ref.loss, abs=2e-6)
+        assert actual.grad_norm == pytest.approx(ref.grad_norm, rel=3e-5)
+        assert isinstance(optimizer.state[dense]["exp_avg"], DTensor)
+        expert = model.backbone.layers[0].mlp.experts.expert_lora.up_B
+        assert isinstance(expert, DTensor)
+        assert expert.to_local().numel() * mesh.efsdp == expert.numel()
+        owners = set(model.expert_sharded_parameters())
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            full = reference.get_parameter(name)
+            for value, expected in ((p.grad, full.grad), (p, full)):
+                if isinstance(value, DTensor):
+                    value = value.full_tensor()
+                if p in owners:
+                    expected = expected.chunk(mesh.ep)[rank % mesh.ep]
+                torch.testing.assert_close(
+                    value, expected, atol=2e-6, rtol=5e-5, msg=name
+                )
+        _check_expert_resume(model, optimizer, mesh, root)
+        _check_packed_resume(mesh, root)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_fsdp_cp_ep_matches_serial_adamw(tmp_path: Path) -> None:
+    mp.spawn(_compare, args=(tmp_path,), nprocs=4)

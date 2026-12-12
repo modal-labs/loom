@@ -11,7 +11,7 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _logprob_tile(
+def _logprobs_extract_tile(
     logits: tl.tensor,
     peaks: tl.tensor,
     tails: tl.tensor,
@@ -37,7 +37,7 @@ def _logprob_tile(
 
 
 @triton.jit
-def _logprob_extract(
+def _logprobs_extract(
     logits: tl.tensor,
     targets: tl.tensor,
     peaks: tl.tensor,
@@ -75,7 +75,7 @@ def _logprob_extract(
 
 
 @triton.jit
-def _logprob_backward(
+def _logprobs_extract_backward(
     logits: tl.tensor,
     targets: tl.tensor,
     stats: tl.tensor,
@@ -111,7 +111,7 @@ def _logprob_backward(
 
 
 @triton.jit
-def _selected_gradients(
+def _logprobs_extract_selected_gradients(
     logits: tl.tensor,
     targets: tl.tensor,
     stats: tl.tensor,
@@ -159,7 +159,7 @@ def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
     tiles = triton.cdiv(vocab, _FORWARD_BLOCK)
     peaks, tails = out.new_empty((2, rows, tiles)).unbind()
     stats = out.new_empty((rows, 3))
-    _logprob_tile[(rows * tiles,)](
+    _logprobs_extract_tile[(rows * tiles,)](
         logits,
         peaks,
         tails,
@@ -169,7 +169,7 @@ def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
         _FORWARD_BLOCK,
         num_warps=2,
     )
-    _logprob_extract[(rows,)](
+    _logprobs_extract[(rows,)](
         logits,
         labels,
         peaks,
@@ -195,7 +195,7 @@ def _adjoint(
     if not rows:
         return
     tiles = triton.cdiv(vocab, _BACKWARD_BLOCK)
-    _logprob_backward[(rows * tiles,)](
+    _logprobs_extract_backward[(rows * tiles,)](
         logits,
         labels,
         stats,
@@ -209,7 +209,7 @@ def _adjoint(
         _BACKWARD_BLOCK,
     )
     if k > 1:
-        _selected_gradients[(rows * k,)](
+        _logprobs_extract_selected_gradients[(rows * k,)](
             logits,
             labels,
             stats,
@@ -242,7 +242,7 @@ class _Extract(torch.autograd.Function):
         return grad, None
 
 
-def fused_logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
+def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
     """Gather FP32 log probabilities for [T,K] IDs from CUDA logits [T,D].
 
     The output matches target_tokens in shape and order. Repeated IDs accumulate

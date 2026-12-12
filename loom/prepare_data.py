@@ -38,12 +38,12 @@ WINDOW_POLICY = (
 RAGGED_POLICY = (
     "Sample one integer length per equal-width stratum across [512, context_length], "
     "using PCG64 with the recorded seed. Shuffle each stratified block and stop before "
-    "the next row overflows the padded token budget, rounding each row up to the recorded "
+    "the next row exceeds the token ceiling, rounding each row up to the recorded "
     "document alignment when charging the budget. Visit unsplit ShareGPT conversations "
     "in source order, using nonempty alternating human/gpt messages from human, the pinned "
     "GPT-OSS template, a fixed date, and no generation prompt. Take the largest outstanding "
     "prefix length that fits a conversation, once per source row. Write rows in sampled "
-    "order. Store real tokens only; the residual token budget is logical padding."
+    "order. Store real tokens only. Leave unused capacity empty."
 )
 
 
@@ -117,10 +117,6 @@ def sample_lengths(
     if cp < 1:
         raise ValueError("CP degree must be positive")
     alignment = 2 * cp if cp > 1 else 1
-    if global_batch_tokens % alignment:
-        raise ValueError(
-            f"padded token budget must be divisible by {alignment} for CP{cp}"
-        )
     rng = np.random.Generator(np.random.PCG64(seed))
     block_size = max(1, round(2 * global_batch_tokens / (MIN_CONTEXT + context_length)))
     # The discrete uniform distribution also covers contexts with fewer lengths than rows.
@@ -133,6 +129,10 @@ def sample_lengths(
         for length in rng.permutation(rng.integers(low, high)).tolist():
             physical_length = length + (-length % alignment)
             if physical_length > remaining:
+                if not lengths:
+                    raise ValueError(
+                        "the first CP-aligned document exceeds the batch token ceiling"
+                    )
                 return lengths
             lengths.append(length)
             remaining -= physical_length
@@ -202,11 +202,12 @@ def prepare(
             frequencies, edges = np.histogram(
                 lengths, bins=8, range=(MIN_CONTEXT, context_length + 1)
             )
+            alignment = 2 * cp if cp > 1 else 1
             extra = {
                 "format": "ragged",
                 "sequence_count": len(lengths),
-                "padded_batch_tokens": global_batch_tokens,
-                "padding_tokens": global_batch_tokens - tokens.size,
+                "batch_tokens": global_batch_tokens,
+                "padding_tokens": sum(-n % alignment for n in lengths),
                 "min_seq_len": MIN_CONTEXT,
                 "max_seq_len": context_length,
                 "observed_min_seq_len": min(lengths),
@@ -217,7 +218,7 @@ def prepare(
                 },
                 "seed": seed,
                 "cp": cp,
-                "document_alignment": 2 * cp if cp > 1 else 1,
+                "document_alignment": alignment,
             }
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -277,10 +278,10 @@ def main() -> None:
         help=f"sample NPZ row lengths from 512 to N (default {DEFAULT_CONTEXT})",
     )
     parser.add_argument(
-        "--padded-batch-tokens",
+        "--batch-tokens",
         "--global-batch-tokens",
         type=int,
-        help="padded ragged batch capacity (default 1048576)",
+        help=f"NPZ token ceiling including CP alignment (default {DEFAULT_CAPACITY})",
     )
     parser.add_argument(
         "--seed", type=int, help="ragged length sampler seed (default 42)"
@@ -297,12 +298,12 @@ def main() -> None:
         parser.error("--seq-len and --sequences select fixed NPY windows")
     if args.output.suffix == ".npy" and (
         args.context_length is not None
-        or args.padded_batch_tokens is not None
+        or args.batch_tokens is not None
         or args.seed is not None
         or args.cp is not None
     ):
         parser.error(
-            "--context-length, --padded-batch-tokens, --seed and --cp select variable-length NPZ rows"
+            "--context-length, --batch-tokens, --seed and --cp select variable-length NPZ rows"
         )
     meta = prepare(
         args.output,
@@ -310,8 +311,8 @@ def main() -> None:
         2048 if args.sequences is None else args.sequences,
         context_length=args.context_length,
         global_batch_tokens=DEFAULT_CAPACITY
-        if args.padded_batch_tokens is None
-        else args.padded_batch_tokens,
+        if args.batch_tokens is None
+        else args.batch_tokens,
         seed=42 if args.seed is None else args.seed,
         cp=1 if args.cp is None else args.cp,
     )

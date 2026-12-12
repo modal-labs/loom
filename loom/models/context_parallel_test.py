@@ -109,7 +109,9 @@ def test_cp_defaults_to_all_tinker_targets_without_changing_unsharded_scope(
     from loom.layers import LoRALinear
     from loom.parallelism import Parallelism
 
-    cp = build_model(name, parallelism=Parallelism(cp=2), lora_rank=2, num_adapters=2)
+    cp = build_model(
+        name, parallelism=Parallelism(num_gpus=2, cp=2), lora_rank=2, num_adapters=2
+    )
     assert cp.lora_scope == "tinker"
     assert cp.cp_attention_backend == "auto"
     assert isinstance(cp.lm_head, LoRALinear)

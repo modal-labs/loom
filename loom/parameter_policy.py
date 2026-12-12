@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 
 import torch
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
+from .block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from .layers import Linear, LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.linear import _LinearFactors
-from .models.gpt_oss.packed import PackedExperts
 from .numerics import DType, ParameterNumerics
 from .parallelism import Parallelism
 
@@ -27,8 +28,14 @@ class _Weight:
     operand: str | None = None
 
 
+_WIRE_FIELDS = ("forward_all_gather", "gradient_reduce_scatter")
+
+
 def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Weight]:
+    from .fsdp import local_parameters
+
     operands = {}
+    local = local_parameters(model, parallelism) if parallelism.fsdp > 1 else set()
     sharded = (
         set(model.expert_sharded_parameters())
         if hasattr(model, "expert_sharded_parameters")
@@ -36,6 +43,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
     )
     declared = getattr(model, "weight_operand_dtypes", {})
     weights = {}
+    packed_owners = {}
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
         if isinstance(module, (Linear, LoRALinear)) and module.bias is None:
@@ -62,20 +70,9 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                         factor,
                         module.down_proj_bias.dtype,
                     )
-        if isinstance(module, PackedExperts):
-            policy = ParameterNumerics(
-                storage=DType.MXFP4,
-                forward=module.forward_dtype,
-                backward=DType.BF16
-                if module.forward_dtype == DType.BF16
-                else DType.MXFP8,
-                master=None,
-                gradient=None,
-            )
-            for name in ("gate_up_proj", "down_proj"):
-                weights[prefix + name] = _Weight(
-                    getattr(module, name + "_blocks"), policy
-                )
+        if isinstance(module, BlockScaledModule):
+            for param in module.parameters(recurse=False):
+                packed_owners[param] = module
 
     for path, param in model.named_parameters(remove_duplicate=False):
         name, layer, operand, dtype = operands.get(
@@ -86,18 +83,31 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
         dtype = declared.get(name, dtype)
         if layer is not None:
             dtype = layer.compute_dtypes.get(operand, dtype)
-        storage = DType.from_torch(param.dtype)
-        compute = DType.from_torch(dtype)
+        shard = param.to_local() if isinstance(param, DTensor) else param
+        if isinstance(shard, BlockScaledTensor):
+            storage = shard.format
+            owner = packed_owners.get(param)
+            compute = getattr(owner, "forward_dtype", storage)
+            backward = getattr(owner, "backward_dtype", compute)
+        else:
+            storage = DType.from_torch(param.dtype)
+            compute = backward = DType.from_torch(dtype)
         gradient = storage if param.requires_grad else None
-        replicas = parallelism.world_size // (parallelism.ep if param in sharded else 1)
+        gathered = parallelism.fsdp > 1 and param not in local
+        degree = (
+            parallelism.fsdp if gathered else parallelism.ep if param in sharded else 1
+        )
+        replicas = parallelism.num_gpus // degree
         weights[name] = _Weight(
             param,
             ParameterNumerics(
                 storage=storage,
                 forward=compute,
-                backward=compute,
+                backward=backward,
                 master=DType.FP32 if gradient == DType.FP32 else None,
                 gradient=gradient,
+                forward_all_gather=storage if gathered else None,
+                gradient_reduce_scatter=gradient if gathered else None,
                 gradient_all_reduce=gradient if replicas > 1 else None,
             ),
             layer,
@@ -108,7 +118,25 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
         raise ValueError(
             f"unknown provider weight operand names: {', '.join(sorted(missing))}"
         )
+    # FSDP replaces Parameter objects. Keep the wire choices under canonical
+    # names, then resolve them to the actual shards after fully_shard.
+    for name, formats in getattr(model, "_fsdp_wire", {}).items():
+        weight = weights[name]
+        for field in formats:
+            if getattr(weight.policy, field) not in (DType.FP32, DType.BF16):
+                raise ValueError(
+                    f"{name}: {field} requires a sharded FP32 or BF16 tensor"
+                )
+        weight.policy = replace(weight.policy, **formats)
     return weights
+
+
+def wire_policies(
+    model: nn.Module, layout: Parallelism
+) -> dict[torch.Tensor, ParameterNumerics]:
+    """Resolve only parameters with a non-default transport format."""
+    weights = _model_weights(model, layout)
+    return {weights[name].tensor: weights[name].policy for name in model._fsdp_wire}
 
 
 def _merged(
@@ -144,10 +172,15 @@ def configure_parameter_numerics(
     """
     if isinstance(model, DistributedDataParallel):
         replicas = torch.distributed.get_world_size(model.process_group)
-        parallelism = parallelism or Parallelism(dp=replicas)
+        parallelism = parallelism or Parallelism(num_gpus=replicas)
         parallelism.validate_runtime(replicas)
         model = model.module
-    parallelism = parallelism or Parallelism()
+    configured = getattr(model, "loom_parallelism", None)
+    if configured is not None and parallelism is not None and parallelism != configured:
+        raise ValueError("numerical policy layout differs from the model's FSDP mesh")
+    parallelism = (
+        parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
+    )
     parallelism.validate_runtime()
     weights = _model_weights(model, parallelism)
     result = {name: weight.policy for name, weight in weights.items()}
@@ -181,6 +214,7 @@ def configure_parameter_numerics(
             tied_rules[id(weights[name].tensor)].add(selector)
 
     updates = []
+    wire = dict(getattr(model, "_fsdp_wire", {}))
     for name, weight in weights.items():
         rules = tied_rules.get(id(weight.tensor))
         if not rules:
@@ -193,6 +227,20 @@ def configure_parameter_numerics(
             raise ValueError(f"conflicting numerical rules on tied weight {name!r}")
         requested = candidates.pop()
         supported = {"forward", "backward"} if weight.layer is not None else set()
+        formats = {}
+        for field in _WIRE_FIELDS:
+            actual = getattr(weight.policy, field)
+            desired = getattr(requested, field)
+            if actual is None or weight.policy.storage not in (DType.FP32, DType.BF16):
+                continue
+            if desired in (DType.MXFP8, weight.policy.storage):
+                supported.add(field)
+                if desired == DType.MXFP8:
+                    formats[field] = desired
+        if formats:
+            wire[name] = formats
+        else:
+            wire.pop(name, None)
         for field, value in requested.to_dict().items():
             actual = getattr(weight.policy, field)
             if field not in supported and value != actual:
@@ -215,6 +263,14 @@ def configure_parameter_numerics(
                     (weight.layer, weight.operand, requested.forward.as_torch())
                 )
         result[name] = requested
+    if wire != getattr(model, "_fsdp_wire", {}):
+        if configured is not None:
+            raise ValueError("configure FSDP wire formats before sharding the model")
+        model._fsdp_wire = wire
+        if wire:
+            model._fsdp_wire_layout = parallelism
+        else:
+            del model._fsdp_wire_layout
     for layer, operand, dtype in updates:
         layer.compute_dtypes[operand] = dtype
     return result

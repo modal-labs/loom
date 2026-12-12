@@ -1,11 +1,15 @@
+from __future__ import annotations
+
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
+from torch.distributed.tensor import DTensor
 
 from loom.engine import Microbatch, train_step
 from loom.models import build_model
+from loom.parallelism import Parallelism
 from loom.training_state import TrainingState
 
 
@@ -155,6 +159,7 @@ def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
 
         def state(seed: int) -> TrainingState:
             model = torch.nn.Linear(2, 2)
+            model.fsdp_rounding_rng = SeedGenerator(seed + 128, device="cpu")
             optim = torch.optim.AdamW(model.parameters())
             model(torch.ones(1, 2)).sum().backward()
             optim.step()
@@ -164,13 +169,14 @@ def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
 
         original = state(9 + rank)
         original.rounding_rng.reserve(19 + 11 * rank)
+        original.fsdp_rounding_rng.reserve(7 + 31 * rank)
         dcp.save({"train": original}, checkpoint_id=checkpoint)
-        expected = original.rounding_rng.reserve(7).uniform()
         restored = state(0)
         dcp.load({"train": restored}, checkpoint_id=checkpoint)
-        torch.testing.assert_close(
-            restored.rounding_rng.reserve(7).uniform(), expected, atol=0, rtol=0
-        )
+        for name in ("rounding_rng", "fsdp_rounding_rng"):
+            expected = getattr(original, name).reserve(7).uniform()
+            actual = getattr(restored, name).reserve(7).uniform()
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     finally:
         dist.destroy_process_group()
 
@@ -181,3 +187,57 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
         args=(str(tmp_path / "store"), str(tmp_path / "ckpt")),
         nprocs=2,
     )
+
+
+def _fsdp_resume(rank: int, root: Path) -> None:
+    import torch.distributed as dist
+
+    from loom.checkpoint import save_adapter
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+
+        def state(*, sharded: bool) -> TrainingState:
+            # Odd adapter ranks exercise uneven parameter and moment shards.
+            model = build_model("tiny-dense", lora_rank=3)
+            if sharded:
+                Parallelism(num_gpus=2, fsdp=2).configure_fsdp(model)
+            trainable = (p for p in model.parameters() if p.requires_grad)
+            return TrainingState(model, torch.optim.AdamW(trainable, foreach=False))
+
+        torch.manual_seed(319)
+        original = state(sharded=True)
+        with pytest.raises(ValueError, match="TrainingState"):
+            save_adapter(
+                original.model, root / "adapter", base_model_name_or_path="tiny"
+            )
+        dcp.save({"train": original}, checkpoint_id=root / "initial")
+        plain = state(sharded=False)
+        dcp.load({"train": plain}, checkpoint_id=root / "initial")
+        assert not original.optimizer.state and not plain.optimizer.state
+
+        # The two ranks see identical examples, so the averaged gradient should
+        # give the same update as a single copy of the unsharded model.
+        batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
+        for job in (plain, original):
+            train_step(job.model, job.optimizer, batch)
+            job.step += 1
+        dcp.save({"train": plain}, checkpoint_id=root / "trained")
+        resumed = state(sharded=True)
+        dcp.load({"train": resumed}, checkpoint_id=root / "trained")
+        assert resumed.step == 1
+        for job in (original, resumed):
+            train_step(job.model, job.optimizer, batch)
+        for a, b in zip(
+            original.model.parameters(), resumed.model.parameters(), strict=True
+        ):
+            assert isinstance(a, DTensor)
+            torch.testing.assert_close(a.to_local(), b.to_local(), rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dcp_reshards_between_fsdp_and_plain_models(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_fsdp_resume, args=(tmp_path,), nprocs=2)

@@ -58,13 +58,12 @@ def test_short_conversations_cannot_be_joined_to_meet_budget() -> None:
 
 
 @pytest.mark.parametrize("context_length", [512, 513, 8192, 32768])
-def test_stratified_lengths_fill_padded_budget(context_length: int) -> None:
+def test_stratified_lengths_stop_at_batch_ceiling(context_length: int) -> None:
     budget = 1048576
     lengths = sample_lengths(context_length, budget, 42)
     assert lengths == sample_lengths(context_length, budget, 42)
     assert all(512 <= length <= context_length for length in lengths)
-    padding = budget - sum(lengths)
-    assert 0 <= padding < context_length
+    assert 0 <= budget - sum(lengths) < context_length
     if context_length >= 8192:
         counts, _ = np.histogram(lengths, bins=8, range=(512, context_length + 1))
         assert max(counts) - min(counts) <= 2
@@ -78,18 +77,25 @@ def test_cp2_canonical_batch_fits_packed_trainer_budget() -> None:
     assert sum(n + (-n % 4) for n in original) == budget + 100
     lengths = sample_lengths(8192, budget, 12, cp=2)
     assert lengths == original[:-1]
-    packed, widths, _ = pack_file_rows(
-        lengths, lengths, 1 << 17, 1, 0, alignment=4, padded_tokens=budget
-    )
+    packed, widths, _ = pack_file_rows(lengths, lengths, 1 << 17, 1, 0, alignment=4)
     assert [n for row in packed for n in row] == lengths
-    assert sum(map(sum, widths)) == budget
-    assert all(n % 4 == 0 for row in widths for n in row)
+    assert [n for row in widths for n in row] == [n + (-n % 4) for n in lengths]
+    assert sum(map(sum, widths)) < budget
 
 
+@pytest.mark.parametrize(
+    ("option", "cp", "alignment"),
+    [("--batch-tokens", 4, 8), ("--global-batch-tokens", 1, 1)],
+)
 def test_cp_ragged_preparation_records_sampling_layout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    cp: int,
+    alignment: int,
 ) -> None:
     path = tmp_path / "batch.npz"
+    budget = 2050
     messages = conversation("0 " * 300, "1 " * 300)
     records = io.BytesIO(json.dumps([messages] * 4).encode())
     monkeypatch.setattr(
@@ -101,12 +107,12 @@ def test_cp_ragged_preparation_records_sampling_layout(
             str(path),
             "--context-length",
             "520",
-            "--padded-batch-tokens",
-            "2048",
+            option,
+            str(budget),
             "--seed",
             "7",
             "--cp",
-            "4",
+            str(cp),
         ],
     )
     with (
@@ -115,18 +121,23 @@ def test_cp_ragged_preparation_records_sampling_layout(
     ):
         main()
     metadata = json.loads(path.with_suffix(".json").read_text())
-    assert (metadata["cp"], metadata["document_alignment"]) == (4, 8)
-    lengths = sample_lengths(520, 2048, 7, cp=4)
-    assert metadata["padding_tokens"] == 2048 - sum(lengths)
+    assert (metadata["cp"], metadata["document_alignment"]) == (cp, alignment)
+    lengths = sample_lengths(520, budget, 7, cp=cp)
+    assert metadata["batch_tokens"] == budget
+    assert metadata["real_input_tokens"] == sum(lengths)
+    assert metadata["padding_tokens"] == sum(-n % alignment for n in lengths)
+    assert metadata["real_input_tokens"] + metadata["padding_tokens"] < budget
+    assert "padded_batch_tokens" not in metadata
     with np.load(path) as batch:
         assert np.diff(batch["offsets"]).tolist() == lengths
         assert batch["tokens"].size == sum(lengths)
 
 
-@pytest.mark.parametrize(("cp", "budget"), [(0, 2048), (4, 2050)])
-def test_cp_sampling_rejects_incompatible_budgets(cp: int, budget: int) -> None:
-    with pytest.raises(ValueError, match="CP"):
-        sample_lengths(1024, budget, 12, cp=cp)
+def test_cp_sampling_requires_a_positive_degree_and_room_for_one_document() -> None:
+    with pytest.raises(ValueError, match="CP degree"):
+        sample_lengths(1024, 2048, 12, cp=0)
+    with pytest.raises(ValueError, match="CP-aligned document"):
+        sample_lengths(512, 512, 12, cp=3)
 
 
 def test_ragged_prefixes_stay_in_source_rows_and_follow_schedule() -> None:

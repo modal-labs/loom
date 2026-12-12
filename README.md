@@ -21,8 +21,8 @@ LOOM_GPU=GB200:2 uv run modal run -m modal_train::main --num-gpus 2 \
     --context-length 8192 --steps 2
 ```
 
-- `--batch-tokens` defaults to 1,048,576 tokens per optimizer update across all data-parallel replicas, including padding.
-- `--microbatch-tokens` limits each packed microbatch per data-parallel replica, including padding, before CP sharding. The general target is 262,144 tokens. The default grows to fit a CP-aligned document and stays within the global batch.
+- `--batch-tokens` caps the optimizer update across all `num_gpus / cp` data ranks at 1,048,576 tokens by default. Loom stops before the next sampled document would exceed the cap after CP alignment. Unused capacity stays empty.
+- `--microbatch-tokens` limits each packed microbatch on one data rank, including padding, before CP sharding. The general target is 262,144 tokens. The default grows to fit a CP-aligned document and stays within the global batch.
 - `--context-length` caps each independent document. GPT-OSS-20B defaults to 32,768 and supports up to 131,072. Several shorter documents can share a microbatch. Attention stays within document boundaries.
 - `--head-chunk-size` defaults to 4,096 tokens for GPT-OSS-20B and CP. Each rank projects its own tokens over the full vocabulary. SFT immediately backpropagates each chunk's masked cross-entropy, then sends one assembled hidden-state gradient through the decoder. The GPT-OSS-20B trainer combines the frozen head and LoRA B in one BF16 matrix multiply with FP32 output. Backward writes scaled BF16 logit gradients for the projection GEMMs. Head backward work falls inside the reported forward phase.
 - The GPT-OSS-20B trainer uses one policy for all 24 layers. With FP4 peer EP it saves combined BF16 gate/up values and recomputes SwiGLU up to 49,152 tokens per CP rank (98,304 total with CP2). This is the default for the example above. For a larger requested microbatch or longer document it checkpoints every decoder layer. Other GPT-OSS-20B training configurations default to whole-layer checkpoints.
@@ -34,21 +34,23 @@ The step runner requests deterministic PyTorch algorithms during forward, backwa
 
 The GPU trainer warms up on the first batch, restores the adapter weights and RNG state, and discards the temporary AdamW state. It then measures every requested update. Use step two for a warmed-up performance comparison. Each step reports elapsed time, token counts, peak allocated GPU memory, and padded and unpadded MFU against dense BF16 peak.
 
-With `--cp 2 --ep 2` the same two ranks split the context and own 16 of the 32 experts in each layer. Each rank loads its own expert slice. The router stays replicated. `--ep-backend torch` uses NCCL all-to-all. On a local group of peer-addressable Blackwell GPUs, the trainer defaults to `--ep-backend peer`. A separate CUDA stream gathers expert inputs and LoRA features while the caller stream multiplies the previous wave. BF16 and MXFP8 use BF16 transfers. MXFP4 and NVFP4 transfer packed inputs and scatter down-projection outputs and input gradients directly to the token owners. CP communication and gradient reductions still use NCCL. EP runs save a distributed training checkpoint with global expert indices and AdamW moments. Runs with replicated experts export the LoRA adapter. FSDP currently supports degree one.
+With `--cp 2 --ep 2` the same two ranks split the context and own 16 of the 32 experts in each layer. Each rank loads its own expert slice. The router stays replicated. `--ep-backend torch` uses NCCL all-to-all. On a local group of peer-addressable Blackwell GPUs, the trainer defaults to `--ep-backend peer`. A separate CUDA stream gathers expert inputs and LoRA features while the caller stream multiplies the previous wave. BF16 and MXFP8 use BF16 transfers. MXFP4 and NVFP4 transfer packed inputs and scatter down-projection outputs and input gradients directly to the token owners. CP communication and gradient reductions still use NCCL. With EP or FSDP, `--output-dir` saves a distributed training checkpoint including AdamW moments. With both degrees set to one it exports the LoRA adapter.
 
 Use `--data` for a local ShareGPT JSON array and `--output-dir` to save the result. The Modal launcher retrieves these files and a Perfetto trace per rank in `traces/`. Use `--no-trace` to skip the extra replay. For a small CPU smoke test, run `uv run python -m loom.train --model tiny-dense --num-gpus 0 --batch-tokens 512 --context-length 512`.
 
 ## Extract log probabilities for custom losses
 
 ```python
-from loom import fused_logprobs_extract
+from loom import logprobs_extract
 
 # logits is CUDA float32 [T, D]. Each row requests K vocabulary IDs.
-scores = fused_logprobs_extract(logits, target_tokens)  # float32 [T, K]
+scores = logprobs_extract(logits, target_tokens)  # float32 [T, K]
 centered = scores - scores.mean(dim=-1, keepdim=True)  # optional, for K > 1
 ```
 
 Use int32 or int64 IDs on the same device, including `ids.view(-1, 1)` for a single target. Repeated IDs preserve their input order and accumulate gradients. A target of `-100` contributes zero value and gradient. Exclude those entries from any mean you compute. The operation accepts arbitrary upstream weights and supports first-order autograd.
+
+Search for `_logprobs_extract` in [Perfetto](https://frontier.tail5292b.ts.net/traces/tr-793tRfIgV46A) to see the two forward kernels and the backward kernels. The selected-gradient kernel runs only when K > 1.
 
 The [Triton extractor](loom/kernels/logprobs.py) reads each vocabulary tile once in forward. It combines partial normalizers with one maximum held out, so both `log1p(tail)` and the winning token's gradient retain the small probability mass of the other tokens. It saves the logits and three FP32 numbers per row, and never writes a full log-softmax matrix. Tiles cover 4,096 columns in forward and 2,048 in backward, independent of T. For multiple targets the backward kernel resolves duplicates with O(K²) work per row, intended for small candidate sets.
 
@@ -109,7 +111,7 @@ python -m pip install -e .
 python -m loom.bench --model tiny-dense --device cpu --microbatches 2 --seq-len 128,64
 ```
 
-The standard Modal benchmark uses variable-length ShareGPT sequences and exactly **1,048,576 (2²⁰) tokens per optimizer update, including padding**. Set the context cap once when generating the batch. For context parallelism, pass the same `--cp` degree to `loom.prepare_data` and the benchmark so the generator reserves alignment space for every document. Prepare the file locally and replay it on every GPU. Authenticate with `modal setup` if needed. The launcher uploads the token file and its provenance manifest, builds the image with the model provider, and writes the report to the local `--output` path.
+The standard Modal benchmark replays variable-length ShareGPT sequences. The generator's `--batch-tokens` sets an upper bound of **1,048,576 (2²⁰) tokens** by default. Set the context cap once when generating the batch. For context parallelism, pass the same `--cp` degree to `loom.prepare_data` and the benchmark so the generator reserves alignment space for every document. Prepare the file locally and replay it on every GPU. Authenticate with `modal setup` if needed. The launcher uploads the token file and its provenance manifest, builds the image with the model provider, and writes the report to the local `--output` path.
 
 ```bash
 python -m loom.prepare_data --context-length 32768 --output .bench-data/sharegpt-long.npz
@@ -124,7 +126,7 @@ LOOM_GPU=H200:2 modal run modal_bench.py --model tiny-moe --microbatches 2 \
     --seq-len 64,32 --lora-rank 0 --head-chunk-size 32 --output ddp.json
 ```
 
-The default Modal request is one H200. Use `LOOM_GPU=B300` for Blackwell Ultra. For a workspace with access to the GB200 pool, `LOOM_GPU=GB200` selects the Grace ARM64 image. The H200 and Blackwell recipes pin PyTorch 2.12.1 with CUDA 13.2. Multi-GPU launches use one `torchrun` process per GPU. Set `--cp 2` for two GPUs to share a sequence. The released GPT-OSS-20B expert blocks and scales occupy 9.46 GiB with replicated experts or 4.73 GiB per GPU with EP2. Dense weights stay replicated. A run with BF16-resident experts needs about 39 GiB for all base weights. The benchmark defaults to rank-32 LoRA on presets. Use `--lora-rank 0` for full training. Custom factories default to full training and can declare their own adapter targets. [Modal GPU configuration](https://modal.com/docs/guide/gpu)
+The default Modal request is one H200. Use `LOOM_GPU=B300` for Blackwell Ultra. For a workspace with access to the GB200 pool, `LOOM_GPU=GB200` selects the Grace ARM64 image. The H200 and Blackwell recipes pin PyTorch 2.12.1 with CUDA 13.2. Multi-GPU launches use one `torchrun` process per GPU. Set `--cp 2` for two GPUs to share a sequence. The released GPT-OSS-20B expert blocks and scales occupy 9.46 GiB with replicated experts or 4.73 GiB per GPU with EP2. Dense weights stay replicated with the default `--fsdp 1`. A run with BF16-resident experts needs about 39 GiB for all base weights. The benchmark defaults to rank-32 LoRA on presets. Use `--lora-rank 0` for full training. Custom factories default to full training and can declare their own adapter targets. [Modal GPU configuration](https://modal.com/docs/guide/gpu)
 
 | Preset | Workload |
 | --- | --- |
@@ -160,26 +162,51 @@ On GPT-OSS, `--lora-scope all` adapts Q/K/V/O and the gate, up and down projecti
 | [`loom.layers`](loom/layers/) | Reusable attention, linear projections, shared-outer expert LoRA and the routed MoE operator. The model supplies its activation, expert biases and checkpoint layout. |
 | [`loom.kernels`](loom/kernels/) | Kernel launches and autograd wrappers for FA4, MXFP4 projections, expert dispatch and the output head. |
 
-`Parallelism` describes the dense mesh with `dp × fsdp × cp` ranks. An EP group reuses ranks from that mesh, so `ep` must divide its world size. All counts default to one. The trainer executes `dp × cp` with `fsdp=1`. GPT-OSS can shard its experts over this mesh. The CLI infers `--dp` from the torchrun world size divided by `--cp`. Consecutive CP ranks share the same logical microbatch. Separate DP replicas process different data.
+`Parallelism` takes four keyword-only arguments, each defaulting to one. For example, `Parallelism(num_gpus=4, cp=2, ep=2, fsdp=4)` describes three views of the same GPUs. The last axis varies fastest. The CLI takes the world size from torchrun.
+
+| What is distributed | Layout | Derived degrees |
+| --- | --- | --- |
+| Documents | `[dp, cp]` | `dp = num_gpus // cp` independent microbatches |
+| Dense parameters | `[dense_replicas, fsdp]` | `dense_replicas = num_gpus // fsdp` |
+| Experts | `[expert_replicas, efsdp, ep]` | `efsdp = max(1, fsdp // ep)`, `expert_replicas = num_gpus // (ep * efsdp)` |
+
+Each degree must divide the world size. When FSDP exceeds EP, EP must also divide FSDP. CP and EP can vary independently. On four GPUs with `--cp 2 --ep 2`, ranks 0 and 1 split one microbatch and ranks 2 and 3 split another. With `--fsdp 2`, those same pairs gather dense weights. With `--fsdp 4`, all four gather dense weights, and ranks 0 and 2 gather the first half of the experts while 1 and 3 gather the second half.
+
+[Loom's FSDP2 setup](loom/fsdp.py) shards each decoder block and then the remaining parameters, including the embedding and vocabulary head. Sharded weights, gradients and AdamW moments use DTensor. Each block gathers its weights before use and releases them after forward. For LoRA, the trainer accumulates gradients locally through the last microbatch, then reduce-scatters to the shard owners and all-reduces across copies of each shard. Full training reduces after each backward to bound memory. Model construction still allocates the initial dense weights before sharding.
+
+EP partitions whole experts. E-FSDP shards each owner's expert weights, biases and expert-specific LoRA factors across ranks with the same EP index. Each GPT-OSS expert projection registers one frozen [`BlockScaledTensor`](loom/block_scaled_tensor.py) parameter. Its logical shape is `[experts, out, in]` and its MXFP4 bytes keep the original `_blocks` and `_scales` checkpoint keys. FSDP gathers the physical components directly, even in groups with compressed LoRA communication. Row sharding uses the pinned PyTorch 2.12 FSDP copy-out internals to restore row order while keeping the DTensor placement. Native MXFP4 reuses the gathered values and caches repacked scales. Converting a GPT-OSS base to NVFP4 or MXFP8 also caches full converted weights for the local experts.
+
+Shared expert factors in EP, trainable parameters of individually routed expert modules and multi-adapter trainables use a separate reduction that accounts for inactive parameters. This keeps AdamW from updating an unused adapter. These parameters and their optimizer state remain local to their expert owner or replicated across ranks.
 
 ```python
 from loom import DType, Parallelism
 from loom.models import build_model
 from loom.parameter_policy import configure_parameter_numerics
 
-layout = Parallelism(dp=2)
+layout = Parallelism(num_gpus=2, cp=2, fsdp=2)
 assert Parallelism.from_dict(layout.to_dict()) == layout
 
-rules = {"*.q_proj.lora_A.weight": {"forward": "fp32"}}
+rules = {
+    "*.q_proj.lora_A.weight": {
+        "forward_all_gather": "mxfp8",
+        "gradient_reduce_scatter": "mxfp8",
+    }
+}
 model = build_model("gpt-oss-tiny", dtype=DType.BF16, lora_rank=8,
                     numerics=rules, parallelism=layout)
 policies = configure_parameter_numerics(model, parallelism=layout)
 query_a = policies["model.layers.0.self_attn.q_proj.lora_A.weight"].to_dict()
 ```
 
-For a distributed optimizer step, initialize the process group and call `layout.create_context_group()` on every rank. Call `layout.configure_experts(model)` before building the optimizer. The shared `training_optimizer` helper wraps ordinary replicas in DDP and leaves configured expert shards with their own gradient reductions. Pass the runner, optimizer and context group to `train_step`. The engine aligns next-token labels before sharding. Built-in models use KV all-gather CP. For zigzag CP, the packer rounds each document’s physical length up to a multiple of twice the CP degree. Each rank takes an early chunk and its mirrored late chunk from every document, in document order. With full causal attention this gives every rank an equal number of physical query–key pairs. Minimum alignment adds at most 2 × CP − 1 positions per document. A fixed physical budget can supply additional padding. Padding carries zero supervised loss, and each document keeps its real length. CP1 requires no alignment padding. A shard can predict the next token on another rank. Packed offsets reset positions and suppress targets between documents. Each replica receives the full token and adapter metadata and stores activations only for its sequence shard between attention operations. DDP averages the replicated gradients across both axes with a single global supervised-token denominator.
+For a distributed optimizer step, initialize the process group and call `layout.create_context_group()` on every rank. Call `layout.configure_experts(model)` before building the optimizer. Call `training_optimizer(model, device, lr, parallelism=layout)` to apply FSDP before creating AdamW. For a custom optimizer, call `layout.configure_fsdp(model)` first and put DTensors and ordinary tensors in separate groups for fused AdamW. Initialize the same logical weights on all ranks. With FSDP and EP both disabled, the helper uses DDP for replicas. Pass the runner, optimizer and context group to `train_step`. The engine aligns next-token labels before sharding. Built-in models use KV all-gather CP. For zigzag CP, the packer rounds each document’s physical length up to a multiple of twice the CP degree. Each rank takes an early chunk and its mirrored late chunk from every document, in document order. With full causal attention this gives every rank an equal number of physical query–key pairs. Minimum alignment adds at most 2 × CP − 1 positions per document. Padding carries zero supervised loss, and each document keeps its real length. CP1 requires no alignment padding. A shard can predict the next token on another rank. Packed offsets reset positions and suppress targets between documents. Each replica receives the full token and adapter metadata and stores activations only for its sequence shard between attention operations. All layouts normalize loss by the global count of supervised tokens.
 
-Pass the same rules as a JSON file with `--numerics FILE` locally or on Modal. Keys are canonical parameter names or case-sensitive glob patterns. Each name may match one rule. A partial rule inherits the other fields, and setting `forward` alone requests the same operand dtype for backward. The report’s `numerics` object contains the resolved rules and can be saved as a new rules file for the same topology. Reapply the rules when constructing a model to resume a checkpoint. The two buffers of each packed expert projection are represented by one logical MXFP4 weight. Expert adapter keys use the same logical paths as adapter snapshots.
+Pass the same rules as a JSON file with `--numerics FILE` locally or on Modal. Keys are canonical parameter names or case-sensitive glob patterns. Each name may match one rule. A partial rule inherits the other fields, and setting `forward` alone requests the same operand dtype for backward. The benchmark report’s `numerics` object contains the resolved rules and can be saved as a new rules file for the same topology. Reapply the rules when constructing a model to resume a checkpoint. Expert adapter keys use the same logical paths as adapter snapshots.
+
+FSDP defaults to the storage dtype for gathers and the gradient dtype for reductions. Before sharding, either collective can opt into [MXFP8 communication](loom/fsdp_collectives.py) for an FP32 or BF16 parameter. The example keeps FP32 LoRA masters and gradients. Each selected span sends one E4M3 byte per value and an E8M0 scale per 32 values. Blocks restart at shard and parameter boundaries. Other parameters in the same collective retain their original bytes.
+
+- Weight shards use round-to-nearest-even before all-gather. Receivers decode into ordinary FSDP storage before the layer casts to its operand dtype.
+- Gradient shards use stochastic rounding before all-to-all. The receiver decodes and sums in FP32 in source-rank order. Replica all-reduce stays in the original reduction dtype.
+- The packing plan uses the pinned PyTorch version’s internal parameter order and padding. FSDP still allocates its normal staging buffers. All trainable parameters in a group with compressed gradient reduction must participate in each reduction.
 
 | `ParameterNumerics` field | Meaning |
 | --- | --- |
@@ -189,7 +216,7 @@ Pass the same rules as a JSON file with `--numerics FILE` locally or on Modal. K
 | `forward_all_gather`, `backward_all_to_all` | Wire formats for gathering weights and exchanging activation adjoints. |
 | `gradient_reduce_scatter`, `gradient_all_reduce` | Wire formats for the corresponding parameter-gradient reductions. DDP uses the leaf gradient dtype for all-reduce. |
 
-A null communication field means the collective is absent. `DType` serializes to `fp32`, `fp16`, `bf16`, `mxfp8`, `mxfp4` or `nvfp4`. Block-scaled formats describe values plus scales. The current packed GPT-OSS backend reads MXFP4 weights and uses BF16 operands. A model provider can declare fixed exceptions through `weight_operand_dtypes`, as DeepSeek-V3 does for its FP32 router. The config can describe future formats and layouts offline. An executable request for an unavailable kernel or collective raises an error. [Numerics schema](loom/numerics.py) · [Policy resolution](loom/parameter_policy.py) · [Parallelism](loom/parallelism.py)
+A null communication field means the collective is absent. `DType` serializes to `fp32`, `fp16`, `bf16`, `mxfp8`, `mxfp4` or `nvfp4`. Block-scaled formats describe values plus scales. The packed GPT-OSS backend keeps the original MXFP4 bytes and supports native block-scaled or BF16 arithmetic. A model provider can declare fixed exceptions through `weight_operand_dtypes`, as DeepSeek-V3 does for its FP32 router. The config can describe future formats and layouts offline. An executable request for an unavailable kernel or collective raises an error. [Numerics schema](loom/numerics.py) · [Policy resolution](loom/parameter_policy.py) · [Parallelism](loom/parallelism.py)
 
 ## Trainer and models
 
@@ -224,24 +251,26 @@ The PEFT file prefix is `base_model.model.` followed by the complete architectur
 
 - **Exchanging a linear-only adapter.** Call `loom.checkpoint.save_adapter(model, directory)` on one rank. A pretrained model supplies its base ID and revision. For custom weights, pass `base_model_name_or_path` and the corresponding revision. The directory contains `adapter_model.safetensors` and `adapter_config.json`. `load_adapter` validates the base identity, target names, rank, scaling and tensor shapes before applying weights. FP32 factors use unit scaling (`lora_alpha == r`). [Adapter I/O](loom/checkpoint.py)
 - **Saving shared expert adapters.** For a GPT-OSS slot with expert adapters, `save_adapter` writes `loom_adapter_config.json` and `loom_adapter.safetensors` for loading in Loom. For example, `model.layers.0.mlp.experts.gate_proj.lora_A.weight` is a shared matrix shaped `[rank, hidden]`. The matching `lora_B.weight` is shaped `[experts, intermediate, rank]`. The manifest identifies each expert axis. Attention and output-head factors are included when enabled for that slot. Serving this layout requires loader support or conversion.
-- **Resuming Loom.** Pass `{"train": TrainingState(model, optimizer, step)}` to PyTorch DCP save/load on all ranks. It stores the base and adapter tensors, optimizer moments and update count under canonical parameter names. Data position and RNG state belong to the caller. Spindle's Miles-native resume directory requires its parametrization metadata and sharded adapter state. Megatron's `torch_dist` format likewise has its own sharded state dictionary and optimizer mappings. [Loom training state](loom/training_state.py) · [PyTorch DCP](https://docs.pytorch.org/docs/2.9/distributed.checkpoint.html) · [Megatron distributed checkpointing](https://docs.nvidia.com/megatron/api-guide/core/dist-checkpointing) · [Spindle checkpoint reader](https://github.com/modal-labs/spindle/blob/798e4a2943476d11cb9198637977f2013a4af632/src/spindle/backends/miles_runtime/native_checkpoint.py#L14-L51)
+- **Resuming Loom.** Pass `{"train": TrainingState(model, optimizer, step)}` to PyTorch DCP save/load on all ranks. It stores the base and adapter tensors, optimizer moments and update count under canonical parameter names. Loom saves separate per-rank stochastic rounding cursors for model computation and FSDP communication when present. Restoring them requires the same world size. The caller tracks data position and other RNG state. Spindle's Miles-native resume directory requires its parametrization metadata and sharded adapter state. Megatron's `torch_dist` format likewise has its own sharded state dictionary and optimizer mappings. [Loom training state](loom/training_state.py) · [PyTorch DCP](https://docs.pytorch.org/docs/2.9/distributed.checkpoint.html) · [Megatron distributed checkpointing](https://docs.nvidia.com/megatron/api-guide/core/dist-checkpointing) · [Spindle checkpoint reader](https://github.com/modal-labs/spindle/blob/798e4a2943476d11cb9198637977f2013a4af632/src/spindle/backends/miles_runtime/native_checkpoint.py#L14-L51)
 
 For GPT-OSS Q/V, Spindle's sampler validator accepted a Loom adapter directory. Its pinned SGLang CPU loader read the prefixed PEFT keys and stacked Q, zero K and V slices exactly. This CPU check exercised file parsing and QKV packing with unused GPU runtime types stubbed. Live serving, expert adapters and other architectures still need end-to-end validation. Miles also has a sampler-specific export that omits the PEFT prefix. [Miles export mapping](https://github.com/modal-projects/miles/blob/e8142459617f8220825ddbacf054b8b17cabdd82/miles/backends/training_utils/checkpoint/adapter/key_mapping.py#L64-L74) · [SGLang QKV handling](https://github.com/modal-projects/sglang/blob/e003cf90c44c78249ce4ed3db3cf2f768af724a8/python/sglang/srt/lora/lora.py#L293-L336)
 
 ## Reading a benchmark
 
-The canonical generator samples lengths approximately uniformly **by sequence count** from 512 through `--context-length` (default 32,768). It draws one integer per equal-width interval, shuffles the lengths using `--seed` (default 42), and stops before the next sequence would exceed the padded budget (default 2²⁰). To fill the requested lengths it tokenizes unsplit ShareGPT conversations with the pinned GPT-OSS chat template and a fixed date of 2025-08-05. Each row is a prefix of a different conversation. Every optimizer update replays that same batch. [Pinned ShareGPT source](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/tree/192ab2185289094fc556ec8ce5ce1e8e587154ca/HTML_cleaned_raw_dataset) · [Pinned GPT-OSS tokenizer](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee) · [Generator](loom/prepare_data.py)
+The canonical generator samples lengths approximately uniformly **by sequence count** from 512 through `--context-length` (default 32,768). It draws one integer per equal-width interval, shuffles the lengths using `--seed` (default 42), and stops when the next complete sequence and its CP alignment would exceed the token cap. To fill the requested lengths it tokenizes unsplit ShareGPT conversations with the pinned GPT-OSS chat template and a fixed date of 2025-08-05. Each row is a prefix of a different conversation. Every optimizer update replays that same batch. [Pinned ShareGPT source](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/tree/192ab2185289094fc556ec8ce5ce1e8e587154ca/HTML_cleaned_raw_dataset) · [Pinned GPT-OSS tokenizer](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee) · [Generator](loom/prepare_data.py)
 
-| Context cap | Conversations | Observed lengths | Real inputs | Padding | Next-token targets |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 8,192 | 240 | 514–8,165 | 1,041,815 | 6,761 | 1,041,575 |
-| 32,768 | 62 | 557–32,444 | 1,047,068 | 1,508 | 1,047,006 |
+| Context cap | Conversations | Observed lengths | Real inputs | CP1 padding | CP2 padding | Next-token targets |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 240 | 514–8,165 | 1,041,815 | 0 | 373 | 1,041,575 |
+| 32,768 | 62 | 557–32,444 | 1,047,068 | 0 | 96 | 1,047,006 |
 
-The ragged NumPy archive stores int32 token IDs and int64 row offsets. Its JSON manifest records the corpus and tokenizer revisions, selected source rows, length policy and SHA-256. The runner reads the context cap and padded budget from the manifest. An explicit `--padded-batch-tokens` overrides the budget. Loom right-pads rows to meet this budget, masks pad targets, and excludes padding from useful FLOPs and token throughput. Each row predicts every real token after its first, including user text, assistant text and chat formatting.
+The ragged NumPy archive stores int32 token IDs and int64 row offsets. Its JSON manifest records the corpus and tokenizer revisions, selected source rows, length policy and SHA-256. The runner reads the context cap and replays the generated batch by default. Each row predicts every real token after its first, including user text, assistant text and chat formatting. Loom masks pad targets and excludes padding from useful FLOPs and token throughput.
 
-For fixed-length controls, `--token-file` also accepts an int32 `.npy` matrix shaped `[sequences, seq_len]`. The separate `--global-batch-tokens` option sets an exact **real-input** budget. Use the target model's tokenizer for custom rows. Data-parallel ranks read disjoint row ranges and must execute the same number of backward calls. When each uncombined row takes one backward call, the number of ranks must divide the number of rows.
+For a token file, `--global-batch-tokens` limits the number of real inputs. A ragged file contributes the longest prefix of whole documents that fits. Fixed-length `.npy` matrices of int32 IDs shaped `[sequences, seq_len]` contribute whole rows divided evenly across data ranks. Use the target model's tokenizer for custom rows. For synthetic inputs, set the shapes directly with `--seq-len`, `--microbatch-size` and `--microbatches`.
 
-With FA4 or CP, a ragged file with a token budget uses a 262,144-token microbatch target by default when `--microbatch-size 1` and `--pad-to-longest` is off. Loom packs consecutive whole conversations together. Positions restart at each chat, cumulative offsets isolate attention, and the loss mask excludes cross-chat targets. For example, `--microbatch-tokens 32768` packs the 62 conversations in the 32K fixture into 41 forward/backward calls on one GPU. The real-token, padding and useful-FLOP counts stay fixed.
+With FA4 or CP, a generated ragged file uses a 262,144-token microbatch target by default when `--microbatch-size 1` and `--pad-to-longest` is off. Loom packs consecutive whole conversations together. Positions restart at each chat, cumulative offsets isolate attention, and the loss mask excludes cross-chat targets. For example, `--microbatch-tokens 32768` packs the 62 conversations in the 32K fixture into 41 forward/backward calls on one GPU. The real-token, padding and useful-FLOP counts stay fixed.
+
+SFT and packed token-file benchmarks [plan the full optimizer batch](loom/token_file.py) before assigning contiguous packs to data ranks. The packer uses the fewest packs that fit the token cap, preserve document order and give every data rank the same number of backward calls. It places boundaries near equal token intervals and leaves partially filled packs at their actual size. CP peers split each pack. Long individual documents can still cause differences in token counts and attention work.
 
 Attention backend choice can affect expert selection in BF16. On a 513-token tiny GPT-OSS parity case on H200, FlexAttention changed three token/layer routing decisions relative to eager attention. The 99th percentile absolute change in next-token log probability was 0.00294. The largest change was 0.0828 with live routing and 0.00297 when the diagnostic replayed the eager expert indices.
 
@@ -251,9 +280,9 @@ The JSON includes individual steps, mean forward/backward/optimizer times, total
 
 ## Model FLOPs utilization
 
-Each `loom.train` step prints `total_ms`, `mfu_unpadded_percent` and `mfu_padded_percent`. Both percentages use the slowest rank’s whole-step wall time and the sum of the participating GPUs’ dense BF16 peaks, including for native FP4 training. The unpadded estimate uses the original document lengths. The padded estimate uses each document’s executed width, including context-parallel alignment and the padding that fills out the global batch. Both count causal attention within each document and credit each DP replica’s data once. Prompt tokens count toward model work. `target_tokens` counts supervised positions separately. The step JSON includes both FLOP numerators and the aggregate peak in TFLOP/s. CPU runs and unrecognized GPU models emit `null` for the percentages.
+Each `loom.train` step prints `total_ms`, `mfu_unpadded_percent` and `mfu_padded_percent`. Both percentages use the slowest rank’s whole-step wall time and the sum of the participating GPUs’ dense BF16 peaks, including for native FP4 training. The unpadded estimate uses the original document lengths. The padded estimate uses each document’s executed width, including context-parallel alignment. Both count causal attention within each document and credit each independent data rank’s documents once. Prompt tokens count toward model work. `target_tokens` counts supervised positions separately. The step JSON includes both FLOP numerators and the aggregate peak in TFLOP/s. CPU runs and unrecognized GPU models emit `null` for the percentages.
 
-The benchmark reports **whole-step MFU** and **forward-plus-backward MFU** as percentages. They share a numerator. The former uses mean wall time per optimizer update. The latter uses the mean slowest-rank forward-plus-backward time. Each DP replica counts each real sequence once. The report divides the logical FLOP estimate evenly across its CP ranks and includes the BF16 peak of every physical GPU.
+The benchmark reports **whole-step MFU** and **forward-plus-backward MFU** as percentages. They share a numerator. The former uses mean wall time per optimizer update. The latter uses the mean slowest-rank forward-plus-backward time. Each independent data rank counts each real sequence once. The report divides the logical FLOP estimate evenly across its CP ranks and includes the BF16 peak of every physical GPU.
 
 ```text
 useful FLOPs per update = sum over ranks of (forward + activation-gradient + weight-gradient FLOPs)
@@ -360,6 +389,39 @@ A [three-layer probe](https://modal.com/apps/modal-labs/main/ap-pmBgiX9fJAKBUypL
 | **Estimated recurring total** | **7.70** |
 
 The [earlier probe](https://modal.com/apps/modal-labs/main/ap-PPyfOi1di3gBgXClUY67mY) measured about 11.17 GiB per layer. Replay removes the 2.813 GiB of expert outputs and 1.406 GiB of normalized LoRA inputs, then adds the packed down input. Across 24 layers the new estimate is 185 GiB per GPU. The FA4 output doubles as the output adapter input. The first frozen embedding keeps its normalized input since it has no saved RMSNorm input to reuse.
+
+### Earlier GPT-OSS-20B results on two B300s with FSDP2 and EP2
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main --num-gpus 2 \
+    --model gpt-oss-20b --fsdp 2 --ep 2 --ep-backend peer --expert-compute mxfp4 \
+    --context-length 8192 --steps 2 --microbatch-tokens 131072 \
+    --moe-save-preactivation mxfp8
+```
+
+The [paired run](https://modal.com/apps/modal-labs/main/ap-c6YjPkQPVD2gYEXjv5paLo) compared the configuration above with `--fsdp 1` on the same GPUs. Both used the earlier fixed-size padding policy, CP1 and five microbatches per rank. The comparison added an extra warmup on the exact second batch to exclude compilation for new sequence shapes. Each row reports a single measurement of step two including AdamW.
+
+| Layout | Step | Unpadded BF16 MFU | Padded BF16 MFU | Peak GiB/GPU |
+| --- | ---: | ---: | ---: | ---: |
+| DP2 + EP2 | 9.701 s | 39.34% | 39.58% | 208.18 |
+| FSDP2 + EP2 | 9.727 s | 39.23% | 39.48% | 208.66 |
+
+Both runs produced loss 0.68251041338. After reconstructing the sharded tensors, all 338 trainable weights per rank, their gradients and both AdamW moments matched exactly. The reported gradient norms differed by 3.3 × 10⁻⁸. The [GPU 0](https://frontier.tail5292b.ts.net/traces/tr-D_9leHGsjTKW) and [GPU 1](https://frontier.tail5292b.ts.net/traces/tr-c7xa2jazdLx9) traces show 25 reduce-scatter calls for the update, one per decoder block and one for the root.
+
+### GPT-OSS-20B on four B300s with CP2 and EP2
+
+The [same-node comparison](https://modal.com/apps/modal-labs/main/ap-ULzn5mmmoxZ7N05NiYM4MN) used rank-32 LoRA, FP32 adapter communication, MXFP4 peer experts, MXFP8 saved gate/up activations, an 8,192-token context cap and a 262,144-token microbatch cap before CP. Each row reports the median of three timed replays of step two, including AdamW, after warming up that batch. The aggregate dense BF16 peak was 9 PFLOP/s.
+
+| Dense shards | Expert shards per EP owner | Step | Unpadded BF16 MFU | Padded BF16 MFU | Peak GiB/GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | 4.561 s | 41.84% | 41.86% | 216.24 |
+| 4 | 2 | 4.596 s | 41.52% | 41.54% | 212.10 |
+
+The 240 ShareGPT documents contained 1,043,184 real tokens and 780,726 supervised targets. CP2 added 372 alignment tokens. The two data ranks received packs of 261,132 and 261,264 tokens versus 260,892 and 260,268. The [earlier run](https://modal.com/apps/modal-labs/main/ap-JUFk8ZpXxNLJNLL8q6CyWq) divided the documents by count before packing and filled the global batch to 1,048,576. It needed three synchronized calls per rank and took 6.597 seconds with four dense shards.
+
+A [repeat with BlockScaledTensor](https://modal.com/apps/modal-labs/main/ap-OGpHc3kmUgXqFG0W59hYZE) took 4.595 seconds with four dense shards and reached 41.53% unpadded BF16 MFU. The loss and gradient norm matched the four-shard comparison exactly. Each GPU held 113.07 MiB of expert projection storage per layer including repacked scales. [Rank 0 Perfetto trace](https://frontier.tail5292b.ts.net/traces/tr-2TFThSR11V9_)
+
+A [separate four-shard run](https://modal.com/apps/modal-labs/main/ap-88SHEkzG365JqB32Xk8CJl) used MXFP8 for gathers and gradient reductions of sharded LoRA factors. The median was 4.752 seconds, 40.15% unpadded and 40.17% padded BF16 MFU. The [trace](https://frontier.tail5292b.ts.net/traces/tr-u3zUIVF-gIAE) shows 49 NCCL send/receive kernels in place of the 49 FP32 reduce-scatters. This changes training numerics. Step-two loss was 0.679036 with MXFP8 communication and 0.682850 with FP32.
 
 ### Earlier GPT-OSS-20B results on two GB200s with CP2 and EP2
 
@@ -508,7 +570,7 @@ Padding the shorter tiny-MoE sequence added 128 input rows. The mean step took 1
 
 ## Parallelism and next models
 
-Loom starts at PP=1. Small, variable RL batches can have too few microbatches to fill a pipeline. Lequn Chen's Lotus design separates a dense mesh (replicated DP, FSDP, CP) from an expert mesh (expert FSDP, EP). It keeps expert dispatch inside a fast interconnect domain, shards expert weights across domains, and gathers KV for long-context attention. The trainer runs replicated DP and KV all-gather CP. The attention benchmark also supports Ulysses for comparison. GPT-OSS can run expert-parallel dispatch on the same ranks as CP. Its shared gate/up A and down B factors receive gradients from all expert owners. Expert-local factors synchronize only across replicas of the same experts. PP, TP and FSDP currently have degree one. The JSON reports the actual parallel degrees. [Chen's Lotus talk, slides 7–18 and 22–23](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/)
+Loom starts at PP=1. Small, variable RL batches can have too few microbatches to fill a pipeline. Lequn Chen's Lotus design separates a dense mesh (replicated DP, FSDP, CP) from an expert mesh (expert FSDP, EP). It keeps expert dispatch inside a fast interconnect domain, shards expert weights across domains, and gathers KV for long-context attention. The trainer supports replicated DP, FSDP2 and KV all-gather CP. The attention benchmark also supports Ulysses for comparison. GPT-OSS can run expert-parallel dispatch on the same ranks as CP. Its shared gate/up A and down B factors receive gradients from all expert owners. Expert-local factors synchronize only across replicas of the same experts. PP and TP currently have degree one. The JSON reports the actual parallel degrees. [Chen's Lotus talk, slides 7–18 and 22–23](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/)
 
 The next large-model milestones are a reduced DeepSeek-V4.1-Flash causal encoder/decoder with compressed sparse attention and a reduced Kimi-K3.1-Pro with KDA and gated sparse attention. Compare each against its reference on masked token scores, gradients and an update before scaling it. The full checkpoints need sharded model state and architecture-specific kernels. A captured rollout with the production routing distribution is the next workload for choosing between work on packing, grouped expert GEMMs, EP dispatch and recomputation. [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) · [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
 

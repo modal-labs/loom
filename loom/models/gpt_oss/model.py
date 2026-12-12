@@ -163,13 +163,6 @@ class GptOssLM(TransformersLM):
             for p in expert_shards(layer.mlp.experts)
         )
 
-    def expert_sharded_buffers(self) -> tuple[Tensor, ...]:
-        return tuple(
-            buf
-            for layer in self.backbone.layers
-            for buf in layer.mlp.experts.buffers(recurse=False)
-        )
-
     def forward_hidden(
         self,
         input_ids: Tensor,

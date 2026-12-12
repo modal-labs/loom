@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from math import prod
 
 from torch import nn
 
@@ -165,11 +166,13 @@ def _gated_experts(
         reduced = _gemm(
             c, rows, adapter.gate_A.numel() + adapter.up_A.numel(), dx, True
         )
+        # Indexing an FSDP-sharded expert tensor can all-gather it. Only the
+        # logical shape of a single expert is needed for FLOP accounting.
         intermediate = (
             _gemm(
                 c,
                 assignments,
-                adapter.gate_B[0].numel() + adapter.up_B[0].numel(),
+                prod(adapter.gate_B.shape[1:]) + prod(adapter.up_B.shape[1:]),
                 reduced,
                 True,
             )
@@ -177,7 +180,9 @@ def _gated_experts(
         )
     dx = _gemm(c, assignments, down_elements, intermediate, down_dw)
     if adapter is not None and adapter.rank:
-        reduced = _gemm(c, assignments, adapter.down_A[0].numel(), intermediate, True)
+        reduced = _gemm(
+            c, assignments, prod(adapter.down_A.shape[1:]), intermediate, True
+        )
         dx = _gemm(c, assignments, adapter.down_B.numel(), reduced, True) or dx
     return dx
 
@@ -219,19 +224,11 @@ def transformers_model_flops(model: nn.Module, lengths: Sequence[int]) -> FlopCo
             dgate = _project(c, mlp.router, rows, dx)
             experts = mlp.experts
             assignments = rows * mlp.router.top_k
-            # GPT-OSS packs experts into [E, in, out]. Each assignment only
-            # uses one slice of the fused gate/up and one of the down projection.
-            if hasattr(experts, "logical_weight_elements"):
-                down_elements = experts.logical_weight_elements // (
-                    3 * experts.down_proj_blocks.size(0)
-                )
-                gate_elements = 2 * down_elements
-                gate_dw = down_dw = False
-            else:
-                gate_elements = experts.gate_up_proj[0].numel()
-                down_elements = experts.down_proj[0].numel()
-                gate_dw = experts.gate_up_proj.requires_grad
-                down_dw = experts.down_proj.requires_grad
+            # Count one expert per assignment using the logical parameter shapes.
+            gate_elements = prod(experts.gate_up_proj.shape[1:])
+            down_elements = prod(experts.down_proj.shape[1:])
+            gate_dw = experts.gate_up_proj.requires_grad
+            down_dw = experts.down_proj.requires_grad
             dx = (
                 _gated_experts(
                     c,

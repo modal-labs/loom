@@ -8,11 +8,14 @@ import torch
 
 from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 from loom.parallelism import Parallelism
-from loom.prepare_data import TEMPLATE_DATE
+from loom.prepare_data import TEMPLATE_DATE, sample_lengths
 from loom.sft_data import _chat_encoder, sharegpt_batches
 
 
-def test_stream_assigns_fresh_masked_packs_across_dp_and_cp(tmp_path: Path) -> None:
+def test_stream_assigns_fresh_masked_packs_across_dp_fsdp_and_cp(
+    tmp_path: Path,
+) -> None:
+    mesh = Parallelism(num_gpus=8, fsdp=2, cp=2)
     path = tmp_path / "conversations.json"
     path.write_text(
         json.dumps(
@@ -34,30 +37,34 @@ def test_stream_assigns_fresh_masked_packs_across_dp_and_cp(tmp_path: Path) -> N
             data=path,
             model_name="gpt-oss-tiny",
             context_length=600,
-            batch_tokens=2288,
+            batch_tokens=4576,
             pack_tokens=736,
-            parallelism=Parallelism(dp=2, cp=2),
+            parallelism=mesh,
             rank=rank,
             seed=7,
             device=torch.device("cpu"),
         )
-        for rank in range(4)
+        for rank in range(mesh.num_gpus)
     ]
     seen = set()
-    for _ in range(2):
+    for step in range(2):
         shards = [next(stream) for stream in streams]
         assert len({len(shard) for shard in shards}) == 1
-        assert (
-            sum(batch.input_ids.numel() for shard in shards[::2] for batch in shard)
-            == 2288
-        )
-        for primary, peer in ((0, 1), (2, 3)):
-            for batch, mirror in zip(shards[primary], shards[peer], strict=True):
+        lengths = sample_lengths(600, 4576, 7 + step, cp=mesh.cp)
+        assert [
+            n
+            for shard in shards[::2]
+            for batch in shard
+            for n in batch.packed.real_lengths
+        ] == lengths
+        for primary, peer in zip(shards[::2], shards[1::2], strict=True):
+            for batch, mirror in zip(primary, peer, strict=True):
                 torch.testing.assert_close(batch.input_ids, mirror.input_ids)
                 torch.testing.assert_close(batch.loss_mask, mirror.loss_mask)
                 assert batch.packed is not None and batch.loss_mask is not None
                 widths = batch.packed.physical_lengths
-                assert sum(widths) <= 736 and all(n % 4 == 0 for n in widths)
+                assert sum(widths) <= 736
+                assert widths == tuple(n + (-n % 4) for n in batch.packed.real_lengths)
                 for ids, mask, length in zip(
                     batch.input_ids[0].split(widths),
                     batch.loss_mask[0].split(widths),

@@ -150,17 +150,15 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
         "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8, lora_scope="qv"
     )
     dense_count = estimate_model_flops(model, [512, 514])
-    dense, extra = gpt_oss_expert_precision(model, "eager", pretrained=True)
-    assert extra == 0
+    dense = gpt_oss_expert_precision(model, "eager", pretrained=True)
+    parameters = sum(p.numel() for p in model.parameters())
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
-    packed, logical = gpt_oss_expert_precision(model, "eager", pretrained=True)
+    packed = gpt_oss_expert_precision(model, "eager", pretrained=True)
     assert estimate_model_flops(model, [512, 514]) == dense_count
-    assert (
-        packed["logical_projection_elements"]
-        == dense["logical_projection_elements"]
-        == logical
-    )
+    assert sum(p.numel() for p in model.parameters()) == parameters
+    logical = packed["logical_projection_elements"]
+    assert logical == dense["logical_projection_elements"]
     assert packed["resident_projection_bytes"] == logical * 17 // 32
     assert dense["resident_projection_bytes"] == logical * 2
     assert packed["resident_format"] == "mxfp4_e2m1_e8m0"
@@ -192,5 +190,5 @@ def test_packed_backend_switching_and_metadata() -> None:
     ]:
         configure_experts(model.backbone, backend)
         assert model.backbone.layers[0].mlp.experts.forward.__func__ is expected
-        metadata, _ = gpt_oss_expert_precision(model, backend, pretrained=True)
+        metadata = gpt_oss_expert_precision(model, backend, pretrained=True)
         assert metadata["weight_decode"] == decode

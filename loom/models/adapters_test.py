@@ -76,13 +76,11 @@ def test_mixed_packed_expert_rows_recover_source_token_slots() -> None:
     cfg = SimpleNamespace(num_local_experts=3, hidden_size=32, intermediate_size=32)
     bank = PackedExperts(cfg)
     with torch.no_grad():
-        for p in bank.parameters():
-            p.zero_()
-        for name, buf in bank.named_buffers():
-            if name.endswith("_blocks"):
-                buf.random_(0, 256)
-            else:
-                buf.fill_(122)
+        bank.gate_up_proj_bias.zero_()
+        bank.down_proj_bias.zero_()
+        for weight in (bank.gate_up_proj, bank.down_proj):
+            weight.blocks.random_(0, 256)
+            weight.scales.fill_(122)
     attach_expert_lora(bank, 4, num_adapters=3)
     _randomize_adapters(bank)
     reference = deepcopy(bank)

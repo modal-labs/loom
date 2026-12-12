@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 
+from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.kernels.mxfp4_reference import decode_weight, reference_projection
 from loom.numerics import DType
 
@@ -22,7 +24,7 @@ if TYPE_CHECKING:
     from loom.kernels.rounding_rng import SeedGenerator
 
 
-class PackedExperts(nn.Module):
+class PackedExperts(BlockScaledModule):
     """HF checkpoint names and raw storage, with a differentiable grouped reference."""
 
     forward_dtype = DType.BF16
@@ -59,13 +61,12 @@ class PackedExperts(nn.Module):
                     "A packed expert's input width must be divisible by 32"
                 )
             shape = (resident_experts, n, k // 32)
-            self.register_buffer(
-                name + "_blocks",
+            weight = BlockScaledTensor(
                 torch.empty((*shape, 16), dtype=torch.uint8, device=device),
+                torch.empty(shape, dtype=torch.uint8, device=device),
+                format=DType.MXFP4,
             )
-            self.register_buffer(
-                name + "_scales", torch.empty(shape, dtype=torch.uint8, device=device)
-            )
+            self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
             self.register_parameter(
                 name + "_bias",
                 nn.Parameter(
@@ -88,8 +89,7 @@ class PackedExperts(nn.Module):
     def _load_from_state_dict(
         self, state_dict: dict[str, Tensor], prefix: str, *args: Any, **kwargs: Any
     ) -> None:
-        if any(prefix + key in state_dict for key in self._buffers):
-            self.clear_native_operands()
+        self.clear_native_operands()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def native_projections(
@@ -103,10 +103,7 @@ class PackedExperts(nn.Module):
         )
         from loom.kernels.inkling_quant import InklingPackedWeight
 
-        banks = (
-            (self.gate_up_proj_blocks, self.gate_up_proj_scales),
-            (self.down_proj_blocks, self.down_proj_scales),
-        )
+        banks = self.gate_up_proj.parts, self.down_proj.parts
         if self.forward_dtype == DType.BF16:
             # Decode only this layer. The checkpoint remains in the original MXFP4 layout.
             return tuple(decode_weight(*bank) for bank in banks)
@@ -148,12 +145,15 @@ class PackedExperts(nn.Module):
 
     @property
     def logical_weight_elements(self) -> int:
-        return 2 * (self.gate_up_proj_blocks.numel() + self.down_proj_blocks.numel())
+        return self.gate_up_proj.numel() + self.down_proj.numel()
 
     @property
     def resident_projection_bytes(self) -> int:
         """Count checkpoint storage and any distinct prepared forward operands once."""
-        tensors = list(self.buffers(recurse=False))
+        tensors = []
+        for weight in (self.gate_up_proj, self.down_proj):
+            local = weight.to_local() if isinstance(weight, DTensor) else weight
+            tensors.extend(local.parts)
         for operand in getattr(self, "_native_operands", ()):
             tensors.extend(
                 (operand.forward_operand.qdata, operand.forward_operand.scale)
@@ -169,13 +169,15 @@ class PackedExperts(nn.Module):
         )
 
     @property
+    def backward_dtype(self) -> DType:
+        return DType.BF16 if self.forward_dtype == DType.BF16 else DType.MXFP8
+
+    @property
     def precision_metadata(self) -> dict[str, Any]:
         return {
             "resident_format": "mxfp4_e2m1_e8m0",
             "forward_arithmetic": self.forward_dtype.value,
-            "input_gradient_arithmetic": "bf16"
-            if self.forward_dtype == DType.BF16
-            else "mxfp8",
+            "input_gradient_arithmetic": self.backward_dtype.value,
             "projection_backend": self.projection_backend,
         }
 
@@ -195,9 +197,7 @@ class PackedExperts(nn.Module):
             experts, torch.arange(1, self.num_experts + 1, device=experts.device)
         ).int()
         x = states.index_select(0, tokens)
-        gate_up = reference_projection(
-            x, ends, self.gate_up_proj_blocks, self.gate_up_proj_scales
-        )
+        gate_up = reference_projection(x, ends, *self.gate_up_proj.parts)
         gate_up = gate_up + self.gate_up_proj_bias.index_select(0, experts)
         gate, up = gate_up[:, ::2], gate_up[:, 1::2]
         adapter = getattr(self, "expert_lora", None)
@@ -211,9 +211,7 @@ class PackedExperts(nn.Module):
         up = up.clamp(min=-self.limit, max=self.limit)
         glu = gate * torch.sigmoid(gate * self.alpha)
         activated = (up + 1) * glu
-        out = reference_projection(
-            activated, ends, self.down_proj_blocks, self.down_proj_scales
-        )
+        out = reference_projection(activated, ends, *self.down_proj.parts)
         out = out + self.down_proj_bias.index_select(0, experts)
         if adapter is not None:
             out = out + adapter.down(activated, ends, groups)
