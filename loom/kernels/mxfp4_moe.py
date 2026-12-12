@@ -1,12 +1,28 @@
 """Dispatch frozen GPT-OSS experts in groups, then reduce their top-k outputs."""
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
+
+from .expert_mix import MixExperts
+
+if TYPE_CHECKING:
+    from ..models.gpt_oss.packed import PackedExperts
 
 
 @torch.compile(fullgraph=True, dynamic=True, options={"emulate_precision_casts": True})
-def _swiglu(gate_up, alpha, limit, bias, expert_ids, gate_delta, up_delta):
+def _swiglu(
+    gate_up: Tensor,
+    alpha: float,
+    limit: float,
+    bias: Tensor | None,
+    expert_ids: Tensor,
+    gate_delta: Tensor | None,
+    up_delta: Tensor | None,
+) -> Tensor:
     # The released gate and up features are interleaved. Preserve BF16 rounding
     # at the boundaries used by the reference even when Inductor fuses the ops.
     if bias is not None:
@@ -21,8 +37,13 @@ def _swiglu(gate_up, alpha, limit, bias, expert_ids, gate_delta, up_delta):
 
 @triton.jit
 def _dispatch_forward(
-    States, Permutation, Rows, H: tl.constexpr, K: tl.constexpr, WIDTH: tl.constexpr
-):
+    States: tl.tensor,
+    Permutation: tl.tensor,
+    Rows: tl.tensor,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    WIDTH: tl.constexpr,
+) -> None:
     row = tl.program_id(0)
     token = tl.load(Permutation + row) // K
     h = tl.arange(0, WIDTH)
@@ -32,15 +53,15 @@ def _dispatch_forward(
 
 @triton.jit
 def _dispatch_backward(
-    GradRows,
-    Inverse,
-    GradStates,
-    STRIDE_M,
-    STRIDE_H,
+    GradRows: tl.tensor,
+    Inverse: tl.tensor,
+    GradStates: tl.tensor,
+    STRIDE_M: tl.tensor,
+    STRIDE_H: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     WIDTH: tl.constexpr,
-):
+) -> None:
     token = tl.program_id(0)
     h = tl.arange(0, WIDTH)
     total = tl.full((WIDTH,), 0, tl.float32)
@@ -56,7 +77,13 @@ class _DispatchExperts(torch.autograd.Function):
     """Gather by expert. The inverse permutation gives each token exclusive ownership of dX."""
 
     @staticmethod
-    def forward(ctx, states, permutation, inverse, top_k):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        states: Tensor,
+        permutation: Tensor,
+        inverse: Tensor,
+        top_k: int,
+    ) -> Tensor:
         hidden = states.size(1)
         rows = states.new_empty(permutation.numel(), hidden)
         _dispatch_forward[(rows.size(0),)](
@@ -72,7 +99,9 @@ class _DispatchExperts(torch.autograd.Function):
         return rows
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, None, None, None]:
         (inverse,) = ctx.saved_tensors
         hidden = grad.size(1)
         states = grad.new_empty(grad.size(0) // ctx.top_k, hidden)
@@ -88,117 +117,15 @@ class _DispatchExperts(torch.autograd.Function):
         return states, None, None, None
 
 
-@triton.jit
-def _mix_forward(
-    Values,
-    Weights,
-    Inverse,
-    Bias,
-    Experts,
-    Out,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    WIDTH: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-):
-    token = tl.program_id(0)
-    h = tl.arange(0, WIDTH)
-    combined = tl.full((WIDTH,), 0, tl.float32)
-    for slot in tl.static_range(K):
-        offset = token * K + slot
-        row = tl.load(Inverse + offset)
-        value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
-        if HAS_BIAS:
-            expert = tl.load(Experts + offset)
-            bias = tl.load(Bias + expert * H + h, h < H, 0).to(tl.float32)
-            value = (value + bias).to(tl.bfloat16).to(tl.float32)
-        weight = tl.load(Weights + offset).to(tl.float32)
-        term = (weight * value).to(tl.bfloat16).to(tl.float32)
-        combined = (combined + term).to(tl.bfloat16).to(tl.float32)
-    tl.store(Out + token * H + h, combined, h < H)
-
-
-@triton.jit
-def _mix_backward(
-    Grad,
-    Values,
-    Weights,
-    Permutation,
-    Bias,
-    Experts,
-    DValues,
-    DWeights,
-    GRAD_ROW_STRIDE,
-    GRAD_COL_STRIDE,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    WIDTH: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-):
-    row = tl.program_id(0)
-    h = tl.arange(0, WIDTH)
-    slot = tl.load(Permutation + row)
-    token = slot // K
-    dy = tl.load(Grad + token * GRAD_ROW_STRIDE + h * GRAD_COL_STRIDE, h < H, 0).to(
-        tl.float32
-    )
-    value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
-    if HAS_BIAS:
-        expert = tl.load(Experts + slot)
-        bias = tl.load(Bias + expert * H + h, h < H, 0).to(tl.float32)
-        value = (value + bias).to(tl.bfloat16).to(tl.float32)
-    weight = tl.load(Weights + slot).to(tl.float32)
-    tl.store(DValues + row * H + h, dy * weight, h < H)
-    dot = tl.sum((dy * value).to(tl.bfloat16).to(tl.float32), axis=0)
-    tl.store(DWeights + slot, dot)
-
-
-class _MixExperts(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, values, weights, permutation, inverse, bias, experts):
-        tokens, top_k = weights.shape
-        hidden = values.size(1)
-        out = values.new_empty(tokens, hidden)
-        _mix_forward[(tokens,)](
-            values,
-            weights,
-            inverse,
-            bias,
-            experts,
-            out,
-            hidden,
-            top_k,
-            WIDTH=triton.next_power_of_2(hidden),
-            HAS_BIAS=bias is not None,
-        )
-        ctx.save_for_backward(values, weights, permutation, bias, experts)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        values, weights, permutation, bias, experts = ctx.saved_tensors
-        rows, hidden = values.shape
-        dvalues = torch.empty_like(values)
-        dweights = torch.empty_like(weights)
-        _mix_backward[(rows,)](
-            grad,
-            values,
-            weights,
-            permutation,
-            bias,
-            experts,
-            dvalues,
-            dweights,
-            *grad.stride(),
-            hidden,
-            weights.size(1),
-            WIDTH=triton.next_power_of_2(hidden),
-            HAS_BIAS=bias is not None,
-        )
-        return dvalues, dweights, None, None, None, None
-
-
-def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode_tiles):
+def _run_experts(
+    self: "PackedExperts",
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    source_lora: Tensor | None = None,
+    *,
+    decode_tiles: bool,
+) -> Tensor:
     states = hidden_states.reshape(-1, hidden_states.size(-1))
     # Keep the BF16 reduction order of the reference, which visits experts by ID.
     ordered = router_indices.sort(dim=1).values
@@ -214,8 +141,10 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
     adapter = getattr(self, "expert_lora", None)
     gate_delta = up_delta = None
     if adapter is not None:
+        token_ids = permutation // ordered.size(1)
+        adapter, groups = adapter.route_rows(token_ids, ends)
         gate_delta, up_delta = adapter.gate_up(
-            states, permutation // ordered.size(1), ends
+            states, token_ids, ends, groups, source_lora
         )
     if decode_tiles:
         from .mxfp4_grouped import grouped_projection
@@ -261,20 +190,42 @@ def _run_experts(self, hidden_states, router_indices, routing_weights, *, decode
         if down_bias is not None:
             projected = projected + down_bias.index_select(0, expert_ids)
             down_bias = None
-        projected = projected + adapter.down(activated, ends)
+        projected = projected + adapter.down(activated, ends, groups)
     weights = routing_weights.gather(1, ordered)
-    return _MixExperts.apply(
+    return MixExperts.apply(
         projected, weights, permutation, inverse, down_bias, ordered
     ).view_as(hidden_states)
 
 
-def fused_forward(self, hidden_states, router_indices, routing_weights):
+def fused_forward(
+    self: "PackedExperts",
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    source_lora: Tensor | None = None,
+) -> Tensor:
     return _run_experts(
-        self, hidden_states, router_indices, routing_weights, decode_tiles=False
+        self,
+        hidden_states,
+        router_indices,
+        routing_weights,
+        source_lora,
+        decode_tiles=False,
     )
 
 
-def tile_fused_forward(self, hidden_states, router_indices, routing_weights):
+def tile_fused_forward(
+    self: "PackedExperts",
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    source_lora: Tensor | None = None,
+) -> Tensor:
     return _run_experts(
-        self, hidden_states, router_indices, routing_weights, decode_tiles=True
+        self,
+        hidden_states,
+        router_indices,
+        routing_weights,
+        source_lora,
+        decode_tiles=True,
     )

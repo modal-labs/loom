@@ -1,15 +1,20 @@
 """Replayable Philox4x32-10 reservations for stochastic rounding.
 
-Each counter block supplies four adjacent 32-bit words. Uniform samples use
-their high 24 bits, producing exactly representable FP32 values in [0, 1).
+Each counter block supplies four 32-bit words. A uniform sample uses the
+high 24 bits of one word. A packed FP8 conversion rounds four values per word.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from math import prod
 from operator import index
 from threading import Lock
+from typing import Self, SupportsIndex
 
 import torch
+from torch import Tensor
 
 try:
     import triton
@@ -25,7 +30,7 @@ _MASK64 = (1 << 64) - 1
 if triton is not None:
 
     @triton.jit
-    def _reserve(State, Reservation, blocks):
+    def _reserve(State: tl.tensor, Reservation: tl.tensor, blocks: tl.tensor) -> None:
         # One atomic transaction gives every caller a disjoint range, including
         # when independent graphs and streams reserve on the same generator.
         start = tl.atomic_add(State + 1, blocks.to(tl.uint64), sem="relaxed")
@@ -33,7 +38,9 @@ if triton is not None:
         tl.store(Reservation + 1, start)
 
     @triton.jit
-    def _uniform(Reservation, Out, n, BLOCK: tl.constexpr):
+    def _uniform(
+        Reservation: tl.tensor, Out: tl.tensor, n: tl.tensor, BLOCK: tl.constexpr
+    ) -> None:
         block = tl.program_id(0).to(tl.uint64) * BLOCK + tl.arange(0, BLOCK)
         seed = tl.load(Reservation)
         counter = tl.load(Reservation + 1) + block
@@ -59,14 +66,14 @@ if triton is not None:
         )
 
 
-def _unsigned64(value, name):
+def _unsigned64(value: SupportsIndex, name: str) -> int:
     value = index(value)
     if not 0 <= value <= _MASK64:
         raise ValueError(f"{name} must be an unsigned 64-bit integer")
     return value
 
 
-def _cpu_uniform(seed, offset, n):
+def _cpu_uniform(seed: int, offset: int, n: int) -> Tensor:
     # torch.int64 multiplication retains the low 64 product bits. Masking the
     # arithmetic right shift below extracts the high half of a 32x32 product.
     signed_offset = offset if offset < (1 << 63) else offset - (1 << 64)
@@ -100,20 +107,36 @@ class RoundingReservation:
 
     _state: torch.Tensor
     num_values: int
+    num_blocks: int
 
     @property
-    def seed(self):
+    def seed(self) -> Tensor:
         return self._state[0]
 
     @property
-    def block_offset(self):
+    def block_offset(self) -> Tensor:
         return self._state[1]
 
-    def snapshot(self):
-        return RoundingReservation(self._state.clone(), self.num_values)
+    def device_state(self, num_values: int, device: torch.device) -> Tensor:
+        """Return the key/counter pair for a CUDA kernel consuming this reservation."""
+        if self._state.device != device or not self._state.is_cuda:
+            raise ValueError("rounding reservation must be on the input CUDA device")
+        if num_values != self.num_values:
+            raise ValueError(
+                "rounding reservation must cover exactly the input elements"
+            )
+        self._state.record_stream(torch.cuda.current_stream(device))
+        return self._state
 
-    def uniform(self, shape=None):
+    def snapshot(self) -> RoundingReservation:
+        return RoundingReservation(
+            self._state.clone(), self.num_values, self.num_blocks
+        )
+
+    def uniform(self, shape: Iterable[SupportsIndex] | None = None) -> Tensor:
         """Recreate these FP32 random samples without advancing the generator."""
+        if self.num_values > 4 * self.num_blocks:
+            raise ValueError("FP32 uniform samples require one reserved word per value")
         shape = (self.num_values,) if shape is None else tuple(map(index, shape))
         if any(d < 0 for d in shape) or prod(shape) != self.num_values:
             raise ValueError(
@@ -131,15 +154,16 @@ class RoundingReservation:
         return out
 
 
-class RoundingGenerator:
+class SeedGenerator:
     """An independent 64-bit Philox key and a 64-bit block counter on CPU or CUDA.
 
-    reserve() advances the counter by ceil(n/4), modulo 2**64. The same seed
-    and ordered requests reproduce the same reservations. Concurrent unordered
-    streams get disjoint blocks, with assignment determined by issue order at
-    the atomic instruction. Separate generators or explicit stream dependencies
-    give deterministic per-consumer assignment. Draws repeat after exhausting
-    all 2**64 blocks under one seed.
+    reserve() advances by ceil(n/4) for full-word draws. reserve_rounding()
+    advances by ceil(n/16) for packed FP8 rounding. Both count modulo 2**64.
+    The same seed and ordered requests reproduce the same reservations.
+    Concurrent unordered streams get disjoint blocks. Their issue order at the
+    atomic instruction determines the assignment. Separate generators or explicit
+    stream dependencies give deterministic per-consumer assignment. Draws repeat
+    after exhausting all 2**64 blocks under one seed.
 
     CUDA replay executes the reservation on the device each time. Keep this
     generator alive while its CUDA graph is in use. Checkpoint save/load are
@@ -147,7 +171,9 @@ class RoundingGenerator:
     address used by already captured graphs.
     """
 
-    def __init__(self, seed, device="cpu"):
+    def __init__(
+        self, seed: SupportsIndex, device: torch.device | str | int = "cpu"
+    ) -> None:
         seed = _unsigned64(seed, "seed")
         device = torch.device(device)
         if device.type not in ("cpu", "cuda"):
@@ -158,14 +184,38 @@ class RoundingGenerator:
         self._lock = Lock()
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         return self._state.device
 
-    def reserve(self, num_values):
+    def to(self, device: torch.device | str) -> Self:
+        """Move the cursor between devices at a quiescent model boundary."""
+        device = torch.device(device)
+        if device.type not in ("cpu", "cuda"):
+            raise ValueError("rounding RNG supports CPU and CUDA")
+        if device.type == "cuda" and triton is None:
+            raise RuntimeError("CUDA rounding reservations require Triton")
+        with self._lock:
+            if self.device != device:
+                if self._state.is_cuda:
+                    torch.cuda.synchronize(self.device)
+                self._state = self._state.to(device)
+        return self
+
+    def reserve(self, num_values: SupportsIndex) -> RoundingReservation:
+        """Reserve one full 32-bit Philox word for each value."""
+        return self._reserve_blocks(num_values, 4)
+
+    def reserve_rounding(self, num_values: SupportsIndex) -> RoundingReservation:
+        """Reserve one 32-bit random operand per four FP8 values."""
+        return self._reserve_blocks(num_values, 16)
+
+    def _reserve_blocks(
+        self, num_values: SupportsIndex, values_per_block: int
+    ) -> RoundingReservation:
         num_values = index(num_values)
-        if not 0 <= num_values <= 4 * _MASK64:
+        if not 0 <= num_values <= values_per_block * _MASK64:
             raise ValueError("request must fit in unsigned 64-bit Philox block units")
-        blocks = (num_values + 3) // 4
+        blocks = (num_values + values_per_block - 1) // values_per_block
         with self._lock:
             if not self._state.is_cuda:
                 token = self._state.clone()
@@ -178,16 +228,16 @@ class RoundingGenerator:
                 with torch.cuda.device(self.device):
                     _reserve[(1,)](self._state, token, blocks, num_warps=1)
                 self._state.record_stream(torch.cuda.current_stream(self.device))
-        return RoundingReservation(token, num_values)
+        return RoundingReservation(token, num_values, blocks)
 
-    def state_dict(self):
+    def state_dict(self) -> dict[str, int]:
         with self._lock:
             if self._state.is_cuda:
                 torch.cuda.synchronize(self.device)
             seed, block_offset = self._state.tolist()
         return {"seed": seed, "block_offset": block_offset}
 
-    def load_state_dict(self, state):
+    def load_state_dict(self, state: Mapping[str, int]) -> None:
         values = [_unsigned64(state[name], name) for name in ("seed", "block_offset")]
         with self._lock:
             if self._state.is_cuda:

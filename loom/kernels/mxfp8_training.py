@@ -6,13 +6,23 @@ and dX, and independent 32x1 scales, within each expert, for dW. Forward and dX
 return BF16, while the native dW GEMM writes the FP32 master gradient directly.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
+
+if TYPE_CHECKING:
+    from quack.blockscaled.operand import BlockScaledOperand
+
+    from .peer_pipeline import GateWaves
 
 
 @triton.jit
-def _power(maximum):
+def _power(maximum: tl.tensor) -> tl.tensor:
     # The largest E4M3 input that RNE maps to finite 448 is 464.
     bits = maximum.to(tl.int32, bitcast=True)
     p = ((bits >> 23) & 255) - 127 - 8 + ((bits & 0x7FFFFF) > 0x680000)
@@ -20,7 +30,7 @@ def _power(maximum):
 
 
 @triton.jit
-def _codes(x, power):
+def _codes(x: tl.tensor, power: tl.tensor) -> tl.tensor:
     v = x * tl.exp2((-power).to(tl.float32))
     return tl.where(
         tl.abs(x) < float("inf"), tl.clamp(v, -448.0, 448.0), float("nan")
@@ -28,7 +38,7 @@ def _codes(x, power):
 
 
 @triton.jit
-def _scale_index(row, group, tiles_k):
+def _scale_index(row: tl.tensor, group: tl.tensor, tiles_k: tl.tensor) -> tl.tensor:
     # Physical CUTLASS scale layout [m_tile, k_tile, 32, 4, 4].
     return (
         ((row.to(tl.int64) // 128) * tiles_k + group // 4) * 512
@@ -38,18 +48,18 @@ def _scale_index(row, group, tiles_k):
     )
 
 
-def _scales(shape, device):
+def _scales(shape: tuple[int, ...], device: torch.device) -> Tensor:
     # A complete 512-byte atom can be loaded even at the matrix edge.
     return torch.zeros((*shape, 32, 4, 4), dtype=torch.uint8, device=device)
 
 
 @triton.jit
 def _cast_weight(
-    W,
-    Q,
-    QT,
-    S,
-    ST,
+    W: tl.tensor,
+    Q: tl.tensor,
+    QT: tl.tensor,
+    S: tl.tensor,
+    ST: tl.tensor,
     N: tl.constexpr,
     K: tl.constexpr,
     WS0: tl.constexpr,
@@ -57,7 +67,7 @@ def _cast_weight(
     WS2: tl.constexpr,
     ADJOINT: tl.constexpr,
     TILED: tl.constexpr,
-):
+) -> None:
     nb, kb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
     n = nb.to(tl.int64) * 32 + tl.arange(0, 32)
     k = kb.to(tl.int64) * 32 + tl.arange(0, 32)
@@ -82,7 +92,9 @@ def _cast_weight(
         tl.store(ST + sf_base + _scale_index(k, nb, sn), (p + 127).to(tl.uint8))
 
 
-def _weight_parts(master, adjoint, *, tiled=True):
+def _weight_parts(
+    master: Tensor, adjoint: bool, *, tiled: bool = True
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
     e, n, k = master.shape
     q = torch.empty((e, n, k), dtype=torch.float8_e4m3fn, device=master.device)
     sn, sk = triton.cdiv(n, 128), triton.cdiv(k, 128)
@@ -97,12 +109,12 @@ def _weight_parts(master, adjoint, *, tiled=True):
 
 @triton.jit
 def _cast_activation(
-    X,
-    Cu,
-    QH,
-    SH,
-    QV,
-    SV,
+    X: tl.tensor,
+    Cu: tl.tensor,
+    QH: tl.tensor,
+    SH: tl.tensor,
+    QV: tl.tensor,
+    SV: tl.tensor,
     K: tl.constexpr,
     X0: tl.constexpr,
     X1: tl.constexpr,
@@ -111,7 +123,7 @@ def _cast_activation(
     V_SCALE_K: tl.constexpr,
     HORIZONTAL: tl.constexpr,
     VERTICAL: tl.constexpr,
-):
+) -> None:
     # Give each expert disjoint 32-row blocks, including a zero dummy block
     # for empty experts. The launch size and all index work stay on device.
     mb, kb = tl.program_id(0), tl.program_id(1)
@@ -149,7 +161,9 @@ def _cast_activation(
         tl.store(SV + _scale_index(col, vgroup, V_SCALE_K), (v + 127).to(tl.uint8))
 
 
-def _activation_parts(x, cu, horizontal, vertical):
+def _activation_parts(
+    x: Tensor, cu: Tensor, horizontal: bool, vertical: bool
+) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     e = cu.numel() - 1
     blocks = m // 32 + e
@@ -188,7 +202,7 @@ def _activation_parts(x, cu, horizontal, vertical):
     return qh, sh, qv, sv
 
 
-def _operand(q, s, axis):
+def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
     from quack.blockscaled.operand import BlockScaledOperand
 
     return BlockScaledOperand.from_parts(
@@ -198,38 +212,67 @@ def _operand(q, s, axis):
 
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, master, cu):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        x: Tensor,
+        master: Tensor,
+        cu: Tensor,
+        waves: GateWaves | None,
+    ) -> Tensor:
         from quack.gemm_interface import gemm
 
-        need_dx, need_dw, _ = ctx.needs_input_grad
+        need_dx, need_dw = ctx.needs_input_grad[:2]
         ctx.weight_shape = tuple(master.shape)
         if not x.size(0):
             ctx.save_for_backward(cu, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
             qw, sw, qt, st = _weight_parts(master, need_dx)
-            qx, sx, vx, vs = _activation_parts(x, cu, True, need_dw)
-            y = gemm(
-                _operand(qx, sx, -1),
-                _operand(qw.mT, sw, -2),
-                cu_seqlens_m=cu,
-                tuned=False,
-            )
+            weights = _operand(qw.mT, sw, -2)
+            if waves:
+                from ..numerics import DType
+                from .peer_gate import gate_mm
+                from .peer_pipeline import project_waves
+
+                def project(rows: Tensor, local: Tensor, out: Tensor) -> None:
+                    qx, sx, _, _ = _activation_parts(rows, local, True, False)
+                    gate_mm(
+                        qx,
+                        weights.qdata,
+                        local,
+                        out,
+                        fmt=DType.MXFP8,
+                        scales=sx.view(torch.float8_e8m0fnu),
+                        weight_scales=weights.scale,
+                    )
+
+                y = project_waves(x, master.size(1), waves, project)
+                # Vertical groups for dW start at expert boundaries, even when a
+                # wave cuts through a 32-row block. Cast these once after the join.
+                vx = vs = None
+                if need_dw:
+                    _, _, vx, vs = _activation_parts(x, cu, False, True)
+            else:
+                qx, sx, vx, vs = _activation_parts(x, cu, True, need_dw)
+                y = gemm(_operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
         ctx.save_for_backward(cu, qt, st, vx, vs)
         return y
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, None, None]:
         from quack.gemm_interface import gemm
 
         cu, qt, st, vx, vs = ctx.saved_tensors
-        need_dx, need_dw, _ = ctx.needs_input_grad
+        need_dx, need_dw = ctx.needs_input_grad[:2]
         if not grad.size(0):
             return (
                 grad.new_empty((0, ctx.weight_shape[2])) if need_dx else None,
                 grad.new_zeros(ctx.weight_shape, dtype=torch.float32)
                 if need_dw
                 else None,
+                None,
                 None,
             )
         with torch.cuda.device(grad.device):
@@ -254,7 +297,7 @@ class _Projection(torch.autograd.Function):
                     out_dtype=torch.float32,
                     tuned=False,
                 )
-        return dx, dw, None
+        return dx, dw, None, None
 
 
 class MXFP8TrainingWeight:
@@ -268,7 +311,7 @@ class MXFP8TrainingWeight:
 
     native_blockscaled = True
 
-    def __init__(self, master):
+    def __init__(self, master: Tensor) -> None:
         if master.ndim != 3 or master.dtype != torch.float32 or not master.is_cuda:
             raise ValueError("expected a CUDA FP32 [experts,output,input] master")
         if min(master.shape) < 1 or any(w % 32 for w in master.shape[1:]):
@@ -280,14 +323,16 @@ class MXFP8TrainingWeight:
         self.master = master
 
     @property
-    def shape(self):
+    def shape(self) -> torch.Size:
         return self.master.shape
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         return self.master.device
 
-    def project(self, x, cu):
+    def project(
+        self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
+    ) -> Tensor:
         if (
             x.ndim != 2
             or x.size(1) != self.shape[-1]
@@ -301,4 +346,4 @@ class MXFP8TrainingWeight:
             raise ValueError(
                 "expected BF16 rows and contiguous int32 cumulative offsets on the master device"
             )
-        return _Projection.apply(x, self.master, cu)
+        return _Projection.apply(x, self.master, cu, waves)

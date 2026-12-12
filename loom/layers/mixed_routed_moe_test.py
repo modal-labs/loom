@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import Tensor
+
+from loom.layers import MoEActivation, routed_moe
+from loom.layers.moe import reduce_shared_lora_grads
+
+
+def _weights(
+    adapters: int, experts: int, hidden: int, inner: int, rank: int, device: str
+) -> tuple[Tensor, ...]:
+    shapes = (
+        (rank, hidden),
+        (experts, inner, rank),
+        (rank, hidden),
+        (experts, inner, rank),
+        (experts, rank, inner),
+        (hidden, rank),
+    )
+    return tuple(
+        (torch.randn(adapters, *shape, device=device) * 0.2).requires_grad_()
+        for shape in shapes
+    )
+
+
+def _separate_calls(
+    x: Tensor,
+    ids: Tensor,
+    scores: Tensor,
+    gate: Tensor,
+    down: Tensor,
+    lora: tuple[Tensor, ...],
+    slots: Tensor,
+    **options: object,
+) -> Tensor:
+    result = torch.zeros_like(x)
+    for adapter in range(lora[0].shape[0]):
+        tokens = torch.where(slots == adapter)[0]
+        if tokens.numel():
+            out = routed_moe(
+                x[tokens],
+                ids[tokens],
+                scores[tokens],
+                gate,
+                down,
+                lora=tuple(w[adapter] for w in lora),
+                **options,
+            )
+            result = result.index_copy(0, tokens, out)
+    return result
+
+
+@pytest.mark.parametrize("activation", list(MoEActivation))
+@pytest.mark.parametrize("partial", [False, True])
+def test_mixed_outputs_and_gradients_match_separate_calls(
+    activation: MoEActivation, partial: bool
+) -> None:
+    torch.manual_seed(98734)
+    e, h, i = 4, 7, 5
+    slots = torch.tensor([0, 0, 1, 2, 2], dtype=torch.int32)
+    ids = torch.tensor([[3, 0], [0, 2], [3, 2], [2, 0], [3, 0]])
+    x = torch.randn(len(ids), h, requires_grad=not partial)
+    gate = torch.randn(e, 2 * i, h, requires_grad=not partial)
+    down = torch.randn(e, h, i, requires_grad=not partial)
+    bg = torch.randn(e, 2 * i, requires_grad=not partial)
+    bd = torch.randn(e, h, requires_grad=not partial)
+    scores = torch.randn_like(ids, dtype=x.dtype, requires_grad=not partial)
+    lora = _weights(4, e, h, i, 3, "cpu")
+    if partial:
+        for w in lora[:-1]:
+            w.requires_grad_(False)
+    opts = dict(activation=activation, gate_up_bias=bg, down_bias=bd, backend="torch")
+    actual = routed_moe(
+        x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
+    )
+    expected = _separate_calls(x, ids, scores, gate, down, lora, slots, **opts)
+    leaves = [w for w in (x, scores, gate, down, bg, bd, *lora) if w.requires_grad]
+    dy = torch.randn_like(x)
+    torch.testing.assert_close(actual, expected)
+    for leaf, got, want in zip(
+        leaves,
+        torch.autograd.grad(actual, leaves, dy),
+        torch.autograd.grad(expected, leaves, dy),
+        strict=True,
+    ):
+        torch.testing.assert_close(got, want)
+        if any(leaf is factor for factor in lora):
+            assert torch.count_nonzero(got[3]) == 0  # No tokens used adapter 3.
+
+
+@pytest.mark.parametrize(
+    "bad_slots",
+    [
+        torch.tensor([0.0]),
+        torch.tensor([-1]),
+        torch.tensor([3]),
+        torch.ones(1, 1, dtype=torch.int32),
+    ],
+)
+def test_mixed_rejects_invalid_slot_map(bad_slots: Tensor) -> None:
+    lora = _weights(3, 1, 2, 2, 1, "cpu")
+    with pytest.raises(ValueError, match="adapter"):
+        routed_moe(
+            torch.ones(1, 2),
+            torch.zeros(1, 1, dtype=torch.long),
+            torch.ones(1, 1),
+            torch.ones(1, 4, 2),
+            torch.ones(1, 2, 2),
+            adapter_slots=bad_slots,
+            lora=lora,
+        )
+
+
+def test_mixed_expert_source_rejects_fragmented_adapter_rows() -> None:
+    with pytest.raises(ValueError, match="sorted"):
+        routed_moe(
+            torch.ones(3, 2),
+            torch.zeros(3, 1, dtype=torch.long),
+            torch.ones(3, 1),
+            torch.ones(1, 4, 2),
+            torch.ones(1, 2, 2),
+            lora=_weights(2, 1, 2, 2, 1, "cpu"),
+            adapter_slots=torch.tensor([0, 1, 0]),
+        )
+
+
+def _mixed_worker(rank: int, store: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
+    )
+    try:
+        torch.manual_seed(413)
+        e, h, i = 4, 5, 7
+        slots = torch.tensor([0, 2, 2, 0, 1, 1])
+        ids = torch.tensor([[0, 2], [2, 3], [2, 0], [2, 0], [3, 2], [0, 3]])
+        x = torch.randn(6, h, requires_grad=True)
+        dy = torch.randn_like(x)
+        scores = torch.randn(6, 2, requires_grad=True)
+        gu = torch.randn(e, 2 * i, h, requires_grad=True)
+        down = torch.randn(e, h, i, requires_grad=True)
+        lora = _weights(4, e, h, i, 3, "cpu")
+        exp = slice(2 * rank, 2 * rank + 2)
+        tokens = slice(3 * rank, 3 * rank + 3)
+        for schedule, routes in (("serial", ids), ("packed", ids % 2)):
+            expected = _separate_calls(
+                x, routes, scores, gu, down, lora, slots, activation="softcapped_swiglu"
+            )
+            want = torch.autograd.grad(expected, (x, scores, gu, down, *lora), dy)
+            xx, ss, gg, dd = (
+                t.detach().requires_grad_()
+                for t in (x[tokens], scores[tokens], gu[exp], down[exp])
+            )
+            factors = tuple(
+                (w[:, exp] if j in (1, 3, 4) else w).detach().requires_grad_()
+                for j, w in enumerate(lora)
+            )
+            out = routed_moe(
+                xx,
+                routes[tokens],
+                ss,
+                gg,
+                dd,
+                lora=factors,
+                adapter_slots=slots[tokens],
+                activation="softcapped_swiglu",
+                schedule=schedule,
+                group=dist.group.WORLD,
+            )
+            out.backward(dy[tokens])
+            # Simulate optimizers that accumulate into a strided gradient view.
+            old_grad = factors[0].grad
+            storage = old_grad.new_empty((*old_grad.shape, 2))
+            view = storage[..., 0]
+            view.copy_(old_grad)
+            factors[0].grad = view
+            reduce_shared_lora_grads(factors, dist.group.WORLD)
+            assert factors[0].grad is view
+            torch.testing.assert_close(out, expected[tokens])
+            for w, v in zip(
+                (xx, ss, gg, dd),
+                (want[0][tokens], want[1][tokens], want[2][exp], want[3][exp]),
+                strict=True,
+            ):
+                torch.testing.assert_close(w.grad, v)
+            for j, w in enumerate(factors):
+                torch.testing.assert_close(
+                    w.grad, want[4 + j][:, exp] if j in (1, 3, 4) else want[4 + j]
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _mixed_worker, args=(str(tmp_path / "mixed"),), nprocs=2
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="native CuTe mixed adapter GEMMs require Blackwell",
+)
+def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
+    torch.manual_seed(42)
+
+    def w(*shape: int) -> Tensor:
+        return (
+            torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.1
+        ).requires_grad_()
+
+    t, e, h, i = 137, 4, 256, 128
+    x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
+    lora = _weights(4, e, h, i, 5, "cuda")
+    ids = torch.randint(e - 1, (t, 2), device="cuda")
+    slots = torch.randint(3, (t,), device="cuda").sort().values
+    opts = dict(
+        backend="cute",
+        activation="gpt_oss",
+        gate_up_bias=w(e, 2 * i).detach().float().requires_grad_(),
+        down_bias=w(e, h).detach().float().requires_grad_(),
+    )
+    y = routed_moe(x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts)
+    ref = _separate_calls(x, ids, scores, gate, down, lora, slots, **opts)
+    dy = torch.randn_like(x)
+    leaves = (x, scores, gate, down, *lora, opts["gate_up_bias"], opts["down_bias"])
+    for actual, expected in zip(
+        (y, *torch.autograd.grad(y, leaves, dy)),
+        (ref, *torch.autograd.grad(ref, leaves, dy)),
+        strict=True,
+    ):
+        error = (
+            actual.float() - expected.float()
+        ).norm() / expected.float().norm().clamp_min(1.0e-8)
+        assert error < 0.012, error.item()

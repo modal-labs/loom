@@ -5,8 +5,10 @@ The GEMM fallback expands one bank to BF16. Activations remain BF16.
 """
 
 from dataclasses import dataclass
+from typing import Self
 
 import torch
+from torch import Tensor
 
 from ..numerics import DType
 
@@ -20,7 +22,7 @@ class InklingPackedWeight:
     block_scales: torch.Tensor
     expert_scales: torch.Tensor | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         fmt = DType(self.format)
         object.__setattr__(self, "format", fmt)
         if fmt not in (DType.NVFP4, DType.MXFP8):
@@ -64,7 +66,7 @@ class InklingPackedWeight:
         return e, n, k * 2 if self.format == DType.NVFP4 else k
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         return self.values.device
 
     @property
@@ -77,8 +79,14 @@ class InklingPackedWeight:
 
     @classmethod
     def from_checkpoint(
-        cls, format, values, block_scales, *, amax=None, outer_scale_denominator=None
-    ):
+        cls,
+        format: str | DType,
+        values: Tensor,
+        block_scales: Tensor,
+        *,
+        amax: Tensor | None = None,
+        outer_scale_denominator: Tensor | None = None,
+    ) -> Self:
         """Use the release's _weight, _weight_scale and optional NVFP4 sidecars."""
         if DType(format) == DType.NVFP4:
             if (
@@ -108,7 +116,7 @@ class InklingPackedWeight:
 
     @classmethod
     @torch.no_grad()
-    def quantize(cls, weight: torch.Tensor, format: str | DType):
+    def quantize(cls, weight: torch.Tensor, format: str | DType) -> Self:
         """Encode frozen test or random weights with the release's nearest rounding."""
         fmt = DType(format)
         if fmt not in (DType.NVFP4, DType.MXFP8):

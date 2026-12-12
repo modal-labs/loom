@@ -1,9 +1,17 @@
 """Activation families supported by Loom's gated MoE operators."""
 
-from enum import Enum
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Self
 
 
-class MoEActivation(str, Enum):
+class MoEActivation(StrEnum):
     SWIGLU = "swiglu"
-    GPT_OSS = "gpt_oss"
+    CLIPPED_SWIGLU = "clipped_swiglu"
     SOFTCAPPED_SWIGLU = "softcapped_swiglu"
+    GPT_OSS = CLIPPED_SWIGLU
+
+    @classmethod
+    def _missing_(cls, value: object) -> Self | None:
+        return cls.CLIPPED_SWIGLU if value == "gpt_oss" else None

@@ -1,19 +1,49 @@
 """Map a BF16 slot buffer from every fabric peer into one GEMM destination."""
 
+from __future__ import annotations
+
 import ctypes
+import os
+import socket
+from array import array
+from contextlib import ExitStack
 from math import gcd
+from types import ModuleType
+from typing import TYPE_CHECKING, SupportsInt, TypeVar, overload
 
 import torch
 import torch.distributed as dist
 
+if TYPE_CHECKING:
+    from cuda.bindings.driver import (
+        CUmemAllocationHandleType,
+        CUmemGenericAllocationHandle,
+    )
 
-def _checked(operation, result):
+_Result = TypeVar("_Result")
+
+
+@overload
+def _checked(operation: str, result: tuple[SupportsInt]) -> None: ...
+
+
+@overload
+def _checked(operation: str, result: tuple[SupportsInt, _Result]) -> _Result: ...
+
+
+def _checked(
+    operation: str, result: tuple[SupportsInt] | tuple[SupportsInt, _Result]
+) -> _Result | None:
     if int(result[0]):
         raise RuntimeError(f"{operation} failed with {result[0]}")
     return result[1] if len(result) > 1 else None
 
 
-def _export(handle, handle_type, drv):
+def _export(
+    handle: CUmemGenericAllocationHandle,
+    handle_type: CUmemAllocationHandleType,
+    drv: ModuleType,
+) -> bytes:
     # cuda-python 13.x exports POSIX handles as integers. The FABRIC ABI writes
     # an opaque 64-byte struct to the caller's buffer, so pass that buffer itself.
     out = drv.CUmemFabricHandle()
@@ -28,16 +58,50 @@ def _export(handle, handle_type, drv):
     return out.data
 
 
+def _exchange_fds(
+    sock: socket.socket, fd: int, addresses: list[bytes], rank: int, stack: ExitStack
+) -> list[int]:
+    """Send the allocation itself over a Unix socket. FD numbers are process-local."""
+    handles = [-1] * len(addresses)
+    handles[rank] = fd
+    for step in range(1, len(addresses)):
+        peer = (rank + step) % len(addresses)
+        sock.sendmsg(
+            [b"x"],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [fd]))],
+            0,
+            addresses[peer],
+        )
+        _, received, _, sender = socket.recv_fds(sock, 1, 1)
+        for item in received:
+            stack.callback(os.close, item)
+        if (
+            len(received) != 1
+            or sender not in addresses
+            or handles[addresses.index(sender)] != -1
+        ):
+            raise RuntimeError("invalid peer allocation descriptor")
+        handles[addresses.index(sender)] = received[0]
+    return handles
+
+
 class PeerSlots:
-    """Own one physical BF16 slot buffer per rank on a shared CUDA IMEX channel.
+    """Own one physical BF16 slot buffer per NVLink peer.
 
     `tensor[peer * stride + slot]` aliases `owner[slot]` on that peer. Each
     process maps the same allocations in group-rank order at a local contiguous
-    virtual address. NCCL exchanges only the fabric handles during setup.
+    virtual address. NCCL exchanges fabric handles or local Unix socket
+    addresses during setup. Local-only hosts exchange allocation FDs directly.
     All ranks must call close after their final use, before destroying the group.
     """
 
-    def __init__(self, group, device, slots, width):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        device: torch.device | str | int,
+        slots: int,
+        width: int,
+    ) -> None:
         from cuda.bindings import driver as drv
 
         if group is None or min(slots, width) < 1:
@@ -59,7 +123,19 @@ class PeerSlots:
         prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
         prop.location.id = self.device.index
         fabric = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-        prop.requestedHandleTypes = fabric
+        supports_fabric = _checked(
+            "cuDeviceGetAttribute(FABRIC)",
+            drv.cuDeviceGetAttribute(
+                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
+                self.device.index,
+            ),
+        )
+        kind = (
+            fabric
+            if supports_fabric
+            else drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        )
+        prop.requestedHandleTypes = kind
         granularity = _checked(
             "cuMemGetAllocationGranularity(FABRIC)",
             drv.cuMemGetAllocationGranularity(
@@ -79,17 +155,31 @@ class PeerSlots:
         self._mapped = 0
         self.tensor = self.owner = None
         rank = dist.get_rank(group)
+        stack = ExitStack()
         try:
             # Keep every member in the setup collectives even if a single rank
             # lacks fabric support or runs out of memory. Handle bytes stay in-group.
             err = None
             try:
                 local = _checked(
-                    "cuMemCreate(FABRIC)", drv.cuMemCreate(self.span, prop, 0)
+                    f"cuMemCreate({kind})", drv.cuMemCreate(self.span, prop, 0)
                 )
                 self.handles.append(local)
-                raw = _export(local, fabric, drv)
-            except RuntimeError as exc:
+                if supports_fabric:
+                    raw = _export(local, fabric, drv)
+                else:
+                    fd = _checked(
+                        "export CUDA FD",
+                        drv.cuMemExportToShareableHandle(local, kind, 0),
+                    )
+                    stack.callback(os.close, fd)
+                    sock = stack.enter_context(
+                        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    )
+                    sock.settimeout(15)
+                    raw = b"\x00loom-" + os.urandom(16)
+                    sock.bind(raw)
+            except (RuntimeError, OSError) as exc:
                 err = exc
             self._check_group(err)
             send = torch.tensor(list(raw), device=self.device, dtype=torch.uint8)
@@ -102,14 +192,21 @@ class PeerSlots:
                         drv.cuMemAddressReserve(self.size, 0, 0, 0),
                     )
                 )
-                for peer, data in enumerate(recv.cpu().view(world, -1).tolist()):
+                names = [bytes(row) for row in recv.cpu().view(world, -1).tolist()]
+                if not supports_fabric:
+                    fds = _exchange_fds(sock, fd, names, rank, stack)
+                for peer, data in enumerate(names):
                     handle = local
                     if peer != rank:
-                        shared = drv.CUmemFabricHandle()
-                        shared.data = bytes(data)
+                        if supports_fabric:
+                            shared = drv.CUmemFabricHandle()
+                            shared.data = data
+                            token = shared.getPtr()
+                        else:
+                            token = fds[peer]
                         handle = _checked(
                             f"cuMemImportFromShareableHandle(peer={peer})",
-                            drv.cuMemImportFromShareableHandle(shared.getPtr(), fabric),
+                            drv.cuMemImportFromShareableHandle(token, kind),
                         )
                         self.handles.append(handle)
                     _checked(
@@ -133,24 +230,26 @@ class PeerSlots:
                     0, device=self.device, dtype=torch.bfloat16
                 ).set_(storage, 0, (world * self.stride, width), (width, 1))
                 self.owner = self.tensor.narrow(0, rank * self.stride, self.stride)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 err = exc
             self._check_group(err)
         except BaseException:
             self._unmap()
             raise
+        finally:
+            stack.close()
 
-    def _check_group(self, error):
+    def _check_group(self, error: RuntimeError | None) -> None:
         failed = torch.tensor(int(error is not None), device=self.device)
         dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=self.group)
         if failed.item():
             if error is not None:
                 raise error
             raise RuntimeError(
-                "a peer failed to create or map its CUDA FABRIC slot allocation"
+                "a peer failed to create or map its CUDA peer allocation"
             )
 
-    def _unmap(self):
+    def _unmap(self) -> None:
         from cuda.bindings import driver as drv
 
         self.owner = self.tensor = None
@@ -166,7 +265,7 @@ class PeerSlots:
             _checked("cuMemAddressFree", drv.cuMemAddressFree(self.address, self.size))
             self.address = 0
 
-    def close(self):
+    def close(self) -> None:
         if self.address:
             torch.cuda.synchronize(self.device)
             dist.barrier(group=self.group)

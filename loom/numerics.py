@@ -65,7 +65,7 @@ class ParameterNumerics:
     gradient_reduce_scatter: DType | None = None
     gradient_all_reduce: DType | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
             if value is None and field.name not in ("storage", "forward", "backward"):

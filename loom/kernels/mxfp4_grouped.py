@@ -3,12 +3,19 @@
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
 
 
 @triton.jit
 def _weight_tile(
-    blocks, scales, expert, output_idx, input_idx, OUT: tl.constexpr, IN: tl.constexpr
-):
+    blocks: tl.tensor,
+    scales: tl.tensor,
+    expert: tl.tensor,
+    output_idx: tl.tensor,
+    input_idx: tl.tensor,
+    OUT: tl.constexpr,
+    IN: tl.constexpr,
+) -> tl.tensor:
     # Checkpoint layout is [E, OUT, IN//32, 16]. Even input columns use the low nibble.
     row = expert.to(tl.int64) * OUT + output_idx
     valid = (output_idx[:, None] < OUT) & (input_idx[None, :] < IN)
@@ -34,13 +41,13 @@ def _weight_tile(
 
 @triton.jit
 def _project(
-    X,
-    BLOCKS,
-    SCALES,
-    BIAS,
-    ENDS,
-    TILE_ENDS,
-    Y,
+    X: tl.tensor,
+    BLOCKS: tl.tensor,
+    SCALES: tl.tensor,
+    BIAS: tl.tensor,
+    ENDS: tl.tensor,
+    TILE_ENDS: tl.tensor,
+    Y: tl.tensor,
     IN: tl.constexpr,
     OUT: tl.constexpr,
     EXPERTS: tl.constexpr,
@@ -49,7 +56,7 @@ def _project(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-):
+) -> None:
     tile = tl.program_id(0)
     experts = tl.arange(0, EXPERT_TILE)
     ends = tl.load(TILE_ENDS + experts, experts < EXPERTS, other=2147483647)
@@ -88,7 +95,15 @@ def _project(
     )
 
 
-def _launch(x, ends, counts, blocks, scales, bias, transpose):
+def _launch(
+    x: Tensor,
+    ends: Tensor,
+    counts: Tensor,
+    blocks: Tensor,
+    scales: Tensor,
+    bias: Tensor | None,
+    transpose: bool,
+) -> Tensor:
     experts, out_features, groups, _ = blocks.shape
     in_features = groups * 32
     width = in_features if transpose else out_features
@@ -127,20 +142,31 @@ def _launch(x, ends, counts, blocks, scales, bias, transpose):
 
 class _FrozenProjection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, ends, blocks, scales, bias):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        x: Tensor,
+        ends: Tensor,
+        blocks: Tensor,
+        scales: Tensor,
+        bias: Tensor | None,
+    ) -> Tensor:
         counts = ends - torch.nn.functional.pad(ends[:-1], (1, 0))
         ctx.save_for_backward(ends, counts, blocks, scales)
         return _launch(x, ends, counts, blocks, scales, bias, False)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, None, None, None, None]:
         ends, counts, blocks, scales = ctx.saved_tensors
         # The transposed kernel reads the same packed bytes and skips bias.
         dx = _launch(grad, ends, counts, blocks, scales, None, True)
         return dx, None, None, None, None
 
 
-def grouped_projection(rows, ends, blocks, scales, bias):
+def grouped_projection(
+    rows: Tensor, ends: Tensor, blocks: Tensor, scales: Tensor, bias: Tensor | None
+) -> Tensor:
     """Project expert-sorted rows using cumulative row ends (empty experts may repeat)."""
     if (
         rows.ndim != 2

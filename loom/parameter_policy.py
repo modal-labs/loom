@@ -1,5 +1,7 @@
 """Resolve per-weight numerical formats against a constructed model."""
 
+from __future__ import annotations
+
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,7 +13,8 @@ from torch.nn.parallel import DistributedDataParallel
 
 from .layers import Linear, LoRALinear
 from .layers.expert_lora import ExpertLoRA
-from .layers.mxfp4 import PackedExperts
+from .layers.linear import _LinearFactors
+from .models.gpt_oss.packed import PackedExperts
 from .numerics import DType, ParameterNumerics
 from .parallelism import Parallelism
 
@@ -20,12 +23,17 @@ from .parallelism import Parallelism
 class _Weight:
     tensor: torch.Tensor
     policy: ParameterNumerics
-    layer: Linear | LoRALinear | ExpertLoRA | None = None
+    layer: Linear | LoRALinear | _LinearFactors | ExpertLoRA | None = None
     operand: str | None = None
 
 
-def _model_weights(model, dp):
+def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Weight]:
     operands = {}
+    sharded = (
+        set(model.expert_sharded_parameters())
+        if hasattr(model, "expert_sharded_parameters")
+        else set()
+    )
     declared = getattr(model, "weight_operand_dtypes", {})
     weights = {}
     for path, module in model.named_modules(remove_duplicate=False):
@@ -34,25 +42,33 @@ def _model_weights(model, dp):
             name = f"{prefix}weight"
             operands[name] = (name, module, "weight", module.weight.dtype)
         if isinstance(module, LoRALinear):
-            for factor in ("lora_A", "lora_B"):
-                name = f"{prefix}{factor}.weight"
-                operands[name] = (name, module, factor, module.weight.dtype)
+            for slot in range(module.num_adapters):
+                factors = module.adapter_for_slot(slot)
+                group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
+                for factor in ("lora_A", "lora_B"):
+                    name = f"{prefix}{group}{factor}.weight"
+                    operands[name] = (name, factors, factor, module.weight.dtype)
         expert = getattr(module, "expert_lora", None)
         if isinstance(expert, ExpertLoRA):
-            for factor in ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B"):
-                projection, letter = factor.split("_")
-                name = f"{prefix}{projection}_proj.lora_{letter}.weight"
-                operands[f"{prefix}expert_lora.{factor}"] = (
-                    name,
-                    expert,
-                    factor,
-                    module.down_proj_bias.dtype,
-                )
+            for slot in range(expert.num_adapters):
+                factors = expert.adapter_for_slot(slot)
+                group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
+                for factor in ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B"):
+                    projection, letter = factor.split("_")
+                    name = f"{prefix}{group}{projection}_proj.lora_{letter}.weight"
+                    operands[f"{prefix}expert_lora.{group}{factor}"] = (
+                        name,
+                        factors,
+                        factor,
+                        module.down_proj_bias.dtype,
+                    )
         if isinstance(module, PackedExperts):
             policy = ParameterNumerics(
                 storage=DType.MXFP4,
-                forward=DType.BF16,
-                backward=DType.BF16,
+                forward=module.forward_dtype,
+                backward=DType.BF16
+                if module.forward_dtype == DType.BF16
+                else DType.MXFP8,
                 master=None,
                 gradient=None,
             )
@@ -73,6 +89,7 @@ def _model_weights(model, dp):
         storage = DType.from_torch(param.dtype)
         compute = DType.from_torch(dtype)
         gradient = storage if param.requires_grad else None
+        replicas = parallelism.world_size // (parallelism.ep if param in sharded else 1)
         weights[name] = _Weight(
             param,
             ParameterNumerics(
@@ -81,7 +98,7 @@ def _model_weights(model, dp):
                 backward=compute,
                 master=DType.FP32 if gradient == DType.FP32 else None,
                 gradient=gradient,
-                gradient_all_reduce=gradient if dp > 1 else None,
+                gradient_all_reduce=gradient if replicas > 1 else None,
             ),
             layer,
             operand,
@@ -94,7 +111,9 @@ def _model_weights(model, dp):
     return weights
 
 
-def _merged(policy, rule):
+def _merged(
+    policy: ParameterNumerics, rule: ParameterNumerics | Mapping[str, str | None]
+) -> ParameterNumerics:
     if isinstance(rule, ParameterNumerics):
         return rule
     if not isinstance(rule, Mapping):
@@ -108,7 +127,10 @@ def _merged(policy, rule):
 
 
 def configure_parameter_numerics(
-    model: nn.Module, overrides=None, *, parallelism: Parallelism | None = None
+    model: nn.Module,
+    overrides: Mapping[str, ParameterNumerics | Mapping[str, str | None]] | None = None,
+    *,
+    parallelism: Parallelism | None = None,
 ) -> dict[str, ParameterNumerics]:
     """Inspect effective per-weight policies and apply supported operand overrides.
 
@@ -127,7 +149,7 @@ def configure_parameter_numerics(
         model = model.module
     parallelism = parallelism or Parallelism()
     parallelism.validate_runtime()
-    weights = _model_weights(model, parallelism.dp)
+    weights = _model_weights(model, parallelism)
     result = {name: weight.policy for name, weight in weights.items()}
     if overrides is None:
         return result

@@ -2,7 +2,6 @@
 
 import math
 
-
 _A100 = (
     312,
     "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf",

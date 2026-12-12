@@ -1,16 +1,18 @@
 """PEFT linear adapters and native GPT-OSS snapshots with shared expert factors."""
 
+from __future__ import annotations
+
 import errno
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel
 
 from .layers import LoRALinear
-
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
 _EXPERT_FILES = ("loom_adapter_config.json", "loom_adapter.safetensors")
@@ -22,7 +24,35 @@ _EXPERT_AXES = {
 }
 
 
-def _adapter(model, base_model_name_or_path, revision):
+def _slot_weights(
+    layers: dict[str, LoRALinear], experts: dict[str, nn.Module], slot: int
+) -> dict[str, Tensor]:
+    weights = {
+        f"{path}.{key}.weight": getattr(layer.adapter_for_slot(slot), key).weight
+        for path, layer in layers.items()
+        if layer.adapter_for_slot(slot).lora_A.out_features
+        for key in ("lora_A", "lora_B")
+    }
+    for path, layer in experts.items():
+        bank = path.removesuffix(".expert_lora")
+        factors = layer.adapter_for_slot(slot)
+        if not factors.rank:
+            continue
+        for projection, axes in _EXPERT_AXES.items():
+            for factor in axes:
+                attr = (
+                    f"{projection.removesuffix('_proj')}_{factor.removeprefix('lora_')}"
+                )
+                weights[f"{bank}.{projection}.{factor}.weight"] = getattr(factors, attr)
+    return weights
+
+
+def _adapter(
+    model: nn.Module,
+    base_model_name_or_path: str | None,
+    revision: str | None,
+    slot: int,
+) -> tuple[dict[str, Any], dict[str, Tensor], tuple[str, str]]:
     if isinstance(model, DistributedDataParallel):
         model = model.module
     known_base = getattr(model, "base_model_name_or_path", None)
@@ -42,15 +72,59 @@ def _adapter(model, base_model_name_or_path, revision):
         )
 
     layers = {name: m for name, m in model.named_modules() if isinstance(m, LoRALinear)}
-    if not layers:
+    experts = {
+        name: module
+        for name, module in model.named_modules()
+        if name.endswith(".expert_lora")
+    }
+    if not (layers or experts):
         raise ValueError("Model has no Loom LoRA layers")
-    dimensions = {(m.lora_A.out_features, m.lora_alpha) for m in layers.values()}
+    bank_sizes = {m.num_adapters for m in (*layers.values(), *experts.values())}
+    if len(bank_sizes) != 1:
+        raise ValueError("adapter bank sizes differ across layers")
+    num_adapters = bank_sizes.pop()
+    if type(slot) is not int or not 0 <= slot < num_adapters:
+        raise ValueError(f"adapter_slot must be in [0, {num_adapters})")
+    active_dense = {
+        path: layer.adapter_for_slot(slot)
+        for path, layer in layers.items()
+        if layer.adapter_for_slot(slot).lora_A.out_features
+    }
+    active_experts = {
+        path: layer.adapter_for_slot(slot)
+        for path, layer in experts.items()
+        if layer.adapter_for_slot(slot).rank
+    }
+    dimensions = {
+        (module.lora_A.out_features, module.lora_alpha)
+        for module in active_dense.values()
+    } | {(module.rank, module.lora_alpha) for module in active_experts.values()}
     if len(dimensions) != 1:
-        raise ValueError("Expected one shared rank and alpha for all LoRA layers")
+        raise ValueError(
+            "Expected one shared rank and alpha for all active layers in the slot"
+        )
     rank, alpha = dimensions.pop()
     if alpha != rank:
         raise ValueError("Loom's unscaled LoRA layers require lora_alpha equal to rank")
-    targets = sorted({path.rsplit(".", 1)[-1] for path in layers})
+
+    # PEFT suffixes must identify exactly the selected modules. A numeric leaf
+    # such as Sequential's '0' also matches decoder blocks and expert containers.
+    inactive_names = {
+        path.rsplit(".", 1)[-1]
+        for path, _ in model.named_modules()
+        if path not in active_dense
+        and not {"extra_adapters", "expert_lora", "lora_A", "lora_B"}.intersection(
+            path.split(".")
+        )
+    }
+    targets = sorted(
+        {
+            path
+            if path.rsplit(".", 1)[-1] in inactive_names
+            else path.rsplit(".", 1)[-1]
+            for path in active_dense
+        }
+    )
     config = {
         "base_model_name_or_path": base,
         "revision": known_revision or revision,
@@ -58,22 +132,13 @@ def _adapter(model, base_model_name_or_path, revision):
         "lora_alpha": alpha,
         "target_modules": targets,
     }
-    weights = {
-        f"{path}.{key}.weight": getattr(layer, key).weight
-        for path, layer in layers.items()
-        for key in ("lora_A", "lora_B")
-    }
-    experts = {
-        name: module
-        for name, module in model.named_modules()
-        if name.endswith(".expert_lora")
-    }
-    if getattr(model, "lora_scope", None) == "all" or experts:
+    weights = _slot_weights(layers, experts, slot)
+    if getattr(model, "lora_scope", None) == "all" or active_experts:
         expected = {
             f"model.layers.{i}.mlp.experts.expert_lora"
             for i in range(len(model.model.layers))
         }
-        if experts.keys() != expected:
+        if active_experts.keys() != expected:
             raise ValueError(
                 "Broad GPT-OSS snapshots require expert adapters in every layer"
             )
@@ -82,20 +147,20 @@ def _adapter(model, base_model_name_or_path, revision):
             for i in range(len(model.model.layers))
             for target in ("q_proj", "k_proj", "v_proj", "o_proj")
         }
-        if layers.keys() != expected_attention:
+        if (
+            getattr(model, "lora_scope", None) == "all"
+            and active_dense.keys() != expected_attention
+        ):
             raise ValueError(
                 "Broad GPT-OSS snapshots require Q/K/V/O attention adapters"
             )
-        for path, layer in experts.items():
-            if layer.rank != rank or layer.lora_alpha != alpha:
-                raise ValueError(f"Incompatible expert adapter rank or alpha at {path}")
-            bank = path.removesuffix(".expert_lora")
-            for projection, axes in _EXPERT_AXES.items():
-                for factor in axes:
-                    key = f"{bank}.{projection}.{factor}.weight"
-                    attr = f"{projection.removesuffix('_proj')}_{factor.removeprefix('lora_')}"
-                    weights[key] = getattr(layer, attr)
         exported = {id(param) for param in weights.values()}
+        for other in range(num_adapters):
+            if other != slot:
+                exported.update(
+                    id(param)
+                    for param in _slot_weights(layers, experts, other).values()
+                )
         if any(
             param.requires_grad and id(param) not in exported
             for param in model.parameters()
@@ -125,7 +190,7 @@ def _adapter(model, base_model_name_or_path, revision):
     return config, weights, files
 
 
-def _check_config(actual, expected):
+def _check_config(actual: dict[str, Any], expected: dict[str, Any]) -> None:
     # Ordinary PEFT may reorder target_modules and omit fields with default values.
     actual = dict(actual)
     for key, value in expected.items():
@@ -171,8 +236,9 @@ def save_adapter(
     *,
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
+    adapter_slot: int = 0,
 ) -> None:
-    """Save an unmerged adapter, using the native Loom format for GPT-OSS expert factors.
+    """Save one unmerged adapter slot, using the native format for GPT-OSS expert factors.
 
     Use a new/empty directory or an existing matching snapshot. The caller supplies
     the base identity for custom models. Pretrained presets provide their own.
@@ -180,7 +246,7 @@ def save_adapter(
     from safetensors.torch import save_file
 
     config, params, (config_name, weights_name) = _adapter(
-        model, base_model_name_or_path, revision
+        model, base_model_name_or_path, revision, adapter_slot
     )
     directory = Path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -207,12 +273,13 @@ def load_adapter(
     *,
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
+    adapter_slot: int = 0,
 ) -> None:
-    """Restore adapter parameters in place after validating identity, settings, keys and shapes."""
+    """Restore one adapter slot in place after validating the snapshot and base identity."""
     from safetensors.torch import load_file
 
     config, params, (config_name, weights_name) = _adapter(
-        model, base_model_name_or_path, revision
+        model, base_model_name_or_path, revision, adapter_slot
     )
     directory = Path(directory)
     if not (directory / config_name).is_file() and any(

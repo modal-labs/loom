@@ -5,25 +5,37 @@ direction. Preparing a plan compiles for the selected NVLink group. The operator
 also launches the library's scheduler, staging, barriers and output epilogues.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from math import gcd
+from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
 
 from loom.layers.moe_config import MoEActivation
+
+if TYPE_CHECKING:
+    from cudnn.moe_ep._cutemok.functional import CuteMoKWorkspace
+    from cudnn.moe_ep.cutemok import CuteMoKConfig, CuteMoKPlan
+
+    from .inkling_quant import InklingPackedWeight
 
 
 @dataclass
 class PersistentPlan:
-    plan: object
-    config: object
-    local_allocations: tuple
+    plan: CuteMoKPlan
+    config: CuteMoKConfig
+    local_allocations: tuple[Tensor, ...]
     softcaps: tuple[float, float] | None
-    group: object
+    group: dist.ProcessGroup
     activation: MoEActivation
 
 
-def _normalize_local_addresses(workspace):
+def _normalize_local_addresses(workspace: CuteMoKWorkspace) -> tuple[Tensor, ...]:
     # NCCL registers symmetric windows using a different local virtual address
     # from the allocating Torch tensor. CuTe MoK checks each local tensor
     # against its peer table. Use NCCL's view of the same physical allocation,
@@ -55,17 +67,17 @@ def _normalize_local_addresses(workspace):
 
 
 def prepare(
-    group,
-    device,
+    group: dist.ProcessGroup,
+    device: torch.device | str | int,
     *,
-    max_tokens_per_rank,
-    num_local_experts,
-    topk,
-    hidden,
-    intermediate,
-    activation=MoEActivation.SWIGLU,
-    precision="bf16",
-):
+    max_tokens_per_rank: int,
+    num_local_experts: int,
+    topk: int,
+    hidden: int,
+    intermediate: int,
+    activation: str | MoEActivation = MoEActivation.SWIGLU,
+    precision: str = "bf16",
+) -> PersistentPlan:
     """Collectively prepare once per shape, before timing or graph capture.
 
     Pass an initialized NCCL process group (including for EP1). Both standard
@@ -115,7 +127,16 @@ def prepare(
 
 class _Persistent(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, ids, scores, gate, up, down, plan):
+    def forward(
+        ctx: FunctionCtx,
+        x: Tensor,
+        ids: Tensor,
+        scores: Tensor,
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        plan: PersistentPlan,
+    ) -> Tensor:
         from cudnn.moe_ep.cutemok import cutemok_forward, cutemok_quantize_weights
 
         weights = (gate, up, down)
@@ -146,7 +167,9 @@ class _Persistent(torch.autograd.Function):
         return result["output"]
 
     @staticmethod
-    def backward(ctx, dy):
+    def backward(
+        ctx: FunctionCtx, dy: Tensor
+    ) -> tuple[Tensor, None, Tensor, Tensor, Tensor, Tensor, None]:
         from cudnn.moe_ep.cutemok import cutemok_backward
 
         x, scores, *saved = ctx.saved_tensors
@@ -180,7 +203,16 @@ class _Persistent(torch.autograd.Function):
         )
 
 
-def persistent_moe(x, ids, scores, gate_up, down, *, plan, lora=None):
+def persistent_moe(
+    x: Tensor,
+    ids: Tensor,
+    scores: Tensor,
+    gate_up: Tensor | InklingPackedWeight,
+    down: Tensor | InklingPackedWeight,
+    *,
+    plan: PersistentPlan,
+    lora: tuple[Tensor, ...] | None = None,
+) -> Tensor:
     """Apply top-k routed experts and return combined BF16 rows on each source.
 
     Input shapes are [T,H], [T,k], [T,k], [E,2I,H] interleaved, [E,H,I].

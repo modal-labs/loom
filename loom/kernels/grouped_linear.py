@@ -1,12 +1,13 @@
 """Expert-sorted linear projections and their weight and input gradients."""
 
 import torch
+from torch import Tensor
 from torch.nn import functional as F
 
 from ..tracing import adapter_range
 
 
-def split_mm(rows, bank, *, offs):
+def split_mm(rows: Tensor, bank: Tensor, *, offs: Tensor) -> Tensor:
     """Reference grouped multiplication, including zero-row experts."""
     parts = rows.tensor_split(offs[:-1].tolist())
     return torch.cat([part @ matrix for part, matrix in zip(parts, bank, strict=True)])
@@ -14,12 +15,19 @@ def split_mm(rows, bank, *, offs):
 
 class _GroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weights, ends):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        x: Tensor,
+        weights: Tensor,
+        ends: Tensor,
+    ) -> Tensor:
         ctx.save_for_backward(x, weights, ends)
         return F.grouped_mm(x, weights.transpose(1, 2), offs=ends)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, None]:
         # A sliced/interleaved caller can supply a non-GEMM-compatible stride.
         x, weights, ends = ctx.saved_tensors
         grad = grad.contiguous()
@@ -33,7 +41,9 @@ class _GroupedLinear(torch.autograd.Function):
         return dx, dw, None
 
 
-def grouped_linear(x, weights, ends):
+def grouped_linear(
+    x: Tensor, weights: Tensor, ends: Tensor, *, use_cute: bool = False
+) -> Tensor:
     """Apply [expert, out, in] to sorted rows; never gather a matrix per row."""
     w = weights.to(x.dtype)
     if (
@@ -50,5 +60,11 @@ def grouped_linear(x, weights, ends):
             w = F.pad(w, (0, pad_in, 0, pad_out))
         if pad_in:
             x = F.pad(x, (0, pad_in))
+        if use_cute and torch.cuda.get_device_capability(x.device)[0] == 10:
+            from .cute_moe import _FactorProjection
+
+            return _FactorProjection.apply(
+                x.contiguous(), w.contiguous(), F.pad(ends, (1, 0))
+            )[:, :outputs]
         return _GroupedLinear.apply(x.contiguous(), w.contiguous(), ends)[:, :outputs]
     return split_mm(x, w.transpose(1, 2), offs=ends)

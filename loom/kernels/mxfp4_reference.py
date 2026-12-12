@@ -1,14 +1,14 @@
 """Reference MXFP4 decode, grouped projection and input gradient."""
 
 import torch
+from torch import Tensor
 from torch.nn import functional as F
-
 
 # Low nibble is the first coefficient in each byte. Each scale covers 32 coefficients.
 _FP4_VALUES = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
 
 
-def decode_weight(blocks, scales):
+def decode_weight(blocks: Tensor, scales: Tensor) -> Tensor:
     """Return one temporary BF16 projection bank in [experts, out, in] order."""
     experts, outputs, groups, packed = blocks.shape
     if packed != 16 or scales.shape != blocks.shape[:-1]:
@@ -31,7 +31,7 @@ def decode_weight(blocks, scales):
     )
 
 
-def _grouped_mm(rows, weights, offsets):
+def _grouped_mm(rows: Tensor, weights: Tensor, offsets: Tensor) -> Tensor:
     if rows.is_cuda:
         if not hasattr(F, "grouped_mm"):
             raise RuntimeError(
@@ -46,12 +46,20 @@ def _grouped_mm(rows, weights, offsets):
 
 class _PackedProjection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, rows, offsets, blocks, scales):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        rows: Tensor,
+        offsets: Tensor,
+        blocks: Tensor,
+        scales: Tensor,
+    ) -> Tensor:
         ctx.save_for_backward(offsets, blocks, scales)
         return _grouped_mm(rows, decode_weight(blocks, scales).transpose(1, 2), offsets)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, None, None, None]:
         offsets, blocks, scales = ctx.saved_tensors
         # Save only the packed bank. Decode it again for the transposed input adjoint.
         return (
@@ -62,6 +70,8 @@ class _PackedProjection(torch.autograd.Function):
         )
 
 
-def reference_projection(rows, offsets, blocks, scales):
+def reference_projection(
+    rows: Tensor, offsets: Tensor, blocks: Tensor, scales: Tensor
+) -> Tensor:
     """Grouped BF16 forward and input adjoint with a transient decoded projection."""
     return _PackedProjection.apply(rows, offsets, blocks, scales)

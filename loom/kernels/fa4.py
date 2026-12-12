@@ -1,22 +1,35 @@
-"""Sink-aware FlashAttention-4 for the independent rows of GPT-OSS training."""
+"""Sink-aware FlashAttention-4 for dense and packed causal attention."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from itertools import accumulate
+from typing import TYPE_CHECKING
+
+import torch
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
+
+if TYPE_CHECKING:
+    from flash_attn.cute.config import BwdConfig
+
+    from ..engine import PackedDocuments
 
 
 def fa4_attention_forward(
-    module,
-    query,
-    key,
-    value,
-    attention_mask,
+    module: torch.nn.Module,
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    attention_mask: Tensor | None,
     *,
-    scaling,
-    s_aux,
-    sliding_window=None,
-    dropout=0.0,
-    loom_packed_documents=None,
-    **kwargs,
-):
-    from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
-
+    scaling: float,
+    s_aux: Tensor | None,
+    sliding_window: int | None = None,
+    dropout: float = 0.0,
+    loom_packed_documents: PackedDocuments | None = None,
+    **kwargs: object,
+) -> tuple[Tensor, None]:
     if attention_mask is not None or dropout:
         raise ValueError(
             "Loom FA4 requires independent causal rows with zero attention dropout"
@@ -25,35 +38,169 @@ def fa4_attention_forward(
         raise ValueError(
             "Loom FA4 expects equally long, causal training queries and keys"
         )
-    # FA4 counts the number of previous positions (the current token is additional).
-    window = (sliding_window - 1, 0) if sliding_window is not None else (None, None)
     q, k, v = (t.transpose(1, 2) for t in (query, key, value))
-    options = dict(
-        softmax_scale=scaling, causal=True, window_size=window, learnable_sink=s_aux
+    return fa4_attention(
+        q, k, v, scaling, sliding_window, s_aux, loom_packed_documents
+    ), None
+
+
+@lru_cache(maxsize=128)
+def _offsets(lengths: tuple[int, ...], device: torch.device) -> Tensor:
+    return torch.tensor(
+        tuple(accumulate(lengths, initial=0)), dtype=torch.int32, device=device
     )
-    if (
-        loom_packed_documents is None
-        or len(loom_packed_documents.physical_lengths) == 1
-    ):
-        out, _ = flash_attn_func(q, k, v, **options)
-    else:
-        offsets = loom_packed_documents.cu_seqlens
-        longest = max(loom_packed_documents.physical_lengths)
-        out, _ = flash_attn_varlen_func(
-            q.squeeze(0),
-            k.squeeze(0),
-            v.squeeze(0),
-            cu_seqlens_q=offsets,
-            cu_seqlens_k=offsets,
-            max_seqlen_q=longest,
-            max_seqlen_k=longest,
+
+
+def _grouped_backward_config(
+    q: Tensor, k: Tensor, v: Tensor, sequences: int, local: bool, deterministic: bool
+) -> BwdConfig | None:
+    """Prefer one KV gradient writer per tile when there is enough parallelism."""
+    from flash_attn.cute.config import BwdHeuristicInputs, select_bwd_config
+
+    # The pinned FA4 accepts even a 128-head pack, but it failed a B300
+    # repeatability check. Leave groups beyond the measured range to FA4.
+    group = q.size(-2) // k.size(-2)
+    if not deterministic or group > 16:
+        return None
+    # Ordered dQ reductions form one chain per sequence and packed head.
+    # Let FA4 choose a smaller pack if full groups would leave SMs idle.
+    gpu = torch.cuda.get_device_properties(q.device)
+    if sequences * k.size(-2) < gpu.multi_processor_count:
+        return None
+    config = select_bwd_config(
+        BwdHeuristicInputs(
+            device_arch=gpu.major * 10 + gpu.minor,
+            head_dim=q.size(-1),
+            head_dim_v=v.size(-1),
+            num_heads=q.size(-2),
+            num_heads_kv=k.size(-2),
+            dtype=str(q.dtype),
+            causal=not local,
+            local=local,
+            deterministic=deterministic,
+            has_cu_seqlens=True,
+            requested_pack_gqa=group,
+        )
+    )
+    # FA4 checks the architecture and whether the group divides the tile.
+    return config if config.pack_factor == group else None
+
+
+class _GroupedQueryAttention(torch.autograd.Function):
+    """Use the saved softmax statistics for backward, including any frozen sink."""
+
+    @staticmethod
+    def forward(
+        ctx: FunctionCtx,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        sinks: Tensor | None,
+        q_cu: Tensor,
+        k_cu: Tensor,
+        window: tuple[int | None, int | None],
+        options: dict[str, float | int | bool],
+    ) -> Tensor:
+        from flash_attn.cute import flash_attn_varlen_func
+
+        out, lse = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=q_cu,
+            cu_seqlens_k=k_cu,
+            learnable_sink=sinks,
+            window_size=window,
+            return_lse=True,
             **options,
         )
-        out = out.unsqueeze(0)
-    return out, None
+        ctx.save_for_backward(q, k, v, out, lse, q_cu, k_cu)
+        ctx.window, ctx.options = window, options
+        return out
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, dout: Tensor) -> tuple[Tensor | None, ...]:
+        from flash_attn.cute.interface import _flash_attn_bwd
+
+        # O and LSE already include the sink. FA4 only needs the sink itself
+        # to compute dSink, and requesting dSink disables GQA packing.
+        q, k, v, out, lse, q_cu, k_cu = ctx.saved_tensors
+        left, right = ctx.window
+        config = _grouped_backward_config(
+            q, k, v, q_cu.numel() - 1, left is not None, ctx.options["deterministic"]
+        )
+        dq, dk, dv = _flash_attn_bwd(
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse,
+            cu_seqlens_q=q_cu,
+            cu_seqlens_k=k_cu,
+            window_size_left=left,
+            window_size_right=right,
+            config=config,
+            **ctx.options,
+        )
+        return dq, dk, dv, None, None, None, None, None
 
 
-def register_fa4():
+def fa4_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    scaling: float,
+    sliding_window: int | None,
+    sinks: Tensor | None,
+    packed: PackedDocuments | None,
+    *,
+    query_key_lengths: tuple[tuple[int, int], ...] | None = None,
+) -> Tensor:
+    """Run the native BF16/FP16 kernel on [batch, sequence, heads, dim]."""
+    from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+
+    # FA4 counts previous positions; Loom's window includes the current token.
+    window = (sliding_window - 1, 0) if sliding_window is not None else (None, None)
+    options = dict(
+        softmax_scale=scaling,
+        causal=True,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+    )
+    if query_key_lengths is not None and len(query_key_lengths) > 1:
+        q_lengths, k_lengths = zip(*query_key_lengths, strict=True)
+        q_cu, k_cu = _offsets(q_lengths, q.device), _offsets(k_lengths, q.device)
+        max_q, max_k = max(q_lengths), max(k_lengths)
+    elif packed is not None and len(packed.physical_lengths) > 1:
+        q_cu = k_cu = packed.cu_seqlens
+        max_q = max_k = max(packed.physical_lengths)
+    else:
+        return flash_attn_func(
+            q, k, v, window_size=window, learnable_sink=sinks, **options
+        )[0]
+    options.update(max_seqlen_q=max_q, max_seqlen_k=max_k)
+    if (
+        torch.is_grad_enabled()
+        and q.size(-2) > k.size(-2)
+        and (sinks is None or not sinks.requires_grad)
+    ):
+        return _GroupedQueryAttention.apply(
+            q[0], k[0], v[0], sinks, q_cu, k_cu, window, options
+        ).unsqueeze(0)
+    out, _ = flash_attn_varlen_func(
+        q[0],
+        k[0],
+        v[0],
+        cu_seqlens_q=q_cu,
+        cu_seqlens_k=k_cu,
+        window_size=window,
+        learnable_sink=sinks,
+        **options,
+    )
+    return out.unsqueeze(0)
+
+
+def register_fa4() -> str:
     try:
         from flash_attn.cute import flash_attn_func  # noqa: F401
     except ImportError as error:

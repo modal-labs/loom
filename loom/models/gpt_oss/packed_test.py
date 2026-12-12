@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+import torch
+
+from loom.kernels.mxfp4_reference import decode_weight
+from loom.models.gpt_oss.checkpoint import load_packed_snapshot
+from loom.models.gpt_oss.packed import PackedExperts
+
+if TYPE_CHECKING:
+    from transformers import GptOssConfig
+
+
+def tiny_config() -> GptOssConfig:
+    transformers = pytest.importorskip("transformers")
+    return transformers.GptOssConfig(
+        hidden_size=32,
+        intermediate_size=32,
+        head_dim=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_hidden_layers=2,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        vocab_size=64,
+        use_cache=False,
+    )
+
+
+def make_packed(config: GptOssConfig) -> PackedExperts:
+    bank = PackedExperts(config)
+    with torch.no_grad():
+        for n, v in bank.named_buffers():
+            if n.endswith("_blocks"):
+                v.random_(0, 256)
+            else:
+                v.random_(119, 125)
+        for p in bank.parameters():
+            p.normal_(std=0.03)
+    return bank
+
+
+def test_nibble_order_and_power_of_two_scales() -> None:
+    # Nibble IDs increase from zero to 15 twice in source coefficient order.
+    pairs = [low + ((low + 1) << 4) for low in range(0, 16, 2)] * 2
+    blocks = (
+        torch.tensor(pairs, dtype=torch.uint8)
+        .view(1, 1, 1, 16)
+        .expand(1, 2, 1, 16)
+        .contiguous()
+    )
+    scales = torch.tensor([[[126], [128]]], dtype=torch.uint8)
+    expect = torch.tensor(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6] * 2,
+        dtype=torch.bfloat16,
+    )
+    reference = torch.stack([expect * 0.5, expect * 2]).unsqueeze(0)
+    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        actual = decode_weight(blocks.to(device), scales.to(device)).cpu()
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
+    config = tiny_config()
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+
+    torch.manual_seed(13)
+    packed = make_packed(config)
+    dense = GptOssExperts(config).to(torch.bfloat16).requires_grad_(False)
+    for key in ["gate_up_proj", "down_proj"]:
+        value = decode_weight(
+            getattr(packed, key + "_blocks"), getattr(packed, key + "_scales")
+        )
+        getattr(dense, key).copy_(value.transpose(1, 2))
+        getattr(dense, key + "_bias").copy_(getattr(packed, key + "_bias"))
+    # Expert 2 receives zero assignments. Expert 0 occurs in every token.
+    indices = torch.tensor([[0, 1], [3, 0], [1, 0], [0, 1], [0, 3]])
+    weights = torch.softmax(torch.randn(5, 4, dtype=torch.bfloat16), dim=1)
+    hidden = torch.randn(1, 5, 32, dtype=torch.bfloat16)
+    projection = torch.randn_like(hidden)
+    results = []
+    for provider in [dense, packed]:
+        adapter = torch.eye(32, dtype=torch.float32).requires_grad_()
+        x = hidden.clone().requires_grad_()
+        w = weights.clone().requires_grad_()
+        result = provider(x @ adapter.to(x.dtype), indices, w)
+        (result * projection).sum().backward()
+        results.append((result, x.grad, w.grad, adapter.grad))
+    for a, b in zip(*results, strict=True):
+        torch.testing.assert_close(a, b, atol=0.003, rtol=0.02)
+    assert packed.logical_weight_elements == 4 * 3 * 32**2
+    assert set(dict(packed.named_buffers())) == {
+        "gate_up_proj_blocks",
+        "gate_up_proj_scales",
+        "down_proj_blocks",
+        "down_proj_scales",
+    }
+
+
+def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("accelerate")
+    transformers = pytest.importorskip("transformers")
+    safe = pytest.importorskip("safetensors.torch")
+    config = tiny_config()
+    model = transformers.AutoModelForCausalLM.from_config(
+        config, dtype=torch.bfloat16, attn_implementation="eager"
+    )
+    for layer in model.model.layers:
+        layer.mlp.experts = make_packed(config)
+    config.save_pretrained(tmp_path)
+    original = model.state_dict()
+    split = len(original) // 2
+    index = {}
+    for i, group in enumerate((list(original)[:split], list(original)[split:])):
+        name = f"weights-{i}.safetensors"
+        safe.save_file({k: original[k] for k in group}, tmp_path / name)
+        index.update(dict.fromkeys(group, name))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+    loaded = load_packed_snapshot(tmp_path, "cpu")
+    assert all(v.device.type == "cpu" for v in loaded.buffers())
+    assert original.keys() == loaded.state_dict().keys()
+    for k, v in loaded.state_dict().items():
+        torch.testing.assert_close(original[k], v, atol=0, rtol=0)
+    ids = torch.tensor([[1, 3, 5]])
+    torch.testing.assert_close(model(ids).logits, loaded(ids).logits, atol=0, rtol=0)
+    # Rank one of EP2 reads its two expert slices directly from this checkpoint.
+    start, end = 2, config.num_local_experts
+    local = load_packed_snapshot(tmp_path, "cpu", expert_range=(start, end))
+    assert local.state_dict().keys() == original.keys()
+    for name, value in local.state_dict().items():
+        expected = (
+            original[name][start:end] if ".mlp.experts." in name else original[name]
+        )
+        torch.testing.assert_close(value, expected, atol=0, rtol=0, msg=name)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="native MXFP4 MMA requires Blackwell",
+)
+def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
+    from quack.blockscaled.quantize import to_mxfp4
+
+    from loom import SeedGenerator
+    from loom.kernels.blockscaled_moe import NativeMXFP4Weight
+    from loom.kernels.inkling_quant import InklingPackedWeight
+
+    torch.manual_seed(304)
+    # Partial scale tiles and one empty expert exercise the ragged SF layout.
+    n, k = 192, 320
+    blocks = torch.randint(256, (3, n, k // 32, 16), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(
+        119, 127, blocks.shape[:-1], device="cuda", dtype=torch.uint8
+    )
+    bank = NativeMXFP4Weight.from_checkpoint(blocks, scales)
+    assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
+    assert bank.cached_adjoint is None
+    x = torch.randn(141, k, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    dy = torch.randn(141, n, dtype=torch.bfloat16, device="cuda")
+    cu = torch.tensor([0, 17, 17, 141], device="cuda", dtype=torch.int32)
+    y = bank.project(x, cu)
+    (dx,) = torch.autograd.grad(y, x, dy)
+
+    codes, sf = to_mxfp4(x.detach())
+    x4 = decode_weight(
+        codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
+    )[0]
+    weight = decode_weight(blocks, scales)
+    weight_t = InklingPackedWeight.quantize(weight.mT, "mxfp8").dequantize()
+    dy8 = InklingPackedWeight.quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
+    for rows, experts, result in ((x4, weight, y), (dy8, weight_t, dx)):
+        expected = torch.cat(
+            [
+                rows[:17].float() @ experts[0].float().T,
+                rows[17:].float() @ experts[2].float().T,
+            ]
+        ).to(result.dtype)
+        assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
+
+    rng = SeedGenerator(304, x.device)
+    bank = NativeMXFP4Weight.from_checkpoint(blocks, scales, grad_rng=rng)
+    start = rng.state_dict()
+    rounded = bank.project(x, cu)
+    assert rng.state_dict() == start
+    sr_dx = torch.autograd.grad(rounded, x, dy)[0]
+    assert rng.state_dict()["block_offset"] == (dy.numel() + 15) // 16
+    assert not torch.equal(sr_dx, dx)
+    rng.load_state_dict(start)
+    replay_dx = torch.autograd.grad(bank.project(x, cu), x, dy)[0]
+    torch.testing.assert_close(replay_dx, sr_dx, rtol=0, atol=0)

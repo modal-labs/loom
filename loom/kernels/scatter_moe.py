@@ -1,14 +1,20 @@
 """BF16 expert-parallel training with direct GEMM stores to source-owned route slots."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 import triton
 import triton.language as tl
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
 from .cute_moe import _config, _project
 from .nvlink_moe import (
+    PeerPlan,
     _device_routes,
     _dots,
     _pull,
@@ -22,16 +28,16 @@ from .scatter_gemm import scatter_project
 
 @triton.jit
 def _consume(
-    Y,
-    Scores,
-    Out,
-    Snapshot,
+    Y: tl.tensor,
+    Scores: tl.tensor,
+    Out: tl.tensor,
+    Snapshot: tl.tensor,
     K: tl.constexpr,
     H: tl.constexpr,
     B: tl.constexpr,
     WEIGHT: tl.constexpr,
     SAVE: tl.constexpr,
-):
+) -> None:
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * B + tl.arange(0, B)
     k = tl.arange(0, triton.next_power_of_2(K))
@@ -48,23 +54,30 @@ def _consume(
 
 @dataclass
 class ScatterPlan:
-    group: object
-    route: object
+    group: dist.ProcessGroup
+    route: PeerPlan | None
     slots: PeerSlots
     tokens: int
     topk: int
     hidden: int
     experts_per_rank: int
 
-    def close(self):
+    def close(self) -> None:
         """Collectively release the plan after every backward and graph replay."""
         self.slots.close()
         self.route = None
 
 
 def prepare_scatter_moe(
-    group, device, *, tokens, topk, hidden, experts_per_rank, capacity
-):
+    group: dist.ProcessGroup,
+    device: torch.device | str | int,
+    *,
+    tokens: int,
+    topk: int,
+    hidden: int,
+    experts_per_rank: int,
+    capacity: int,
+) -> ScatterPlan:
     """Prepare fixed geometry on every rank of a peer-addressable Blackwell fabric.
 
     Capacity bounds the total incoming rows per rank across all its experts.
@@ -101,7 +114,17 @@ def prepare_scatter_moe(
 
 class _ScatterMoE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, ids, score, gu, down, plan, activation, scatter_forward):
+    def forward(
+        ctx: FunctionCtx,
+        x: Tensor,
+        ids: Tensor,
+        score: Tensor,
+        gu: Tensor,
+        down: Tensor,
+        plan: ScatterPlan,
+        activation: str,
+        scatter_forward: bool,
+    ) -> Tensor:
         from .cute_moe_epilogues import expert_epilogues
 
         source, dest, ends = _device_routes(ids, gu.size(0), plan.route)
@@ -172,8 +195,20 @@ class _ScatterMoE(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: FunctionCtx, grad: Tensor
+    ) -> tuple[
+        Tensor | None,
+        None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        None,
+        None,
+        None,
+    ]:
         from quack.gemm_interface import gemm
+
         from .cute_moe_epilogues import expert_epilogues
 
         lx, gu, down, cu, pre, act, source, slots, score, snapshot = ctx.saved_tensors
@@ -249,16 +284,16 @@ class _ScatterMoE(torch.autograd.Function):
 
 
 def scatter_moe(
-    x,
-    ids,
-    scores,
-    gate_up,
-    down,
+    x: Tensor,
+    ids: Tensor,
+    scores: Tensor,
+    gate_up: Tensor,
+    down: Tensor,
     *,
-    plan,
-    activation="swiglu",
-    scatter_forward=True,
-):
+    plan: ScatterPlan,
+    activation: str = "swiglu",
+    scatter_forward: bool = True,
+) -> Tensor:
     """Return BF16 source outputs. All EP ranks must request the same gradients."""
     if plan.route is None:
         raise RuntimeError("scatter plan is closed")

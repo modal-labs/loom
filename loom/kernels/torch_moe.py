@@ -1,20 +1,31 @@
 """Portable grouped PyTorch reference for Loom's gated MoE operators."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
+
+if TYPE_CHECKING:
+    from .inkling_quant import InklingPackedWeight
 
 
 class _ReferencePacked(torch.autograd.Function):
     """Decode one bank for forward or dX, releasing the decoded bank after each."""
 
     @staticmethod
-    def forward(ctx, x, weight, ends):
+    def forward(
+        ctx: FunctionCtx, x: Tensor, weight: InklingPackedWeight, ends: Tensor
+    ) -> Tensor:
         ctx.weight = weight
         ctx.save_for_backward(ends)
         return F.grouped_mm(x, weight.dequantize().mT, offs=ends)
 
     @staticmethod
-    def backward(ctx, dy):
+    def backward(ctx: FunctionCtx, dy: Tensor) -> tuple[Tensor, None, None]:
         (ends,) = ctx.saved_tensors
         return (
             F.grouped_mm(dy.contiguous(), ctx.weight.dequantize(), offs=ends),
@@ -23,14 +34,16 @@ class _ReferencePacked(torch.autograd.Function):
         )
 
 
-def _activation(gu, delta_gate, delta_up, activation):
+def _activation(
+    gu: Tensor, delta_gate: Tensor | None, delta_up: Tensor | None, activation: str
+) -> Tensor:
     g, u = gu[:, ::2], gu[:, 1::2]
     if delta_gate is not None:
         g, u = g + delta_gate, u + delta_up
     g, u = g.float(), u.float()
     if activation == "swiglu":
         return (F.silu(g) * u).to(gu.dtype)
-    if activation == "gpt_oss":
+    if activation == "clipped_swiglu":
         g = g.clamp(max=7.0)
         return (g * torch.sigmoid(1.702 * g) * (u.clamp(-7.0, 7.0) + 1.0)).to(gu.dtype)
     if activation != "softcapped_swiglu":
@@ -43,33 +56,38 @@ def _activation(gu, delta_gate, delta_up, activation):
 _activation_cuda = torch.compile(_activation, fullgraph=True)
 
 
-def torch_mlp(
-    x,
-    ends,
-    gate_up,
-    down,
-    lora,
-    *,
-    shared_reduced=None,
-    activation="swiglu",
-    gate_up_bias=None,
-    down_bias=None,
-):
+def _reference_projection(
+    rows: Tensor, weight: Tensor | InklingPackedWeight, ends: Tensor
+) -> Tensor:
     from .grouped_linear import grouped_linear
 
-    def base(rows, weight):
-        if isinstance(weight, torch.Tensor):
-            return grouped_linear(rows, weight, ends)
-        if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
-            return _ReferencePacked.apply(rows, weight, ends)
-        return grouped_linear(rows, weight.dequantize(), ends)
+    if isinstance(weight, torch.Tensor):
+        return grouped_linear(rows, weight, ends)
+    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+        return _ReferencePacked.apply(rows, weight, ends)
+    return grouped_linear(rows, weight.dequantize(), ends)
+
+
+def torch_mlp(
+    x: Tensor,
+    ends: Tensor,
+    gate_up: Tensor | InklingPackedWeight,
+    down: Tensor | InklingPackedWeight,
+    lora: tuple[Tensor, ...] | None,
+    *,
+    shared_reduced: Tensor | None = None,
+    activation: str = "swiglu",
+    gate_up_bias: Tensor | None = None,
+    down_bias: Tensor | None = None,
+) -> Tensor:
+    from .grouped_linear import grouped_linear
 
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))
         ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
             counts, output_size=x.size(0)
         )
-    gu = base(x, gate_up)
+    gu = _reference_projection(x, gate_up, ends)
     if gate_up_bias is not None:
         gu = gu + gate_up_bias.index_select(0, ids)
     dg = du = None
@@ -85,7 +103,7 @@ def torch_mlp(
         du = grouped_linear(ru, ub, ends)
     gate_fn = _activation_cuda if gu.is_cuda else _activation
     act = gate_fn(gu, dg, du, activation)
-    y = base(act, down)
+    y = _reference_projection(act, down, ends)
     if down_bias is not None:
         y = y + down_bias.index_select(0, ids)
     if lora is not None:

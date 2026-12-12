@@ -3,13 +3,14 @@
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
 from ..layers.moe_config import MoEActivation
 
 
 @triton.jit
-def _tanh(x):
+def _tanh(x: tl.tensor) -> tl.tensor:
     return tl.inline_asm_elementwise(
         "tanh.approx.f32 $0, $1;",
         constraints="=f,f",
@@ -21,20 +22,59 @@ def _tanh(x):
 
 
 @triton.jit
+def _gate_terms(
+    g: tl.tensor, u: tl.tensor, ACTIVATION: tl.constexpr, BACKWARD: tl.constexpr
+) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
+    dg, du = 1.0, 1.0
+    if ACTIVATION == "softcapped_swiglu":
+        if BACKWARD:
+            # The adjoint subtracts tanh² from one. Preserve the residual
+            # derivative close to saturation with full-accuracy FP32 tanh.
+            gate_tanh = libdevice.tanh(g * 0.25)
+            up_tanh = libdevice.tanh(u * 0.04)
+        else:
+            gate_tanh = _tanh(g * 0.25)
+            up_tanh = _tanh(u * 0.04)
+        sigmoid = tl.sigmoid(g)
+        gate = 4.0 * gate_tanh * sigmoid
+        up = 25.0 * up_tanh
+        if BACKWARD:
+            dg = (1.0 - gate_tanh * gate_tanh) * sigmoid + gate * (1.0 - sigmoid)
+            du = 1.0 - up_tanh * up_tanh
+    elif ACTIVATION == "clipped_swiglu":
+        clipped = tl.minimum(g, 7.0)
+        sigmoid = tl.sigmoid(1.702 * clipped)
+        gate = clipped * sigmoid
+        up = tl.maximum(-7.0, tl.minimum(7.0, u)) + 1.0
+        if BACKWARD:
+            # torch.clamp includes each endpoint in its straight-through interval.
+            dg = tl.where(g <= 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
+            du = tl.where(tl.abs(u) <= 7.0, 1.0, 0.0)
+    else:
+        sigmoid = tl.sigmoid(g)
+        gate = g * sigmoid
+        up = u
+        if BACKWARD:
+            dg = sigmoid + gate * (1.0 - sigmoid)
+            du = 1.0
+    return gate, up, dg, du
+
+
+@triton.jit
 def _swiglu(
-    P,
-    DG,
-    DU,
-    DY,
-    OUT,
-    GD,
-    UD,
-    size,
+    P: tl.tensor,
+    DG: tl.tensor,
+    DU: tl.tensor,
+    DY: tl.tensor,
+    OUT: tl.tensor,
+    GD: tl.tensor,
+    UD: tl.tensor,
+    size: tl.tensor,
     ACTIVATION: tl.constexpr,
     BACKWARD: tl.constexpr,
     RESIDUAL: tl.constexpr,
     TILE: tl.constexpr,
-):
+) -> None:
     idx = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
     # Load/store gate and up as neighboring BF16 lanes in one transaction.
     pair = tl.program_id(0).to(tl.int64) * (2 * TILE) + tl.arange(0, 2 * TILE)
@@ -52,37 +92,7 @@ def _swiglu(
             .to(tl.bfloat16)
             .to(tl.float32)
         )
-    if ACTIVATION == "softcapped_swiglu":
-        if BACKWARD:
-            # The adjoint subtracts tanh² from one. Preserve the residual
-            # derivative close to saturation with full-accuracy FP32 tanh.
-            gate_tanh = libdevice.tanh(g * 0.25)
-            up_tanh = libdevice.tanh(u * 0.04)
-        else:
-            gate_tanh = _tanh(g * 0.25)
-            up_tanh = _tanh(u * 0.04)
-        sigmoid = tl.sigmoid(g)
-        gate = 4.0 * gate_tanh * sigmoid
-        up = 25.0 * up_tanh
-        if BACKWARD:
-            dg = (1.0 - gate_tanh * gate_tanh) * sigmoid + gate * (1.0 - sigmoid)
-            du = 1.0 - up_tanh * up_tanh
-    elif ACTIVATION == "gpt_oss":
-        clipped = tl.minimum(g, 7.0)
-        sigmoid = tl.sigmoid(1.702 * clipped)
-        gate = clipped * sigmoid
-        up = tl.maximum(-7.0, tl.minimum(7.0, u)) + 1.0
-        if BACKWARD:
-            # torch.clamp includes each endpoint in its straight-through interval.
-            dg = tl.where(g <= 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
-            du = tl.where(tl.abs(u) <= 7.0, 1.0, 0.0)
-    else:
-        sigmoid = tl.sigmoid(g)
-        gate = g * sigmoid
-        up = u
-        if BACKWARD:
-            dg = sigmoid + gate * (1.0 - sigmoid)
-            du = 1.0
+    gate, up, dg, du = _gate_terms(g, u, ACTIVATION, BACKWARD)
     if BACKWARD:
         dy = tl.load(DY + idx, idx < size, 0).to(tl.float32)
         dgate = dy * up * dg
@@ -97,7 +107,13 @@ def _swiglu(
 
 class _GatedActivation(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, pre, gate_delta, up_delta, activation):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        pre: Tensor,
+        gate_delta: Tensor | None,
+        up_delta: Tensor | None,
+        activation: "str | MoEActivation",
+    ) -> Tensor:
         ctx.activation = activation
         ctx.save_for_backward(pre, gate_delta, up_delta)
         m, width = pre.shape
@@ -120,7 +136,9 @@ class _GatedActivation(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None, None]:
         pre, gate_delta, up_delta = ctx.saved_tensors
         out = torch.empty_like(pre)
         gd = torch.empty_like(gate_delta) if gate_delta is not None else None
@@ -143,9 +161,46 @@ class _GatedActivation(torch.autograd.Function):
         return out, gd, ud, None
 
 
+class _GatedNVFP4(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        pre: Tensor,
+        gate: Tensor,
+        up: Tensor,
+        activation: str,
+        cu: Tensor,
+        expert_scales: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        from .inkling_dequant_cuda import cast_nvfp4_rows
+
+        ctx.activation = activation
+        ctx.save_for_backward(pre, gate, up)
+        act = torch.empty_like(gate)
+        packed = cast_nvfp4_rows(
+            act, cu, expert_scales, gated=(pre, gate, up, activation)
+        )
+        ctx.mark_non_differentiable(*packed)
+        ctx.set_materialize_grads(False)
+        return act, *packed
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx,
+        grad: Tensor,
+        *packed_grads: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor, None, None, None]:
+        dpre, dg, du, _ = _GatedActivation.backward(ctx, grad)
+        return dpre, dg, du, None, None, None
+
+
 def gated_activation(
-    pre, gate_delta=None, up_delta=None, *, activation=MoEActivation.SWIGLU
-):
+    pre: Tensor,
+    gate_delta: Tensor | None = None,
+    up_delta: Tensor | None = None,
+    *,
+    activation: "str | MoEActivation" = MoEActivation.SWIGLU,
+) -> Tensor:
     """Interleaved BF16 gate/up projection with optional per-projection LoRA residuals."""
     if (
         pre.ndim != 2

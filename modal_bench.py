@@ -2,41 +2,52 @@
 
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import modal
 
-
 app = modal.App("loom-bench")
 gpu = os.environ.get("LOOM_GPU", "H200")
 platform = "linux/arm64" if gpu.split(":")[0] == "GB200" else None
-if platform and modal.is_local():
-    # The Grace host pool uses the runc runtime.
+if modal.is_local() and gpu.split(":")[0] in ("B300", "GB200"):
+    # Grace hosts use runc. B300 peers exchange CUDA allocation FDs locally.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
 image = (
     modal.Image.from_registry(
-        "nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.11", platform=platform
+        "nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.14", platform=platform
     )
     .pip_install(
         "torch==2.12.1+cu132", extra_index_url="https://download.pytorch.org/whl/cu132"
     )
-    .pip_install_from_pyproject(
-        str(Path(__file__).with_name("pyproject.toml")),
-        optional_dependencies=["models", "pretrained"],
-    )
     .apt_install("build-essential")  # Triton compiles host launchers for FlexAttention.
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})
-    .pip_install_from_pyproject(
-        str(Path(__file__).with_name("pyproject.toml")),
-        optional_dependencies=["fa4-cu13", "cute-moe-cu13"],
+    .pip_install_from_pyproject(str(Path(__file__).with_name("pyproject.toml")))
+    .add_local_python_source(
+        "loom", ignore=["**", "!**/*.py", "**/*_test.py", "**/.*", "**/__pycache__"]
     )
-    .add_local_python_source("loom")
 )
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)
+
+
+@app.function(image=image, gpu=gpu, cpu=8, timeout=3600)
+def train_on_gpu(args: list[str], files: modal.Volume) -> dict[str, list[str]]:
+    subprocess.run([sys.executable, "-m", "loom.train", *args], cwd="/root", check=True)
+    artifacts = {}
+    for name in ("output", "traces"):
+        directory = Path("/loom-run") / name
+        if directory.is_dir():
+            artifacts[name] = [
+                str(path.relative_to(directory))
+                for path in directory.rglob("*")
+                if path.is_file()
+            ]
+    if artifacts:
+        files.commit()
+    return artifacts
 
 
 @app.function(image=image, gpu=gpu, cpu=8, timeout=3600)
@@ -45,7 +56,7 @@ def benchmark(
     collect_traces: bool = False,
     token_file: tuple[str, bytes, bytes | None] | None = None,
     numerics_file: bytes | None = None,
-):
+) -> str | tuple[str, dict[str, bytes]]:
     with TemporaryDirectory() as directory:
         report = Path(directory) / "report.json"
         traces = Path(directory) / "traces"

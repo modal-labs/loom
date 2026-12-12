@@ -3,10 +3,17 @@
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
 
 
 @triton.jit
-def _decode_kernel(blocks, scales, out, size: tl.constexpr, BLOCK: tl.constexpr):
+def _decode_kernel(
+    blocks: tl.tensor,
+    scales: tl.tensor,
+    out: tl.tensor,
+    size: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     byte = tl.load(blocks + i // 2, i < size, 0)
     nibble = (byte >> ((i % 2) * 4)) & 15
@@ -22,7 +29,7 @@ def _decode_kernel(blocks, scales, out, size: tl.constexpr, BLOCK: tl.constexpr)
     tl.store(out + i, value, mask=i < size)
 
 
-def decode_cuda(blocks, scales):
+def decode_cuda(blocks: Tensor, scales: Tensor) -> Tensor:
     experts, outputs, groups, _ = blocks.shape
     result = torch.empty(
         (experts, outputs, groups * 32), dtype=torch.bfloat16, device=blocks.device

@@ -1,15 +1,18 @@
 """Coalesced gathers for top-k route reductions. Every program owns its output."""
 
+from __future__ import annotations
+
 import triton
 import triton.language as tl
+from torch import Tensor
 
 
 @triton.jit
 def _gather_sum(
-    Rows,
-    Inverse,
-    Scores,
-    Out,
+    Rows: tl.tensor,
+    Inverse: tl.tensor,
+    Scores: tl.tensor,
+    Out: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
@@ -19,7 +22,7 @@ def _gather_sum(
     SCORE_K: tl.constexpr,
     BLOCK: tl.constexpr,
     WEIGHTED: tl.constexpr,
-):
+) -> None:
     token = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0, tl.float32)
@@ -32,7 +35,9 @@ def _gather_sum(
     tl.store(Out + token.to(tl.int64) * H + h, acc, h < H)
 
 
-def gather_sum(rows, inverse, k, scores=None):
+def gather_sum(
+    rows: Tensor, inverse: Tensor, k: int, scores: Tensor | None = None
+) -> Tensor:
     block = 1024 if scores is None else 512
     tokens = inverse.numel() // k
     width = rows.size(1)
@@ -58,12 +63,12 @@ def gather_sum(rows, inverse, k, scores=None):
 
 @triton.jit
 def _route_adjoint(
-    Grad,
-    Rows,
-    Order,
-    Scores,
-    DRows,
-    DScores,
+    Grad: tl.tensor,
+    Rows: tl.tensor,
+    Order: tl.tensor,
+    Scores: tl.tensor,
+    DRows: tl.tensor,
+    DScores: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     GRAD_T: tl.constexpr,
@@ -74,7 +79,7 @@ def _route_adjoint(
     SCORE_T: tl.constexpr,
     SCORE_K: tl.constexpr,
     BLOCK: tl.constexpr,
-):
+) -> None:
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Order + row * ORDER_S).to(tl.int64)
     token, j = slot // K, slot % K
@@ -86,7 +91,9 @@ def _route_adjoint(
     tl.store(DScores + slot, tl.sum(value * dy, axis=0))
 
 
-def route_adjoint(grad, rows, order, scores):
+def route_adjoint(
+    grad: Tensor, rows: Tensor, order: Tensor, scores: Tensor
+) -> tuple[Tensor, Tensor]:
     width = rows.size(1)
     drows = rows.new_empty(rows.shape)
     dscores = scores.new_empty(scores.shape)

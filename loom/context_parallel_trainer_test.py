@@ -1,0 +1,399 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel
+
+from loom.engine import (
+    Microbatch,
+    PackedDocuments,
+    context_token_counts,
+    prepare_microbatch,
+    train_step,
+)
+from loom.models import build_model
+from loom.parallelism import Parallelism
+from loom.token_file import RaggedRows, file_microbatches
+from loom.training_state import TrainingState
+
+
+def _logical_batches(dp_rank: int, step: int) -> list[Microbatch]:
+    # Multiple documents and adapters, including padding within the first document.
+    lengths = (3, 5) if dp_rank == 0 else (3, 6)
+    ids = (torch.arange(sum(lengths)).unsqueeze(0) + 11 * dp_rank + 31 * step + 1) % 512
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    if dp_rank == 0:
+        mask[:, 4:] = False
+    if step == 1:
+        mask[:, 1] = False
+    packed = Microbatch(
+        ids, mask, PackedDocuments.from_lengths(lengths, "cpu"), torch.tensor([0, 1])
+    )
+    # Only slot 1 runs on the last accumulation microbatch. Preserve the slot 0
+    # gradients produced under DDP.no_sync() on one or more other ranks.
+    return [packed, Microbatch(torch.flip(ids, (1,)), adapter_slots=torch.tensor([1]))]
+
+
+def _check_step_utilization(
+    model: torch.nn.Module, dp_rank: int, mesh: Parallelism
+) -> None:
+    from loom.train import step_utilization
+
+    lengths, widths = ((5, 7), (9, 2)), ((8, 12), (12, 4))
+    real = lengths[dp_rank]
+    # Real IDs also contain the pad ID; only one position is a supervised target.
+    ids = np.arange(sum(real), dtype=np.int64) % 5
+    rows = RaggedRows(ids, np.cumsum((0, *real)), np.arange(ids.size) == 2)
+    batches = file_microbatches(
+        rows, [real], 0, 512, "cpu", packed_widths=[widths[dp_rank]]
+    )
+    elapsed_ms, peak = 25.0 + dist.get_rank(), 8.0
+    slowest_ms = 28.0
+    reported = step_utilization(model, batches, mesh, elapsed_ms, peak)
+    assert reported["total_ms"] == slowest_ms
+    assert reported["dense_bf16_peak_tflops"] == peak
+    assert reported["physical_tokens"] == 36
+    assert reported["unpadded_tokens"] == 23
+    for scope, sizes in (("padded", widths), ("unpadded", lengths)):
+        flops = model.estimate_flops([n for replica in sizes for n in replica]).total
+        assert reported[f"model_flops_{scope}"] == flops
+        assert reported[f"mfu_{scope}_percent"] == pytest.approx(
+            100 * flops / (slowest_ms / 1000 * peak * 1e12)
+        )
+
+
+def _compare_updates(rank: int, directory: Path) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=(directory / "rendezvous").as_uri(), world_size=4, rank=rank
+    )
+    try:
+        mesh = Parallelism(dp=2, cp=2)
+        cp_group = mesh.create_context_group()
+        dp_rank, cp_rank = divmod(rank, mesh.cp)
+        assert dist.get_rank(cp_group) == cp_rank
+        _check_padded_rows(cp_group, cp_rank)
+
+        def new_model() -> torch.nn.Module:
+            model = build_model(
+                "gpt-oss-tiny",
+                lora_adapters=[
+                    {"rank": 3},
+                    {"rank": 2, "train_attn": False, "train_mlp": False},
+                    {"rank": 4},
+                ],
+            )
+            model.configure_context_parallel(backend="torch")
+            return model
+
+        def training_state(model: torch.nn.Module) -> TrainingState:
+            optimizer = torch.optim.AdamW(
+                (p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-5
+            )
+            return TrainingState(model, optimizer)
+
+        torch.manual_seed(430)
+        serial = new_model()
+        _check_step_utilization(serial, dp_rank, mesh)
+        with torch.no_grad():
+            for param in serial.parameters():
+                if param.requires_grad:
+                    param.normal_(0, 0.03)
+        dormant = {
+            n: p.detach().clone()
+            for n, p in serial.named_parameters()
+            if ".extra_adapters.1." in n
+        }
+        assert dormant
+        runner = DistributedDataParallel(deepcopy(serial), find_unused_parameters=True)
+        state = training_state(runner)
+        reference = training_state(serial)
+
+        # Two distinct packed batches under DP2 × CP2. The final CP4 case
+        # exercises the default head when three ranks own zero valid targets.
+        checkpoint = directory / "after-first-update"
+        for step, chunk in enumerate((0, 3, None)):
+            if step == 2:
+                local = global_batches = [Microbatch(torch.tensor([[9, 6]]))]
+                group = Parallelism(cp=4).create_context_group()
+                count = 1
+            else:
+                local = _logical_batches(dp_rank, step)
+                global_batches = [
+                    b for i in range(mesh.dp) for b in _logical_batches(i, step)
+                ]
+                group = cp_group
+                count = 24 - 2 * step
+            expected = train_step(
+                serial, reference.optimizer, global_batches, head_chunk_size=chunk
+            )
+            actual = train_step(
+                runner,
+                state.optimizer,
+                local,
+                context_group=group,
+                head_chunk_size=chunk,
+            )
+            state.step += 1
+            assert actual.target_tokens == expected.target_tokens == count
+            assert actual.loss == pytest.approx(expected.loss, abs=2e-6)
+            assert actual.grad_norm == pytest.approx(
+                expected.grad_norm, rel=3e-5, abs=2e-7
+            )
+            for name, param in runner.module.named_parameters():
+                ref = serial.get_parameter(name)
+                torch.testing.assert_close(param, ref, atol=3e-6, rtol=3e-5)
+                torch.testing.assert_close(param.grad, ref.grad, atol=3e-7, rtol=3e-5)
+                torch.testing.assert_close(
+                    state.optimizer.state.get(param),
+                    reference.optimizer.state.get(ref),
+                    atol=3e-8,
+                    rtol=3e-5,
+                )
+                if name in dormant:
+                    torch.testing.assert_close(param, dormant[name], atol=0, rtol=0)
+                    assert param.grad is None and param not in state.optimizer.state
+
+            if step == 0:
+                dcp.save({"train": state}, checkpoint_id=checkpoint)
+            elif step == 1:
+                fresh = DistributedDataParallel(
+                    new_model(), find_unused_parameters=True
+                )
+                restored = training_state(fresh)
+                dcp.load({"train": restored}, checkpoint_id=checkpoint)
+                assert restored.step == 1
+                replay = train_step(
+                    fresh,
+                    restored.optimizer,
+                    _logical_batches(dp_rank, restored.step),
+                    context_group=cp_group,
+                    head_chunk_size=chunk,
+                )
+                restored.step += 1
+                assert (
+                    replay.target_tokens,
+                    replay.loss,
+                    replay.grad_norm,
+                    restored.step,
+                ) == (
+                    actual.target_tokens,
+                    actual.loss,
+                    actual.grad_norm,
+                    state.step,
+                )
+                torch.testing.assert_close(
+                    fresh.state_dict(), runner.state_dict(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    restored.optimizer.state_dict(),
+                    state.optimizer.state_dict(),
+                    rtol=0,
+                    atol=0,
+                )
+                for name, param in fresh.named_parameters():
+                    torch.testing.assert_close(
+                        param.grad, runner.get_parameter(name).grad, rtol=0, atol=0
+                    )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_mixed_adapters_cp_by_dp_match_serial_adamw(tmp_path: Path) -> None:
+    mp.spawn(_compare_updates, args=(tmp_path,), nprocs=4)
+
+
+def test_cp_token_report_counts_real_tokens_and_starts_once() -> None:
+    pack = Microbatch(
+        torch.arange(9)[None, :], packed=PackedDocuments.from_lengths([4, 5], "cpu")
+    )
+    assert [context_token_counts(pack, (2, 4), 2, r) for r in range(2)] == [
+        (5, 3, 2),
+        (4, 3, 0),
+    ]
+
+
+def test_cp_zigzag_counts_only_owned_real_tokens_and_starts() -> None:
+    batch = Microbatch(
+        torch.arange(8)[None], packed=PackedDocuments.from_lengths((3, 5), "cpu")
+    )
+    # Both ranks own early and late chunks of both independently padded documents.
+    assert [
+        context_token_counts(batch, (3, 3), 2, rank, balance_causal=True)
+        for rank in range(2)
+    ] == [(6, 3, 2), (6, 3, 0)]
+
+    # A nine-token pack grows to twelve physical positions. Its real document
+    # lengths exclude the final padding token in each physical document.
+    odd = Microbatch(
+        torch.arange(9)[None], packed=PackedDocuments.from_lengths((4, 5), "cpu")
+    )
+    assert [
+        context_token_counts(odd, (3, 4), 2, rank, balance_causal=True)
+        for rank in range(2)
+    ] == [(6, 3, 2), (6, 4, 0)]
+    short = Microbatch(torch.tensor([[9, 6]]))
+    assert [
+        context_token_counts(short, (2,), 4, rank, balance_causal=True)
+        for rank in range(4)
+    ] == [(2, 1, 1), (2, 1, 0), (2, 0, 0), (2, 0, 0)]
+
+
+def test_cp1_leaves_odd_packed_row_unpadded() -> None:
+    batch = Microbatch(
+        torch.arange(9)[None], packed=PackedDocuments.from_lengths((4, 5), "cpu")
+    )
+    group = Parallelism(cp=1).create_context_group()
+    prepared = prepare_microbatch(batch, group, balance_causal=True)
+    assert prepared["input_ids"] is batch.input_ids
+    assert prepared["packed"] is batch.packed
+    assert prepared["context_parallel"] is None
+    assert prepared["target_ids"][prepared["target_mask"]].tolist() == [
+        1,
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+    ]
+    assert context_token_counts(batch, (4, 5), 1, 0, balance_causal=True) == (9, 9, 2)
+
+
+def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
+    ids = torch.arange(9)[None]
+    valid = torch.tensor([[True, True, True, False, True, True, True, True, False]])
+    batch = Microbatch(
+        ids, valid, PackedDocuments.from_lengths((4, 5), "cpu"), torch.tensor([0, 1])
+    )
+    packed = prepare_microbatch(batch, group, balance_causal=True, pad_token_id=17)
+    shard = packed["context_parallel"]
+    assert shard.sequence_layout == "zigzag"
+    assert shard.global_length == 12 and shard.sequence_lengths == (6, 6)
+    assert packed["input_ids"].shape == (1, 6)
+    assert packed["input_ids"][0].tolist() == (
+        [0, 3, 4, 5, 17, 17] if rank == 0 else [1, 2, 6, 7, 8, 17]
+    )
+    assert shard.packed.physical_lengths == (4, 8)
+    assert shard.position_ids[0].tolist() == (
+        [0, 3, 0, 1, 4, 4] if rank == 0 else [1, 2, 2, 3, 4, 4]
+    )
+    assert packed["adapter_slots"][0].tolist() == [0, 0, 1, 1, 1, 1]
+    mask = packed["target_mask"][0]
+    # The second document's first token cannot be a target for the first.
+    assert mask.tolist() == (
+        [True, False, True, True, False, False]
+        if rank == 0
+        else [True, False, True, False, False, False]
+    )
+    assert packed["target_ids"][0, mask].tolist() == (
+        [1, 5, 6] if rank == 0 else [2, 7]
+    )
+    assert packed["adapter_slots"][0, mask].tolist() == (
+        [0, 1, 1] if rank == 0 else [0, 1]
+    )
+    dense = prepare_microbatch(
+        Microbatch(ids.expand(2, -1)), group, balance_causal=True
+    )
+    assert dense["input_ids"].shape == (2, 6)
+    assert dense["context_parallel"].sequence_layout == "zigzag"
+    for labels, mask in zip(dense["target_ids"], dense["target_mask"], strict=True):
+        assert labels[mask].tolist() == ([1, 2, 3] if rank == 0 else [4, 5, 6, 7, 8])
+
+
+def _cuda_update_parity(rank: int, init: str, lengths: tuple[int, int]) -> None:
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=init, world_size=2, rank=rank, device_id=device
+    )
+    try:
+        torch.manual_seed(7295)
+        serial = build_model(
+            "gpt-oss-tiny",
+            dtype=torch.bfloat16,
+            device=device,
+            lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],
+        )
+        serial.configure_context_parallel("fa4")
+        with torch.no_grad():
+            for param in serial.parameters():
+                if param.requires_grad:
+                    param.normal_(0, 0.03)
+        model = deepcopy(serial)
+        group = Parallelism(cp=2).create_context_group()
+        runner = DistributedDataParallel(
+            model, device_ids=[rank], find_unused_parameters=True
+        )
+        before = {
+            n: p.detach().clone()
+            for n, p in serial.named_parameters()
+            if p.requires_grad
+        }
+        ref_opt = torch.optim.AdamW(serial.parameters(), lr=1e-3, eps=3e-5)
+        cp_opt = torch.optim.AdamW(model.parameters(), lr=1e-3, eps=3e-5)
+        ids = torch.arange(sum(lengths), dtype=torch.long, device=device)[None]
+        batch = Microbatch(
+            ids,
+            packed=PackedDocuments.from_lengths(lengths, device),
+            adapter_slots=torch.tensor([0, 1], device=device),
+        )
+        ref = train_step(serial, ref_opt, [batch], head_chunk_size=64)
+        cp = train_step(
+            runner, cp_opt, [batch], context_group=group, head_chunk_size=64
+        )
+        assert cp.target_tokens == ref.target_tokens == sum(lengths) - len(lengths)
+        gradients, updates, refs, ref_updates = [], [], [], []
+        for name, p in model.named_parameters():
+            q = serial.get_parameter(name)
+            assert (p.grad is None) == (q.grad is None)
+            assert (p in cp_opt.state) == (q in ref_opt.state)
+            if q.grad is not None:
+                gradients.append(p.grad.flatten())
+                refs.append(q.grad.flatten())
+                updates.append((p.detach() - before[name]).flatten())
+                ref_updates.append((q.detach() - before[name]).flatten())
+
+        def relative_l2(
+            actual: list[torch.Tensor], expected: list[torch.Tensor]
+        ) -> float:
+            target = torch.cat(expected)
+            return ((torch.cat(actual) - target).norm() / target.norm()).item()
+
+        grad_error = relative_l2(gradients, refs)
+        update_error = relative_l2(updates, ref_updates)
+        if rank == 0:
+            print(
+                f"CP/serial BF16 FA4 loss {cp.loss:.8f}/{ref.loss:.8f}; gradient relative L2={grad_error:.6g}, AdamW update relative L2={update_error:.6g}"
+            )
+        assert cp.loss == pytest.approx(ref.loss, abs=2e-3)
+        assert grad_error < 0.02
+        assert update_error < 0.04
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 11),
+    reason="requires two FA4-capable GPUs",
+)
+@pytest.mark.parametrize(
+    "lengths", [(128, 192), (129, 191)], ids=["aligned", "both-padded"]
+)
+def test_bf16_fa4_cp2_matches_serial_adamw(
+    tmp_path: Path, lengths: tuple[int, int]
+) -> None:
+    mp.spawn(
+        _cuda_update_parity,
+        args=((tmp_path / "nccl-init").as_uri(), lengths),
+        nprocs=2,
+    )

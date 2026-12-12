@@ -1,0 +1,311 @@
+from collections.abc import Iterator, Sequence
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn.functional as F
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel
+
+from loom.engine import (
+    Microbatch,
+    PackedDocuments,
+    StepRunner,
+    chunked_target_logprobs,
+    train_step,
+)
+from loom.kernels.rounding_rng import SeedGenerator
+from loom.models import build_model
+from loom.train import temporary_update
+
+
+class TinyLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embedding = nn.Embedding(17, 5)
+        self.head = nn.Linear(5, 17)
+
+    def forward(self, ids: torch.Tensor, *, head_chunk_size: int = 0) -> torch.Tensor:
+        hidden = self.embedding(ids)
+        if head_chunk_size:
+            return chunked_target_logprobs(hidden, self.head, ids, head_chunk_size)
+        return self.head(hidden)
+
+
+def test_packed_microbatch_expands_document_slots_including_physical_padding() -> None:
+    packed = PackedDocuments.from_lengths([4, 2, 3], device="cpu")
+    ids = torch.arange(9).view(1, -1)
+    batch = Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0, 1]))
+    assert batch.adapter_slots.tolist() == [[2, 2, 2, 2, 0, 0, 1, 1, 1]]
+    with pytest.raises(ValueError, match="slot"):
+        Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0]))
+
+
+def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None:
+    torch.manual_seed(456)
+    model = build_model("tiny-dense", lora_rank=2, num_adapters=3)
+    reference = deepcopy(model)
+    optim = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.2)
+    ref_optim = torch.optim.AdamW(reference.parameters(), lr=0.01, weight_decay=0.2)
+    ids = torch.tensor([[1, 2, 4, 7], [9, 8, 6, 3]])
+    # Slot 2 becomes inactive after it already has momentum and nonzero weights.
+    for slots in (torch.tensor([2, 2]), torch.tensor([1, 0])):
+        batch = Microbatch(ids, adapter_slots=slots)
+        train_step(model, optim, [batch], head_chunk_size=3)
+        ref_optim.zero_grad(set_to_none=True)
+        for i, slot in enumerate(slots):
+            row = ids[i : i + 1]
+            logits = reference(row, adapter_slots=torch.full_like(row, slot))
+            (F.cross_entropy(logits[0, :-1], row[0, 1:]) / len(slots)).backward()
+        ref_optim.step()
+        for p, q in zip(model.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(p, q, rtol=1e-5, atol=2e-6)
+    for layer in model.modules():
+        if getattr(layer, "num_adapters", 0) == 3 and hasattr(
+            layer, "adapter_for_slot"
+        ):
+            w = layer.adapter_for_slot(2).lora_A.weight
+            assert w.grad is None
+            assert optim.state[w]["step"].item() == 1
+
+
+def batches_for_rank(rank: int) -> list[Microbatch]:
+    if rank == 0:
+        return [
+            Microbatch(
+                torch.tensor([[0, 2, 3, 12]]),
+                torch.tensor([[True, False, True, False]]),
+            ),
+            Microbatch(torch.tensor([[1, 0, 4], [5, 1, 6]])),
+        ]
+    return [
+        Microbatch(torch.tensor([[0, 9]]), torch.tensor([[False, False]])),
+        Microbatch(
+            torch.tensor([[7, 1, 2, 8]]), torch.tensor([[True, False, False, False]])
+        ),
+    ]
+
+
+def reference_update(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    batches: Sequence[Microbatch],
+) -> float:
+    # Form one CE over all explicitly selected rows from all ranks and microbatches.
+    predictions, targets = [], []
+    for batch in batches:
+        ids = batch.input_ids
+        mask = (
+            torch.ones_like(ids, dtype=torch.bool)
+            if batch.loss_mask is None
+            else batch.loss_mask
+        )
+        predictions.append(model(ids)[:, :-1][mask[:, 1:]])
+        targets.append(ids[:, 1:][mask[:, 1:]])
+    optimizer.zero_grad(set_to_none=True)
+    loss = F.cross_entropy(torch.cat(predictions), torch.cat(targets))
+    loss.backward()
+    optimizer.step()
+    return loss.item()
+
+
+def assert_update_agrees(model: torch.nn.Module, reference: torch.nn.Module) -> None:
+    for updated, expected in zip(
+        model.parameters(), reference.parameters(), strict=True
+    ):
+        torch.testing.assert_close(updated.grad, expected.grad)
+        torch.testing.assert_close(updated, expected)
+
+
+@pytest.mark.parametrize("chunk", [0, 3])
+def test_masked_accumulation_matches_one_update(chunk: int) -> None:
+    torch.manual_seed(1)
+    model = TinyLM()
+    reference = deepcopy(model)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
+    batches = batches_for_rank(0)
+    model.rounding_rng = SeedGenerator(17)
+    cursor = model.rounding_rng.state_dict()
+    torch_state = torch.get_rng_state()
+
+    def draw_randomness(module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
+        module.rounding_rng.reserve_rounding(inputs[0].numel())
+        torch.rand(1)
+
+    # A warmup precedes the first update. The second replay sees live AdamW moments.
+    for step in range(2):
+        with (
+            model.register_forward_pre_hook(draw_randomness),
+            temporary_update(model, optimizer) as scratch,
+        ):
+            train_step(model, scratch, batches, head_chunk_size=chunk)
+        assert model.rounding_rng.state_dict() == cursor
+        assert torch.equal(torch.get_rng_state(), torch_state)
+        assert bool(optimizer.state) == bool(step)
+        assert all(p.grad is None for p in model.parameters())
+        expected = reference_update(reference, reference_optimizer, batches)
+        result = train_step(model, optimizer, batches, head_chunk_size=chunk)
+        assert result.target_tokens == 5
+        assert result.loss == pytest.approx(expected, rel=1e-6)
+        assert (
+            result.total_ms
+            >= result.forward_ms + result.backward_ms + result.optimizer_ms
+        )
+        assert_update_agrees(model, reference)
+
+
+def test_zero_targets_rejected_before_optimizer_step() -> None:
+    model = TinyLM()
+    optimizer = torch.optim.AdamW(model.parameters())
+    with pytest.raises(ValueError, match="at least one selected"):
+        train_step(model, optimizer, batches_for_rank(1))
+    assert not optimizer.state
+
+
+def _distributed_adapter_update(rank: int, store: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
+    )
+    try:
+        torch.manual_seed(819)
+        model = build_model("tiny-dense", lora_rank=2, num_adapters=4)
+        reference = deepcopy(model)
+        runner = DistributedDataParallel(
+            model, find_unused_parameters=model.ddp_find_unused_parameters
+        )
+        all_batches = [
+            [
+                Microbatch(
+                    torch.tensor([[1, source + 3, 5]]),
+                    adapter_slots=torch.tensor([slot]),
+                )
+                for slot in (source + 1, 0)
+            ]
+            for source in range(2)
+        ]
+        train_step(
+            runner, torch.optim.SGD(model.parameters(), lr=0.1), all_batches[rank]
+        )
+        train_step(
+            reference,
+            torch.optim.SGD(reference.parameters(), lr=0.1),
+            all_batches[0] + all_batches[1],
+        )
+        assert_update_agrees(model, reference)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_adapter_gradients_accumulate_across_disjoint_ddp_ranks(tmp_path: Path) -> None:
+    mp.spawn(_distributed_adapter_update, args=(str(tmp_path / "store"),), nprocs=2)
+
+
+def _run_distributed_update(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        torch.manual_seed(3)
+        model = TinyLM()
+        reference = deepcopy(model)
+        ddp = DistributedDataParallel(model)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        expected = reference_update(
+            reference,
+            torch.optim.SGD(reference.parameters(), lr=0.1),
+            batches_for_rank(0) + batches_for_rank(1),
+        )
+        result = train_step(ddp, optimizer, batches_for_rank(rank), head_chunk_size=2)
+        assert result.target_tokens == 5
+        assert result.loss == pytest.approx(expected, rel=1e-6)
+        assert_update_agrees(model, reference)
+        expected_norm = torch.cat(
+            [p.grad.flatten() for p in reference.parameters()]
+        ).norm()
+        assert result.grad_norm == pytest.approx(expected_norm.item())
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_accumulation_with_empty_local_targets(tmp_path: Path) -> None:
+    mp.spawn(
+        _run_distributed_update, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
+
+
+def test_actor_callbacks_control_objective_and_update() -> None:
+    previous_mode = torch.get_deterministic_debug_mode()
+    previous_fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.manual_seed(10)
+    model = nn.Linear(2, 3)
+    reference = deepcopy(model)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+    batches = [
+        {"features": torch.randn(2, 2), "weight": -0.5, "uid": "a"},
+        {"features": torch.randn(1, 2), "weight": 2.0, "uid": "b"},
+    ]
+
+    def forward(module: nn.Module, batch: dict) -> torch.Tensor:
+        # FlashAttention chooses its backward reduction order during forward.
+        assert torch.are_deterministic_algorithms_enabled()
+        assert not torch.is_deterministic_algorithms_warn_only_enabled()
+        assert not torch.utils.deterministic.fill_uninitialized_memory
+        return module(batch["features"])
+
+    runner = StepRunner(model, optimizer, forward_fn=forward)
+
+    def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
+        assert not torch.is_grad_enabled() and not logits.requires_grad
+        return {"uid": batch["uid"], "logits": logits}
+
+    scores = runner.forward_only_step(iter(batches), score)
+    assert torch.get_deterministic_debug_mode() == previous_mode
+    for batch, entry in zip(batches, scores, strict=True):
+        assert entry["uid"] == batch["uid"]
+        torch.testing.assert_close(entry["logits"], model(batch["features"]))
+
+    def objective(
+        logits: torch.Tensor, batch: dict[str, object]
+    ) -> tuple[torch.Tensor, dict[str, object]]:
+        # The closure supplies an arbitrary objective with its own step-wide scale.
+        return logits.square().sum() * batch["weight"], {"uid": batch["uid"]}
+
+    processed = []
+
+    def lazy_batches() -> Iterator[dict[str, object]]:
+        for batch in batches:
+            yield batch
+            assert (
+                processed[-1] == batch["uid"]
+            )  # preserve the producer's context through backward
+
+    def record_objective(
+        logits: torch.Tensor, batch: dict[str, object]
+    ) -> tuple[torch.Tensor, dict[str, object]]:
+        logits.register_hook(lambda _: processed.append(batch["uid"]))
+        return objective(logits, batch)
+
+    runner.zero_grad()
+    logs = runner.forward_backward_step(lazy_batches(), record_objective)
+    assert torch.get_deterministic_debug_mode() == previous_mode
+    assert logs == [{"uid": "a"}, {"uid": "b"}]
+    loss = sum(objective(reference(batch["features"]), batch)[0] for batch in batches)
+    loss.backward()
+    # No weights have changed until apply_step and the closure's scale is exact.
+    assert_update_agrees(model, reference)
+    expected_norm = (
+        torch.cat([p.grad.flatten() for p in reference.parameters()]).norm().item()
+    )
+    metrics = runner.apply_step()
+    assert torch.get_deterministic_debug_mode() == previous_mode
+    assert torch.utils.deterministic.fill_uninitialized_memory == previous_fill
+    reference_optimizer.step()
+    assert metrics.grad_norm == pytest.approx(expected_norm)
+    assert metrics.extra_metrics == {}
+    assert_update_agrees(model, reference)
+    runner.zero_grad()
+    assert all(p.grad is None for p in model.parameters())

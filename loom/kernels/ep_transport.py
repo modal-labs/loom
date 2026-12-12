@@ -12,8 +12,13 @@ import triton.language as tl
 
 @triton.jit
 def _encode(
-    X, Codes, Scales, WIDTH: tl.constexpr, PITCH: tl.constexpr, BLOCK: tl.constexpr
-):
+    X: tl.tensor,
+    Codes: tl.tensor,
+    Scales: tl.tensor,
+    WIDTH: tl.constexpr,
+    PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     x = tl.load(X + row * WIDTH + col, col < WIDTH, 0).to(tl.float32)
@@ -30,8 +35,13 @@ def _encode(
 
 @triton.jit
 def _decode(
-    Codes, Scales, Out, WIDTH: tl.constexpr, PITCH: tl.constexpr, BLOCK: tl.constexpr
-):
+    Codes: tl.tensor,
+    Scales: tl.tensor,
+    Out: tl.tensor,
+    WIDTH: tl.constexpr,
+    PITCH: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     q = tl.load(Codes + row * PITCH + col, col < WIDTH, 0).to(

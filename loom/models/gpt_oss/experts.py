@@ -1,0 +1,394 @@
+"""Training backends for the GPT-OSS expert bank and its checkpoint layout."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from types import MethodType
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from loom.layers.adapter_routing import (
+    AdapterRouting,
+    current_adapter_routing,
+    use_adapter_routing,
+)
+from loom.layers.expert_lora import ExpertLoRA
+from loom.numerics import DType
+
+
+def attach_expert_lora(
+    bank: nn.Module,
+    rank: int,
+    *,
+    num_adapters: int = 1,
+    slot_ranks: tuple[int, ...] | None = None,
+) -> None:
+    """Attach to a frozen GPT-OSS expert bank without replacing its base tensors."""
+    if rank < 1 or hasattr(bank, "expert_lora"):
+        raise ValueError(
+            "Expected a positive rank and an unadapted GPT-OSS expert bank"
+        )
+    if any(p.requires_grad for p in bank.parameters()):
+        raise ValueError("Freeze the GPT-OSS expert bank before attaching adapters")
+    bank.expert_lora = ExpertLoRA(
+        bank.hidden_size,
+        bank.intermediate_size,
+        bank.num_experts,
+        rank,
+        bank.down_proj_bias.device,
+        num_adapters=num_adapters,
+        slot_ranks=slot_ranks,
+    )
+    # PackedExperts' native forward already handles the adapter. Transformers'
+    # reference bank stores raw Parameters, so install our adapter-aware forward.
+    if hasattr(bank, "gate_up_proj") and "forward" not in vars(bank):
+        bank.forward = MethodType(eager_adapter_forward, bank)
+
+
+def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
+    """Parameters whose leading axis enumerates experts, in checkpoint order."""
+    yield from bank.parameters(recurse=False)
+    adapters = getattr(bank, "expert_lora", None)
+    if adapters is not None:
+        for slot in range(adapters.num_adapters):
+            adapter = adapters.adapter_for_slot(slot)
+            yield from (adapter.gate_B, adapter.up_B, adapter.down_A)
+
+
+def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
+    """Route token copies to their owners and mix them in HF's global expert order."""
+    from loom.kernels.routed_rows import DispatchRows, PermuteRows
+    from loom.layers.moe import _Exchange, _invert, _plan
+
+    bank, group = mlp.experts, mlp.experts.expert_group
+    scores, indices = mlp.router(hidden_states)
+    if getattr(bank.forward, "__func__", None) is cute_forward:
+        # CuTe dispatches inside the bank. Select at call time because training
+        # can change the bank backend after the expert mesh is installed.
+        return bank(
+            hidden_states, router_indices=indices, routing_weights=scores
+        ), scores
+    indices = indices.sort(dim=1).values
+    rows = hidden_states.reshape(-1, bank.hidden_size)
+    if torch.is_grad_enabled() and not rows.requires_grad:
+        # All owners enter the return and dispatch adjoints, even if one
+        # source has only frozen projections or its local experts get no rows.
+        rows = rows.detach().requires_grad_()
+    adapters = getattr(bank, "expert_lora", None)
+    nslots = adapters.num_adapters if adapters is not None else 1
+    local = bank.num_experts
+    routing = current_adapter_routing()
+    keys = indices
+    if nslots > 1:
+        slots = routing.slots[:, None] if routing is not None else 0
+        # For each destination, group by adapter then local expert. This lets
+        # the ordinary owner-side bank use its existing per-token adapter API.
+        keys = (indices // local * nslots + slots) * local + indices % local
+    routes = _plan(keys, nslots * local, group)
+    inverse = _invert(routes.order)
+    top_k = indices.size(1)
+    payload = (
+        torch.cat((rows, adapters.source_gate_up(rows)), dim=1)
+        if adapters is not None
+        else rows
+    )
+    send = DispatchRows.apply(payload, routes.order // top_k, inverse, top_k)
+    incoming = _Exchange.apply(send, routes.send, routes.receive, group, False)
+    local_y = incoming[:, : bank.hidden_size].to(rows.dtype)
+    if incoming.size(0):
+        recv_inverse = _invert(routes.local_order)
+        received = PermuteRows.apply(incoming, routes.local_order, recv_inverse)
+        x = received[:, : bank.hidden_size].to(rows.dtype).contiguous()
+        lora_kwargs = (
+            {"source_lora": received[:, bank.hidden_size :]}
+            if adapters is not None
+            else {}
+        )
+        ids = torch.arange(nslots * local, device=x.device).repeat_interleave(
+            torch.diff(routes.ends, prepend=routes.ends.new_zeros(1)),
+            output_size=x.size(0),
+        )
+        owner_routing = (
+            AdapterRouting.from_tokens(ids // local, ids, nslots)
+            if nslots > 1
+            else None
+        )
+        # Each row has already been dispatched to a single expert. Apply actual
+        # router weights at the source, where their gradient reaches the router.
+        expert_ids = (ids % local)[:, None]
+        unit_weights = x.new_zeros((x.size(0), local)).scatter_(1, expert_ids, 1)
+        with use_adapter_routing(owner_routing):
+            y = bank(
+                x.unsqueeze(0),
+                router_indices=expert_ids,
+                routing_weights=unit_weights,
+                **lora_kwargs,
+            )
+        local_y = PermuteRows.apply(y.reshape_as(x), recv_inverse, routes.local_order)
+    returned = _Exchange.apply(local_y, routes.receive, routes.send, group, False)
+    values = returned.index_select(0, inverse).reshape(*indices.shape, rows.size(1))
+    weighted = (values * scores.gather(1, indices).unsqueeze(-1)).to(rows.dtype)
+    result = weighted[:, 0]
+    for slot in range(1, top_k):
+        result = result + weighted[:, slot]
+    return result.reshape_as(hidden_states), scores
+
+
+@torch.no_grad()
+def shard_experts(backbone: nn.Module, group: dist.ProcessGroup) -> None:
+    from .packed import PackedExperts
+
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    total = backbone.config.num_local_experts
+    if total % world:
+        raise ValueError(
+            f"{total} GPT-OSS experts cannot be evenly sharded over EP{world}"
+        )
+    count = total // world
+    start = rank * count
+    for layer in backbone.layers:
+        bank = layer.mlp.experts
+        loaded = getattr(bank, "loaded_expert_range", None)
+        if loaded is not None and loaded != (start, start + count):
+            raise ValueError("loaded GPT-OSS expert interval differs from the EP group")
+    for layer in backbone.layers:
+        bank = layer.mlp.experts
+        streamed = getattr(bank, "loaded_expert_range", None) is not None
+        for param in expert_shards(bank):
+            if param.size(0) == total:
+                param.data = param.narrow(0, start, count).clone()
+        if not streamed:
+            for name, buf in bank.named_buffers(recurse=False):
+                setattr(bank, name, buf.narrow(0, start, count).clone())
+        bank.num_experts = count
+        if isinstance(bank, PackedExperts):
+            bank.clear_native_operands()
+        bank.expert_group = group
+        layer.mlp.forward = MethodType(_distributed_mlp, layer.mlp)
+
+
+def _dense_forward(
+    self: torch.nn.Module,
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    matmul: Callable[..., Tensor],
+    source_lora: Tensor | None,
+) -> Tensor:
+    """Use the original [expert, in, out] parameters and the HF top-k router scores."""
+    states = hidden_states.reshape(-1, self.hidden_size)
+    top_k = router_indices.size(1)
+    # HF accumulates into BF16 in ascending expert order. Keep that order per
+    # token, then sort the assignments globally to form contiguous expert groups.
+    assignments = router_indices.sort(dim=1).values.flatten()
+    expert_ids, permutation = assignments.sort()
+    token_ids = permutation // top_k
+    boundaries = torch.arange(1, self.num_experts + 1, device=states.device)
+    offsets = torch.searchsorted(expert_ids, boundaries).int()
+    x = states.index_select(0, token_ids)
+    gate_up = matmul(x, self.gate_up_proj, offs=offsets)
+    gate_up = gate_up + self.gate_up_proj_bias.index_select(0, expert_ids)
+    gate, up = gate_up[:, ::2], gate_up[:, 1::2]
+    adapter = getattr(self, "expert_lora", None)
+    if adapter is not None:
+        adapter, groups = adapter.route_rows(token_ids, offsets)
+        gate_delta, up_delta = adapter.gate_up(
+            states, token_ids, offsets, groups, source_lora
+        )
+        gate, up = gate + gate_delta, up + up_delta
+    gate = gate.clamp(max=self.limit)
+    up = up.clamp(min=-self.limit, max=self.limit)
+    glu = gate * torch.sigmoid(gate * self.alpha)
+    activated = (up + 1) * glu
+    y = matmul(activated, self.down_proj, offs=offsets)
+    y = y + self.down_proj_bias.index_select(0, expert_ids)
+    if adapter is not None:
+        y = y + adapter.down(activated, offsets, groups)
+    y = (y * routing_weights[token_ids, expert_ids, None]).to(states.dtype)
+    by_token = (
+        torch.empty_like(y)
+        .index_copy_(0, permutation, y)
+        .view(-1, top_k, self.hidden_size)
+    )
+    result = by_token[:, 0]
+    for slot in range(1, top_k):
+        result = result + by_token[:, slot]
+    return result.reshape_as(hidden_states)
+
+
+def grouped_forward(
+    self: torch.nn.Module,
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    source_lora: Tensor | None = None,
+) -> Tensor:
+    return _dense_forward(
+        self, hidden_states, router_indices, routing_weights, F.grouped_mm, source_lora
+    )
+
+
+def eager_adapter_forward(
+    self: torch.nn.Module,
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+    source_lora: Tensor | None = None,
+) -> Tensor:
+    from loom.kernels.grouped_linear import split_mm
+
+    return _dense_forward(
+        self, hidden_states, router_indices, routing_weights, split_mm, source_lora
+    )
+
+
+def cute_forward(
+    self: torch.nn.Module,
+    hidden_states: Tensor,
+    router_indices: Tensor,
+    routing_weights: Tensor,
+) -> Tensor:
+    from loom.layers.moe import moe_fn
+
+    group = getattr(self, "expert_group", None)
+    adapter = getattr(self, "expert_lora", None)
+    factors, slots = (
+        adapter.routed_factors(router_indices, group)
+        if adapter is not None
+        else (None, None)
+    )
+    # HF stores [expert,input,output] and a dense score matrix with one
+    # column per expert. Pass views of the original parameters so their HF
+    # checkpoint keys, optimizer identities and autograd edges stay intact.
+    router_indices = router_indices.sort(dim=1).values
+    active_scores = routing_weights.gather(1, router_indices)
+    gate_up, down = (
+        self.native_projections()
+        if hasattr(self, "native_projections")
+        else (self.gate_up_proj.mT, self.down_proj.mT)
+    )
+    plan = getattr(self, "peer_plan", None)
+    with torch.autocast(hidden_states.device.type, enabled=False):
+        out = moe_fn(
+            hidden_states.reshape(-1, self.hidden_size),
+            router_indices,
+            active_scores,
+            gate_up,
+            down,
+            group=group,
+            schedule="packed"
+            if group is not None and factors is not None and plan is None
+            else "serial",
+            ordered_bf16_sum=True,
+            backend="peer" if plan is not None else "cute",
+            peer_plan=plan.for_tokens(router_indices.size(0))
+            if hasattr(plan, "for_tokens")
+            else plan,
+            activation="clipped_swiglu",
+            gate_up_bias=self.gate_up_proj_bias,
+            down_bias=self.down_proj_bias,
+            lora=factors,
+            adapter_slots=slots,
+        )
+    return out.reshape_as(hidden_states)
+
+
+def configure_experts(
+    backbone: nn.Module, backend: str, *, compute: DType = DType.BF16
+) -> None:
+    from .packed import PackedExperts
+
+    banks = [layer.mlp.experts for layer in backbone.layers]
+    # Validate every layer before replacing any kernel on a live model.
+    forward = None
+    label = "triton_decode_bf16_grouped_mm"
+    if compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8) or (
+        compute == DType.BF16
+        and backend == "cute"
+        and isinstance(banks[0], PackedExperts)
+    ):
+        if backend != "cute" or not all(
+            isinstance(bank, PackedExperts) for bank in banks
+        ):
+            raise ValueError(
+                "native block-scaled compute needs the CuTe backend and packed checkpoint weights"
+            )
+        for bank in banks:
+            if (
+                not bank.down_proj_blocks.is_cuda
+                or torch.cuda.get_device_capability(bank.down_proj_blocks.device)[0]
+                != 10
+            ):
+                raise ValueError("packed CuTe experts require Blackwell SM100/SM103")
+            if (bank.alpha, bank.limit) != (1.702, 7):
+                raise ValueError("CuTe clipped SwiGLU requires alpha=1.702 and limit=7")
+        forward = cute_forward
+        label = (
+            "cute_transient_bf16_grouped_mm"
+            if compute == DType.BF16
+            else "cute_blockscaled_grouped_mm"
+        )
+    elif compute != DType.BF16:
+        raise ValueError(f"unsupported expert compute dtype {compute}")
+    elif backend in {"fused", "fused-tiles"}:
+        if not all(isinstance(bank, PackedExperts) for bank in banks):
+            raise ValueError(
+                "fused GPT-OSS experts require resident packed MXFP4 weights"
+            )
+        from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
+
+        if backend == "fused":
+            forward, label = fused_forward, "mxfp4_transient_bf16_grouped_mm_fused"
+        else:
+            forward, label = tile_fused_forward, "triton_packed_grouped_bf16_fused"
+    elif backend in {"grouped", "cute"}:
+        if backend == "grouped" and any(
+            p.requires_grad for bank in banks for p in bank.parameters(recurse=False)
+        ):
+            raise ValueError(
+                "grouped GPT-OSS experts require frozen expert weights (LoRA)"
+            )
+        for bank in banks:
+            for name in ("gate_up_proj", "down_proj"):
+                weight = getattr(bank, name, None)
+                if (
+                    not isinstance(weight, Tensor)
+                    or not weight.is_cuda
+                    or weight.dtype != torch.bfloat16
+                ):
+                    raise ValueError(
+                        f"{backend} GPT-OSS experts require resident BF16 CUDA weights"
+                    )
+            if backend == "cute":
+                if torch.cuda.get_device_capability(bank.gate_up_proj.device)[0] != 10:
+                    raise ValueError(
+                        "CuTe GPT-OSS experts require a Blackwell SM100/SM103 GPU"
+                    )
+                if (bank.alpha, bank.limit) != (1.702, 7):
+                    raise ValueError(
+                        "CuTe GPT-OSS activation requires alpha=1.702 and limit=7"
+                    )
+        if backend == "grouped" and not callable(getattr(F, "grouped_mm", None)):
+            raise ValueError(
+                "grouped GPT-OSS experts require torch.nn.functional.grouped_mm"
+            )
+        forward = cute_forward if backend == "cute" else grouped_forward
+    elif backend != "eager":
+        raise ValueError(
+            "GPT-OSS experts must be eager, grouped, cute, fused or fused-tiles"
+        )
+    for bank in banks:
+        if isinstance(bank, PackedExperts):
+            if bank.forward_dtype != compute:
+                bank.clear_native_operands()
+            bank.forward_dtype = compute
+            bank.projection_backend = label
+        if forward is not None:
+            bank.forward = MethodType(forward, bank)
+        elif hasattr(bank, "gate_up_proj") and hasattr(bank, "expert_lora"):
+            bank.forward = MethodType(eager_adapter_forward, bank)
+        else:
+            bank.__dict__.pop("forward", None)
