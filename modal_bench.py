@@ -31,7 +31,7 @@ image = (
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})
     .pip_install_from_pyproject(
         str(Path(__file__).with_name("pyproject.toml")),
-        optional_dependencies=["fa4-cu13"],
+        optional_dependencies=["fa4-cu13", "cute-moe-cu13"],
     )
     .add_local_python_source("loom")
 )

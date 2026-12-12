@@ -9,6 +9,10 @@ Loom is a multi-LoRA training backend for [Spindle](https://github.com/modal-lab
 - Keep model architectures independent from each other.
 - Focus on Blackwell performance (B200/B300, GB200/GB300).
 
+## Gated expert kernels
+
+Loom shares one routed MoE operator across standard SwiGLU, GPT-OSS clipped gates and Inkling softcaps. Frozen NVFP4 expert banks support BF16 LoRA with FP32 adapter masters. Trainable MXFP8 expert banks use FP32 masters and 32×32 weight scales. Both support expert-parallel dispatch on Blackwell. The Modal experiments time forward and backward on either one GB200 or a 16-GPU NVLink fabric. [Kernels, measurements and reproduction commands](experiments/README.md)
+
 ## Run a benchmark
 
 The current benchmark runs on one GPU or replicated DDP. FSDP, EP and CP are the sharding targets for larger models.
@@ -53,7 +57,8 @@ On GPT-OSS, `--lora-scope all` adapts Q/K/V/O and the gate, up and down projecti
 | `--expert-weights mxfp4 --experts fused` | Keeps the checkpoint blocks and scales resident. Temporarily decodes one projection to BF16 for a native grouped matrix multiply, then releases it. Fuses the gate bias and SwiGLU, and fuses output bias, route weighting and reduction. Backward decodes again for the input gradient. |
 | `--expert-weights mxfp4 --experts fused-tiles` | Decodes tiles inside grouped Triton kernels for forward and input gradients. Uses BF16 matrix multiplies and avoids a full temporary expert projection. |
 | `--expert-weights mxfp4 --experts eager` | Packed correctness reference with temporary BF16 projections and eager pointwise operations. |
-| `--expert-weights bf16` | Keeps expanded BF16 experts resident. Select eager experts for the historical baseline, or `--experts grouped` for frozen native grouped GEMMs. Full-weight training uses the eager path. |
+| `--expert-weights bf16` | Keeps expanded BF16 experts resident. Select eager experts for the historical baseline, or `--experts grouped` for frozen native grouped GEMMs. Full-weight training defaults to the eager path. |
+| `--experts cute` | Uses the shared routed MoE layer for GPT-OSS on SM100/SM103. Base GEMMs and LoRA factors compute in BF16. Supports full training and optional LoRA. Pretrained weights expand to resident BF16. Install `.[cute-moe-cu13]` locally or use the standard Modal image. |
 
 `--attention fa4` uses native per-head sinks and full or causal sliding-window attention on independent rows. `--attention flex` selects the Transformers FlexAttention implementation. `--checkpoint-layers` recomputes each decoder block during backward to reduce retained activations. [Attention provider](loom/kernels/fa4.py)
 
@@ -165,7 +170,7 @@ MFU (%) = 100 × useful FLOPs per update / (mean elapsed seconds × sum of per-G
 
 The `useful_matmul_v1` convention counts two FLOPs per multiply-add, top-k expert assignments, shared experts, router projections and causally visible QK/PV pairs (including sliding windows). Each block processes S real input rows per sequence. The head receives credit for S−1 next-token predictions. LoRA includes adapter gradients and the frozen base projections needed to propagate them. Padding, rematerialization and optimizer arithmetic get no numerator credit. Their elapsed time stays in the corresponding denominator. Elementwise operations and embeddings are outside the estimate. This is an architecture-specific estimate of useful model work; CUPTI traces measure executed kernels. [FLOP formulas](loom/flops.py) · [Independent matmul-counter checks](tests/test_mfu_oracle.py) · [PaLM, Appendix B](https://arxiv.org/abs/2204.02311)
 
-The JSON records integer counts, the aggregate peak and achieved TFLOP/s. Each rank records its peak source and derivation. All MFUs use a dense BF16-equivalent denominator, including runs with MXFP4 expert weights. Nominal dense BF16 peaks per GPU are 989.5 TFLOP/s for H200 SXM, 2,250 for B300 SXM and 2,500 for GB200. A run uses its reported hardware name. Unknown GPU types produce a null MFU unless you supply the dense BF16 peak via `--peak-tflops`. CPU reports use null MFU percentages. Custom providers can implement `estimate_flops(sequence_lengths) -> FlopCount`. The denominator uses nominal peak even if clocks are power-limited. [Peak resolver](loom/hardware.py) · [NVIDIA H200](https://www.nvidia.com/en-us/data-center/h200/) · [HGX B300](https://www.nvidia.com/en-us/data-center/hgx/) · [GB200 NVL72](https://www.nvidia.com/en-us/data-center/gb200-nvl72/)
+The JSON records integer counts, the aggregate peak and achieved TFLOP/s. Each rank records its peak source and derivation. All MFUs use a dense BF16-equivalent denominator, including runs with MXFP4 expert weights. Nominal dense BF16 peaks per GPU are 312 TFLOP/s for A100 (40/80 GB PCIe or SXM4), 362.05 for L40S, 989.5 for H200 SXM, 2,250 for B200 and B300 SXM, and 2,500 for GB200 and GB300. A run uses its reported hardware name. Unknown GPU types produce a null MFU unless you supply the dense BF16 peak via `--peak-tflops`. CPU reports use null MFU percentages. Custom providers can implement `estimate_flops(sequence_lengths) -> FlopCount`. The denominator uses nominal peak even if clocks are power-limited. [Peak resolver](loom/hardware.py) · [NVIDIA H200](https://www.nvidia.com/en-us/data-center/h200/) · [HGX B300](https://www.nvidia.com/en-us/data-center/hgx/) · [GB200 NVL72](https://www.nvidia.com/en-us/data-center/gb200-nvl72/)
 
 ## Perfetto traces
 

@@ -48,16 +48,18 @@ def compare_expert_bank(device, dtype, width):
     }
 
 
-def compare_adapter_model():
+def compare_adapter_model(backend="grouped", rank=8):
     torch.manual_seed(29)
-    base = build_model("gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=8)
+    base = build_model(
+        "gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=rank
+    )
     with torch.no_grad():
         for name, p in base.named_parameters():
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
     grouped = deepcopy(base)
     configure_gpt_oss_training(
-        grouped, attention="eager", checkpoint_layers=True, experts="grouped"
+        grouped, attention="eager", checkpoint_layers=True, experts=backend
     )
     configure_gpt_oss_training(base, attention="eager", checkpoint_layers=True)
     assert grouped.state_dict().keys() == base.state_dict().keys()
@@ -110,3 +112,40 @@ def test_native_grouped_bf16_cuda():
     model = compare_adapter_model()
     assert model["logprobs"]["relative_l2"] < 0.005
     assert max(x["relative_l2"] for x in model["adapter_gradients"].values()) < 0.05
+
+
+def test_cute_gpt_oss_model_forward_backward():
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires Blackwell SM100/SM103")
+    pytest.importorskip("quack")
+    pytest.importorskip("transformers")
+    # Full training checks both checkpoint-native base matrices and the two
+    # trainable expert biases. Rank 8 additionally checks all six LoRA factors.
+    for rank in (0, 8):
+        model = compare_adapter_model("cute", rank=rank)
+        assert model["logprobs"]["relative_l2"] < 0.005
+        for name, diff in model["adapter_gradients"].items():
+            assert diff["relative_l2"] < 0.06, (name, diff)
+
+
+def test_cute_rejects_expert_factor_override_before_kernel_launch():
+    import pytest
+    from loom.layers.gpt_oss_experts import cute_forward
+
+    pytest.importorskip("transformers")
+    model = build_model(
+        "gpt-oss-tiny",
+        dtype=torch.bfloat16,
+        lora_rank=8,
+        numerics={"*experts.gate_proj.lora_B.weight": {"forward": "fp32"}},
+    )
+    bank = model.backbone.layers[0].mlp.experts
+    with pytest.raises(ValueError, match="BF16 operand compute"):
+        cute_forward(
+            bank,
+            torch.empty(1, 1, 64),
+            torch.empty(1, 2, dtype=torch.int64),
+            torch.empty(1, 4),
+        )

@@ -1,0 +1,101 @@
+"""Route rows with known inverses so each adjoint writes its own output row."""
+
+import torch
+
+
+def _inkling_gather(rows, k):
+    # Keep the compiled shape-generic implementation on other hardware and
+    # widths. These launches were selected on a GB200 at the Inkling EP16 shape.
+    return (
+        rows.is_cuda
+        and k == 8
+        and rows.size(1) == 4608
+        and rows.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(rows.device)[0] == 10
+    )
+
+
+class PermuteRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, order, inverse):
+        ctx.save_for_backward(inverse)
+        return rows.index_select(0, order)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        return grad.index_select(0, inverse), None, None
+
+
+def _sum_slots(grad, inverse, k):
+    return (
+        grad.index_select(0, inverse)
+        .reshape(-1, k, grad.size(-1))
+        .sum(dim=1, dtype=torch.float32)
+        .to(grad.dtype)
+    )
+
+
+_sum_slots_cuda = torch.compile(_sum_slots, fullgraph=True, dynamic=True)
+
+
+class DispatchRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, tokens, inverse, k):
+        ctx.save_for_backward(inverse)
+        ctx.k = k
+        return rows.index_select(0, tokens)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        if _inkling_gather(grad, ctx.k):
+            from .routed_gather import gather_sum
+
+            return gather_sum(grad, inverse, ctx.k), None, None, None
+        op = _sum_slots_cuda if grad.is_cuda else _sum_slots
+        return op(grad, inverse, ctx.k), None, None, None
+
+
+def _weighted_sum(rows, inverse, scores):
+    slots = rows.index_select(0, inverse).reshape(*scores.shape, rows.size(1))
+    return (slots.float() * scores.float().unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+
+
+def _weighted_adjoint(grad, rows, order, inverse, scores):
+    # All operations on wide matrices use wire order. Only scalar dot-products
+    # are permuted back to [tokens, top_k].
+    dy = grad.index_select(0, order // scores.size(1)).float()
+    weights = scores.flatten().index_select(0, order)
+    drows = (dy * weights.float().unsqueeze(1)).to(rows.dtype)
+    dots = (dy * rows.float()).sum(dim=1)
+    dscores = dots.index_select(0, inverse).reshape_as(scores).to(scores.dtype)
+    return drows, dscores
+
+
+_combine_cuda = torch.compile(_weighted_sum, fullgraph=True, dynamic=True)
+_dcombine_cuda = torch.compile(_weighted_adjoint, fullgraph=True, dynamic=True)
+
+
+class CombineRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, order, inverse, scores):
+        ctx.save_for_backward(rows, order, inverse, scores)
+        if _inkling_gather(rows, scores.size(1)):
+            from .routed_gather import gather_sum
+
+            return gather_sum(rows, inverse, scores.size(1), scores)
+        op = _combine_cuda if rows.is_cuda else _weighted_sum
+        return op(rows, inverse, scores)
+
+    @staticmethod
+    def backward(ctx, grad):
+        rows, order, inverse, scores = ctx.saved_tensors
+        if _inkling_gather(rows, scores.size(1)):
+            from .routed_gather import route_adjoint
+
+            drows, dscores = route_adjoint(grad, rows, order, scores)
+        else:
+            op = _dcombine_cuda if rows.is_cuda else _weighted_adjoint
+            drows, dscores = op(grad, rows, order, inverse, scores)
+        return drows, None, None, dscores

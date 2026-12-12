@@ -254,6 +254,7 @@ def test_pretrained_cli_resolves_resident_expert_format(monkeypatch):
         (["--expert-weights", "bf16"], ("bf16", "eager")),
         (["--lora-rank", "0"], ("bf16", "eager")),
         (["--experts", "eager"], ("mxfp4", "eager")),
+        (["--experts", "cute"], ("bf16", "cute")),
         (["--experts", "fused-tiles"], ("mxfp4", "fused-tiles")),
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
@@ -265,6 +266,7 @@ def test_pretrained_cli_resolves_resident_expert_format(monkeypatch):
     for flags in (
         ["--lora-scope", "all", "--lora-rank", "0"],
         ["--expert-weights", "mxfp4", "--experts", "grouped"],
+        ["--expert-weights", "mxfp4", "--experts", "cute"],
         ["--expert-weights", "mxfp4", "--lora-rank", "0"],
         ["--expert-weights", "bf16", "--experts", "fused"],
     ):

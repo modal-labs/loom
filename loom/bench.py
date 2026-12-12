@@ -150,7 +150,7 @@ def parse_args():
     )
     parser.add_argument(
         "--experts",
-        choices=["eager", "grouped", "fused", "fused-tiles"],
+        choices=["eager", "grouped", "cute", "fused", "fused-tiles"],
         help="GPT-OSS expert matrix multiplication backend",
     )
     parser.add_argument(
@@ -258,7 +258,9 @@ def parse_args():
         and args.weights == "pretrained"
         and args.expert_weights is None
     ):
-        args.expert_weights = "bf16" if args.lora_rank == 0 else "mxfp4"
+        args.expert_weights = (
+            "bf16" if args.lora_rank == 0 or args.experts == "cute" else "mxfp4"
+        )
     if args.experts is None:
         args.experts = "fused" if args.expert_weights == "mxfp4" else "eager"
     if (
@@ -303,9 +305,9 @@ def parse_args():
         )
     if args.experts in {"fused", "fused-tiles"} and args.expert_weights != "mxfp4":
         parser.error(f"--experts {args.experts} requires --expert-weights mxfp4")
-    if args.expert_weights == "mxfp4" and args.experts == "grouped":
+    if args.expert_weights == "mxfp4" and args.experts in {"grouped", "cute"}:
         parser.error(
-            "--experts grouped requires resident BF16 expert weights; select --expert-weights bf16"
+            f"--experts {args.experts} requires resident BF16 expert weights; select --expert-weights bf16"
         )
     if args.expert_weights == "mxfp4" and not args.lora_rank:
         parser.error(
@@ -654,6 +656,12 @@ def benchmark(args, device, rank, world_size):
         raise ValueError("--head-backend fused requires CUDA and BF16")
     if args.experts == "grouped" and (device.type != "cuda" or dtype != torch.bfloat16):
         raise ValueError("--experts grouped requires CUDA and BF16")
+    if args.experts == "cute" and (
+        device.type != "cuda"
+        or dtype != torch.bfloat16
+        or torch.cuda.get_device_capability(device)[0] != 10
+    ):
+        raise ValueError("--experts cute requires a Blackwell SM100/SM103 GPU and BF16")
     if args.expert_weights == "mxfp4" and (
         device.type != "cuda" or dtype != torch.bfloat16
     ):
