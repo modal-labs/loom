@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from ..kernels.autograd import Function, FunctionCtx
 from ..kernels.routed_rows import CombineRows, DispatchRows, PermuteRows
 from .linear import project_lora_a
 from .moe_config import MoEActivation
@@ -41,23 +42,28 @@ def _exchange(
     return decode_rows(out, rows.size(1), rows.dtype) if fp8 else out
 
 
-class _Exchange(torch.autograd.Function):
+class _ExchangeContext(FunctionCtx):
+    send: Sequence[int]
+    receive: Sequence[int]
+    group: dist.ProcessGroup
+    fp8: bool
+
+
+class _Exchange(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _ExchangeContext,
         rows: Tensor,
         send: Sequence[int],
         receive: Sequence[int],
-        group: dist.ProcessGroup | None,
+        group: dist.ProcessGroup,
         fp8: bool,
     ) -> Tensor:
         ctx.send, ctx.receive, ctx.group, ctx.fp8 = send, receive, group, fp8
         return _exchange(rows, send, receive, group, fp8)
 
     @staticmethod
-    def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, ...]:
+    def backward(ctx: _ExchangeContext, grad: Tensor) -> tuple[Tensor | None, ...]:
         # Compressed communication uses a straight-through adjoint: exchange
         # the actual upstream gradient with a freshly computed per-row scale.
         return (
@@ -69,12 +75,12 @@ class _Exchange(torch.autograd.Function):
         )
 
 
-class _AfterExchange(torch.autograd.Function):
+class _AfterExchange(Function):
     """Order the two collective adjoints even when a rank owns no active experts."""
 
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: FunctionCtx,
         payload: Tensor,
         earlier_exchange: Tensor,
     ) -> Tensor:
@@ -82,9 +88,7 @@ class _AfterExchange(torch.autograd.Function):
         return payload
 
     @staticmethod
-    def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, ...]:
+    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
         return grad, None
 
 
@@ -182,7 +186,7 @@ def moe_fn(
     persistent_plan: PersistentPlan | None = None,
     scatter_plan: ScatterPlan | None = None,
     peer_plan: PeerPlan | NativePeerPlan | None = None,
-    local_mlp: Callable | None = None,
+    local_mlp: Callable[..., Tensor] | None = None,
     kernel_options: dict[str, Any] | None = None,
     wire_dtype: str = "bf16",
     ordered_bf16_sum: bool = False,
@@ -232,6 +236,7 @@ def moe_fn(
             # BF16 and MXFP8 use the same grouped projection and adjoint as local CuTe.
             backend = "cute"
     if backend in {"peer", "nvfp4-peer"}:
+        from ..kernels.blockscaled_moe import NativeFP4Weight
         from ..kernels.nvfp4_peer_moe import NativePeerPlan, fp4_peer_moe
 
         if (
@@ -263,8 +268,8 @@ def moe_fn(
             states,
             expert_ids,
             scores.float(),
-            gate_up,
-            down,
+            cast(NativeFP4Weight, gate_up),
+            cast(NativeFP4Weight, down),
             lora=lora,
             adapter_slots=adapter_slots,
             gate_up_bias=gate_up_bias,
@@ -313,8 +318,8 @@ def moe_fn(
             states,
             expert_ids,
             scores,
-            gate_up,
-            down,
+            cast(Tensor, gate_up),
+            cast(Tensor, down),
             plan=scatter_plan,
             activation=activation,
             **(kernel_options or {}),
@@ -322,6 +327,7 @@ def moe_fn(
     if scatter_plan is not None:
         raise ValueError("scatter_plan requires the scatter backend")
     if backend == "persistent":
+        from ..kernels.inkling_quant import InklingPackedWeight
         from ..kernels.persistent_moe import persistent_moe
 
         if (
@@ -350,6 +356,12 @@ def moe_fn(
         ):
             raise ValueError(
                 "the persistent backend takes bias-free banks and schedules its own communication"
+            )
+        if not isinstance(gate_up, (Tensor, InklingPackedWeight)) or not isinstance(
+            down, (Tensor, InklingPackedWeight)
+        ):
+            raise ValueError(
+                "the persistent backend requires BF16 or packed expert weights"
             )
         return persistent_moe(
             states, expert_ids, scores, gate_up, down, plan=persistent_plan, lora=lora
@@ -391,7 +403,7 @@ def moe_fn(
                 raise ValueError("a CuTe kernel schedule requires the cute backend")
         else:
             from ..kernels.cute_moe import routed_mlp as local_mlp
-    options = {**(kernel_options or {}), "activation": activation}
+    options: dict[str, Any] = {**(kernel_options or {}), "activation": activation}
     if adapter_slots is not None:
         from ..kernels.torch_moe import torch_mlp
 
@@ -450,8 +462,9 @@ def moe_fn(
         raise ValueError(
             "pipeline requires shared LoRA and the adapter epilogue or a native block-scaled bank"
         )
-    parallel = lora is not None and schedule in ("overlap", "pipeline")
-    if parallel and (not states.is_cuda or projection_stream is None):
+    if lora is None or schedule not in ("overlap", "pipeline"):
+        projection_stream = None
+    elif not states.is_cuda or projection_stream is None:
         raise ValueError(
             "overlap requires a CUDA projection stream on the states device"
         )
@@ -462,7 +475,7 @@ def moe_fn(
             event.record()
             events[name] = event
 
-    def project() -> Tensor:
+    def project(lora: tuple[Tensor, ...]) -> Tensor:
         mark("A_start")
         result = _project_source(
             states,
@@ -480,6 +493,7 @@ def moe_fn(
     else:
         # The count exchange and sort handle (expert, adapter) just like a
         # single expert ID. Consecutive subgroups share the same base weights.
+        assert lora is not None
         num_adapters = lora[0].size(0)
         keys = expert_ids.long() * num_adapters + adapter_slots[:, None]
         routes = _plan(keys, local_experts * num_adapters, group)
@@ -509,13 +523,13 @@ def moe_fn(
             else _Exchange.apply(tensor, routes.send, routes.receive, group, compressed)
         )
 
-    if lora is not None and not parallel:
-        reduced = project()
+    if lora is not None and projection_stream is None:
+        reduced = project(lora)
     if lora is not None and schedule == "packed":
         send_rows = dispatch(torch.cat((states, reduced), dim=1))
     else:
         send_rows = dispatch(states)
-    if parallel:
+    if projection_stream is not None:
         main = torch.cuda.current_stream(states.device)
         # Capture input readiness before enqueuing the wide NCCL transfer.
         projection_stream.wait_stream(main)
@@ -528,13 +542,13 @@ def moe_fn(
         payload = _AfterExchange.apply(dispatch(values), incoming)
         return local_order(exchange(payload))
 
-    if parallel:
+    if projection_stream is not None and lora is not None:
         with torch.cuda.stream(projection_stream):
             for tensor in (states, lora[0], lora[2]):
                 tensor.record_stream(projection_stream)
             if adapter_slots is not None:
                 adapter_slots.record_stream(projection_stream)
-            reduced = project()
+            reduced = project(lora)
             if pipeline:
                 # The narrow exchange can run alongside the main-stream W13 GEMM.
                 # Its first consumer joins this stream in the low-rank expansion.
@@ -552,18 +566,19 @@ def moe_fn(
         local_x, local_a = local_x.contiguous(), local_a.contiguous()
     else:
         local_x = local_rows
-        if pipeline:
+        if pipeline and projection_stream is not None:
             local_a = routed_a
             options = {**options, "projection_stream": projection_stream}
             if not local_x.size(0):
                 main.wait_stream(projection_stream)
             local_a.record_stream(main)
         elif lora is not None:
-            if parallel:
+            if projection_stream is not None:
                 main.wait_stream(projection_stream)
                 reduced.record_stream(main)
             local_a = exchange_reduced(reduced)
-    local_y = local_mlp(
+    # Each backend accepts a different subset of weights and keyword options.
+    local_y = cast(Callable[..., Tensor], local_mlp)(
         local_x,
         expert_ends,
         gate_up,

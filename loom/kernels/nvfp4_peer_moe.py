@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
 from ..layers.moe import _project_source
 from ..layers.moe_config import MoEActivation
 from ..numerics import DType
+from .autograd import Function, FunctionCtx
 from .blockscaled_moe import NativeFP4Weight, NativeMXFP4Weight, _project
 from .cute_moe import _FactorProjection
 from .moe_activation import _GatedNVFP4, gated_activation
@@ -226,6 +226,7 @@ def _dispatch_gate_up(
             chunk_rows=plan.gate_chunk_rows,
         )
     else:
+        assert not isinstance(bank, NativeMXFP4Weight)
         pre = gather_gate_up(
             source,
             cu,
@@ -266,13 +267,15 @@ def _return_gate_grad(
     if plan.scatter_dx:
         from .mxfp8_peer_scatter import scatter_input_grad
 
+        assert slots is not None
+        table, _ = plan.slots.buffers()
         route.synchronize()
         scatter_input_grad(
             grad,
             cu,
             bank,
             slots,
-            plan.slots.tensor,
+            table,
             scales=scales,
             rounding=rounding,
             weight_rng=plan.rounding_rng,
@@ -299,10 +302,15 @@ def _return_gate_grad(
     return dx, _sum_peer_rows(low_pointers, dest, dlow.size(1), plan)
 
 
-class _PeerGateUp(torch.autograd.Function):
+class _PeerGateUpCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
+    bank: NativeFP4Weight
+    plan: NativePeerPlan
+
+
+class _PeerGateUp(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _PeerGateUpCtx,
         x: Tensor,
         low: Tensor,
         source: Tensor,
@@ -321,7 +329,7 @@ class _PeerGateUp(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, dpre: Tensor, dlow: Tensor
+        ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
         cu, dest, slots = ctx.saved_tensors
         with torch.profiler.record_function("Gate/up projection backward"):
@@ -431,13 +439,14 @@ def _replay_down_grad(
     """Replay W2 on its expert owner. Only a scalar per route travels back."""
     route = plan.route
     route.synchronize()
-    plan.slots.owner[: plan.tokens].copy_(grad)
+    table, owner = plan.slots.buffers()
+    owner[: plan.tokens].copy_(grad)
     route.buffers[1][0][: scores.numel()].copy_(scores.view(-1))
     route.synchronize()
     if down_b.ndim == 2:
         residual = F.linear(reduced, down_b)
     else:
-        from quack.gemm_interface import gemm
+        from .quack import gemm
 
         residual = gemm(reduced, down_b.mT, cu_seqlens_m=lora_cu, tuned=False)
     # The original dispatch map was cloned in forward. Its symmetric int64
@@ -454,7 +463,7 @@ def _replay_down_grad(
                 (operand, scales, outer), cu, bank, None, values, residual, bias
             )
         _gather_and_dot[(source.numel(),)](
-            plan.slots.tensor,
+            table,
             route.weight_pointers,
             route.route_pointers,
             source,
@@ -468,18 +477,32 @@ def _replay_down_grad(
         )
     route.synchronize()
     ds = (
-        route.buffers[2][0]
-        .view(torch.float32)[: scores.numel()]
-        .view_as(scores)
-        .clone()
+        route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
     )
     return residual, ds
 
 
-class _PeerDown(torch.autograd.Function):
+# Saved only for the W2 replay path. Bias and the packed operand scales are optional.
+type _DownReplay = tuple[
+    Tensor, Tensor, Tensor, Tensor | None, Tensor, Tensor | None, Tensor | None
+]
+
+
+class _PeerDownCtx(
+    FunctionCtx[
+        Tensor, Tensor, Tensor | None, Tensor, Tensor | None, *tuple[Tensor | None, ...]
+    ]
+):
+    ordered: bool
+    activation: str
+    bank: NativeFP4Weight
+    plan: NativePeerPlan
+
+
+class _PeerDown(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _PeerDownCtx,
         act: Tensor,
         residual: Tensor | None,
         scores: Tensor,
@@ -499,8 +522,9 @@ class _PeerDown(torch.autograd.Function):
             # The W13 gather and W2 scatter share these VMM mappings. All peers
             # must finish reading this rank's source tokens before we reuse them.
             plan.route.synchronize()
+        table, owner = plan.slots.buffers()
         packed = scatter_down(
-            act, cu, bank, slots, plan.slots.tensor, residual, packed=packed, bias=bias
+            act, cu, bank, slots, table, residual, packed=packed, bias=bias
         )
         if replay:
             # MXFP8 reconstruction changes FP4 rounding decisions. Keep the exact
@@ -526,7 +550,7 @@ class _PeerDown(torch.autograd.Function):
             from .expert_mix import _mix_forward
 
             _mix_forward[(plan.tokens,)](
-                plan.slots.owner,
+                owner,
                 scores,
                 None,
                 None,
@@ -549,8 +573,10 @@ class _PeerDown(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        scores, source, dest, cu, saved, *replay = ctx.saved_tensors
+    def backward(ctx: _PeerDownCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        tensors = ctx.saved_tensors
+        scores, source, dest, cu, saved = tensors[:5]
+        replay = tensors[5:]
         with torch.profiler.record_function("Down projection backward"):
             plan = ctx.plan
             grad = grad.contiguous()
@@ -565,7 +591,7 @@ class _PeerDown(torch.autograd.Function):
                     ctx.bank,
                     ctx.ordered,
                     ctx.activation,
-                    *replay,
+                    *cast(_DownReplay, replay),
                 )
                 da = _project(
                     dy,
@@ -577,6 +603,7 @@ class _PeerDown(torch.autograd.Function):
             if plan.push_dy:
                 from .mxfp8_peer_gather import push_down_grad
 
+                assert dest is not None
                 da, dy, ds = push_down_grad(
                     grad,
                     scores,
@@ -716,6 +743,7 @@ def fp4_peer_moe(
         from ..layers.mixed_lora import validate_mixed_lora
 
         validate_mixed_lora(x, gate_up, down, lora, adapter_slots)
+        assert lora is not None
         adapter_slots.record_stream(torch.cuda.current_stream(x.device))
         num_adapters = lora[0].shape[0]
         if num_adapters == 1:

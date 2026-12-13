@@ -150,7 +150,7 @@ def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
 
         def state(seed: int) -> TrainingState:
             model = torch.nn.Linear(2, 2)
-            model.fsdp_rounding_rng = SeedGenerator(seed + 128, device="cpu")
+            setattr(model, "fsdp_rounding_rng", SeedGenerator(seed + 128, device="cpu"))
             optim = torch.optim.AdamW(model.parameters())
             model(torch.ones(1, 2)).sum().backward()
             optim.step()
@@ -159,6 +159,9 @@ def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
             )
 
         original = state(9 + rank)
+        assert (
+            original.rounding_rng is not None and original.fsdp_rounding_rng is not None
+        )
         original.rounding_rng.reserve(19 + 11 * rank)
         original.fsdp_rounding_rng.reserve(7 + 31 * rank)
         dcp.save({"train": original}, checkpoint_id=checkpoint)
@@ -222,7 +225,7 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         for a, b in zip(
             original.model.parameters(), resumed.model.parameters(), strict=True
         ):
-            assert isinstance(a, DTensor)
+            assert isinstance(a, DTensor) and isinstance(b, DTensor)
             torch.testing.assert_close(a.to_local(), b.to_local(), rtol=0, atol=0)
     finally:
         dist.destroy_process_group()

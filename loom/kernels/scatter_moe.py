@@ -9,9 +9,9 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
+from .autograd import Function, FunctionCtx
 from .cute_moe import _config, _project
 from .nvlink_moe import (
     PeerPlan,
@@ -105,7 +105,7 @@ def prepare_scatter_moe(
         graphable=True,
     )
     table = PeerSlots(group, device, tokens * topk, hidden)
-    if table.tensor.size(0) < capacity or table.tensor.size(0) >= 2**31 - 1:
+    if not capacity <= table.stride * group.size() < 2**31 - 1:
         table.close()
         raise ValueError(
             "scatter GEMM needs at least capacity slots and signed 32-bit addressing"
@@ -113,10 +113,28 @@ def prepare_scatter_moe(
     return ScatterPlan(group, plan, table, tokens, topk, hidden, experts_per_rank)
 
 
-class _ScatterMoE(torch.autograd.Function):
+class _ScatterMoECtx(
+    FunctionCtx[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor | None,
+    ]
+):
+    plan: ScatterPlan
+    activation: str
+
+
+class _ScatterMoE(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _ScatterMoECtx,
         x: Tensor,
         ids: Tensor,
         score: Tensor,
@@ -128,6 +146,7 @@ class _ScatterMoE(torch.autograd.Function):
     ) -> Tensor:
         from .cute_moe_epilogues import expert_epilogues
 
+        assert plan.route is not None
         source, dest, ends = _device_routes(ids, gu.size(0), plan.route)
         slots = torch.where(
             source < 0, -1, (source >> 32) * plan.slots.stride + (source & 0xFFFFFFFF)
@@ -160,10 +179,11 @@ class _ScatterMoE(torch.autograd.Function):
         if scatter_forward:
             # The earlier route.stage(x) includes an all-rank fence after the
             # preceding call's readers and before any of these remote writes.
-            scatter_project(act, down, cu, slots, plan.slots.tensor)
+            table, owner = plan.slots.buffers()
+            scatter_project(act, down, cu, slots, table)
             plan.route.synchronize()
             _consume[grid](
-                plan.slots.owner,
+                owner,
                 score,
                 y,
                 snapshot,
@@ -197,7 +217,7 @@ class _ScatterMoE(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, grad: Tensor
+        ctx: _ScatterMoECtx, grad: Tensor
     ) -> tuple[
         Tensor | None,
         None,
@@ -208,9 +228,8 @@ class _ScatterMoE(torch.autograd.Function):
         None,
         None,
     ]:
-        from quack.gemm_interface import gemm
-
         from .cute_moe_epilogues import expert_epilogues
+        from .quack import gemm
 
         lx, gu, down, cu, pre, act, source, slots, score, snapshot = ctx.saved_tensors
         plan = ctx.plan
@@ -255,11 +274,12 @@ class _ScatterMoE(torch.autograd.Function):
         )["D"]
         dx = None
         if ctx.needs_input_grad[0]:
-            scatter_project(dpre, gu.mT, cu, slots, plan.slots.tensor)
+            table, owner = plan.slots.buffers()
+            scatter_project(dpre, gu.mT, cu, slots, table)
             plan.route.synchronize()
             dx = torch.empty_like(grad)
             _consume[(grad.size(0), triton.cdiv(plan.hidden, 512))](
-                plan.slots.owner,
+                owner,
                 score,
                 dx,
                 None,
@@ -313,9 +333,7 @@ def scatter_moe(
         or ids.dtype not in (torch.int32, torch.int64)
         or scores.dtype != torch.float32
         or any(v.dtype != torch.bfloat16 for v in (x, gate_up, down))
-        or any(
-            v.device != plan.slots.owner.device for v in (x, ids, scores, gate_up, down)
-        )
+        or any(v.device != plan.slots.device for v in (x, ids, scores, gate_up, down))
     ):
         raise ValueError(
             "expected BF16 sources and trainable expert banks matching the prepared plan"

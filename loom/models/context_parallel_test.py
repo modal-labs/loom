@@ -23,6 +23,7 @@ def _compare_packed_model(rank: int, rendezvous: str) -> None:
         lengths = (3, 7, 3)  # The middle document spans both ranks.
         packed = PackedDocuments.from_lengths(lengths, "cpu")
         sl = slice(0, 7) if rank == 0 else slice(7, 13)
+        assert dist.group.WORLD is not None
         shard = ContextShard(
             dist.group.WORLD, packed.position_ids[:, sl], packed, sl.start, 13, (7, 6)
         )

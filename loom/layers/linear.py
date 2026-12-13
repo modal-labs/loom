@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
+from typing import cast
 
 import torch
 from torch import Tensor, nn
-from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
+from ..kernels.autograd import Function, FunctionCtx
 from ..tracing import adapter_range
 from .adapter_routing import current_adapter_routing
 from .lora_config import LoRAConfig
@@ -28,7 +29,7 @@ _replay: ContextVar[_NormReplay | None] = ContextVar("loom_norm_replay", default
 
 
 @contextmanager
-def replay_lora_inputs() -> Iterator[None]:
+def replay_lora_inputs() -> Generator[None]:
     """Allow projections to recover normalized inputs from saved residuals."""
     token = _replay.set(_NormReplay())
     try:
@@ -46,12 +47,16 @@ def normalized_input(x: Tensor, normalize: Callable[[Tensor], Tensor]) -> Tensor
     return out
 
 
-class _ReplayLinear(torch.autograd.Function):
+class _ReplayContext(FunctionCtx[Tensor, Tensor]):
+    normalize: Callable[[Tensor], Tensor]
+
+
+class _ReplayLinear(Function):
     """Use the normal input edge for dX. Only dA needs to replay normalization."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _ReplayContext,
         x: Tensor,
         weight: Tensor,
         residual: Tensor,
@@ -62,7 +67,9 @@ class _ReplayLinear(torch.autograd.Function):
         return F.linear(x, weight)
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, Tensor, None, None]:
+    def backward(
+        ctx: _ReplayContext, grad: Tensor
+    ) -> tuple[Tensor, Tensor, None, None]:
         weight, residual = ctx.saved_tensors
         rows = ctx.normalize(residual).reshape(-1, weight.size(1))
         return grad @ weight, grad.reshape(-1, weight.size(0)).T @ rows, None, None
@@ -143,6 +150,9 @@ class _LinearFactors(nn.Module):
 class LoRALinear(nn.Module):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
+    bias: nn.Parameter | None
+    loom_head_backend: str
+
     def __init__(
         self,
         base: nn.Linear,
@@ -195,7 +205,9 @@ class LoRALinear(nn.Module):
     def adapter_for_slot(self, slot: int) -> LoRALinear | _LinearFactors:
         if not 0 <= slot < self.num_adapters:
             raise ValueError("dense LoRA slot out of range")
-        return self if slot == 0 else self.extra_adapters[slot - 1]
+        return (
+            self if slot == 0 else cast(_LinearFactors, self.extra_adapters[slot - 1])
+        )
 
     def _update(self, x: Tensor, factors: LoRALinear | _LinearFactors) -> Tensor:
         if factors.lora_A.out_features == 0:
@@ -399,7 +411,7 @@ def project_lora_qkv(
         or hooks._global_backward_hooks
         or hooks._global_backward_pre_hooks
     ):
-        results = _contiguous_projections(x, projections)
+        results = _contiguous_projections(x, cast(tuple[LoRALinear, ...], projections))
         if results is not None:
             return results
     return tuple(proj(x) for proj in projections)
@@ -448,9 +460,9 @@ def attach_lora(model: nn.Module, rank: int, *, num_adapters: int = 1) -> None:
     model.requires_grad_(False)
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)
-    model.num_adapters = num_adapters
+    setattr(model, "num_adapters", num_adapters)
     if num_adapters > 1:
-        model.ddp_find_unused_parameters = True
+        setattr(model, "ddp_find_unused_parameters", True)
 
 
 def attach_configured_lora(
@@ -491,9 +503,11 @@ def attach_configured_lora(
     model.requires_grad_(False)
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)
-    model.lora_targets = tuple(replacements)
-    model.lora_adapters = configs
-    model.num_adapters = len(configs)
-    model.ddp_find_unused_parameters = (
-        getattr(model, "ddp_find_unused_parameters", False) or len(configs) > 1
+    setattr(model, "lora_targets", tuple(replacements))
+    setattr(model, "lora_adapters", configs)
+    setattr(model, "num_adapters", len(configs))
+    setattr(
+        model,
+        "ddp_find_unused_parameters",
+        getattr(model, "ddp_find_unused_parameters", False) or len(configs) > 1,
     )

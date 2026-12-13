@@ -106,7 +106,12 @@ def mixed_mlp(
     cluster_n: int = 1,
 ) -> Tensor:
     """Wide projections use expert groups. LoRA uses (expert, adapter) subgroups."""
-    from ..kernels.torch_moe import _activation, _activation_cuda, _reference_projection
+    from ..kernels.torch_moe import (
+        _activation,
+        _activation_cuda,
+        _reference_projection,
+        is_native_weight,
+    )
 
     if schedule not in ("base", "adapter"):
         raise ValueError("unknown MoE kernel schedule")
@@ -128,7 +133,7 @@ def mixed_mlp(
     def project(
         x: Tensor, bank: ExpertWeight, waves: GateWaves | None = None
     ) -> Tensor:
-        if getattr(bank, "native_blockscaled", False):
+        if is_native_weight(bank):
             return bank.project(x, cu, waves=waves)
         if backend == "cute":
             return _ExpertProjection.apply(x, bank, cu, config, waves)

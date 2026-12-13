@@ -12,11 +12,10 @@ from dataclasses import asdict, replace
 from itertools import groupby
 from pathlib import Path
 from statistics import mean
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-from torch import nn
 from torch.distributed.tensor import DTensor
 
 from .engine import (
@@ -39,7 +38,7 @@ from .models import (
     resolve_lora_scope,
 )
 from .numerics import DType, UnrepresentedDType
-from .parallelism import default_ep_backend
+from .parallelism import default_ep_backend, expert_shards
 from .token_file import (
     RaggedRows,
     file_microbatches,
@@ -60,6 +59,9 @@ from .train import (
     training_device,
     training_optimizer,
 )
+
+if TYPE_CHECKING:
+    from .models.gpt_oss import GptOssLM
 
 DEFAULT_MICROBATCHES = 4
 
@@ -514,7 +516,7 @@ def summarize_mfu(
 
 
 def gpt_oss_expert_precision(
-    model: nn.Module, backend: str, pretrained: bool
+    model: GptOssLM, backend: str, pretrained: bool
 ) -> dict[str, Any]:
     banks = [layer.mlp.experts for layer in model.backbone.layers]
     projection_tensors = [
@@ -545,7 +547,7 @@ def gpt_oss_expert_precision(
         }
     ep = getattr(model, "expert_parallel", None)
     degree = dist.get_world_size(ep.group) if ep is not None else 1
-    sharded = set(model.expert_sharded_parameters()) if ep is not None else set()
+    sharded = expert_shards(model) if ep is not None else set()
     logical_elements *= degree
     metadata.update(
         experts_per_rank=banks[0].down_proj_bias.shape[0],
@@ -661,9 +663,8 @@ def benchmark(
             raise ValueError(
                 "--head-backend fused requires a frozen linear output head"
             )
-        model.lm_head.loom_head_backend = "fused"
-    elif args.head_backend in {"quack", "combined"}:
-        model.lm_head.loom_head_backend = args.head_backend
+    if args.head_backend in {"fused", "quack", "combined"}:
+        setattr(model.lm_head, "loom_head_backend", args.head_backend)
     if args.model in GPT_OSS_PRESETS and (
         args.attention != "eager"
         or args.checkpoint_layers
@@ -677,15 +678,9 @@ def benchmark(
             attention=args.attention,
             checkpoint_layers=args.checkpoint_layers,
             experts=args.experts,
-            **(
-                {
-                    "expert_compute": DType(args.expert_compute),
-                    "expert_grad_rounding": args.expert_grad_rounding,
-                }
-                if args.expert_compute != "bf16"
-                else {}
-            ),
-            **({"fuse_dense": True} if args.fuse_dense else {}),
+            expert_compute=DType(args.expert_compute),
+            expert_grad_rounding=args.expert_grad_rounding,
+            fuse_dense=args.fuse_dense,
         )
     if cp > 1:
         configure_cp = getattr(model, "configure_context_parallel", None)
@@ -707,7 +702,8 @@ def benchmark(
         model, backend=args.ep_backend, tokens_per_rank=tokens_per_rank
     )
     if args.moe_save_preactivation:
-        model.configure_moe_recompute(DType(args.moe_save_preactivation))
+        configure_recompute = getattr(model, "configure_moe_recompute")
+        configure_recompute(DType(args.moe_save_preactivation))
     from .parameter_policy import configure_fsdp_transport
 
     try:
@@ -725,7 +721,7 @@ def benchmark(
         # A custom provider can train with its own unmodeled formats.
         numerics = None
         numerics_unavailable = str(error)
-    sharded = set(model.expert_sharded_parameters()) if ep_backend else set()
+    sharded = expert_shards(model) if ep_backend else set()
     parameter_count = 0
     trainable_by_dtype = Counter()
     for p in model.parameters():
@@ -766,6 +762,7 @@ def benchmark(
         ]
         document_order = sorted(range(doc_count), key=source_slots.__getitem__)
     if isinstance(rows, RaggedRows):
+        assert context is not None
         layout, widths, row_range = plan_ragged_batches(
             rows,
             global_tokens=args.global_batch_tokens,
@@ -790,12 +787,13 @@ def benchmark(
             widths = None
     real_lengths = [length for microbatch in layout for length in microbatch]
     pad_token_id = getattr(model, "pad_token_id", 0)
+    vocab_size: int = getattr(model, "vocab_size")
     if rows is not None:
         batches = file_microbatches(
             rows,
             layout,
             row_range[0],
-            model.vocab_size,
+            vocab_size,
             device,
             widths,
             pad_token_id,
@@ -808,7 +806,7 @@ def benchmark(
     else:
         batches = materialize_batches(
             layout,
-            model.vocab_size,
+            vocab_size,
             args.seed + dp_rank + 1,
             device,
             args.pad_to_longest,
@@ -817,6 +815,7 @@ def benchmark(
     document_slots = None
     if args.num_adapters > 1:
         if document_order is not None:
+            assert source_slots is not None
             local_sources = document_order[row_range[0] : row_range[1]]
             document_slots = [source_slots[i] for i in local_sources]
         else:
@@ -879,7 +878,7 @@ def benchmark(
         else sum(context_shard_widths(b.input_ids.size(1), cp, balance_causal))
         for b in batches
     ]
-    local = {
+    local: dict[str, Any] = {
         "rank": rank,
         "dp_rank": dp_rank,
         "fsdp_rank": rank % args.parallelism.fsdp,
@@ -936,6 +935,8 @@ def benchmark(
     if args.routing:
         from .layers.adapter_routing import AdapterRouting, use_adapter_routing
 
+        # FSDP wraps this method during optimizer setup. Resolve it after sharding.
+        count_expert_rows = getattr(model, "expert_row_counts")
         counts = []
         for logical_batch in batches:
             batch = prepare_microbatch(
@@ -955,7 +956,7 @@ def benchmark(
             if context_group is not None:
                 options["context_parallel"] = batch["context_parallel"]
             with torch.no_grad(), use_adapter_routing(routing):
-                counts.append(model.expert_row_counts(batch["input_ids"], **options))
+                counts.append(count_expert_rows(batch["input_ids"], **options))
         local["expert_rows_by_layer"] = torch.stack(counts).sum(0).tolist()
     if args.trace_dir:
         from .tracing import capture_trace
@@ -983,9 +984,8 @@ def benchmark(
     close_experts = getattr(model, "close_expert_parallel", None)
     if ep_backend and close_experts is not None:
         close_experts()
-    ranks = [local]
+    ranks = [local] * world_size
     if world_size > 1:
-        ranks = [None] * world_size
         dist.all_gather_object(ranks, local)
     if rank != 0:
         return
@@ -993,6 +993,9 @@ def benchmark(
     steps, averages = summarize(ranks, real_tokens, world_size)
     expert_precision = None
     if args.model in GPT_OSS_PRESETS:
+        from .models.gpt_oss import GptOssLM
+
+        assert isinstance(model, GptOssLM)
         expert_precision = gpt_oss_expert_precision(
             model, args.experts, args.weights == "pretrained"
         )
@@ -1011,7 +1014,7 @@ def benchmark(
         "num_adapters": args.num_adapters,
         "lora_adapters": args.lora_adapters,
         "lora_scope": args.lora_scope,
-        "lora_targets": list(model.lora_targets) if args.lora_rank else [],
+        "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "head_backend": args.head_backend,
         "attention": args.attention if args.model in GPT_OSS_PRESETS else None,

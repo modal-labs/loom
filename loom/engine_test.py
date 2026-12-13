@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -14,14 +16,18 @@ from loom.engine import (
     Microbatch,
     PackedDocuments,
     StepRunner,
+    _deterministic,
     chunked_target_logprobs,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
+from loom.layers import LoRALinear
 from loom.train import temporary_update
 
 
 class TokenClassifier(nn.Module):
+    rounding_rng: SeedGenerator
+
     def __init__(self) -> None:
         super().__init__()
         self.embedding = nn.Embedding(17, 5)
@@ -38,6 +44,7 @@ def test_packed_microbatch_expands_document_slots_including_physical_padding() -
     packed = PackedDocuments.from_lengths([4, 2, 3], device="cpu")
     ids = torch.arange(9).view(1, -1)
     batch = Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0, 1]))
+    assert batch.adapter_slots is not None
     assert batch.adapter_slots.tolist() == [[2, 2, 2, 2, 0, 0, 1, 1, 1]]
     with pytest.raises(ValueError, match="slot"):
         Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0]))
@@ -63,12 +70,18 @@ def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None
         for p, q in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(p, q, rtol=1e-5, atol=2e-6)
     for layer in model.modules():
-        if getattr(layer, "num_adapters", 0) == 3 and hasattr(
-            layer, "adapter_for_slot"
-        ):
+        if isinstance(layer, LoRALinear) and layer.num_adapters == 3:
             w = layer.adapter_for_slot(2).lora_A.weight
             assert w.grad is None
             assert optim.state[w]["step"].item() == 1
+
+
+def _grad_norm(model: nn.Module) -> float:
+    grads = []
+    for p in model.parameters():
+        assert p.grad is not None
+        grads.append(p.grad.flatten())
+    return torch.cat(grads).norm().item()
 
 
 def batches_for_rank(rank: int) -> list[Microbatch]:
@@ -131,7 +144,9 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     cursor = model.rounding_rng.state_dict()
     torch_state = torch.get_rng_state()
 
-    def draw_randomness(module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
+    def draw_randomness(
+        module: TokenClassifier, inputs: tuple[torch.Tensor, ...]
+    ) -> None:
         module.rounding_rng.reserve_rounding(inputs[0].numel())
         torch.rand(1)
 
@@ -221,10 +236,7 @@ def _run_distributed_update(rank: int, rendezvous: str) -> None:
         assert result.target_tokens == 5
         assert result.loss == pytest.approx(expected, rel=1e-6)
         assert_update_agrees(model, reference)
-        expected_norm = torch.cat(
-            [p.grad.flatten() for p in reference.parameters()]
-        ).norm()
-        assert result.grad_norm == pytest.approx(expected_norm.item())
+        assert result.grad_norm == pytest.approx(_grad_norm(reference))
     finally:
         dist.destroy_process_group()
 
@@ -235,13 +247,13 @@ def test_two_rank_accumulation_with_empty_local_targets(tmp_path: Path) -> None:
 
 def test_actor_callbacks_control_objective_and_update() -> None:
     previous_mode = torch.get_deterministic_debug_mode()
-    previous_fill = torch.utils.deterministic.fill_uninitialized_memory
+    previous_fill = _deterministic.fill_uninitialized_memory
     torch.manual_seed(10)
     model = nn.Linear(2, 3)
     reference = deepcopy(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
-    batches = [
+    batches: list[dict[str, object]] = [
         {"features": torch.randn(2, 2), "weight": -0.5, "uid": "a"},
         {"features": torch.randn(1, 2), "weight": 2.0, "uid": "b"},
     ]
@@ -250,7 +262,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
         # FlashAttention chooses its backward reduction order during forward.
         assert torch.are_deterministic_algorithms_enabled()
         assert not torch.is_deterministic_algorithms_warn_only_enabled()
-        assert not torch.utils.deterministic.fill_uninitialized_memory
+        assert not _deterministic.fill_uninitialized_memory
         return module(batch["features"])
 
     runner = StepRunner(model, optimizer, forward_fn=forward)
@@ -269,7 +281,9 @@ def test_actor_callbacks_control_objective_and_update() -> None:
         logits: torch.Tensor, batch: dict[str, object]
     ) -> tuple[torch.Tensor, dict[str, object]]:
         # The closure supplies an arbitrary objective with its own step-wide scale.
-        return logits.square().sum() * batch["weight"], {"uid": batch["uid"]}
+        weight = batch["weight"]
+        assert isinstance(weight, float)
+        return logits.square().sum() * weight, {"uid": batch["uid"]}
 
     processed = []
 
@@ -290,16 +304,16 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     logs = runner.forward_backward_step(lazy_batches(), record_objective)
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert logs == [{"uid": "a"}, {"uid": "b"}]
-    loss = sum(objective(reference(batch["features"]), batch)[0] for batch in batches)
+    loss = torch.stack(
+        [objective(reference(batch["features"]), batch)[0] for batch in batches]
+    ).sum()
     loss.backward()
     # No weights have changed until apply_step and the closure's scale is exact.
     assert_update_agrees(model, reference)
-    expected_norm = (
-        torch.cat([p.grad.flatten() for p in reference.parameters()]).norm().item()
-    )
+    expected_norm = _grad_norm(reference)
     metrics = runner.apply_step()
     assert torch.get_deterministic_debug_mode() == previous_mode
-    assert torch.utils.deterministic.fill_uninitialized_memory == previous_fill
+    assert _deterministic.fill_uninitialized_memory == previous_fill
     reference_optimizer.step()
     assert metrics.grad_norm == pytest.approx(expected_norm)
     assert metrics.extra_metrics == {}

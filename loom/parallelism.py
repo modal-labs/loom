@@ -12,6 +12,12 @@ if TYPE_CHECKING:
     from .engine import PackedDocuments
 
 
+def expert_shards(model: nn.Module) -> set[nn.Parameter]:
+    """Collect the model-provided parameters owned by this expert rank."""
+    parameters = getattr(model, "expert_sharded_parameters")
+    return set(parameters())
+
+
 def default_ep_backend(ep: int) -> str:
     """Use direct peer waves only for a local Blackwell group with P2P access."""
     import os
@@ -175,6 +181,7 @@ class Parallelism:
 
         self.validate_runtime(dist.get_world_size())
         if self.ep == self.num_gpus:
+            assert dist.group.WORLD is not None
             return ExpertParallel(dist.group.WORLD, None)
         group, _ = dist.new_subgroups(group_size=self.ep, group_desc="loom_ep")
         copies = [

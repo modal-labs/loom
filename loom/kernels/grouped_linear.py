@@ -5,6 +5,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..tracing import adapter_range
+from .autograd import Function, FunctionCtx
 
 
 def split_mm(rows: Tensor, bank: Tensor, *, offs: Tensor) -> Tensor:
@@ -13,10 +14,10 @@ def split_mm(rows: Tensor, bank: Tensor, *, offs: Tensor) -> Tensor:
     return torch.cat([part @ matrix for part, matrix in zip(parts, bank, strict=True)])
 
 
-class _GroupedLinear(torch.autograd.Function):
+class _GroupedLinear(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: FunctionCtx,
         x: Tensor,
         weights: Tensor,
         ends: Tensor,
@@ -26,7 +27,7 @@ class _GroupedLinear(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: FunctionCtx, grad: Tensor
     ) -> tuple[Tensor | None, Tensor | None, None]:
         # A sliced/interleaved caller can supply a non-GEMM-compatible stride.
         x, weights, ends = ctx.saved_tensors

@@ -15,8 +15,9 @@ from torch.distributed.tensor import DTensor
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.kernels._testing import reference_attention
+from loom.layers import LoRALinear
 from loom.models.gpt_oss.packed_test import make_packed
-from loom.parallelism import Parallelism
+from loom.parallelism import Parallelism, expert_shards
 from loom.train import temporary_update, training_optimizer
 from loom.training_state import TrainingState
 
@@ -39,7 +40,7 @@ def _check_expert_resume(
         def full(value: torch.Tensor) -> torch.Tensor:
             return value.full_tensor() if isinstance(value, DTensor) else value
 
-        owned = set(state.model.expert_sharded_parameters())
+        owned = expert_shards(state.model)
         return {
             name: (
                 full(p),
@@ -133,6 +134,7 @@ def _compare(rank: int, root: Path) -> None:
         runner, optimizer = training_optimizer(
             model, torch.device("cpu"), 0.001, parallelism=mesh
         )
+        assert isinstance(model.lm_head, LoRALinear)
         dense = model.lm_head.lora_B.weight
         assert isinstance(dense, DTensor)
         assert dense.to_local().numel() * mesh.fsdp == dense.numel()
@@ -169,6 +171,7 @@ def _compare(rank: int, root: Path) -> None:
                 if isinstance(value, DTensor):
                     value = value.full_tensor()
                 if p in owners:
+                    assert expected is not None
                     expected = expected.chunk(mesh.ep)[rank % mesh.ep]
                 torch.testing.assert_close(
                     value, expected, atol=2e-6, rtol=5e-5, msg=name

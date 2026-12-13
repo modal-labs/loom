@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
+from transformers import GptOssConfig
 
 from loom.layers import Linear, LoRALinear
 from loom.models.gpt_oss.experts import attach_expert_lora
@@ -60,11 +59,11 @@ def test_fsdp_transport_directions_are_independent() -> None:
 
 def test_discover_packed_and_trainable_storage() -> None:
     model = nn.Module()
-    model.mlp = nn.Module()
+    model.mlp = mlp = nn.Module()
     bank = PackedExperts(
-        SimpleNamespace(num_local_experts=2, hidden_size=32, intermediate_size=32)
+        GptOssConfig(num_local_experts=2, hidden_size=32, intermediate_size=32)
     )
-    model.mlp.experts = bank
+    mlp.experts = bank
     attach_expert_lora(bank, 2)
     model.q_proj = adapted_layer()
     model.low_precision = nn.Parameter(torch.ones(3, dtype=torch.float16))
@@ -173,8 +172,7 @@ def test_validate_all_before_mutating(
 
 def test_tied_aliases_share_rules_and_report_names() -> None:
     model = nn.Module()
-    model.first = adapted_layer()
-    model.other = model.first
+    model.first = model.other = first = adapted_layer()
     rules = {"first.lora_A.weight": {"forward": "fp32"}}
     policies = configure_parameter_numerics(model, rules)
     assert policies["first.lora_A.weight"] == policies["other.lora_A.weight"]
@@ -185,13 +183,13 @@ def test_tied_aliases_share_rules_and_report_names() -> None:
         configure_parameter_numerics(
             model, {**rules, "other.lora_A.weight": {"forward": "fp16"}}
         )
-    assert model.first.compute_dtypes["lora_A"] == torch.float32
+    assert first.compute_dtypes["lora_A"] == torch.float32
 
 
 def test_native_linear_fp32_master_bf16_compute() -> None:
     model = nn.Module()
-    model.proj = Linear(4, 3, bias=False)
-    model.frozen = adapted_layer()
+    model.proj = proj = Linear(4, 3, bias=False)
+    model.frozen = frozen = adapted_layer()
     model.biased = Linear(3, 3, bias=True)
     policies = configure_parameter_numerics(
         model,
@@ -199,8 +197,8 @@ def test_native_linear_fp32_master_bf16_compute() -> None:
         parallelism=Parallelism(num_gpus=2),
     )
     assert policies["proj.weight"] == ParameterNumerics(gradient_all_reduce=DType.FP32)
-    assert model.proj.compute_dtypes["weight"] == torch.bfloat16
-    assert model.frozen.compute_dtypes["weight"] == torch.float32
+    assert proj.compute_dtypes["weight"] == torch.bfloat16
+    assert frozen.compute_dtypes["weight"] == torch.float32
     assert policies["frozen.weight"].master is None
     assert policies["frozen.weight"].storage == DType.BF16
     assert policies["frozen.lora_A.weight"].forward == DType.BF16
@@ -214,7 +212,7 @@ def test_native_linear_fp32_master_bf16_compute() -> None:
 
 def test_provider_can_declare_fp32_compute_with_bf16_storage() -> None:
     model = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
-    model.weight_operand_dtypes = {"weight": torch.float32}
+    setattr(model, "weight_operand_dtypes", {"weight": torch.float32})
     policy = configure_parameter_numerics(model)["weight"]
     assert policy.storage == policy.gradient == DType.BF16
     assert policy.forward == policy.backward == DType.FP32

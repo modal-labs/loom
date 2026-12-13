@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor, nn
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import DTensor, Shard
 
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
@@ -67,6 +67,7 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     assert reduce.call_count == 1
     assert reduce.call_args.kwargs["input"].dtype == torch.float32
     assert reduce.call_args.kwargs["output"].dtype == torch.float32
+    assert isinstance(model.weight, DTensor) and isinstance(model.weight.grad, DTensor)
     torch.testing.assert_close(
         model.weight.grad.to_local(), torch.ones_like(model.weight.to_local())
     )
@@ -102,6 +103,9 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         _, optimizer = training_optimizer(model, device, 0.001, parallelism=layout)
         assert configure_parameter_numerics(model) == policies
         cursor = model.fsdp_rounding_rng.state_dict()
+        assert isinstance(model.by_expert, DTensor) and isinstance(
+            model.by_row, DTensor
+        )
         assert model.by_expert.placements == (Shard(0),)
         assert model.by_row.placements == (Shard(1),)
 
@@ -144,6 +148,7 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
             torch.testing.assert_close(x.grad, expected[rank][1], rtol=0, atol=0)
             for i, p in enumerate((model.weight, model.bias), start=2):
                 mean = (expected[0][i] + expected[1][i]) / 2
+                assert isinstance(p.grad, DTensor)
                 torch.testing.assert_close(p.grad.full_tensor(), mean, rtol=0, atol=0)
             assert model.fsdp_rounding_rng.state_dict()["block_offset"] > 0
             scratch.step()

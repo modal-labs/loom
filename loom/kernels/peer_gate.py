@@ -32,6 +32,7 @@ from .mxfp8_training import _scale_index
 from .nvfp4_peer_gather import _record_stride
 from .nvlink_moe import PeerPlan
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+from .quack import round_bf16
 from .triton_utils import next_power_of_2
 
 
@@ -103,7 +104,7 @@ def _gate_output(
     x = acc * outer if outer is not None else acc
     if bias is not None:
         # Preserve the grouped projection's BF16 rounding before adding bias.
-        x = F2(x.lo.to(BFloat16).to(Float32), x.hi.to(BFloat16).to(Float32)) + bias
+        x = round_bf16(x) + bias
     return {"D": x}
 
 

@@ -52,10 +52,11 @@ def test_replay_normalized_lora_inputs() -> None:
     torch.manual_seed(48)
     norm = GptOssRMSNorm(16).bfloat16().requires_grad_(False)
     x = torch.randn(2, 11, 16, dtype=torch.bfloat16, requires_grad=True)
-    qkv = tuple(
+    q_proj, k_proj, v_proj = (
         LoRALinear(torch.nn.Linear(16, 16).bfloat16().requires_grad_(False), 3)
         for _ in range(3)
     )
+    qkv = q_proj, k_proj, v_proj
     for layer in qkv:
         torch.nn.init.normal_(layer.lora_B.weight)
     gate, up = (torch.randn(3, 16, requires_grad=True) for _ in range(2))
@@ -91,7 +92,7 @@ def test_replay_normalized_lora_inputs() -> None:
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
-def compare_dense(attention: str) -> dict[str, object]:
+def compare_dense(attention: str) -> dict[str, float]:
     from transformers import AutoModelForCausalLM, GptOssConfig
 
     torch.manual_seed(47)
@@ -128,7 +129,7 @@ def compare_dense(attention: str) -> dict[str, object]:
     ids = torch.randint(512, (1, 513), device="cuda")
 
     def run(
-        model: torch.nn.Module,
+        model: GptOssLM,
     ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
         routes = []
 
@@ -149,11 +150,12 @@ def compare_dense(attention: str) -> dict[str, object]:
         finally:
             for h in hooks:
                 h.remove()
-        return (
-            values.detach(),
-            [p.grad.detach() for p in model.parameters() if p.requires_grad],
-            torch.stack(routes),
-        )
+        gradients = []
+        for p in model.parameters():
+            if p.requires_grad:
+                assert p.grad is not None
+                gradients.append(p.grad.detach())
+        return values.detach(), gradients, torch.stack(routes)
 
     wanted, ref_grads, ref_routes = run(eager)
     actual, grads, routes = run(fused)
@@ -173,7 +175,6 @@ def compare_dense(attention: str) -> dict[str, object]:
         "logprob_relative_l2": (error.norm() / wanted.norm()).item(),
         "route_sets_changed": (ref_routes != routes).any(dim=-1).sum().item(),
         "max_lora_grad_relative_l2": max(grad_errors),
-        "all_lora_grad_relative_l2": grad_errors,
         "restored_max_logprob_abs": (restored - wanted).abs().max().item(),
     }
 

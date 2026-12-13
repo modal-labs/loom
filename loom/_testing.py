@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import cache
 from typing import TYPE_CHECKING, Any
@@ -39,7 +39,7 @@ def small_gpt_oss_config() -> GptOssConfig:
 
 
 @contextmanager
-def use_small_gpt_oss() -> Iterator[None]:
+def use_small_gpt_oss() -> Generator[None]:
     from loom.models.gpt_oss import GptOssLM
     from loom.models.transformers import random_causal_lm
 

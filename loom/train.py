@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 
@@ -19,7 +19,7 @@ from .flops import estimate_model_flops
 from .hardware import require_training_gpu
 from .kernels.cp_layout import aligned_document_lengths
 from .numerics import DType
-from .parallelism import Parallelism
+from .parallelism import Parallelism, expert_shards
 
 DEFAULT_LORA_RANK = 32
 DEFAULT_MICROBATCH_TOKENS = 1 << 18
@@ -27,7 +27,7 @@ BF16_MOE_TOKENS_PER_RANK = 49152
 
 
 @contextmanager
-def training_device(*, blackwell_only: bool = False) -> Iterator[torch.device]:
+def training_device(*, blackwell_only: bool = False) -> Generator[torch.device]:
     """Bind this worker to its device and initialize the torchrun process group."""
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     family = require_training_gpu(device)
@@ -85,7 +85,7 @@ def training_optimizer(
     # Keep the same split when saving or loading at a different FSDP degree.
     local = local_parameters(model, layout)
     owners = (
-        set(model.expert_sharded_parameters())
+        expert_shards(model)
         if getattr(model, "expert_parallel", None) is not None
         else set()
     )
@@ -108,7 +108,7 @@ def training_optimizer(
 @contextmanager
 def temporary_update(
     runner: nn.Module, optimizer: torch.optim.AdamW
-) -> Iterator[torch.optim.AdamW]:
+) -> Generator[torch.optim.AdamW]:
     """Isolate a warmup or trace replay from the adapter, AdamW and RNG state."""
     model = runner.module if isinstance(runner, DistributedDataParallel) else runner
     cursors = [

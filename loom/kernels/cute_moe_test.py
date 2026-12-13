@@ -82,10 +82,10 @@ def test_rank_five_and_partial_gradients(
     w = sample((e, 2 * i, h))
     v = sample((e, h, i))
     shapes = ((rank, h), (e, i, rank), (rank, h), (e, i, rank), (e, rank, i), (h, rank))
-    factors = [
+    factors = tuple(
         sample(s, not only_down_b or j == 5, torch.float32)
         for j, s in enumerate(shapes)
-    ]
+    )
     ga, gb, ua, ub, da, db = [q.bfloat16() for q in factors]
     outputs = []
     for j, rows in enumerate(x.split(counts)):
@@ -141,16 +141,16 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
     parts = []
     for j, part in enumerate(x.split(counts)):
         pre = F.linear(part, w[j])
-        if biases:
+        if gb is not None:
             pre = pre + gb[j].bfloat16()
         out = F.linear(_gate(pre[:, ::2], pre[:, 1::2], activation), v[j])
-        parts.append(out + db[j].bfloat16() if biases else out)
+        parts.append(out + db[j].bfloat16() if db is not None else out)
     ref = torch.cat(parts)
     actual = routed_mlp(
         x, ends, w, v, activation=activation, gate_up_bias=gb, down_bias=db
     )
     dy = torch.randn_like(x)
-    leaves = (x, w, v, gb, db) if biases else (x, w, v)
+    leaves = tuple(t for t in (x, w, v, gb, db) if t is not None)
     grads = torch.autograd.grad(actual, leaves, dy)
     want = torch.autograd.grad(ref, leaves, dy)
     for a, b in zip((actual, *grads), (ref, *want), strict=True):
@@ -178,15 +178,16 @@ def test_native_quantized_gating_and_lora_with_biases(
     x = torch.randn(
         sum(counts), h, device="cuda", dtype=torch.bfloat16
     ).requires_grad_()
-    cls = NativeNVFP4Weight if fmt == "nvfp4" else NativeMXFP8Weight
 
     def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
         weight = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) * 0.125
-        options = {"adjoint_mode": "dynamic-rne"} if fmt == "nvfp4" else {}
-        return cls.prepare(InklingPackedWeight.quantize(weight, fmt), **options)
+        packed = InklingPackedWeight.quantize(weight, fmt)
+        if fmt == "nvfp4":
+            return NativeNVFP4Weight.prepare(packed, adjoint_mode="dynamic-rne")
+        return NativeMXFP8Weight.prepare(packed)
 
     w, v = bank(2 * i, h), bank(h, i)
-    factors = [
+    factors = tuple(
         (torch.randn(s, device="cuda") * 0.1).requires_grad_()
         for s in [
             (rank, h),
@@ -196,7 +197,7 @@ def test_native_quantized_gating_and_lora_with_biases(
             (e, rank, i),
             (h, rank),
         ]
-    ]
+    )
     # Clipped SwiGLU exercises the frozen projection biases used by GPT-OSS.
     train_bias = activation != "clipped_swiglu"
     gb = torch.randn(e, 2 * i, device="cuda", requires_grad=train_bias)

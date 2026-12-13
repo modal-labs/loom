@@ -68,7 +68,7 @@ def test_routed_moe_local_without_distributed(activation: str, rank: int) -> Non
             if factors:
                 out = out + db @ (da[n] @ act)
             outs.append(out * scores[t, slot])
-        result.append(sum(outs))
+        result.append(torch.stack(outs).sum(dim=0))
     reference = torch.stack(result)
     leaves = (x, scores, gu, down, bg, bd, *(factors or ()))
     dy = torch.randn_like(y)

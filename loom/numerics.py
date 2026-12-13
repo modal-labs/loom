@@ -95,7 +95,7 @@ class ParameterNumerics:
         return config
 
     @classmethod
-    def from_dict(cls, config: dict) -> ParameterNumerics:
+    def from_dict(cls, config: object) -> ParameterNumerics:
         if not isinstance(config, dict):
             raise ValueError("parameter numerics must be a JSON object")
         unknown = config.keys() - {f.name for f in fields(cls)}

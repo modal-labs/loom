@@ -14,7 +14,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass.utils import SmemAllocator
+from cutlass.memory import SmemAllocator
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
@@ -431,7 +431,7 @@ def _cast_mxfp8(
                 q = cute.make_rmem_tensor(v, c.Float8E4M3FN)
                 qp = cute.recast_tensor(q, Int32)
                 if c.const_expr(stochastic):
-                    inv_scale = ((127 - power) << 23).bitcast(Float32)
+                    inv_scale = Int32((127 - power) << 23).bitcast(Float32)
                     # A lane owns 16 consecutive elements and consumes all four
                     # words in register order. The fused SwiGLU uses this order too.
                     counter = first_block + c.Uint64(idx // 16)
@@ -522,7 +522,7 @@ _DTYPES = {
 def _compile(
     launcher: Callable,
     device: torch.device,
-    signature: tuple[tuple[type, int], ...],
+    signature: tuple[tuple[type[c.Numeric], int], ...],
     config: tuple,
 ) -> Callable:
     # Compile with placeholder addresses. Both row count and stream are runtime
@@ -603,10 +603,11 @@ def cast_nvfp4_rows(
         expert_scales.numel() != experts or expert_scales.dtype != torch.float32
     ):
         raise ValueError("Expected one FP32 outer scale per expert")
-    pre, gate, up, activation = gated or (None, None, None, None)
+    pre = gate = up = activation = None
     if gated is not None:
         from ..layers.moe_config import MoEActivation
 
+        pre, gate, up, activation = gated
         activation = MoEActivation(activation).value
         if pre.shape != (rows, 2 * width) or pre.dtype != x.dtype:
             raise ValueError("Expected interleaved BF16 gate/up preactivations")

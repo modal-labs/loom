@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import accumulate
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 
 from loom.hardware import require_training_gpu
+
+from .autograd import Function, FunctionCtx
 
 if TYPE_CHECKING:
     from flash_attn.cute.config import BwdConfig
@@ -88,12 +89,28 @@ def _grouped_backward_config(
     return config if config.pack_factor == group else None
 
 
-class _GroupedQueryAttention(torch.autograd.Function):
+class _AttentionOptions(TypedDict):
+    softmax_scale: float
+    causal: bool
+    deterministic: bool
+
+
+class _VarlenOptions(_AttentionOptions):
+    max_seqlen_q: int
+    max_seqlen_k: int
+
+
+class _GroupedQueryAttentionCtx(FunctionCtx):
+    window: tuple[int | None, int | None]
+    options: _VarlenOptions
+
+
+class _GroupedQueryAttention(Function):
     """Use the saved softmax statistics for backward, including any frozen sink."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _GroupedQueryAttentionCtx,
         q: Tensor,
         k: Tensor,
         v: Tensor,
@@ -101,7 +118,7 @@ class _GroupedQueryAttention(torch.autograd.Function):
         q_cu: Tensor,
         k_cu: Tensor,
         window: tuple[int | None, int | None],
-        options: dict[str, float | int | bool],
+        options: _VarlenOptions,
     ) -> Tensor:
         from flash_attn.cute import flash_attn_varlen_func
 
@@ -121,7 +138,9 @@ class _GroupedQueryAttention(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: FunctionCtx, dout: Tensor) -> tuple[Tensor | None, ...]:
+    def backward(
+        ctx: _GroupedQueryAttentionCtx, dout: Tensor
+    ) -> tuple[Tensor | None, ...]:
         from flash_attn.cute.interface import _flash_attn_bwd
 
         # O and LSE already include the sink. FA4 only needs the sink itself
@@ -186,7 +205,7 @@ def fa4_attention(
 
     # FA4 counts previous positions; Loom's window includes the current token.
     window = (sliding_window - 1, 0) if sliding_window is not None else (None, None)
-    options = dict(
+    common = _AttentionOptions(
         softmax_scale=scaling,
         causal=True,
         deterministic=torch.are_deterministic_algorithms_enabled(),
@@ -200,9 +219,9 @@ def fa4_attention(
         max_q = max_k = max(packed.physical_lengths)
     else:
         return flash_attn_func(
-            q, k, v, window_size=window, learnable_sink=sinks, **options
+            q, k, v, window_size=window, learnable_sink=sinks, **common
         )[0]
-    options.update(max_seqlen_q=max_q, max_seqlen_k=max_k)
+    options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
     if (
         torch.is_grad_enabled()
         and q.size(-2) > k.size(-2)

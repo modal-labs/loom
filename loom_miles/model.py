@@ -57,7 +57,7 @@ def _load(
             owned = (start, start + count)
         causal_lm = load_packed_snapshot(checkpoint, device, expert_range=owned)
     else:
-        causal_lm, info = GptOssForCausalLM.from_pretrained(
+        loaded = GptOssForCausalLM.from_pretrained(
             checkpoint,
             config=config,
             local_files_only=True,
@@ -67,6 +67,9 @@ def _load(
             attn_implementation="eager",
             output_loading_info=True,
         )
+        if not isinstance(loaded, tuple):
+            raise RuntimeError("Transformers did not return checkpoint loading info")
+        causal_lm, info = loaded
         if info["missing_keys"] or info["unexpected_keys"]:
             raise ValueError(f"GPT-OSS checkpoint does not match its config: {info}")
     model = GptOssLM(causal_lm)
@@ -155,7 +158,7 @@ def build_model(
     *,
     reference: bool = False,
     expert_parallel: ExpertParallel | None = None,
-) -> nn.Module:
+) -> GptOssLM:
     """Build the policy and frozen reference with matching native kernels."""
     family = require_training_gpu(device)
     layout = parallelism(args.backend)

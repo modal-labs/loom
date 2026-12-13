@@ -125,15 +125,16 @@ def main(*args: str) -> str:
             options.token_file.read_bytes(),
             manifest.read_bytes() if manifest.is_file() else None,
         )
-    if options.trace_dir:
-        report, traces = benchmark.remote(
-            *bench_args, collect_traces=True, token_file=token_file
-        )
+    result = benchmark.remote(
+        *bench_args, collect_traces=options.trace_dir is not None, token_file=token_file
+    )
+    if isinstance(result, tuple):
+        report, traces = result
         options.trace_dir.mkdir(parents=True, exist_ok=True)
         for name, data in traces.items():
             (options.trace_dir / name).write_bytes(data)
     else:
-        report = benchmark.remote(*bench_args, token_file=token_file)
+        report = result
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
         options.output.write_text(report)

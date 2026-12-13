@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
+
+from .autograd import Function, FunctionCtx
 
 
 def _inkling_gather(rows: Tensor, k: int) -> bool:
@@ -19,7 +20,7 @@ def _inkling_gather(rows: Tensor, k: int) -> bool:
     )
 
 
-class PermuteRows(torch.autograd.Function):
+class PermuteRows(Function):
     @staticmethod
     def forward(
         ctx: FunctionCtx, rows: Tensor, order: Tensor, inverse: Tensor
@@ -45,17 +46,23 @@ def _sum_slots(grad: Tensor, inverse: Tensor, k: int) -> Tensor:
 _sum_slots_cuda = torch.compile(_sum_slots, fullgraph=True, dynamic=True)
 
 
-class DispatchRows(torch.autograd.Function):
+class _DispatchRowsCtx(FunctionCtx):
+    k: int
+
+
+class DispatchRows(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx, rows: Tensor, tokens: Tensor, inverse: Tensor, k: int
+        ctx: _DispatchRowsCtx, rows: Tensor, tokens: Tensor, inverse: Tensor, k: int
     ) -> Tensor:
         ctx.save_for_backward(inverse)
         ctx.k = k
         return rows.index_select(0, tokens)
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
+    def backward(
+        ctx: _DispatchRowsCtx, grad: Tensor
+    ) -> tuple[Tensor, None, None, None]:
         (inverse,) = ctx.saved_tensors
         if _inkling_gather(grad, ctx.k):
             from .routed_gather import gather_sum
@@ -87,7 +94,7 @@ _combine_cuda = torch.compile(_weighted_sum, fullgraph=True, dynamic=True)
 _dcombine_cuda = torch.compile(_weighted_adjoint, fullgraph=True, dynamic=True)
 
 
-class CombineRows(torch.autograd.Function):
+class CombineRows(Function):
     @staticmethod
     def forward(
         ctx: FunctionCtx, rows: Tensor, order: Tensor, inverse: Tensor, scores: Tensor

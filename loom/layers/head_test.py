@@ -131,6 +131,7 @@ def test_combined_head_preserves_tiny_confident_target_gradient() -> None:
     loss = chunked_target_logprobs(x, head, ids, 1, target_ids=ids, loss_scale=1.0)
     loss.backward()
     assert loss.item() == pytest.approx(math.log1p(math.exp(-18)), rel=1e-5)
+    assert head.lora_B.weight.grad is not None
     assert head.lora_B.weight.grad[0, 0].item() == pytest.approx(
         -1 / (1 + math.exp(18)), rel=0.004
     )
@@ -155,7 +156,7 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
     upstream[:, 1::3] = 0
     expected = chunked_target_logprobs(x, head, ids, 7)
     expected.backward(upstream)
-    head.loom_head_backend = "fused"
+    setattr(head, "loom_head_backend", "fused")
     saved = []
 
     def save(tensor: torch.Tensor) -> torch.Tensor:
@@ -167,6 +168,7 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
     assert saved == [(32, 64)]
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-6)
     actual.backward(upstream)
+    assert other.grad is not None and x.grad is not None
     assert (other.grad[:, 4] == 0).all()
     assert (other.grad[:, :-1][:, 1::3] == 0).all()
     assert (other.grad[:, -1] == 0).all()
@@ -181,7 +183,7 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
 def test_fused_classifier_rejects_trainable_weights() -> None:
     pytest.importorskip("triton")
     head = torch.nn.Linear(4, 10)
-    head.loom_head_backend = "fused"
+    setattr(head, "loom_head_backend", "fused")
     with pytest.raises(ValueError, match="frozen linear classifier"):
         chunked_target_logprobs(
             torch.zeros(1, 3, 4), head, torch.ones(1, 3, dtype=torch.long), 2

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, TypedDict
 
 import pytest
 import torch
@@ -15,6 +15,13 @@ GateUpBackend = Literal["peer", "staged"]
 FP4 = Literal["mxfp4", "nvfp4"]
 
 pytestmark = pytest.mark.gpu(count=2, sm=(100, 103))
+
+
+class _ActivationOptions(TypedDict, total=False):
+    activation: str
+    ordered_bf16_sum: bool
+    gate_up_bias: Tensor
+    down_bias: Tensor
 
 
 def _check_peer(
@@ -34,6 +41,7 @@ def _check_peer(
 
     rank = dist.get_rank()
     group = dist.group.WORLD
+    assert group is not None
     t, k, e, h, i = 131, 2, 3, 256, 128
     r = 5 if biased else 16
     seed_gen = SeedGenerator(5611 + rank, dev)
@@ -72,7 +80,7 @@ def _check_peer(
             packed_gu, packed_down = packed_weight(2 * i, h), packed_weight(h, i)
             gu = NativeNVFP4Weight.prepare(packed_gu, adjoint_mode="dynamic-rne")
             down = NativeNVFP4Weight.prepare(packed_down, adjoint_mode="dynamic-rne")
-        options = {"activation": "softcapped_swiglu"}
+        options: _ActivationOptions = {"activation": "softcapped_swiglu"}
         if biased:
             t -= 21 * rank
             options = dict(
@@ -136,7 +144,9 @@ def _check_peer(
                         )
                         for a in range(2)
                     ]
-                    ys.append(torch.where(assignment[:, None] == 0, *separate))
+                    ys.append(
+                        torch.where(assignment[:, None] == 0, separate[0], separate[1])
+                    )
                 else:
                     ys.append(
                         moe_fn(

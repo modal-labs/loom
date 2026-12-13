@@ -18,11 +18,21 @@ from ..transformers import TransformersLM, random_causal_lm, transformers_librar
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
+    from transformers.models.gpt_oss.modeling_gpt_oss import (
+        GptOssDecoderLayer,
+        GptOssModel,
+    )
 
     from loom.engine import PackedDocuments
     from loom.flops import FlopCount
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
+
+    # nn.ModuleList erases the element type of Hugging Face's decoder stack.
+    class Backbone(GptOssModel):
+        layers: Sequence[GptOssDecoderLayer]
+else:
+    Backbone = nn.Module
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
@@ -46,13 +56,14 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOssLM(TransformersLM):
+class GptOssLM(TransformersLM[Backbone]):
+    loom_fuse_dense = False
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
     rounding_rng: SeedGenerator | None = None
     lora_targets = ("q_proj", "v_proj")
-    lora_attention_targets = ("q_proj", "k_proj", "v_proj", "o_proj")
+    lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
@@ -248,7 +259,7 @@ class GptOssLM(TransformersLM):
 
 
 def attach_gpt_oss_lora(
-    model: nn.Module, rank: int, scope: str, *, num_adapters: int = 1
+    model: GptOssLM, rank: int, scope: str, *, num_adapters: int = 1
 ) -> None:
     """Freeze base weights, then install attention and optionally expert factors."""
     from loom.layers import attach_lora
@@ -333,7 +344,7 @@ def configure_gpt_oss_training(
     if checkpoint_layers:
         # Frozen token embeddings have no gradient in LoRA runs. The non-reentrant
         # implementation still propagates gradients to adapters inside the block.
-        kwargs = {"use_reentrant": False}
+        kwargs: dict[str, object] = {"use_reentrant": False}
         if model.num_adapters > 1:
             from loom.layers.adapter_routing import checkpoint_adapter_context
 

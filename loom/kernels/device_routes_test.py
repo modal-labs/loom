@@ -36,7 +36,7 @@ def test_route_maps(world: int, experts: int, align: int, slots: int) -> None:
             rank = (owner + shift) % world
             for slot, key in enumerate(ids[rank].tolist()):
                 if key // experts == owner:
-                    row = next_row[key].item()
+                    row = int(next_row[key].item())
                     expected[owner, row] = (rank << 32) + slot
                     remote_dests[rank, slot] = (owner << 32) + row
                     next_row[key] += 1

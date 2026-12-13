@@ -47,6 +47,7 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
         "gloo", rank=0, world_size=1, init_method=(tmp_path / "init").as_uri()
     )
     try:
+        assert dist.group.WORLD is not None
         shard = ContextShard(dist.group.WORLD, pos, None, 0, 32)
 
         def run() -> tuple[Tensor, ...]:

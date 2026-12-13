@@ -69,16 +69,18 @@ def _worker(rank: int, path: str) -> None:
             routes = ids % 2 if one_destination else ids
             y = torch.stack(
                 [
-                    sum(
-                        _one(
-                            x[p, t],
-                            gate[n],
-                            down[n],
-                            _for_expert(factors, n) if adapters else None,
-                        )
-                        * scores[p, t, k]
-                        for k, n in enumerate(routes[p, t])
-                    )
+                    torch.stack(
+                        [
+                            _one(
+                                x[p, t],
+                                gate[n],
+                                down[n],
+                                _for_expert(factors, n) if adapters else None,
+                            )
+                            * scores[p, t, k]
+                            for k, n in enumerate(routes[p, t])
+                        ]
+                    ).sum(dim=0)
                     for p in range(2)
                     for t in range(3)
                 ]

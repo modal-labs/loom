@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import errno
 import json
+from collections.abc import Mapping, Sized
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
@@ -14,6 +15,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.nn.parallel import DistributedDataParallel
 
 from .layers import LoRALinear
+from .layers.expert_lora import ExpertLoRA
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
 _EXPERT_FILES = ("loom_adapter_config.json", "loom_adapter.safetensors")
@@ -26,7 +28,7 @@ _EXPERT_AXES = {
 
 
 def _slot_weights(
-    layers: dict[str, LoRALinear], experts: dict[str, nn.Module], slot: int
+    layers: Mapping[str, LoRALinear], experts: Mapping[str, ExpertLoRA], slot: int
 ) -> dict[str, Tensor]:
     weights = {
         f"{path}.{key}.weight": getattr(layer.adapter_for_slot(slot), key).weight
@@ -82,7 +84,7 @@ def _adapter(
 
     layers = {name: m for name, m in model.named_modules() if isinstance(m, LoRALinear)}
     experts = {
-        name: module
+        name: cast(ExpertLoRA, module)
         for name, module in model.named_modules()
         if name.endswith(".expert_lora")
     }
@@ -143,17 +145,17 @@ def _adapter(
     }
     weights = _slot_weights(layers, experts, slot)
     if getattr(model, "lora_scope", None) == "all" or active_experts:
-        expected = {
-            f"model.layers.{i}.mlp.experts.expert_lora"
-            for i in range(len(model.model.layers))
-        }
+        layers_module = model.get_submodule("model.layers")
+        assert isinstance(layers_module, Sized)
+        depth = len(layers_module)
+        expected = {f"model.layers.{i}.mlp.experts.expert_lora" for i in range(depth)}
         if active_experts.keys() != expected:
             raise ValueError(
                 "Broad GPT-OSS snapshots require expert adapters in every layer"
             )
         expected_attention = {
             f"model.layers.{i}.self_attn.{target}"
-            for i in range(len(model.model.layers))
+            for i in range(depth)
             for target in ("q_proj", "k_proj", "v_proj", "o_proj")
         }
         if (

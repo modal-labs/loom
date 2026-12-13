@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from loom.layers import Linear, attach_lora
+from loom.layers import Linear, LoRALinear, attach_lora
 
 
 def test_weight_precision_matches_explicit_gemm_and_keeps_fp32_gradient() -> None:
@@ -21,6 +21,7 @@ def test_weight_precision_matches_explicit_gemm_and_keeps_fp32_gradient() -> Non
     torch.testing.assert_close(y, ref, atol=0, rtol=0)
     torch.testing.assert_close(x.grad, expected_dx, atol=0, rtol=0)
     torch.testing.assert_close(layer.weight.grad, expected_dw, atol=0, rtol=0)
+    assert layer.weight.grad is not None
     assert y.dtype == layer.weight.dtype == layer.weight.grad.dtype == torch.float32
     torch.optim.SGD(layer.parameters(), lr=0.1).step()
     assert not torch.equal(original, layer.weight)
@@ -43,13 +44,15 @@ def test_linear_default_matches_torch_checkpoint_and_autocast() -> None:
 def test_attach_preserves_base_operand_policy_and_adapter_autocast() -> None:
     torch.manual_seed(23)
     model = nn.Module()
-    model.proj = Linear(17, 15, bias=False)
-    model.proj.compute_dtypes["weight"] = torch.bfloat16
-    model.lora_targets = ("proj",)
-    weight = model.proj.weight
+    base = Linear(17, 15, bias=False)
+    base.compute_dtypes["weight"] = torch.bfloat16
+    model.proj = base
+    setattr(model, "lora_targets", ("proj",))
+    weight = base.weight
     x = torch.randn(5, 17)
-    before = model.proj(x)
+    before = base(x)
     attach_lora(model, rank=3)
+    assert isinstance(model.proj, LoRALinear)
     assert model.proj.compute_dtypes == {"weight": torch.bfloat16}
     assert model.proj.weight is weight and not weight.requires_grad
     torch.testing.assert_close(model.proj(x), before, rtol=0, atol=0)
@@ -66,11 +69,11 @@ def test_lora_rejects_linear_with_custom_forward_before_freezing() -> None:
     from loom.layers import attach_lora
 
     class ScaledLinear(torch.nn.Linear):
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return 2 * super().forward(x)
+        def forward(self, input: torch.Tensor) -> torch.Tensor:
+            return 2 * super().forward(input)
 
     model = torch.nn.Sequential(ScaledLinear(3, 4))
-    model.lora_targets = ("0",)
+    setattr(model, "lora_targets", ("0",))
     with pytest.raises(ValueError, match="plain nn.Linear"):
         attach_lora(model, rank=1)
     assert isinstance(model[0], ScaledLinear)

@@ -47,7 +47,7 @@ def enable_loom_scoring() -> None:
             return selected, logits.new_zeros(logits.size(0))
         return original(logits, ids, group, vocab_size, with_entropy)
 
-    _SelectedLogProbs.apply = staticmethod(apply)
+    setattr(_SelectedLogProbs, "apply", staticmethod(apply))
 
 
 class PolicyRunner(StepRunner):
@@ -95,9 +95,12 @@ class PolicyRunner(StepRunner):
             batches, scaled if self.cp > 1 else loss_closure
         )
 
-    def apply_step(self) -> StepMetrics:
-        metrics = super().apply_step(max_grad_norm=self.clip_grad)
+    def apply_step(self, *, max_grad_norm: float | None = None) -> StepMetrics:
+        metrics = super().apply_step(
+            max_grad_norm=self.clip_grad if max_grad_norm is None else max_grad_norm
+        )
         self.lr_scheduler.step()
+        assert self.optimizer is not None
         return StepMetrics(
             metrics.grad_norm,
             {

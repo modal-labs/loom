@@ -1,5 +1,7 @@
 """Gated activations and adjoints for native block-scaled expert GEMMs."""
 
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
@@ -7,6 +9,7 @@ from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
 from ..layers.moe_config import MoEActivation
+from .autograd import Function, FunctionCtx
 
 
 @triton.jit
@@ -105,14 +108,18 @@ def _swiglu(
         tl.store(OUT + idx, gate * up, idx < size)
 
 
-class _GatedActivation(torch.autograd.Function):
+class _GatedActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None]):
+    activation: str | MoEActivation
+
+
+class _GatedActivation(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _GatedActivationCtx,
         pre: Tensor,
         gate_delta: Tensor | None,
         up_delta: Tensor | None,
-        activation: "str | MoEActivation",
+        activation: str | MoEActivation,
     ) -> Tensor:
         ctx.activation = activation
         ctx.save_for_backward(pre, gate_delta, up_delta)
@@ -137,8 +144,8 @@ class _GatedActivation(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, Tensor | None, None]:
+        ctx: _GatedActivationCtx, grad: Tensor
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, None]:
         pre, gate_delta, up_delta = ctx.saved_tensors
         out = torch.empty_like(pre)
         gd = torch.empty_like(gate_delta) if gate_delta is not None else None
@@ -161,10 +168,10 @@ class _GatedActivation(torch.autograd.Function):
         return out, gd, ud, None
 
 
-class _GatedNVFP4(torch.autograd.Function):
+class _GatedNVFP4(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _GatedActivationCtx,
         pre: Tensor,
         gate: Tensor,
         up: Tensor,
@@ -186,11 +193,12 @@ class _GatedNVFP4(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _GatedActivationCtx,
         grad: Tensor,
         *packed_grads: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor, None, None, None]:
         dpre, dg, du, _ = _GatedActivation.backward(ctx, grad)
+        assert dg is not None and du is not None
         return dpre, dg, du, None, None, None
 
 
@@ -199,7 +207,7 @@ def gated_activation(
     gate_delta: Tensor | None = None,
     up_delta: Tensor | None = None,
     *,
-    activation: "str | MoEActivation" = MoEActivation.SWIGLU,
+    activation: str | MoEActivation = MoEActivation.SWIGLU,
 ) -> Tensor:
     """Interleaved BF16 gate/up projection with optional per-projection LoRA residuals."""
     if (
@@ -211,7 +219,7 @@ def gated_activation(
         raise ValueError("expected a CUDA BF16 [rows, 2*intermediate] projection")
     if (gate_delta is None) != (up_delta is None):
         raise ValueError("gate and up LoRA residuals must be supplied together")
-    if gate_delta is not None:
+    if gate_delta is not None and up_delta is not None:
         shape = (pre.size(0), pre.size(1) // 2)
         if any(
             t.shape != shape or t.dtype != pre.dtype or t.device != pre.device

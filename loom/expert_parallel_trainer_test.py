@@ -11,7 +11,8 @@ import torch.distributed.checkpoint as dcp
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
 from loom.kernels._testing import reference_attention
-from loom.parallelism import Parallelism
+from loom.models.gpt_oss import GptOssLM
+from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState
 
 
@@ -65,7 +66,7 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
 def _compare_local_shard(
     rank: int, source: TrainingState, local: TrainingState
 ) -> None:
-    sharded = set(local.model.expert_sharded_parameters())
+    sharded = expert_shards(local.model)
     assert sharded
     dormant = []
     for name, p in local.model.named_parameters():
@@ -117,6 +118,7 @@ def _train_resume(rank: int, root: str, world: int) -> None:
         cp = mesh.create_context_group()
         serial = _state(mesh=None, seed=417)
         local = _state(mesh=mesh, seed=417)
+        assert isinstance(local.model, GptOssLM) and isinstance(serial.model, GptOssLM)
         assert local.model.estimate_flops([5, 3, 6]) == serial.model.estimate_flops(
             [5, 3, 6]
         )

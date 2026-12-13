@@ -22,6 +22,7 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.optim import AdamW, Optimizer
 
 from .block_scaled_tensor import _checkpoint_parts
+from .parallelism import expert_shards
 
 if TYPE_CHECKING:
     from .kernels.rounding_rng import SeedGenerator
@@ -104,7 +105,7 @@ class TrainingState:
         ep = getattr(self.model, "expert_parallel", None)
         if ep is None:
             return model, optimizer
-        shards = set(self.model.expert_sharded_parameters())
+        shards = expert_shards(self.model)
 
         @cache
         def mesh(device: str, inner: DeviceMesh | None = None) -> DeviceMesh:
@@ -113,6 +114,7 @@ class TrainingState:
             # EP owns contiguous expert intervals. Within each interval E-FSDP
             # can shard the expert axis again, or shard a projection dimension.
             # Prepend EP so DCP computes global offsets in checkpoint order.
+            assert inner.mesh_dim_names is not None
             ranks = torch.arange(dist.get_world_size(), device="cpu")
             return DeviceMesh.from_group(
                 [ep.group, *inner.get_all_groups()],
@@ -125,6 +127,7 @@ class TrainingState:
             value: torch.Tensor, owner: torch.Tensor, *, scalar: bool = False
         ) -> torch.Tensor:
             if loading:
+                assert isinstance(value, DTensor)
                 local = value.to_local()
                 if isinstance(owner, DTensor) and not scalar:
                     return DTensor.from_local(

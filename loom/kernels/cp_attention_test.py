@@ -147,6 +147,7 @@ def _check_case(
             output = compute()
             assert torch.equal(first, output)
             for p, grad in zip(leaves, first_grads, strict=True):
+                assert p.grad is not None and grad is not None
                 assert torch.equal(p.grad, grad)
         finally:
             torch.use_deterministic_algorithms(previous)
@@ -159,8 +160,11 @@ def _check_case(
         for name, actual, expected in zip(
             ("dq", "dk", "dv"), local_qkv, (q, k, v), strict=True
         ):
+            assert actual.grad is not None and expected.grad is not None
             checks[name] = (actual.grad, expected.grad.index_select(1, positions))
     if local_sinks is not None and local_sinks.requires_grad:
+        assert local_sinks.grad is not None
+        assert sinks is not None and sinks.grad is not None
         dist.all_reduce(local_sinks.grad)
         checks["dsink"] = local_sinks.grad, sinks.grad
     for name, (actual, expected) in checks.items():

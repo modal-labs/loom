@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -98,7 +98,7 @@ def current_adapter_routing() -> AdapterRouting | None:
 
 
 @contextmanager
-def use_adapter_routing(routing: AdapterRouting | None) -> Iterator[None]:
+def use_adapter_routing(routing: AdapterRouting | None) -> Generator[None]:
     token = _routing.set(routing)
     try:
         yield
@@ -107,7 +107,7 @@ def use_adapter_routing(routing: AdapterRouting | None) -> Iterator[None]:
 
 
 @contextmanager
-def routed_rows(indices: Tensor) -> Iterator[None]:
+def routed_rows(indices: Tensor) -> Generator[None]:
     """Restrict sorted source spans to one expert's increasing token indices."""
     routing = current_adapter_routing()
     if routing is None or len(routing.spans) <= 1:

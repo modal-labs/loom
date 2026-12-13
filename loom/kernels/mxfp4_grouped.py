@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .autograd import Function, FunctionCtx
 from .triton_utils import next_power_of_2
 
 
@@ -142,15 +143,15 @@ def _launch(
     return result
 
 
-class _FrozenProjection(torch.autograd.Function):
+class _FrozenProjection(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: FunctionCtx,
         x: Tensor,
         ends: Tensor,
         blocks: Tensor,
         scales: Tensor,
-        bias: Tensor | None,
+        bias: Tensor,
     ) -> Tensor:
         counts = ends - torch.nn.functional.pad(ends[:-1], (1, 0))
         ctx.save_for_backward(ends, counts, blocks, scales)
@@ -158,7 +159,7 @@ class _FrozenProjection(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: FunctionCtx, grad: Tensor
     ) -> tuple[Tensor | None, None, None, None, None]:
         ends, counts, blocks, scales = ctx.saved_tensors
         # The transposed kernel reads the same packed bytes and skips bias.
@@ -167,9 +168,18 @@ class _FrozenProjection(torch.autograd.Function):
 
 
 def grouped_projection(
-    rows: Tensor, ends: Tensor, blocks: Tensor, scales: Tensor, bias: Tensor | None
+    rows: Tensor, ends: Tensor, blocks: Tensor, scales: Tensor, bias: Tensor
 ) -> Tensor:
     """Project expert-sorted rows using cumulative row ends (empty experts may repeat)."""
+    if (
+        bias is None
+        or rows.dtype != torch.bfloat16
+        or bias.dtype != torch.bfloat16
+        or bias.requires_grad
+    ):
+        raise ValueError(
+            "MXFP4 grouped projection requires BF16 rows and a frozen BF16 bias"
+        )
     if (
         rows.ndim != 2
         or blocks.ndim != 4
@@ -180,14 +190,6 @@ def grouped_projection(
         or ends.shape != (blocks.shape[0],)
     ):
         raise ValueError("invalid MXFP4 grouped projection shapes")
-    if (
-        rows.dtype != torch.bfloat16
-        or bias.dtype != torch.bfloat16
-        or bias.requires_grad
-    ):
-        raise ValueError(
-            "MXFP4 grouped projection requires BF16 rows and a frozen BF16 bias"
-        )
     if (
         blocks.dtype != torch.uint8
         or scales.dtype != torch.uint8

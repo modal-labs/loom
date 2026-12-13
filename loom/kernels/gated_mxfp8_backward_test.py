@@ -80,6 +80,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
         assert torch.equal(act, expected)
         decoded = post
         if dtype == DType.MXFP8:
+            assert scales is not None
             blocks = post.float().reshape(rows, -1, 32)
             mantissa, exponent = torch.frexp(blocks.abs().amax(-1))
             power = torch.where(
@@ -138,13 +139,12 @@ def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     from loom.kernels.rounding_rng import SeedGenerator
 
     rows, width = 16384, 16
-    opts = {"device": "cuda", "dtype": torch.bfloat16}
-    pre = torch.zeros(rows, width * 2, **opts)
-    gate = torch.zeros(rows, width, **opts)
+    pre = torch.zeros(rows, width * 2, device="cuda", dtype=torch.bfloat16)
+    gate = pre.new_zeros(rows, width)
     up = torch.zeros_like(gate)
     # At gate=0 and upstream=1, dGate=up/2. The maxima 448 and 456
     # exercise both sides of the SR scale boundary.
-    up[:, :5] = torch.tensor([896, 2.0625, -2.0625, 2.0**-9, -(2.0**-9)], **opts)
+    up[:, :5] = pre.new_tensor([896, 2.0625, -2.0625, 2.0**-9, -(2.0**-9)])
     up[rows // 2 :, 0] = 912
     cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     dy = torch.ones_like(gate)

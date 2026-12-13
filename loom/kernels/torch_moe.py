@@ -2,30 +2,42 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeIs
 
 import torch
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
+from .autograd import Function, FunctionCtx
+
 if TYPE_CHECKING:
+    from .blockscaled_moe import _NativeWeight
+    from .cute_moe import ExpertBank
     from .inkling_quant import InklingPackedWeight
+    from .mxfp8_training import MXFP8TrainingWeight
 
 
-class _ReferencePacked(torch.autograd.Function):
+def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+    return getattr(bank, "native_blockscaled", False)
+
+
+class _ReferencePackedCtx(FunctionCtx):
+    weight: InklingPackedWeight
+
+
+class _ReferencePacked(Function):
     """Decode one bank for forward or dX, releasing the decoded bank after each."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx, x: Tensor, weight: InklingPackedWeight, ends: Tensor
+        ctx: _ReferencePackedCtx, x: Tensor, weight: InklingPackedWeight, ends: Tensor
     ) -> Tensor:
         ctx.weight = weight
         ctx.save_for_backward(ends)
         return F.grouped_mm(x, weight.dequantize().mT, offs=ends)
 
     @staticmethod
-    def backward(ctx: FunctionCtx, dy: Tensor) -> tuple[Tensor, None, None]:
+    def backward(ctx: _ReferencePackedCtx, dy: Tensor) -> tuple[Tensor, None, None]:
         (ends,) = ctx.saved_tensors
         return (
             F.grouped_mm(dy.contiguous(), ctx.weight.dequantize(), offs=ends),
@@ -39,6 +51,7 @@ def _activation(
 ) -> Tensor:
     g, u = gu[:, ::2], gu[:, 1::2]
     if delta_gate is not None:
+        assert delta_up is not None
         g, u = g + delta_gate, u + delta_up
     g, u = g.float(), u.float()
     if activation == "swiglu":

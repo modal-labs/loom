@@ -82,12 +82,12 @@ def publish_nvfp4_rows(
 ) -> None:
     """Write local packed tokens. Caller fences old readers and publishes to peers."""
     m, k = x.shape
-    destination = plan.buffers[0][0] if peer_slots is None else peer_slots.owner
-    stride = (
-        _record_stride(k)
-        if peer_slots is None
-        else destination.stride(0) * destination.element_size()
-    )
+    if peer_slots is None:
+        destination = plan.buffers[0][0]
+        stride = _record_stride(k)
+    else:
+        _, destination = peer_slots.buffers()
+        stride = destination.stride(0) * destination.element_size()
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
@@ -306,7 +306,8 @@ def gather_gate_up(
         table = codes = scales = None
         peer_stride = table_rows = 0
         if peer_slots is not None:
-            table = peer_slots.tensor.view(torch.uint8)
+            table, _ = peer_slots.buffers()
+            table = table.view(torch.uint8)
             peer_stride, table_rows = peer_slots.stride, table.size(0)
             stride = table.stride(0)
             codes = TensorDescriptor.from_tensor(table, [1, bk // 2])

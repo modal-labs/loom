@@ -6,21 +6,21 @@ import pytest
 import torch
 
 if TYPE_CHECKING:
+    from transformers import GptOssConfig
+
     from loom.models.gpt_oss.packed import PackedExperts
 
 
-def _initialize_experts(reference: torch.nn.Module) -> PackedExperts:
-    from transformers import GptOssConfig
+def _initialize_experts(
+    reference: torch.nn.Module, config: GptOssConfig
+) -> PackedExperts:
     from transformers.integrations.mxfp4 import convert_moe_packed_tensors
 
     from loom.models.gpt_oss.packed import PackedExperts
 
-    config = GptOssConfig(
-        hidden_size=reference.hidden_size,
-        intermediate_size=reference.intermediate_size,
-        num_local_experts=reference.num_experts,
+    packed = PackedExperts(
+        config, device=reference.get_parameter("gate_up_proj").device
     )
-    packed = PackedExperts(config, device=reference.gate_up_proj.device)
     for proj in ("gate_up_proj", "down_proj"):
         blocks = getattr(packed, proj + "_blocks").random_(256)
         scales = getattr(packed, proj + "_scales").random_(118, 124)
@@ -57,7 +57,7 @@ def test_packed_projection_and_fused_expert_gradients() -> None:
     cfg = GptOssConfig(hidden_size=width, intermediate_size=width, num_local_experts=6)
     with torch.device("cuda"):
         ref = GptOssExperts(cfg).to(dtype=torch.bfloat16).requires_grad_(False)
-    packed = _initialize_experts(ref)
+    packed = _initialize_experts(ref, cfg)
     # Leading and interior empty groups, an irregular group larger than a row tile,
     # and a final partial tile. Width 96 also exercises partial contraction/column tiles.
     counts = [0, 33, 2, 0, 65, 1]

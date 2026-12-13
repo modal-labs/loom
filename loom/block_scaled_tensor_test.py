@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
@@ -43,18 +44,22 @@ def _weight(fmt: DType) -> BlockScaledTensor:
     )
 
 
-def _check(actual: BlockScaledTensor, expected: BlockScaledTensor) -> None:
+def _check(actual: Tensor, expected: Tensor) -> None:
+    assert isinstance(actual, BlockScaledTensor)
+    assert isinstance(expected, BlockScaledTensor)
     assert actual.shape == expected.shape and actual.format == expected.format
     for a, b in zip(actual.parts, expected.parts, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
 class _Bank(BlockScaledModule):
-    def __init__(self, weight: BlockScaledTensor) -> None:
+    def __init__(self, weight: Tensor) -> None:
+        assert isinstance(weight, BlockScaledTensor)
         super().__init__()
         self.proj = nn.Parameter(weight, requires_grad=False)
 
     def forward(self, x: Tensor) -> Tensor:
+        assert isinstance(self.proj, BlockScaledTensor)
         _check(self.proj, self.expected)
         # Save the packed tensors for backward across FSDP's reshard.
         return (self.proj.blocks.view(torch.uint8) * x).sum()
@@ -64,7 +69,8 @@ class _Bank(BlockScaledModule):
 def test_checkpoint_and_meta_load(fmt: DType) -> None:
     weight = _weight(fmt)
     assert weight.shape == (4, 8, 64) and weight.dtype == torch.bfloat16
-    model = nn.Sequential(_Bank(weight.clone()))
+    layer = _Bank(weight.clone())
+    model = nn.Sequential(layer)
     assert list(dict(model.named_parameters())) == ["0.proj"]
     state = get_model_state_dict(model)
     expected = {"0.proj_blocks", "0.proj_scales"}
@@ -72,10 +78,11 @@ def test_checkpoint_and_meta_load(fmt: DType) -> None:
         expected.add("0.proj_expert_scales")
     assert state.keys() == expected
     assert all(type(t) is Tensor for t in state.values())
+    state = cast(dict[str, Tensor], state)
     assert weight.storage_bytes == sum(t.nbytes for t in state.values())
     model.to("meta")
     model.load_state_dict(load(save(state)), assign=True)
-    _check(model[0].proj, weight)
+    _check(layer.proj, weight)
     with pytest.raises(ValueError):
         model.load_state_dict({"0.proj_blocks": weight.blocks}, strict=False)
     with pytest.raises(ValueError):
@@ -84,6 +91,7 @@ def test_checkpoint_and_meta_load(fmt: DType) -> None:
 
 def test_per_token_nvfp4_without_outer_scale() -> None:
     weight = _weight(DType.NVFP4)[0]
+    assert isinstance(weight, BlockScaledTensor)
     tokens = BlockScaledTensor(weight.blocks, weight.scales, format=DType.NVFP4)
     assert tokens.shape == (8, 64)
     model = _Bank(tokens)
@@ -106,17 +114,20 @@ def _worker(rank: int, root: Path) -> None:
         torch.manual_seed(4)
         for fmt in _FORMATS:
             bank = _weight(fmt)
-            replica = nn.Sequential(_Bank(bank.clone()), nn.Linear(2, 2))
+            layer = _Bank(bank.clone())
+            replica = nn.Sequential(layer, nn.Linear(2, 2))
+            assert isinstance(layer.proj, BlockScaledTensor)
             if rank:
-                for part in replica[0].proj.parts:
+                for part in layer.proj.parts:
                     part.zero_()
             training_optimizer(
                 replica, torch.device("cpu"), 1e-3, broadcast_buffers=False
             )
-            _check(replica[0].proj, bank)
+            _check(layer.proj, bank)
 
             # Expert parallelism can leave a single local expert before FSDP.
             for dim, weight in ((0, bank), (1, bank), (1, bank[:1])):
+                assert isinstance(weight, BlockScaledTensor)
                 model = nn.Sequential(_Bank(weight.clone()))
                 model[0].expected = weight
                 fully_shard(
@@ -134,7 +145,9 @@ def _worker(rank: int, root: Path) -> None:
                 path = root / f"{fmt}-{weight.size(0)}"
                 if dim == 0 or weight.size(0) == 1:
                     dcp.save(state, checkpoint_id=path)
-                for t in p.to_local().parts:
+                local = p.to_local()
+                assert isinstance(local, BlockScaledTensor)
+                for t in local.parts:
                     t.zero_()
                 dcp.load(state, checkpoint_id=path)
                 set_model_state_dict(model, state)
@@ -143,6 +156,7 @@ def _worker(rank: int, root: Path) -> None:
                 x = torch.ones(1, requires_grad=True)
                 for _ in range(2):
                     model(x).backward()
+                assert x.grad is not None
                 assert x.grad.item() == 2 * weight.blocks.view(torch.uint8).sum().item()
     finally:
         dist.destroy_process_group()

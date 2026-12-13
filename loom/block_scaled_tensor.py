@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 import torch.distributed as dist
@@ -37,6 +37,18 @@ class BlockScaledTensor(Tensor):
     blocks: Tensor
     scales: Tensor
     expert_scales: Tensor | None
+
+    if TYPE_CHECKING:
+        # TensorBase's overloaded constructor only describes ordinary dense tensors.
+        def __init__(
+            self,
+            blocks: Tensor,
+            scales: Tensor,
+            expert_scales: Tensor | None = None,
+            *,
+            format: DType,
+            _flat: bool = False,
+        ) -> None: ...
 
     @staticmethod
     def __new__(
@@ -104,13 +116,15 @@ class BlockScaledTensor(Tensor):
     def storage_bytes(self) -> int:
         return sum(t.nbytes for t in self.parts)
 
-    def __repr__(self) -> str:
+    def __repr__(self, *, tensor_contents: str | None = None) -> str:
         return f"BlockScaledTensor({tuple(self.shape)}, format={self.format}, device={self.device})"
 
-    def requires_grad_(self, requires_grad: bool = True) -> Self:
+    # PyTorch 2.12 accepts requires_grad= at runtime, but its stub names it mode.
+    def requires_grad_(self, requires_grad: bool = True) -> Self:  # ty: ignore[lost-keyword-for-regular-parameter]
         if requires_grad:
             raise ValueError("packed weights require requires_grad=False")
-        return super().requires_grad_(False)
+        super().requires_grad_(False)
+        return self
 
     def __tensor_flatten__(self) -> tuple[list[str], DType]:
         return list(_PARTS[: len(self.parts)]), self.format
@@ -127,8 +141,9 @@ class BlockScaledTensor(Tensor):
             **inner, format=fmt, _flat=outer_size is not None and len(outer_size) == 1
         )
 
+    # PyTorch calls this classmethod in place of Tensor's disabled dispatch sentinel.
     @classmethod
-    def __torch_dispatch__(
+    def __torch_dispatch__(  # ty: ignore[incompatible-method-override]
         cls,
         func: torch._ops.OpOverload,
         types: tuple[type, ...],
@@ -328,7 +343,7 @@ class BlockScaledTensor(Tensor):
 
 def prepare_block_scaled_ddp(module: nn.Module) -> None:
     """Synchronize packed parameters once before DDP flattens ordinary weights."""
-    ignored = set(getattr(module, "_ddp_params_and_buffers_to_ignore", ()))
+    ignored: set[str] = set(getattr(module, "_ddp_params_and_buffers_to_ignore", ()))
     for name, weight in module.named_parameters():
         if not isinstance(weight, BlockScaledTensor) or name in ignored:
             continue
@@ -340,10 +355,10 @@ def prepare_block_scaled_ddp(module: nn.Module) -> None:
                 part.copy_(data)
         ignored.add(name)
     if ignored:
-        module._ddp_params_and_buffers_to_ignore = ignored
+        setattr(module, "_ddp_params_and_buffers_to_ignore", ignored)
 
 
-def prepare_block_scaled_fsdp(module: FSDPModule) -> None:
+def prepare_block_scaled_fsdp(module: nn.Module) -> None:
     """Call once after fully_shard for expert banks using Shard(1).
 
     PyTorch 2.12's nonzero-dimension copy-out reshapes every gathered component
@@ -351,9 +366,10 @@ def prepare_block_scaled_fsdp(module: FSDPModule) -> None:
     parameters only. Their DTensor placements remain Shard(1) and the tensor's
     post-gather hook restores row order using each physical component's shape.
     """
+    assert isinstance(module, FSDPModule)
     for group in module._get_fsdp_state()._fsdp_param_groups:
         for param in group.fsdp_params:
-            local = param.sharded_param.to_local()
+            local = _local(param.sharded_param)
             if isinstance(local, BlockScaledTensor) and param.fsdp_placement.dim == 1:
                 if param.sharded_param.requires_grad:
                     raise ValueError("block-scaled FSDP requires frozen weights")
@@ -430,7 +446,9 @@ class BlockScaledModule(nn.Module):
                 expected = _checkpoint_parts(param)
                 for src, dest in zip(parts, expected.values(), strict=True):
                     if (
-                        src.placements != dest.placements
+                        not isinstance(src, DTensor)
+                        or not isinstance(dest, DTensor)
+                        or src.placements != dest.placements
                         or src.device_mesh != dest.device_mesh
                     ):
                         raise ValueError(f"checkpoint sharding differs for {key}")

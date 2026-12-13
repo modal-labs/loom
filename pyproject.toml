@@ -22,7 +22,13 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-dev = ["pytest>=8", "pytest-xdist>=3.8,<4", "peft==0.18.0", "ruff>=0.9.6,<1"]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.8,<4",
+    "peft==0.18.0",
+    "ruff>=0.9.6,<1",
+    "ty>=1.4.0",
+]
 
 [dependency-groups]
 examples = ["ijson>=3.3,<4"]
@@ -50,6 +56,14 @@ ignore = ["ANN401"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "triton.next_power_of_2".msg = "Use loom.kernels.triton_utils.next_power_of_2. SGLang can replace Triton's helper with a host-only function."
+
+[tool.ty.analysis]
+# Triton JIT replaces device signatures with host launchers and evaluates
+# constexpr annotations itself. Keep checking the Python around the kernels.
+replace-imports-with-any = ["triton", "triton.**"]
+# Miles is supplied by the calling application. CUTLASS uses an executable
+# .pth file and cuda.bindings.driver is a binary module without stubs.
+allowed-unresolved-imports = ["miles", "miles.**", "cutlass", "cutlass.**", "cuda.bindings.driver"]
 
 [tool.uv.build-backend]
 module-name = ["loom", "loom_miles"]

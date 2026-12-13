@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .autograd import Function, FunctionCtx
 from .triton_utils import next_power_of_2
 
 
@@ -78,10 +79,10 @@ def _mix_backward(
     tl.store(DWeights + slot, dot)
 
 
-class MixExperts(torch.autograd.Function):
+class MixExperts(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None],
         values: Tensor,
         weights: Tensor,
         permutation: Tensor,
@@ -114,7 +115,8 @@ class MixExperts(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None],
+        grad: Tensor,
     ) -> tuple[Tensor | None, Tensor | None, None, None, None, None]:
         values, weights, permutation, bias, experts = ctx.saved_tensors
         rows, hidden = values.shape

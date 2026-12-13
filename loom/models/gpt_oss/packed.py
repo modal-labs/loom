@@ -22,11 +22,17 @@ if TYPE_CHECKING:
         NativeNVFP4Weight,
     )
     from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers.expert_lora import ExpertLoRA
 
 
 class PackedExperts(BlockScaledModule):
     """HF checkpoint names and raw storage, with a differentiable grouped reference."""
 
+    expert_lora: ExpertLoRA
+    gate_up_proj: BlockScaledTensor
+    down_proj: BlockScaledTensor
+    gate_up_proj_bias: nn.Parameter
+    down_proj_bias: nn.Parameter
     forward_dtype = DType.BF16
     grad_rng: SeedGenerator | None = None
     projection_backend = "triton_decode_bf16_grouped_mm"
@@ -153,6 +159,7 @@ class PackedExperts(BlockScaledModule):
         tensors = []
         for weight in (self.gate_up_proj, self.down_proj):
             local = weight.to_local() if isinstance(weight, DTensor) else weight
+            assert isinstance(local, BlockScaledTensor)
             tensors.extend(local.parts)
         for operand in getattr(self, "_native_operands", ()):
             tensors.extend(

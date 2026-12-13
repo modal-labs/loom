@@ -144,7 +144,8 @@ def patch_miles() -> None:
     def add_backend(parser: argparse.ArgumentParser) -> None:
         add_arguments(parser=parser)
         backend = parser._option_string_actions["--train-backend"]
-        backend.choices = (*backend.choices, "loom")
+        if backend.choices is not None:
+            backend.choices = (*backend.choices, "loom")
 
     @wraps(detect)
     def detect_backend() -> str:
@@ -198,9 +199,9 @@ def patch_miles() -> None:
             return spec.model_copy(update={"worker_class": _ACTOR})
         return spec
 
-    arguments.AllConfig.add_arguments = staticmethod(add_backend)
-    arguments.parse_args_train_backend = detect_backend
-    fsdp_args.load_fsdp_args = load_backend
-    arguments.validate_lora_args = validate_backend
-    TrainerSpec.create = classmethod(create_spec)
-    TrainerSpec._loom_patched = True
+    setattr(arguments.AllConfig, "add_arguments", staticmethod(add_backend))
+    setattr(arguments, "parse_args_train_backend", detect_backend)
+    setattr(fsdp_args, "load_fsdp_args", load_backend)
+    setattr(arguments, "validate_lora_args", validate_backend)
+    setattr(TrainerSpec, "create", classmethod(create_spec))
+    setattr(TrainerSpec, "_loom_patched", True)

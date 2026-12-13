@@ -6,11 +6,11 @@ import argparse
 import hashlib
 import json
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.request import urlopen
 
 import numpy as np
@@ -63,28 +63,55 @@ def chat_messages(record: object) -> list[dict[str, str]]:
     return messages
 
 
+class ChatTokenizer(Protocol):
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        /,
+        *,
+        tokenize: bool,
+        return_dict: bool,
+        add_generation_prompt: bool,
+        strftime_now: Callable[[str], str],
+    ) -> object: ...
+
+
+def load_tokenizer(*, local_files_only: bool = False) -> PreTrainedTokenizerBase:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        CHECKPOINT_ID, revision=CHECKPOINT_REVISION, local_files_only=local_files_only
+    )
+    if tokenizer is None:
+        raise ValueError(f"No tokenizer found for {CHECKPOINT_ID}")
+    return tokenizer
+
+
+def encode_chat(tokenizer: ChatTokenizer, messages: list[dict[str, str]]) -> list[int]:
+    # A single tokenized chat without a return dictionary yields flat token IDs.
+    ids = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        return_dict=False,
+        add_generation_prompt=False,
+        strftime_now=TEMPLATE_DATE.strftime,
+    )
+    return cast(list[int], ids)
+
+
 def tokenized_conversations(
-    records: Iterable[object], tokenizer: PreTrainedTokenizerBase
+    records: Iterable[object], tokenizer: ChatTokenizer
 ) -> Iterator[tuple[int, list[int]]]:
     for ordinal, record in enumerate(records):
         messages = chat_messages(record)
         if not messages:
             continue
-        yield (
-            ordinal,
-            tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                return_dict=False,
-                add_generation_prompt=False,
-                strftime_now=TEMPLATE_DATE.strftime,
-            ),
-        )
+        yield ordinal, encode_chat(tokenizer, messages)
 
 
 def select_windows(
     records: Iterable[object],
-    tokenizer: PreTrainedTokenizerBase,
+    tokenizer: ChatTokenizer,
     seq_len: int,
     sequences: int,
 ) -> tuple[np.ndarray, list[int]]:
@@ -141,7 +168,7 @@ def sample_lengths(
 
 def select_prefixes(
     records: Iterable[object],
-    tokenizer: PreTrainedTokenizerBase,
+    tokenizer: ChatTokenizer,
     lengths: Sequence[int],
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
     pending = sorted((length, idx) for idx, length in enumerate(lengths))
@@ -173,7 +200,6 @@ def prepare(
     cp: int = 1,
 ) -> dict[str, Any]:
     import ijson
-    from transformers import AutoTokenizer
 
     if output.suffix == ".npz" and context_length is None:
         context_length = DEFAULT_CONTEXT
@@ -189,9 +215,7 @@ def prepare(
     )
     source_file = SOURCE_FILE if context_length is None else LONG_SOURCE_FILE
     source_url = f"https://huggingface.co/datasets/{DATASET}/resolve/{DATASET_REVISION}/{source_file}"
-    tokenizer = AutoTokenizer.from_pretrained(
-        CHECKPOINT_ID, revision=CHECKPOINT_REVISION
-    )
+    tokenizer = load_tokenizer()
     with urlopen(source_url, timeout=120) as response:
         records = ijson.items(response, "item")
         if context_length is None:

@@ -1,6 +1,7 @@
 ## Development
 
 - Format code with `ruff format` and lint with `ruff check`.
+- Type check code with `ty`.
 
 ## Guidelines
 

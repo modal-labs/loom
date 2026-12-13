@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 from collections.abc import Sequence
 
 import pytest
 import torch
 
 from loom.kernels.inkling_quant import InklingPackedWeight
+from loom.numerics import DType
 
 
 def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
@@ -207,7 +210,9 @@ def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
 def test_checkpoint_rejects_incorrect_layout_and_missing_sidecars() -> None:
     with pytest.raises(ValueError, match="requires checkpoint"):
         InklingPackedWeight.from_checkpoint(
-            "nvfp4", torch.zeros(1, 2, 8, dtype=torch.uint8), None
+            "nvfp4",
+            torch.zeros(1, 2, 8, dtype=torch.uint8),
+            torch.zeros(1, 2, 1, dtype=torch.float8_e4m3fn),
         )
     with pytest.raises(ValueError, match="one block scale per row"):
         InklingPackedWeight.from_checkpoint(
@@ -254,8 +259,8 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
 
 def nvfp4_activation_reference(
     x: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Torch reference for Inkling's per-token MAE rule, returning codes, SF, outer."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return codes, block scales, unscaled values and per-token outer scales."""
     x = x.detach().float()
     grid = x.new_tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
     edges = (grid[:-1] + grid[1:]) * 0.5
@@ -308,6 +313,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
 
     weight = InklingPackedWeight.quantize(noise((3, 224, 352)), "nvfp4")
+    assert weight.expert_scales is not None
     cu = torch.tensor([0, 117, 117, 299], dtype=torch.int32, device="cuda")
     x = noise((299, 352))
     x[0] = 0
@@ -335,7 +341,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # E2M1 * E4M3 products fit exactly in BF16 up to the omitted outer scale.
     nominal_w = InklingPackedWeight(
-        "nvfp4",
+        DType.NVFP4,
         weight.values,
         weight.block_scales,
         torch.ones_like(weight.expert_scales),
@@ -502,14 +508,13 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
     ) -> torch.Tensor:
         return torch.randn(shape, device="cuda", dtype=dtype, generator=rng)
 
-    cls = NativeNVFP4Weight if fmt == "nvfp4" else NativeMXFP8Weight
-    options = {"adjoint_mode": "dynamic-rne"} if fmt == "nvfp4" else {}
-    gate = cls.prepare(
-        InklingPackedWeight.quantize(noise((e, 2 * i, h)) / h**0.5, fmt), **options
-    )
-    down = cls.prepare(
-        InklingPackedWeight.quantize(noise((e, h, i)) / i**0.5, fmt), **options
-    )
+    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+        packed = InklingPackedWeight.quantize(noise((e, n, k)) / k**0.5, fmt)
+        if fmt == "nvfp4":
+            return NativeNVFP4Weight.prepare(packed, adjoint_mode="dynamic-rne")
+        return NativeMXFP8Weight.prepare(packed)
+
+    gate, down = bank(2 * i, h), bank(h, i)
     x = noise((m, h)).requires_grad_()
     ends = torch.tensor([117, 117, 299], device="cuda", dtype=torch.int32)
     lora = tuple(
@@ -519,9 +524,19 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
     dy = noise(x.shape)
     stream = torch.cuda.Stream()
 
-    def run(**options: object) -> tuple[torch.Tensor, ...]:
+    def run(
+        projection_stream: torch.cuda.Stream | None = None,
+        shared_reduced: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         y = routed_mlp(
-            x, ends, gate, down, lora=lora, activation="softcapped_swiglu", **options
+            x,
+            ends,
+            gate,
+            down,
+            lora=lora,
+            activation="softcapped_swiglu",
+            projection_stream=projection_stream,
+            shared_reduced=shared_reduced,
         )
         return (y.detach(), *torch.autograd.grad(y, (x, *lora), dy))
 

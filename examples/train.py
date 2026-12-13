@@ -20,8 +20,9 @@ import torch.distributed as dist
 from loom.checkpoint import save_adapter
 from loom.engine import train_step
 from loom.hardware import resolve_peak
+from loom.layers import LoRALinear
 from loom.models import MODEL_NAMES, build_model
-from loom.models.gpt_oss import configure_gpt_oss_training
+from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
 from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
 from loom.train import (
@@ -55,6 +56,8 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         weights="pretrained",
         expert_weights="mxfp4",
     )
+    if not isinstance(model, GptOssLM) or not isinstance(model.lm_head, LoRALinear):
+        raise ValueError("This SFT example requires GPT-OSS with a LoRA output head")
     if args.context_length > model.max_seq_len:
         raise ValueError(f"{args.model} supports contexts up to {model.max_seq_len}")
     configure_gpt_oss_training(
@@ -100,11 +103,12 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     )
     device_name = torch.cuda.get_device_name(device)
     peak = resolve_peak(device_name, "bfloat16")["tflops_per_gpu"]
-    peaks = [peak]
+    peaks: list[float | None] = [peak]
     if dist.is_initialized():
         peaks = [None] * dist.get_world_size()
         dist.all_gather_object(peaks, peak)
-    aggregate_peak = sum(peaks) if all(p is not None for p in peaks) else None
+    known_peaks = [p for p in peaks if p is not None]
+    aggregate_peak = sum(known_peaks) if len(known_peaks) == len(peaks) else None
     head_chunk_size = args.head_chunk_size or model.cp_head_chunk_size
     model.lm_head.loom_head_backend = "combined"
     for step in range(1, args.steps + 1):

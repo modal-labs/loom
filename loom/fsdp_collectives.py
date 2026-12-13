@@ -11,10 +11,11 @@ from torch import Tensor
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     DefaultAllGather,
-    DefaultReduceScatter,
+    DefaultAllocMixin,
+    ReduceScatter,
 )
 
-from .block_scaled_tensor import BlockScaledTensor
+from .block_scaled_tensor import BlockScaledTensor, _local
 from .kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
 from .numerics import DType, ParameterNumerics
 
@@ -113,7 +114,7 @@ class _AllGather(DefaultAllGather):
         self.wire.unpack(received, output_tensor, reduce=False)
 
 
-class _MXFP8AllToAll(DefaultReduceScatter):
+class _MXFP8AllToAll(DefaultAllocMixin, ReduceScatter):
     def __init__(self, wire: _Wire, rng: SeedGenerator) -> None:
         self.wire = wire
         self.rng = rng
@@ -149,7 +150,7 @@ def install_fsdp_collectives(
         gather, scatter = [], []
         for param in group.fsdp_params:
             p = param.sharded_param
-            if isinstance(p.to_local(), BlockScaledTensor):
+            if isinstance(_local(p), BlockScaledTensor):
                 # Ask the tensor's FSDP hook for the actual wire components.
                 # A row shard keeps its outer scales locally.
                 gather.extend(

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence, Sized
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import accumulate, repeat
 from time import perf_counter
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -20,7 +20,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.checkpoint import checkpoint
 
 from .kernels.cp_layout import aligned_document_lengths, document_zigzag_spans
-from .parallelism import ContextShard, ExpertParallel
+from .parallelism import ContextShard, ExpertParallel, expert_shards
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -87,24 +87,30 @@ class StepMetrics:
     extra_metrics: dict[str, float] = field(default_factory=dict)
 
 
+# PyTorch installs these properties by changing its module class at import time.
+_deterministic = cast(
+    torch.utils.deterministic._Deterministic, torch.utils.deterministic
+)
+
+
 @contextmanager
-def _deterministic_training() -> Iterator[None]:
+def _deterministic_training() -> Generator[None]:
     """Require ordered reductions, including FA4 backward, within the runner."""
     previous = torch.get_deterministic_debug_mode()
-    fill = torch.utils.deterministic.fill_uninitialized_memory
+    fill = _deterministic.fill_uninitialized_memory
     try:
         torch.use_deterministic_algorithms(True)
         # Kernels write their outputs before use. Avoid filling every empty buffer.
-        torch.utils.deterministic.fill_uninitialized_memory = False
+        _deterministic.fill_uninitialized_memory = False
         yield
     finally:
         # A host application may use warn-only mode outside Loom.
-        torch.utils.deterministic.fill_uninitialized_memory = fill
+        _deterministic.fill_uninitialized_memory = fill
         torch.set_deterministic_debug_mode(previous)
 
 
 @contextmanager
-def _accumulate_gradients(model: nn.Module) -> Iterator[None]:
+def _accumulate_gradients(model: nn.Module) -> Generator[None]:
     """Accumulate LoRA locally in microbatch order before the final reduction."""
     if isinstance(model, DistributedDataParallel):
         with model.no_sync():
@@ -183,7 +189,7 @@ class StepRunner:
             ]
             ep = getattr(self.model, "expert_parallel", None)
             fsdp = isinstance(self.model, FSDPModule)
-            sharded = set(self.model.expert_sharded_parameters()) if ep else set()
+            sharded = expert_shards(self.model) if ep else set()
             if ep or fsdp:
                 # FSDP has already reduced its DTensor gradients in backward.
                 local = [p for p in parameters if not isinstance(p, DTensor)]
@@ -193,6 +199,7 @@ class StepRunner:
             # intersect, so use a world reduction when both are present.
             group = dist.group.WORLD if fsdp else ep.group if ep else None
             rank = dist.get_rank(group) if group is not None else 0
+            ep_size = ep.group.size() if ep else 1
             norms = []
             for p in parameters:
                 grad = p.grad
@@ -203,7 +210,7 @@ class StepRunner:
                     if mesh.ndim == 2 and mesh.get_local_rank(0) != 0:
                         continue
                     grad = grad.to_local()
-                elif rank >= (ep.group.size() if p in sharded else 1):
+                elif rank >= (ep_size if p in sharded else 1):
                     continue
                 if grad.is_sparse:
                     grad = grad.coalesce().values()
@@ -626,10 +633,10 @@ class _ChunkedSFTLoss(torch.autograd.Function):
                 dest.copy_(drows)
                 for i, grad in enumerate(chunk_grads):
                     if grad is not None:
-                        if grads[i] is None:
+                        if (accumulated := grads[i]) is None:
                             grads[i] = grad
                         else:
-                            grads[i].add_(grad)
+                            accumulated.add_(grad)
         # Keep the actual parameter accumulation and DDP hooks in the outer graph.
         ctx.save_for_backward(dx, *grads)
         return total * scale
@@ -685,10 +692,9 @@ def chunked_target_logprobs(
             raise ValueError(
                 "head targets must be int32 or int64 on the hidden-state device"
             )
+        vocab_size = getattr(lm_head, "out_features")
         torch._assert_async(
-            (
-                (targets == -100) | ((targets >= 0) & (targets < lm_head.out_features))
-            ).all(),
+            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
             "invalid target for the LM head",
         )
     states = (hidden[:, :-1] if target_ids is None else hidden).reshape(
@@ -723,17 +729,15 @@ def chunked_target_logprobs(
                 )
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
-    project: Callable
-    routes: Iterator
-    widths: int | tuple[int, ...] = head_chunk_size
     if backend == "combined":
         from .layers.head import CombinedHead
 
+        widths: int | tuple[int, ...] = head_chunk_size
         if targets.numel() != states.size(0):
             raise ValueError("combined head requires one target per hidden-state row")
         project = CombinedHead(lm_head, states)
         # Split on adapter boundaries too, so each VJP needs only one packed weight.
-        routes = repeat(0)
+        routes: Iterator[int] = repeat(0)
         if routing is not None:
             chunks = [
                 (slot, min(head_chunk_size, stop - i))
@@ -742,12 +746,33 @@ def chunked_target_logprobs(
             ]
             widths = tuple(size for _, size in chunks)
             routes = (slot for slot, _ in chunks)
-    else:
-        project = project_linear
-        routes = (
-            routing.chunks(head_chunk_size) if routing is not None else repeat(None)
+        return _project_chunks(
+            states, targets, widths, project, routes, lm_head, loss_scale
         )
 
+    linear_routes = (
+        routing.chunks(head_chunk_size) if routing is not None else repeat(None)
+    )
+    return _project_chunks(
+        states,
+        targets,
+        head_chunk_size,
+        project_linear,
+        linear_routes,
+        lm_head,
+        loss_scale,
+    )
+
+
+def _project_chunks[Route](
+    states: Tensor,
+    targets: Tensor,
+    widths: int | tuple[int, ...],
+    project: Callable[[Tensor, Tensor, Route], Tensor],
+    routes: Iterator[Route],
+    lm_head: nn.Module,
+    loss_scale: float | None,
+) -> Tensor:
     if loss_scale is not None:
         params = (p for p in lm_head.parameters() if p.requires_grad)
         return _ChunkedSFTLoss.apply(
@@ -815,13 +840,13 @@ class _Clock:
             self.stream.synchronize()
 
     @contextmanager
-    def measure(self, phase: str) -> Iterator[None]:
+    def measure(self, phase: str) -> Generator[None]:
         start = self.mark()
         yield
         self.intervals[phase].append((start, self.mark()))
 
     @contextmanager
-    def trace(self, phase: str) -> Iterator[None]:
+    def trace(self, phase: str) -> Generator[None]:
         with torch.profiler.record_function(f"loom.{phase}"), self.measure(phase):
             yield
 
@@ -962,7 +987,7 @@ def train_step(
     if phase_observer is not None:
 
         @contextmanager
-        def measure(phase: str) -> Iterator[None]:
+        def measure(phase: str) -> Generator[None]:
             with timer(phase), phase_observer(phase):
                 yield
     else:

@@ -42,6 +42,7 @@ def test_dense_factor_precision_matches_explicit_casts(
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     for p, expected in zip((x, a, b), reference_grads, strict=True):
         torch.testing.assert_close(p.grad, expected, atol=0, rtol=0)
+    assert a.grad is not None and b.grad is not None
     assert a.dtype == b.dtype == a.grad.dtype == b.grad.dtype == torch.float32
     torch.optim.SGD((a, b), lr=0.03).step()
     for name, p in base.named_parameters():
@@ -132,6 +133,8 @@ def test_expert_factor_precision_matches_individual_gemms(
         else:
             torch.testing.assert_close(p.grad, expected_grad, rtol=0, atol=0)
     assert all(
-        p.dtype == p.grad.dtype == torch.float32 and p.grad.count_nonzero()
+        p.grad is not None
+        and p.dtype == p.grad.dtype == torch.float32
+        and p.grad.count_nonzero()
         for p in params
     )

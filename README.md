@@ -146,6 +146,7 @@ uv run pytest -m 'not gpu' -n 4
 LOOM_GPU=B300:2 uv run modal run modal_test.py -m gpu -n 6 --maxschedchunk=1 -q -rs
 uv run ruff format
 uv run ruff check
+uv run ty check
 ```
 
 Plain `pytest` skips unsupported hardware automatically. Keep tests beside their implementation in `*_test.py`. CPU tests are unmarked. GPU tests use `@pytest.mark.gpu` with optional `count=2`, an exact list such as `sm=(100, 103)`, or an inclusive minimum such as `sm_min=90`. The `peer_store` fixture checks GPU peer access.

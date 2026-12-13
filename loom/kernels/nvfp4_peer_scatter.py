@@ -27,13 +27,10 @@ from quack.rounding import RoundingMode
 from .blockscaled_moe import NativeFP4Weight, NativeMXFP4Weight
 from .inkling_dequant_cuda import cast_nvfp4_rows
 from .mxfp4_cast import cast_mxfp4_rows
+from .quack import round_bf16
 from .scatter_gemm import _ScatterTile
 
 PackedDown = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
-
-
-def _round_bf16(x: F2) -> F2:
-    return F2(x.lo.to(BFloat16).to(Float32), x.hi.to(BFloat16).to(Float32))
 
 
 @lru_cache(maxsize=32)
@@ -68,9 +65,9 @@ def _compile(
         # Match the BF16 projection, expert bias and LoRA addition in order.
         x = acc * outer if outer is not None else acc
         if bias is not None:
-            x = _round_bf16(x) + bias
+            x = round_bf16(x) + bias
         if c is not None:
-            x = _round_bf16(x) + c
+            x = round_bf16(x) + c
         return {"dest": x}
 
     args = []

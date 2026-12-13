@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from math import sqrt
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -41,13 +42,17 @@ class ExpertLoRA(nn.Module):
         rank = ranks[0]
         self.rank = self.lora_alpha = rank
         self.compute_dtypes: dict[str, torch.dtype] = {}
-        kw = dict(device=device, dtype=torch.float32)
-        self.gate_A = nn.Parameter(torch.empty(rank, hidden, **kw))
-        self.up_A = nn.Parameter(torch.empty(rank, hidden, **kw))
-        self.gate_B = nn.Parameter(torch.zeros(experts, intermediate, rank, **kw))
-        self.up_B = nn.Parameter(torch.zeros(experts, intermediate, rank, **kw))
-        self.down_A = nn.Parameter(torch.empty(experts, rank, intermediate, **kw))
-        self.down_B = nn.Parameter(torch.zeros(hidden, rank, **kw))
+
+        def factor(*shape: int, zero: bool = False) -> nn.Parameter:
+            allocate = torch.zeros if zero else torch.empty
+            return nn.Parameter(allocate(shape, device=device, dtype=torch.float32))
+
+        self.gate_A = factor(rank, hidden)
+        self.up_A = factor(rank, hidden)
+        self.gate_B = factor(experts, intermediate, rank, zero=True)
+        self.up_B = factor(experts, intermediate, rank, zero=True)
+        self.down_A = factor(experts, rank, intermediate)
+        self.down_B = factor(hidden, rank, zero=True)
         nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.up_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.down_A, -1 / sqrt(intermediate), 1 / sqrt(intermediate))
@@ -61,7 +66,7 @@ class ExpertLoRA(nn.Module):
     def adapter_for_slot(self, slot: int) -> ExpertLoRA:
         if not 0 <= slot < self.num_adapters:
             raise ValueError("expert LoRA slot out of range")
-        return self if slot == 0 else self.extra_adapters[slot - 1]
+        return self if slot == 0 else cast(ExpertLoRA, self.extra_adapters[slot - 1])
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
@@ -137,7 +142,7 @@ class ExpertLoRA(nn.Module):
         """Project each source token once, before its top-k copies go to expert owners."""
         if self.num_adapters == 1 and self.rank and not self.compute_dtypes:
             return self._shared_gate_up(states)
-        banks = [self, *self.extra_adapters]
+        banks = [self.adapter_for_slot(i) for i in range(self.num_adapters)]
         rank = max(bank.rank for bank in banks)
         dtype = states.dtype
         # All ranks need the same wire width and type, including inactive adapter slots.

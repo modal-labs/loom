@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 
 def _worker(rank: int, store: str) -> None:
-    from loom.kernels.nvlink_moe import prepare_peer_plan
+    from loom.kernels.nvlink_moe import PeerPlan, prepare_peer_plan
     from loom.layers import routed_moe
 
     torch.cuda.set_device(rank)
@@ -18,6 +18,8 @@ def _worker(rank: int, store: str) -> None:
     dist.init_process_group(
         "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
     )
+    group = dist.group.WORLD
+    assert group is not None
     # Reuse the CUDA contexts and compiled kernels across graph captures.
     for provider in ("peer", "mxfp8", "scatter", "scatter_dx"):
         e, h, i, t, k = 4, 256, 128, 257, 2
@@ -38,23 +40,15 @@ def _worker(rank: int, store: str) -> None:
             dy = torch.randn_like(x)
             ids = torch.rand(t, 2 * e, device=dev).topk(k).indices.int()
             scores = torch.rand(t, k, device=dev, requires_grad=True)
-            args = x, ids, scores, w, d
-            leaves = x, scores, w, d
+            weights = w, d
             if provider in {"peer", "mxfp8"}:
                 if provider == "mxfp8":
                     from loom.kernels.mxfp8_training import MXFP8TrainingWeight
 
                     w, d = (v.detach().float().requires_grad_() for v in (w, d))
-                    args = (
-                        x,
-                        ids,
-                        scores,
-                        MXFP8TrainingWeight(w),
-                        MXFP8TrainingWeight(d),
-                    )
-                    leaves = x, scores, w, d
+                    weights = MXFP8TrainingWeight(w), MXFP8TrainingWeight(d)
                 plan = prepare_peer_plan(
-                    dist.group.WORLD,
+                    group,
                     dev,
                     max_rows=2 * t * k,
                     max_slots=t * k,
@@ -62,12 +56,11 @@ def _worker(rank: int, store: str) -> None:
                     graphable=True,
                     gate_chunk_rows=237,  # cut through experts and MXFP8 vertical blocks
                 )
-                options = {"backend": "peer", "peer_plan": plan}
             else:
                 from loom.kernels.scatter_moe import prepare_scatter_moe
 
                 plan = prepare_scatter_moe(
-                    dist.group.WORLD,
+                    group,
                     dev,
                     tokens=t,
                     topk=k,
@@ -75,23 +68,28 @@ def _worker(rank: int, store: str) -> None:
                     experts_per_rank=e,
                     capacity=2 * t * k,
                 )
-                options = {
-                    "backend": "scatter",
-                    "scatter_plan": plan,
-                    "kernel_options": {"scatter_forward": provider == "scatter"},
-                }
+            leaves = x, scores, w, d
+
+            def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:
+                args = x, routes, scores, *weights
+                if not peer and provider != "mxfp8":
+                    return routed_moe(*args, group=group, backend="torch")
+                if isinstance(plan, PeerPlan):
+                    # For MXFP8 compare against a single wave in the same expert order.
+                    plan.gate_chunk_rows = 237 if peer else None
+                    return routed_moe(
+                        *args, group=group, backend="peer", peer_plan=plan
+                    )
+                return routed_moe(
+                    *args,
+                    group=group,
+                    backend="scatter",
+                    scatter_plan=plan,
+                    kernel_options={"scatter_forward": provider == "scatter"},
+                )
 
             def run(peer: bool) -> tuple[torch.Tensor, ...]:
-                if provider == "mxfp8":
-                    # Keep the full expert ordering and compare against a single wave.
-                    plan.gate_chunk_rows = 237 if peer else None
-                y = routed_moe(
-                    *args,
-                    group=dist.group.WORLD,
-                    **(
-                        options if peer or provider == "mxfp8" else {"backend": "torch"}
-                    ),
-                )
+                y = forward(ids, peer)
                 return (y, *torch.autograd.grad(y, leaves, dy))
 
             def check(
@@ -115,28 +113,20 @@ def _worker(rank: int, store: str) -> None:
                 check(replayed, run(False))
             stream.synchronize()
             graph.reset()
-            if provider in {"peer", "mxfp8"}:
+            if isinstance(plan, PeerPlan):
                 # The autograd graph holds the plan. Release symmetric memory
                 # while its NCCL communicator is still alive.
-                del replayed, options, plan
+                del replayed, plan
             else:
 
-                def two_passes(opt: dict[str, object]) -> tuple[torch.Tensor, ...]:
+                def two_passes(peer: bool) -> tuple[torch.Tensor, ...]:
                     # A second forward may reuse the FABRIC slots before the
                     # first backward reads its scores' saved expert outputs.
-                    y1 = routed_moe(*args, group=dist.group.WORLD, **opt)
-                    y2 = routed_moe(
-                        x,
-                        (ids + e) % (2 * e),
-                        scores,
-                        w,
-                        d,
-                        group=dist.group.WORLD,
-                        **opt,
-                    )
+                    y1 = forward(ids, peer)
+                    y2 = forward((ids + e) % (2 * e), peer)
                     return torch.autograd.grad((y1, y2), leaves, (dy, -dy))
 
-                check(two_passes(options), two_passes({"backend": "torch"}))
+                check(two_passes(True), two_passes(False))
                 plan.close()
                 plan.close()
                 with pytest.raises(RuntimeError, match="plan is closed"):

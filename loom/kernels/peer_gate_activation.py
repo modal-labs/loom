@@ -3,21 +3,41 @@
 from __future__ import annotations
 
 import torch
-from quack.gemm_interface import gemm
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 
+from .autograd import Function, FunctionCtx
 from .blockscaled_moe import NativeFP4Weight
 from .cute_moe import _factor_gradients
 from .gated_mxfp8_backward import gated_mxfp8_backward, gated_mxfp8_replay_backward
 from .inkling_dequant_cuda import cast_nvfp4_rows
 from .nvfp4_peer_moe import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
+from .quack import gemm
 
 
-class PeerGateActivation(torch.autograd.Function):
+class _PeerGateActivationCtx(
+    FunctionCtx[
+        Tensor,
+        Tensor | None,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    ]
+):
+    bank: NativeFP4Weight
+    plan: NativePeerPlan
+    activation: str
+
+
+class PeerGateActivation(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _PeerGateActivationCtx,
         x: Tensor,
         low: Tensor,
         gate_b: Tensor,
@@ -48,6 +68,7 @@ class PeerGateActivation(torch.autograd.Function):
             if down_a is not None:
                 from .peer_activation import activate_and_save
 
+                assert plan.save_preactivation is not None
                 act, mixed, scales = activate_and_save(
                     pre, gate, up, activation, plan.save_preactivation
                 )
@@ -71,7 +92,7 @@ class PeerGateActivation(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx,
+        ctx: _PeerGateActivationCtx,
         grad: Tensor | None,
         grad_lora: Tensor | None,
         *packed_grads: Tensor | None,
@@ -94,6 +115,7 @@ class PeerGateActivation(torch.autograd.Function):
                 )
                 if grad is None:
                     grad, dr = dr, None
+                assert grad is not None
                 codes, scales, dg, du, act = gated_mxfp8_replay_backward(
                     pre,
                     pre_scales,
@@ -110,6 +132,7 @@ class PeerGateActivation(torch.autograd.Function):
             else:
                 if grad is None:
                     grad, grad_lora = grad_lora, None
+                assert grad is not None and second is not None
                 codes, scales, dg, du = gated_mxfp8_backward(
                     pre,
                     second,
@@ -138,6 +161,7 @@ class PeerGateActivation(torch.autograd.Function):
                 weight_grad=ctx.needs_input_grad[3],
             )
             del dg, du
+            assert dgr is not None and dur is not None
             dx, dlow = _return_gate_grad(
                 codes,
                 scales,

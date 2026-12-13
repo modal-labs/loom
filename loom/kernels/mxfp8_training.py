@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .autograd import Function, FunctionCtx
 from .triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
@@ -212,16 +213,22 @@ def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
     )
 
 
-class _Projection(torch.autograd.Function):
+class _ProjectionCtx(
+    FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None]
+):
+    weight_shape: tuple[int, ...]
+
+
+class _Projection(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _ProjectionCtx,
         x: Tensor,
         master: Tensor,
         cu: Tensor,
         waves: GateWaves | None,
     ) -> Tensor:
-        from quack.gemm_interface import gemm
+        from .quack import gemm
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         ctx.weight_shape = tuple(master.shape)
@@ -238,6 +245,7 @@ class _Projection(torch.autograd.Function):
 
                 def project(rows: Tensor, local: Tensor, out: Tensor) -> None:
                     qx, sx, _, _ = _activation_parts(rows, local, True, False)
+                    assert qx is not None and sx is not None
                     gate_mm(
                         qx,
                         weights.qdata,
@@ -256,15 +264,16 @@ class _Projection(torch.autograd.Function):
                     _, _, vx, vs = _activation_parts(x, cu, False, True)
             else:
                 qx, sx, vx, vs = _activation_parts(x, cu, True, need_dw)
+                assert qx is not None and sx is not None
                 y = gemm(_operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
         ctx.save_for_backward(cu, qt, st, vx, vs)
         return y
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: _ProjectionCtx, grad: Tensor
     ) -> tuple[Tensor | None, Tensor | None, None, None]:
-        from quack.gemm_interface import gemm
+        from .quack import gemm
 
         cu, qt, st, vx, vs = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
@@ -281,6 +290,8 @@ class _Projection(torch.autograd.Function):
             qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw)
             dx = dw = None
             if need_dx:
+                assert qy is not None and sy is not None
+                assert qt is not None and st is not None
                 dx = gemm(
                     _operand(qy, sy, -1),
                     _operand(qt.mT, st, -2),
@@ -288,6 +299,8 @@ class _Projection(torch.autograd.Function):
                     tuned=False,
                 )
             if need_dw:
+                assert vy is not None and ys is not None
+                assert vx is not None and vs is not None
                 padded = (
                     cu // 32
                     + torch.arange(cu.numel(), device=cu.device, dtype=cu.dtype)

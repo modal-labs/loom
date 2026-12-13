@@ -126,13 +126,15 @@ def load_token_file(
 def plan_file_batches(
     shape: tuple[int, int],
     global_tokens: int | None,
-    microbatches: int,
+    microbatches: int | None,
     microbatch_size: int,
     world_size: int,
     rank: int,
 ) -> tuple[list[tuple[int, ...]], tuple[int, int]]:
     available_rows, seq_len = shape
     if global_tokens is None:
+        if microbatches is None:
+            raise ValueError("specify global_tokens or microbatches")
         local_rows = microbatches * microbatch_size
     else:
         local_rows = min(available_rows, global_tokens // seq_len) // world_size

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import pytest
 import torch
@@ -29,6 +30,13 @@ def _weights(
     )
 
 
+class _MoEOptions(TypedDict, total=False):
+    activation: str
+    backend: str
+    gate_up_bias: Tensor
+    down_bias: Tensor
+
+
 def _separate_calls(
     x: Tensor,
     ids: Tensor,
@@ -37,7 +45,7 @@ def _separate_calls(
     down: Tensor,
     lora: tuple[Tensor, ...],
     slots: Tensor,
-    **options: object,
+    **options: Unpack[_MoEOptions],
 ) -> Tensor:
     result = torch.zeros_like(x)
     for adapter in range(lora[0].shape[0]):
@@ -75,7 +83,9 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
     if partial:
         for w in lora[:-1]:
             w.requires_grad_(False)
-    opts = dict(activation=activation, gate_up_bias=bg, down_bias=bd, backend="torch")
+    opts = _MoEOptions(
+        activation=activation, gate_up_bias=bg, down_bias=bd, backend="torch"
+    )
     actual = routed_moe(
         x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
     )
@@ -175,6 +185,7 @@ def _mixed_worker(rank: int, store: str) -> None:
             out.backward(dy[tokens])
             # Simulate optimizers that accumulate into a strided gradient view.
             old_grad = factors[0].grad
+            assert old_grad is not None
             storage = old_grad.new_empty((*old_grad.shape, 2))
             view = storage[..., 0]
             view.copy_(old_grad)
@@ -214,7 +225,7 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
     lora = _weights(4, e, h, i, 5, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
-    opts = dict(
+    opts = _MoEOptions(
         backend="cute",
         activation="gpt_oss",
         gate_up_bias=w(e, 2 * i).detach().float().requires_grad_(),

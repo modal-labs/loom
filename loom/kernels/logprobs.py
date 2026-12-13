@@ -13,9 +13,9 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from triton.language.extra.cuda import libdevice
 
+from .autograd import Function, FunctionCtx
 from .triton_utils import next_power_of_2
 
 
@@ -232,7 +232,7 @@ def _adjoint(
         )
 
 
-class _Extract(torch.autograd.Function):
+class _Extract(Function):
     @staticmethod
     def forward(ctx: FunctionCtx, logits: Tensor, targets: Tensor) -> Tensor:
         out = logits.new_empty(targets.shape, dtype=torch.float32)

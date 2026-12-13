@@ -27,14 +27,14 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
             )
 
     monkeypatch.setattr(checkpoint, "load_pretrained", load_small_model)
-    for options in ({}, {"expert_weights": "mxfp4"}):
+    for expert_weights in (None, "mxfp4"):
         build_model(
             "gpt-oss-20b",
             device="meta",
             dtype=torch.bfloat16,
             lora_rank=2,
             weights="pretrained",
-            **options,
+            expert_weights=expert_weights,
         )
     assert formats == ["bf16", "mxfp4"]
 

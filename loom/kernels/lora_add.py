@@ -6,7 +6,8 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
+
+from .autograd import Function, FunctionCtx
 
 
 @triton.jit
@@ -31,9 +32,13 @@ def _add_lora_segments(
         offset += sizes[j]
 
 
-class AddLoRASegments(torch.autograd.Function):
+class _AddLoRASegmentsCtx(FunctionCtx):
+    rows: tuple[int, ...]
+
+
+class AddLoRASegments(Function):
     @staticmethod
-    def forward(ctx: FunctionCtx, base: Tensor, *deltas: Tensor) -> Tensor:
+    def forward(ctx: _AddLoRASegmentsCtx, base: Tensor, *deltas: Tensor) -> Tensor:
         ctx.rows = tuple(delta.size(0) for delta in deltas)
         sizes = tuple(delta.numel() for delta in deltas)
         out = torch.empty_like(base)
@@ -45,7 +50,7 @@ class AddLoRASegments(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, ...]:
+    def backward(ctx: _AddLoRASegmentsCtx, grad: Tensor) -> tuple[Tensor, ...]:
         # The base receives dY directly. Each adapter receives its original rows.
         rows = grad.reshape(-1, grad.size(-1))
         return grad, *rows.split(ctx.rows, dim=0)

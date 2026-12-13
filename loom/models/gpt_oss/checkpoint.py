@@ -102,7 +102,8 @@ def load_pretrained(
     if expert_weights not in (None, "bf16"):
         raise ValueError("GPT-OSS expert weights must be mxfp4 or bf16")
 
-    from transformers import AutoModelForCausalLM, Mxfp4Config
+    from transformers import AutoModelForCausalLM
+    from transformers.utils.quantization_config import Mxfp4Config
 
     return AutoModelForCausalLM.from_pretrained(
         CHECKPOINT_ID,

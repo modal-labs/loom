@@ -19,6 +19,7 @@ from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
 from .numerics import DType
+from .parallelism import expert_shards
 
 if TYPE_CHECKING:
     from .parallelism import Parallelism
@@ -33,7 +34,7 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
     owners = (
-        set(model.expert_sharded_parameters())
+        expert_shards(model)
         if layout.ep > 1
         and layout.efsdp > 1
         and hasattr(model, "expert_sharded_parameters")
@@ -156,7 +157,7 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
     _shard_unit(model, mesh, ignored)
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
-    model.loom_parallelism = layout
+    setattr(model, "loom_parallelism", layout)
     if getattr(model, "_fsdp_wire", None):
         from .fsdp_collectives import install_fsdp_collectives
         from .kernels.rounding_rng import SeedGenerator
@@ -169,7 +170,7 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
             # their random draws independent of cross-stream scheduling.
             seed = torch.initial_seed() ^ dist.get_rank() ^ 0x46534450
             rng = SeedGenerator(seed, next(model.parameters()).device)
-            model.fsdp_rounding_rng = rng
+            setattr(model, "fsdp_rounding_rng", rng)
         for module in model.modules():
             if isinstance(module, FSDPModule):
                 install_fsdp_collectives(module, policies, rng=rng)

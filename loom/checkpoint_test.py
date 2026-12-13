@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 import torch
@@ -8,7 +9,14 @@ from loom._testing import build_test_gpt_oss
 from loom.checkpoint import load_adapter, save_adapter
 
 safetensors = pytest.importorskip("safetensors.torch")
-BASE = {"base_model_name_or_path": "fixtures/seeded-base", "revision": "initial"}
+
+
+class _Base(TypedDict):
+    base_model_name_or_path: str
+    revision: str
+
+
+BASE: _Base = {"base_model_name_or_path": "fixtures/seeded-base", "revision": "initial"}
 
 
 @pytest.mark.parametrize(
@@ -64,7 +72,14 @@ def test_strict_restore_checks_all_tensors_before_copy(tmp_path: Path) -> None:
         {"base_model_name_or_path": "different-base"},
     ):
         with pytest.raises(ValueError, match=next(iter(mismatch))):
-            load_adapter(model, path, **(BASE | mismatch))
+            load_adapter(
+                model,
+                path,
+                base_model_name_or_path=mismatch.get(
+                    "base_model_name_or_path", BASE["base_model_name_or_path"]
+                ),
+                revision=mismatch.get("revision", BASE["revision"]),
+            )
     config_file = path / "adapter_config.json"
     config = json.loads(config_file.read_text())
     for key, value in (
@@ -130,7 +145,7 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
         torch.testing.assert_close(peft_model(ids).logits, expected)
     # Save through PEFT, then read its native files back into an existing Loom model.
     native = tmp_path / "peft"
-    peft_model.save_pretrained(native, save_embedding_layers=False)
+    peft_model.save_pretrained(str(native), save_embedding_layers=False)
     with torch.no_grad():
         for key, param in loom.named_parameters():
             if ".lora_" in key:

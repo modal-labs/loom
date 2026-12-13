@@ -6,7 +6,7 @@ import argparse
 import gzip
 import json
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -90,7 +90,7 @@ def validate_trace_arguments(
 
 
 @contextmanager
-def record_adapter_ranges() -> Iterator[None]:
+def record_adapter_ranges() -> Generator[None]:
     """Label LoRA A and B operations during a CPU operator trace."""
     token = object()
     _cpu_operator_traces.add(token)
@@ -114,7 +114,7 @@ def operator_range(name: str) -> AbstractContextManager:
 @contextmanager
 def _decoder_ranges(
     model: nn.Module,
-) -> Iterator[Callable[[str], AbstractContextManager]]:
+) -> Generator[Callable[[str], AbstractContextManager]]:
     """Annotate decoder calls and the gradient intervals between residual streams."""
     module = (
         model.module
@@ -122,12 +122,14 @@ def _decoder_ranges(
         else model
     )
     layers = getattr(getattr(module, "backbone", module), "layers", ())
-    labels = {layer: f"loom.layer.{i}" for i, layer in enumerate(layers)}
+    labels: dict[nn.Module, str] = {
+        layer: f"loom.layer.{i}" for i, layer in enumerate(layers)
+    }
     backward = False
     with ExitStack() as hooks, ExitStack() as forward, ExitStack() as adjoint:
 
         @contextmanager
-        def observe(phase: str) -> Iterator[None]:
+        def observe(phase: str) -> Generator[None]:
             nonlocal backward
             backward = phase == "backward"
             try:
@@ -231,7 +233,7 @@ def _capture_phases(
                 token_counts[i] = (token_counts[i][0], 0, 0)
 
     tracks = {1: "CPU training thread", 2: "CUDA training stream (event intervals)"}
-    events = [
+    events: list[dict[str, Any]] = [
         {
             "ph": "M",
             "pid": 1,
@@ -291,7 +293,7 @@ def _capture_phases(
     cuda_spans = []
 
     @contextmanager
-    def observe(phase: str) -> Iterator[None]:
+    def observe(phase: str) -> Generator[None]:
         index = counters[phase]
         counters[phase] += 1
         args = {}
@@ -554,11 +556,15 @@ def capture_trace(
         )
 
     # In PyTorch 2.9 verbose Kineto adds a Call stack field directly to CPU ops.
-    extra = {}
-    if with_stack:
-        extra["experimental_config"] = torch.profiler._ExperimentalConfig(verbose=True)
+    experimental = (
+        torch.profiler._ExperimentalConfig(verbose=True) if with_stack else None
+    )
     with (
-        profile(activities=requested, with_stack=with_stack, **extra) as profiler,
+        profile(
+            activities=requested,
+            with_stack=with_stack,
+            experimental_config=experimental,
+        ) as profiler,
         record_adapter_ranges() if "cpu" in names else nullcontext(),
         _decoder_ranges(model) if "cpu" in names else nullcontext() as observe,
     ):

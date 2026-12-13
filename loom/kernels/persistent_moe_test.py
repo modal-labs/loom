@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,7 +16,7 @@ from loom.layers.moe_config import MoEActivation
 def test_persistent_rejects_unsupported_gpt_oss() -> None:
     with pytest.raises(ValueError, match="clipped_swiglu"):
         prepare(
-            None,
+            Mock(spec=dist.ProcessGroup),
             "cpu",
             max_tokens_per_rank=512,
             num_local_experts=2,
@@ -44,6 +47,7 @@ def test_persistent_activation_and_all_gradients(
     try:
         t, h, i, e, k = 512, 256, 256, 2, 2
         caps = (4.0, 25.0) if activation is MoEActivation.SOFTCAPPED_SWIGLU else None
+        assert dist.group.WORLD is not None
         plan = prepare(
             dist.group.WORLD,
             device,

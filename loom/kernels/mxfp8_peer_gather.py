@@ -6,12 +6,12 @@ import torch
 import triton
 import triton.language as tl
 from quack.blockscaled.operand import BlockScaledOperand
-from quack.gemm_interface import gemm
 from torch import Tensor
 
 from .blockscaled_moe import NativeFP4Weight
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvlink_moe import PeerPlan
+from .quack import gemm
 from .rounding_rng import RoundingReservation, SeedGenerator
 from .triton_utils import next_power_of_2
 

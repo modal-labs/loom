@@ -25,8 +25,10 @@ def initialize_parallelism(layout: Parallelism) -> ExpertParallel | None:
     from miles.utils.ft_utils.process_group_utils import GroupInfo
 
     def info(
-        group: dist.ProcessGroup, cpu: dist.ProcessGroup | None = None
+        group: dist.ProcessGroup | None, cpu: dist.ProcessGroup | None = None
     ) -> GroupInfo:
+        if group is None:
+            raise RuntimeError("Miles requires an initialized process group")
         return GroupInfo(group.rank(), group.size(), group, gloo_group=cpu)
 
     layout.validate_runtime(dist.get_world_size())

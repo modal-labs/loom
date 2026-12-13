@@ -20,6 +20,7 @@ from loom.engine import (
     train_step,
 )
 from loom.kernels._testing import reference_attention
+from loom.models.gpt_oss import GptOssLM
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
 from loom.training_state import TrainingState
@@ -42,9 +43,7 @@ def _logical_batches(dp_rank: int, step: int) -> list[Microbatch]:
     return [packed, Microbatch(torch.flip(ids, (1,)), adapter_slots=torch.tensor([1]))]
 
 
-def _check_step_utilization(
-    model: torch.nn.Module, dp_rank: int, mesh: Parallelism
-) -> None:
+def _check_step_utilization(model: GptOssLM, dp_rank: int, mesh: Parallelism) -> None:
     from loom.train import step_utilization
 
     lengths, widths = ((5, 7), (9, 2)), ((8, 12), (12, 4))
@@ -79,11 +78,12 @@ def _compare_updates(rank: int, directory: Path) -> None:
     try:
         mesh = Parallelism(num_gpus=4, cp=2)
         cp_group = mesh.create_context_group()
+        assert cp_group is not None
         dp_rank, cp_rank = divmod(rank, mesh.cp)
         assert dist.get_rank(cp_group) == cp_rank
         _check_padded_rows(cp_group, cp_rank)
 
-        def new_model() -> torch.nn.Module:
+        def new_model() -> GptOssLM:
             model = build_test_gpt_oss(
                 lora_adapters=[
                     {"rank": 3},
@@ -359,6 +359,7 @@ def _cuda_update_parity(rank: int, init: str) -> None:
             assert (p.grad is None) == (q.grad is None)
             assert (p in cp_opt.state) == (q in ref_opt.state)
             if q.grad is not None:
+                assert p.grad is not None
                 gradients.append(p.grad.flatten())
                 refs.append(q.grad.flatten())
                 updates.append((p.detach() - before[name]).flatten())

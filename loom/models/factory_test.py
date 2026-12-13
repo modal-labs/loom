@@ -51,23 +51,28 @@ def test_custom_factory_api_and_cli(
 
     external = ModuleType("weight_test_model")
 
+    class ExternalModel(torch.nn.Sequential):
+        vocab_size = 3
+        lora_targets = ("1",)
+        loaded_weights: str
+
     def build(
         *, device: torch.device | str, dtype: torch.dtype, weights: str = "random"
     ) -> torch.nn.Module:
-        model = torch.nn.Sequential(
+        model = ExternalModel(
             torch.nn.Embedding(3, 3, device=device, dtype=dtype),
             torch.nn.Linear(3, 3, device=device, dtype=dtype),
         )
         model.calibration = torch.nn.Parameter(
             torch.ones((), device=device, dtype=torch.float64), requires_grad=False
         )
-        model.vocab_size = 3
-        model.lora_targets = ("1",)
         model.loaded_weights = weights
         return model
 
-    external.build = build
-    external.random_only = lambda *, device, dtype: build(device=device, dtype=dtype)
+    external.__dict__.update(
+        build=build,
+        random_only=lambda *, device, dtype: build(device=device, dtype=dtype),
+    )
     monkeypatch.setitem(sys.modules, external.__name__, external)
     model = build_model(
         "weight_test_model:build",
@@ -76,6 +81,7 @@ def test_custom_factory_api_and_cli(
         dtype=torch.float64,
         lora_rank=1,
     )
+    assert isinstance(model, ExternalModel) and isinstance(model[0], torch.nn.Embedding)
     assert model[0].weight.dtype == torch.float64
     assert model[0].weight.device.type == "cpu"
     assert model.loaded_weights == "pretrained"

@@ -239,7 +239,13 @@ class PeerSlots:
         finally:
             stack.close()
 
-    def _check_group(self, error: RuntimeError | None) -> None:
+    def buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the peer table and local rows for a live mapping."""
+        if self.tensor is None or self.owner is None:
+            raise RuntimeError("the peer slot mapping has been closed")
+        return self.tensor, self.owner
+
+    def _check_group(self, error: RuntimeError | OSError | None) -> None:
         failed = torch.tensor(int(error is not None), device=self.device)
         dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=self.group)
         if failed.item():

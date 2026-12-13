@@ -121,6 +121,7 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
 
     model = build_test_gpt_oss(lora_rank=2)
     work = estimate_model_flops(model, lengths)
+    assert work is not None
     assert report["mfu"]["global_flops_per_step"] == {
         **asdict(work),
         "total": work.total,

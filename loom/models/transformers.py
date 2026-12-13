@@ -12,7 +12,7 @@ from torch import Tensor, nn
 from .base import BenchmarkLM
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from transformers import PretrainedConfig, PreTrainedModel
 
     from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
@@ -67,7 +67,7 @@ def transformers_library() -> ModuleType:
 
 def random_causal_lm(
     config: PretrainedConfig, device: torch.device | str, dtype: torch.dtype
-) -> nn.Module:
+) -> PreTrainedModel:
     # Initialize weights directly on the target device in the requested dtype.
     with torch.device(device):
         return transformers_library().AutoModelForCausalLM.from_config(
@@ -75,7 +75,7 @@ def random_causal_lm(
         )
 
 
-class TransformersLM(BenchmarkLM):
+class TransformersLM[Backbone: PreTrainedModel](BenchmarkLM):
     supports_context_parallel = True
     supports_zigzag_cp = True
     cp_attention_strategy = "all-gather"
@@ -84,14 +84,16 @@ class TransformersLM(BenchmarkLM):
     def __init__(self, causal_lm: nn.Module) -> None:
         super().__init__()
         self.transformers_version = version("transformers")
-        self.pad_token_id = causal_lm.config.pad_token_id or 0
-        self.model = causal_lm.model
-        self.lm_head = causal_lm.lm_head
-        self.vocab_size = causal_lm.config.vocab_size
-        self.max_seq_len = causal_lm.config.max_position_embeddings
+        # HF exposes these children dynamically through nn.Module.__getattr__.
+        config = getattr(causal_lm, "config")
+        self.pad_token_id = config.pad_token_id or 0
+        self.model: Backbone = getattr(causal_lm, "model")
+        self.lm_head = getattr(causal_lm, "lm_head")
+        self.vocab_size = config.vocab_size
+        self.max_seq_len = config.max_position_embeddings
 
     @property
-    def backbone(self) -> nn.Module:
+    def backbone(self) -> Backbone:
         return self.model
 
     def configure_context_parallel(self, backend: Literal["fa4"] = "fa4") -> None:

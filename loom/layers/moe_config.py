@@ -14,4 +14,4 @@ class MoEActivation(StrEnum):
 
     @classmethod
     def _missing_(cls, value: object) -> Self | None:
-        return cls.CLIPPED_SWIGLU if value == "gpt_oss" else None
+        return cls("clipped_swiglu") if value == "gpt_oss" else None

@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 from copy import deepcopy
+from typing import TypedDict
 
 import pytest
 import torch
@@ -16,9 +19,21 @@ def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, fl
     }
 
 
+class _ExpertErrors(TypedDict):
+    expert_rows: list[int]
+    output: dict[str, float]
+    hidden_gradient: dict[str, float]
+    routing_score_gradient: dict[str, float]
+
+
+class _AdapterErrors(TypedDict):
+    logprobs: dict[str, float]
+    adapter_gradients: dict[str, dict[str, float]]
+
+
 def compare_expert_bank(
     device: torch.device | str, dtype: torch.dtype, width: int
-) -> dict[str, object]:
+) -> _ExpertErrors:
     from transformers import GptOssConfig
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 
@@ -51,7 +66,7 @@ def compare_expert_bank(
     }
 
 
-def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> dict[str, object]:
+def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterErrors:
     torch.manual_seed(29)
     base = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=rank)
     with torch.no_grad():
@@ -71,7 +86,12 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> dict[str, 
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         vals = model(ids, head_chunk_size=43)
         vals.float().mean().backward()
-        return vals, {k: p.grad for k, p in model.named_parameters() if p.requires_grad}
+        gradients = {}
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                assert p.grad is not None, name
+                gradients[name] = p.grad
+        return vals, gradients
 
     expected, wanted = evaluate(base)
     actual, observed = evaluate(grouped)

@@ -144,6 +144,8 @@ class RoundingReservation:
             )
         if not self._state.is_cuda:
             return _cpu_uniform(*self._state.tolist(), self.num_values).view(shape)
+        if triton is None:
+            raise RuntimeError("CUDA rounding requires Triton")
         out = torch.empty(shape, device=self._state.device, dtype=torch.float32)
         if self.num_values:
             with torch.cuda.device(self._state.device):

@@ -39,6 +39,7 @@ class _ScatterTile(TileStore):
         box = cute.make_composed_layout(
             staged.inner, 0, cute.make_layout((1, width), stride=(width, 1))
         )
+        assert self.name is not None
         view = getattr(args, self.name)
         # QuACK uses the output's leading extent to type-check per-source-row
         # operands. Its logical projection and the physical slot table may have
@@ -67,7 +68,7 @@ class _ScatterTile(TileStore):
     ) -> tuple[cute.TiledCopy, cute.Tensor, Callable[..., None], None]:
         tiled = self._make_tiled_copy_r2s(gemm, params, tiled_copy_r2s, tiled_copy_t2r)
         source_partition = tiled.get_slice(tidx).partition_D(smem_tensor)
-        tile_m, tile_n = gemm.cta_tile_shape_mnk[:2]
+        tile_m, tile_n = getattr(gemm, "cta_tile_shape_mnk")[:2]
         epi = cute.shape(getattr(params, self._epi_tile_key()))
         rows_per_subtile, cols_per_subtile = (
             cute.size(epi, mode=[0]),
@@ -75,9 +76,10 @@ class _ScatterTile(TileStore):
         )
         descriptor = get_tma_desc_addr(getattr(params, self._tma_atom_key()))
         expert = tile_coord_mnkl[3]
-        start = varlen_manager.params.cu_seqlens_m[expert]
-        end = varlen_manager.params.cu_seqlens_m[expert + 1]
-        slot = params.dstrow
+        cu = varlen_manager.params.cu_seqlens_m
+        assert cu is not None
+        start, end = cu[expert], cu[expert + 1]
+        slot = getattr(params, "dstrow")
 
         @cute.jit
         def write(src_idx: Int32, dst_idx: tuple[Int32, Int32]) -> None:

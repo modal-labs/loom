@@ -12,10 +12,20 @@ from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from math import prod
+from typing import TYPE_CHECKING
 
 from torch import nn
 
 from .layers import LoRALinear
+
+if TYPE_CHECKING:
+    from transformers.models.gpt_oss.modeling_gpt_oss import (
+        GptOssAttention,
+        GptOssTopKRouter,
+    )
+
+    from .layers.expert_lora import ExpertLoRA
+    from .models.gpt_oss import GptOssLM
 
 _flop_slot: ContextVar[int] = ContextVar("loom_flop_slot", default=0)
 
@@ -50,8 +60,9 @@ def estimate_model_flops(
         raise ValueError("Expected real sequence lengths of at least two tokens")
     if adapter_slots is not None:
         grouped: dict[int, list[int]] = {}
+        num_adapters = getattr(model, "num_adapters", 0)
         for slot, length in zip(adapter_slots, lengths, strict=True):
-            if type(slot) is not int or not 0 <= slot < model.num_adapters:
+            if type(slot) is not int or not 0 <= slot < num_adapters:
                 raise ValueError(
                     "FLOP accounting requires a valid adapter slot per document"
                 )
@@ -95,7 +106,12 @@ def _gemm(c: FlopCount, rows: int, matrix_elements: int, dx: bool, dw: bool) -> 
     return dx or dw
 
 
-def _project(c: FlopCount, layer: nn.Module, rows: int, dx: bool = True) -> bool:
+def _project(
+    c: FlopCount,
+    layer: nn.Linear | LoRALinear | GptOssTopKRouter,
+    rows: int,
+    dx: bool = True,
+) -> bool:
     grad = _gemm(c, rows, layer.weight.numel(), dx, layer.weight.requires_grad)
     if isinstance(layer, LoRALinear):
         # A consumes the same input as the base. B's input needs an adjoint even
@@ -109,7 +125,7 @@ def _project(c: FlopCount, layer: nn.Module, rows: int, dx: bool = True) -> bool
 
 def _attention(
     c: FlopCount,
-    attn: nn.Module,
+    attn: GptOssAttention,
     rows: int,
     pairs: int,
     heads: int,
@@ -138,7 +154,7 @@ def _gated_experts(
     down_elements: int,
     gate_dw: bool,
     down_dw: bool,
-    adapter: nn.Module | None,
+    adapter: ExpertLoRA | None,
 ) -> bool:
     intermediate = _gemm(c, assignments, gate_elements, dx, gate_dw)
     if adapter is not None:
@@ -168,7 +184,7 @@ def _gated_experts(
     return dx
 
 
-def gpt_oss_model_flops(model: nn.Module, lengths: Sequence[int]) -> FlopCount:
+def gpt_oss_model_flops(model: GptOssLM, lengths: Sequence[int]) -> FlopCount:
     rows, c = sum(lengths), FlopCount()
     config = model.model.config
     dx = model.model.embed_tokens.weight.requires_grad

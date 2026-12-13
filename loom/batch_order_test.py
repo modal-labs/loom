@@ -38,10 +38,15 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
     original = [packed(5), packed(25)]
     ordered, groups = order_adapter_microbatches(original)
     assert groups == [(0,), (2, 1), (3,)]
-    token_slots = torch.cat([b.adapter_slots.flatten() for b in ordered])
+    slot_rows = []
+    for b in ordered:
+        assert b.adapter_slots is not None
+        slot_rows.append(b.adapter_slots.flatten())
+    token_slots = torch.cat(slot_rows)
     assert torch.equal(token_slots, token_slots.sort().values)
     fields = {"input_ids": [], "loss_mask": [], "position_ids": []}
     for source in original:
+        assert source.packed is not None
         for k in fields:
             t = (
                 source.packed.position_ids
@@ -50,6 +55,7 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
             )
             fields[k].extend(t.flatten().split((7, 3)))
     for batch, indices in zip(ordered, groups, strict=True):
+        assert batch.packed is not None
         assert batch.input_ids.numel() <= 10
         for key, chunks in fields.items():
             actual = (
@@ -79,6 +85,7 @@ def test_rectangular_model_keeps_independent_rows_and_ordered_per_token_adapters
     assert idx == [(1, 2, 0)]
     b = reordered[0]
     assert b.packed is None
+    assert b.adapter_slots is not None and b.loss_mask is not None
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])
     assert torch.equal(b.adapter_slots, slots[[1, 2, 0]])
@@ -130,11 +137,13 @@ def _worker(rank: int, rendezvous: str) -> None:
         )
         assert len(order) == 3
         if rank == 1:
-            assert indices[-1] == () and not order[-1].loss_mask.any()
+            padding = order[-1].loss_mask
+            assert indices[-1] == () and padding is not None and not padding.any()
         log = train_step(parallel, optimizer, batches if rank == 0 else short)
         total = 0
         losses = []
         for b in [*batches, *short]:
+            assert b.adapter_slots is not None
             lengths = b.packed.physical_lengths if b.packed else (b.input_ids.numel(),)
             for doc, slots in zip(
                 b.input_ids.split(lengths, dim=1),
@@ -148,7 +157,7 @@ def _worker(rank: int, rendezvous: str) -> None:
                     )
                 )
                 total += doc.numel() - 1
-        loss = sum(losses) / total
+        loss = torch.stack(losses).sum() / total
         loss.backward()
         ref_opt.step()
         assert log.target_tokens == total

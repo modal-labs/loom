@@ -23,6 +23,7 @@ def test_useful_flops_match_native_eager_trace(rank: int) -> None:
         kwargs: dict[str, object],
     ) -> None:
         mask = kwargs["attention_mask"]
+        assert isinstance(mask, torch.Tensor)
         masked_pairs.append((torch.count_nonzero(mask).item(), mask.numel()))
 
     for layer in model.model.layers:
@@ -60,5 +61,6 @@ def test_useful_flops_match_native_eager_trace(rank: int) -> None:
         return work
 
     estimate = estimate_model_flops(model, [7, 7])
+    assert estimate is not None
     assert estimate.forward == useful_work(forward_ops)
     assert estimate.total == useful_work(all_ops)

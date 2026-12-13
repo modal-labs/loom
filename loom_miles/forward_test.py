@@ -28,7 +28,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
                 p.normal_(std=0.05)
     reference = deepcopy(model)
     docs = [torch.tensor([3, 4, 5, 6]), torch.tensor([7, 8])]
-    batch = {
+    batch: dict = {
         "total_lengths": [4, 2],
         "response_lengths": [2, 1],
         "loss_masks": [torch.tensor([1, 0]), torch.tensor([1])],
@@ -66,7 +66,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     ]
 
     def response_loss(logit_rows: Sequence[torch.Tensor]) -> torch.Tensor:
-        loss = 0
+        loss = logit_rows[0].new_zeros(())
         for scores, doc, length, mask in zip(
             logit_rows,
             docs,

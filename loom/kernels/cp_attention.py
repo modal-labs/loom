@@ -59,7 +59,7 @@ def context_parallel_attention(
         if (
             strategy != "all-gather"
             or world < 2
-            or not callable(q)
+            or isinstance(q, Tensor)
             or not k.is_cuda
             or gather_stream.device != k.device
         ):
@@ -70,7 +70,7 @@ def context_parallel_attention(
         # Only the work producing K/V precedes the event. Q can now execute
         # concurrently with KV packing, all-gather and the final zigzag reorder.
         gather_stream.wait_stream(caller)
-    if callable(q):
+    if not isinstance(q, Tensor):
         with torch.profiler.record_function("loom.cp.query_projection"):
             q = q()
     if (

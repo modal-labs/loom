@@ -52,8 +52,10 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
     (expected * weights).mean().backward()
     for name, param in model.named_parameters():
         if param.requires_grad:
+            other = checkpointed.get_parameter(name)
+            assert param.grad is not None and other.grad is not None, name
             reference = param.grad.float()
-            gradient = checkpointed.get_parameter(name).grad.float()
+            gradient = other.grad.float()
             assert torch.linalg.vector_norm(reference) > 0, name
             error = torch.linalg.vector_norm(gradient - reference)
             assert error < 0.03 * torch.linalg.vector_norm(reference), name

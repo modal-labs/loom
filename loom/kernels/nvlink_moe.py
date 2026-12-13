@@ -11,8 +11,8 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 
+from .autograd import Function, FunctionCtx
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, stage_waves
 from .triton_utils import next_power_of_2
 
@@ -160,6 +160,12 @@ class PeerPlan:
             # Each receiver starts with its own rows, then visits senders cyclically.
             self.source_precedes = (peers - owner) % world < (rank - owner) % world
 
+    @property
+    def route_buffer(self) -> Tensor:
+        if self.buffers[2] is None:
+            raise ValueError("device routing requires a graphable peer plan")
+        return self.buffers[2][0]
+
     def synchronize(self) -> None:
         dist.all_reduce(self.barrier_flag, group=self.group)
 
@@ -195,8 +201,12 @@ def prepare_peer_plan(
         raise ValueError("an EP group and positive buffer capacities are required")
     if gate_chunk_rows is not None and gate_chunk_rows < 1:
         raise ValueError("gate_chunk_rows must be positive or None")
+    device = (
+        torch.device("cuda", device)
+        if isinstance(device, int)
+        else torch.device(device)
+    )
     symm.set_backend("NCCL")
-    symm.enable_symm_mem_for_group(group.group_name)
 
     def allocate(
         n: int, dtype: torch.dtype
@@ -233,10 +243,14 @@ def _grid(rows: int, width: int) -> tuple[int, int]:
     return (rows, triton.cdiv(width, 512))
 
 
-class _Dispatch(torch.autograd.Function):
+class _DispatchCtx(FunctionCtx[Tensor, Tensor | None]):
+    plan: PeerPlan
+
+
+class _Dispatch(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _DispatchCtx,
         x: Tensor,
         shared: Tensor | None,
         source: Tensor,
@@ -270,6 +284,7 @@ class _Dispatch(torch.autograd.Function):
 
         waves = None
         if cu is not None:
+            assert plan.gate_chunk_rows is not None and plan.gather_stream is not None
             # Advance this iterator inside the gate projection. Eagerly queuing
             # every pull here lets the producer monopolize SMs before the first GEMM.
             waves = stage_waves(
@@ -283,7 +298,7 @@ class _Dispatch(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, grad: Tensor, grad_low: Tensor, unused: None
+        ctx: _DispatchCtx, grad: Tensor, grad_low: Tensor, unused: None
     ) -> tuple[Tensor | None, ...]:
         dest, low_ptrs = ctx.saved_tensors
         plan = ctx.plan
@@ -312,10 +327,15 @@ class _Dispatch(torch.autograd.Function):
         return *outputs, None, None, None, None
 
 
-class _Combine(torch.autograd.Function):
+class _CombineCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
+    plan: PeerPlan
+    ordered: bool
+
+
+class _Combine(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _CombineCtx,
         y: Tensor,
         scores: Tensor,
         source: Tensor,
@@ -348,7 +368,7 @@ class _Combine(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+    def backward(ctx: _CombineCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
         source, scores, saved = ctx.saved_tensors
         plan = ctx.plan
         grad = grad.contiguous()
@@ -521,7 +541,7 @@ def _device_routes(
     )
     torch._assert_async(fits.all(), "invalid expert ID or peer route capacity exceeded")
     dest = torch.empty_like(order).view_as(ids)
-    buffer = plan.buffers[2][0]
+    buffer = plan.route_buffer
     plan.synchronize()
     buffer.fill_(-1)
     plan.synchronize()
@@ -576,6 +596,7 @@ def peer_moe(
         if adapter_slots is None:
             source, dest, ends = _device_routes(ids, gate_up.shape[0], plan)
         else:
+            assert lora is not None
             slots = lora[0].size(0)
             keys = ids.long() * slots + adapter_slots[:, None]
             source, dest, combined = _device_routes(
@@ -592,6 +613,7 @@ def peer_moe(
             plan.group,
             source_start_rank=dist.get_rank(plan.group),
         )
+        assert routes.local_order is not None
         nlocal = routes.local_order.numel()
         width = x.size(1) + (2 * lora[0].size(0) if lora is not None else 0)
         # Capacity agreement is collective so a skew on one rank cannot strand peers.

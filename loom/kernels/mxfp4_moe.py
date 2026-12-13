@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .autograd import Function, FunctionCtx
 from .expert_mix import MixExperts
 from .triton_utils import next_power_of_2
 
@@ -30,6 +31,7 @@ def _swiglu(
         gate_up = gate_up + bias[expert_ids]
     gate, up = gate_up[:, ::2], gate_up[:, 1::2]
     if gate_delta is not None:
+        assert up_delta is not None
         gate, up = gate + gate_delta, up + up_delta
     gate = gate.clamp(max=limit)
     up = up.clamp(min=-limit, max=limit)
@@ -74,12 +76,16 @@ def _dispatch_backward(
     tl.store(GradStates + token * H + h, total, h < H)
 
 
-class _DispatchExperts(torch.autograd.Function):
+class _DispatchExpertsCtx(FunctionCtx):
+    top_k: int
+
+
+class _DispatchExperts(Function):
     """Gather by expert. The inverse permutation gives each token exclusive ownership of dX."""
 
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _DispatchExpertsCtx,
         states: Tensor,
         permutation: Tensor,
         inverse: Tensor,
@@ -101,7 +107,7 @@ class _DispatchExperts(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: _DispatchExpertsCtx, grad: Tensor
     ) -> tuple[Tensor | None, None, None, None]:
         (inverse,) = ctx.saved_tensors
         hidden = grad.size(1)

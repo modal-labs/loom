@@ -13,13 +13,17 @@ from ..layers.adapter_routing import AdapterRouting, use_adapter_routing
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
+    from loom.layers.linear import LoRALinear
     from loom.parallelism import ContextShard
 
 
 class BenchmarkLM(nn.Module):
     vocab_size: int
     max_seq_len: int
-    lm_head: nn.Linear
+    lm_head: nn.Linear | LoRALinear
+    base_model_name_or_path: str
+    base_model_revision: str
+    lora_scope: str
     num_adapters = 0
     pad_token_id = 0
     ddp_find_unused_parameters = False
@@ -90,7 +94,7 @@ class BenchmarkLM(nn.Module):
 
 @torch.no_grad()
 def _count_expert_rows(
-    model: nn.Module,
+    model: BenchmarkLM,
     input_ids: Tensor,
     routers: Sequence[nn.Module],
     num_experts: int,

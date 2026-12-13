@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from types import MethodType
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -20,9 +21,27 @@ from loom.numerics import DType
 
 from .packed import PackedExperts
 
+if TYPE_CHECKING:
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
+
+    from .model import Backbone
+
+    # GptOssExperts is decorated at runtime and Transformers exposes it as a Module.
+    class DenseExperts(nn.Module):
+        hidden_size: int
+        intermediate_size: int
+        num_experts: int
+        alpha: float
+        limit: float
+        gate_up_proj: nn.Parameter
+        gate_up_proj_bias: nn.Parameter
+        down_proj: nn.Parameter
+        down_proj_bias: nn.Parameter
+        expert_lora: ExpertLoRA
+
 
 def attach_expert_lora(
-    bank: nn.Module,
+    bank: DenseExperts | PackedExperts,
     rank: int,
     *,
     num_adapters: int = 1,
@@ -67,7 +86,7 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
         yield getattr(module, name)
 
 
-def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
+def _distributed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
     """Route token copies to their owners and mix them in HF's global expert order."""
     from loom.kernels.routed_rows import DispatchRows, PermuteRows
     from loom.layers.moe import _Exchange, _invert, _plan
@@ -106,6 +125,7 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
     incoming = _Exchange.apply(send, routes.send, routes.receive, group, False)
     local_y = incoming[:, : bank.hidden_size].to(rows.dtype)
     if incoming.size(0):
+        assert routes.local_order is not None
         recv_inverse = _invert(routes.local_order)
         received = PermuteRows.apply(incoming, routes.local_order, recv_inverse)
         x = received[:, : bank.hidden_size].to(rows.dtype).contiguous()
@@ -147,7 +167,7 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
 
 
 @torch.no_grad()
-def shard_experts(backbone: nn.Module, group: dist.ProcessGroup) -> None:
+def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
     world, rank = dist.get_world_size(group), dist.get_rank(group)
     total = backbone.config.num_local_experts
     if total % world:
@@ -180,7 +200,7 @@ def shard_experts(backbone: nn.Module, group: dist.ProcessGroup) -> None:
 
 
 def _dense_forward(
-    self: torch.nn.Module,
+    self: DenseExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
@@ -230,7 +250,7 @@ def _dense_forward(
 
 
 def grouped_forward(
-    self: torch.nn.Module,
+    self: DenseExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
@@ -242,7 +262,7 @@ def grouped_forward(
 
 
 def eager_adapter_forward(
-    self: torch.nn.Module,
+    self: DenseExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
@@ -256,7 +276,7 @@ def eager_adapter_forward(
 
 
 def cute_forward(
-    self: torch.nn.Module,
+    self: DenseExperts | PackedExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
@@ -276,7 +296,7 @@ def cute_forward(
     active_scores = routing_weights.gather(1, choices)
     gate_up, down = (
         self.native_projections()
-        if hasattr(self, "native_projections")
+        if isinstance(self, PackedExperts)
         else (self.gate_up_proj.mT, self.down_proj.mT)
     )
     plan = getattr(self, "peer_plan", None)
@@ -306,7 +326,7 @@ def cute_forward(
 
 
 def configure_experts(
-    backbone: nn.Module, backend: str, *, compute: DType = DType.BF16
+    backbone: Backbone, backend: str, *, compute: DType = DType.BF16
 ) -> None:
     banks = [layer.mlp.experts for layer in backbone.layers]
     # Validate every layer before replacing any kernel on a live model.

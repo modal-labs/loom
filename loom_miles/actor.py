@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import cast
 
 import torch
 import torch.distributed as dist
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+from miles.backends.training_utils.torch_native.step_runner import (
+    StepRunner as MilesStepRunner,
+)
 from miles.utils.context_utils import with_defer
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.profile_utils import TrainProfiler
@@ -69,6 +73,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.runner = PolicyRunner(self.model, args, device)
         self.model_parts = [self.model]
         self.optimizer = self.runner.optimizer
+        assert self.optimizer is not None
         self.optimizers = [self.optimizer]
         self.lr_scheduler = self.runner.lr_scheduler
         self.global_step = self.micro_step = 0
@@ -78,8 +83,9 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             reference = build_model(
                 args, device, reference=True, expert_parallel=experts
             )
-            self.ref_runner = StepRunner(
-                reference, None, forward_fn=self.runner.forward_fn
+            self.ref_runner = cast(
+                MilesStepRunner,
+                StepRunner(reference, None, forward_fn=self.runner.forward_fn),
             )
         self.weight_updater = self._build_weight_updater(
             self.model, LoomWeightIterator.build
@@ -103,12 +109,13 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             self.model.estimate_flops(seq_lens).total / self._world_size / 1e12
         )
 
-    def _step_runner(self) -> StepRunner:
-        return self.runner
+    def _step_runner(self) -> MilesStepRunner:
+        # The two runners expose identical StepMetrics fields via separate dataclasses.
+        return cast(MilesStepRunner, self.runner)
 
     def _optimizer_steps(
         self,
-        runner: StepRunner,
+        runner: MilesStepRunner,
         data_iterator: DataIterator,
         num_microbatches: list[int],
         rollout_id: int,

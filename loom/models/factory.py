@@ -5,15 +5,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 from importlib import import_module
 from inspect import signature
+from typing import TYPE_CHECKING, Literal, Unpack, overload
 
 import torch
 from torch import nn
+from typing_extensions import TypedDict
 
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
 from .base import BenchmarkLM
+
+if TYPE_CHECKING:
+    from .gpt_oss import GptOssLM
 
 GPT_OSS_PRESETS = {"gpt-oss-20b"}
 MODEL_NAMES = tuple(sorted(GPT_OSS_PRESETS))
@@ -57,7 +62,7 @@ def _custom_model(
     factory = getattr(import_module(module_name), factory_name, None)
     if not callable(factory):
         raise ValueError(f"Model factory {spec!r} must be callable")
-    kwargs = dict(device=device, dtype=dtype)
+    kwargs: dict[str, object] = dict(device=device, dtype=dtype)
     if weights == "pretrained":
         kwargs["weights"] = weights
         try:
@@ -73,6 +78,27 @@ def _custom_model(
     if not isinstance(vocab_size, int) or vocab_size < 1:
         raise ValueError(f"{spec} must expose a positive integer vocab_size")
     return model
+
+
+class _ModelOptions(TypedDict, total=False, closed=True):
+    device: str | torch.device
+    dtype: torch.dtype | DType
+    lora_rank: int
+    num_adapters: int
+    lora_scope: str | None
+    lora_adapters: Sequence[LoRAConfig | dict] | None
+    weights: str
+    expert_weights: str | None
+    numerics: dict[str, ParameterNumerics | dict] | None
+    parallelism: Parallelism | None
+
+
+@overload
+def build_model(
+    name: Literal["gpt-oss-20b"], **kwargs: Unpack[_ModelOptions]
+) -> GptOssLM: ...
+@overload
+def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
 
 def build_model(
@@ -146,12 +172,13 @@ def build_model(
     if expert_weights == "mxfp4" and not lora_rank:
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
+    preset = None
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
     elif name in GPT_OSS_PRESETS:
         from .gpt_oss import build_gpt_oss
 
-        model = build_gpt_oss(
+        model = preset = build_gpt_oss(
             name,
             device,
             dtype,
@@ -172,29 +199,31 @@ def build_model(
     if parallelism is not None and parallelism.cp > 1:
         if not getattr(model, "supports_context_parallel", False):
             raise ValueError(f"Model {name} does not support context parallelism")
-        if hasattr(model, "configure_context_parallel"):
-            model.configure_context_parallel()
+        configure_cp = getattr(model, "configure_context_parallel", None)
+        if configure_cp is not None:
+            configure_cp()
     if lora_scope == "tinker":
         from ..layers.linear import attach_configured_lora
 
         configs = configs or (LoRAConfig(lora_rank),) * num_adapters
         attach_configured_lora(model, configs, expert_bank=name in GPT_OSS_PRESETS)
-        if name in GPT_OSS_PRESETS and any(c.train_mlp for c in configs):
+        if preset is not None and any(c.train_mlp for c in configs):
             from .gpt_oss.experts import attach_expert_lora
 
             ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
-            for layer in model.model.layers:
+            for layer in preset.backbone.layers:
                 attach_expert_lora(
                     layer.mlp.experts,
                     max(ranks),
                     num_adapters=len(ranks),
                     slot_ranks=ranks,
                 )
-        model.lora_scope = "tinker"
+        setattr(model, "lora_scope", "tinker")
     elif lora_scope:
         from .gpt_oss import attach_gpt_oss_lora
 
-        attach_gpt_oss_lora(model, lora_rank, lora_scope, num_adapters=num_adapters)
+        assert preset is not None
+        attach_gpt_oss_lora(preset, lora_rank, lora_scope, num_adapters=num_adapters)
     elif lora_rank:
         attach_lora(model, lora_rank, num_adapters=num_adapters)
     if numerics is not None:

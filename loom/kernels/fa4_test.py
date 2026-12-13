@@ -66,6 +66,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
         for name in ("sinks", "q_proj.weight", "k_proj.weight", "v_proj.weight"):
             grad = left.self_attn.get_parameter(name).grad
             baseline = right.self_attn.get_parameter(name).grad
+            assert grad is not None and baseline is not None
             assert relative_l2(grad, baseline) < 0.06
 
 
@@ -80,7 +81,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
             if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
                 p.normal_(std=0.01)
     configure_gpt_oss_training(model, attention="fa4", checkpoint_layers=True)
-    model.lm_head.loom_head_backend = "fused"
+    setattr(model.lm_head, "loom_head_backend", "fused")
     separate = deepcopy(model)
     lengths = [139, 25, 57]
     physical = [143, 25, 62]
@@ -113,7 +114,11 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
         )
         assert result.target_tokens == sum(lengths) - len(lengths)
         losses.append(result.loss)
-        grads.append([param.grad.flatten() for param in trainable])
+        step_grads = []
+        for param in trainable:
+            assert param.grad is not None
+            step_grads.append(param.grad.flatten())
+        grads.append(step_grads)
     assert losses[0] == pytest.approx(losses[1], rel=0.003)
     for packed_grad, ref in zip(*grads, strict=True):
         assert (packed_grad - ref).norm() / ref.norm().clamp_min(1e-8) < 0.08

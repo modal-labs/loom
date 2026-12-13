@@ -6,13 +6,13 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.nn import functional as F
 
+from .autograd import Function, FunctionCtx
 from .logprobs import _adjoint, _logprobs
 
 
-class CombinedLogprobs(torch.autograd.Function):
+class CombinedLogprobs(Function):
     """One BF16 projection to FP32 logits. Never form the frozen weight gradient."""
 
     @staticmethod
@@ -65,7 +65,7 @@ def _scale_adjoint(
     tl.store(out + i, a * g, i < size)
 
 
-class _FrozenHeadLogprobs(torch.autograd.Function):
+class _FrozenHeadLogprobs(Function):
     @staticmethod
     def forward(
         ctx: FunctionCtx,
@@ -110,7 +110,7 @@ class _FrozenHeadLogprobs(torch.autograd.Function):
 
 def frozen_target_logprobs(
     hidden: Tensor,
-    lm_head: torch.nn.Linear,
+    lm_head: torch.nn.Module,
     input_ids: Tensor,
     chunk_size: int,
     *,

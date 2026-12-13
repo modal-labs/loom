@@ -4,6 +4,8 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from .autograd import Function, FunctionCtx
+
 # Low nibble is the first coefficient in each byte. Each scale covers 32 coefficients.
 _FP4_VALUES = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
 
@@ -44,10 +46,10 @@ def _grouped_mm(rows: Tensor, weights: Tensor, offsets: Tensor) -> Tensor:
     return torch.cat([x @ w for x, w in zip(groups, weights, strict=True)])
 
 
-class _PackedProjection(torch.autograd.Function):
+class _PackedProjection(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: FunctionCtx,
         rows: Tensor,
         offsets: Tensor,
         blocks: Tensor,
@@ -58,7 +60,7 @@ class _PackedProjection(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: FunctionCtx, grad: Tensor
     ) -> tuple[Tensor | None, None, None, None]:
         offsets, blocks, scales = ctx.saved_tensors
         # Save only the packed bank. Decode it again for the transposed input adjoint.

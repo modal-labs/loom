@@ -17,7 +17,7 @@ from .layers import Linear, LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.linear import _LinearFactors
 from .numerics import DType, ParameterNumerics
-from .parallelism import Parallelism
+from .parallelism import Parallelism, expert_shards
 
 
 @dataclass
@@ -37,9 +37,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
     operands = {}
     local = local_parameters(model, parallelism) if parallelism.fsdp > 1 else set()
     sharded = (
-        set(model.expert_sharded_parameters())
-        if hasattr(model, "expert_sharded_parameters")
-        else set()
+        expert_shards(model) if hasattr(model, "expert_sharded_parameters") else set()
     )
     declared = getattr(model, "weight_operand_dtypes", {})
     weights = {}
@@ -137,7 +135,10 @@ def wire_policies(
 ) -> dict[torch.Tensor, ParameterNumerics]:
     """Resolve only parameters with a non-default transport format."""
     weights = _model_weights(model, layout)
-    return {weights[name].tensor: weights[name].policy for name in model._fsdp_wire}
+    return {
+        weights[name].tensor: weights[name].policy
+        for name in getattr(model, "_fsdp_wire")
+    }
 
 
 def configure_fsdp_transport(
@@ -306,10 +307,11 @@ def configure_parameter_numerics(
             if requested.forward not in (DType.FP32, DType.FP16, DType.BF16):
                 raise ValueError(f"{name}: operand compute requires fp32, fp16 or bf16")
             if any(
-                isinstance(overrides[s], ParameterNumerics)
-                or {"forward", "backward"}.intersection(overrides[s])
-                for s in rules
+                isinstance(rule, ParameterNumerics)
+                or {"forward", "backward"}.intersection(rule)
+                for rule in map(overrides.__getitem__, rules)
             ):
+                assert weight.operand is not None
                 updates.append(
                     (weight.layer, weight.operand, requested.forward.as_torch())
                 )
@@ -317,9 +319,9 @@ def configure_parameter_numerics(
     if wire != getattr(model, "_fsdp_wire", {}):
         if configured is not None:
             raise ValueError("configure FSDP wire formats before sharding the model")
-        model._fsdp_wire = wire
+        setattr(model, "_fsdp_wire", wire)
         if wire:
-            model._fsdp_wire_layout = parallelism
+            setattr(model, "_fsdp_wire_layout", parallelism)
         else:
             del model._fsdp_wire_layout
     for layer, operand, dtype in updates:

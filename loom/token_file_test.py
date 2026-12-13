@@ -3,6 +3,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -54,6 +55,7 @@ def test_ordered_file_packing_keeps_source_tokens_and_labels_across_dp() -> None
         )
         sources = iter(order[start:stop])
         for batch, lengths in zip(batches, packs, strict=True):
+            assert batch.packed is not None and batch.loss_mask is not None
             for n, tokens, mask in zip(
                 lengths,
                 batch.input_ids[0].split(batch.packed.physical_lengths),
@@ -76,6 +78,7 @@ def test_repartitioning_file_preserves_row_ids(tmp_path: Path, device: str) -> N
     rows = np.arange(32, dtype=np.int32).reshape(8, 4)
     np.save(path, rows)
     array, _ = load_token_file(path, 4)
+    assert not isinstance(array, RaggedRows)
     for world_size in (1, 2):
         seen = []
         for rank in range(world_size):
@@ -86,7 +89,7 @@ def test_repartitioning_file_preserves_row_ids(tmp_path: Path, device: str) -> N
             ids = torch.cat([b.input_ids for b in batches])
             assert ids.device.type == device
             assert ids.dtype == torch.long
-            assert all(b.loss_mask.all() for b in batches)
+            assert all(b.loss_mask is not None and b.loss_mask.all() for b in batches)
             assert ids.tolist() == rows[start:stop].tolist()
             seen.extend(ids.tolist())
         assert seen == rows[:6].tolist()
@@ -128,7 +131,7 @@ def test_token_file_cli_trains_on_corpus_rows(
     seen = []
     build_model = bench.build_model
 
-    def capture_model_inputs(*args: object, **kwargs: object) -> torch.nn.Module:
+    def capture_model_inputs(*args: Any, **kwargs: Any) -> torch.nn.Module:
         model = build_model(*args, **kwargs)
         model.register_forward_pre_hook(
             lambda _, inputs: seen.extend(inputs[0].tolist())
@@ -243,6 +246,7 @@ def test_ragged_cli_reports_real_work(
         build_model(report["model"], device="cpu", lora_rank=report["lora_rank"]),
         [3, 5, 4],
     )
+    assert useful is not None
     assert report["mfu"]["global_flops_per_step"]["total"] == useful.total
     assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         12000 / report["mean"]["total_ms"]
@@ -285,6 +289,7 @@ def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(world: int) 
         assert sum(map(len, layout)) == stop - start
         for batch, actual in zip(batches, layout, strict=True):
             n = batch.input_ids.numel()
+            assert batch.packed is not None and batch.loss_mask is not None
             assert n <= 9 and batch.packed.cu_seqlens.dtype == torch.int32
             boundaries = batch.packed.cu_seqlens.tolist()
             assert boundaries[0] == 0 and boundaries[-1] == n
@@ -402,6 +407,7 @@ def test_cp_pack_aligns_each_document_and_masks_only_padding_and_boundaries(
                 assert len(doc) % 4 == 0 and len(doc) >= length
                 seen.extend(doc[:length].tolist())
                 assert doc[length:].eq(99).all()
+            assert batch.packed is not None and batch.loss_mask is not None
             assert batch.packed.position_ids.max() < 7
             count += n
             targets += batch.loss_mask.sum().item()
@@ -471,6 +477,7 @@ def test_sorted_dense_rows_preserve_source_order_and_aligned_widths(
         )
         for batch, width in zip(batches, widths, strict=True):
             assert batch.input_ids.size(1) == min(width, 7)
+            assert batch.loss_mask is not None
             assert (batch.input_ids[~batch.loss_mask] == 99).all()
             seen.extend(batch.input_ids[batch.loss_mask].tolist())
     assert seen == [

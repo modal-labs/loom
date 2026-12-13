@@ -32,6 +32,7 @@ def _sft_step(rank: int, root: Path) -> None:
     from miles.utils.args.runtime import TrainerConfig
     from miles.utils.arguments import parse_args
     from miles.utils.distributed_utils import init_gloo_group
+    from miles.utils.types import RolloutBatch
 
     device = torch.device("cpu")
     patch_miles()
@@ -83,7 +84,7 @@ def _sft_step(rank: int, root: Path) -> None:
         # Unequal responses, masked tokens and an independent alignment tail.
         docs = [torch.arange(1, 12), torch.arange(12, 19)]
         masks = [torch.tensor([1, 1, 0, 1, 0, 1, 1, 1]), torch.tensor([0, 1, 1])]
-        data = dict(
+        data: RolloutBatch = dict(
             tokens=docs,
             total_lengths=list(map(len, docs)),
             response_lengths=list(map(len, masks)),
@@ -118,16 +119,18 @@ def _sft_step(rank: int, root: Path) -> None:
         assert norm > config.backend.clip_grad
         assert metrics.grad_norm == pytest.approx(norm.item(), rel=2e-5)
         owned = set(model.expert_sharded_parameters())
-        assert owned and isinstance(model.lm_head.lora_B.weight, DTensor)
+        head_weight = model.get_parameter("lm_head.lora_B.weight")
+        assert owned and isinstance(head_weight, DTensor)
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             grad = p.grad.full_tensor() if isinstance(p.grad, DTensor) else p.grad
             target = ref.get_parameter(name).grad
+            assert target is not None, name
             if p in owned:
                 target = target.chunk(layout.ep)[rank]
             torch.testing.assert_close(grad, target, rtol=2e-5, atol=1e-7, msg=name)
-        assert model.lm_head.lora_B.weight.to_local().count_nonzero()
+        assert head_weight.to_local().count_nonzero()
     finally:
         dist.destroy_process_group()
 

@@ -60,20 +60,21 @@ def test_model_slot_operand_precision_is_independent() -> None:
     )
     q = model.model.layers[0].self_attn.q_proj
     experts = model.model.layers[0].mlp.experts.expert_lora
+    assert isinstance(q, LoRALinear)
     assert q.compute_dtypes == experts.compute_dtypes == {}
     assert q.adapter_for_slot(1).compute_dtypes == {"lora_A": torch.bfloat16}
     assert experts.adapter_for_slot(1).compute_dtypes == {"gate_A": torch.bfloat16}
 
 
 def test_mixed_packed_expert_rows_recover_source_token_slots() -> None:
-    from types import SimpleNamespace
+    from transformers import GptOssConfig
 
     from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
     from loom.models.gpt_oss.experts import attach_expert_lora
     from loom.models.gpt_oss.packed import PackedExperts
 
     torch.manual_seed(74)
-    cfg = SimpleNamespace(num_local_experts=3, hidden_size=32, intermediate_size=32)
+    cfg = GptOssConfig(num_local_experts=3, hidden_size=32, intermediate_size=32)
     bank = PackedExperts(cfg)
     with torch.no_grad():
         bank.gate_up_proj_bias.zero_()

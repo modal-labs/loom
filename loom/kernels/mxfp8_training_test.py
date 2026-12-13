@@ -106,6 +106,7 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
     q, s, qt, st = _weight_parts(w, True)
+    assert qt is not None and st is not None
     assert torch.equal(q.view(torch.uint8).mT, qt.view(torch.uint8))
     n, k = w.shape[1:]
 
@@ -187,6 +188,7 @@ def test_rowwise_weight_and_adjoint_match_separate_casts() -> None:
     w[:, 4, :] = 0
     w[:, :, 7] *= 100
     q, sf, qt, st = _weight_parts(w, adjoint=True, tiled=False)
+    assert qt is not None and st is not None
     for raw, codes, scales in ((w, q, sf), (w.mT, qt, st)):
         experts, n, k = raw.shape
         bounds = torch.tensor([0, experts * n], dtype=torch.int32, device=w.device)

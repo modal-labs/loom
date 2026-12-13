@@ -9,9 +9,9 @@ from typing import Literal
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.distributed._functional_collectives import wait_tensor
 
+from .autograd import Function, FunctionCtx
 from .cp_layout import document_zigzag_spans
 
 Layout = Literal["contiguous", "zigzag"]
@@ -191,12 +191,22 @@ def _document_indices(
     return document_indices(metadata, start // world, world, packed, max(documents))
 
 
-class GatherKV(torch.autograd.Function):
+class _GatherKVCtx(FunctionCtx):
+    lengths: tuple[int, ...]
+    group: dist.ProcessGroup
+    layout: Layout
+    spans: tuple[tuple[int, int], ...]
+    local: int
+    fused: bool
+    documents: tuple[int, ...] | None
+
+
+class GatherKV(Function):
     """Pack K/V into one collective; return views of just the needed key regions."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _GatherKVCtx,
         k: Tensor,
         v: Tensor,
         lengths: tuple[int, ...],
@@ -235,7 +245,7 @@ class GatherKV(torch.autograd.Function):
         )
 
     @staticmethod
-    def backward(ctx: FunctionCtx, *grads: Tensor) -> tuple[Tensor | None, ...]:
+    def backward(ctx: _GatherKVCtx, *grads: Tensor) -> tuple[Tensor | None, ...]:
         if ctx.documents is not None and _use_cuda_layout(grads[0], ctx.fused):
             from .cp_gather_layout import pack_document_grads
 

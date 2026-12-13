@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import prod
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 import torch
 from torch import Tensor
 
 from ..numerics import DType
+from .autograd import Function, FunctionCtx
 from .inkling_quant import InklingPackedWeight
 from .rounding_rng import SeedGenerator
 
@@ -46,13 +47,13 @@ def _project(
     rounding: RoundingReservation | None = None,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand
-    from quack.gemm_interface import gemm
 
     from .inkling_dequant_cuda import (
         cast_mxfp8_rows,
         cast_nvfp4_rows,
         rescale_nvfp4_output,
     )
+    from .quack import gemm
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
@@ -71,10 +72,14 @@ def _project(
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
 
 
-class _NativeProjection(torch.autograd.Function):
+class _NativeProjectionCtx(FunctionCtx):
+    bank: _NativeWeight
+
+
+class _NativeProjection(Function):
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _NativeProjectionCtx,
         x: Tensor,
         cu: Tensor,
         bank: _NativeWeight,
@@ -106,7 +111,7 @@ class _NativeProjection(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad: Tensor
+        ctx: _NativeProjectionCtx, grad: Tensor
     ) -> tuple[Tensor | None, None, None, None]:
         (cu,) = ctx.saved_tensors
         if not grad.size(0):
@@ -126,6 +131,7 @@ class _NativeProjection(torch.autograd.Function):
 class _NativeWeight:
     """GPU-ready block-scaled operands for one frozen [expert, output, input] projection."""
 
+    weight_format: ClassVar[DType]
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
     expert_scales: torch.Tensor | None = None
@@ -342,6 +348,7 @@ class NativeNVFP4Weight(_NativeWeight):
                         "weight rounding_rng must be on the packed weight device"
                     )
                 reservation = rng.reserve_rounding(prod(self.shape))
+            assert self.expert_scales is not None
             return requantize_nvfp4_adjoint(
                 self.forward_operand, self.expert_scales, rounding=reservation
             )

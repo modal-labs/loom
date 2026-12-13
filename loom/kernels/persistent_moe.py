@@ -14,13 +14,19 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 
 from loom.layers.moe_config import MoEActivation
 
+from .autograd import Function, FunctionCtx
+
 if TYPE_CHECKING:
     from cudnn.moe_ep._cutemok.functional import CuteMoKWorkspace
-    from cudnn.moe_ep.cutemok import CuteMoKConfig, CuteMoKPlan
+    from cudnn.moe_ep.cutemok import (
+        CuteMoKConfig,
+        CuteMoKForwardContext,
+        CuteMoKPlan,
+        CuteMoKSchedule,
+    )
 
     from .inkling_quant import InklingPackedWeight
 
@@ -104,7 +110,7 @@ def prepare(
     plan = cutemok_prepare(
         config,
         group,
-        device=device,
+        device=torch.device(device),
         max_tokens_per_rank=max_tokens_per_rank,
         hidden_size=hidden,
         intermediate_size=intermediate,
@@ -125,10 +131,16 @@ def prepare(
     )
 
 
-class _Persistent(torch.autograd.Function):
+class _PersistentCtx(FunctionCtx):
+    plan: PersistentPlan
+    schedule: CuteMoKSchedule
+    context: CuteMoKForwardContext
+
+
+class _Persistent(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _PersistentCtx,
         x: Tensor,
         ids: Tensor,
         scores: Tensor,
@@ -168,7 +180,7 @@ class _Persistent(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, dy: Tensor
+        ctx: _PersistentCtx, dy: Tensor
     ) -> tuple[Tensor, None, Tensor, Tensor, Tensor, Tensor, None]:
         from cudnn.moe_ep.cutemok import cutemok_backward
 

@@ -7,8 +7,9 @@ from math import prod
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.autograd.function import FunctionCtx
 from torch.distributed._functional_collectives import wait_tensor
+
+from .autograd import Function, FunctionCtx
 
 
 def _exchange(
@@ -22,12 +23,21 @@ def _exchange(
     return wait_tensor(out)
 
 
-class SequenceToHeads(torch.autograd.Function):
+class _SequenceToHeadsCtx(FunctionCtx):
+    lengths: tuple[int, ...]
+    group: dist.ProcessGroup
+    shapes: tuple[tuple[int, int], ...]
+    batch: int
+    local: int
+    fused: bool
+
+
+class SequenceToHeads(Function):
     """Exchange all three projections in a single message per peer."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _SequenceToHeadsCtx,
         q: Tensor,
         k: Tensor,
         v: Tensor,
@@ -63,7 +73,7 @@ class SequenceToHeads(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, dq: Tensor, dk: Tensor, dv: Tensor
+        ctx: _SequenceToHeadsCtx, dq: Tensor, dk: Tensor, dv: Tensor
     ) -> tuple[Tensor, Tensor, Tensor, None, None]:
         lengths, shapes = ctx.lengths, ctx.shapes
         world, batch, local = len(lengths), ctx.batch, ctx.local
@@ -83,15 +93,22 @@ class SequenceToHeads(torch.autograd.Function):
                 t.unflatten(-1, sh).permute(2, 1, 0, 3, 4).flatten(2, 3)
                 for t, sh in zip(parts, shapes, strict=True)
             )
-        return *grads, None, None
+        dq, dk, dv = grads
+        return dq, dk, dv, None, None
 
 
-class HeadsToSequence(torch.autograd.Function):
+class _HeadsToSequenceCtx(FunctionCtx):
+    group: dist.ProcessGroup
+    lengths: tuple[int, ...]
+    shape: tuple[int, ...]
+
+
+class HeadsToSequence(Function):
     """Return output heads to token owners and exchange their adjoints."""
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx,
+        ctx: _HeadsToSequenceCtx,
         t: Tensor,
         local: int,
         lengths: tuple[int, ...],
@@ -114,7 +131,9 @@ class HeadsToSequence(torch.autograd.Function):
         )
 
     @staticmethod
-    def backward(ctx: FunctionCtx, dt: Tensor) -> tuple[Tensor, None, None, None]:
+    def backward(
+        ctx: _HeadsToSequenceCtx, dt: Tensor
+    ) -> tuple[Tensor, None, None, None]:
         _, local, world, _, _ = ctx.shape
         send = dt.reshape(ctx.shape).permute(2, 1, 0, 3, 4).contiguous().flatten(0, 1)
         grad = _exchange(send, ctx.lengths, (local,) * world, ctx.group)

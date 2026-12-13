@@ -88,7 +88,8 @@ class InklingPackedWeight:
         outer_scale_denominator: Tensor | None = None,
     ) -> Self:
         """Use the release's _weight, _weight_scale and optional NVFP4 sidecars."""
-        if DType(format) == DType.NVFP4:
+        fmt = DType(format)
+        if fmt == DType.NVFP4:
             if (
                 amax is None
                 or outer_scale_denominator is None
@@ -109,10 +110,10 @@ class InklingPackedWeight:
                 raise ValueError("nvfp4 denominator must be finite and positive")
             if not (torch.isfinite(amax) & (amax >= 0)).all():
                 raise ValueError("nvfp4 amax must be finite and nonnegative")
-            return cls(format, values, block_scales, amax / outer_scale_denominator)
+            return cls(fmt, values, block_scales, amax / outer_scale_denominator)
         if amax is not None or outer_scale_denominator is not None:
             raise ValueError("mxfp8 has no amax or outer-scale denominator")
-        return cls(format, values, block_scales)
+        return cls(fmt, values, block_scales)
 
     @classmethod
     @torch.no_grad()
@@ -161,6 +162,7 @@ class InklingPackedWeight:
                 blocks = weight[expert, rows].float().reshape(-1, k // width, width)
                 block_max = blocks.abs().amax(dim=-1)
                 if nvfp4:
+                    assert outer is not None and edges is not None
                     inverse = torch.where(
                         maxima[expert] > 0, (448 * 6) / maxima[expert], 0
                     )
@@ -203,9 +205,8 @@ class InklingPackedWeight:
 
         # CPU reference processes rows in chunks to bound temporaries on full-size banks.
         e, n, k = self.shape
-        nvfp4 = self.format == DType.NVFP4
         row_step = max(1, (1 << 21) // k)
-        if nvfp4:
+        if self.expert_scales is not None:
             levels = torch.tensor(
                 [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=self.device
             )
@@ -215,7 +216,7 @@ class InklingPackedWeight:
                 rows = slice(start, start + row_step)
                 v = self.values[expert, rows]
                 s = self.block_scales[expert, rows].unsqueeze(-1)
-                if nvfp4:
+                if self.expert_scales is not None:
                     codes = torch.stack([v & 15, v >> 4], dim=-1).reshape(
                         -1, k // 16, 16
                     )

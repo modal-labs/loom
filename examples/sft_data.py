@@ -13,7 +13,6 @@ import numpy as np
 import torch
 
 from loom.engine import Microbatch
-from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches, pack_file_rows
 
@@ -21,8 +20,9 @@ from .prepare_data import (
     DATASET,
     DATASET_REVISION,
     LONG_SOURCE_FILE,
-    TEMPLATE_DATE,
     chat_messages,
+    encode_chat,
+    load_tokenizer,
     sample_lengths,
 )
 
@@ -56,20 +56,13 @@ class _ChatEncoder:
 
 
 def _chat_encoder() -> _ChatEncoder:
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        CHECKPOINT_ID, revision=CHECKPOINT_REVISION
-    )
+    tokenizer = load_tokenizer()
     # The pinned Harmony template supplies the system preamble and first user header.
-    first = tokenizer.apply_chat_template(
-        [{"role": "user", "content": ""}],
-        tokenize=True,
-        return_dict=False,
-        add_generation_prompt=False,
-        strftime_now=TEMPLATE_DATE.strftime,
-    )
+    first = encode_chat(tokenizer, [{"role": "user", "content": ""}])
     end = tokenizer.convert_tokens_to_ids("<|end|>")
+    final = tokenizer.convert_tokens_to_ids("<|return|>")
+    if not isinstance(end, int) or not isinstance(final, int):
+        raise ValueError("expected GPT-OSS turn markers to be single tokens")
     user = tokenizer.encode("<|start|>user<|message|>", add_special_tokens=False)
     user_turn = [*user, end]
     if first[-len(user_turn) :] != user_turn:
@@ -87,7 +80,7 @@ def _chat_encoder() -> _ChatEncoder:
             "<|start|>assistant<|channel|>final<|message|>", add_special_tokens=False
         ),
         end,
-        tokenizer.convert_tokens_to_ids("<|return|>"),
+        final,
         encode_content,
         201088,
         tokenizer.pad_token_id,

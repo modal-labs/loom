@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -8,9 +10,12 @@ from loom.kernels.mxfp4_reference import decode_weight
 from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 
+if TYPE_CHECKING:
+    from .experts import DenseExperts
+
 
 def reference_forward(
-    bank: PackedExperts | torch.nn.Module,
+    bank: PackedExperts | DenseExperts,
     hidden: torch.Tensor,
     indices: torch.Tensor,
     weights: torch.Tensor,

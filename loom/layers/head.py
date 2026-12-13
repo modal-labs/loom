@@ -12,7 +12,7 @@ from .linear import LoRALinear
 class CombinedHead:
     """Share one packed [W, B] across consecutive chunks of the same adapter."""
 
-    def __init__(self, head: LoRALinear, states: Tensor) -> None:
+    def __init__(self, head: torch.nn.Module, states: Tensor) -> None:
         if (
             not isinstance(head, LoRALinear)
             or head.bias is not None
@@ -23,8 +23,8 @@ class CombinedHead:
             or torch.is_autocast_enabled("cuda")
             or any(
                 dtype != torch.bfloat16
-                for factors in (head, *head.extra_adapters)
-                for dtype in factors.compute_dtypes.values()
+                for i in range(head.num_adapters)
+                for dtype in head.adapter_for_slot(i).compute_dtypes.values()
             )
         ):
             raise ValueError(

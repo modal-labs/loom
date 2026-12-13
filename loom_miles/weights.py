@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -28,7 +29,7 @@ class LoomWeightIterator(HfWeightIteratorBase):
             # expert intervals in checkpoint order. Non-senders join both.
             value = parameter.detach()
             if isinstance(value, DTensor):
-                value = value.bfloat16().full_tensor()
+                value = cast(DTensor, value.bfloat16()).full_tensor()
             if ep and parameter in shards:
                 local = value.bfloat16().contiguous()
                 value = local.new_empty(

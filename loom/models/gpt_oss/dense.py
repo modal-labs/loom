@@ -7,7 +7,7 @@ from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from transformers.models.gpt_oss.modeling_gpt_oss import (
     ALL_ATTENTION_FUNCTIONS,
     GptOssAttention,
@@ -21,12 +21,14 @@ from loom.layers.linear import normalized_input, project_attention_qkv
 if TYPE_CHECKING:
     from transformers import Cache
 
-_OPTIONS = {
-    "fullgraph": True,
-    "dynamic": True,
-    "options": {"emulate_precision_casts": True},
-}
-_compiled_rms = torch.compile(GptOssRMSNorm.forward, **_OPTIONS)
+    from .model import Backbone
+
+_compiled_rms = torch.compile(
+    GptOssRMSNorm.forward,
+    fullgraph=True,
+    dynamic=True,
+    options={"emulate_precision_casts": True},
+)
 
 
 def _rms(self: GptOssRMSNorm, hidden_states: Tensor) -> Tensor:
@@ -42,7 +44,7 @@ def _attention(
     **kwargs: Any,
 ) -> tuple[Tensor, Tensor | None]:
     if past_key_values is not None:
-        return self._loom_original_forward(
+        return getattr(self, "_loom_original_forward")(
             hidden_states,
             position_embeddings,
             attention_mask,
@@ -89,7 +91,7 @@ def _attention(
     return self.o_proj(out.reshape(*hidden_states.shape[:-1], -1).contiguous()), weights
 
 
-def configure_dense(backbone: nn.Module, enabled: bool) -> None:
+def configure_dense(backbone: Backbone, enabled: bool) -> None:
     norms = [backbone.norm]
     attention = []
     for layer in backbone.layers:
@@ -107,8 +109,8 @@ def configure_dense(backbone: nn.Module, enabled: bool) -> None:
     for modules, implementation in ((norms, _rms), (attention, _attention)):
         for module in modules:
             if enabled and not hasattr(module, "_loom_original_forward"):
-                module._loom_original_forward = module.forward
+                setattr(module, "_loom_original_forward", module.forward)
                 module.forward = MethodType(implementation, module)
             elif not enabled and hasattr(module, "_loom_original_forward"):
-                module.forward = module._loom_original_forward
+                module.forward = getattr(module, "_loom_original_forward")
                 del module._loom_original_forward

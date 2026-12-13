@@ -50,6 +50,7 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
         if model is bank:
             # The packed base also has its own grouped GEMMs. Verify all three
             # trainable expert-local projections specifically used the CUDA path.
+            assert y.grad_fn is not None
             pending, seen = [y.grad_fn], set()
             while pending:
                 node = pending.pop()
@@ -61,12 +62,14 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
             )
             assert grouped_nodes == 3
         y.backward(upstream)
+        assert x.grad is not None and w.grad is not None
         values = {
             "output": y.detach(),
             "hidden_gradient": x.grad,
             "routing_gradient": w.grad,
         }
         for name, p in model.expert_lora.named_parameters():
+            assert p.grad is not None, name
             assert p.dtype == p.grad.dtype == torch.float32
             assert p.grad.norm().item() > 0, name
             if name in {"gate_B", "up_B", "down_A"}:

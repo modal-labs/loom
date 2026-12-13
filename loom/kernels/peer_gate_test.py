@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,6 +13,7 @@ def test_staged_gate_replays_changing_routes_and_offsets() -> None:
     from loom.kernels.blockscaled_moe import NativeNVFP4Weight
     from loom.kernels.inkling_quant import InklingPackedWeight
     from loom.kernels.nvfp4_peer_gather import publish_nvfp4_rows
+    from loom.kernels.nvlink_moe import PeerPlan
     from loom.kernels.peer_gate import gather_gate_up
 
     torch.manual_seed(652)
@@ -26,7 +27,8 @@ def test_staged_gate_replays_changing_routes_and_offsets() -> None:
     records = x.new_empty(t * (h + width))
     records[t * h :].copy_(features.reshape(-1))
     local_low = x.new_empty(m, width)
-    plan = SimpleNamespace(
+    plan = Mock(
+        spec=PeerPlan,
         buffers=[(records, None)],
         pointers=torch.tensor([records.data_ptr()], device=x.device),
         max_rows=t,
