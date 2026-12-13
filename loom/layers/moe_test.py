@@ -92,7 +92,7 @@ def test_run_moe_local_without_distributed(activation: str, rank: int) -> None:
         pytest.param("cute", marks=pytest.mark.gpu(sm=(100, 103))),
     ],
 )
-def test_frozen_moe_saves_only_packed_gate_up_for_replay(backend: str) -> None:
+def test_frozen_moe_replay_saves_and_gradients(backend: str) -> None:
     torch.manual_seed(133)
     # Distinct H, I and 2I let us identify expanded expert activations by shape.
     t, e, h, i, r = 137, 3, 384, 128, 16
@@ -108,10 +108,10 @@ def test_frozen_moe_saves_only_packed_gate_up_for_replay(backend: str) -> None:
     lora = tuple(weight(*shape).requires_grad_() for shape in shapes)
     plan = build_moe_plan(x.device, backend=backend, activation="clipped_swiglu")
     assert plan.save_preactivation == DType.MXFP8
-    saved: set[tuple[torch.dtype, torch.Size]] = set()
+    saved: list[tuple[torch.dtype, torch.Size]] = []
 
     def pack(tensor: torch.Tensor) -> torch.Tensor:
-        saved.add((tensor.dtype, tensor.shape))
+        saved.append((tensor.dtype, tensor.shape))
         return tensor.detach()
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
@@ -119,12 +119,16 @@ def test_frozen_moe_saves_only_packed_gate_up_for_replay(backend: str) -> None:
     rows = ids.numel()
     assert (torch.float8_e4m3fn, (rows, 2 * i)) in saved
     assert (torch.uint8, (rows, 2 * i // 32)) in saved
-    # Expanded LoRA deltas, BF16 gate/up and SwiGLU must all be transient.
-    assert not any(
-        dtype in (torch.bfloat16, torch.float32)
-        and shape.numel() in (rows * i, rows * 2 * i)
+    # For exact router gradients, CuTe replays the down projection from its
+    # narrower input. Torch keeps the unweighted expert output instead.
+    router_width = i if backend == "cute" else h
+    wide_saves = [
+        (dtype, shape)
         for dtype, shape in saved
-    )
+        if dtype in (torch.bfloat16, torch.float32)
+        and shape.numel() in (rows * i, rows * 2 * i, rows * h)
+    ]
+    assert wide_saves == [(torch.bfloat16, (rows, router_width))]
 
     bf16 = build_moe_plan(
         x.device,
@@ -145,5 +149,8 @@ def test_frozen_moe_saves_only_packed_gate_up_for_replay(backend: str) -> None:
         torch.autograd.grad(expected, leaves, dy),
         strict=True,
     ):
+        if name == "scores":
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+            continue
         error = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-8)
         assert error < 0.055, (name, error.item())
