@@ -132,10 +132,7 @@ def test_hyper_connection_replay() -> None:
         ).norm() < 0.003 * expected.float().norm()
 
 
-def _select(
-    q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int, *, indices: bool
-) -> None:
-    assert not indices
+def _select(q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int) -> None:
     for i, row in enumerate(q):
         n = (i + prefix + 1) // 4
         if n > budget:

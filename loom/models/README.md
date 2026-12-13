@@ -34,7 +34,7 @@ Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inpu
 
 On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
 
-Qwen4 uses parallel residual streams and indexed attention. Blackwell uses cuDNN indexed QSA and Hopper uses masked FA4. CP keeps queries local and gathers the visible keys and values.
+Qwen4 uses parallel residual streams and indexed attention. Blackwell and Hopper use masked FA4. CP balances the causal attention work by redistributing queries within the group and returning outputs to their original ranks.
 
 Qwen4-35B-A3B shares **38.15 GiB of pinned memory per host** for its frozen BF16 n-gram table. Each GPU reads only the selected rows. FSDP and DDP leave the table on the host.
 

@@ -135,7 +135,6 @@ def _qsa_topk(
     words: int,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
-    INDICES: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     group = tl.arange(0, BLOCK)
@@ -166,17 +165,12 @@ def _qsa_topk(
         keep = (code > threshold) | (
             (code == threshold) & (tl.cumsum(ties, 0) <= needed)
         )
-    # The last partially visible group is outside the budget.
-    if INDICES:
-        rank = tl.cumsum(keep.to(tl.int32), 0) - 1
-        tl.store(flags + row * words + rank, group, keep)
-    else:
-        # FA4 removes future keys in the final group. Bits beyond BLOCK
-        # remain set, so a tail at exactly BLOCK is visible too.
-        bits = (keep | (group == complete)).to(tl.int32) << (group & 31)
-        packed = tl.sum(tl.reshape(bits, (BLOCK // 32, 32)), 1)
-        word = tl.arange(0, BLOCK // 32)
-        tl.store(flags + row * words + word, packed, word < words)
+    # FA4 removes future keys in the final group. Bits beyond BLOCK
+    # remain set, so a tail at exactly BLOCK is visible too.
+    bits = (keep | (group == complete)).to(tl.int32) << (group & 31)
+    packed = tl.sum(tl.reshape(bits, (BLOCK // 32, 32)), 1)
+    word = tl.arange(0, BLOCK // 32)
+    tl.store(flags + row * words + word, packed, word < words)
 
 
 def select_groups(
@@ -185,17 +179,10 @@ def select_groups(
     flags: Tensor,
     prefix: int,
     budget: int,
-    *,
-    indices: bool = False,
 ) -> None:
-    """Write four-token groups into a buffer initially filled with -1.
-
-    Emit complete group IDs for cuDNN or bitmasks for FA4. Both paths
-    handle the dense prefix and the partial final group without scoring.
-    """
+    """Fill the FA4 bitmask, leaving the dense prefix at its initial all-ones value."""
     assert q.is_contiguous() and keys.is_contiguous() and flags.is_contiguous()
     rows, heads, dim = q.shape
-    assert not indices or flags.size(1) == budget
     first = max(0, 4 * (budget + 1) - 1 - prefix)
     if first >= rows:
         return
@@ -217,6 +204,5 @@ def select_groups(
             flags.size(1),
             budget,
             block,
-            indices,
             num_warps=max(4, block // 4096) if block <= 32768 else 32,
         )
