@@ -206,7 +206,7 @@ def parse_args() -> argparse.Namespace:
             else "torch"
         )
     if args.model in GPT_OSS_PRESETS and args.activation_checkpointing is None:
-        args.activation_checkpointing = ActivationCheckpointing.MOE_MXFP8
+        args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")

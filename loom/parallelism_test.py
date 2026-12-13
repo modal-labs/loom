@@ -114,7 +114,7 @@ def test_peer_default_requires_a_local_supported_fabric(
         monkeypatch.setattr(sys, "argv", [*argv, dtype])
         args = bench.parse_args()
         assert (args.ep_backend, args.experts) == ("peer", backend)
-        assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+        assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
         if major == 9:
             assert args.expert_weights == "mxfp4"
     monkeypatch.setattr(
@@ -130,7 +130,7 @@ def test_peer_default_requires_a_local_supported_fabric(
     monkeypatch.setattr(sys, "argv", [*argv, "bf16", "--ep-backend", "torch"])
     args = bench.parse_args()
     assert args.ep_backend == "torch"
-    assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+    assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
     monkeypatch.setattr(sys, "argv", [*argv, "bf16"])
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     assert bench.parse_args().ep_backend == "torch"

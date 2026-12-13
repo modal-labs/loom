@@ -181,7 +181,7 @@ def build_model(
                 if reference
                 else ActivationCheckpointing.LAYER
                 if args.backend.gradient_checkpointing
-                else ActivationCheckpointing.MOE_MXFP8
+                else ActivationCheckpointing.PREACT_MXFP8
             ),
             fuse_dense=bool(args.lora_rank),
         ),

@@ -36,14 +36,16 @@ class ActivationCheckpointing(StrEnum):
     """Recompute the whole layer or save gate/up for selective SwiGLU replay."""
 
     LAYER = "layer"
-    MOE_BF16 = "moe_bf16"
-    MOE_MXFP8 = "moe_mxfp8"
+    PREACT_BF16 = "preact_bf16"
+    PREACT_MXFP8 = "preact_mxfp8"
 
     @property
     def preactivation(self) -> DType | None:
         if self is ActivationCheckpointing.LAYER:
             return None
-        return DType.MXFP8 if self is ActivationCheckpointing.MOE_MXFP8 else DType.BF16
+        return (
+            DType.MXFP8 if self is ActivationCheckpointing.PREACT_MXFP8 else DType.BF16
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -58,7 +60,7 @@ class TrainingConfig:
     expert_grad_rounding: str = "stochastic"
     ep_backend: str | None = None
     activation_checkpointing: ActivationCheckpointing | None = (
-        ActivationCheckpointing.MOE_MXFP8
+        ActivationCheckpointing.PREACT_MXFP8
     )
     fuse_dense: bool = False
     head_backend: str = "eager"

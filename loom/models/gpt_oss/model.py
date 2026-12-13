@@ -381,7 +381,7 @@ def configure_gpt_oss_training(
     *,
     attention: str,
     activation_checkpointing: ActivationCheckpointing
-    | None = ActivationCheckpointing.MOE_MXFP8,
+    | None = ActivationCheckpointing.PREACT_MXFP8,
     experts: str = "eager",
     expert_compute: DType = DType.BF16,
     expert_grad_rounding: str = "stochastic",

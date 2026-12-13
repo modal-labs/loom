@@ -64,17 +64,17 @@ The [packer](loom/token_file.py) keeps documents whole, resets positions and mas
 
 ### Activation checkpointing
 
-`--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `moe_mxfp8` ([`ActivationCheckpointing.MOE_MXFP8`](loom/train.py)).
+`--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
 
 | Policy | What backward recomputes | Default microbatch target |
 | --- | --- | --- |
-| `moe_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates | 65,536 tokens per CP rank |
-| `moe_bf16` | SwiGLU from uncompressed BF16 gate/up values | 49,152 tokens per CP rank |
+| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates | 65,536 tokens per CP rank |
+| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values | 49,152 tokens per CP rank |
 | `layer` | Entire layer, including attention, CP communication and MoE | 262,144 tokens per CP group |
 
 Both MoE policies keep attention and routing state. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
-With CP2, `moe_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps targets at 262,144 per CP group, then adjusts for document length and the batch cap. Use `--microbatch-tokens` to override.
+With CP2, `preact_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps targets at 262,144 per CP group, then adjusts for document length and the batch cap. Use `--microbatch-tokens` to override.
 
 ## Benchmark a fixed batch
 

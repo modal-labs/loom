@@ -77,7 +77,7 @@ def aligned_document_width(context: int, cp: int) -> int:
 def add_checkpoint_arguments(
     parser: argparse.ArgumentParser,
     *,
-    default: ActivationCheckpointing | None = ActivationCheckpointing.MOE_MXFP8,
+    default: ActivationCheckpointing | None = ActivationCheckpointing.PREACT_MXFP8,
 ) -> None:
     parser.add_argument(
         "--activation-checkpointing",
@@ -86,7 +86,7 @@ def add_checkpoint_arguments(
         default=default,
         help=(
             "recompute each decoder layer or recompute SwiGLU from saved BF16 "
-            "or MXFP8 gate/up preactivations (default: moe_mxfp8 for GPT-OSS)"
+            "or MXFP8 gate/up preactivations (default: preact_mxfp8 for GPT-OSS)"
         ),
     )
 
@@ -101,9 +101,9 @@ def default_microbatch_tokens(
     """Fit a whole CP-aligned document, even when it exceeds the packing target."""
     cap = DEFAULT_MICROBATCH_TOKENS
     # Measured local token budgets on GPT-OSS-20B with rank-32 expert LoRA.
-    if activation_checkpointing == ActivationCheckpointing.MOE_MXFP8:
+    if activation_checkpointing == ActivationCheckpointing.PREACT_MXFP8:
         cap = min(cap, cp * 65536)
-    elif activation_checkpointing == ActivationCheckpointing.MOE_BF16:
+    elif activation_checkpointing == ActivationCheckpointing.PREACT_BF16:
         cap = min(cap, cp * 49152)
     cap = max(aligned_document_width(context, cp), cap)
     return min(batch_tokens, cap) if batch_tokens is not None else cap

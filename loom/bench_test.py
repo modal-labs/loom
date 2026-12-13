@@ -148,7 +148,7 @@ def test_microbatch_token_limit_without_global_budget(
     )
     args = parse_args()
     assert args.pack_tokens == 1024
-    assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+    assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
 
 
 def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -205,7 +205,7 @@ def test_pretrained_cli_resolves_resident_expert_format(
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         args = parse_args()
         assert (args.expert_weights, args.experts) == expected
-        assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+        assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
     for flags in (
         ["--expert-weights", "mxfp4", "--experts", "grouped"],
         ["--expert-weights", "mxfp4", "--experts", "cute"],
@@ -274,7 +274,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch.setattr(sys, "argv", command)
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
-    assert baseline["activation_checkpointing"] == "moe_mxfp8"
+    assert baseline["activation_checkpointing"] == "preact_mxfp8"
     assert baseline["experts"] == "eager"
     assert (
         baseline["lora_adapters"]
