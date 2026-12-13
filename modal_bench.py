@@ -22,8 +22,8 @@ if product == "GB200" and int(count or 1) > 4:
     if extra:
         raise ValueError("A GB200 cluster requires four GPUs per host")
     worker_gpu = "GB200:4"
-if modal.is_local() and product in ("H100", "H200", "B200", "B300", "GB200"):
-    # Grace hosts use runc. NVLink peers exchange CUDA allocation FDs locally.
+if modal.is_local() and product == "GB200":
+    # Grace hosts use runc.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
 base_image = (
     modal.Image.from_registry(
