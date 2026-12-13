@@ -90,6 +90,8 @@ LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --warmup 1 --steps 2 --output result.json
 ```
 
+Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. For offline runs, set `LOOM_HF_VOLUME` to a Modal Volume containing a Hugging Face Hub cache at its root. Loom mounts it read-only and requests 320 GiB of host RAM per full GB200 or B300 node.
+
 The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
 By default, LoRA adapts Q/K/V/O, MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 weights.

@@ -47,6 +47,14 @@ def _gate_terms(
             slope = tl.fma(-gate_tanh, gate_tanh, 1.0)
             dg = tl.fma(slope, sigmoid, gate * (1.0 - sigmoid))
             du = 1.0 - up_tanh * up_tanh
+    elif ACTIVATION == "clamped_swiglu":
+        clipped = tl.minimum(g, 10.0)
+        sigmoid = tl.sigmoid(clipped)
+        gate = clipped * sigmoid
+        up = tl.maximum(-10.0, tl.minimum(10.0, u))
+        if BACKWARD:
+            dg = tl.where(g <= 10.0, sigmoid + gate * (1.0 - sigmoid), 0.0)
+            du = tl.where(tl.abs(u) <= 10.0, 1.0, 0.0)
     elif ACTIVATION == "clipped_swiglu":
         clipped = tl.minimum(g, 7.0)
         sigmoid = tl.sigmoid(1.702 * clipped)

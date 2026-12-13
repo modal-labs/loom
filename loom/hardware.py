@@ -30,19 +30,35 @@ def training_gpu_family(device: torch.device | int) -> TrainingGPU | None:
     return _TRAINING_GPUS.get(_sm(device))
 
 
+def _single_fabric(hosts: int, local: int) -> bool:
+    # The launcher verifies membership with the scheduler. VMM handle exchange
+    # and symmetric-memory rendezvous still validate actual cross-host mappings.
+    if os.environ.get("LOOM_FABRIC_PEERS") != ",".join(map(str, range(hosts))):
+        return False
+    from cuda.bindings import driver as drv
+
+    attr = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
+    return all(
+        drv.cuDeviceGetAttribute(attr, i) == (drv.CUresult.CUDA_SUCCESS, 1)
+        for i in range(local)
+    )
+
+
 def peer_gpu_family(ep: int) -> TrainingGPU | None:
-    """Return the common GPU family if every local EP group has mutual P2P."""
+    """Check local P2P and require one confirmed NVLink fabric for remote EP."""
     if ep <= 1:
         return None
     visible = torch.cuda.device_count()
     world = int(os.environ.get("WORLD_SIZE", ep))
-    local = int(os.environ.get("LOCAL_WORLD_SIZE", visible))
-    if world > min(visible, local) or world < ep or world % ep:
+    local = int(os.environ.get("LOCAL_WORLD_SIZE", world))
+    if world < ep or world % ep or not 1 <= local <= visible or world % local:
         return None
     family = training_gpu_family(0)
     if family is None:
         return None
-    for i in range(1, world):
+    if local % ep and (ep % local or not _single_fabric(world // local, local)):
+        return None
+    for i in range(1, local):
         if training_gpu_family(i) != family:
             return None
         for j in range(i // ep * ep, i):

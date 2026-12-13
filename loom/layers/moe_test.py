@@ -58,6 +58,8 @@ def test_run_moe_local_without_distributed(activation: str, rank: int) -> None:
             if activation is MoEActivation.CLIPPED_SWIGLU:
                 g = g.clamp(max=7)
                 act = (u.clamp(-7, 7) + 1) * g * torch.sigmoid(1.702 * g)
+            elif activation is MoEActivation.CLAMPED_SWIGLU:
+                act = F.silu(g.clamp(max=10)) * u.clamp(-10, 10)
             elif activation is MoEActivation.SWIGLU:
                 act = F.silu(g) * u
             else:

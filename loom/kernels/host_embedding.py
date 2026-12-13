@@ -11,6 +11,7 @@ from torch import Tensor
 @triton.jit
 def _host_embedding(
     Weight: tl.tensor,
+    Scales: tl.tensor,
     Indices: tl.tensor,
     Out: tl.tensor,
     count: tl.tensor,
@@ -27,7 +28,15 @@ def _host_embedding(
     # Reject invalid IDs before forming a potentially overflowing byte offset.
     row = tl.where(valid, row, 0)
     offset = row[:, None] * stride_row + col[None, :] * stride_col
-    value = tl.load(Weight + offset, valid[:, None] & (col[None, :] < WIDTH), 0)
+    mask = valid[:, None] & (col[None, :] < WIDTH)
+    value = tl.load(Weight + offset, mask, 0.0)
+    if Scales is not None:
+        group = row[:, None] * (WIDTH // 32) + col[None, :] // 32
+        code = tl.load(Scales + group, mask, 127).to(tl.int32)
+        # E8M0 exponent 0 encodes a subnormal FP32, 255 is reserved for NaN.
+        bits = tl.where(code == 0, 1 << 22, code << 23)
+        scale = tl.where(code == 255, float("nan"), bits.to(tl.float32, bitcast=True))
+        value = value.to(tl.float32) * scale
     tl.store(
         Out + i[:, None] * WIDTH + col[None, :],
         value,
@@ -35,30 +44,43 @@ def _host_embedding(
     )
 
 
-def host_embedding(weight: Tensor, indices: Tensor) -> Tensor:
-    """Gather pinned BF16 rows onto the indices' device, zeroing invalid IDs.
+def host_embedding(
+    weight: Tensor, indices: Tensor, scales: Tensor | None = None
+) -> Tensor:
+    """Gather pinned BF16 or MXFP8 rows into BF16, zeroing invalid IDs.
 
     Keep the frozen host table alive and unchanged until the CUDA stream finishes.
     """
     if (
         weight.ndim != 2
         or weight.device.type != "cpu"
-        or weight.dtype != torch.bfloat16
+        or weight.dtype != (torch.bfloat16 if scales is None else torch.float8_e4m3fn)
         or weight.requires_grad
         or not weight.is_pinned()
     ):
-        raise ValueError("Expected a frozen pinned CPU BF16 embedding matrix")
+        raise ValueError("Expected a frozen pinned CPU BF16 or MXFP8 embedding matrix")
     if not indices.is_cuda or indices.dtype not in (torch.int32, torch.int64):
         raise ValueError("Expected CUDA int32 or int64 indices")
     rows, width = weight.shape
+    if scales is not None and (
+        width % 32
+        or scales.shape != (rows, width // 32)
+        or scales.dtype != torch.float8_e8m0fnu
+        or scales.device.type != "cpu"
+        or not scales.is_contiguous()
+        or scales.requires_grad
+        or not scales.is_pinned()
+    ):
+        raise ValueError("Expected frozen pinned E8M0 scales per 32 embedding columns")
     out = torch.empty(
-        (*indices.shape, width), dtype=weight.dtype, device=indices.device
+        (*indices.shape, width), dtype=torch.bfloat16, device=indices.device
     )
     if out.numel():
         grid = (triton.cdiv(indices.numel(), 4), triton.cdiv(width, 128))
         with torch.cuda.device(indices.device):
             _host_embedding[grid](
                 weight,
+                None if scales is None else scales.view(torch.uint8),
                 indices.contiguous(),
                 out,
                 indices.numel(),

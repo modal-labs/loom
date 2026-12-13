@@ -22,7 +22,7 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ep-backend",
         choices=("torch", "peer"),
-        help="defaults to peer on local Hopper or Blackwell GPUs with mutual P2P access",
+        help="defaults to peer on Hopper or Blackwell GPUs sharing an NVLink fabric",
     )
     parser.add_argument(
         "--fsdp",

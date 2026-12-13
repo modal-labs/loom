@@ -39,7 +39,7 @@ def owned_expert_range(
 
 
 def default_ep_backend(ep: int) -> str:
-    """Use direct peer communication on a supported local fabric."""
+    """Use direct peer communication on a supported NVLink fabric."""
     from .hardware import peer_gpu_family
 
     return "peer" if peer_gpu_family(ep) is not None else "torch"
@@ -223,7 +223,8 @@ class Parallelism:
             raise ValueError("EP backend must be torch or peer")
         if backend != "torch" and default_ep_backend(self.ep) != "peer":
             raise ValueError(
-                "peer EP requires local Hopper or Blackwell GPUs with mutual P2P access"
+                "peer EP requires Hopper or Blackwell GPUs with mutual P2P access "
+                "on one host or one NVLink fabric"
             )
         configure = getattr(model, "configure_expert_parallel", None)
         if configure is None:

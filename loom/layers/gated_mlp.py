@@ -16,6 +16,7 @@ def gated_mlp(
     up: nn.Module,
     down: nn.Module,
     *,
+    clamped: bool = False,
     save_preactivation: DType | None = DType.BF16,
 ) -> Tensor:
     """Apply three independent dense projections around a fused SwiGLU.
@@ -31,7 +32,12 @@ def gated_mlp(
         or not x.numel()
         or torch.is_autocast_enabled("cuda")
     ):
-        return down(F.silu(gate(x)) * up(x))
+        g, u = gate(x), up(x)
+        if clamped:
+            return down(
+                (F.silu(g.float().clamp(max=10)) * u.float().clamp(-10, 10)).to(g.dtype)
+            )
+        return down(F.silu(g) * u)
 
     from ..kernels.gated_mlp import SwiGLU
 
@@ -61,10 +67,16 @@ def gated_mlp(
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
+        if clamped:
+            g, u = g.clamp(max=10), u.clamp(-10, 10)
         return down((F.silu(g) * u).view(*x.shape[:-1], -1))
     factors = single_bf16_adapter(down)
     act, low = SwiGLU.apply(
-        g, u, factors[1] if factors else None, save_preactivation or DType.BF16
+        g,
+        u,
+        factors[1] if factors else None,
+        save_preactivation or DType.BF16,
+        "clamped_swiglu" if clamped else "swiglu",
     )
     del g, u
     if factors is None:

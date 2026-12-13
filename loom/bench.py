@@ -37,6 +37,7 @@ from .hardware import resolve_peak, training_gpu_family
 from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .models import MODEL_NAMES, PRESETS, Model, build_model
+from .models.deepseek_v41.checkpoint import DeepseekV41Preset
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
@@ -208,34 +209,23 @@ def parse_args() -> argparse.Namespace:
         parser.error(str(error))
     preset = PRESETS.get(args.model)
     configurable_experts = preset is not None and preset.lora_expert_weights is not None
-    if args.attention == AttentionBackend.RELATIVE and not isinstance(
-        preset, Inkling2Preset
-    ):
-        parser.error("relative attention requires an Inkling 2 preset")
-    if isinstance(preset, Inkling2Preset):
+    if args.attention in (AttentionBackend.RELATIVE, AttentionBackend.SPARSE_MLA):
+        if preset is None or preset.packed_attention != args.attention:
+            parser.error(f"{args.model} does not support {args.attention} attention")
+    if isinstance(preset, (DeepseekV41Preset, Inkling2Preset, HybridPreset)):
         if args.weights != "pretrained" or args.lora_rank == 0:
-            parser.error("Inkling 2 requires --weights pretrained and LoRA")
-        if args.dtype not in {"auto", "bf16"}:
-            parser.error("Inkling 2 requires BF16 activations")
-        if args.parallelism.efsdp > 1:
-            parser.error("Inkling 2 requires FSDP no greater than EP")
-        if args.expert_weights or args.expert_compute or args.experts:
-            parser.error("Inkling 2 uses its checkpoint's mixed expert formats")
-        if args.attention not in (
-            None,
-            AttentionBackend.AUTO,
-            AttentionBackend.RELATIVE,
-        ):
-            parser.error("Inkling 2 uses relative attention")
-        args.attention = AttentionBackend.RELATIVE
-    elif isinstance(preset, HybridPreset):
-        if args.weights != "pretrained" or args.lora_rank == 0:
-            parser.error("Hybrid Qwen requires --weights pretrained and LoRA")
+            parser.error(f"{args.model} requires --weights pretrained and LoRA")
         if args.dtype not in ("auto", "bf16"):
-            parser.error("Hybrid Qwen requires BF16 activations")
-        if args.attention not in (None, AttentionBackend.AUTO, AttentionBackend.FA4):
-            parser.error("Hybrid Qwen requires FA4")
-        args.attention = AttentionBackend.FA4
+            parser.error(f"{args.model} requires BF16 activations")
+        if isinstance(preset, Inkling2Preset) and args.parallelism.efsdp > 1:
+            parser.error("Inkling 2 requires FSDP no greater than EP")
+        if isinstance(preset, (DeepseekV41Preset, Inkling2Preset)) and (
+            args.expert_weights or args.expert_compute or args.experts
+        ):
+            parser.error(f"{args.model} uses its checkpoint's expert formats")
+        if args.attention not in (None, AttentionBackend.AUTO, preset.packed_attention):
+            parser.error(f"{args.model} requires {preset.packed_attention} attention")
+        args.attention = preset.packed_attention
     elif isinstance(preset, Qwen3Preset):
         if preset.fp8:
             if args.weights != "pretrained" or args.lora_rank == 0:
@@ -328,7 +318,7 @@ def parse_args() -> argparse.Namespace:
     if args.experts is None:
         if args.expert_weights == "mxfp4":
             args.experts = "fused"
-        elif isinstance(preset, HybridPreset) and preset.has_experts:
+        elif preset is not None and preset.has_experts and not configurable_experts:
             args.experts = "auto"
         elif configurable_experts and args.dtype in ("auto", "bf16"):
             args.experts = "cute" if args.lora_rank == 0 else "grouped"
@@ -388,7 +378,7 @@ def parse_args() -> argparse.Namespace:
         preset is None or not preset.supports_fused_dense or args.lora_rank < 1
     ):
         parser.error("--fuse-dense requires a supported LoRA preset")
-    chunked_head = isinstance(preset, (Inkling2Preset, HybridPreset))
+    chunked_head = isinstance(preset, (Inkling2Preset, HybridPreset, DeepseekV41Preset))
     if args.head_chunk_size is None:
         args.head_chunk_size = (
             Model.cp_head_chunk_size

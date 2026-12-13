@@ -21,6 +21,7 @@ def _dense_swiglu(
     Values: tl.tensor,
     Scales: tl.tensor,
     size: tl.tensor,
+    ACTIVATION: tl.constexpr,
     TILE: tl.constexpr,
 ) -> None:
     base = tl.program_id(0).to(tl.int64) * TILE
@@ -29,7 +30,7 @@ def _dense_swiglu(
     u = tl.load(Up + idx, idx < size, 0).to(tl.float32)
     if Scales is not None:
         _save_preact_mxfp8(Values, Scales, g, u, base, size, TILE)
-    gate, up, _, _ = _gate_terms(g, u, "swiglu", False)
+    gate, up, _, _ = _gate_terms(g, u, ACTIVATION, False)
     tl.store(Act + idx, gate * up, idx < size)
 
 
@@ -44,6 +45,7 @@ def _dense_swiglu_backward(
     Replay: tl.tensor,
     size: tl.tensor,
     COMPRESSED: tl.constexpr,
+    ACTIVATION: tl.constexpr,
     TILE: tl.constexpr,
 ) -> None:
     base = tl.program_id(0).to(tl.int64) * TILE
@@ -62,15 +64,16 @@ def _dense_swiglu_backward(
     dy = tl.load(Grad + idx, valid, 0)
     if GradLoRA is not None:
         dy += tl.load(GradLoRA + idx, valid, 0)
-    gate, up, dg, _ = _gate_terms(g, u, "swiglu", True)
+    gate, up, dg, du = _gate_terms(g, u, ACTIVATION, True)
     tl.store(DGate + idx, dy.to(tl.float32) * up * dg, valid)
-    tl.store(DUp + idx, dy.to(tl.float32) * gate, valid)
+    tl.store(DUp + idx, dy.to(tl.float32) * gate * du, valid)
     if Replay is not None:
         tl.store(Replay + idx, gate * up, valid)
 
 
 class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
     compressed: bool
+    activation: str
 
 
 class SwiGLU(Function):
@@ -83,8 +86,10 @@ class SwiGLU(Function):
         up: Tensor,
         down_a: Tensor | None,
         save: DType,
+        activation: str,
     ) -> tuple[Tensor, Tensor | None]:
         rows, width = gate.shape
+        ctx.activation = activation
         ctx.compressed = save == DType.MXFP8
         values = scales = None
         if ctx.compressed:
@@ -104,6 +109,7 @@ class SwiGLU(Function):
                 values,
                 scales,
                 act.numel(),
+                ctx.activation,
                 512,
                 num_warps=1 if ctx.compressed else 4,
             )
@@ -113,7 +119,7 @@ class SwiGLU(Function):
     @staticmethod
     def backward(
         ctx: _SwiGLUContext, grad: Tensor, dlow: Tensor | None
-    ) -> tuple[Tensor, Tensor, Tensor | None, None]:
+    ) -> tuple[Tensor, Tensor, Tensor | None, None, None]:
         first, second, down_a = ctx.saved_tensors
         grad = grad.contiguous()
         dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
@@ -130,7 +136,8 @@ class SwiGLU(Function):
                 replay,
                 grad.numel(),
                 ctx.compressed,
+                ctx.activation,
                 512,
             )
         da = dlow.T @ replay if dlow is not None and replay is not None else None
-        return dgate, dup, da, None
+        return dgate, dup, da, None, None

@@ -10,6 +10,7 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` | 1,048,576 |
 
 ## Qwen3
 
@@ -77,3 +78,41 @@ For a 65,536-token Mini sequence, set both `--context-length` and `--microbatch-
 To allow Small sequences up to 131,072 tokens, set `--context-length 131072` in the eight-GPU example.
 
 For benchmarks, pass `--weights pretrained`. The checkpoint sets the expert formats.
+
+## DeepSeek V4.1 Flash
+
+The [pretrained text decoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+requires Blackwell and LoRA. Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_b`, shared
+and routed experts, and the output head. The grouped `wo_a` projection, compressor,
+indexer, router, mHC and Engram stay frozen. Loom skips vision and prediction heads.
+
+Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts use
+native MXFP4 forward and MXFP8 input gradients. The default `preact_mxfp8` saves
+gate/up preactivations. CP exchanges a sliding-window prefix and gathers shared
+latents. Packed documents keep separate position, index and n-gram histories.
+
+Each host shares one set of pinned MXFP8 Engram tables (189 GiB). Set
+`LOOM_HF_VOLUME` to a Modal Volume with the pinned Hugging Face Hub snapshot
+at the cache root. The same unpadded ShareGPT batch works across CP sizes.
+
+```bash
+uv run python -m examples.prepare_data --model deepseek-v4.1-flash-1017 \
+    --context-length 131072 --output batch.npz
+
+export LOOM_HF_VOLUME=your-hf-cache
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model deepseek-v4.1-flash-1017 --weights pretrained --token-file batch.npz \
+    --ep 8 --cp 8 --microbatch-tokens 262144 --activation-checkpointing layer \
+    --lr 1e-4 --warmup 1 --steps 2
+
+LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
+    --model deepseek-v4.1-flash-1017 --weights pretrained --token-file batch.npz \
+    --ep 16 --cp 16 --microbatch-tokens 262144 --activation-checkpointing layer \
+    --lr 1e-4 --warmup 1 --steps 2
+```
+
+Use the same preset for data preparation and training. The two releases have
+different chat templates.
+
+The GB200 benchmark launches four hosts on one NVLink fabric. The multi-host
+launcher is available in `modal_bench.py` only.

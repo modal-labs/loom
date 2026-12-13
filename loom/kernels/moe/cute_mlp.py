@@ -625,7 +625,8 @@ def routed_mlp(
     native_gate = gate_up if is_native_weight(gate_up) else None
     native = native_gate is not None
     pointwise = (
-        save_preactivation is not None
+        activation == MoEActivation.CLAMPED_SWIGLU
+        or save_preactivation is not None
         or native
         or gate_up_bias is not None
         or down_bias is not None

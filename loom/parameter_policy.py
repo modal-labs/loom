@@ -15,6 +15,7 @@ from torch.nn.parallel import DistributedDataParallel
 from .block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from .layers import Linear, LoRALinear
 from .layers.expert_lora import ExpertLoRA
+from .layers.host_embedding import MXFP8Embedding
 from .layers.linear import _LinearFactors
 from .numerics import DType, ParameterNumerics
 from .parallelism import Parallelism, expert_shards
@@ -68,7 +69,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                         factor,
                         module.down_proj.dtype,
                     )
-        if isinstance(module, BlockScaledModule):
+        if isinstance(module, (BlockScaledModule, MXFP8Embedding)):
             for param in module.parameters(recurse=False):
                 packed_owners[param] = module
 
@@ -82,10 +83,16 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
         if layer is not None:
             dtype = layer.compute_dtypes.get(operand, dtype)
         shard = param.to_local() if isinstance(param, DTensor) else param
-        if isinstance(shard, BlockScaledTensor):
+        owner = packed_owners.get(param)
+        if isinstance(owner, MXFP8Embedding):
+            # The physical scale tensor belongs to the same logical embedding.
+            if param is owner.scale:
+                continue
+            storage = DType.MXFP8
+            compute = backward = DType.BF16
+        elif isinstance(shard, BlockScaledTensor):
             layer = operand = None
             storage = shard.format
-            owner = packed_owners.get(param)
             compute = getattr(owner, "forward_dtype", storage)
             if storage == DType.FP8_BLOCK and isinstance(owner, (Linear, LoRALinear)):
                 from .kernels.fp8_block import fp8_block_compute

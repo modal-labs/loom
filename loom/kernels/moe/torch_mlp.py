@@ -72,6 +72,8 @@ def _activation(
     g, u = g.float(), u.float()
     if activation == "swiglu":
         return (F.silu(g) * u).to(gu.dtype)
+    if activation == "clamped_swiglu":
+        return (F.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)).to(gu.dtype)
     if activation == "clipped_swiglu":
         g = g.clamp(max=7.0)
         return (g * torch.sigmoid(1.702 * g) * (u.clamp(-7.0, 7.0) + 1.0)).to(gu.dtype)

@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from safetensors.torch import save_file
+from torch import Tensor
+from torch.utils.checkpoint import checkpoint
+
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.engine import PackedDocuments
+from loom.flops import FlopBatch
+from loom.layers.lora_config import LoRAConfig
+from loom.models import build_model
+from loom.numerics import DType
+from loom.parallelism import ContextShard, Parallelism
+from loom.parameter_policy import configure_parameter_numerics
+from loom.train import TrainingConfig
+
+from .attention import Attention, Sequence
+from .checkpoint import DeepseekV41Config
+from .loader import load_weights
+from .model import DeepseekV41, LayerRouting
+from .moe import Router
+
+
+def test_flash_targets_and_logical_work() -> None:
+    adapter = LoRAConfig(rank=17)
+    model = build_model(
+        "deepseek-v4.1-flash-1017", device="meta", lora_adapters=[adapter]
+    )
+    assert model.base_model_name_or_path == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    with pytest.raises(ValueError, match="native MXFP4"):
+        model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
+    with pytest.raises(ValueError, match="rounding"):
+        model.configure_training(TrainingConfig(expert_grad_rounding="invalid"))
+    assert len(model.decoder_layers()) == 40
+    assert len(model.host_parameter_names) == 4
+    trainable = {key for key, p in model.named_parameters() if p.requires_grad}
+    assert any("ffn.experts.expert_lora" in name for name in trainable)
+    assert any("attn.wkv.lora_A" in name for name in trainable)
+    assert not any(
+        any(w in name for w in ("compressor", "indexer", "engram", ".gate."))
+        for name in trainable
+    )
+    assert all(p.dtype == torch.float32 for p in model.parameters() if p.requires_grad)
+    policies = configure_parameter_numerics(model, parallelism=Parallelism())
+    expert = policies["layers.0.ffn.experts.gate_up_proj"]
+    assert expert.forward == DType.MXFP4 and expert.backward == DType.MXFP8
+    assert policies["layers.1.engram.embed.weight"].storage == DType.MXFP8
+    packed = model.flop_count(FlopBatch(lengths=(127, 2053), lora=adapter))
+    solo = [
+        model.flop_count(FlopBatch(lengths=(n,), lora=adapter)) for n in (127, 2053)
+    ]
+    assert packed == solo[0] + solo[1]
+    assert packed.backward_weight > 0
+
+
+def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
+    config = DeepseekV41Config(
+        hidden_size=64,
+        moe_intermediate_size=32,
+        vocab_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        head_dim=32,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        engram_layer_ids=(),
+    )
+    with torch.device("meta"):
+        model = DeepseekV41(config, (2, 4))
+        model.decoder_layers()[0].attn.wq_a.bfloat16()
+    # The shard deliberately contains only the experts owned by rank one.
+    tensors = {
+        name.replace("lm_head", "head"): torch.zeros(p.shape, dtype=p.dtype)
+        for name, p in model.named_parameters()
+        if not isinstance(p, BlockScaledTensor)
+    }
+    key = "layers.0.attn.wq_a"
+    tensors[key + ".weight"] = torch.ones(32, 64).to(torch.float8_e4m3fn)
+    tensors[key + ".scale"] = torch.tensor([[0.5, 2.0]]).to(torch.float8_e8m0fnu)
+    for e in (2, 3):
+        for j in (1, 2, 3):
+            name = f"layers.0.ffn.experts.{e}.w{j}"
+            n, k = (64, 32) if j == 2 else (32, 64)
+            tensors[name + ".weight"] = torch.full(
+                (n, k // 2), 10 * e + j, dtype=torch.int8
+            )
+            tensors[name + ".scale"] = torch.full((n, k // 32), 2.0**j).to(
+                torch.float8_e8m0fnu
+            )
+    file = "model.safetensors"
+    save_file(tensors, tmp_path / file)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, file)})
+    )
+    load_weights(model, tmp_path, torch.device("cpu"))
+    (layer,) = model.decoder_layers()
+    assert layer.attn.wq_a.weight[0, ::32].tolist() == [0.5, 2.0]
+    bank = layer.ffn.experts
+    assert isinstance(bank.gate_up_proj, BlockScaledTensor)
+    assert bank.gate_up_proj.blocks[:, :4, 0, 0].tolist() == [
+        [21, 23, 21, 23],
+        [31, 33, 31, 33],
+    ]
+    assert bank.gate_up_proj.scales[0, :4, 0].tolist() == [128, 130, 128, 130]
+    gate = layer.ffn.gate
+    with torch.no_grad():
+        gate.bias.copy_(torch.tensor([0.0, 10.0, 0.0, 5.0]))
+    weights, ids = gate(torch.ones(1, 64))
+    assert ids.tolist() == [[1, 3]]
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.75))
+
+
+def test_checkpoint_replays_discrete_routes_with_score_gradients() -> None:
+    c = DeepseekV41Config(hidden_size=3, n_routed_experts=3, num_experts_per_tok=2)
+    gate = Router(c).requires_grad_(False)
+    gate.weight.copy_(torch.eye(3))
+    gate.bias.copy_(torch.tensor([0.0, 2.0, 1.0]))
+    x = torch.ones(1, 3, requires_grad=True)
+    expected, ids = gate(x)
+    scores, selected = checkpoint(gate, x, LayerRouting(), use_reentrant=False)
+    assert torch.equal(ids, selected)
+    # Make a fresh selection disagree during backward. A replay must still
+    # differentiate through the two experts that received the original rows.
+    gate.bias[0] = 4
+    assert not torch.equal(ids, gate(x)[1])
+    (dx,) = torch.autograd.grad(scores[0, 0], x)
+    (ref,) = torch.autograd.grad(expected[0, 0], x)
+    assert torch.count_nonzero(dx) == 2
+    torch.testing.assert_close(dx, ref)
+
+
+@pytest.mark.gpu(count=2, sm=(100, 103))
+def test_packed_shared_latent_gradients(tmp_path: Path) -> None:
+    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)
+
+
+def _worker(rank: int, rendezvous: str) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        _check_latents(rank)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_latents(rank: int) -> None:
+    # The first document has an odd tail and the CP cut bisects a pair in the second.
+    torch.manual_seed(9)
+    c = DeepseekV41Config(hidden_size=128, q_lora_rank=64, o_lora_rank=32)
+    with torch.device("cuda"):
+        source = Attention(c, 2).bfloat16().requires_grad_(False)
+        consumer = Attention(c, 3).bfloat16().requires_grad_(False)
+        for layer in (source, consumer):
+            layer.attn_sink = torch.nn.Parameter(
+                torch.zeros(c.num_attention_heads, dtype=torch.float32),
+                requires_grad=False,
+            )
+        x = torch.randn(1, 174, c.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+
+    def run(x: Tensor, cp: ContextShard | None = None) -> Tensor:
+        seq = Sequence.prepare(x.new_zeros(x.shape[:2], dtype=torch.long), None, cp, c)
+        if cp is None:
+            out, memory = source(x, seq, None)
+        else:
+            out, memory = checkpoint(
+                source, x, seq, None, LayerRouting(), use_reentrant=False
+            )
+        assert memory is not None
+        result, reused = consumer(out, seq, memory)
+        assert reused is memory
+        return result
+
+    packed = PackedDocuments.from_lengths((67, 107), x.device)
+    widths = (88, 86)
+    start = sum(widths[:rank])
+    part = slice(start, start + widths[rank])
+    group = dist.group.WORLD
+    assert group is not None
+    cp = ContextShard(group, packed.position_ids[:, part], packed, start, 174, widths)
+    local = x[:, part].detach().requires_grad_()
+    together = run(local, cp)
+    separate = torch.cat((run(x[:, :67]), run(x[:, 67:])), dim=1)
+    grad = torch.randn_like(separate)
+    (dx,) = torch.autograd.grad(together, local, grad[:, part])
+    (ref,) = torch.autograd.grad(separate, x, grad)
+    for a, b in ((together, separate[:, part]), (dx, ref[:, part])):
+        assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()

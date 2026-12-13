@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from loom import bench
-from loom.parallelism import Parallelism
+from loom.parallelism import Parallelism, default_ep_backend
 from loom.train import ActivationCheckpointing
 
 
@@ -142,6 +142,27 @@ def test_peer_default_requires_a_local_supported_fabric(
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, 0))
     assert bench.parse_args().ep_backend == "torch"
+
+
+def test_peer_ep_needs_one_fabric_to_cross_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = pytest.importorskip("cuda.bindings.driver")
+
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (10, 0))
+    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
+    monkeypatch.setenv("LOOM_FABRIC_PEERS", "0,1")
+    assert default_ep_backend(4) == "peer"
+    assert default_ep_backend(16) == "torch"
+    monkeypatch.setenv("LOOM_FABRIC_PEERS", "0,1,2,3")
+    monkeypatch.setattr(driver, "cuDeviceGetAttribute", lambda attr, i: (0, int(i < 3)))
+    assert default_ep_backend(16) == "torch"
+    monkeypatch.setattr(driver, "cuDeviceGetAttribute", lambda attr, i: (0, 1))
+    assert default_ep_backend(16) == "peer"
 
 
 @pytest.mark.parametrize(

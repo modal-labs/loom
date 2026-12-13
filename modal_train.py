@@ -27,6 +27,8 @@ def main(*args: str) -> None:
     count = int(configured_count or 1) if options.num_gpus is None else options.num_gpus
     if count < 1 or (configured_count and count != int(configured_count)):
         parser.error(f"--num-gpus must be positive and agree with LOOM_GPU={gpu}")
+    if product == "GB200" and count > 4:
+        parser.error("Use modal_bench.py for multi-host GB200 runs")
     if (
         options.output_dir
         and options.output_dir.exists()
