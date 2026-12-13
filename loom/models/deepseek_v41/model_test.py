@@ -19,6 +19,7 @@ from loom.models import build_model
 from loom.numerics import DType
 from loom.parallelism import ContextShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
+from loom.train import TrainingConfig
 
 from .attention import Attention, Sequence
 from .checkpoint import DeepseekV41Config
@@ -33,6 +34,10 @@ def test_flash_targets_and_logical_work() -> None:
         "deepseek-v4.1-flash-1017", device="meta", lora_adapters=[adapter]
     )
     assert model.base_model_name_or_path == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    with pytest.raises(ValueError, match="native MXFP4"):
+        model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
+    with pytest.raises(ValueError, match="rounding"):
+        model.configure_training(TrainingConfig(expert_grad_rounding="invalid"))
     assert len(model.decoder_layers()) == 40
     assert len(model.host_parameter_names) == 4
     trainable = {key for key, p in model.named_parameters() if p.requires_grad}

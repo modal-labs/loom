@@ -156,11 +156,16 @@ class DeepseekV41(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         if config.attention not in (AttentionBackend.SPARSE_MLA, AttentionBackend.AUTO):
             raise ValueError("DeepSeek V4.1 uses sparse MLA")
+        if config.experts not in ("auto", "cute") or config.expert_compute not in (
+            DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
+            DType.MXFP4,
+        ):
+            raise ValueError("DeepSeek V4.1 uses native MXFP4 experts")
+        if config.expert_grad_rounding not in ("nearest", "stochastic"):
+            raise ValueError("Expected nearest or stochastic expert gradient rounding")
         policy = config.activation_checkpointing
         self.checkpointing = policy == ActivationCheckpointing.LAYER
         self._save_preactivation = policy.preactivation if policy else None
-        if config.experts not in ("auto", "cute"):
-            raise ValueError("DeepSeek V4.1 uses native MXFP4 experts")
         self._expert_backend = "cute"
         if config.expert_grad_rounding == "stochastic":
             from loom.kernels.rounding_rng import SeedGenerator
