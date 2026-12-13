@@ -5,9 +5,9 @@ Loom is a multi-LoRA training backend for [Spindle](https://github.com/modal-lab
 ## Philosophy
 
 - Use FSDP, EP and CP (AllGather-KV).
+- Training is bitwise deterministic. Be careful with numerics, and use SR.
 - Always LoRA-first. Run frozen base models at quantized precision.
 - Use combined batches with masks, not padding.
-- Be careful with numerics; use SR abundantly.
 - Focus on Blackwell performance (B200/GB200, B300/GB300).
 
 ## Train with Miles
