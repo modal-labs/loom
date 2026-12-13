@@ -14,8 +14,10 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
 from ..kernels.autograd import Function, FunctionCtx
+from ..numerics import DType
 from ..tracing import adapter_range
 from .adapter_routing import current_adapter_routing
 from .lora_config import LoRAConfig
@@ -96,9 +98,15 @@ def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
 def _project(
     input: Tensor,
     weight: Tensor,
-    bias: Tensor | None,
-    operand_dtype: torch.dtype | None,
+    bias: Tensor | None = None,
+    operand_dtype: torch.dtype | None = None,
 ) -> Tensor:
+    if isinstance(weight, BlockScaledTensor):
+        if weight.format is not DType.FP8_BLOCK or bias is not None or operand_dtype:
+            raise ValueError("Packed linear requires a bias-free FP8 block weight")
+        from ..kernels.fp8_block import FP8BlockMatmul
+
+        return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
     if operand_dtype is None:
         return F.linear(input, weight, bias)
     if bias is not None:
@@ -167,6 +175,19 @@ class Linear(nn.Linear):
         )
 
 
+class FP8BlockLinear(BlockScaledModule, Linear):
+    """Bias-free linear backed by a frozen 128×128 block-scaled checkpoint."""
+
+    backward_dtype = DType.BF16
+
+    def __init__(self, weight: BlockScaledTensor) -> None:
+        if weight.format is not DType.FP8_BLOCK or weight.ndim != 2:
+            raise ValueError("Expected an FP8 block weight matrix")
+        n, k = weight.shape
+        super().__init__(k, n, bias=False, device="meta")
+        self.weight = nn.Parameter(weight, requires_grad=False)
+
+
 class _LinearFactors(nn.Module):
     def __init__(self, base: nn.Linear, rank: int) -> None:
         super().__init__()
@@ -193,7 +214,7 @@ class _LinearFactors(nn.Module):
         return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
 
 
-class LoRALinear(_LinearFactors):
+class LoRALinear(_LinearFactors, BlockScaledModule):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
     bias: nn.Parameter | None
@@ -212,7 +233,7 @@ class LoRALinear(_LinearFactors):
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
         if (
-            type(base) not in (nn.Linear, Linear)
+            type(base) not in (nn.Linear, Linear, FP8BlockLinear)
             or "forward" in vars(base)
             or any(
                 (
@@ -235,6 +256,8 @@ class LoRALinear(_LinearFactors):
         self.in_features = base.in_features
         self.out_features = base.out_features
         self.weight = base.weight
+        if isinstance(base, FP8BlockLinear):
+            self.backward_dtype = base.backward_dtype
         self.register_parameter("bias", base.bias)
         self.projection = projection
         self.overlap_lora = False

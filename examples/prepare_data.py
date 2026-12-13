@@ -1,4 +1,4 @@
-"""Build deterministic, conversation-local GPT-OSS token windows from ShareGPT."""
+"""Build deterministic, conversation-local token windows from ShareGPT."""
 
 from __future__ import annotations
 
@@ -15,13 +15,12 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from loom.models.gpt_oss.checkpoint import PRESETS
+from loom.models import GPT_OSS_PRESETS, MODEL_NAMES, PRESETS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 DATASET = "anon8231489123/ShareGPT_Vicuna_unfiltered"
-TOKENIZER = PRESETS["gpt-oss-20b"]  # Shared Harmony tokenizer for both sizes.
 DATASET_REVISION = "192ab2185289094fc556ec8ce5ce1e8e587154ca"
 SOURCE_FILE = "ShareGPT_V3_unfiltered_cleaned_split.json"
 LONG_SOURCE_FILE = "HTML_cleaned_raw_dataset/sg_90k_part1_html_cleaned.json"
@@ -31,7 +30,7 @@ DEFAULT_CONTEXT = 32768
 DEFAULT_CAPACITY = 1 << 20
 WINDOW_POLICY = (
     "Read source rows in order. Accept nonempty messages alternating human/gpt from human. "
-    "Render each whole conversation with the pinned GPT-OSS chat template, a fixed date, "
+    "Render each whole conversation with the pinned tokenizer's chat template, a fixed date, "
     "and no generation prompt. Take complete, contiguous, nonoverlapping windows from "
     "offset zero within each conversation, discard its tail, and stop at the requested "
     "number of windows. No padding or cross-conversation joins."
@@ -42,7 +41,7 @@ RAGGED_POLICY = (
     "the next row exceeds the token ceiling, rounding each row up to the recorded "
     "document alignment when charging the budget. Visit unsplit ShareGPT conversations "
     "in source order, using nonempty alternating human/gpt messages from human, the pinned "
-    "GPT-OSS template, a fixed date, and no generation prompt. Take the largest outstanding "
+    "tokenizer's template, a fixed date, and no generation prompt. Take the largest outstanding "
     "prefix length that fits a conversation, once per source row. Write rows in sampled "
     "order. Store real tokens only. Leave unused capacity empty."
 )
@@ -77,16 +76,25 @@ class ChatTokenizer(Protocol):
     ) -> object: ...
 
 
-def load_tokenizer(*, local_files_only: bool = False) -> PreTrainedTokenizerBase:
+def _tokenizer_source(model: str) -> tuple[str, str]:
+    # Both GPT-OSS sizes share the same Harmony vocabulary and template.
+    preset = PRESETS["gpt-oss-20b" if model in GPT_OSS_PRESETS else model]
+    return preset.checkpoint, preset.revision
+
+
+def load_tokenizer(
+    model: str, *, local_files_only: bool = False
+) -> PreTrainedTokenizerBase:
     from transformers import AutoTokenizer
 
+    checkpoint, revision = _tokenizer_source(model)
     tokenizer = AutoTokenizer.from_pretrained(
-        TOKENIZER.checkpoint,
-        revision=TOKENIZER.revision,
+        checkpoint,
+        revision=revision,
         local_files_only=local_files_only,
     )
-    if tokenizer is None:
-        raise ValueError(f"No tokenizer found for {TOKENIZER.checkpoint}")
+    if tokenizer is None or not tokenizer.chat_template:
+        raise ValueError(f"No chat template found for {checkpoint}")
     return tokenizer
 
 
@@ -197,6 +205,7 @@ def prepare(
     seq_len: int = 512,
     sequences: int = 2048,
     *,
+    model: str = "gpt-oss-20b",
     context_length: int | None = None,
     global_batch_tokens: int = DEFAULT_CAPACITY,
     seed: int = 42,
@@ -218,7 +227,8 @@ def prepare(
     )
     source_file = SOURCE_FILE if context_length is None else LONG_SOURCE_FILE
     source_url = f"https://huggingface.co/datasets/{DATASET}/resolve/{DATASET_REVISION}/{source_file}"
-    tokenizer = load_tokenizer()
+    checkpoint, revision = _tokenizer_source(model)
+    tokenizer = load_tokenizer(model)
     with urlopen(source_url, timeout=120) as response:
         records = ijson.items(response, "item")
         if context_length is None:
@@ -265,8 +275,8 @@ def prepare(
             "source_url": source_url,
             "dataset_card_license": "apache-2.0",
             "dataset_card_url": f"https://huggingface.co/datasets/{DATASET}/blob/{DATASET_REVISION}/README.md",
-            "tokenizer": TOKENIZER.checkpoint,
-            "tokenizer_revision": TOKENIZER.revision,
+            "tokenizer": checkpoint,
+            "tokenizer_revision": revision,
             "template_date": TEMPLATE_DATE.isoformat(),
             "window_policy": WINDOW_POLICY if context_length is None else RAGGED_POLICY,
             "selected_conversations": len(source_rows),
@@ -288,6 +298,7 @@ def prepare(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=MODEL_NAMES, default="gpt-oss-20b")
     parser.add_argument(
         "--output",
         type=Path,
@@ -337,6 +348,7 @@ def main() -> None:
         args.output,
         512 if args.seq_len is None else args.seq_len,
         2048 if args.sequences is None else args.sequences,
+        model=args.model,
         context_length=args.context_length,
         global_batch_tokens=DEFAULT_CAPACITY
         if args.batch_tokens is None

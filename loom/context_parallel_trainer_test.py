@@ -363,7 +363,7 @@ def _cuda_update_parity(rank: int, init: str) -> None:
             device=device,
             lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],
         )
-        serial.configure_context_parallel("fa4")
+        serial.configure_context_parallel()
         # Keep the BF16 parity comparison continuous. Tiny FA4 roundoff near
         # a top-k tie can otherwise change which experts receive gradients.
         for layer in serial.decoder_layers():

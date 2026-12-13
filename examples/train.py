@@ -1,4 +1,4 @@
-"""Run packed ShareGPT supervised fine-tuning with GPT-OSS and LoRA."""
+"""Run packed ShareGPT supervised fine-tuning with LoRA."""
 
 from __future__ import annotations
 
@@ -29,11 +29,13 @@ from loom.cli import (
 )
 from loom.hardware import require_training_gpu, resolve_peak
 from loom.layers.lora_config import LoRAConfig
-from loom.models import MODEL_NAMES, Model, build_model
+from loom.models import GPT_OSS_PRESETS, MODEL_NAMES, Model, build_model
 from loom.models.gpt_oss.packed import packed_expert_formats
+from loom.models.qwen3 import Qwen3
 from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
 from loom.train import (
+    AttentionBackend,
     PreparedTraining,
     TrainingConfig,
     prepare_training,
@@ -47,6 +49,7 @@ from .sft_data import sharegpt_batches
 
 def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -> None:
     torch.manual_seed(args.seed)
+    gpt_oss = args.model in GPT_OSS_PRESETS
     model = build_model(
         args.model,
         device=device,
@@ -61,7 +64,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         ],
         parallelism=layout,
         weights="pretrained",
-        expert_weights="mxfp4",
+        expert_weights="mxfp4" if gpt_oss else None,
     )
     if not isinstance(model, Model):
         raise ValueError("This SFT example requires a loom.models.Model")
@@ -70,9 +73,9 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     config = TrainingConfig(
         parallelism=layout,
         microbatch_tokens=args.pack_tokens,
-        attention="fa4",
+        attention=AttentionBackend.FA4,
         experts="fused"
-        if args.expert_compute == DType.BF16 and args.ep_backend == "torch"
+        if gpt_oss and args.expert_compute == DType.BF16 and args.ep_backend == "torch"
         else "auto",
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
@@ -98,12 +101,29 @@ def _run_steps(
     training: PreparedTraining,
 ) -> None:
     rank = dist.get_rank() if dist.is_initialized() else 0
-    storage, compute = packed_expert_formats(
-        DType(args.expert_compute), require_training_gpu(device)
-    )
+    precision_metrics = {}
+    if args.model in GPT_OSS_PRESETS:
+        storage, compute = packed_expert_formats(
+            DType(args.expert_compute), require_training_gpu(device)
+        )
+        precision_metrics = dict(
+            ep_backend=training.ep_backend,
+            expert_weights=storage,
+            expert_compute=compute,
+            requested_expert_compute=args.expert_compute,
+            expert_grad_rounding=args.expert_grad_rounding
+            if compute != DType.BF16
+            else None,
+        )
+    elif isinstance(model, Qwen3):
+        precision_metrics["projection_weights"] = (
+            DType.FP8_BLOCK if model.fp8 else DType.BF16
+        )
     runner, optimizer = training.model, training.optimizer
     head_chunk_size = training.head_chunk_size
     batches = sharegpt_batches(
+        model=args.model,
+        vocab_size=model.vocab_size,
         data=args.data,
         context_length=args.context_length,
         batch_tokens=args.batch_tokens,
@@ -156,13 +176,7 @@ def _run_steps(
                         head_chunk_size=head_chunk_size,
                         head_backend=model.lm_head.loom_head_backend,
                         activation_checkpointing=args.activation_checkpointing,
-                        ep_backend=training.ep_backend,
-                        expert_weights=storage,
-                        expert_compute=compute,
-                        requested_expert_compute=args.expert_compute,
-                        expert_grad_rounding=args.expert_grad_rounding
-                        if compute != DType.BF16
-                        else None,
+                        **precision_metrics,
                         **metrics,
                     ),
                     allow_nan=False,
@@ -227,7 +241,7 @@ def main() -> None:
     )
     for flag, target in (
         ("attn", "attention projections"),
-        ("mlp", "expert MLPs"),
+        ("mlp", "MLP projections"),
         ("unembed", "the output head"),
     ):
         parser.add_argument(
@@ -245,15 +259,13 @@ def main() -> None:
     parser.add_argument(
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        default="bf16",
-        help="GPT-OSS expert format. Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
+        help="GPT-OSS expert format (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     add_checkpoint_arguments(parser)
     parser.add_argument(
         "--expert-grad-rounding",
         choices=("nearest", "stochastic"),
-        default="stochastic",
-        help="round BF16 activation gradients when casting them to MXFP8 in block-scaled experts",
+        help="round BF16 activation gradients when casting them to MXFP8 in block-scaled experts (default stochastic)",
     )
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument(
@@ -290,7 +302,7 @@ def main() -> None:
     validate_trace_arguments(parser, args)
     launched = "LOCAL_RANK" in os.environ
     if args.num_gpus is not None and args.num_gpus < 1:
-        parser.error("--num-gpus must be positive for GPT-OSS training")
+        parser.error("--num-gpus must be positive")
     world = int(os.environ["WORLD_SIZE"]) if launched else (args.num_gpus or 1)
     if (
         launched
@@ -306,6 +318,15 @@ def main() -> None:
         parser.error("LoRA rank and steps must be positive")
     if not (args.train_attn or args.train_mlp or args.train_unembed):
         parser.error("Enable at least one LoRA target")
+    if args.model not in GPT_OSS_PRESETS and (
+        args.ep > 1
+        or args.ep_backend
+        or args.expert_compute
+        or args.expert_grad_rounding
+    ):
+        parser.error(f"{args.model} has no experts")
+    args.expert_compute = args.expert_compute or "bf16"
+    args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
     if args.ep_backend is None:
         args.ep_backend = default_ep_backend(args.ep)
     if args.ep_backend == "peer" and args.ep == 1:

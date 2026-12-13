@@ -86,7 +86,7 @@ def add_checkpoint_arguments(
         default=default,
         help=(
             "recompute each decoder layer or recompute SwiGLU from saved BF16 "
-            "or MXFP8 gate/up preactivations (default: preact_mxfp8 for GPT-OSS)"
+            "or MXFP8 gate/up preactivations (default: preact_mxfp8 for GPT-OSS and Qwen3)"
         ),
     )
 

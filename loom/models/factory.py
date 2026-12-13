@@ -17,12 +17,16 @@ from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
 from .base import Model
-from .gpt_oss.checkpoint import PRESETS
+from .gpt_oss.checkpoint import PRESETS as _gpt_oss
+from .qwen3.checkpoint import PRESETS as _qwen3
 
 if TYPE_CHECKING:
     from .gpt_oss import GptOss
+    from .qwen3 import Qwen3
 
-GPT_OSS_PRESETS = frozenset(PRESETS)
+PRESETS = {**_gpt_oss, **_qwen3}
+GPT_OSS_PRESETS = frozenset(_gpt_oss)
+QWEN3_PRESETS = frozenset(_qwen3)
 MODEL_NAMES = tuple(PRESETS)
 
 
@@ -73,6 +77,11 @@ class _ModelOptions(TypedDict, total=False, closed=True):
 def build_model(
     name: Literal["gpt-oss-20b", "gpt-oss-120b"], **kwargs: Unpack[_ModelOptions]
 ) -> GptOss: ...
+@overload
+def build_model(
+    name: Literal["qwen3-4b", "qwen3-8b", "qwen3-4b-fp8", "qwen3-8b-fp8"],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen3: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
@@ -161,6 +170,14 @@ def build_model(
             expert_weights=expert_weights,
             parallelism=parallelism,
         )
+    elif name in QWEN3_PRESETS:
+        from .qwen3 import build_qwen3
+
+        if _qwen3[name].fp8 and not lora_rank and device.type != "meta":
+            raise ValueError("Qwen3 FP8 uses a frozen base and requires LoRA")
+        if parallelism is not None and parallelism.ep > 1:
+            raise ValueError(f"{name} has no experts and requires EP1")
+        model = build_qwen3(name, device, dtype, weights)
     else:
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"

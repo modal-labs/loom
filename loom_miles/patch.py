@@ -40,12 +40,12 @@ def _validate_lora(args: argparse.Namespace) -> None:
         )
     if args.lora_train_only or args.check_weight_update_equal:
         raise ValueError("Loom LoRA requires adapter-only weight updates")
-    args.hf_lora_targets = _resolve_lora_targets(
-        args, load_hf_config(args.hf_checkpoint)
-    )
+    config = load_hf_config(args.hf_checkpoint)
+    args.hf_lora_targets = _resolve_lora_targets(args, config)
     args.lora_adapter_targets = list(args.hf_lora_targets)
     if (
-        targets_expert_leaves(args.hf_lora_targets)
+        config.model_type == "gpt_oss"
+        and targets_expert_leaves(args.hf_lora_targets)
         and not args.experts_shared_outer_loras
     ):
         raise ValueError("Expert LoRA requires --experts-shared-outer-loras")

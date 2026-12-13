@@ -34,8 +34,16 @@ from .engine import (
     prepare_microbatch,
 )
 from .hardware import resolve_peak, training_gpu_family
+from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
-from .models import GPT_OSS_PRESETS, MODEL_NAMES, Model, build_model
+from .models import (
+    GPT_OSS_PRESETS,
+    MODEL_NAMES,
+    PRESETS,
+    Model,
+    build_model,
+)
+from .models.qwen3.checkpoint import Qwen3Preset
 from .numerics import DType
 from .parallelism import default_ep_backend, expert_shards
 from .token_file import (
@@ -70,18 +78,16 @@ def parse_args() -> argparse.Namespace:
         "--weights",
         choices=["random", "pretrained"],
         default="random",
-        help="load released weights for GPT-OSS, or initialize locally",
+        help="load released weights, or initialize locally",
     )
     parser.add_argument(
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        default="bf16",
-        help="GPT-OSS expert format. Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
+        help="GPT-OSS expert format (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     parser.add_argument(
         "--expert-grad-rounding",
         choices=("nearest", "stochastic"),
-        default="stochastic",
         help="round BF16 activation gradients when casting them to MXFP8 in block-scaled experts",
     )
     parser.add_argument(
@@ -128,8 +134,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--attention",
-        choices=["eager", "flex", "fa4", "auto"],
-        help="attention backend; BF16 GPT-OSS uses FA4 by default",
+        type=AttentionBackend,
+        choices=list(AttentionBackend),
+        help="attention backend (FA4 by default for BF16 presets)",
     )
     parser.add_argument(
         "--experts",
@@ -179,7 +186,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fuse-dense",
         action="store_true",
-        help="enable the optional fused GPT-OSS dense operations",
+        help="enable fused dense operations for LoRA presets",
     )
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
@@ -197,6 +204,27 @@ def parse_args() -> argparse.Namespace:
         args.parallelism = parallelism_from_args(args, world_size)
     except ValueError as error:
         parser.error(str(error))
+    if isinstance(preset := PRESETS.get(args.model), Qwen3Preset):
+        if preset.fp8:
+            if args.weights != "pretrained" or args.lora_rank == 0:
+                parser.error("FP8 Qwen3 requires --weights pretrained and LoRA")
+            if args.dtype not in {"auto", "bf16"}:
+                parser.error("FP8 Qwen3 requires BF16 activations (--dtype bf16)")
+        if (
+            args.ep > 1
+            or args.ep_backend
+            or args.experts
+            or args.routing
+            or args.expert_compute
+            or args.expert_grad_rounding
+        ):
+            parser.error("Dense Qwen3 has no routed experts")
+        if args.attention == AttentionBackend.FLEX:
+            parser.error("Dense Qwen3 supports eager and FA4 attention")
+    if args.model in PRESETS and args.activation_checkpointing is None:
+        args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
+    args.expert_compute = args.expert_compute or "bf16"
+    args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
     if args.ep_backend is None:
         args.ep_backend = (
             default_ep_backend(args.ep)
@@ -205,8 +233,6 @@ def parse_args() -> argparse.Namespace:
             and args.dtype in {"bf16", "auto"}
             else "torch"
         )
-    if args.model in GPT_OSS_PRESETS and args.activation_checkpointing is None:
-        args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")
@@ -215,10 +241,8 @@ def parse_args() -> argparse.Namespace:
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
-    if args.model in GPT_OSS_PRESETS and (
-        args.cp > 1 or args.dtype in ("auto", "bf16")
-    ):
-        args.attention = args.attention or "fa4"
+    if args.model in PRESETS and (args.cp > 1 or args.dtype in ("auto", "bf16")):
+        args.attention = args.attention or AttentionBackend.FA4
     if args.pack_tokens is not None and (
         args.pack_tokens < 2
         or (args.cp == 1 and args.attention != "fa4")
@@ -269,22 +293,23 @@ def parse_args() -> argparse.Namespace:
             args.experts = "cute" if args.lora_rank == 0 else "grouped"
         else:
             args.experts = "eager"
-    args.attention = args.attention or ("auto" if args.cp > 1 else "eager")
+    args.attention = args.attention or (
+        AttentionBackend.AUTO if args.cp > 1 else AttentionBackend.EAGER
+    )
     if args.attention == "auto" and args.cp == 1:
         parser.error("--attention auto requires --cp > 1")
     if args.cp > 1:
         if args.attention not in ("auto", "fa4"):
             parser.error("context-parallel attention requires FA4")
-        if args.model in GPT_OSS_PRESETS:
-            args.attention = "fa4"
+        if args.model in PRESETS:
+            args.attention = AttentionBackend.FA4
+    if args.experts != "eager" and args.model not in GPT_OSS_PRESETS:
+        parser.error("nondefault expert backends require a GPT-OSS preset")
     if (
         (args.attention != "eager" and args.cp == 1)
         or args.activation_checkpointing is not None
-        or args.experts != "eager"
-    ) and args.model not in GPT_OSS_PRESETS:
-        parser.error(
-            "nondefault attention/expert backends and decoder checkpointing require a GPT-OSS preset"
-        )
+    ) and args.model not in PRESETS:
+        parser.error("nondefault attention and decoder checkpointing require a preset")
     if args.token_file is None:
         if args.global_batch_tokens is not None:
             parser.error(
@@ -318,11 +343,13 @@ def parse_args() -> argparse.Namespace:
         args.lora_rank = DEFAULT_LORA_RANK if args.model in MODEL_NAMES else 0
     if args.num_adapters < 1 or (args.num_adapters > 1 and not args.lora_rank):
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
-    if args.fuse_dense and (args.model not in GPT_OSS_PRESETS or args.lora_rank < 1):
-        parser.error("--fuse-dense requires a GPT-OSS LoRA preset")
+    if args.fuse_dense and (args.model not in PRESETS or args.lora_rank < 1):
+        parser.error("--fuse-dense requires a LoRA preset")
     if args.head_chunk_size is None:
         args.head_chunk_size = (
-            Model.cp_head_chunk_size if args.cp > 1 and args.model in MODEL_NAMES else 0
+            Model.cp_head_chunk_size
+            if (args.cp > 1 and args.model in MODEL_NAMES)
+            else 0
         )
     if args.head_backend in {"quack", "combined"} and (
         args.head_chunk_size <= 0 or args.model not in MODEL_NAMES
@@ -342,12 +369,10 @@ def parse_args() -> argparse.Namespace:
             "--head-backend fused requires a frozen head. Set train_unembed to false for every adapter in --lora-adapters"
         )
     if args.head_backend == "fused" and (
-        args.model not in GPT_OSS_PRESETS
-        or not args.lora_rank
-        or args.head_chunk_size <= 0
+        args.model not in PRESETS or not args.lora_rank or args.head_chunk_size <= 0
     ):
         parser.error(
-            "--head-backend fused requires a GPT-OSS LoRA preset and positive --head-chunk-size"
+            "--head-backend fused requires a LoRA preset and positive --head-chunk-size"
         )
     if args.experts in {"fused", "fused-tiles"} and args.expert_weights != "mxfp4":
         parser.error(f"--experts {args.experts} requires --expert-weights mxfp4")
@@ -516,6 +541,21 @@ def _benchmark(
     data = {"kind": "synthetic"}
     if args.token_file is not None:
         rows, data = load_token_file(args.token_file, context)
+        tokenizer = data.get("tokenizer")
+        if tokenizer and args.model in PRESETS:
+            # Each family shares its vocabulary across model sizes.
+            source = next(
+                (
+                    preset
+                    for preset in PRESETS.values()
+                    if preset.checkpoint == tokenizer
+                ),
+                None,
+            )
+            if source is not None and type(source) is not type(PRESETS[args.model]):
+                raise ValueError(
+                    f"Token file uses {tokenizer}, incompatible with {args.model}"
+                )
         microbatches = args.microbatches or DEFAULT_MICROBATCHES
         if isinstance(rows, RaggedRows):
             if args.pack_tokens or "real_input_tokens" in data:
@@ -895,7 +935,7 @@ def _benchmark(
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "head_backend": args.head_backend,
-        "attention": args.attention if args.model in GPT_OSS_PRESETS else None,
+        "attention": args.attention if args.model in PRESETS else None,
         "cp_attention_backend": getattr(model, "cp_attention_backend", None)
         if cp > 1
         else None,
@@ -904,8 +944,10 @@ def _benchmark(
         else None,
         "experts": args.experts if args.model in GPT_OSS_PRESETS else None,
         "expert_weights": storage,
-        "expert_compute": compute,
-        "requested_expert_compute": args.expert_compute,
+        "expert_compute": compute if args.model in GPT_OSS_PRESETS else None,
+        "requested_expert_compute": args.expert_compute
+        if args.model in GPT_OSS_PRESETS
+        else None,
         "expert_grad_rounding": args.expert_grad_rounding
         if compute != "bf16"
         else None,
@@ -956,11 +998,11 @@ def _benchmark(
             report["max_sequences_per_microbatch"] = max(
                 r["max_documents_per_pack"] for r in ranks
             )
-    if args.weights == "pretrained" and args.model in GPT_OSS_PRESETS:
-        from .models.gpt_oss.checkpoint import PRESETS
-
-        preset = PRESETS[args.model]
+    preset = PRESETS.get(args.model)
+    if args.weights == "pretrained" and preset is not None:
         report.update(checkpoint=preset.checkpoint, revision=preset.revision)
+    if isinstance(preset, Qwen3Preset):
+        report["projection_weights"] = DType.FP8_BLOCK if preset.fp8 else base_format
     if args.head_backend == "fused":
         report["head_gradient_schedule"] = (
             "Each chunk computes its per-target hidden-state adjoint during forward. Backward scales it by the upstream loss gradient."

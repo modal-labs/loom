@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from importlib.metadata import version
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
@@ -18,8 +17,8 @@ from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
-from ..base import Model, _count_expert_rows
-from ..transformers import random_hf_model, register_cp_attention
+from ..base import _count_expert_rows
+from ..transformers import TransformersDecoder, random_hf_model
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -67,11 +66,7 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOss(Model):
-    supports_context_parallel = True
-    supports_zigzag_cp = True
-    cp_attention_strategy = "all-gather"
-    cp_attention_backend: Literal["fa4"] | None = None
+class GptOss(TransformersDecoder):
     loom_fuse_dense = False
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
@@ -81,17 +76,6 @@ class GptOss(Model):
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
-
-    def __init__(self, hf_model: nn.Module) -> None:
-        super().__init__()
-        self.transformers_version = version("transformers")
-        # Register both children under their original checkpoint names.
-        self.model: Backbone = getattr(hf_model, "model")
-        self.lm_head = getattr(hf_model, "lm_head")
-        config = self.model.config
-        self.pad_token_id = config.pad_token_id or 0
-        self.vocab_size = config.vocab_size
-        self.max_seq_len = config.max_position_embeddings
 
     @property
     def backbone(self) -> Backbone:
@@ -177,12 +161,6 @@ class GptOss(Model):
             if device.type != "meta":
                 self.rounding_rng.to(device)
         return self
-
-    def configure_context_parallel(self, backend: Literal["fa4"] = "fa4") -> None:
-        if backend != "fa4":
-            raise ValueError("Loom context parallelism requires FA4")
-        self.backbone.set_attn_implementation(register_cp_attention())
-        self.cp_attention_backend = backend
 
     def configure_expert_parallel(
         self,
@@ -282,27 +260,6 @@ class GptOss(Model):
             )
         if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
-        kwargs: dict[str, Any] = {}
-        if context_parallel is not None:
-            if self.cp_attention_backend is None:
-                raise ValueError(
-                    "configure_context_parallel() before passing a context shard"
-                )
-            kwargs["loom_context_parallel"] = context_parallel
-            kwargs["position_ids"] = context_parallel.position_ids
-        elif packed is not None:
-            kwargs["position_ids"] = packed.position_ids
-            kwargs["loom_packed_documents"] = packed
-            if self.cp_attention_backend is None:
-                if self.backbone.config._attn_implementation != "loom_fa4":
-                    raise ValueError(
-                        "packed documents require GPT-OSS varlen FA4 attention"
-                    )
-                # FA4 derives the document and window masks from the varlen offsets.
-                kwargs["attention_mask"] = {
-                    "full_attention": None,
-                    "sliding_attention": None,
-                }
         replay = (
             getattr(self.backbone.layers[0].mlp.experts, "save_preactivation", None)
             is not None
@@ -310,9 +267,9 @@ class GptOss(Model):
             and not self.backbone.gradient_checkpointing
         )
         with replay_lora_inputs() if replay else nullcontext():
-            return self.backbone(
-                input_ids=input_ids, use_cache=False, **kwargs
-            ).last_hidden_state
+            return super().forward_hidden(
+                input_ids, packed=packed, context_parallel=context_parallel
+            )
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         """Compose logical layer costs without reading parameters or adapter slots."""
@@ -443,19 +400,9 @@ def configure_gpt_oss_training(
 
         configure_dense(model.backbone, fuse_dense)
         model.loom_fuse_dense = fuse_dense
-    if activation_checkpointing is ActivationCheckpointing.LAYER:
-        # Frozen token embeddings have no gradient in LoRA runs. The non-reentrant
-        # implementation still propagates gradients to adapters inside the block.
-        kwargs: dict[str, object] = {"use_reentrant": False}
-        if model.num_adapters > 1:
-            from loom.layers.adapter_routing import checkpoint_adapter_context
-
-            kwargs["context_fn"] = checkpoint_adapter_context
-        model.backbone.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs=kwargs
-        )
-    elif model.backbone.gradient_checkpointing:
-        model.backbone.gradient_checkpointing_disable()
+    model.set_layer_checkpointing(
+        activation_checkpointing is ActivationCheckpointing.LAYER
+    )
 
 
 def build_gpt_oss(

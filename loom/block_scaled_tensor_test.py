@@ -30,6 +30,10 @@ def _weight(fmt: DType) -> BlockScaledTensor:
     def data(*shape: int) -> Tensor:
         return torch.randint(256, shape, dtype=torch.uint8)
 
+    if fmt == DType.FP8_BLOCK:
+        return BlockScaledTensor(
+            data(256, 128).view(torch.float8_e4m3fn), torch.rand(2, 1), format=fmt
+        )
     if fmt == DType.MXFP4:
         return BlockScaledTensor(data(4, 8, 2, 16), data(4, 8, 2), format=fmt)
     if fmt == DType.MXFP8:
@@ -101,6 +105,35 @@ def test_per_token_nvfp4_without_outer_scale() -> None:
     _check(model.proj, tokens)
 
 
+def test_fp8_native_checkpoint_and_row_alignment() -> None:
+    weight = _weight(DType.FP8_BLOCK)
+    assert weight.shape == (256, 128)
+    assert weight.storage_bytes == weight.numel() + 2 * 4
+    layer = BlockScaledModule()
+    layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+    state = layer.state_dict()
+    assert state.keys() == {"weight", "weight_scale_inv"}
+    assert state["weight"].dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(layer.weight_scale_inv, weight.scales)
+    layer.to("meta")
+    layer.load_state_dict(load(save(state)), assign=True)
+    _check(layer.weight, weight)
+    with pytest.raises(ValueError, match="weight_scale_inv"):
+        layer.load_state_dict({"weight": weight.blocks}, strict=False)
+
+    _check(weight[-128:], weight.chunk(2)[1])
+    _check(torch.ops.aten.slice.Tensor(weight, 0, 128), weight.chunk(2)[1])
+    _check(torch.cat(weight.split([128, 128])), weight)
+    with pytest.raises(ValueError, match="128 rows"):
+        weight.chunk(4)
+    with pytest.raises(ValueError, match="128 rows"):
+        weight[64:192]
+    with pytest.raises(ValueError):
+        BlockScaledTensor(weight.blocks, weight.scales.bfloat16(), format=weight.format)
+    with pytest.raises(ValueError):
+        BlockScaledTensor(weight.blocks[:, :-1], weight.scales, format=weight.format)
+
+
 def _worker(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -112,7 +145,7 @@ def _worker(rank: int, root: Path) -> None:
     try:
         mesh = init_device_mesh("cpu", (2,))
         torch.manual_seed(4)
-        for fmt in _FORMATS:
+        for fmt in (*_FORMATS, DType.FP8_BLOCK):
             bank = _weight(fmt)
             layer = _Bank(bank.clone())
             replica = nn.Sequential(layer, nn.Linear(2, 2))
@@ -126,7 +159,10 @@ def _worker(rank: int, root: Path) -> None:
             _check(layer.proj, bank)
 
             # Expert parallelism can leave a single local expert before FSDP.
-            for dim, weight in ((0, bank), (1, bank), (1, bank[:1])):
+            cases = [(0, bank)]
+            if bank.ndim == 3:
+                cases.extend([(1, bank), (1, bank[:1])])
+            for dim, weight in cases:
                 assert isinstance(weight, BlockScaledTensor)
                 model = nn.Sequential(_Bank(weight.clone()))
                 model[0].expected = weight
@@ -142,6 +178,14 @@ def _worker(rank: int, root: Path) -> None:
                 _check(p.to_local(), weight.chunk(2, dim)[rank])
                 state = get_model_state_dict(model)
                 assert all(isinstance(t, DTensor) for t in state.values())
+                if fmt == DType.FP8_BLOCK:
+                    assert state.keys() == {"0.proj", "0.proj_scale_inv"}
+                    scales = state["0.proj_scale_inv"]
+                    assert isinstance(scales, DTensor)
+                    assert scales.placements == (Shard(0),)
+                    torch.testing.assert_close(
+                        scales.to_local(), weight.scales[rank : rank + 1]
+                    )
                 path = root / f"{fmt}-{weight.size(0)}"
                 if dim == 0 or weight.size(0) == 1:
                     dcp.save(state, checkpoint_id=path)

@@ -59,7 +59,7 @@ def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
 def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
     from loom.checkpoint import save_adapter
     from loom.engine import Microbatch
-    from loom.train import TrainingConfig, prepare_training
+    from loom.train import AttentionBackend, TrainingConfig, prepare_training
 
     adapters = [LoRAConfig(4, train_mlp=False, train_unembed=False), LoRAConfig(8)]
     torch.manual_seed(17)
@@ -75,7 +75,10 @@ def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
         if param.requires_grad:
             torch.nn.init.normal_(param, std=0.02)
     config = TrainingConfig(
-        attention="eager", experts="cute", head_backend="combined", head_chunk_size=32
+        attention=AttentionBackend.EAGER,
+        experts="cute",
+        head_backend="combined",
+        head_chunk_size=32,
     )
     ids = torch.randint(exact.vocab_size, (2, 49), device="cuda")
     mixed = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device="cuda"))

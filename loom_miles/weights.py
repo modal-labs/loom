@@ -1,4 +1,4 @@
-"""Stream Loom's GPT-OSS parameters to Miles rollout engines."""
+"""Stream Loom parameters to Miles rollout engines."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class LoomWeightIterator(HfWeightIteratorBase):
     def _units(
         self, tensors: Mapping[str, Tensor], *, materialize: bool
     ) -> Iterator[list[tuple[str, Tensor]]]:
-        ep = self.model.expert_parallel
+        ep = getattr(self.model, "expert_parallel", None)
         shards = set(self.model.expert_sharded_parameters()) if ep else set()
         for name, parameter in tensors.items():
             # Reassemble each owner's FSDP shards before concatenating the
@@ -48,7 +48,7 @@ class LoomWeightIterator(HfWeightIteratorBase):
             raise ValueError("Loom streams the live model")
         if self.model.num_adapters or self.quantization_config:
             raise ValueError(
-                "Full weight updates require unquantized GPT-OSS without LoRA"
+                "Full weight updates require an unquantized model without LoRA"
             )
         yield from self._units(
             dict(self.model.named_parameters()), materialize=materialize

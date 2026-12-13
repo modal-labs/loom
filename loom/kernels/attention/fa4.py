@@ -27,7 +27,7 @@ def fa4_attention_forward(
     attention_mask: Tensor | None,
     *,
     scaling: float,
-    s_aux: Tensor | None,
+    s_aux: Tensor | None = None,
     sliding_window: int | None = None,
     dropout: float = 0.0,
     loom_packed_documents: PackedDocuments | None = None,
