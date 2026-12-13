@@ -5,12 +5,16 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from torch import Tensor, nn
 
+from ..kernels.attention import AttentionBackend
 from ..layers.adapter_routing import AdapterRouting, use_adapter_routing
+from ..layers.head import chunked_target_logprobs, finalize_logits
+from ..numerics import DType
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -18,12 +22,35 @@ if TYPE_CHECKING:
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard
+    from loom.train import TrainingConfig
+
+
+@dataclass(frozen=True)
+class ModelPreset:
+    """Checkpoint identity and capabilities needed before loading its weights."""
+
+    checkpoint: str
+    revision: str
+    packed_attention: ClassVar[AttentionBackend] = AttentionBackend.FA4
+    has_experts: ClassVar[bool] = False
+    supports_mlp_lora: ClassVar[bool] = True
+    supports_fused_dense: ClassVar[bool] = False
+    lora_expert_weights: ClassVar[DType | None] = None
+
+    @property
+    def tokenizer_source(self) -> tuple[str, str]:
+        return self.checkpoint, self.revision
 
 
 class Model(nn.Module, ABC):
     vocab_size: int
     max_seq_len: int
-    lm_head: nn.Linear | LoRALinear
+    if TYPE_CHECKING:
+
+        @property
+        def lm_head(self) -> nn.Linear | LoRALinear: ...
+
+    logit_softcap: float | None = None
     base_model_name_or_path: str
     base_model_revision: str
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
@@ -35,6 +62,29 @@ class Model(nn.Module, ABC):
     cp_head_chunk_size = 4096
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
+
+    def precision_metrics(
+        self, config: TrainingConfig, *, pretrained: bool
+    ) -> dict[str, object]:
+        """Report effective arithmetic after the model has selected its kernels."""
+        experts = self.expert_precision(config.experts, pretrained=pretrained)
+        if experts is None:
+            return {}
+        if "resident_dtype" not in experts:
+            return {"expert_precision": experts}
+        return {
+            "expert_precision": experts,
+            "expert_compute": experts["forward_arithmetic"],
+            "expert_weights": experts["resident_dtype"],
+            "expert_grad_rounding": config.expert_grad_rounding
+            if experts["input_gradient_arithmetic"] == DType.MXFP8
+            else None,
+        }
+
+    def expert_precision(
+        self, backend: str, pretrained: bool
+    ) -> dict[str, object] | None:
+        return None
 
     @abstractmethod
     def flop_count(self, batch: FlopBatch) -> FlopCount:
@@ -88,8 +138,6 @@ class Model(nn.Module, ABC):
                 input_ids, packed=packed, context_parallel=context_parallel
             )
             if head_chunk_size:
-                from ..layers.head import chunked_target_logprobs
-
                 return chunked_target_logprobs(
                     hidden,
                     self.lm_head,
@@ -98,8 +146,12 @@ class Model(nn.Module, ABC):
                     target_ids=target_ids,
                     loss_scale=loss_scale,
                     target_mask=target_mask,
+                    softcap=self.logit_softcap,
+                    vocab_size=self.vocab_size,
                 )
-            return self.lm_head(hidden)
+            return finalize_logits(
+                self.lm_head(hidden), self.vocab_size, self.logit_softcap
+            )
 
 
 @torch.no_grad()

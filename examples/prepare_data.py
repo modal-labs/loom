@@ -15,7 +15,7 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from loom.models import GPT_OSS_PRESETS, MODEL_NAMES, PRESETS
+from loom.models import MODEL_NAMES, PRESETS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -76,18 +76,12 @@ class ChatTokenizer(Protocol):
     ) -> object: ...
 
 
-def _tokenizer_source(model: str) -> tuple[str, str]:
-    # Both GPT-OSS sizes share the same Harmony vocabulary and template.
-    preset = PRESETS["gpt-oss-20b" if model in GPT_OSS_PRESETS else model]
-    return preset.checkpoint, preset.revision
-
-
 def load_tokenizer(
     model: str, *, local_files_only: bool = False
 ) -> PreTrainedTokenizerBase:
     from transformers import AutoTokenizer
 
-    checkpoint, revision = _tokenizer_source(model)
+    checkpoint, revision = PRESETS[model].tokenizer_source
     tokenizer = AutoTokenizer.from_pretrained(
         checkpoint,
         revision=revision,
@@ -95,6 +89,12 @@ def load_tokenizer(
     )
     if tokenizer is None or not tokenizer.chat_template:
         raise ValueError(f"No chat template found for {checkpoint}")
+    # Some releases include the vocabulary entries without assigning aliases.
+    markers = tokenizer.get_added_vocab()
+    if tokenizer.pad_token is None and "<|endoftext|>" in markers:
+        tokenizer.pad_token = "<|endoftext|>"
+    if tokenizer.eos_token is None and "<|content_model_end_sampling|>" in markers:
+        tokenizer.eos_token = "<|content_model_end_sampling|>"
     return tokenizer
 
 
@@ -227,7 +227,7 @@ def prepare(
     )
     source_file = SOURCE_FILE if context_length is None else LONG_SOURCE_FILE
     source_url = f"https://huggingface.co/datasets/{DATASET}/resolve/{DATASET_REVISION}/{source_file}"
-    checkpoint, revision = _tokenizer_source(model)
+    checkpoint, revision = PRESETS[model].tokenizer_source
     tokenizer = load_tokenizer(model)
     with urlopen(source_url, timeout=120) as response:
         records = ijson.items(response, "item")

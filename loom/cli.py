@@ -86,7 +86,7 @@ def add_checkpoint_arguments(
         default=default,
         help=(
             "recompute each decoder layer or recompute SwiGLU from saved BF16 "
-            "or MXFP8 gate/up preactivations (default: preact_mxfp8 for GPT-OSS and Qwen3)"
+            "or MXFP8 gate/up preactivations (default: preact_mxfp8)"
         ),
     )
 
@@ -100,7 +100,7 @@ def default_microbatch_tokens(
 ) -> int:
     """Fit a whole CP-aligned document, even when it exceeds the packing target."""
     cap = DEFAULT_MICROBATCH_TOKENS
-    # Measured local token budgets on GPT-OSS-20B with rank-32 expert LoRA.
+    # Saving preactivations caps the budget per CP rank.
     if activation_checkpointing == ActivationCheckpointing.PREACT_MXFP8:
         cap = min(cap, cp * 65536)
     elif activation_checkpointing == ActivationCheckpointing.PREACT_BF16:

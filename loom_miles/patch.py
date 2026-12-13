@@ -16,6 +16,8 @@ def _validate_lora(args: argparse.Namespace) -> None:
     from miles.utils.lora.arguments import _resolve_lora_targets, load_hf_config
     from miles.utils.lora.utils import targets_expert_leaves
 
+    from . import inkling2
+
     if args.multi_lora_n_adapters:
         raise ValueError(
             "Loom's Miles actor supports a single adapter per training job"
@@ -41,7 +43,15 @@ def _validate_lora(args: argparse.Namespace) -> None:
     if args.lora_train_only or args.check_weight_update_equal:
         raise ValueError("Loom LoRA requires adapter-only weight updates")
     config = load_hf_config(args.hf_checkpoint)
-    args.hf_lora_targets = _resolve_lora_targets(args, config)
+    if config.model_type in inkling2.PRESET_BY_TYPE:
+        from miles.utils.lora.hf_lora_targets import parse_lora_targets
+
+        args.hf_lora_targets = inkling2.resolve_targets(
+            parse_lora_targets(args.target_modules),
+            parse_lora_targets(args.exclude_modules),
+        )
+    else:
+        args.hf_lora_targets = _resolve_lora_targets(args, config)
     args.lora_adapter_targets = list(args.hf_lora_targets)
     if (
         config.model_type == "gpt_oss"
@@ -158,6 +168,9 @@ def patch_miles() -> None:
     ) -> argparse.Namespace:
         if extra_args_provider is None or not loom_selected():
             return load(extra_args_provider)
+        from .inkling2 import register_configs
+
+        register_configs()
         # Register EP before Miles captures which fields belong to config.backend.
         parser = fsdp_args.build_fsdp_parser()
         parser.prog = "Loom training (Miles)"

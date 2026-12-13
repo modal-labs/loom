@@ -551,7 +551,7 @@ def attach_configured_lora(
     targets = {
         "train_attn": getattr(model, "lora_attention_targets", ()),
         "train_mlp": getattr(model, "lora_mlp_targets", ()),
-        "train_unembed": ("lm_head",),
+        "train_unembed": (getattr(model, "lora_unembed_target", "lm_head"),),
     }
     matched: set[str] = set()
     replacements = {}
@@ -577,9 +577,8 @@ def attach_configured_lora(
                 break
     if expert_bank:
         matched.add("train_mlp")
-    for field in targets:
-        if any(getattr(config, field) for config in configs) and field not in matched:
-            raise ValueError(f"Model has no configured LoRA targets for {field}")
+    for config in configs:
+        config.validate_targets(matched)
     model.requires_grad_(False)
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)

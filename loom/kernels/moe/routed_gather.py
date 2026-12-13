@@ -23,7 +23,6 @@ def _gather_sum(
     SCORE_T: tl.constexpr,
     SCORE_K: tl.constexpr,
     BLOCK: tl.constexpr,
-    WEIGHTED: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -31,24 +30,24 @@ def _gather_sum(
     for j in tl.static_range(K):
         row = tl.load(Inverse + (token * K + j) * INVERSE_STRIDE).to(tl.int64)
         v = tl.load(Rows + row * ROW_STRIDE + h * COL_STRIDE, h < H, 0).to(tl.float32)
-        if WEIGHTED:
+        if Scores is not None:
             v *= tl.load(Scores + token * SCORE_T + j * SCORE_K).to(tl.float32)
         acc += v
-    tl.store(Out + token.to(tl.int64) * H + h, acc, h < H)
+    tl.store(Out + token * H + h, acc, h < H)
 
 
 def gather_sum(
     rows: Tensor, inverse: Tensor, k: int, scores: Tensor | None = None
 ) -> Tensor:
-    block = 1024 if scores is None else 512
     tokens = inverse.numel() // k
     width = rows.size(1)
     result = rows.new_empty((tokens, width))
     if tokens and width:
+        block = min(next_power_of_2(width), 1024 if scores is None else 512)
         _gather_sum[(tokens, triton.cdiv(width, block))](
             rows,
             inverse,
-            rows if scores is None else scores,
+            scores,
             result,
             width,
             k,
@@ -56,7 +55,6 @@ def gather_sum(
             inverse.stride(0),
             *(scores.stride() if scores is not None else (0, 0)),
             block,
-            scores is not None,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -114,6 +112,6 @@ def route_adjoint(
             order.stride(0),
             *scores.stride(),
             next_power_of_2(max(1, width)),
-            num_warps=8,
+            num_warps=4 if width <= 4096 else 8,
         )
     return drows, dscores

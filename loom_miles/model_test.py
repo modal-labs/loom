@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from argparse import Namespace
 from pathlib import Path
 
@@ -95,6 +96,7 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
 def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
+    from loom.models.qwen3 import Qwen3
     from loom.models.qwen3.model_test import _write_fp8_checkpoint
     from loom_miles.model import _load_policy
 
@@ -137,6 +139,7 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     )
     device = torch.device("cpu")
     model = _load_policy(args, device, reference=False)
+    assert isinstance(model, Qwen3)
     assert set(model.lora_targets) == {t.replace("*", "0") for t in targets}
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     ids = torch.tensor([[1, 2, 3, 4]])
@@ -150,7 +153,42 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     _write_fp8_checkpoint(args.hf_checkpoint)
     args.hf_lora_targets = targets
     packed = _load_policy(args, device, reference=False)
+    assert isinstance(packed, Qwen3)
     assert packed.fp8 and packed.lora_targets == model.lora_targets
     args.lora_rank = 0
     with pytest.raises(ValueError, match="--lora-rank"):
         _load_policy(args, device, reference=False)
+
+
+def test_miles_inkling2_checkpoint_and_rollout_paths(tmp_path: Path) -> None:
+    from transformers import AutoConfig
+
+    from loom.models.inkling2 import Inkling2
+    from loom.parallelism import Parallelism
+    from loom_miles.inkling2 import resolve_targets
+    from loom_miles.model import _load, _lora
+
+    targets = resolve_targets(["attn", "unembed"], None)
+    args = Namespace(
+        lora_alpha=32,
+        lora_rank=32,
+        lora_type="canonical_lora",
+        lora_dropout=0.0,
+        hf_lora_targets=targets,
+    )
+    for kind, depth in (("inkling2_loop", 24), ("inkling2", 48)):
+        config = {"model_type": kind, "text_config": {"num_hidden_layers": depth}}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        model = _load(tmp_path, torch.device("meta"), layout=Parallelism())
+        assert (
+            AutoConfig.from_pretrained(tmp_path).get_text_config().num_hidden_layers
+            == depth
+        )
+        assert isinstance(model, Inkling2)
+        model.attach_adapters((_lora(args, model),))
+        assert len(model.lora_targets) == 6 * depth + 1
+        assert set(model.lora_targets) == {
+            path.replace("*", str(i)) for path in targets for i in range(depth)
+        }
+    with pytest.raises(ValueError, match="Inkling 2 LoRA"):
+        resolve_targets(["attn", "mlp"], None)

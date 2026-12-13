@@ -2,10 +2,13 @@
 
 Pass a preset name to `--model` or [`build_model`](factory.py).
 
-| Architecture | Presets | Maximum context |
+| Architecture | Presets | Checkpoint context limit |
 | --- | --- | ---: |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b` (default), `gpt-oss-120b` | 131,072 |
 | [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
+| [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
+
+## Qwen3
 
 Qwen3 is dense. Leave EP at 1. To adapt the seven attention and MLP projections, freeze the output head.
 
@@ -17,3 +20,28 @@ LOOM_GPU=B300 uv run modal run -m modal_train::main \
 The FP8 presets require pretrained weights, BF16 activations and LoRA. Loom stores E4M3 weights with one scale per 128×128 block. FSDP shards must align to 128 rows.
 
 Blackwell decodes each projection to BF16 for forward and backward. Hopper uses PyTorch `scaled_mm` for FP8 forward and BF16 for input gradients.
+
+## Inkling 2
+
+Both text decoders use pretrained weights, BF16 activations and frozen NVFP4/MXFP8 experts. LoRA targets the six attention projections and the output head. Mini shares the middle 12 layers across three passes.
+
+CP splits a packed microbatch into contiguous token ranges. With CP8, a 131,072-token microbatch uses 16,384 tokens per GPU. Keep FSDP at or below EP.
+
+Packed Blackwell runs use FA4 with a learned relative bias for the most recent 1,024 tokens. Hopper uses Triton for this window. Global layers use FA4 for older keys and merge both ranges using their log normalizers.
+
+Both `preact_mxfp8` (default) and `preact_bf16` save expert preactivations and recompute SwiGLU without replaying attention or its projections. Mini rebuilds its recurrent gates from saved rank-64 intermediates. Use `layer` to replay the whole layer and reduce memory use.
+
+```bash
+LOOM_GPU=B300 uv run modal run -m modal_train::main \
+    --model inkling-2-mini --context-length 8192 --microbatch-tokens 24576 --steps 2
+
+LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
+    --model inkling-2-small --ep 8 --cp 8 \
+    --context-length 8192 --microbatch-tokens 131072 --steps 2
+```
+
+For a 65,536-token Mini sequence, set both `--context-length` and `--microbatch-tokens` to 65536. Use `--cp 2 --ep 2` on two B300s or `--activation-checkpointing layer` on one.
+
+To allow Small sequences up to 131,072 tokens, set `--context-length 131072` in the eight-GPU example.
+
+For benchmarks, pass `--weights pretrained`. The checkpoint sets the expert formats.

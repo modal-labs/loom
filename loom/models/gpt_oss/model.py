@@ -137,10 +137,10 @@ class GptOss(TransformersDecoder):
         ):
             if not accelerated:
                 experts = "eager"
-            elif require_training_gpu(weight.device) == "blackwell":
-                experts = "cute"
             elif isinstance(self.expert_banks()[0], PackedExperts):
                 experts = "fused"
+            elif require_training_gpu(weight.device) == "blackwell":
+                experts = "cute"
             else:
                 experts = "grouped"
         configure_gpt_oss_training(

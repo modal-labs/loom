@@ -472,6 +472,7 @@ def routed_mlp(
     gate_up: ExpertBank,
     down: ExpertBank,
     *,
+    local_routes: tuple[Tensor, Tensor, int] | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
     gate_waves: GateWaves | None = None,
@@ -493,6 +494,8 @@ def routed_mlp(
     gate/up rows and down is [E,H,I]. Each bank is a BF16 tensor (trainable or
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. The caller owns routing and combine.
+    With local_routes=(order, inverse, top_k), rows are unexpanded source
+    tokens. Frozen gates can gather after casting instead of before it.
 
     activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
     or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
@@ -614,6 +617,32 @@ def routed_mlp(
         return out
 
     cu = F.pad(ends, (1, 0))
+    if local_routes is not None:
+        from .blockscaled import (
+            LocalGateActivation,
+            NativeMXFP8Weight,
+            NativeNVFP4Weight,
+        )
+        from .routed_rows import DispatchRows
+
+        order, inverse, top_k = local_routes
+        if lora is not None or gate_waves is not None:
+            raise ValueError(
+                "local gate dispatch requires frozen experts without waves"
+            )
+        if (
+            isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
+            and is_native_weight(down)
+            and save_preactivation is not None
+            and gate_up_bias is None
+            and down_bias is None
+            and top_k > 1
+        ):
+            act = LocalGateActivation.apply(
+                rows, order, inverse, cu, gate_up, top_k, activation, save_preactivation
+            )
+            return down.project(act, cu)
+        rows = DispatchRows.apply(rows, order // top_k, inverse, top_k)
     config = (
         None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
     )

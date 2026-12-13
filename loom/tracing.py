@@ -148,7 +148,11 @@ def _decoder_ranges(
             forward.close()
             if backward or output is None:
                 return
-            hidden = output[0] if isinstance(output, tuple) else output
+            hidden = (
+                output[getattr(layer, "residual_output_index", 0)]
+                if isinstance(output, tuple)
+                else output
+            )
             if isinstance(hidden, torch.Tensor) and hidden.requires_grad:
 
                 def start_gradient(grad: torch.Tensor) -> None:

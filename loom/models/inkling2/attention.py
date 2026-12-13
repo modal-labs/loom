@@ -1,0 +1,229 @@
+"""Inkling 2 attention projections and document-local short convolutions."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from loom.kernels.attention.cp_exchange import left_halo
+from loom.kernels.attention.gated import gated_attention
+from loom.kernels.attention.relative import relative_attention
+from loom.kernels.attention.short_conv import short_conv
+
+if TYPE_CHECKING:
+    from loom.parallelism import ContextShard
+
+    from .checkpoint import Inkling2Config
+
+
+def _convolve(
+    x: Tensor,
+    positions: Tensor,
+    taps: Tensor,
+    dynamic: Tensor | None,
+    halo: Tensor | None,
+) -> Tensor:
+    # [B,T,H,D], with one dynamic coefficient per head and delay.
+    size = taps.size(0)
+    heads = 1 if dynamic is None else dynamic.size(-2)
+    source = x.float().unflatten(-1, (heads, -1))
+    if halo is None:
+        padded = F.pad(source, (0, 0, 0, 0, size - 1, 0))
+    else:
+        padded = torch.cat((halo.float().unflatten(-1, (heads, -1)), source), dim=1)
+    result = source
+    for delay in range(size):
+        left = size - 1 - delay
+        values = padded[:, left : left + x.size(1)]
+        scale = taps[delay].float().view(heads, -1)
+        if dynamic is not None:
+            scale = scale + dynamic[..., delay, None].float()
+        valid = (positions >= delay)[..., None, None]
+        result = result + torch.where(valid, values * scale, 0.0)
+    variance = size + 1 if dynamic is None else 2 * size + 1
+    return (result.flatten(-2) / math.sqrt(variance)).to(x.dtype)
+
+
+class ShortConv(nn.Module):
+    def __init__(self, width: int, kernel_size: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(width, 1, kernel_size))
+        nn.init.normal_(self.weight)
+
+    def forward(
+        self, x: Tensor, positions: Tensor, context_parallel: ContextShard | None = None
+    ) -> Tensor:
+        if x.is_cuda and not self.weight.requires_grad and x.size(-1) % 128 == 0:
+            return short_conv(x, positions, self.weight, None, context_parallel)
+        # Native depthwise Conv1d stores the oldest tap first.
+        taps = self.weight[:, 0].T.flip(0)
+        halo = left_halo(x, taps.size(0) - 1, context_parallel)
+        return _convolve(x, positions, taps, None, halo)
+
+
+class _DynamicConv(nn.Module):
+    def __init__(self, width: int, heads: int, dim: int, size: int) -> None:
+        super().__init__()
+        self.static_w = nn.Parameter(torch.empty(size, heads * dim))
+        self.weight_proj = nn.Parameter(torch.empty(heads * size, width))
+        nn.init.normal_(self.static_w)
+        nn.init.normal_(self.weight_proj, std=width**-0.5)
+
+    def forward(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        source: Tensor,
+        context_parallel: ContextShard | None = None,
+    ) -> Tensor:
+        # Native dynamic convolutions store delay zero first in both tensors.
+        weights = F.linear(source, self.weight_proj)
+        dynamic = weights.unflatten(-1, (-1, self.static_w.size(0)))
+        if (
+            x.is_cuda
+            and not self.static_w.requires_grad
+            and x.size(-1) == 128 * dynamic.size(2)
+        ):
+            return short_conv(x, positions, self.static_w, dynamic, context_parallel)
+        halo = left_halo(x, self.static_w.size(0) - 1, context_parallel)
+        return _convolve(x, positions, self.static_w, dynamic, halo)
+
+
+def _clip(x: Tensor, limit: float, gain: Tensor | None = None) -> Tensor:
+    values = x.float() if gain is None else x.float() * gain.float()
+    length = torch.linalg.vector_norm(values, dim=-1, keepdim=True)
+    return (values * (limit / (length + 1e-6)).clamp_max(1)).to(x.dtype)
+
+
+class _ClipScale(nn.Module):
+    def __init__(self, heads: int, dim: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(heads, dim))
+
+
+def _normalize_projections(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    relative: Tensor,
+    query_scale: Tensor,
+    relative_scale: Tensor,
+    positions: Tensor | None,
+    config: Inkling2Config,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    kv_shape = (config.num_key_value_heads, config.head_dim)
+    limit = config.qk_l2_clip_threshold
+    key = _clip(key.unflatten(-1, kv_shape), limit)
+    value = F.rms_norm(
+        value.unflatten(-1, kv_shape).float(),
+        (config.head_dim,),
+        eps=config.rms_norm_eps,
+    ).to(value.dtype)
+    query = _clip(query.unflatten(-1, query_scale.shape), limit, query_scale)
+    relative = _clip(
+        relative.unflatten(-1, relative_scale.shape),
+        config.rel_l2_clip_threshold,
+        relative_scale,
+    )
+    if positions is not None:
+        # Global layers round both projections to BF16 before applying tau.
+        ratio = (positions + 1).float() / config.log_scaling_n_floor
+        tau = (1 + config.log_scaling_alpha * ratio.clamp_min(1).log())[..., None, None]
+        query = (query.float() * tau).to(query.dtype)
+        relative = (relative.float() * tau).to(relative.dtype)
+    return query, key, value, relative
+
+
+_compiled_normalize = torch.compile(
+    _normalize_projections,
+    fullgraph=True,
+    dynamic=True,
+    options={"emulate_precision_casts": True},
+)
+
+
+class _RelativeLogits(nn.Module):
+    def __init__(self, dim: int, extent: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.empty(dim, extent))
+        nn.init.normal_(self.proj, std=dim**-0.5)
+
+
+class Attention(nn.Module):
+    def __init__(self, config: Inkling2Config, *, local: bool) -> None:
+        super().__init__()
+        width = config.hidden_size
+        heads = config.num_attention_heads
+        kv_heads = config.num_key_value_heads
+        dim = config.head_dim
+        self.window = config.sliding_window_size if local else None
+        self.max_local_tokens: int | None = None
+        self.config = config
+        self.wq_du = nn.Linear(width, heads * dim, bias=False)
+        self.wk_dv = nn.Linear(width, kv_heads * dim, bias=False)
+        self.wv_dv = nn.Linear(width, kv_heads * dim, bias=False)
+        self.wr_du = nn.Linear(width, heads * config.d_rel, bias=False)
+        self.gate_attn = nn.Linear(width, heads * dim, bias=False)
+        self.attn_sink_proj = nn.Linear(width, heads, bias=False)
+        self.wo_ud = nn.Linear(heads * dim, width, bias=False)
+        self.q_l2_clip = _ClipScale(heads, dim)
+        self.rel_l2_clip = _ClipScale(heads, config.d_rel)
+        self.rel_logits_proj = _RelativeLogits(
+            config.d_rel, self.window or config.rel_extent
+        )
+        size = config.sconv_kernel_size
+        if local:
+            self.k_sconv = ShortConv(kv_heads * dim, size)
+            self.v_sconv = ShortConv(kv_heads * dim, size)
+        else:
+            self.k_sconv = _DynamicConv(width, kv_heads, dim, size)
+            self.v_sconv = _DynamicConv(width, kv_heads, dim, size)
+
+    def forward(
+        self,
+        q_input: Tensor,
+        k_input: Tensor,
+        v_input: Tensor,
+        positions: Tensor,
+        context_parallel: ContextShard | None = None,
+        documents: tuple[int, ...] | None = None,
+    ) -> Tensor:
+        key = self.wk_dv(k_input)
+        value = self.wv_dv(v_input)
+        if self.window is None:
+            key = self.k_sconv(key, positions, k_input, context_parallel)
+            value = self.v_sconv(value, positions, v_input, context_parallel)
+        else:
+            key = self.k_sconv(key, positions, context_parallel)
+            value = self.v_sconv(value, positions, context_parallel)
+        normalize = _compiled_normalize if key.is_cuda else _normalize_projections
+        query, key, value, relative = normalize(
+            self.wq_du(q_input),
+            key,
+            value,
+            self.wr_du(q_input),
+            self.q_l2_clip.scale,
+            self.rel_l2_clip.scale,
+            positions if self.window is None else None,
+            self.config,
+        )
+        output, lse = relative_attention(
+            query,
+            key,
+            value,
+            relative,
+            self.rel_logits_proj.proj,
+            positions,
+            window=self.window,
+            context_parallel=context_parallel,
+            max_local_tokens=self.max_local_tokens,
+            documents=documents,
+        )
+        gated = gated_attention(
+            output, lse, self.attn_sink_proj(q_input), self.gate_attn(q_input)
+        )
+        return self.wo_ud(gated)

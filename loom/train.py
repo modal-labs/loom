@@ -260,38 +260,38 @@ def prepare_training(
     device = next(model.parameters()).device
     if device.type == "cuda":
         require_training_gpu(device)
+    backend = prepare_model(model, config)
+    context_group = layout.create_context_group()
+    unavailable = None
     try:
-        backend = prepare_model(model, config)
-        context_group = layout.create_context_group()
-        unavailable = None
-        try:
-            policies = configure_fsdp_transport(
-                model,
-                layout,
-                all_gather=config.fsdp_all_gather,
-                reduce_scatter=config.fsdp_reduce_scatter,
-            )
-        except UnrepresentedDType as error:
-            if layout.fsdp > 1:
-                raise
-            # A custom provider can own formats Loom does not model.
-            policies, unavailable = None, str(error)
-        runner, optimizer = training_optimizer(
-            model, device, lr, parallelism=layout, broadcast_buffers=broadcast_buffers
+        policies = configure_fsdp_transport(
+            model,
+            layout,
+            all_gather=config.fsdp_all_gather,
+            reduce_scatter=config.fsdp_reduce_scatter,
         )
-        yield PreparedTraining(
-            runner,
-            optimizer,
-            context_group,
-            config.head_chunk_size,
-            backend,
-            policies,
-            unavailable,
-        )
-    finally:
-        close = getattr(model, "close_expert_parallel", None)
-        if layout.ep > 1 and close is not None:
-            close()
+    except UnrepresentedDType as error:
+        if layout.fsdp > 1:
+            raise
+        # A custom provider can own formats Loom does not model.
+        policies, unavailable = None, str(error)
+    runner, optimizer = training_optimizer(
+        model, device, lr, parallelism=layout, broadcast_buffers=broadcast_buffers
+    )
+    yield PreparedTraining(
+        runner,
+        optimizer,
+        context_group,
+        config.head_chunk_size,
+        backend,
+        policies,
+        unavailable,
+    )
+    # Closing peer mappings requires a barrier. On a rank-local failure, let
+    # torchrun stop the workers instead of waiting for peers in another collective.
+    close = getattr(model, "close_expert_parallel", None)
+    if layout.ep > 1 and close is not None:
+        close()
 
 
 @contextmanager

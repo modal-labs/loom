@@ -66,7 +66,7 @@ def _check_peer(
                 hidden=h,
                 experts_per_rank=e,
                 lora_rank=r,
-                compute=DType(biased),
+                compute=None if biased == "mxfp8" else DType(biased),
                 rounding_rng=seed_gen,
             ),
         )
@@ -262,9 +262,8 @@ def _check_peer(
                     assert torch.count_nonzero(value[2]) == 0
         assert seed_gen.state_dict()["block_offset"] == 0
         if biased or mixed:
-            # Both route tables are live across scratch reuse. Compare with
-            # identical Philox draws, including the gradient through the router.
-            adapters = (factors, factors)
+            # The biased cases replay one frozen and one adapted projection.
+            # Compare both with identical Philox draws, including dScores.
             plan.stochastic_rounding = True
             start = seed_gen.state_dict()
             baseline = run(True)

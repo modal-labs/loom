@@ -35,9 +35,10 @@ def test_gather_reductions_and_adjoints(tokens: int, k: int, width: int) -> None
     )
 
 
-def test_dispatch_and_combine_public_autograd() -> None:
+@pytest.mark.parametrize("k,h", [(4, 2880), (8, 2304), (8, 4608)])
+def test_dispatch_and_combine_public_autograd(k: int, h: int) -> None:
     torch.manual_seed(41)
-    t, k, h = 11, 8, 4608
+    t = 11
     x = torch.randn(t, h, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     s = torch.randn(t, k, device="cuda", requires_grad=True)
     order = torch.randperm(t * k, device="cuda")

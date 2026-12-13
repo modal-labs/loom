@@ -10,16 +10,29 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from loom.numerics import DType
+from loom.parallelism import owned_expert_range
+
+from ..base import ModelPreset
+
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
 
 
 @dataclass(frozen=True)
-class GptOssPreset:
-    checkpoint: str
-    revision: str
+class GptOssPreset(ModelPreset):
     num_hidden_layers: int
     num_local_experts: int
+
+    has_experts = True
+    supports_fused_dense = True
+    lora_expert_weights = DType.MXFP4
+
+    @property
+    def tokenizer_source(self) -> tuple[str, str]:
+        # Both sizes share the same Harmony vocabulary and chat template.
+        base = PRESETS["gpt-oss-20b"]
+        return base.checkpoint, base.revision
 
 
 PRESETS = {
@@ -36,26 +49,6 @@ PRESETS = {
         num_local_experts=128,
     ),
 }
-
-
-def owned_expert_range(
-    total: int, parallelism: Parallelism | None
-) -> tuple[int, int] | None:
-    """Select the checkpoint rows owned by this rank before loading packed weights."""
-    from torch import distributed as dist
-
-    if parallelism is None or parallelism.ep == 1:
-        return None
-    local, remainder = divmod(total, parallelism.ep)
-    if remainder:
-        raise ValueError(
-            f"{total} GPT-OSS experts cannot be evenly sharded over EP{parallelism.ep}"
-        )
-    if not dist.is_initialized():
-        return None
-    parallelism.validate_runtime(dist.get_world_size())
-    start = (dist.get_rank() % parallelism.ep) * local
-    return start, start + local
 
 
 def load_packed_snapshot(

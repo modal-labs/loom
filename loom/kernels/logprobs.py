@@ -28,6 +28,7 @@ def _logprobs_extract_tile(
     vocab: tl.constexpr,
     tiles: tl.constexpr,
     BLOCK: tl.constexpr,
+    SOFTCAP: tl.constexpr,
 ) -> None:
     tile = tl.program_id(0)
     row = tile // tiles
@@ -36,6 +37,11 @@ def _logprobs_extract_tile(
     z = tl.load(
         logits + row.to(tl.int64) * stride + col, col < vocab, other=-float("inf")
     ).to(tl.float32)
+    if SOFTCAP is not None:
+        # The head owns the logits. Reuse them for selected columns
+        # and the derivative instead of retaining a second vocabulary tensor.
+        z = tl.where(col < vocab, SOFTCAP * libdevice.tanh(z / SOFTCAP), -float("inf"))
+        tl.store(logits + row.to(tl.int64) * stride + col, z, col < vocab)
     peak = tl.max(z, 0)
     # Omit exactly one maximum, including when there are ties. Never add
     # a small tail to 1 and then try to recover it by subtraction.
@@ -91,11 +97,13 @@ def _logprobs_extract_backward(
     upstream: tl.tensor,
     grad: tl.tensor,
     stride: tl.constexpr,
+    grad_width: tl.constexpr,
     vocab: tl.constexpr,
     tiles: tl.constexpr,
     K: tl.constexpr,
     BK: tl.constexpr,
     BLOCK: tl.constexpr,
+    SOFTCAP: tl.constexpr,
 ) -> None:
     tile = tl.program_id(0)
     row = tile // tiles
@@ -116,7 +124,13 @@ def _logprobs_extract_backward(
         ids = tl.load(targets + row * K + j, j < K, other=-100)
         weights = tl.load(upstream + row * K + j, j < K, other=0.0)
         dx = -p * tl.sum(tl.where(ids == -100, 0.0, weights), 0)
-    tl.store(grad + row.to(tl.int64) * vocab + col, dx, col < vocab)
+    if SOFTCAP is not None:
+        dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
+    # The head may request an aligned GEMM adjoint. The masked load yields
+    # -inf, so explicitly clear padding after the softcap derivative.
+    if grad_width != vocab:
+        dx = tl.where(col < vocab, dx, 0.0)
+    tl.store(grad + row.to(tl.int64) * grad_width + col, dx, col < grad_width)
 
 
 @triton.jit
@@ -127,9 +141,11 @@ def _logprobs_extract_selected_gradients(
     upstream: tl.tensor,
     grad: tl.tensor,
     stride: tl.constexpr,
+    grad_width: tl.constexpr,
     vocab: tl.constexpr,
     K: tl.constexpr,
     BK: tl.constexpr,
+    SOFTCAP: tl.constexpr,
 ) -> None:
     # Fix only the K selected columns. One writer per distinct ID gives a
     # deterministic sum for repeated targets without atomics or a [T,K,D] mask.
@@ -151,7 +167,10 @@ def _logprobs_extract_selected_gradients(
         peak = tl.load(stats + 3 * row)
         p = tl.exp(z - peak) * tl.load(stats + 3 * row + 1)
         complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
-        tl.store(grad + row.to(tl.int64) * vocab + label, own * complement - other * p)
+        dx = own * complement - other * p
+        if SOFTCAP is not None:
+            dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
+        tl.store(grad + row.to(tl.int64) * grad_width + label, dx)
 
 
 # Only the grid grows with T. Keep each row's reduction order independent
@@ -160,7 +179,9 @@ _FORWARD_BLOCK = 4096
 _BACKWARD_BLOCK = 2048
 
 
-def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
+def _logprobs(
+    logits: Tensor, labels: Tensor, out: Tensor, *, softcap: float | None = None
+) -> Tensor:
     rows, vocab = logits.shape
     k = labels.size(1)
     if not rows:
@@ -176,6 +197,7 @@ def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
         vocab,
         tiles,
         _FORWARD_BLOCK,
+        softcap,
         num_warps=2,
     )
     _logprobs_extract[(rows,)](
@@ -197,13 +219,19 @@ def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
 
 
 def _adjoint(
-    logits: Tensor, labels: Tensor, stats: Tensor, upstream: Tensor | None, grad: Tensor
+    logits: Tensor,
+    labels: Tensor,
+    stats: Tensor,
+    upstream: Tensor | None,
+    grad: Tensor,
+    *,
+    softcap: float | None = None,
 ) -> None:
     rows, vocab = logits.shape
     k = labels.size(1)
     if not rows:
         return
-    tiles = triton.cdiv(vocab, _BACKWARD_BLOCK)
+    tiles = triton.cdiv(grad.size(1), _BACKWARD_BLOCK)
     _logprobs_extract_backward[(rows * tiles,)](
         logits,
         labels,
@@ -211,11 +239,13 @@ def _adjoint(
         upstream,
         grad,
         logits.stride(0),
+        grad.size(1),
         vocab,
         tiles,
         k,
         next_power_of_2(k),
         _BACKWARD_BLOCK,
+        softcap,
     )
     if k > 1:
         _logprobs_extract_selected_gradients[(rows * k,)](
@@ -225,9 +255,11 @@ def _adjoint(
             upstream,
             grad,
             logits.stride(0),
+            grad.size(1),
             vocab,
             k,
             next_power_of_2(k),
+            softcap,
             num_warps=1,
         )
 

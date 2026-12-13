@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from itertools import repeat
 from typing import Any
@@ -19,10 +20,37 @@ from .adapter_routing import (
 from .linear import LoRALinear
 
 
+def validate_head(width: int, vocab_size: int | None, softcap: float | None) -> int:
+    vocab = width if vocab_size is None else vocab_size
+    if not 1 <= vocab <= width:
+        raise ValueError(f"vocab_size must be between 1 and {width}")
+    if softcap is not None and not (math.isfinite(softcap) and softcap > 0):
+        raise ValueError("softcap must be finite and positive")
+    return vocab
+
+
+def finalize_logits(
+    logits: Tensor, vocab_size: int | None, softcap: float | None
+) -> Tensor:
+    """Exclude padding before scoring, including for heads without out_features."""
+    vocab = validate_head(logits.size(-1), vocab_size, softcap)
+    if vocab != logits.size(-1):
+        logits = logits[..., :vocab]
+    if softcap is not None:
+        logits = softcap * torch.tanh(logits.float() / softcap)
+    return logits
+
+
 class CombinedHead:
     """Share one packed [W, B] across consecutive chunks of the same adapter."""
 
-    def __init__(self, head: torch.nn.Module, states: Tensor) -> None:
+    def __init__(
+        self,
+        head: torch.nn.Module,
+        states: Tensor,
+        vocab_size: int,
+        softcap: float | None,
+    ) -> None:
         if (
             not isinstance(head, LoRALinear)
             or head.bias is not None
@@ -41,6 +69,8 @@ class CombinedHead:
                 "combined head requires a bias-free frozen CUDA BF16 LoRA projection with BF16 operands"
             )
         self.head = head
+        self.vocab_size = vocab_size
+        self.softcap = softcap
         self.slot: int | None = None
         self.packed: Tensor
 
@@ -49,18 +79,30 @@ class CombinedHead:
 
         factors = self.head.adapter_for_slot(slot)
         a, b = factors.active_weights()
+        b = b[: self.vocab_size]
         if slot != self.slot:
             # This cache belongs to one invocation of chunked_target_logprobs.
             # Do not retain a copy on the module across optimizer steps.
-            weight = self.head.weight
-            self.packed = (
-                torch.cat((weight, b.detach().bfloat16()), dim=1)
-                if b.size(1)
-                else weight
-            )
+            weight = self.head.weight[: self.vocab_size]
+            self.packed = weight
+            if b.size(1):
+                # Align the BF16 logit adjoint to 16 bytes for cuBLAS. Pad
+                # the shared pack once, ignoring arbitrary checkpoint tail rows.
+                padding = -self.vocab_size % 8
+                parts = weight, b.detach().bfloat16()
+                if padding:
+                    self.packed = weight.new_empty(
+                        (self.vocab_size + padding, weight.size(1) + b.size(1))
+                    )
+                    torch.cat(parts, dim=1, out=self.packed[: self.vocab_size])
+                    self.packed[self.vocab_size :].zero_()
+                else:
+                    self.packed = torch.cat(parts, dim=1)
             self.slot = slot
         z = rows @ a.bfloat16().T if a.size(0) else rows[:, :0]
-        return CombinedLogprobs.apply(rows, z, self.packed, b, labels.contiguous())
+        return CombinedLogprobs.apply(
+            rows, z, self.packed, b, labels.contiguous(), self.softcap
+        )
 
 
 class _ChunkedSFTLoss(torch.autograd.Function):
@@ -133,6 +175,8 @@ def chunked_target_logprobs(
     target_ids: Tensor | None = None,
     loss_scale: float | None = None,
     target_mask: Tensor | None = None,
+    vocab_size: int | None = None,
+    softcap: float | None = None,
 ) -> Tensor:
     """Project one vocabulary chunk at a time.
 
@@ -159,7 +203,13 @@ def chunked_target_logprobs(
         from ..kernels.head import frozen_target_logprobs
 
         return frozen_target_logprobs(
-            hidden, lm_head, input_ids, head_chunk_size, target_ids=target_ids
+            hidden,
+            lm_head,
+            input_ids,
+            head_chunk_size,
+            target_ids=target_ids,
+            vocab_size=vocab_size,
+            softcap=softcap,
         )
 
     targets = input_ids[:, 1:] if target_ids is None else target_ids
@@ -168,6 +218,9 @@ def chunked_target_logprobs(
             raise ValueError("target_mask requires an SFT loss scale")
         targets = targets.masked_fill(~target_mask, -100)
     if backend in ("quack", "combined"):
+        vocab_size = validate_head(
+            getattr(lm_head, "out_features"), vocab_size, softcap
+        )
         if (
             targets.dtype not in (torch.int32, torch.int64)
             or targets.device != hidden.device
@@ -175,7 +228,6 @@ def chunked_target_logprobs(
             raise ValueError(
                 "head targets must be int32 or int64 on the hidden-state device"
             )
-        vocab_size = getattr(lm_head, "out_features")
         torch._assert_async(
             ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
             "invalid target for the LM head",
@@ -195,7 +247,7 @@ def chunked_target_logprobs(
     ) -> Tensor:
         # Autograd replays this function after the model forward's context has exited.
         with use_adapter_routing(route):
-            logits = lm_head(rows)
+            logits = finalize_logits(lm_head(rows), vocab_size, softcap)
             if labels.ndim == 2:
                 if logits.is_cuda:
                     from ..kernels.logprobs import logprobs_extract
@@ -215,8 +267,9 @@ def chunked_target_logprobs(
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
     if backend == "combined":
+        assert vocab_size is not None
         widths: int | tuple[int, ...] = head_chunk_size
-        project = CombinedHead(lm_head, states)
+        project = CombinedHead(lm_head, states, vocab_size, softcap)
         # Split on adapter boundaries too, so each VJP needs only one packed weight.
         routes: Iterator[int] = repeat(0)
         if routing is not None:

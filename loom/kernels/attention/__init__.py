@@ -7,4 +7,5 @@ class AttentionBackend(StrEnum):
     AUTO = "auto"
     EAGER = "eager"
     FLEX = "flex"
+    RELATIVE = "relative"
     FA4 = "fa4"

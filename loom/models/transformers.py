@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel
 
     from loom.engine import PackedDocuments
+    from loom.layers.linear import LoRALinear
     from loom.parallelism import ContextShard
 
 
@@ -85,6 +86,7 @@ def random_hf_model(
 class TransformersDecoder(Model):
     """HF text decoders with causal attention and canonical model/lm_head keys."""
 
+    lm_head: nn.Linear | LoRALinear
     supports_context_parallel = True
     supports_zigzag_cp = True
     cp_attention_strategy = "all-gather"

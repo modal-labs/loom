@@ -23,7 +23,7 @@ from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import StepRunner
 
-from . import checkpoint
+from . import checkpoint, inkling2
 from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
@@ -54,6 +54,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             or indep_dp_store_addr
         ):
             raise ValueError("Independent DP recovery is unsupported by Loom")
+        inkling2.register_configs()
         self._init_common(args, role, with_ref)
         experts = initialize_parallelism(parallelism(args.backend))
         if args.debug_rollout_only:
@@ -66,6 +67,10 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             args.start_rollout_id = 0
         self.prof = TrainProfiler(args)
         self.load_hf_assets()
+        if self.hf_config.model_type in inkling2.PRESET_BY_TYPE:
+            # The Small tokenizer lacks aliases for these existing vocabulary entries.
+            self.tokenizer.pad_token = "<|endoftext|>"
+            self.tokenizer.eos_token = "<|content_model_end_sampling|>"
         if not args.lora_rank and getattr(self.hf_config, "quantization_config", None):
             raise ValueError("Quantized rollout weights require --lora-rank")
         device = torch.device("cuda", torch.cuda.current_device())

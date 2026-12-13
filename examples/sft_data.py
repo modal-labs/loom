@@ -13,7 +13,6 @@ import numpy as np
 import torch
 
 from loom.engine import Microbatch
-from loom.models import GPT_OSS_PRESETS
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches, pack_file_rows
 
@@ -99,6 +98,40 @@ def _qwen_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
     return encode
 
 
+def _inkling_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+    # Generation starts at the model role itself. Mini's template marks this
+    # entire span. Small emits the same tokens without the generation tags.
+    markers = ("<|message_model|>", "<|content_model_end_sampling|>")
+    start, end = (tokenizer.convert_tokens_to_ids(marker) for marker in markers)
+    if not isinstance(start, int) or not isinstance(end, int):
+        raise ValueError("expected Inkling 2 assistant markers to be single tokens")
+
+    def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
+        if any(marker in m["content"] for m in messages for marker in markers):
+            return [], []
+        ids = encode_chat(tokenizer, messages)
+        mask = [False] * len(ids)
+        for i, token in enumerate(ids):
+            if token == start:
+                stop = ids.index(end, i + 1) + 1
+                mask[i:stop] = [True] * (stop - i)
+        return ids, mask
+
+    return encode
+
+
+def _chat_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+    # Harmony includes its message delimiters in the added vocabulary only.
+    markers = tokenizer.get_added_vocab().keys()
+    if {"<|channel|>", "<|return|>"} <= markers:
+        return _harmony_encoder(tokenizer)
+    if {"<|message_model|>", "<|content_model_end_sampling|>"} <= markers:
+        return _inkling_encoder(tokenizer)
+    if {"<|im_start|>", "<|im_end|>"} <= markers:
+        return _qwen_encoder(tokenizer)
+    raise ValueError("Unsupported chat format for assistant-only SFT")
+
+
 def sharegpt_batches(
     *,
     model: str,
@@ -117,10 +150,7 @@ def sharegpt_batches(
         raise ValueError("rank outside the training mesh")
     data_rank = rank // parallelism.cp
     tokenizer = load_tokenizer(model)
-    if model in GPT_OSS_PRESETS:
-        encode = _harmony_encoder(tokenizer)
-    else:
-        encode = _qwen_encoder(tokenizer)
+    encode = _chat_encoder(tokenizer)
     if data is None:
         from huggingface_hub import hf_hub_download
 

@@ -11,32 +11,38 @@ from torch import nn
 from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
 from loom.layers.lora_config import LoRAConfig
-from loom.models import PRESETS, QWEN3_PRESETS
+from loom.models import PRESETS
 from loom.models.gpt_oss import GptOss, build_gpt_oss
-from loom.models.gpt_oss.checkpoint import (
-    load_packed_snapshot,
-    owned_expert_range,
-)
+from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
+from loom.models.inkling2 import Inkling2, build_inkling2
+from loom.models.inkling2.checkpoint import Inkling2Preset
 from loom.models.qwen3 import Qwen3, load_pretrained
+from loom.models.qwen3.checkpoint import Qwen3Preset
 from loom.numerics import DType
-from loom.parallelism import ExpertParallel, Parallelism
+from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
     ActivationCheckpointing,
-    AttentionBackend,
     TrainingConfig,
     prepare_model,
 )
 
+from . import inkling2
 from .parallel import parallelism
+
+type Policy = GptOss | Qwen3 | Inkling2
 
 
 def _load(
     checkpoint: str | Path, device: torch.device, *, layout: Parallelism
-) -> GptOss | Qwen3:
+) -> Policy:
     official = {preset.checkpoint: name for name, preset in PRESETS.items()}
     if name := official.get(str(checkpoint)):
-        if name in QWEN3_PRESETS:
+        if isinstance(PRESETS[name], Inkling2Preset):
+            return build_inkling2(
+                name, device, torch.bfloat16, "pretrained", parallelism=layout
+            )
+        if isinstance(PRESETS[name], Qwen3Preset):
             if layout.ep != 1:
                 raise ValueError("Dense Qwen3 requires EP1")
             return load_pretrained(
@@ -57,7 +63,17 @@ def _load(
 
     from transformers import AutoConfig, GptOssForCausalLM
 
+    inkling2.register_configs()
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
+    if name := inkling2.PRESET_BY_TYPE.get(config.model_type):
+        return build_inkling2(
+            name,
+            device,
+            torch.bfloat16,
+            "pretrained",
+            parallelism=layout,
+            directory=Path(checkpoint),
+        )
     if config.model_type == "qwen3":
         if layout.ep != 1:
             raise ValueError("Dense Qwen3 requires EP1")
@@ -94,11 +110,21 @@ def _load(
     return model
 
 
-def _lora(args: Any, model: GptOss | Qwen3) -> LoRAConfig:
+def _lora(args: Any, model: Policy) -> LoRAConfig:
     if args.lora_alpha != args.lora_rank:
         raise ValueError("Loom requires --lora-alpha equal to --lora-rank")
     if args.lora_type != "canonical_lora" or args.lora_dropout:
         raise ValueError("Loom requires canonical_lora with zero dropout")
+
+    if isinstance(model, Inkling2):
+        targets: set[str] = set(args.hf_lora_targets or ())
+        inkling2.validate_targets(targets)
+        return LoRAConfig(
+            rank=args.lora_rank,
+            train_attn=targets.issuperset(inkling2.ATTENTION),
+            train_mlp=False,
+            train_unembed=inkling2.UNEMBED in targets,
+        )
 
     # Miles expands groups into HF paths, but accepts explicit leaves as well.
     # Layer-specific selectors would change the set of trainable weights.
@@ -150,7 +176,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
             raise ValueError(f"Unknown LoRA A initialization {method}")
 
 
-def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOss | Qwen3:
+def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
     """Load checkpoint tensors and apply the requested trainable targets."""
     if args.lora_adapter_path or args.multi_lora:
         raise ValueError("Loom supports one new LoRA adapter or a training checkpoint")
@@ -161,9 +187,12 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOss 
     )
     adapter = _lora(args, model) if args.lora_rank and not reference else None
     quantized = (
-        model.fp8
-        if isinstance(model, Qwen3)
-        else isinstance(model.expert_banks()[0], PackedExperts)
+        isinstance(model, Inkling2)
+        or (isinstance(model, Qwen3) and model.fp8)
+        or (
+            isinstance(model, GptOss)
+            and isinstance(model.expert_banks()[0], PackedExperts)
+        )
     )
     if quantized and not (reference or adapter):
         raise ValueError("Quantized training requires --lora-rank")
@@ -181,7 +210,7 @@ def build_model(
     *,
     reference: bool = False,
     expert_parallel: ExpertParallel | None = None,
-) -> GptOss | Qwen3:
+) -> Policy:
     """Build the policy and frozen reference with matching native kernels."""
     family = require_training_gpu(device)
     layout = parallelism(args.backend)
@@ -194,7 +223,7 @@ def build_model(
         and not (args.lora_rank or reference)
     ):
         raise ValueError("Full expert training requires Blackwell. Use LoRA on Hopper.")
-    if model.backbone.config.attention_dropout:
+    if not isinstance(model, Inkling2) and model.backbone.config.attention_dropout:
         raise ValueError("Loom FA4 requires zero attention dropout")
     packed = isinstance(model, GptOss) and isinstance(
         model.expert_banks()[0], PackedExperts
@@ -210,12 +239,12 @@ def build_model(
         model,
         TrainingConfig(
             parallelism=layout,
-            attention=AttentionBackend.FA4,
             expert_compute=DType.MXFP4
             if packed and family == "blackwell"
             else DType.BF16,
             activation_checkpointing=checkpointing,
             fuse_dense=bool(args.lora_rank)
+            and not isinstance(model, Inkling2)
             and (not reference or isinstance(model, GptOss)),
         ),
         expert_parallel=expert_parallel,
@@ -224,7 +253,7 @@ def build_model(
 
 
 def policy_tflops(
-    model: GptOss | Qwen3,
+    model: Policy,
     world_size: int,
     seq_lens: list[int],
     *,
