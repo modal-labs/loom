@@ -24,13 +24,14 @@ from .mlp import MLP, mlp_flops
 
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
-    type Config = Qwen3_5TextConfig | Qwen3_5MoeTextConfig
+    type Config = Qwen3_5TextConfig | Qwen3_5MoeTextConfig | Qwen4ExpTextConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +168,10 @@ class Qwen3_5(Model):
     @property
     def backbone(self) -> Decoder:
         return cast(Decoder, self.model.language_model)
+
+    def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
+        """Map each split parameter to its checkpoint keys and destination views."""
+        return {}
 
     def decoder_layers(self) -> Sequence[nn.Module]:
         return list(self.backbone.layers)

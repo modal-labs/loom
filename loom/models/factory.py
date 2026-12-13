@@ -21,6 +21,7 @@ from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
+from .qwen4.checkpoint import PRESETS as _qwen4
 
 if TYPE_CHECKING:
     from .gpt_oss import GptOss
@@ -28,12 +29,14 @@ if TYPE_CHECKING:
     from .qwen3 import Qwen3
     from .qwen3_5.model import Qwen3_5
     from .qwen3_5.sparse import Qwen3_5Moe
+    from .qwen4.model import Qwen4Moe
 
 PRESETS: dict[str, ModelPreset] = {
     **_gpt_oss,
     **_qwen3,
     **_inkling2,
     **_qwen3_5,
+    **_qwen4,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -115,6 +118,11 @@ def build_model(
     ],
     **kwargs: Unpack[_ModelOptions],
 ) -> Qwen3_5Moe: ...
+@overload
+def build_model(
+    name: Literal["qwen4-35b-a3b"],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen4Moe: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
@@ -216,7 +224,7 @@ def build_model(
         if any(c.train_mlp for c in configs):
             raise ValueError("Inkling 2 LoRA supports attention and unembed only")
         model = build_inkling2(name, device, dtype, weights, parallelism=parallelism)
-    elif hybrid := _qwen3_5.get(name):
+    elif hybrid := _qwen3_5.get(name) or _qwen4.get(name):
         from .qwen3_5.loader import build_hybrid
 
         if not lora_rank and device.type != "meta":

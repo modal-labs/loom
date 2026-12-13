@@ -16,6 +16,7 @@ from .moe import SparseMoE, SparseMoESupport
 
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     from loom.layers.lora_config import LoRAConfig
     from loom.train import TrainingConfig
@@ -40,7 +41,7 @@ class Qwen3_5Moe(SparseMoESupport, Qwen3_5):
         self.configure_moe(config)
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
-        c = cast("Qwen3_5MoeTextConfig", self.backbone.config)
+        c = cast("Qwen3_5MoeTextConfig|Qwen4ExpTextConfig", self.backbone.config)
         routed = gated_moe_flops(
             batch,
             width=c.hidden_size,

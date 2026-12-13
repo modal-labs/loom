@@ -8,6 +8,7 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 |
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 
 ## Qwen3
@@ -31,6 +32,8 @@ CP splits the microbatch into contiguous ranges and keeps each document's convol
 
 On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
 
+Qwen4 adds parallel residual streams, a split n-gram embedding table and indexed attention. Short contexts use masked FA4. Long contexts gather the selected key groups directly. The table lists checkpoint limits. GPU memory and parallelism determine the practical training limit.
+
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --context-length 8192 --microbatch-tokens 32768 --steps 2
@@ -38,6 +41,10 @@ LOOM_GPU=B300 uv run modal run -m modal_train::main \
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
     --context-length 8192 --microbatch-tokens 65536 --steps 2
+
+LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
+    --model qwen4-35b-a3b --cp 4 --ep 4 \
+    --context-length 8192 --microbatch-tokens 131072 --steps 2
 ```
 
 ## Inkling 2

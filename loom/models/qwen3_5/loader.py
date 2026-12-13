@@ -31,7 +31,11 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
     tied = model.backbone.config.tie_word_embeddings
     if tied:
         del tensors["lm_head.weight"]
-    for key in tensors:
+    pieces = model.checkpoint_parts(device)
+    for key in pieces:
+        tensors.pop(key)
+    shards = {name: part for parts in pieces.values() for name, part in parts.items()}
+    for key in (*tensors, *shards):
         if key not in index:
             raise ValueError(f"Missing Qwen text checkpoint tensor {key}")
         shard = index[key]
@@ -42,12 +46,12 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
         with safe_open(directory / shard, framework="pt", device="cpu") as reader:
             for key in keys:
                 prefix, name = key.rsplit(".", 1)
-                owner = model.get_submodule(prefix)
+                owner = model.get_submodule(prefix) if key in tensors else None
                 if isinstance(owner, Experts):
                     owner.load_projection(name, reader.get_slice(key), device=device)
                     continue
                 tensor = reader.get_tensor(key)
-                expected = tensors[key]
+                expected = tensors[key] if key in tensors else shards[key]
                 if (
                     tensor.shape != expected.shape
                     or tensor.is_floating_point() != expected.is_floating_point()
@@ -55,6 +59,9 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
                     raise ValueError(
                         f"Invalid Qwen tensor {key}: {tensor.shape}, {tensor.dtype}"
                     )
+                if owner is None:
+                    expected.copy_(tensor)
+                    continue
                 # Preserve FP32 decay and normalization vectors where supplied.
                 dtype = tensor.dtype if tensor.ndim == 1 else expected.dtype
                 value = tensor.to(device=device, dtype=dtype)
