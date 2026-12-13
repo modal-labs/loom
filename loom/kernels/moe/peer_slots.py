@@ -184,7 +184,7 @@ class PeerSlots:
             self._check_group(err)
             send = torch.tensor(list(raw), device=self.device, dtype=torch.uint8)
             recv = send.new_empty(world * send.numel())
-            dist.all_gather_into_tensor(recv, send, group=group)
+            dist.all_gather_single(recv, send, group=group)
             try:
                 self.address = int(
                     _checked(

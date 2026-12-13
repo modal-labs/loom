@@ -170,6 +170,7 @@ class Parallelism:
         replica_group, _ = dist.new_subgroups_by_enumeration(
             copies, group_desc="loom_expert_replicas"
         )
+        assert isinstance(replica_group, dist.ProcessGroup)
         return ExpertParallel(group, replica_group)
 
     def configure_experts(

@@ -32,6 +32,9 @@ def test_requantized_nvfp4_adjoint_matches_cached_bytes(n: int, k: int) -> None:
     assert actual.qdata.stride() == cached.qdata.stride()
     assert torch.equal(actual.qdata.view(torch.uint8), cached.qdata.view(torch.uint8))
     assert torch.equal(actual.scale.view(torch.uint8), cached.scale.view(torch.uint8))
+    # Both nibbles must preserve E2M1 negative zero through the E4M3 conversion.
+    codes = torch.stack((values & 15, values >> 4), dim=-1).flatten(-2)
+    assert (actual.qdata.view(torch.uint8)[codes == 8] == 0x80).all()
 
 
 def test_weight_stochastic_rounding_replay_and_probability() -> None:
@@ -131,9 +134,6 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
     e = 3
     g = torch.Generator(device="cuda").manual_seed(8991)
     codes = torch.randint(16, (e, n, k), device="cuda", dtype=torch.uint8, generator=g)
-    # The software BF16 decoder canonicalizes the negative-zero nibble. All other
-    # values here decode exactly to BF16, making the independent CuTe cast an oracle.
-    codes[codes == 8] = 0
     # Every quartet contains a 6, so reordering quartets preserves each MX scale.
     codes[:, ::4] = 7
     values = codes[..., ::2] | (codes[..., 1::2] << 4)

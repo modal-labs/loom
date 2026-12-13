@@ -119,7 +119,7 @@ class BlockScaledTensor(Tensor):
     def __repr__(self, *, tensor_contents: str | None = None) -> str:
         return f"BlockScaledTensor({tuple(self.shape)}, format={self.format}, device={self.device})"
 
-    # PyTorch 2.12 accepts requires_grad= at runtime, but its stub names it mode.
+    # PyTorch accepts requires_grad= at runtime, but its stub names it mode.
     def requires_grad_(self, requires_grad: bool = True) -> Self:  # ty: ignore[lost-keyword-for-regular-parameter]
         if requires_grad:
             raise ValueError("packed weights require requires_grad=False")
@@ -361,7 +361,7 @@ def prepare_block_scaled_ddp(module: nn.Module) -> None:
 def prepare_block_scaled_fsdp(module: nn.Module) -> None:
     """Call once after fully_shard for expert banks using Shard(1).
 
-    PyTorch 2.12's nonzero-dimension copy-out reshapes every gathered component
+    FSDP's nonzero-dimension copy-out reshapes every gathered component
     to the *logical* weight size. Request rank-major copy-out for these frozen
     parameters only. Their DTensor placements remain Shard(1) and the tensor's
     post-gather hook restores row order using each physical component's shape.

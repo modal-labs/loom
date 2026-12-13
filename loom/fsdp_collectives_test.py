@@ -62,7 +62,7 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     assert policies["weight"].gradient_reduce_scatter == DType.FP32
     layout.configure_fsdp(model)
     with patch.object(
-        dist, "reduce_scatter_tensor", wraps=dist.reduce_scatter_tensor
+        dist, "reduce_scatter_single", wraps=dist.reduce_scatter_single
     ) as reduce:
         model(torch.ones(1, 3, device=device, dtype=torch.bfloat16)).sum().backward()
     assert reduce.call_count == 1

@@ -42,7 +42,10 @@ def _gate_terms(
         gate = 4.0 * gate_tanh * sigmoid
         up = 25.0 * up_tanh
         if BACKWARD:
-            dg = (1.0 - gate_tanh * gate_tanh) * sigmoid + gate * (1.0 - sigmoid)
+            # Fix which product contracts so standalone and fused replay
+            # agree even when the result lies on a BF16 rounding boundary.
+            slope = tl.fma(-gate_tanh, gate_tanh, 1.0)
+            dg = tl.fma(slope, sigmoid, gate * (1.0 - sigmoid))
             du = 1.0 - up_tanh * up_tanh
     elif ACTIVATION == "clipped_swiglu":
         clipped = tl.minimum(g, 7.0)
@@ -50,9 +53,9 @@ def _gate_terms(
         gate = clipped * sigmoid
         up = tl.maximum(-7.0, tl.minimum(7.0, u)) + 1.0
         if BACKWARD:
-            # torch.clamp includes each endpoint in its straight-through interval.
-            dg = tl.where(g <= 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
-            du = tl.where(tl.abs(u) <= 7.0, 1.0, 0.0)
+            # Scalar torch.clamp has zero gradient at the limits.
+            dg = tl.where(g < 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
+            du = tl.where(tl.abs(u) < 7.0, 1.0, 0.0)
     else:
         sigmoid = tl.sigmoid(g)
         gate = g * sigmoid

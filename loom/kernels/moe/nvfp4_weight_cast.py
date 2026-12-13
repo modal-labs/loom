@@ -219,10 +219,6 @@ def _requantize_nvfp4_adjoint(
         other=0 if K % BK else None,
     )
     packed_pairs = gl.convert_layout(packed_pairs.permute(1, 0), output_layout)
-    if rounding is None:
-        # The cached BF16 decoder canonicalizes the E2M1 negative-zero nibble.
-        packed_pairs &= gl.where((packed_pairs & 7) == 0, 0xF7, 0xFF).to(gl.uint8)
-        packed_pairs &= gl.where((packed_pairs & 0x70) == 0, 0x7F, 0xFF).to(gl.uint8)
     # Load scales once for two expanded weight rows.
     pair_rows = group_k * (BK // 2) + gl.arange(
         0, BK // 2, layout=gl.constexpr(SliceLayout(1, output_layout))

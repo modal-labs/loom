@@ -7,7 +7,6 @@ reads the saved, interleaved W13 preactivation in that same launch.
 
 from functools import lru_cache
 
-import cutlass.cute as cute
 from cutlass import BFloat16, Float32
 from cutlass.cute import TensorSSA
 from quack.activation import dswiglu, dswiglu_oai, sigmoid, swiglu, swiglu_oai, tanh
@@ -46,17 +45,9 @@ def _clipped_swiglu(gate: Lane, up: Lane) -> Lane:
     return swiglu_oai(gate, up, alpha=1.702, limit=7.0)
 
 
-@cute.jit
-def _clipped_swiglu_adjoint(gate: Float32, up: Float32, grad: Float32) -> Pair:
-    # Match Loom's torch.clamp derivative, including both endpoints.
-    g = Float32(7.0) if gate > 7.0 else gate
-    u = Float32(7.0) if up > 7.0 else up
-    u = Float32(-7.0) if u < -7.0 else u
-    dgate, dup, _ = dswiglu_oai(g, u, grad, alpha=1.702)
-    return pack(
-        dgate if gate <= 7.0 else Float32(0.0),
-        dup if abs(up) <= 7.0 else Float32(0.0),
-    )
+def _clipped_swiglu_adjoint(gate: Lane, up: Lane, grad: Lane) -> Pair:
+    dgate, dup, _ = dswiglu_oai(gate, up, grad, alpha=1.702, limit=7.0)
+    return pack(dgate, dup)
 
 
 @lru_cache(maxsize=3)

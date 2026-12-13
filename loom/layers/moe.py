@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable
@@ -26,8 +25,8 @@ if TYPE_CHECKING:
 
 def _exchange(
     rows: Tensor,
-    send: Sequence[int],
-    receive: Sequence[int],
+    send: list[int],
+    receive: list[int],
     group: dist.ProcessGroup,
     fp8: bool,
 ) -> Tensor:
@@ -43,8 +42,8 @@ def _exchange(
 
 
 class _ExchangeContext(FunctionCtx):
-    send: Sequence[int]
-    receive: Sequence[int]
+    send: list[int]
+    receive: list[int]
     group: dist.ProcessGroup
     fp8: bool
 
@@ -54,8 +53,8 @@ class _Exchange(Function):
     def forward(
         ctx: _ExchangeContext,
         rows: Tensor,
-        send: Sequence[int],
-        receive: Sequence[int],
+        send: list[int],
+        receive: list[int],
         group: dist.ProcessGroup,
         fp8: bool,
     ) -> Tensor:

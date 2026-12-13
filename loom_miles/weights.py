@@ -35,7 +35,7 @@ class LoomWeightIterator(HfWeightIteratorBase):
                 value = local.new_empty(
                     (ep.group.size() * local.size(0), *local.shape[1:])
                 )
-                dist.all_gather_into_tensor(value, local, group=ep.group)
+                dist.all_gather_single(value, local, group=ep.group)
             elif materialize and not isinstance(parameter, DTensor):
                 value = value.to(torch.bfloat16, copy=True)
             if materialize:

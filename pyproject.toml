@@ -8,7 +8,7 @@ version = "0.0.1"
 description = "A PyTorch training engine for distributed mixture-of-experts models and multi-LoRA fine-tuning."
 requires-python = ">=3.13"
 dependencies = [
-    "torch==2.12.1",
+    "torch==2.15.0",
     "triton; sys_platform == 'linux'",
     "transformers>=5.19,<6",
     "accelerate==1.12.0",
@@ -17,7 +17,7 @@ dependencies = [
     "modal>=1.7,<2",
     "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz ; sys_platform == 'linux'",
     "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux'",
-    "nvidia-cudnn-frontend==1.35.0; sys_platform == 'linux'",
+    "nvidia-cudnn-frontend==1.35.1; sys_platform == 'linux'",
     "flash-attn-4[cu13]==4.0.0b43; sys_platform == 'linux'",
 ]
 

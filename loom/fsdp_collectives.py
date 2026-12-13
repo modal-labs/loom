@@ -110,7 +110,7 @@ class _AllGather(DefaultAllGather):
         send = self.wire.pack(input_tensor, 1)
         received = send.new_empty((group.size(), send.size(1)))
         # FSDP records its completion event on this stream after unpacking.
-        dist.all_gather_into_tensor(received.flatten(), send.flatten(), group=group)
+        dist.all_gather_single(received.flatten(), send.flatten(), group=group)
         self.wire.unpack(received, output_tensor, reduce=False)
 
 
@@ -144,8 +144,8 @@ def install_fsdp_collectives(
     """Install only the requested transports, keyed by post-shard DTensors."""
     if not policies:
         return
-    # PyTorch 2.12 exposes the communication hooks, but only the internal
-    # parameter group gives their exact order and padding on uneven shards.
+    # Only the internal parameter group exposes the exact packing order
+    # and padding on uneven shards.
     for group in module._get_fsdp_state()._fsdp_param_groups:
         gather, scatter = [], []
         for param in group.fsdp_params:
@@ -163,12 +163,15 @@ def install_fsdp_collectives(
             policy = policies.get(p)
             ag = policy is not None and policy.forward_all_gather == DType.MXFP8
             rs = policy is not None and policy.gradient_reduce_scatter == DType.MXFP8
+            # FSDP resolves mixed precision per parameter before lazy init.
+            # Reduction follows the gradient dtype independently of the cast.
+            mp = param.mp_policy
             dtype = p.dtype
-            if dtype.is_floating_point and group.mp_policy.param_dtype is not None:
-                dtype = group.mp_policy.param_dtype
+            if dtype.is_floating_point and mp.param_dtype is not None:
+                dtype = mp.param_dtype
             gather.append((n, dtype, ag))
             if p.requires_grad:
-                scatter.append((n, group.mp_policy.reduce_dtype or dtype, rs))
+                scatter.append((n, mp.reduce_dtype or p.grad_dtype or dtype, rs))
         if any(ag for _, _, ag in gather):
             module.set_custom_all_gather(_AllGather(_Wire(gather)))
         if any(rs for _, _, rs in scatter):

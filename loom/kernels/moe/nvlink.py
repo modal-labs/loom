@@ -522,7 +522,7 @@ def _device_routes(
     starts = torch.searchsorted(keys, boundary)
     counts = starts.diff()
     gathered = counts.new_empty(world, world * experts)
-    dist.all_gather_into_tensor(gathered.flatten(), counts, group=plan.group)
+    dist.all_gather_single(gathered.flatten(), counts, group=plan.group)
     group_pad = None
     if subgroups > 1 and row_alignment > 1:
         totals = gathered.view(world, -1, subgroups).sum((0, 2))

@@ -21,7 +21,7 @@ base_image = (
         "nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.14", platform=platform
     )
     .pip_install(
-        "torch==2.12.1+cu132", extra_index_url="https://download.pytorch.org/whl/cu132"
+        "torch==2.15.0+cu132", extra_index_url="https://download.pytorch.org/whl/cu132"
     )
     .apt_install("build-essential")  # Triton compiles host launchers for FlexAttention.
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})

@@ -33,11 +33,11 @@ def initialize_parallelism(layout: Parallelism) -> ExpertParallel | None:
 
     layout.validate_runtime(dist.get_world_size())
     world = info(dist.group.WORLD, get_gloo_group())
-    solo = (
-        world
-        if layout.num_gpus == 1
-        else info(dist.new_group([dist.get_rank()], use_local_synchronization=True))
-    )
+    solo = world
+    if layout.num_gpus > 1:
+        local = dist.new_group([dist.get_rank()], use_local_synchronization=True)
+        assert isinstance(local, dist.ProcessGroup)
+        solo = info(local)
     dp, cp = world, solo
     if layout.cp > 1:
         cp = info(layout.create_context_group())
@@ -45,6 +45,8 @@ def initialize_parallelism(layout: Parallelism) -> ExpertParallel | None:
         columns = [list(range(i, layout.num_gpus, layout.cp)) for i in range(layout.cp)]
         data, _ = dist.new_subgroups_by_enumeration(columns)
         host, _ = dist.new_subgroups_by_enumeration(columns, backend="gloo")
+        assert isinstance(data, dist.ProcessGroup)
+        assert isinstance(host, dist.ProcessGroup)
         dp = info(data, host)
 
     experts = layout.create_expert_groups()
