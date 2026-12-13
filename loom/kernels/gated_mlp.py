@@ -1,0 +1,136 @@
+"""SwiGLU for separate dense projections, with the MoE preactivation layout."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch import Tensor
+
+from ..numerics import DType
+from .autograd import Function, FunctionCtx
+from .moe.activation import _decode_blocks, _gate_terms
+from .moe.gated_mxfp8_backward import _save_preact_mxfp8
+
+
+@triton.jit
+def _dense_swiglu(
+    Gate: tl.tensor,
+    Up: tl.tensor,
+    Act: tl.tensor,
+    Values: tl.tensor,
+    Scales: tl.tensor,
+    size: tl.tensor,
+    TILE: tl.constexpr,
+) -> None:
+    base = tl.program_id(0).to(tl.int64) * TILE
+    idx = base + tl.arange(0, TILE)
+    g = tl.load(Gate + idx, idx < size, 0).to(tl.float32)
+    u = tl.load(Up + idx, idx < size, 0).to(tl.float32)
+    if Scales is not None:
+        _save_preact_mxfp8(Values, Scales, g, u, base, size, TILE)
+    gate, up, _, _ = _gate_terms(g, u, "swiglu", False)
+    tl.store(Act + idx, gate * up, idx < size)
+
+
+@triton.jit
+def _dense_swiglu_backward(
+    First: tl.tensor,
+    Second: tl.tensor,
+    Grad: tl.tensor,
+    GradLoRA: tl.tensor,
+    DGate: tl.tensor,
+    DUp: tl.tensor,
+    Replay: tl.tensor,
+    size: tl.tensor,
+    COMPRESSED: tl.constexpr,
+    TILE: tl.constexpr,
+) -> None:
+    base = tl.program_id(0).to(tl.int64) * TILE
+    idx = base + tl.arange(0, TILE)
+    valid = idx < size
+    if COMPRESSED:
+        pair = base * 2 + tl.arange(0, TILE * 2)
+        values = tl.load(First + pair, pair // 2 < size, 0.0).to(tl.float32)
+        group = base // 16 + tl.arange(0, TILE // 16)
+        scales = tl.load(Second + group, group < size // 16, 0).to(tl.int32)
+        mixed = _decode_blocks(values.reshape(TILE // 16, 32), scales)
+        g, u = tl.split(mixed.reshape(TILE, 2))
+    else:
+        g = tl.load(First + idx, valid, 0).to(tl.float32)
+        u = tl.load(Second + idx, valid, 0).to(tl.float32)
+    dy = tl.load(Grad + idx, valid, 0)
+    if GradLoRA is not None:
+        dy += tl.load(GradLoRA + idx, valid, 0)
+    gate, up, dg, _ = _gate_terms(g, u, "swiglu", True)
+    tl.store(DGate + idx, dy.to(tl.float32) * up * dg, valid)
+    tl.store(DUp + idx, dy.to(tl.float32) * gate, valid)
+    if Replay is not None:
+        tl.store(Replay + idx, gate * up, valid)
+
+
+class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
+    compressed: bool
+
+
+class SwiGLU(Function):
+    """Include the down adapter's A projection so only its narrow output survives."""
+
+    @staticmethod
+    def forward(
+        ctx: _SwiGLUContext,
+        gate: Tensor,
+        up: Tensor,
+        down_a: Tensor | None,
+        save: DType,
+    ) -> tuple[Tensor, Tensor | None]:
+        rows, width = gate.shape
+        ctx.compressed = save == DType.MXFP8
+        values = scales = None
+        if ctx.compressed:
+            if width % 16:
+                raise ValueError("MXFP8 saves require a multiple of 16 gate/up pairs")
+            values = gate.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn)
+            scales = gate.new_empty((rows, width // 16), dtype=torch.uint8)
+            ctx.save_for_backward(values, scales, down_a)
+        else:
+            ctx.save_for_backward(gate, up, down_a)
+        act = torch.empty_like(gate)
+        with torch.cuda.device(gate.device):
+            _dense_swiglu[(triton.cdiv(act.numel(), 512),)](
+                gate,
+                up,
+                act,
+                values,
+                scales,
+                act.numel(),
+                512,
+                num_warps=1 if ctx.compressed else 4,
+            )
+        low = act @ down_a.T if down_a is not None else None
+        return act, low
+
+    @staticmethod
+    def backward(
+        ctx: _SwiGLUContext, grad: Tensor, dlow: Tensor | None
+    ) -> tuple[Tensor, Tensor, Tensor | None, None]:
+        first, second, down_a = ctx.saved_tensors
+        grad = grad.contiguous()
+        dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
+        delta = dlow @ down_a if dlow is not None and down_a is not None else None
+        replay = torch.empty_like(grad) if ctx.needs_input_grad[2] else None
+        with torch.cuda.device(grad.device):
+            _dense_swiglu_backward[(triton.cdiv(grad.numel(), 512),)](
+                first,
+                second,
+                grad,
+                delta,
+                dgate,
+                dup,
+                replay,
+                grad.numel(),
+                ctx.compressed,
+                512,
+            )
+        da = dlow.T @ replay if dlow is not None and replay is not None else None
+        return dgate, dup, da, None

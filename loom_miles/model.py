@@ -1,4 +1,4 @@
-"""Build Loom GPT-OSS policies and frozen references from Miles checkpoints."""
+"""Build Loom policies and frozen references from Miles checkpoints."""
 
 from __future__ import annotations
 
@@ -11,25 +11,37 @@ from torch import nn
 from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
 from loom.layers.lora_config import LoRAConfig
+from loom.models import PRESETS, QWEN3_PRESETS
 from loom.models.gpt_oss import GptOss, build_gpt_oss
 from loom.models.gpt_oss.checkpoint import (
-    PRESETS,
     load_packed_snapshot,
     owned_expert_range,
 )
 from loom.models.gpt_oss.packed import PackedExperts
+from loom.models.qwen3 import Qwen3, load_pretrained
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism
-from loom.train import ActivationCheckpointing, TrainingConfig, prepare_model
+from loom.train import (
+    ActivationCheckpointing,
+    AttentionBackend,
+    TrainingConfig,
+    prepare_model,
+)
 
 from .parallel import parallelism
 
 
 def _load(
     checkpoint: str | Path, device: torch.device, *, layout: Parallelism
-) -> GptOss:
+) -> GptOss | Qwen3:
     official = {preset.checkpoint: name for name, preset in PRESETS.items()}
     if name := official.get(str(checkpoint)):
+        if name in QWEN3_PRESETS:
+            if layout.ep != 1:
+                raise ValueError("Dense Qwen3 requires EP1")
+            return load_pretrained(
+                checkpoint, device, torch.bfloat16, revision=PRESETS[name].revision
+            )
         return build_gpt_oss(
             name,
             device,
@@ -40,14 +52,18 @@ def _load(
         )
     if not checkpoint or not Path(checkpoint).is_dir():
         raise ValueError(
-            f"Expected a local GPT-OSS checkpoint or one of {', '.join(official)}"
+            f"Expected a local model checkpoint or one of {', '.join(official)}"
         )
 
     from transformers import AutoConfig, GptOssForCausalLM
 
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
+    if config.model_type == "qwen3":
+        if layout.ep != 1:
+            raise ValueError("Dense Qwen3 requires EP1")
+        return load_pretrained(checkpoint, device, torch.bfloat16)
     if config.model_type != "gpt_oss":
-        raise ValueError(f"Loom requires GPT-OSS, got {config.model_type}")
+        raise ValueError(f"Unsupported model type {config.model_type}")
     config.use_cache = False
     quantization = getattr(config, "quantization_config", None)
     if quantization and quantization.get("quant_method") != "mxfp4":
@@ -78,7 +94,7 @@ def _load(
     return model
 
 
-def _lora(args: Any) -> LoRAConfig:
+def _lora(args: Any, model: GptOss | Qwen3) -> LoRAConfig:
     if args.lora_alpha != args.lora_rank:
         raise ValueError("Loom requires --lora-alpha equal to --lora-rank")
     if args.lora_type != "canonical_lora" or args.lora_dropout:
@@ -86,27 +102,34 @@ def _lora(args: Any) -> LoRAConfig:
 
     # Miles expands groups into HF paths, but accepts explicit leaves as well.
     # Layer-specific selectors would change the set of trainable weights.
-    attention = GptOss.lora_attention_targets
+    attention = model.lora_attention_targets
     paths = {f"model.layers.*.self_attn.{name}": name for name in attention}
-    for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
-        paths[f"model.layers.*.mlp.experts.{name}"] = name
+    if isinstance(model, Qwen3):
+        for name in model.lora_mlp_targets:
+            paths[f"model.layers.*.mlp.{name}"] = name
+    else:
+        for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+            paths[f"model.layers.*.mlp.experts.{name}"] = name
     targets = {paths.get(t, t) for t in args.hf_lora_targets or ()}
     selected = tuple(name for name in attention if name in targets)
     if selected and selected != attention:
         raise ValueError("Attention LoRA requires all Q/K/V/O projections")
-    experts = targets.difference(attention, {"lm_head"})
-    if experts:
-        if experts not in (
+    mlp = targets.difference(attention, {"lm_head"})
+    if mlp and isinstance(model, Qwen3):
+        if mlp != set(model.lora_mlp_targets):
+            raise ValueError("Qwen3 MLP LoRA requires gate, up and down projections")
+    elif mlp:
+        if mlp not in (
             {"gate_up_proj", "down_proj"},
             {"gate_proj", "up_proj", "down_proj"},
         ):
-            raise ValueError(f"Unsupported GPT-OSS LoRA targets: {sorted(experts)}")
+            raise ValueError(f"Unsupported GPT-OSS LoRA targets: {sorted(mlp)}")
         if not args.experts_shared_outer_loras:
             raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
     return LoRAConfig(
         rank=args.lora_rank,
         train_attn=bool(selected),
-        train_mlp=bool(experts),
+        train_mlp=bool(mlp),
         train_unembed="lm_head" in targets,
     )
 
@@ -127,20 +150,23 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
             raise ValueError(f"Unknown LoRA A initialization {method}")
 
 
-def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOss:
+def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOss | Qwen3:
     """Load checkpoint tensors and apply the requested trainable targets."""
     if args.lora_adapter_path or args.multi_lora:
         raise ValueError("Loom supports one new LoRA adapter or a training checkpoint")
-    adapter = _lora(args) if args.lora_rank and not reference else None
     model = _load(
         args.ref_load if reference else args.hf_checkpoint,
         device,
         layout=parallelism(args.backend),
     )
-    if isinstance(model.expert_banks()[0], PackedExperts) and not (
-        reference or adapter
-    ):
-        raise ValueError("Quantized GPT-OSS training requires --lora-rank")
+    adapter = _lora(args, model) if args.lora_rank and not reference else None
+    quantized = (
+        model.fp8
+        if isinstance(model, Qwen3)
+        else isinstance(model.expert_banks()[0], PackedExperts)
+    )
+    if quantized and not (reference or adapter):
+        raise ValueError("Quantized training requires --lora-rank")
     if reference:
         model.requires_grad_(False)
     elif adapter:
@@ -155,35 +181,42 @@ def build_model(
     *,
     reference: bool = False,
     expert_parallel: ExpertParallel | None = None,
-) -> GptOss:
+) -> GptOss | Qwen3:
     """Build the policy and frozen reference with matching native kernels."""
     family = require_training_gpu(device)
     layout = parallelism(args.backend)
     if (expert_parallel.group.size() if expert_parallel else 1) != layout.ep:
         raise ValueError("Miles expert group does not match the requested EP size")
-    if family == "hopper" and not (args.lora_rank or reference):
-        raise ValueError("Full expert training requires Blackwell. Use LoRA on Hopper.")
     model = _load_policy(args, device, reference=reference)
+    if (
+        isinstance(model, GptOss)
+        and family == "hopper"
+        and not (args.lora_rank or reference)
+    ):
+        raise ValueError("Full expert training requires Blackwell. Use LoRA on Hopper.")
     if model.backbone.config.attention_dropout:
         raise ValueError("Loom FA4 requires zero attention dropout")
-    packed = isinstance(model.expert_banks()[0], PackedExperts)
+    packed = isinstance(model, GptOss) and isinstance(
+        model.expert_banks()[0], PackedExperts
+    )
+    checkpointing = None
+    if not reference:
+        if args.backend.gradient_checkpointing:
+            checkpointing = ActivationCheckpointing.LAYER
+        else:
+            checkpointing = ActivationCheckpointing.PREACT_MXFP8
     # Miles owns the process groups and supplies the actual padded size per batch.
     prepare_model(
         model,
         TrainingConfig(
             parallelism=layout,
-            attention="fa4",
+            attention=AttentionBackend.FA4,
             expert_compute=DType.MXFP4
             if packed and family == "blackwell"
             else DType.BF16,
-            activation_checkpointing=(
-                None
-                if reference
-                else ActivationCheckpointing.LAYER
-                if args.backend.gradient_checkpointing
-                else ActivationCheckpointing.PREACT_MXFP8
-            ),
-            fuse_dense=bool(args.lora_rank),
+            activation_checkpointing=checkpointing,
+            fuse_dense=bool(args.lora_rank)
+            and (not reference or isinstance(model, GptOss)),
         ),
         expert_parallel=expert_parallel,
     )
@@ -191,7 +224,11 @@ def build_model(
 
 
 def policy_tflops(
-    model: GptOss, world_size: int, seq_lens: list[int], *, forward_only: bool = False
+    model: GptOss | Qwen3,
+    world_size: int,
+    seq_lens: list[int],
+    *,
+    forward_only: bool = False,
 ) -> float:
     """Miles supplies global unpadded lengths and expects per-GPU policy TFLOPs."""
     adapters = model.lora_adapters

@@ -83,9 +83,14 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             dtype = layer.compute_dtypes.get(operand, dtype)
         shard = param.to_local() if isinstance(param, DTensor) else param
         if isinstance(shard, BlockScaledTensor):
+            layer = operand = None
             storage = shard.format
             owner = packed_owners.get(param)
             compute = getattr(owner, "forward_dtype", storage)
+            if storage == DType.FP8_BLOCK and isinstance(owner, (Linear, LoRALinear)):
+                from .kernels.fp8_block import fp8_block_compute
+
+                compute = fp8_block_compute(shard.device)
             backward = getattr(owner, "backward_dtype", compute)
         else:
             storage = DType.from_torch(param.dtype)

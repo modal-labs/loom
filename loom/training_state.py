@@ -175,7 +175,7 @@ class TrainingState:
             # Each part has its own shape and can have different placements.
             if parts := _checkpoint_parts(value):
                 for suffix, owner in parts.items():
-                    key = f"{name}_{suffix}"
+                    key = name + suffix
                     weights[key] = view(model[key], owner)
                 continue
             weights[name] = view(model[name], value)

@@ -90,3 +90,67 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
     # Two factors per attention projection, six per expert bank, two for the head.
     assert len(trainable) == config.num_hidden_layers * (4 * 2 + 6) + 2
     assert all(p.dtype == torch.float32 and p.grad is not None for p in trainable)
+
+
+def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from loom.models.qwen3.model_test import _write_fp8_checkpoint
+    from loom_miles.model import _load_policy
+
+    config = Qwen3Config(
+        hidden_size=32,
+        num_attention_heads=2,
+        head_dim=16,
+        num_key_value_heads=1,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        vocab_size=71,
+        tie_word_embeddings=True,
+        use_cache=False,
+    )
+    source = Qwen3ForCausalLM(config).bfloat16()
+    source.set_attn_implementation("eager")
+    source.save_pretrained(tmp_path)
+    targets = [
+        *(f"model.layers.*.self_attn.{name}_proj" for name in "qkvo"),
+        *(f"model.layers.*.mlp.{name}_proj" for name in ("gate", "up", "down")),
+    ]
+    args = Namespace(
+        hf_checkpoint=tmp_path,
+        ref_load=tmp_path,
+        multi_lora=False,
+        lora_adapter_path=None,
+        lora_rank=4,
+        lora_alpha=4,
+        lora_dropout=0.0,
+        lora_type="canonical_lora",
+        lora_A_init_method="kaiming",
+        hf_lora_targets=targets,
+        experts_shared_outer_loras=False,
+        backend=Namespace(
+            world_size=1,
+            context_parallel_size=1,
+            expert_model_parallel_size=1,
+            dp_replicate_size=1,
+        ),
+    )
+    device = torch.device("cpu")
+    model = _load_policy(args, device, reference=False)
+    assert set(model.lora_targets) == {t.replace("*", "0") for t in targets}
+    assert model.lm_head.weight is model.backbone.embed_tokens.weight
+    ids = torch.tensor([[1, 2, 3, 4]])
+    reference = _load_policy(args, device, reference=True)
+    torch.testing.assert_close(model(ids), reference(ids), rtol=0, atol=0)
+    args.hf_lora_targets = targets[:-1]
+    with pytest.raises(ValueError, match="gate, up and down"):
+        _load_policy(args, device, reference=False)
+
+    args.hf_checkpoint = tmp_path / "fp8"
+    _write_fp8_checkpoint(args.hf_checkpoint)
+    args.hf_lora_targets = targets
+    packed = _load_policy(args, device, reference=False)
+    assert packed.fp8 and packed.lora_targets == model.lora_targets
+    args.lora_rank = 0
+    with pytest.raises(ValueError, match="--lora-rank"):
+        _load_policy(args, device, reference=False)

@@ -1,4 +1,4 @@
-"""Frozen, row-blocked weights with a single logical parameter per projection."""
+"""Frozen, block-scaled weights with a single logical parameter per projection."""
 
 from __future__ import annotations
 
@@ -13,13 +13,16 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from .numerics import DType
 
-# Logical columns per block, packed values dtype, scale dtype.
+# Logical rows and columns per block, packed values dtype, scale dtype.
 _LAYOUTS = {
-    DType.MXFP4: (32, torch.uint8, torch.uint8),
-    DType.MXFP8: (32, torch.float8_e4m3fn, torch.uint8),
-    DType.NVFP4: (16, torch.uint8, torch.float8_e4m3fn),
+    DType.FP8_BLOCK: (128, 128, torch.float8_e4m3fn, torch.float32),
+    DType.MXFP4: (1, 32, torch.uint8, torch.uint8),
+    DType.MXFP8: (1, 32, torch.float8_e4m3fn, torch.uint8),
+    DType.NVFP4: (1, 16, torch.uint8, torch.float8_e4m3fn),
 }
 _PARTS = ("blocks", "scales", "expert_scales")
+_SUFFIXES = tuple("_" + part for part in _PARTS)
+_ATTR_SUFFIXES = (*_SUFFIXES, "_scale_inv")
 aten = torch.ops.aten
 c10d = torch.ops._c10d_functional
 
@@ -27,6 +30,7 @@ c10d = torch.ops._c10d_functional
 class BlockScaledTensor(Tensor):
     """A frozen [N, K] matrix or [E, N, K] bank. Kernels consume the parts directly.
 
+    FP8_BLOCK retains E4M3 weights and one FP32 scale per 128x128 tile.
     MXFP4 retains the checkpoint's [..., K/32, 16] bytes. MXFP8 and NVFP4
     store [..., K] E4M3 values and [..., K/2] packed bytes respectively.
     NVFP4 may also have an FP32 outer scale per matrix. The logical torch dtype
@@ -62,11 +66,11 @@ class BlockScaledTensor(Tensor):
     ) -> Self:
         fmt = DType(format)
         if fmt not in _LAYOUTS:
-            raise ValueError(f"expected a row-wise block-scaled format, got {fmt}")
-        width, values_dtype, scale_dtype = _LAYOUTS[fmt]
+            raise ValueError(f"expected a block-scaled format, got {fmt}")
+        height, width, values_dtype, scale_dtype = _LAYOUTS[fmt]
         if scales.ndim not in (2, 3) or not scales.size(-1):
-            raise ValueError("expected scales of shape [N, groups] or [E, N, groups]")
-        shape = (*scales.shape[:-1], scales.size(-1) * width)
+            raise ValueError("expected a matrix or bank of scale grids")
+        shape = (*scales.shape[:-2], scales.size(-2) * height, scales.size(-1) * width)
         if fmt == DType.MXFP4:
             packed_shape = (*scales.shape, 16)
         elif fmt == DType.NVFP4:
@@ -96,9 +100,13 @@ class BlockScaledTensor(Tensor):
                 or (t.ndim > 0 and t.stride(-1) != 1)
             ):
                 raise ValueError("expected frozen, row-contiguous parts on one device")
-        stride = tuple(s * width for s in scales.stride()[:-1]) + (1,)
+        stride = (
+            *(s * height * width for s in scales.stride()[:-2]),
+            scales.stride(-2) * width,
+            1,
+        )
         if _flat:
-            shape, stride = (scales.numel() * width,), (1,)
+            shape, stride = (scales.numel() * height * width,), (1,)
         self = Tensor._make_wrapper_subclass(
             cls, shape, strides=stride, dtype=torch.bfloat16, device=blocks.device
         )
@@ -115,6 +123,30 @@ class BlockScaledTensor(Tensor):
     @property
     def storage_bytes(self) -> int:
         return sum(t.nbytes for t in self.parts)
+
+    def _scale_rows(self, rows: int) -> int:
+        height = _LAYOUTS[self.format][0]
+        if rows % height:
+            raise ValueError(f"{self.format} row shards must align to {height} rows")
+        return rows // height
+
+    def _slice_scale_rows(
+        self, dim: int, start: int | None = None, stop: int | None = None, step: int = 1
+    ) -> Tensor:
+        # ATen omits trailing defaults. A single bound is the start, even
+        # though Python's one-argument slice() treats it as the stop.
+        if step != 1:
+            raise ValueError("FP8 blocks require contiguous row slices")
+        start, stop, _ = slice(start, stop).indices(self.size(dim))
+        return self.scales.narrow(
+            dim, self._scale_rows(start), self._scale_rows(max(0, stop - start))
+        )
+
+    def _checkpoint_suffixes(self) -> tuple[str, ...]:
+        if self.format == DType.FP8_BLOCK:
+            # Qwen and DeepSeek use the ordinary weight name for E4M3 values.
+            return ("", "_scale_inv")
+        return _SUFFIXES[: len(self.parts)]
 
     def __repr__(self, *, tensor_contents: str | None = None) -> str:
         return f"BlockScaledTensor({tuple(self.shape)}, format={self.format}, device={self.device})"
@@ -188,7 +220,12 @@ class BlockScaledTensor(Tensor):
             if dim == x.ndim - 1:
                 raise ValueError("shard block-scaled weights across matrices or rows")
             blocks = func(x.blocks, rest[0], dim)
-            scales = func(x.scales, rest[0], dim)
+            if dim == x.ndim - 2 and x.format == DType.FP8_BLOCK:
+                scales = x.scales.split(
+                    [x._scale_rows(b.size(dim)) for b in blocks], dim
+                )
+            else:
+                scales = func(x.scales, rest[0], dim)
             outer = x.expert_scales
             sidecars = (
                 func(outer, rest[0], dim)
@@ -208,9 +245,13 @@ class BlockScaledTensor(Tensor):
             outer = x.expert_scales
             if outer is not None and dim < outer.ndim:
                 outer = func(outer, dim, *rest[1:])
+            if dim == x.ndim - 2 and x.format == DType.FP8_BLOCK:
+                scales = x._slice_scale_rows(dim, *rest[1:])
+            else:
+                scales = func(x.scales, dim, *rest[1:])
             return cls(
                 func(x.blocks, dim, *rest[1:]),
-                func(x.scales, dim, *rest[1:]),
+                scales,
                 outer,
                 format=x.format,
             )
@@ -221,11 +262,13 @@ class BlockScaledTensor(Tensor):
             )
         if func == aten.new_zeros.default:
             *prefix, k = rest[0]
-            if len(prefix) != x.ndim - 1 or k != x.size(-1):
+            if not prefix or len(prefix) != x.ndim - 1 or k != x.size(-1):
                 raise ValueError("expected the same block-scaled input width")
             parts = [
-                t.new_zeros((*prefix, *t.shape[len(prefix) :]))
-                for t in (x.blocks, x.scales)
+                x.blocks.new_zeros((*prefix, *x.blocks.shape[len(prefix) :])),
+                x.scales.new_zeros(
+                    (*prefix[:-1], x._scale_rows(prefix[-1]), x.scales.size(-1))
+                ),
             ]
             if x.expert_scales is not None:
                 parts.append(x.expert_scales.new_zeros(prefix[:-1]))
@@ -384,13 +427,13 @@ def _checkpoint_parts(weight: Tensor) -> dict[str, Tensor]:
     local = _local(weight)
     if not isinstance(local, BlockScaledTensor):
         return {}
-    parts = dict(zip(_PARTS, local.parts))
+    parts = dict(zip(local._checkpoint_suffixes(), local.parts, strict=True))
     if isinstance(weight, DTensor):
         for name, value in parts.items():
             # An outer scale belongs to a whole matrix, including every row shard.
             placements = [
                 Replicate()
-                if name == "expert_scales" and p.is_shard(weight.ndim - 2)
+                if name == "_expert_scales" and p.is_shard(weight.ndim - 2)
                 else p
                 for p in weight.placements
             ]
@@ -408,11 +451,12 @@ class BlockScaledModule(nn.Module):
     """
 
     def __getattr__(self, name: str) -> Any:
-        for part in _PARTS:
-            base = name.removesuffix("_" + part)
-            if base != name and (p := self._parameters.get(base)) is not None:
-                if part in (parts := _checkpoint_parts(p)):
-                    return parts[part]
+        if name.endswith(_ATTR_SUFFIXES):
+            for suffix in _ATTR_SUFFIXES:
+                base = name.removesuffix(suffix)
+                if base != name and (p := self._parameters.get(base)) is not None:
+                    if suffix in (parts := _checkpoint_parts(p)):
+                        return parts[suffix]
         return super().__getattr__(name)
 
     def _save_to_state_dict(
@@ -423,7 +467,7 @@ class BlockScaledModule(nn.Module):
             key = prefix + name
             if parts := _checkpoint_parts(destination[key]):
                 del destination[key]
-                destination.update({f"{key}_{k}": v for k, v in parts.items()})
+                destination.update({key + suffix: v for suffix, v in parts.items()})
 
     def _load_from_state_dict(
         self, state_dict: dict[str, Tensor], prefix: str, *args: Any, **kwargs: Any
@@ -433,10 +477,12 @@ class BlockScaledModule(nn.Module):
             if not isinstance(local, BlockScaledTensor):
                 continue
             key = prefix + name
-            keys = [f"{key}_{part}" for part in _PARTS[: len(local.parts)]]
+            keys = [key + suffix for suffix in local._checkpoint_suffixes()]
             if not any(k in state_dict for k in keys):
                 continue
-            if key in state_dict or not all(k in state_dict for k in keys):
+            if (key in state_dict and key not in keys) or not all(
+                k in state_dict for k in keys
+            ):
                 raise ValueError(f"expected exactly the packed components {keys}")
             parts = [state_dict.pop(k) for k in keys]
             if any(isinstance(t, DTensor) != isinstance(param, DTensor) for t in parts):

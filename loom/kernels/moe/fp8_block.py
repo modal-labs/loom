@@ -6,50 +6,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
 from ...hardware import training_gpu_family
 from ...numerics import DType
+from ..fp8_block import decode_fp8_block
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ..rounding_rng import SeedGenerator
     from .blockscaled import NativeMXFP8Weight
-
-
-@triton.jit
-def _dequantize_fp8_block(
-    Values: tl.tensor,
-    Scales: tl.tensor,
-    Out: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    OUT_STRIDE: tl.constexpr,
-    ROWS: tl.constexpr,
-    E8M0: tl.constexpr,
-) -> None:
-    # A program spans part of one checkpoint block, sharing a single scale load.
-    pid = tl.program_id(0)
-    nk: tl.constexpr = tl.cdiv(K, 128)
-    nn: tl.constexpr = tl.cdiv(N, ROWS)
-    expert = (pid // (nn * nk)).to(tl.int64)
-    tile_n, tile_k = (pid // nk) % nn, pid % nk
-    scale_row = expert * tl.cdiv(N, 128) + tile_n // (128 // ROWS)
-    scale = tl.load(Scales + scale_row * nk + tile_k)
-    if E8M0:
-        # Code 0 represents 2**-127, a subnormal FP32. Code 255 is NaN.
-        code = scale.to(tl.int32)
-        bits = tl.where(code == 0, 0x00400000, code << 23)
-        scale = tl.where(code == 255, float("nan"), bits.to(tl.float32, bitcast=True))
-    row = tile_n * ROWS + tl.arange(0, ROWS)
-    col = tile_k * 128 + tl.arange(0, 128)
-    valid = (row[:, None] < N) & (col[None, :] < K)
-    row = expert * N + row[:, None]
-    q = tl.load(Values + row * K + col[None, :], valid).to(tl.float32)
-    tl.store(Out + row * OUT_STRIDE + col[None, :], (q * scale).to(tl.bfloat16), valid)
 
 
 def _operand(values: Tensor, scales: Tensor) -> BlockScaledOperand:
@@ -144,21 +111,7 @@ class FP8BlockWeight:
     def _decode_into(self, out: Tensor) -> None:
         e, n, k = self.values.shape
         if self.values.is_cuda:
-            rows = 16
-            grid = (e * triton.cdiv(n, rows) * triton.cdiv(k, 128),)
-            scales = self.weight_scale_inv
-            e8m0 = scales.dtype == torch.float8_e8m0fnu
-            with torch.cuda.device(self.device):
-                _dequantize_fp8_block[grid](
-                    self.values,
-                    scales.view(torch.uint8) if e8m0 else scales,
-                    out,
-                    n,
-                    k,
-                    out.stride(1),
-                    rows,
-                    e8m0,
-                )
+            decode_fp8_block(self.values, self.weight_scale_inv, out)
         else:
             # Keep the CPU reference's FP32 temporaries bounded on large banks.
             for expert in range(e):

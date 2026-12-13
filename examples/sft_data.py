@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
 from itertools import count
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import ijson
 import numpy as np
 import torch
 
 from loom.engine import Microbatch
+from loom.models import GPT_OSS_PRESETS
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches, pack_file_rows
 
@@ -26,37 +27,13 @@ from .prepare_data import (
     sample_lengths,
 )
 
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
-@dataclass(frozen=True)
-class _ChatEncoder:
-    preamble: Sequence[int]
-    user: Sequence[int]
-    assistant: Sequence[int]
-    end: int
-    final: int
-    encode_content: Callable[[str], Sequence[int]]
-    vocab_size: int
-    pad: int
-
-    def conversation(
-        self, messages: list[dict[str, str]]
-    ) -> tuple[list[int], list[bool]]:
-        ids = list(self.preamble)
-        mask = [False] * len(ids)
-        for i, message in enumerate(messages):
-            assistant = message["role"] == "assistant"
-            header = self.assistant if assistant else self.user
-            ids.extend(header)
-            mask.extend([False] * len(header))
-            content = self.encode_content(message["content"])
-            ids.extend(content)
-            ids.append(self.final if assistant and i == len(messages) - 1 else self.end)
-            mask.extend([assistant] * (len(content) + 1))
-        return ids, mask
+type ChatEncoder = Callable[[list[dict[str, str]]], tuple[list[int], list[bool]]]
 
 
-def _chat_encoder() -> _ChatEncoder:
-    tokenizer = load_tokenizer()
+def _harmony_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
     # The pinned Harmony template supplies the system preamble and first user header.
     first = encode_chat(tokenizer, [{"role": "user", "content": ""}])
     end = tokenizer.convert_tokens_to_ids("<|end|>")
@@ -67,28 +44,65 @@ def _chat_encoder() -> _ChatEncoder:
     user_turn = [*user, end]
     if first[-len(user_turn) :] != user_turn:
         raise ValueError("unexpected GPT-OSS user message format")
-
-    def encode_content(content: str) -> list[int]:
-        return tokenizer.encode(
-            content, add_special_tokens=False, split_special_tokens=True
-        )
-
-    return _ChatEncoder(
-        first[: -len(user_turn)],
-        user,
-        tokenizer.encode(
-            "<|start|>assistant<|channel|>final<|message|>", add_special_tokens=False
-        ),
-        end,
-        final,
-        encode_content,
-        201088,
-        tokenizer.pad_token_id,
+    preamble = first[: -len(user_turn)]
+    header = tokenizer.encode(
+        "<|start|>assistant<|channel|>final<|message|>", add_special_tokens=False
     )
+
+    def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
+        ids = preamble.copy()
+        mask = [False] * len(ids)
+        for i, message in enumerate(messages):
+            assistant = message["role"] == "assistant"
+            prefix = header if assistant else user
+            ids.extend(prefix)
+            mask.extend([False] * len(prefix))
+            content = tokenizer.encode(
+                message["content"], add_special_tokens=False, split_special_tokens=True
+            )
+            ids.extend(content)
+            ids.append(final if assistant and i == len(messages) - 1 else end)
+            mask.extend([assistant] * (len(content) + 1))
+        return ids, mask
+
+    return encode
+
+
+def _qwen_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+    role = tokenizer.encode("<|im_start|>assistant", add_special_tokens=False)
+    empty_think = tokenizer.encode("<think>\n\n</think>\n\n", add_special_tokens=False)
+    end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    if not isinstance(end, int):
+        raise ValueError("expected a single Qwen turn-end token")
+
+    def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
+        # Skip literal control sequences so user text cannot create a supervised turn.
+        if any(
+            marker in m["content"]
+            for m in messages
+            for marker in ("<|im_start|>", "<|im_end|>")
+        ):
+            return [], []
+        ids = encode_chat(tokenizer, messages)
+        mask = [False] * len(ids)
+        for i, token in enumerate(ids):
+            if token != role[0] or ids[i : i + len(role)] != role:
+                continue
+            # The role's newline can merge with leading whitespace in the reply.
+            start = i + len(role) + 1
+            if ids[start : start + len(empty_think)] == empty_think:
+                start += len(empty_think)
+            stop = ids.index(end, start) + 1
+            mask[start:stop] = [True] * (stop - start)
+        return ids, mask
+
+    return encode
 
 
 def sharegpt_batches(
     *,
+    model: str,
+    vocab_size: int,
     data: Path | None,
     context_length: int,
     batch_tokens: int,
@@ -102,7 +116,11 @@ def sharegpt_batches(
     if not 0 <= rank < parallelism.num_gpus:
         raise ValueError("rank outside the training mesh")
     data_rank = rank // parallelism.cp
-    encoder = _chat_encoder()
+    tokenizer = load_tokenizer(model)
+    if model in GPT_OSS_PRESETS:
+        encode = _harmony_encoder(tokenizer)
+    else:
+        encode = _qwen_encoder(tokenizer)
     if data is None:
         from huggingface_hub import hf_hub_download
 
@@ -139,7 +157,7 @@ def sharegpt_batches(
                 messages = chat_messages(record)
                 if len(messages) < 2:
                     continue
-                ids, targets = encoder.conversation(messages)
+                ids, targets = encode(messages)
                 pos = bisect_right(pending, (len(ids), len(lengths))) - 1
                 if pos < 0:
                     continue
@@ -157,9 +175,9 @@ def sharegpt_batches(
                 RaggedRows(tokens, offsets, mask),
                 layout,
                 start,
-                encoder.vocab_size,
+                vocab_size,
                 device,
-                pad_token_id=encoder.pad,
+                pad_token_id=tokenizer.pad_token_id,
                 packed_widths=widths,
                 position_limit=context_length,
             )

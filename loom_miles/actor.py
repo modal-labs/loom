@@ -67,7 +67,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.prof = TrainProfiler(args)
         self.load_hf_assets()
         if not args.lora_rank and getattr(self.hf_config, "quantization_config", None):
-            raise ValueError("Quantized GPT-OSS rollout weights require --lora-rank")
+            raise ValueError("Quantized rollout weights require --lora-rank")
         device = torch.device("cuda", torch.cuda.current_device())
         torch.manual_seed(args.backend.seed)
         self.model = build_model(args, device, expert_parallel=experts)

@@ -78,3 +78,56 @@ def test_lora_rejects_linear_with_custom_forward_before_freezing() -> None:
         attach_lora(model, rank=1)
     assert isinstance(model[0], ScaledLinear)
     assert model[0].weight.requires_grad
+
+
+@pytest.mark.gpu(sm=(90, 100, 103))
+def test_fp8_block_linear_lora() -> None:
+    from loom.block_scaled_tensor import BlockScaledTensor
+    from loom.hardware import training_gpu_family
+    from loom.layers.linear import FP8BlockLinear
+    from loom.numerics import DType
+    from loom.parameter_policy import configure_parameter_numerics
+
+    torch.manual_seed(123)
+    n, k = 384, 640
+    values = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.rand(n // 128, k // 128, device="cuda") / 32
+    weight = BlockScaledTensor(values, scales, format=DType.FP8_BLOCK)
+    layer = LoRALinear(FP8BlockLinear(weight), rank=32)
+    a, b = layer.active_weights()
+    nn.init.normal_(b, std=0.04)
+    x = torch.randn(2, 521, k, device="cuda", dtype=torch.bfloat16)
+    x[0, 0, :128] = 0
+    x.requires_grad_()
+    dy = torch.randn(*x.shape[:-1], n, device=x.device, dtype=x.dtype)
+    saved = []
+
+    def record(t: torch.Tensor) -> torch.Tensor:
+        saved.append((t.shape, t.dtype))
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda t: t):
+        actual = layer(x)
+    assert (values.shape, torch.bfloat16) not in saved
+    assert (values.shape, values.dtype) in saved
+    dx, da, db = torch.autograd.grad(actual, (x, a, b), dy)
+    w = values.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    lora = F.linear(F.linear(x, a.bfloat16()), b.bfloat16())
+    policy = configure_parameter_numerics(layer)["weight"]
+    assert policy.storage == DType.FP8_BLOCK and policy.backward == DType.BF16
+    if training_gpu_family(x.device) == "blackwell":
+        assert policy.forward == DType.BF16
+        ref = F.linear(x.detach(), w.bfloat16()) + lora
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    else:
+        assert policy.forward == DType.FP8_BLOCK
+        groups = x.detach().float().unflatten(-1, (-1, 128))
+        sx = groups.abs().amax(-1, keepdim=True) / 448
+        sx.masked_fill_(sx == 0, 1)
+        xq = ((groups / sx).to(values.dtype).float() * sx).flatten(-2)
+        ref = (xq @ w.T).bfloat16() + lora
+        assert (actual - ref).float().norm() < 0.004 * ref.float().norm()
+    dxa, da_ref, db_ref = torch.autograd.grad(lora, (x, a, b), dy)
+    torch.testing.assert_close(dx, dy @ w.bfloat16() + dxa, rtol=0, atol=0)
+    torch.testing.assert_close(da, da_ref, rtol=0, atol=0)
+    torch.testing.assert_close(db, db_ref, rtol=0, atol=0)

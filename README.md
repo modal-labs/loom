@@ -38,7 +38,7 @@ python -m loom_miles.train \
 
 ## Run ShareGPT SFT
 
-The [SFT example](examples/train.py) trains rank-32 LoRA on attention, experts and the output head for GPT-OSS-20B (default) or [`--model gpt-oss-120b`](loom/models/gpt_oss/checkpoint.py). The [data loader](examples/sft_data.py) uses Harmony and masks loss to assistant replies and their end markers.
+The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
 
 Use Python 3.13+ (3.14 on Modal). From a Loom checkout, run `uv run modal setup` once if needed.
 
@@ -48,14 +48,14 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --cp 2 --ep 2 --expert-compute mxfp4 --context-length 8192 --steps 2
 ```
 
-Each GPU handles half the context and 16 experts per layer. For Grace Blackwell, set `LOOM_GPU=GB200:2`. On local Blackwell GPUs, pass the same flags to `uv run python -m examples.train --num-gpus 2`.
+Each GPU handles half the context and 16 experts per GPT-OSS-20B layer. For Grace Blackwell, set `LOOM_GPU=GB200:2`. On local Blackwell GPUs, pass the same flags to `uv run python -m examples.train --num-gpus 2`.
 
 | Option | What it controls |
 | --- | --- |
 | `--batch-tokens` | Global token cap per step, including CP alignment (default 1,048,576). Unused capacity stays empty. |
 | `--microbatch-tokens` | Token cap per CP group before sharding. Defaults depend on activation checkpointing. |
-| `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. Both presets support 131,072. |
-| `--no-train-attn`, `--no-train-mlp`, `--no-train-unembed` | Disable attention, expert MLP or output head adapters. Keep at least one enabled. |
+| `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. |
+| `--no-train-attn`, `--no-train-mlp`, `--no-train-unembed` | Disable attention, MLP or output head adapters. Keep at least one enabled. |
 | `--head-chunk-size` | Tokens per chunk (default 4,096). Each rank alternates forward and backward with full-vocabulary FP32 logits. |
 | `--data` | Local ShareGPT JSON array. Defaults to the pinned dataset. |
 | `--output-dir` | Save an adapter, or a distributed checkpoint if EP or FSDP exceeds one. Modal downloads it here. |
@@ -72,13 +72,13 @@ The [packer](loom/token_file.py) keeps documents whole, resets positions and mas
 | `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values | 49,152 tokens per CP rank |
 | `layer` | Entire layer, including attention, CP communication and MoE | 262,144 tokens per CP group |
 
-Both MoE policies keep attention and routing state. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
+Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
 With CP2, `preact_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps targets at 262,144 per CP group, then adjusts for document length and the batch cap. Use `--microbatch-tokens` to override.
 
 ## Benchmark a fixed batch
 
-The benchmark replays one batch and scores every next token within each document. Set `--model` to `gpt-oss-20b`, `gpt-oss-120b` or `package.module:factory`. Weights default to seeded random initialization.
+The benchmark replays one batch and scores every next token within each document. Set `--model` to a training preset or `package.module:factory`. Weights default to seeded random initialization. FP8 checkpoints require `--weights pretrained` and LoRA.
 
 ```bash
 uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
@@ -90,9 +90,9 @@ LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --warmup 1 --steps 2 --output result.json
 ```
 
-The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
+The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
-Both presets adapt Q/K/V/O, expert MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 experts.
+By default, LoRA adapts Q/K/V/O, MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 weights.
 
 ### Metrics and traces
 
@@ -113,13 +113,13 @@ print(work.forward, work.backward_activation, work.backward_weight)
 
 SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfetto](https://ui.perfetto.dev/) or skip capture with `--no-trace`. Benchmarks opt in with `--trace-dir traces`.
 
-- `--trace-activities cpu,cuda` records both timelines. Use `cuda` for GPU only.
+- `--trace-activities cpu,cuda` (default) records both timelines and labels GPU work. Use `cuda` for GPU events alone, without Loom labels.
 - `--trace-stacks` adds Python call sites to CPU operators.
 - `--trace-mode phases` shows microbatches and optimizer phases. The default labels layers and head chunks.
 
 ## Configure a model
 
-[Models](loom/models/) define architecture and checkpoint layout using shared [layers](loom/layers/) and [kernels](loom/kernels/). A custom [factory](loom/models/factory.py) accepts `device` and `dtype` and returns an `nn.Module` with `vocab_size`. Its forward pass maps `[B, S]` IDs to `[B, S, V]` logits. Set `LOOM_MODEL_PACKAGE` to include the package on Modal.
+Models define architecture and checkpoint layout using shared [layers](loom/layers/) and [kernels](loom/kernels/). A custom [factory](loom/models/factory.py) accepts `device` and `dtype` and returns an `nn.Module` with `vocab_size`. Its forward pass maps `[B, S]` IDs to `[B, S, V]` logits. Set `LOOM_MODEL_PACKAGE` to include the package on Modal.
 
 [Parallelism](loom/parallelism.py) takes `num_gpus`, `cp`, `ep` and `fsdp` as keywords. Each degree must divide `num_gpus`. CP and EP are independent. There are `num_gpus // cp` data ranks and `fsdp` dense weight shards. When `fsdp > ep`, `ep` must divide `fsdp` and each expert spans `fsdp // ep` GPUs.
 

@@ -26,6 +26,7 @@ from .engine import (
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu
+from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
@@ -54,7 +55,7 @@ class TrainingConfig:
 
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = None
-    attention: str = "auto"
+    attention: AttentionBackend = AttentionBackend.AUTO
     experts: str = "auto"
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
@@ -69,6 +70,7 @@ class TrainingConfig:
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "attention", AttentionBackend(self.attention))
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         if self.activation_checkpointing is not None:
@@ -136,14 +138,14 @@ def prepare_model(
         if not getattr(model, "supports_context_parallel", False):
             raise ValueError("model does not support context parallelism")
         configure_cp = getattr(model, "configure_context_parallel", None)
-        if configure_cp is None and config.attention != "auto":
+        if configure_cp is None and config.attention != AttentionBackend.AUTO:
             raise ValueError(
                 "custom model must implement configure_context_parallel() to select a CP attention backend"
             )
         if configure_cp is not None and not getattr(
             model, "cp_attention_backend", None
         ):
-            if config.attention == "auto":
+            if config.attention == AttentionBackend.AUTO:
                 configure_cp()
             else:
                 configure_cp(backend=config.attention)

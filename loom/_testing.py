@@ -72,12 +72,13 @@ def build_miles_test_model(
     expert_parallel: ExpertParallel | None = None,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
-    from loom.models.gpt_oss import configure_gpt_oss_training
+    from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
     from loom.train import ActivationCheckpointing
     from loom_miles.model import _load_policy
 
     assert device.type == "cpu"
     model = _load_policy(args, device, reference=reference)
+    assert isinstance(model, GptOss)
     configure_gpt_oss_training(
         model,
         attention="eager",
