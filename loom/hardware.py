@@ -96,16 +96,6 @@ _BF16_PEAKS = {
         "https://www.nvidia.com/en-us/products/workstations/dgx-station/",
         "The 252 GB GB300 Desktop Superchip lists 5 sparse BF16 PFLOP/s for one GPU. Dense throughput is half.",
     ),
-    "NVIDIA L4": (
-        242 / 2,
-        "https://resources.nvidia.com/en-us-gpu-resources/l4-tensor-datasheet",
-        "L4: 242 sparse TFLOP/s per GPU divided by 2.",
-    ),
-    "NVIDIA L40S": (
-        362.05,
-        "https://www.nvidia.com/en-us/data-center/l40s/",
-        "NVIDIA lists 362.05 dense BFLOAT16 Tensor Core TFLOP/s for one L40S.",
-    ),
 }
 
 
