@@ -13,20 +13,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cpu:
-    name: Ruff, ty, and CPU tests
+  lint:
+    name: Ruff and ty
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.2
+      - &setup-uv
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - name: Install CPU dependencies
+      - &install
+        name: Install CPU dependencies
         shell: bash
         run: |
           # Keep the locked PyPI Triton wheel. The PyTorch index serves a different build.
@@ -39,6 +42,15 @@ jobs:
         run: ruff check
       - name: Type check
         run: ty check
+
+  cpu:
+    name: CPU tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *setup-uv
+      - *install
       - name: CPU tests
         env:
           HF_HUB_OFFLINE: "1"
