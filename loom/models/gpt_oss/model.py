@@ -387,7 +387,7 @@ def configure_gpt_oss_training(
     if model.cp_attention_backend is None:
         implementation = "flex_attention" if attention == "flex" else attention
         if attention == "fa4":
-            from loom.kernels.fa4 import register_fa4
+            from loom.kernels.attention.fa4 import register_fa4
 
             implementation = register_fa4()
         model.backbone.set_attn_implementation(implementation)

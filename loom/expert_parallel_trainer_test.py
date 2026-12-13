@@ -10,7 +10,7 @@ import torch.distributed.checkpoint as dcp
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss import GptOssLM
 from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState

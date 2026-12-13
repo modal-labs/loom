@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from .engine import Microbatch, PackedDocuments
-from .kernels.cp_layout import aligned_document_lengths
+from .kernels.attention.cp_layout import aligned_document_lengths
 
 if TYPE_CHECKING:
     from numpy import ndarray

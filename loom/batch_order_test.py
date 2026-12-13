@@ -13,7 +13,7 @@ from torch.nn.parallel import DistributedDataParallel
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 
 
 def test_stable_step_order_keeps_cap_even_when_it_requires_an_extra_call() -> None:

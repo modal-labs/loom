@@ -18,7 +18,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
-from .kernels.cp_layout import aligned_document_lengths, document_zigzag_spans
+from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
 from .parallelism import ContextShard, ExpertParallel, expert_shards
 
 

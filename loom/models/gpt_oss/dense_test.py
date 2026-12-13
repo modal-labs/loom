@@ -14,7 +14,7 @@ from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
 def test_split_half_rotary_matches_bf16_forward_and_backward() -> None:
     from transformers.models.gpt_oss.modeling_gpt_oss import apply_rotary_pos_emb
 
-    from loom.kernels.rotary import rotary
+    from loom.kernels.attention.rotary import rotary
 
     torch.manual_seed(117)
     # Exercise strided rotation tables as well as contiguous ones.

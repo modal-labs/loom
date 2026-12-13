@@ -7,7 +7,7 @@ import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, PackedDocuments
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 from loom.tracing import capture_trace
 
 

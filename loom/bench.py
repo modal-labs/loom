@@ -35,7 +35,7 @@ from .engine import (
 )
 from .flops import estimate_model_flops
 from .hardware import resolve_peak, training_gpu_family
-from .kernels.cp_layout import aligned_document_lengths
+from .kernels.attention.cp_layout import aligned_document_lengths
 from .models import (
     GPT_OSS_PRESETS,
     MODEL_NAMES,

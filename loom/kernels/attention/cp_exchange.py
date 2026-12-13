@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 
-from .autograd import Function, FunctionCtx
+from ..autograd import Function, FunctionCtx
 
 
 def _exchange(

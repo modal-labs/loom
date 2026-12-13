@@ -19,7 +19,7 @@ from loom.engine import (
     prepare_microbatch,
     train_step,
 )
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss import GptOssLM
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
@@ -324,6 +324,11 @@ def _cuda_update_parity(rank: int, init: str) -> None:
             lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],
         )
         serial.configure_context_parallel("fa4")
+        # Keep the BF16 parity comparison continuous. Tiny FA4 roundoff near
+        # a top-k tie can otherwise change which experts receive gradients.
+        for layer in serial.decoder_layers():
+            router = layer.mlp.router
+            router.top_k = router.num_experts
         with torch.no_grad():
             for param in serial.parameters():
                 if param.requires_grad:

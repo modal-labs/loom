@@ -34,7 +34,7 @@ def _cp_attention(
     **kwargs: object,
 ) -> tuple[Tensor, None]:
     """Transformers computes projections and RoPE on the token owners before CP."""
-    from ..kernels.cp_attention import context_parallel_attention
+    from ..kernels.attention.cp_attention import context_parallel_attention
 
     if attention_mask is not None or dropout or not module.is_causal:
         raise ValueError("Loom CP attention requires causal training with zero dropout")

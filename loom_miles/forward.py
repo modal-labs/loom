@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.engine import PackedDocuments
-from loom.kernels.cp_layout import aligned_document_lengths
+from loom.kernels.attention.cp_layout import aligned_document_lengths
 from loom.models.gpt_oss import GptOssLM
 from loom.parallelism import ContextShard
 

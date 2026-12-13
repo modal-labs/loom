@@ -11,12 +11,12 @@ from torch import Tensor
 
 from loom.hardware import require_training_gpu
 
-from .autograd import Function, FunctionCtx
+from ..autograd import Function, FunctionCtx
 
 if TYPE_CHECKING:
     from flash_attn.cute.config import BwdConfig
 
-    from ..engine import PackedDocuments
+    from ...engine import PackedDocuments
 
 
 def fa4_attention_forward(

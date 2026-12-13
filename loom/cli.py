@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from .kernels.cp_layout import aligned_document_lengths
+from .kernels.attention.cp_layout import aligned_document_lengths
 from .parallelism import Parallelism
 from .train import ActivationCheckpointing
 

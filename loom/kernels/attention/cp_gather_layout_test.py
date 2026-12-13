@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from loom.kernels.cp_gather import Layout, arrange_kv, pack_kv, pack_kv_grads
+from loom.kernels.attention.cp_gather import Layout, arrange_kv, pack_kv, pack_kv_grads
 
 
 @pytest.mark.gpu
@@ -54,7 +54,7 @@ def test_kv_collective_layouts_match_reference(
 
 
 def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
-    from loom.kernels.cp_gather import query_regions
+    from loom.kernels.attention.cp_gather import query_regions
 
     assert query_regions((11,), 0, "zigzag", (3, 7, 1), None) == [
         ((0, 11), ((3, 3), (7, 7), (1, 1)))
@@ -66,8 +66,8 @@ def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
 def test_fused_document_prefix_gather_and_adjoint(
     world: int, window: int | None
 ) -> None:
-    from loom.kernels.cp_gather import _document_indices, query_regions
-    from loom.kernels.cp_gather_layout import (
+    from loom.kernels.attention.cp_gather import _document_indices, query_regions
+    from loom.kernels.attention.cp_gather_layout import (
         gather_document_prefixes,
         pack_document_grads,
     )
@@ -126,7 +126,7 @@ def test_fused_document_prefix_gather_and_adjoint(
 
 @pytest.mark.gpu
 def test_document_map_handles_more_than_65535_documents() -> None:
-    from loom.kernels.cp_gather_layout import document_indices
+    from loom.kernels.attention.cp_gather_layout import document_indices
 
     docs = 65536
     ids = torch.arange(docs, dtype=torch.int64, device="cuda")

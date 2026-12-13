@@ -15,7 +15,7 @@ from torch.distributed.tensor import DTensor
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
 from loom.models.gpt_oss import GptOssLM
 from loom.models.gpt_oss.packed_test import make_packed

@@ -70,7 +70,7 @@ def _attention(
         and cos.shape == (*q.shape[:2], 32)
         and torch.cuda.get_device_capability(q.device)[0] >= 9
     ):
-        from loom.kernels.rotary import rotary
+        from loom.kernels.attention.rotary import rotary
 
         q, k = rotary(q, k, cos, sin)
     else:

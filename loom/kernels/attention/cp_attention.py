@@ -18,7 +18,7 @@ from .cp_gather import GatherKV, Layout, query_regions
 from .fa4 import fa4_attention
 
 if TYPE_CHECKING:
-    from ..engine import PackedDocuments
+    from ...engine import PackedDocuments
 
 
 def context_parallel_attention(

@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from .engine import Microbatch, PackedDocuments
-from .kernels.cp_layout import aligned_document_lengths
+from .kernels.attention.cp_layout import aligned_document_lengths
 from .token_file import _equalize_calls
 
 

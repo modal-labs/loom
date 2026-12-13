@@ -24,7 +24,7 @@ from .engine import (
 )
 from .flops import estimate_model_flops
 from .hardware import require_training_gpu
-from .kernels.cp_layout import aligned_document_lengths
+from .kernels.attention.cp_layout import aligned_document_lengths
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .parallelism import ExpertParallel, Parallelism, default_ep_backend, expert_shards
 

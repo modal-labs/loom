@@ -40,7 +40,7 @@ class CausalAttention(nn.Module):
             else (projection(x) for projection in projections)
         )
         q, k, v = (tensor.view(shape) for tensor in projected)
-        from ..kernels.cp_attention import context_parallel_attention
+        from ..kernels.attention.cp_attention import context_parallel_attention
 
         y = context_parallel_attention(
             q,

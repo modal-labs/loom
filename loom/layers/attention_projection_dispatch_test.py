@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from loom._testing import build_test_gpt_oss
-from loom.kernels._testing import reference_attention
+from loom.kernels.attention._testing import reference_attention
 from loom.layers import linear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.models.gpt_oss import configure_gpt_oss_training
