@@ -24,11 +24,35 @@ from loom.kernels.attention.qsa_select import prepare_index
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
-from .attention import Attention
+from .attention import Attention, _query_widths, _runs
 from .checkpoint import PRESETS
 from .model import Qwen4Moe
 from .ple import PLE
 from .residual import HyperConnection, inject
+
+
+def test_sparse_cp_partitioning() -> None:
+    widths = (32768, 32768)
+    dense = _query_widths((65536,), widths)
+    sparse = _query_widths((65536,), widths, sparse=True)
+    assert widths[0] < sparse[0] < dense[0]
+    assert sum(sparse) == sum(widths)
+    small = (5120,) * 4
+    assert _query_widths((sum(small),), small, sparse=True) == small
+
+    # Each document resets the cost curve. Identical document groups should
+    # stay with their owners, with only the long document isolated per group.
+    docs = (512, 1024, 16384, 2048)
+    owners = (sum(docs),) * 4
+    assert _query_widths(docs * 4, owners, sparse=True) == owners
+    pairs = tuple((n, n) for n in docs) + ((511, 9001),)
+    assert list(_runs(pairs, sparse=True)) == [
+        pairs[:2],
+        pairs[2:3],
+        pairs[3:4],
+        pairs[4:],
+    ]
+    assert list(_runs(pairs, sparse=False)) == [pairs[:4], pairs[4:]]
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -148,7 +172,9 @@ def _reference(
     flags: Tensor | None,
 ) -> Tensor:
     # Each fixture document fits in one mask word.
-    assert flags is not None and flags.size(1) == 1
+    if flags is None:
+        flags = torch.full((q.size(0), 1), -1, dtype=torch.int32)
+    assert flags.size(1) == 1
     mask = torch.zeros(q.size(0), k.size(0), dtype=torch.bool)
     qs = ks = 0
     for nq, nk in lengths:
