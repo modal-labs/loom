@@ -16,17 +16,17 @@ from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
-from .base import Model
+from .base import Model, ModelPreset
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
+from .inkling2.checkpoint import PRESETS as _inkling2
 from .qwen3.checkpoint import PRESETS as _qwen3
 
 if TYPE_CHECKING:
     from .gpt_oss import GptOss
+    from .inkling2 import Inkling2
     from .qwen3 import Qwen3
 
-PRESETS = {**_gpt_oss, **_qwen3}
-GPT_OSS_PRESETS = frozenset(_gpt_oss)
-QWEN3_PRESETS = frozenset(_qwen3)
+PRESETS: dict[str, ModelPreset] = {**_gpt_oss, **_qwen3, **_inkling2}
 MODEL_NAMES = tuple(PRESETS)
 
 
@@ -83,6 +83,10 @@ def build_model(
     **kwargs: Unpack[_ModelOptions],
 ) -> Qwen3: ...
 @overload
+def build_model(
+    name: Literal["inkling-2-mini", "inkling-2-small"], **kwargs: Unpack[_ModelOptions]
+) -> Inkling2: ...
+@overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
 
@@ -129,8 +133,11 @@ def build_model(
             raise ValueError(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
+        preset = PRESETS.get(name)
+        defaults = {"train_mlp": preset.supports_mlp_lora} if preset else {}
         configs = tuple(
-            c if isinstance(c, LoRAConfig) else LoRAConfig(**c) for c in lora_adapters
+            c if isinstance(c, LoRAConfig) else LoRAConfig(**{**defaults, **c})
+            for c in lora_adapters
         )
         num_adapters = len(configs)
         lora_rank = max(c.rank for c in configs)
@@ -149,7 +156,7 @@ def build_model(
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
     if expert_weights is not None and (
-        name not in GPT_OSS_PRESETS
+        name not in _gpt_oss
         or weights != "pretrained"
         or expert_weights not in {"mxfp4", "bf16"}
     ):
@@ -159,7 +166,7 @@ def build_model(
     device = torch.device(device)
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
-    elif name in GPT_OSS_PRESETS:
+    elif name in _gpt_oss:
         from .gpt_oss import build_gpt_oss
 
         model = build_gpt_oss(
@@ -170,7 +177,17 @@ def build_model(
             expert_weights=expert_weights,
             parallelism=parallelism,
         )
-    elif name in QWEN3_PRESETS:
+    elif name in _inkling2:
+        from .inkling2 import build_inkling2
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("Inkling 2 uses a frozen base and requires LoRA")
+        if not configs and lora_rank:
+            configs = (LoRAConfig(lora_rank, train_mlp=False),) * num_adapters
+        if any(c.train_mlp for c in configs):
+            raise ValueError("Inkling 2 LoRA supports attention and unembed only")
+        model = build_inkling2(name, device, dtype, weights, parallelism=parallelism)
+    elif name in _qwen3:
         from .qwen3 import build_qwen3
 
         if _qwen3[name].fp8 and not lora_rank and device.type != "meta":

@@ -78,7 +78,7 @@ With CP2, `preact_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps ta
 
 ## Benchmark a fixed batch
 
-The benchmark replays one batch and scores every next token within each document. Set `--model` to a training preset or `package.module:factory`. Weights default to seeded random initialization. FP8 checkpoints require `--weights pretrained` and LoRA.
+The benchmark replays one batch and scores every next token within each document. Set `--model` to a training preset or `package.module:factory`. Weights default to seeded random initialization. Frozen quantized presets require `--weights pretrained` and LoRA.
 
 ```bash
 uv run python -m examples.prepare_data --context-length 32768 --cp 2 \

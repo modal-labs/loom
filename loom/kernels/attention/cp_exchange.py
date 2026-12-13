@@ -1,15 +1,22 @@
-"""Ulysses transposes and their exact adjoints, without saving activations."""
+"""Context-parallel exchanges for causal convolutions and Ulysses attention."""
 
 from __future__ import annotations
 
+from functools import lru_cache
+from itertools import accumulate
 from math import prod
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
+from torch.nn import functional as F
 
 from ..autograd import Function, FunctionCtx
+
+if TYPE_CHECKING:
+    from loom.parallelism import ContextShard
 
 
 def _exchange(
@@ -21,6 +28,96 @@ def _exchange(
         t, list(recv), list(send), group.group_name
     )
     return wait_tensor(out)
+
+
+@lru_cache(maxsize=128)
+def _halo_splits(
+    lengths: tuple[int, ...], rank: int, size: int
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Each peer needs the last `size` columns preceding its shard."""
+    offsets = tuple(accumulate(lengths, initial=0))
+
+    def overlap(src: int, dst: int) -> int:
+        if src >= dst:
+            return 0
+        start = max(offsets[src], offsets[dst] - size)
+        return max(0, offsets[src + 1] - start)
+
+    ranks = range(len(lengths))
+    return tuple(overlap(rank, i) for i in ranks), tuple(
+        overlap(i, rank) for i in ranks
+    )
+
+
+def left_halo(x: Tensor, size: int, shard: ContextShard | None) -> Tensor | None:
+    """Exchange the preceding rows of contiguous [B, T, ...] shards."""
+    if shard is None or not size or shard.group.size() == 1:
+        return None
+    lengths = shard.contiguous_lengths
+    send, recv = _halo_splits(lengths, shard.group.rank(), size)
+    # Normally only one neighbor needs a tail. Tiny shards can span multiple peers.
+    tails = [x[:, -n:] for n in send if n]
+    if len(tails) > 1:
+        tail = torch.cat(tails, dim=1)
+    else:
+        tail = tails[0] if tails else x[:, :0]
+    wire = tail.transpose(0, 1).contiguous()
+    if torch.is_grad_enabled() and not wire.requires_grad:
+        # Participate in the reverse exchange even on a rank with frozen inputs.
+        wire = wire.detach().requires_grad_()
+    halo = _exchange(wire, recv, send, shard.group).transpose(0, 1)
+    missing = size - sum(recv)
+    if missing:
+        halo = F.pad(halo, (0, 0) * (halo.ndim - 2) + (missing, 0))
+    return halo
+
+
+def add_left_halo_grad(dx: Tensor, dhalo: Tensor, shard: ContextShard) -> None:
+    """Add the adjoint of left_halo to a private [B, T, ...] gradient in place."""
+    size = dhalo.size(1)
+    if size == 0 or shard.group.size() == 1:
+        return
+    send, recv = _halo_splits(shard.contiguous_lengths, shard.group.rank(), size)
+    wire = dhalo[:, size - sum(recv) :].transpose(0, 1).contiguous()
+    tails = _exchange(wire, send, recv, shard.group).transpose(0, 1)
+    # Several successors can depend on the same tiny shard. Accumulate in
+    # rank order and touch only the tail instead of zero-padding a dense dX.
+    offset = 0
+    for n in send:
+        if n:
+            dx[:, -n:].add_(tails[:, offset : offset + n])
+            offset += n
+
+
+class _WindowKVCtx(FunctionCtx):
+    shard: ContextShard
+    size: int
+
+
+class WindowKV(Function):
+    """Exchange just the K/V prefix needed by a causal sliding window."""
+
+    @staticmethod
+    def forward(
+        ctx: _WindowKVCtx, k: Tensor, v: Tensor, size: int, shard: ContextShard
+    ) -> tuple[Tensor, Tensor]:
+        ctx.shard, ctx.size = shard, size
+        tail = torch.cat((k[:, -size:], v[:, -size:]), dim=-1)
+        prefix = left_halo(tail, size, shard)
+        assert prefix is not None
+        pk, pv = prefix.split((k.size(-1), v.size(-1)), dim=-1)
+        return torch.cat((pk, k), dim=1), torch.cat((pv, v), dim=1)
+
+    @staticmethod
+    def backward(
+        ctx: _WindowKVCtx, dk: Tensor, dv: Tensor
+    ) -> tuple[Tensor, Tensor, None, None]:
+        n = ctx.size
+        prefix = torch.cat((dk[:, :n], dv[:, :n]), dim=-1)
+        local = torch.cat((dk[:, n:], dv[:, n:]), dim=-1)
+        add_left_halo_grad(local, prefix, ctx.shard)
+        k, v = local.split((dk.size(-1), dv.size(-1)), dim=-1)
+        return k, v, None, None
 
 
 class _SequenceToHeadsCtx(FunctionCtx):

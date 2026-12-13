@@ -8,18 +8,6 @@ from torch import Tensor
 from ..autograd import Function, FunctionCtx
 
 
-def _inkling_gather(rows: Tensor, k: int) -> bool:
-    # Keep the compiled shape-generic implementation on other hardware and
-    # widths. These launches were selected on a GB200 at the Inkling EP16 shape.
-    return (
-        rows.is_cuda
-        and k == 8
-        and rows.size(1) == 4608
-        and rows.dtype == torch.bfloat16
-        and torch.cuda.get_device_capability(rows.device)[0] == 10
-    )
-
-
 class PermuteRows(Function):
     @staticmethod
     def forward(
@@ -43,9 +31,6 @@ def _sum_slots(grad: Tensor, inverse: Tensor, k: int) -> Tensor:
     )
 
 
-_sum_slots_cuda = torch.compile(_sum_slots, fullgraph=True, dynamic=True)
-
-
 class _DispatchRowsCtx(FunctionCtx):
     k: int
 
@@ -64,12 +49,11 @@ class DispatchRows(Function):
         ctx: _DispatchRowsCtx, grad: Tensor
     ) -> tuple[Tensor, None, None, None]:
         (inverse,) = ctx.saved_tensors
-        if _inkling_gather(grad, ctx.k):
+        if grad.is_cuda:
             from .routed_gather import gather_sum
 
             return gather_sum(grad, inverse, ctx.k), None, None, None
-        op = _sum_slots_cuda if grad.is_cuda else _sum_slots
-        return op(grad, inverse, ctx.k), None, None, None
+        return _sum_slots(grad, inverse, ctx.k), None, None, None
 
 
 def _weighted_sum(rows: Tensor, inverse: Tensor, scores: Tensor) -> Tensor:
@@ -90,31 +74,25 @@ def _weighted_adjoint(
     return drows, dscores
 
 
-_combine_cuda = torch.compile(_weighted_sum, fullgraph=True, dynamic=True)
-_dcombine_cuda = torch.compile(_weighted_adjoint, fullgraph=True, dynamic=True)
-
-
 class CombineRows(Function):
     @staticmethod
     def forward(
         ctx: FunctionCtx, rows: Tensor, order: Tensor, inverse: Tensor, scores: Tensor
     ) -> Tensor:
         ctx.save_for_backward(rows, order, inverse, scores)
-        if _inkling_gather(rows, scores.size(1)):
+        if rows.is_cuda:
             from .routed_gather import gather_sum
 
             return gather_sum(rows, inverse, scores.size(1), scores)
-        op = _combine_cuda if rows.is_cuda else _weighted_sum
-        return op(rows, inverse, scores)
+        return _weighted_sum(rows, inverse, scores)
 
     @staticmethod
     def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, None, None, Tensor]:
         rows, order, inverse, scores = ctx.saved_tensors
-        if _inkling_gather(rows, scores.size(1)):
+        if rows.is_cuda:
             from .routed_gather import route_adjoint
 
             drows, dscores = route_adjoint(grad, rows, order, scores)
         else:
-            op = _dcombine_cuda if rows.is_cuda else _weighted_adjoint
-            drows, dscores = op(grad, rows, order, inverse, scores)
+            drows, dscores = _weighted_adjoint(grad, rows, order, inverse, scores)
         return drows, None, None, dscores

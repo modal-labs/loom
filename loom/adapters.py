@@ -32,7 +32,12 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
         raise ValueError("Adapter layout does not match the reserved capacity")
     if any(c is not None and c.rank > model.max_lora_rank for c in configs):
         raise ValueError("Adapter rank exceeds max_lora_rank")
-    for target, layer in _layers(model):
+    layers = list(_layers(model))
+    available = {target for target, _ in layers}
+    for config in configs:
+        if config is not None:
+            config.validate_targets(available)
+    for target, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (
                 config.rank if config is not None and getattr(config, target) else 0
@@ -77,6 +82,7 @@ class AdapterSlot:
             raise ValueError(
                 f"Expected a LoRAConfig with rank <= max_lora_rank ({self.capacity})"
             )
+        config.validate_targets({target for target, _ in self.factors})
 
     @torch.no_grad()
     def reset(

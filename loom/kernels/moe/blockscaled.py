@@ -50,19 +50,27 @@ def _project(
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ..quack import gemm
-    from .inkling_dequant_cuda import (
-        cast_mxfp8_rows,
-        cast_nvfp4_rows,
-        rescale_nvfp4_output,
-    )
+    from .inkling_dequant_cuda import cast_mxfp8_rows, cast_nvfp4_rows
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
     if expert_scales is not None:
+        from .peer_gate import gate_mm
+
         values, scales, outer = cast_nvfp4_rows(x.contiguous(), cu, expert_scales)
-        a = BlockScaledOperand.from_parts(values, scales, "nvfp4")
-        accumulator = gemm(a, w, cu_seqlens_m=cu, out_dtype=torch.float32, tuned=False)
-        return rescale_nvfp4_output(accumulator, outer)
+        out = x.new_empty((x.size(0), w.shape[-1]))
+        gate_mm(
+            values,
+            w.qdata,
+            cu,
+            out,
+            fmt=DType.NVFP4,
+            scales=scales,
+            weight_scales=w.scale,
+            outer=outer,
+            pipelined=False,
+        )
+        return out
     if w.format.name == "mxfp4":
         from .mxfp4_cast import cast_mxfp4_rows
 
@@ -382,3 +390,53 @@ class NativeNVFP4Weight(_NativeWeight):
 
 NativeFP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
 NativePeerWeight = NativeFP4Weight | NativeMXFP8Weight
+
+
+class _LocalGateCtx(FunctionCtx[Tensor, Tensor | None, Tensor, Tensor]):
+    load_bank: Callable[[], NativePeerWeight]
+    topk: int
+    activation: str
+
+
+class LocalGateActivation(Function):
+    """Dispatch low-bit activations and encode the gate adjoint without BF16 intermediates."""
+
+    @staticmethod
+    def forward(
+        ctx: _LocalGateCtx,
+        x: Tensor,
+        order: Tensor,
+        inverse: Tensor,
+        cu: Tensor,
+        bank: NativePeerWeight,
+        topk: int,
+        activation: str,
+        save: DType,
+    ) -> Tensor:
+        from .peer_gate import local_gate_up
+        from .recompute import activate_and_save
+
+        pre = local_gate_up(x.contiguous(), order, cu, bank, topk)
+        act, saved, scales = activate_and_save(pre, None, None, activation, save)
+        ctx.save_for_backward(saved, scales, cu, inverse)
+        ctx.load_bank, ctx.topk, ctx.activation = bank.for_backward(), topk, activation
+        return act
+
+    @staticmethod
+    def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        from quack.blockscaled.operand import BlockScaledOperand
+
+        from ..quack import gemm
+        from .gated_mxfp8_backward import _launch_gated_backward
+        from .routed_gather import gather_sum
+
+        pre, scales, cu, inverse = ctx.saved_tensors
+        bank = ctx.load_bank()
+        rng = bank.grad_rng
+        rounding = rng.reserve_rounding(pre.numel()) if rng is not None else None
+        codes, sf = _launch_gated_backward(
+            pre, None, None, grad, cu, ctx.activation, None, rounding, scales
+        )
+        a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
+        dx = gemm(a, bank.materialize_adjoint(), cu_seqlens_m=cu, tuned=False)
+        return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

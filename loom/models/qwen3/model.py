@@ -43,6 +43,12 @@ class Qwen3(TransformersDecoder):
         quant = getattr(self.backbone.config, "quantization_config", None)
         return bool(quant and quant.get("quant_method") == "fp8")
 
+    def precision_metrics(
+        self, config: TrainingConfig, *, pretrained: bool
+    ) -> dict[str, object]:
+        dtype = DType.from_torch(self.backbone.embed_tokens.weight.dtype)
+        return {"projection_weights": DType.FP8_BLOCK if self.fp8 else dtype}
+
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
 

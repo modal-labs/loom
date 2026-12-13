@@ -18,6 +18,26 @@ def expert_shards(model: nn.Module) -> set[nn.Parameter]:
     return set(parameters())
 
 
+def owned_expert_range(
+    total: int, parallelism: Parallelism | None
+) -> tuple[int, int] | None:
+    """Select the checkpoint rows owned by this rank before loading packed weights."""
+    from torch import distributed as dist
+
+    if parallelism is None or parallelism.ep == 1:
+        return None
+    local, remainder = divmod(total, parallelism.ep)
+    if remainder:
+        raise ValueError(
+            f"{total} experts cannot be evenly sharded over EP{parallelism.ep}"
+        )
+    if not dist.is_initialized():
+        return None
+    parallelism.validate_runtime(dist.get_world_size())
+    start = (dist.get_rank() % parallelism.ep) * local
+    return start, start + local
+
+
 def default_ep_backend(ep: int) -> str:
     """Use direct peer communication on a supported local fabric."""
     from .hardware import peer_gpu_family
@@ -36,6 +56,17 @@ class ContextShard:
     global_length: int
     sequence_lengths: tuple[int, ...] | None = None
     sequence_layout: Literal["contiguous", "zigzag"] = "contiguous"
+
+    @property
+    def contiguous_lengths(self) -> tuple[int, ...]:
+        """Return each rank's physical width in global token order."""
+        if self.sequence_layout != "contiguous":
+            raise ValueError("Expected contiguous context shards")
+        if self.sequence_lengths is not None:
+            return self.sequence_lengths
+        from .engine import context_shard_widths
+
+        return context_shard_widths(self.global_length, self.group.size(), False)
 
 
 @dataclass(frozen=True)

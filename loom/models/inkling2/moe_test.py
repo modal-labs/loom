@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from torch.utils.checkpoint import checkpoint
+
+from loom.kernels.moe.inkling_quant import InklingPackedWeight
+from loom.models.inkling2.checkpoint import Inkling2Config
+from loom.models.inkling2.moe import MoE
+
+
+@pytest.mark.parametrize("layer_idx", [0, 5], ids=["nvfp4", "mxfp8"])
+def test_split_checkpoint_and_routed_input_gradient(
+    tmp_path: Path, layer_idx: int
+) -> None:
+    config = Inkling2Config(
+        hidden_size=64,
+        num_hidden_layers=6,
+        num_attention_heads=8,
+        intermediate_size=32,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+    )
+    mlp = MoE(config, layer_idx)
+    owner = MoE(config, layer_idx, expert_range=(2, 4))
+    rng = torch.Generator().manual_seed(53)
+    mlp.gate.weight.normal_(std=0.05, generator=rng)
+    mlp.gate.bias.normal_(std=0.15, generator=rng)
+    dense = []
+    for name, cols in (("w13_weight", 64), ("w2_weight", 32)):
+        packed = InklingPackedWeight.quantize(
+            torch.randn(4, 64, cols, generator=rng) * 0.05,
+            config.expert_dtype(layer_idx),
+        )
+        dense.append(packed.dequantize().float())
+        key = f"experts.{name}"
+        parts = {key: packed.values, f"{key}_scale": packed.block_scales}
+        if packed.expert_scales is not None:
+            parts[f"{key}_amax"] = packed.expert_scales * 2048
+            parts[f"{key}_outer_scale_denominator"] = torch.tensor([2048.0])
+        save_file(parts, tmp_path / name)
+        with safe_open(tmp_path / name, framework="pt") as reader:
+            mlp.load_experts(reader, "experts")
+            owner.load_experts(reader, "experts")
+    for key, part in mlp.experts.state_dict().items():
+        local = owner.experts.state_dict()[key]
+        assert torch.equal(local.view(torch.uint8), part[2:].view(torch.uint8))
+
+    mlp.prepare(None)
+    x = torch.randn(2, 5, 64, generator=rng, requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        routed = mlp.gate(x)
+    torch.testing.assert_close(routed, mlp.gate(x), atol=0, rtol=0)
+    actual = mlp(x)
+    probabilities = (x @ mlp.gate.weight.T).sigmoid()
+    ids = (probabilities + mlp.gate.bias).topk(2).indices
+    scores = probabilities.gather(-1, ids)
+    scores = 8 * scores / scores.sum(-1, keepdim=True)
+    w13, w2 = dense
+    gu = (w13[ids] @ x[:, :, None, :, None]).squeeze(-1)
+    gate, up = gu[..., ::2], gu[..., 1::2]
+    hidden = 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
+    outputs = (w2[ids] @ hidden.unsqueeze(-1)).squeeze(-1)
+    expected = (outputs * scores.unsqueeze(-1)).sum(-2)
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn(x.shape, generator=rng)
+    grad = torch.autograd.grad(actual, x, dy)
+    torch.testing.assert_close(grad, torch.autograd.grad(expected, x, dy))
+    replay = checkpoint(mlp, x, use_reentrant=False)
+    torch.testing.assert_close(replay, actual, atol=0, rtol=0)
+    torch.testing.assert_close(torch.autograd.grad(replay, x, dy), grad, atol=0, rtol=0)

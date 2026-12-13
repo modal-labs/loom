@@ -103,22 +103,3 @@ def _nvfp4_candidate(
     e0, e1 = tl.split(tl.reshape(e0 + e1, (GROUPS, 2, 2)))
     e0, e1 = tl.split(tl.reshape(e0 + e1, (GROUPS, 2)))
     return pair.to(tl.uint8), sf.to(tl.uint8, bitcast=True), e0 + e1
-
-
-@triton.jit
-def _rescale(
-    G: tl.tensor, S: tl.tensor, Y: tl.tensor, N: tl.constexpr, TILE: tl.constexpr
-) -> None:
-    row = tl.program_id(0)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    offset = row.to(tl.int64) * N + cols
-    x = tl.load(G + offset, cols < N, 0)
-    tl.store(Y + offset, (x * tl.load(S + row)).to(tl.bfloat16), cols < N)
-
-
-def rescale_nvfp4_output(accumulator: Tensor, scales: Tensor) -> Tensor:
-    m, n = accumulator.shape
-    out = torch.empty((m, n), device=accumulator.device, dtype=torch.bfloat16)
-    with torch.cuda.device(out.device):
-        _rescale[(m, triton.cdiv(n, 1024))](accumulator, scales, out, n, 1024)
-    return out

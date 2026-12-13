@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import replace
 from itertools import accumulate
 
 import torch
@@ -9,8 +12,10 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.engine import PackedDocuments
+from loom.kernels.attention.cp_exchange import _exchange
 from loom.kernels.attention.cp_layout import aligned_document_lengths
 from loom.models.gpt_oss import GptOss
+from loom.models.inkling2 import Inkling2
 from loom.parallelism import ContextShard
 
 
@@ -60,6 +65,48 @@ def _context_shard(
     )
 
 
+@contextmanager
+def _contiguous_shard(
+    head: nn.Module, tokens: Tensor, shard: ContextShard
+) -> Generator[tuple[Tensor, ContextShard]]:
+    """Run contiguous CP, restoring Miles' zigzag rows before the vocabulary projection."""
+    assert shard.packed is not None
+    group, width = shard.group, tokens.size(1)
+    rank, size = group.rank(), group.size()
+    lengths = shard.packed.physical_lengths
+    ranks = torch.arange(size, device="cpu")
+    zigzag = torch.cat((ranks, ranks.flip(0)))
+    # owners[i, j] is the Miles rank holding contiguous shard i's token j.
+    owners = torch.cat(
+        [zigzag.repeat_interleave(n // (2 * size)) for n in lengths]
+    ).view(size, width)
+    send = tuple((owners == rank).sum(1).tolist())
+    receive = tuple(torch.bincount(owners[rank], minlength=size).tolist())
+    # Each Miles rank already holds its tokens in increasing global order.
+    by_peer = owners[rank].argsort(stable=True).to(tokens.device)
+    rows = _exchange(tokens[0].contiguous(), receive, send, group)
+    ids = torch.empty_like(tokens).scatter_(1, by_peer[None], rows[None])
+
+    packed = PackedDocuments.from_lengths(
+        lengths, tokens.device, real_lengths=shard.packed.real_lengths
+    )
+    start = rank * width
+    contiguous = replace(
+        shard,
+        packed=packed,
+        start=start,
+        position_ids=packed.position_ids[:, start : start + width],
+        sequence_layout="contiguous",
+    )
+
+    def restore(_head: nn.Module, args: tuple[Tensor]) -> Tensor:
+        hidden = args[0][0].index_select(0, by_peer)
+        return _exchange(hidden, send, receive, group)[None]
+
+    with head.register_forward_pre_hook(restore):
+        yield ids, contiguous
+
+
 def miles_forward(
     model: nn.Module,
     batch: dict,
@@ -68,7 +115,7 @@ def miles_forward(
 ) -> Tensor:
     """Return full logits in the token layout emitted by Miles get_batch.
 
-    Each document starts at position zero. FA4 consumes packed THD directly.
+    Each document starts at position zero. Packed THD preserves those boundaries.
     Miles' response layout owns target shifting, mask selection and loss scaling.
     """
     if batch.get("multimodal_train_inputs"):
@@ -91,7 +138,7 @@ def miles_forward(
         if isinstance(model, nn.parallel.DistributedDataParallel)
         else model
     )
-    if isinstance(base, GptOss) and base.ep_backend == "peer":
+    if isinstance(base, (GptOss, Inkling2)) and base.ep_backend == "peer":
         assert base.expert_parallel is not None
         group = base.expert_parallel.group
         count = tokens.numel()
@@ -102,7 +149,11 @@ def miles_forward(
         if count > base.peer_tokens_per_rank:
             base.reserve_peer_workspace(1 << (count - 1).bit_length())
     if cp_group is not None:
-        return model(tokens, context_parallel=_context_shard(batch, tokens, cp_group))
+        shard = _context_shard(batch, tokens, cp_group)
+        if isinstance(base, Inkling2):
+            with _contiguous_shard(base.lm_head, tokens, shard) as (ids, contiguous):
+                return model(ids, context_parallel=contiguous)
+        return model(tokens, context_parallel=shard)
 
     slots = batch.get("adapter_slots")
     order = list(range(len(lengths)))

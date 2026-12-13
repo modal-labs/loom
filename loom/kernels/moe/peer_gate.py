@@ -58,12 +58,13 @@ def _gather_packed(
     LOW_WIDTH: tl.constexpr,
     LOW_TILE: tl.constexpr,
     LOW_BASE_BYTES: tl.constexpr,
+    LOCAL: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     slot = tl.load(SOURCE + row)
     owner = tl.maximum(slot >> 32, 0)
     token = (slot & 0xFFFFFFFF) // TOPK
-    peer_base = tl.load(PEERS + owner)
+    peer_base = PEERS.to(tl.int64) if LOCAL else tl.load(PEERS + owner)
     record = (peer_base + token * STRIDE).to(tl.pointer_type(tl.uint8))
     col = tl.arange(0, WIDTH)
     q = tl.load(record + col, (col < CODE_BYTES) & (slot >= 0), 0)
@@ -189,6 +190,8 @@ def _stage(
     topk: int,
     local_low: torch.Tensor | None = None,
     low_offset: int = 0,
+    *,
+    local: bool = False,
 ) -> _Operands:
     m = source.numel()
     e, _, k = bank.shape
@@ -226,10 +229,45 @@ def _stage(
         width,
         min(2048, next_power_of_2(max(1, width))),
         low_offset,
+        local,
         num_warps=4,
     )
     sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
     return q.view(bank.forward_operand.qdata.dtype), scales.view(sf_dtype), outer
+
+
+def local_gate_up(
+    x: torch.Tensor,
+    order: torch.Tensor,
+    cu: torch.Tensor,
+    bank: NativePeerWeight,
+    topk: int,
+) -> torch.Tensor:
+    """Encode once per token and gather compressed rows in expert order."""
+    from .nvfp4_peer_gather import _pack_mxfp8_rows, _pack_source_rows
+
+    m, k = x.shape
+    _, _, stride = _record_layout(k, bank.weight_format)
+    records = x.new_empty((m, stride), dtype=torch.uint8)
+    if bank.weight_format == DType.NVFP4:
+        _pack_source_rows[(m,)](
+            x,
+            records,
+            k,
+            stride,
+            next_power_of_2(k),
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+    else:
+        tile = min(2048, next_power_of_2(k))
+        _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
+            x, records, k, stride, tile, num_warps=2
+        )
+    operands = _stage(order, cu, bank, records, topk, local=True)
+    out = x.new_empty((order.numel(), bank.shape[1]))
+    _gate_up(operands, cu, bank, out)
+    return out
 
 
 def _gate_up(
@@ -238,7 +276,7 @@ def _gate_up(
     bank: NativePeerWeight,
     out: torch.Tensor,
     *,
-    pipelined: bool = False,
+    chunk_rows: int | None = None,
     bias: torch.Tensor | None = None,
 ) -> None:
     q, scales, outer = operands
@@ -253,7 +291,8 @@ def _gate_up(
         weight_scales=weight.scale,
         outer=outer,
         bias=bias,
-        pipelined=pipelined,
+        pipelined=chunk_rows is not None,
+        chunk_rows=chunk_rows,
     )
 
 
@@ -269,12 +308,17 @@ def gate_mm(
     outer: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     pipelined: bool = True,
+    chunk_rows: int | None = None,
 ) -> None:
     capability = torch.cuda.get_device_capability(out.device)
+    # A short final wave must reuse the full wave's GEMM. Compiling a new
+    # tile on a single rank stalls all its peers at the next barrier.
     config = (
         default_config(out.device)
         if fmt == DType.BF16
-        else blockscaled_default_config(*out.shape, capability[0])
+        else blockscaled_default_config(
+            chunk_rows or out.size(0), out.size(1), capability[0]
+        )
     )
     kernel, arguments = _compile(
         capability,
@@ -393,7 +437,14 @@ def gather_gate_up(
         consumer = torch.cuda.current_stream(source.device)
         for wave, operands in stage_waves(cu, m, chunk_rows, gather_stream, gather):
             consumer.wait_event(wave.ready)
-            _gate_up(operands, wave.cu, bank, out[wave.rows], pipelined=True, bias=bias)
+            _gate_up(
+                operands,
+                wave.cu,
+                bank,
+                out[wave.rows],
+                chunk_rows=chunk_rows,
+                bias=bias,
+            )
             for tensor in operands:
                 if tensor is not None:
                     tensor.record_stream(consumer)

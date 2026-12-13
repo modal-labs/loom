@@ -212,14 +212,17 @@ def _project_source(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MoEWorkspace:
-    """Bounds for a peer workspace shared across layers on the same mesh."""
+    """Bounds for a peer workspace shared across layers on the same mesh.
+
+    Set compute=None to infer the arithmetic from each layer's weight banks.
+    """
 
     tokens_per_rank: int
     topk: int
     hidden: int
     experts_per_rank: int
     lora_rank: int = 0
-    compute: DType = DType.BF16
+    compute: DType | None = DType.BF16
     rounding_rng: SeedGenerator | None = None
 
 
@@ -324,6 +327,7 @@ def build_moe_plan(
         from ..kernels.moe.native_peer import prepare_native_peer_moe
 
         if peer.compute not in (
+            None,
             DType.BF16,
             DType.MXFP8,
             DType.MXFP4,
@@ -331,8 +335,8 @@ def build_moe_plan(
             DType.FP8_BLOCK,
         ):
             raise ValueError("unsupported expert peer precision")
-        if kernel_options and peer.compute in (DType.MXFP4, DType.NVFP4):
-            raise ValueError("FP4 peer routing owns its kernel schedule")
+        if kernel_options and peer.compute in (None, DType.MXFP4, DType.NVFP4):
+            raise ValueError("Mixed and FP4 peer routing own their kernel schedules")
         family = require_training_gpu(device)
         peer_plan = prepare_native_peer_moe(
             group,
@@ -589,7 +593,16 @@ def _grouped_routes(
 
     if lora is not None and projection_stream is None:
         reduced = project(lora)
-    if lora is not None and schedule == "packed":
+    if group is None and lora is None and plan._backend == "cute":
+        from ..kernels.moe.cute_mlp import routed_mlp
+
+        # The built-in local kernel can quantize one copy of each source row.
+        if local_mlp is routed_mlp:
+            options["local_routes"] = routes.order, slot_inverse, top_k
+            send_rows = states
+        else:
+            send_rows = dispatch(states)
+    elif lora is not None and schedule == "packed":
         send_rows = dispatch(torch.cat((states, reduced), dim=1))
     else:
         send_rows = dispatch(states)

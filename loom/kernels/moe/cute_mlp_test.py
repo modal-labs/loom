@@ -158,6 +158,58 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
         assert err < 0.02, err.item()
 
 
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
+    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
+    from loom.kernels.moe.cute_mlp import routed_mlp
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.routed_rows import CombineRows, DispatchRows
+    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers.moe import build_moe_plan, run_moe
+
+    torch.manual_seed(50)
+    x = torch.randn(149, 352, dtype=torch.bfloat16, device="cuda")
+    x[0] = 0
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+    ids = torch.rand(149, 3, device=x.device).topk(2).indices
+    scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
+    rng = SeedGenerator(19, x.device)
+
+    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+        weight = torch.randn(4, n, k, device=x.device) * 0.02
+        packed = InklingPackedWeight.quantize(weight, fmt)
+        if fmt == "nvfp4":
+            return NativeNVFP4Weight.prepare(
+                packed, adjoint_mode="dynamic-rne", grad_rng=rng
+            )
+        return NativeMXFP8Weight.prepare(packed, grad_rng=rng)
+
+    gate, down = bank(448, 352), bank(352, 224)
+    plan = build_moe_plan(x.device, activation="softcapped_swiglu")
+    seed = rng.state_dict()
+    actual = run_moe(plan, x, ids, scores, gate, down)
+    grads = torch.autograd.grad(actual, (x, scores), dy)
+    rng.load_state_dict(seed)
+    keys, order = ids.flatten().sort(stable=True)
+    inverse = order.argsort()
+    rows = DispatchRows.apply(x, order // 2, inverse, 2)
+    ends = torch.searchsorted(keys, torch.arange(1, 5, device=x.device)).int()
+    out = routed_mlp(
+        rows,
+        ends,
+        gate,
+        down,
+        activation=plan.activation,
+        save_preactivation=plan.save_preactivation,
+    )
+    expected = CombineRows.apply(out, order, inverse, scores)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        grads, torch.autograd.grad(expected, (x, scores), dy), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize(
     ("fmt", "activation"), [("nvfp4", "softcapped_swiglu"), ("mxfp8", "clipped_swiglu")]
 )

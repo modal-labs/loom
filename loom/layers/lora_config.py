@@ -18,3 +18,8 @@ class LoRAConfig:
         targets = (self.train_attn, self.train_mlp, self.train_unembed)
         if any(type(enabled) is not bool for enabled in targets) or not any(targets):
             raise ValueError("Select at least one LoRA target using boolean flags")
+
+    def validate_targets(self, available: set[str]) -> None:
+        for field in ("train_attn", "train_mlp", "train_unembed"):
+            if getattr(self, field) and field not in available:
+                raise ValueError(f"Model has no configured LoRA targets for {field}")

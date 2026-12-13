@@ -14,7 +14,8 @@ from loom.layers.head import chunked_target_logprobs
 
 
 def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
-    head = torch.nn.Linear(8, 17)
+    # Custom eager heads need not expose out_features.
+    head = torch.nn.Sequential(torch.nn.Linear(8, 17))
     x = torch.randn(2, 5, 8, requires_grad=True)
     ids = torch.arange(10).view(2, 5)
     labels = torch.stack((ids, ids, ids + 1), dim=-1)
@@ -31,11 +32,29 @@ def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
     )
 
 
+@pytest.mark.parametrize("backend", ["eager", "combined", "fused"])
+def test_head_rejects_invalid_vocabulary_and_softcap(backend: str) -> None:
+    if backend == "fused":
+        pytest.importorskip("triton")
+    head = torch.nn.Linear(4, 8).requires_grad_(False)
+    setattr(head, "loom_head_backend", backend)
+    x = torch.randn(1, 2, 4)
+    ids = torch.tensor([[0, 8]])
+    for vocab in (0, 9):
+        with pytest.raises(ValueError, match="vocab_size"):
+            chunked_target_logprobs(x, head, ids, 2, vocab_size=vocab)
+    for cap in (0.0, -1.0, math.inf, math.nan):
+        with pytest.raises(ValueError, match="softcap"):
+            chunked_target_logprobs(x, head, ids, 2, softcap=cap)
+
+
 def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None:
     torch.manual_seed(107)
     model = build_test_gpt_oss(
         lora_adapters=[{"rank": r, "train_mlp": False} for r in (2, 3, 4)]
     )
+    # Both head paths must exclude checkpoint padding even without softcapping.
+    model.vocab_size -= 3
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("lora_B.weight"):
@@ -77,7 +96,13 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
 
 
 @pytest.mark.gpu(sm_min=80)
-def test_combined_head_mixed_adapters_and_updated_weights() -> None:
+@pytest.mark.parametrize(
+    "vocab_size,softcap", [(2301, None), (2187, 2.0), (2176, None)]
+)
+def test_combined_head_mixed_adapters_and_updated_weights(
+    vocab_size: int,
+    softcap: float | None,
+) -> None:
     torch.manual_seed(610)
     base = torch.nn.Linear(64, 2301, bias=False, device="cuda", dtype=torch.bfloat16)
     head = LoRALinear(
@@ -85,7 +110,7 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
     )
     head.loom_head_backend = "combined"
     slots = torch.tensor([[0] * 7 + [1] * 2 + [2] * 4], device="cuda")
-    ids = torch.randint(2301, slots.shape, device="cuda")
+    ids = torch.randint(vocab_size, slots.shape, device="cuda")
     route = AdapterRouting.from_tokens(slots, ids, head.num_adapters)
     mask = torch.arange(ids.numel(), device="cuda").view_as(ids) % 3 != 1
     x = torch.randn(
@@ -105,17 +130,28 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
                     z = rows @ adapter.lora_A.weight.bfloat16().T
                     scores += z.double() @ adapter.lora_B.weight.bfloat16().double().T
                 parts.append(scores)
-        logits = torch.cat(parts).float().requires_grad_()
+        raw = torch.cat(parts).float().requires_grad_()
+        logits = raw[:, :vocab_size]
+        if softcap is not None:
+            logits = torch.tanh(logits / softcap) * softcap
         expected = (
             torch.nn.functional.cross_entropy(
                 logits.double(), ids.masked_fill(~mask, -100).flatten(), reduction="sum"
             )
             * scale
         )
-        (dlogits,) = torch.autograd.grad(expected, logits)
+        (dlogits,) = torch.autograd.grad(expected, raw)
         candidates = torch.stack([ids, ids.roll(1, -1)], dim=-1)
         with use_adapter_routing(route):
-            selected = chunked_target_logprobs(x, head, ids, 5, target_ids=candidates)
+            selected = chunked_target_logprobs(
+                x,
+                head,
+                ids,
+                5,
+                target_ids=candidates,
+                vocab_size=vocab_size,
+                softcap=softcap,
+            )
         expected_scores = logits.log_softmax(-1).unsqueeze(0).gather(-1, candidates)
         torch.testing.assert_close(selected, expected_scores, atol=2e-6, rtol=1e-6)
         selected_dx = torch.autograd.grad(-selected[mask][:, 0].sum() * scale, x)[0]
@@ -125,7 +161,15 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
                 head(x), inputs, dlogits.bfloat16().unsqueeze(0), allow_unused=True
             )
             actual = chunked_target_logprobs(
-                x, head, ids, 5, target_ids=ids, target_mask=mask, loss_scale=scale
+                x,
+                head,
+                ids,
+                5,
+                target_ids=ids,
+                target_mask=mask,
+                loss_scale=scale,
+                vocab_size=vocab_size,
+                softcap=softcap,
             )
         torch.testing.assert_close(actual, expected.float(), atol=2e-6, rtol=1e-6)
         grads = torch.autograd.grad(actual, inputs, allow_unused=True)
@@ -137,8 +181,30 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
                 assert g is None
             else:
                 assert g.dtype == r.dtype
+                if g.size(0) == base.out_features:
+                    assert not g[vocab_size:].count_nonzero()
                 # Chunked BF16 products accumulate into FP32 adapter gradients.
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
+
+
+@pytest.mark.gpu(sm_min=80)
+def test_aligned_head_adjoint_clears_invalid_columns() -> None:
+    from loom.kernels.logprobs import _adjoint, _logprobs
+
+    # Six padding columns after a partial vocabulary tile. A masked -inf logit
+    # would give 0 * inf in the softcap derivative without explicit zeroing.
+    raw = torch.randn(3, 4104, device="cuda")
+    raw[:, 4098:] = torch.nan
+    ids = torch.tensor([[4097, 4097], [0, 3], [-100, -100]], device="cuda")
+    for labels in (ids[:, :1].contiguous(), ids):
+        logits = raw.clone()[:, :4098]
+        out = logits.new_empty(labels.shape)
+        stats = _logprobs(logits, labels, out, softcap=2.0)
+        grad = torch.full_like(raw, torch.nan, dtype=torch.bfloat16)
+        _adjoint(logits, labels, stats, torch.ones_like(out), grad, softcap=2.0)
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(grad).all()
+        assert not grad[:, 4098:].count_nonzero()
 
 
 @pytest.mark.gpu(sm_min=80)
@@ -164,7 +230,10 @@ def test_combined_head_preserves_tiny_confident_target_gradient() -> None:
 
 
 @pytest.mark.gpu
-def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
+@pytest.mark.parametrize("softcap", [None, 2.0])
+def test_frozen_head_matches_logprobs_and_nonuniform_adjoints(
+    softcap: float | None,
+) -> None:
     torch.manual_seed(273)
     dtype = (
         torch.bfloat16
@@ -174,13 +243,23 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
     head = torch.nn.Linear(
         64, 2301, bias=True, device="cuda", dtype=dtype
     ).requires_grad_(False)
-    ids = torch.randint(2301, (2, 17), device="cuda")
+    vocab = 2301 if softcap is None else 2187
+    ids = torch.randint(vocab, (2, 17), device="cuda")
     ids[:, 5] = -100
     x = torch.randn(2, 17, 64, dtype=dtype, device="cuda").requires_grad_()
     other = x.detach().clone().requires_grad_()
     upstream = torch.linspace(-1.5, 2.5, 32, device="cuda").reshape(2, 16)
     upstream[:, 1::3] = 0
-    expected = chunked_target_logprobs(x, head, ids, 7)
+    if softcap is None:
+        expected = chunked_target_logprobs(x, head, ids, 7)
+    else:
+        logits = torch.nn.functional.linear(
+            x.float(), head.weight.float(), head.bias.float()
+        )
+        logits = softcap * (logits[:, :-1, :vocab] / softcap).tanh()
+        expected = -torch.nn.functional.cross_entropy(
+            logits.mT, ids[:, 1:], reduction="none"
+        )
     expected.backward(upstream)
     setattr(head, "loom_head_backend", "fused")
     saved = []
@@ -190,7 +269,9 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
         return tensor
 
     with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
-        actual = chunked_target_logprobs(other, head, ids, 7)
+        actual = chunked_target_logprobs(
+            other, head, ids, 7, vocab_size=vocab, softcap=softcap
+        )
     assert saved == [(32, 64)]
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-6)
     actual.backward(upstream)
@@ -202,7 +283,12 @@ def test_frozen_head_matches_logprobs_and_nonuniform_adjoints() -> None:
     assert relative.item() < 0.007
     with torch.no_grad():
         torch.testing.assert_close(
-            chunked_target_logprobs(other, head, ids, 7), expected, atol=2e-5, rtol=2e-6
+            chunked_target_logprobs(
+                other, head, ids, 7, vocab_size=vocab, softcap=softcap
+            ),
+            expected,
+            atol=2e-5,
+            rtol=2e-6,
         )
 
 

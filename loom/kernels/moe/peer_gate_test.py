@@ -21,7 +21,8 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     from loom.kernels.moe.peer_gate import gather_gate_up
 
     torch.manual_seed(652)
-    e, t, n, topk = 5, 59, 128, 4
+    # Two full waves and a two-row tail below QuACK's small-M threshold.
+    e, t, n, topk = 5, 257, 256, 4
     h = 2272 if fmt == "mxfp8" else 352
     m = t * topk
     x = torch.randn((t, h), device="cuda", dtype=torch.bfloat16)
@@ -64,7 +65,7 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
             local_low=local_low,
             bias=bias,
             gather_stream=producer,
-            chunk_rows=47,
+            chunk_rows=513,
         )
 
     gate()

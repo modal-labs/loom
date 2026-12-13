@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
-from loom_miles.forward import miles_forward
+from loom_miles.forward import _context_shard, _contiguous_shard, miles_forward
 
 
 @pytest.mark.parametrize(
@@ -96,3 +98,45 @@ def test_sharded_or_ambiguous_miles_pack_rejected() -> None:
     batch["cu_seqlens_host"] = (0, 4, 6)
     with pytest.raises(ValueError, match="CP=1"):
         miles_forward(model, batch)
+
+
+def _check_contiguous_cp(rank: int, init: str) -> None:
+    dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
+    try:
+        group = dist.group.WORLD
+        assert group is not None
+        # Two padded documents and a separate alignment tail. Token IDs are
+        # physical offsets, so each direction of the permutation can be checked.
+        rows = (
+            [0, 1, 6, 7, 8, 9, 10, 17, 18, 19, 20, 23],
+            [2, 3, 4, 5, 11, 12, 13, 14, 15, 16, 21, 22],
+        )[rank]
+        tokens = torch.tensor([rows])
+        positions = torch.cat([torch.arange(n) for n in (8, 12, 4)])
+        miles_positions = positions.clone()
+        miles_positions[5:8] = miles_positions[18:] = 0
+        batch = dict(
+            total_lengths=(5, 10),
+            position_ids=miles_positions[tokens],
+            cu_seqlens_host=(0, 8, 20, 24),
+            cu_seqlens=torch.tensor([0, 8, 20, 24], dtype=torch.int32),
+        )
+        head = torch.nn.Identity()
+        shard = _context_shard(batch, tokens, group)
+        with _contiguous_shard(head, tokens, shard) as (ids, cp):
+            assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
+            assert cp.start == rank * 12 and cp.sequence_layout == "contiguous"
+            torch.testing.assert_close(ids[0], torch.arange(24).chunk(2)[rank])
+            torch.testing.assert_close(cp.position_ids, positions[ids])
+            hidden = ids.float().unsqueeze(-1).requires_grad_()
+            output = head(hidden)
+        torch.testing.assert_close(output[..., 0], tokens.float())
+        output.backward(output.detach())
+        torch.testing.assert_close(hidden.grad, hidden)
+        assert head(hidden) is hidden
+    finally:
+        dist.destroy_process_group()
+
+
+def test_miles_contiguous_cp_roundtrip(tmp_path: Path) -> None:
+    run_cpu_workers(_check_contiguous_cp, (tmp_path / "init").as_uri())

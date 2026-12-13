@@ -336,9 +336,12 @@ def _return_gate_grad(
     return dx, _sum_peer_rows(low_pointers, dest, dlow.size(1), plan)
 
 
-class _PeerGateUpCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
+class _PeerGateUpCtx(
+    FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
+):
     load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
+    activation: str | None
 
 
 class _PeerGateUp(Function):
@@ -355,9 +358,21 @@ class _PeerGateUp(Function):
         plan: NativePeerPlan,
         events: dict[str, torch.cuda.Event] | None,
         bias: Tensor | None,
+        activation: str | None = None,
     ) -> tuple[Tensor, Tensor]:
         pre, local_low = _dispatch_gate_up(x, low, source, cu, bank, plan, events, bias)
-        ctx.save_for_backward(cu, dest, slots if plan.scatter_dx else None)
+        ctx.activation = activation
+        saved = scales = None
+        if activation is not None:
+            from .recompute import activate_and_save
+
+            assert plan.save_preactivation is not None
+            pre, saved, scales = activate_and_save(
+                pre, None, None, activation, plan.save_preactivation
+            )
+        ctx.save_for_backward(
+            cu, dest, slots if plan.scatter_dx else None, saved, scales
+        )
         ctx.load_bank, ctx.plan = bank.for_backward(), plan
         return pre, local_low
 
@@ -365,11 +380,30 @@ class _PeerGateUp(Function):
     def backward(
         ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
-        cu, dest, slots = ctx.saved_tensors
+        cu, dest, slots, saved, saved_scales = ctx.saved_tensors
+        scales = None
+        if saved is not None:
+            # Frozen experts can write the activation adjoint straight to the
+            # MXFP8 operand consumed by the return scatter.
+            from .gated_mxfp8_backward import _launch_gated_backward
+
+            assert ctx.activation is not None
+            rounding = ctx.plan.reserve_activation_grad(saved.numel())
+            dpre, scales = _launch_gated_backward(
+                saved,
+                None,
+                None,
+                dpre,
+                cu,
+                ctx.activation,
+                None,
+                rounding,
+                saved_scales,
+            )
         with torch.profiler.record_function("Gate/up projection backward"):
             dx, dshared = _return_gate_grad(
                 dpre.contiguous(),
-                None,
+                scales,
                 dlow,
                 cu,
                 dest,
@@ -377,7 +411,7 @@ class _PeerGateUp(Function):
                 ctx.load_bank(),
                 ctx.plan,
             )
-            return (dx, dshared) + (None,) * 8
+            return (dx, dshared) + (None,) * (len(ctx.needs_input_grad) - 2)
 
 
 def _sum_peer_rows(
@@ -469,9 +503,9 @@ def _replay_down_grad(
     bank: NativePeerWeight,
     ordered: bool,
     activation: str,
-    reduced: Tensor,
-    down_b: Tensor,
-    lora_cu: Tensor,
+    reduced: Tensor | None,
+    down_b: Tensor | None,
+    lora_cu: Tensor | None,
     bias: Tensor | None,
     operand: Tensor,
     scales: Tensor | None,
@@ -484,12 +518,20 @@ def _replay_down_grad(
     owner[: plan.tokens].copy_(grad)
     route.buffers[1][0][: scores.numel()].copy_(scores.view(-1))
     route.synchronize()
-    if down_b.ndim == 2:
-        residual = F.linear(reduced, down_b)
-    else:
-        from ..quack import gemm
+    residual = None
+    if down_b is not None:
+        assert reduced is not None
+        if down_b.ndim == 2:
+            residual = F.linear(reduced, down_b)
+        else:
+            from ..quack import gemm
 
-        residual = gemm(reduced, down_b.mT, cu_seqlens_m=lora_cu, tuned=False)
+            residual = gemm(reduced, down_b.mT, cu_seqlens_m=lora_cu, tuned=False)
+    dy = (
+        residual
+        if residual is not None
+        else grad.new_empty((source.numel(), plan.hidden))
+    )
     # The original dispatch map was cloned in forward. Its symmetric int64
     # workspace can now receive FP32 dots, and the wide buffer can hold W2.
     values = route.buffers[0][0][: route.max_rows * plan.hidden].view(-1, plan.hidden)
@@ -509,7 +551,7 @@ def _replay_down_grad(
             route.route_pointers,
             source,
             values,
-            residual,
+            dy,
             plan.slots.stride,
             plan.hidden,
             plan.topk,
@@ -520,12 +562,18 @@ def _replay_down_grad(
     ds = (
         route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
     )
-    return residual, ds
+    return dy, ds
 
 
-# Saved only for the W2 replay path. Bias and the packed operand scales are optional.
+# Optional LoRA inputs and bias, followed by the W2 operand and its scales.
 type _DownReplay = tuple[
-    Tensor, Tensor, Tensor, Tensor | None, Tensor, Tensor | None, Tensor | None
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor,
+    Tensor | None,
+    Tensor | None,
 ]
 
 
@@ -599,6 +647,16 @@ class _PeerDown(Function):
                 else (mixed, None, None)
             )
             replay = reduced, down_b, lora_cu, bias, *operand
+        elif (
+            residual is None
+            and isinstance(bank, NativePeerWeight)
+            and plan.save_preactivation == DType.MXFP8
+            and plan.replay_down
+            and not plan.push_dy
+        ):
+            # A frozen expert needs only the original packed input for dScores.
+            # Empty owners have no packed operand but must join the same exchanges.
+            replay = None, None, None, bias, *(packed or (act, None, None))
         plan.route.synchronize()
         y = act.new_empty((plan.tokens, plan.hidden))
         # Even a frozen router can propagate score gradients to earlier adapters.
@@ -945,21 +1003,23 @@ def native_peer_moe(
         source, slots, source.numel(), plan.slots.stride, 256
     )
     if lora is None:
-        pre, _ = gate_op.apply(
-            x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
-        )
-        if plan.save_preactivation is None:
-            act = gated_activation(pre, activation=activation)
+        args = x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
+        if native and plan.scatter_dx and plan.save_preactivation is not None:
+            act, _ = _PeerGateUp.apply(*args, MoEActivation(activation).value)
         else:
-            from .recompute import checkpointed_activation
+            pre, _ = gate_op.apply(*args)
+            if plan.save_preactivation is None:
+                act = gated_activation(pre, activation=activation)
+            else:
+                from .recompute import checkpointed_activation
 
-            act, _ = checkpointed_activation(
-                pre,
-                None,
-                None,
-                MoEActivation(activation).value,
-                plan.save_preactivation,
-            )
+                act, _ = checkpointed_activation(
+                    pre,
+                    None,
+                    None,
+                    MoEActivation(activation).value,
+                    plan.save_preactivation,
+                )
         return _PeerDown.apply(
             act,
             None,
