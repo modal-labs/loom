@@ -16,7 +16,7 @@ def _validate_lora(args: argparse.Namespace) -> None:
     from miles.utils.lora.arguments import _resolve_lora_targets, load_hf_config
     from miles.utils.lora.utils import targets_expert_leaves
 
-    from . import inkling2
+    from . import inkling2, qwen
 
     if args.multi_lora_n_adapters:
         raise ValueError(
@@ -50,11 +50,20 @@ def _validate_lora(args: argparse.Namespace) -> None:
             parse_lora_targets(args.target_modules),
             parse_lora_targets(args.exclude_modules),
         )
+    elif config.model_type in qwen.FAMILIES:
+        args.hf_lora_targets = qwen.resolve_targets(args, config)
     else:
         args.hf_lora_targets = _resolve_lora_targets(args, config)
-    args.lora_adapter_targets = list(args.hf_lora_targets)
+    if config.model_type in qwen.FAMILIES:
+        from miles.utils.lora.hf_lora_targets import gdn_in_proj_served_targets
+
+        args.lora_adapter_targets = gdn_in_proj_served_targets(
+            args.hf_lora_targets, args.hf_lora_targets
+        )
+    else:
+        args.lora_adapter_targets = list(args.hf_lora_targets)
     if (
-        config.model_type == "gpt_oss"
+        config.model_type in {"gpt_oss", "qwen3_5_moe", "qwen4_moe"}
         and targets_expert_leaves(args.hf_lora_targets)
         and not args.experts_shared_outer_loras
     ):
@@ -168,9 +177,10 @@ def patch_miles() -> None:
     ) -> argparse.Namespace:
         if extra_args_provider is None or not loom_selected():
             return load(extra_args_provider)
-        from .inkling2 import register_configs
+        from . import inkling2, qwen
 
-        register_configs()
+        inkling2.register_configs()
+        qwen.register_config()
         # Register EP before Miles captures which fields belong to config.backend.
         parser = fsdp_args.build_fsdp_parser()
         parser.prog = "Loom training (Miles)"

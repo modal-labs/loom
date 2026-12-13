@@ -19,6 +19,10 @@ from loom.models.inkling2 import Inkling2, build_inkling2
 from loom.models.inkling2.checkpoint import Inkling2Preset
 from loom.models.qwen3 import Qwen3, load_pretrained
 from loom.models.qwen3.checkpoint import Qwen3Preset
+from loom.models.qwen3_5.checkpoint import HybridPreset
+from loom.models.qwen3_5.loader import build_hybrid
+from loom.models.qwen3_5.model import Qwen3_5
+from loom.models.qwen3_5.moe import Experts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
@@ -27,10 +31,10 @@ from loom.train import (
     prepare_model,
 )
 
-from . import inkling2
+from . import inkling2, qwen
 from .parallel import parallelism
 
-type Policy = GptOss | Qwen3 | Inkling2
+type Policy = GptOss | Qwen3 | Inkling2 | Qwen3_5
 
 
 def _load(
@@ -38,6 +42,11 @@ def _load(
 ) -> Policy:
     official = {preset.checkpoint: name for name, preset in PRESETS.items()}
     if name := official.get(str(checkpoint)):
+        preset = PRESETS[name]
+        if isinstance(preset, HybridPreset):
+            return build_hybrid(
+                preset, device, torch.bfloat16, "pretrained", parallelism=layout
+            )
         if isinstance(PRESETS[name], Inkling2Preset):
             return build_inkling2(
                 name, device, torch.bfloat16, "pretrained", parallelism=layout
@@ -64,7 +73,19 @@ def _load(
     from transformers import AutoConfig, GptOssForCausalLM
 
     inkling2.register_configs()
+    qwen.register_config()
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
+    if config.model_type in qwen.FAMILIES:
+        if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
+            raise ValueError("Hybrid Qwen requires an indexed safetensors checkpoint")
+        return build_hybrid(
+            qwen.local_preset(config),
+            device,
+            torch.bfloat16,
+            "pretrained",
+            parallelism=layout,
+            directory=Path(checkpoint),
+        )
     if name := inkling2.PRESET_BY_TYPE.get(config.model_type):
         return build_inkling2(
             name,
@@ -116,6 +137,8 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
     if args.lora_type != "canonical_lora" or args.lora_dropout:
         raise ValueError("Loom requires canonical_lora with zero dropout")
 
+    if isinstance(model, Qwen3_5):
+        return qwen.lora_config(args, model)
     if isinstance(model, Inkling2):
         targets: set[str] = set(args.hf_lora_targets or ())
         inkling2.validate_targets(targets)
@@ -160,20 +183,37 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
     )
 
 
+@torch.no_grad()
 def _initialize_lora(model: nn.Module, method: str) -> None:
     if method == "kaiming":
         return  # Loom already uses kaiming_uniform_ for each A matrix.
     for name, p in model.named_parameters():
         if not p.requires_grad or not name.endswith((".lora_A.weight", "_A")):
             continue
+        # Qwen can already own just one EP interval at load time. Draw the
+        # EP1 tensor so different experts have different initial rows and
+        # later shared factors see the same RNG state at every EP degree.
+        owner = (
+            model.get_submodule(name.removesuffix(".expert_lora.down_A"))
+            if name.endswith(".expert_lora.down_A")
+            else None
+        )
+        target = (
+            p.new_empty((owner.total_experts, *p.shape[1:]))
+            if isinstance(owner, Experts) and owner.num_experts != owner.total_experts
+            else p
+        )
         if method == "normal":
-            nn.init.normal_(p, std=0.2)
+            nn.init.normal_(target, std=0.2)
         elif method == "xavier":
             # A bank of down projections has E independent [rank, width] matrices.
             bound = (6 / (p.size(-2) + p.size(-1))) ** 0.5
-            nn.init.uniform_(p, -bound, bound)
+            nn.init.uniform_(target, -bound, bound)
         else:
             raise ValueError(f"Unknown LoRA A initialization {method}")
+        if target is not p:
+            assert isinstance(owner, Experts)
+            p.copy_(target[slice(*owner.expert_range)])
 
 
 def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
@@ -186,6 +226,8 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
         layout=parallelism(args.backend),
     )
     adapter = _lora(args, model) if args.lora_rank and not reference else None
+    if isinstance(model, Qwen3_5) and not (reference or adapter):
+        raise ValueError("Hybrid Qwen training requires --lora-rank")
     quantized = (
         isinstance(model, Inkling2)
         or (isinstance(model, Qwen3) and model.fp8)

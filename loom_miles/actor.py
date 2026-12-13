@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -23,7 +24,7 @@ from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import StepRunner
 
-from . import checkpoint, inkling2
+from . import checkpoint, inkling2, qwen
 from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
@@ -55,6 +56,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         ):
             raise ValueError("Independent DP recovery is unsupported by Loom")
         inkling2.register_configs()
+        qwen.register_config()
         self._init_common(args, role, with_ref)
         experts = initialize_parallelism(parallelism(args.backend))
         if args.debug_rollout_only:
@@ -66,7 +68,25 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         if args.start_rollout_id is None:
             args.start_rollout_id = 0
         self.prof = TrainProfiler(args)
-        self.load_hf_assets()
+        if options := qwen.tokenizer_options(args.hf_checkpoint):
+            from miles.utils.distributed_utils import one_rank_at_a_time
+            from miles.utils.hf_utils.config import load_hf_config
+            from transformers import AutoTokenizer
+
+            # Miles repairs tokenizer components from the root tokenizer.json.
+            # Qwen4 keeps the compatible vocabulary in a separate subfolder.
+            with one_rank_at_a_time():
+                self.hf_config = load_hf_config(args.hf_checkpoint)
+                self.tokenizer: Any = AutoTokenizer.from_pretrained(
+                    args.hf_checkpoint, **options
+                )
+                if args.chat_template_path:
+                    self.tokenizer.chat_template = Path(
+                        args.chat_template_path
+                    ).read_text()
+            self.token_space_processor = None
+        else:
+            self.load_hf_assets()
         if self.hf_config.model_type in inkling2.PRESET_BY_TYPE:
             # The Small tokenizer lacks aliases for these existing vocabulary entries.
             self.tokenizer.pad_token = "<|endoftext|>"
