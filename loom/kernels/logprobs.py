@@ -16,6 +16,8 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 from triton.language.extra.cuda import libdevice
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _logprobs_extract_tile(
@@ -187,8 +189,8 @@ def _logprobs(logits: Tensor, labels: Tensor, out: Tensor) -> Tensor:
         vocab,
         tiles,
         k,
-        triton.next_power_of_2(tiles),
-        triton.next_power_of_2(k),
+        next_power_of_2(tiles),
+        next_power_of_2(k),
         num_warps=1,
     )
     return stats
@@ -212,7 +214,7 @@ def _adjoint(
         vocab,
         tiles,
         k,
-        triton.next_power_of_2(k),
+        next_power_of_2(k),
         _BACKWARD_BLOCK,
     )
     if k > 1:
@@ -225,7 +227,7 @@ def _adjoint(
             logits.stride(0),
             vocab,
             k,
-            triton.next_power_of_2(k),
+            next_power_of_2(k),
             num_warps=1,
         )
 

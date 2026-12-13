@@ -11,6 +11,7 @@ from .blockscaled_moe import NativeNVFP4Weight
 from .inkling_dequant_cuda import _nvfp4_candidate
 from .nvlink_moe import PeerPlan
 from .peer_slots import PeerSlots
+from .triton_utils import next_power_of_2
 
 
 @triton.jit
@@ -106,7 +107,7 @@ def publish_nvfp4_rows(
             destination,
             k,
             stride,
-            triton.next_power_of_2(k),
+            next_power_of_2(k),
             num_warps=8,
             enable_fp_fusion=False,
         )
@@ -335,7 +336,7 @@ def gather_gate_up(
             k,
             topk,
             stride,
-            triton.next_power_of_2(e),
+            next_power_of_2(e),
             bm,
             bn,
             bk,

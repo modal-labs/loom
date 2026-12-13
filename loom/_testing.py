@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 if TYPE_CHECKING:
+    import torch
     from transformers import GptOssConfig
 
     from loom.models.gpt_oss import GptOssLM
+    from loom.parallelism import ExpertParallel
 
 
 def small_gpt_oss_config() -> GptOssConfig:
@@ -38,17 +40,53 @@ def small_gpt_oss_config() -> GptOssConfig:
 
 @contextmanager
 def use_small_gpt_oss() -> Iterator[None]:
-    with patch(
-        "loom.models.gpt_oss.model.gpt_oss_config", lambda name: small_gpt_oss_config()
-    ):
+    from loom.models.gpt_oss import GptOssLM
+    from loom.models.transformers import random_causal_lm
+
+    def build(
+        name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
+    ) -> GptOssLM:
+        assert name == "gpt-oss-20b" and weights == "random"
+        return GptOssLM(random_causal_lm(small_gpt_oss_config(), device, dtype))
+
+    with patch("loom.models.gpt_oss.build_gpt_oss", build):
         yield
 
 
 def build_test_gpt_oss(**kwargs: Any) -> GptOssLM:
+    import torch
+
     from loom.models import build_model
 
+    kwargs.setdefault("device", "cpu")
+    kwargs.setdefault("dtype", torch.float32)
     with use_small_gpt_oss():
         return build_model("gpt-oss-20b", **kwargs)
+
+
+def build_miles_test_model(
+    args: Any,
+    device: torch.device,
+    *,
+    reference: bool = False,
+    expert_parallel: ExpertParallel | None = None,
+) -> GptOssLM:
+    """CPU reference for Miles checkpoint, parallelism and gradient tests."""
+    from loom.models.gpt_oss import configure_gpt_oss_training
+    from loom_miles.model import _load_policy
+
+    assert device.type == "cpu"
+    model = _load_policy(args, device, reference=reference)
+    configure_gpt_oss_training(
+        model,
+        attention="eager",
+        checkpoint_layers=not reference and args.backend.gradient_checkpointing,
+    )
+    if args.backend.context_parallel_size > 1:
+        model.configure_context_parallel()
+    if expert_parallel is not None:
+        model.configure_expert_parallel(expert_parallel, backend="torch")
+    return model
 
 
 @cache

@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import summarize
@@ -80,15 +81,15 @@ def test_phase_trace_cli_passes_real_lengths(
             "loom.bench",
             "--model",
             "gpt-oss-20b",
-            *"--device cpu --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
-            *"--warmup 0 --steps 1 --trace-mode phases".split(),
+            *"--dtype fp32 --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
+            *"--warmup 0 --steps 1 --trace-mode phases --trace-activities cpu".split(),
             "--trace-dir",
             str(tmp_path),
             "--output",
             str(report),
         ],
     )
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     trace = json.loads(report.read_text())["ranks"][0]["trace"]
     assert trace["mode"] == "phases" and trace["activities"] == ["cpu"]
     with gzip.open(tmp_path / trace["file"], "rt") as stream:
@@ -103,6 +104,7 @@ def test_phase_trace_cli_passes_real_lengths(
 @pytest.mark.parametrize(
     ("options", "message"),
     [
+        (["--device", "cpu"], "unrecognized arguments: --device"),
         (["--trace-mode", "phases"], "--trace-dir"),
         (["--trace-dir", ".", "--trace-mode", "phases", "--trace-stacks"], "operators"),
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
@@ -148,7 +150,7 @@ def test_microbatch_token_limit_without_global_budget(
 
 
 @use_small_gpt_oss()
-def test_grouped_experts_require_gpt_oss_cuda_bf16(
+def test_grouped_experts_require_gpt_oss_bf16(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from loom import bench
@@ -162,9 +164,9 @@ def test_grouped_experts_require_gpt_oss_cuda_bf16(
     with pytest.raises(SystemExit):
         bench.parse_args()
     assert "frozen expert weights" in capsys.readouterr().err
-    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--device", "cpu"])
-    with pytest.raises(ValueError, match="CUDA and BF16"):
-        bench.main()
+    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--dtype", "fp32"])
+    with pytest.raises(ValueError, match="BF16"):
+        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
 
 
 def test_pretrained_cli_resolves_resident_expert_format(
@@ -176,8 +178,8 @@ def test_pretrained_cli_resolves_resident_expert_format(
     for flags, expected in (
         ([], ("mxfp4", "fused")),
         (["--lora-scope", "qv"], ("mxfp4", "fused")),
-        (["--expert-weights", "bf16"], ("bf16", "eager")),
-        (["--lora-rank", "0"], ("bf16", "eager")),
+        (["--expert-weights", "bf16"], ("bf16", "grouped")),
+        (["--lora-rank", "0"], ("bf16", "cute")),
         (["--experts", "eager"], ("mxfp4", "eager")),
         (["--experts", "cute"], ("bf16", "cute")),
         (["--experts", "fused-tiles"], ("mxfp4", "fused-tiles")),
@@ -220,10 +222,10 @@ def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         sys,
         "argv",
-        [*base, "--model", "gpt-oss-20b", "--head-chunk-size", "4", "--device", "cpu"],
+        [*base, "--model", "gpt-oss-20b", "--head-chunk-size", "4", "--dtype", "fp32"],
     )
-    with pytest.raises(ValueError, match="--head-backend fused requires CUDA and BF16"):
-        bench.main()
+    with pytest.raises(ValueError, match="--head-backend fused requires BF16"):
+        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
 
 
 @use_small_gpt_oss()
@@ -235,14 +237,14 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     output = tmp_path / "report.json"
     command = [
         "bench",
-        *"--model gpt-oss-20b --device cpu --seq-len 7".split(),
+        *"--model gpt-oss-20b --dtype fp32 --seq-len 7".split(),
         *"--microbatch-size 2 --microbatches 1 --num-adapters 2".split(),
         *"--head-chunk-size 3 --warmup 0 --steps 2".split(),
         "--output",
         str(output),
     ]
     monkeypatch.setattr(sys, "argv", command)
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
     assert baseline["experts"] == "eager"
     assert baseline["lora_scope"] == "all"
@@ -266,7 +268,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch.setattr(
         sys, "argv", [*command, "--checkpoint-layers", "--experts", "eager"]
     )
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     checkpointed = json.loads(output.read_text())
     assert checkpointed["checkpoint_layers"]
     for actual, expected in zip(checkpointed["steps"], baseline["steps"], strict=True):

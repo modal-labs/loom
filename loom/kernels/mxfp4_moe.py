@@ -8,6 +8,7 @@ import triton.language as tl
 from torch import Tensor
 
 from .expert_mix import MixExperts
+from .triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from ..models.gpt_oss.packed import PackedExperts
@@ -92,7 +93,7 @@ class _DispatchExperts(torch.autograd.Function):
             rows,
             hidden,
             top_k,
-            triton.next_power_of_2(hidden),
+            next_power_of_2(hidden),
         )
         ctx.save_for_backward(inverse)
         ctx.top_k = top_k
@@ -112,7 +113,7 @@ class _DispatchExperts(torch.autograd.Function):
             *grad.stride(),
             hidden,
             ctx.top_k,
-            triton.next_power_of_2(hidden),
+            next_power_of_2(hidden),
         )
         return states, None, None, None
 

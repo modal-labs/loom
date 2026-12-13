@@ -19,6 +19,7 @@ from loom.engine import (
     prepare_microbatch,
     train_step,
 )
+from loom.kernels._testing import reference_attention
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
 from loom.training_state import TrainingState
@@ -69,6 +70,7 @@ def _check_step_utilization(
         )
 
 
+@reference_attention()
 def _compare_updates(rank: int, directory: Path) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -89,7 +91,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
                     {"rank": 4},
                 ],
             )
-            model.configure_context_parallel(backend="torch")
+            model.configure_context_parallel()
             return model
 
         def training_state(model: torch.nn.Module) -> TrainingState:
@@ -381,6 +383,6 @@ def _cuda_update_parity(rank: int, init: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))
+@pytest.mark.gpu(count=2, sm=(90, 100, 103))
 def test_bf16_fa4_cp2_matches_serial_adamw(tmp_path: Path) -> None:
     mp.spawn(_cuda_update_parity, args=((tmp_path / "nccl-init").as_uri(),), nprocs=2)

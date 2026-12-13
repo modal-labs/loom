@@ -1,21 +1,73 @@
-"""Text-only, CP=1 forward callback for Miles' torch-native StepRunner."""
+"""Text-only forward callback for Miles' torch-native StepRunner."""
 
 from __future__ import annotations
 
 from itertools import accumulate
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn.utils.rnn import pad_sequence
 
 from loom.engine import PackedDocuments
+from loom.kernels.cp_layout import aligned_document_lengths
+from loom.parallelism import ContextShard
 
 
-def miles_forward(model: nn.Module, batch: dict) -> Tensor:
+def _context_shard(
+    batch: dict, tokens: Tensor, group: dist.ProcessGroup
+) -> ContextShard:
+    """Miles already sliced tokens and positions. Its THD offsets are global."""
+    size = group.size()
+    if (
+        tokens.size(0) != 1
+        or batch.get("cu_seqlens_host") is None
+        or batch.get("position_ids") is None
+        or batch.get("cu_seqlens") is None
+        or batch.get("adapter_slots") is not None
+    ):
+        raise ValueError("Loom CP requires single-policy zigzag THD with positions")
+    lengths = tuple(batch["total_lengths"])
+    # Each document is padded before splitting into two chunks per rank.
+    # Miles may also append an independent, fully masked alignment segment.
+    block = 2 * size
+    widths = aligned_document_lengths(lengths, block)
+    total = tokens.size(1) * size
+    tail = total - sum(widths)
+    if tail > 0:
+        widths += (tail,)
+        lengths += (0,)
+    if (
+        tail < 0
+        or tail % block
+        or tuple(batch["cu_seqlens_host"]) != tuple(accumulate(widths, initial=0))
+    ):
+        raise ValueError(
+            "Expected globally aligned zigzag THD offsets and an even local token count"
+        )
+    positions = batch["position_ids"].to(tokens.device)
+    packed = PackedDocuments(
+        widths, positions, batch["cu_seqlens"].to(tokens.device), lengths
+    )
+    return ContextShard(
+        group=group,
+        position_ids=positions,
+        packed=packed,
+        start=group.rank() * (widths[0] // block),
+        global_length=total,
+        sequence_lengths=(tokens.size(1),) * size,
+        sequence_layout="zigzag",
+    )
+
+
+def miles_forward(
+    model: nn.Module,
+    batch: dict,
+    *,
+    cp_group: dist.ProcessGroup | None = None,
+) -> Tensor:
     """Return full logits in the token layout emitted by Miles get_batch.
 
-    Each document starts at position zero. FA4 consumes packed THD
-    directly. Other backends pad independent documents and restore the rows.
+    Each document starts at position zero. FA4 consumes packed THD directly.
     Miles' response layout owns target shifting, mask selection and loss scaling.
     """
     if batch.get("multimodal_train_inputs"):
@@ -31,6 +83,25 @@ def miles_forward(model: nn.Module, batch: dict) -> Tensor:
     if positions is not None and positions.shape != tokens.shape:
         raise ValueError("Loom expects one-dimensional text positions per sequence")
     tokens = tokens.to(next(model.parameters()).device)
+    # Peer workspaces are shared by all layers. Every CP peer has the same
+    # padded count. Only EP groups spanning data ranks need a collective max.
+    base = (
+        model.module
+        if isinstance(model, nn.parallel.DistributedDataParallel)
+        else model
+    )
+    if base.ep_backend == "peer":
+        group = base.expert_parallel.group
+        count = tokens.numel()
+        if cp_group is None or cp_group.size() % group.size():
+            bound = tokens.new_tensor(count, dtype=torch.int64)
+            dist.all_reduce(bound, op=dist.ReduceOp.MAX, group=group)
+            count = int(bound.item())
+        if count > base.peer_tokens_per_rank:
+            base.reserve_peer_workspace(1 << (count - 1).bit_length())
+    if cp_group is not None:
+        return model(tokens, context_parallel=_context_shard(batch, tokens, cp_group))
+
     slots = batch.get("adapter_slots")
     order = list(range(len(lengths)))
     restore: list[int] | None = None
@@ -79,24 +150,26 @@ def miles_forward(model: nn.Module, batch: dict) -> Tensor:
         raise ValueError(
             "Expected CP=1 Miles THD boundaries for whole documents and any tail padding"
         )
-    base = (
-        model.module
-        if isinstance(model, nn.parallel.DistributedDataParallel)
-        else model
-    )
-    if slots is None and base.backbone.config._attn_implementation == "loom_fa4":
-        # Miles already reset positions and built device offsets, including
-        # the optional final segment of fully masked alignment padding.
+    if slots is None:
+        if positions is None or batch.get("cu_seqlens") is None:
+            raise ValueError("Packed Miles input requires position_ids and cu_seqlens")
+        # Preserve Miles' alignment tail as a separate masked document.
         widths = (*lengths, padding) if padding else tuple(lengths)
-        packed = PackedDocuments(widths, batch["position_ids"], batch["cu_seqlens"])
+        packed = PackedDocuments(
+            widths, positions.to(tokens.device), batch["cu_seqlens"].to(tokens.device)
+        )
         return model(tokens, packed=packed)
+
+    # Group whole documents for the adapter kernels, then undo the permutation
+    # before Miles selects response tokens. Never expand a pack to B x max_len.
     documents = tokens[0, : ends[-1]].split(lengths)
-    logits = forward(pad_sequence([documents[i] for i in order], batch_first=True))
-    # Alignment padding is outside every response. Leave zero logits in those rows.
-    rows = [
-        logits[restore[i] if restore is not None else i, :length]
-        for i, length in enumerate(lengths)
-    ]
+    widths = tuple(lengths[i] for i in order)
+    rows = torch.cat([documents[i] for i in order]).unsqueeze(0)
+    ids = torch.cat([slot.expand(n) for slot, n in zip(slots, widths, strict=True)])
+    packed = PackedDocuments.from_lengths(widths, tokens.device)
+    logits = model(rows, packed=packed, adapter_slots=ids.unsqueeze(0))
+    pieces = logits[0].split(widths)
+    result = [pieces[i] for i in restore] if restore is not None else list(pieces)
     if padding:
-        rows.append(logits.new_zeros((padding, logits.size(-1))))
-    return torch.cat(rows).unsqueeze(0)
+        result.append(logits.new_zeros((padding, logits.size(-1))))
+    return torch.cat(result).unsqueeze(0)

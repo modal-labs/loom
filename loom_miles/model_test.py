@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from loom._testing import small_gpt_oss_config
+from loom._testing import build_miles_test_model, small_gpt_oss_config
 from loom.models.transformers import random_causal_lm
 from loom_miles.model import build_model
 
@@ -30,22 +30,30 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
         lora_A_init_method="kaiming",
         hf_lora_targets=["q_proj", "v_proj"],
         experts_shared_outer_loras=False,
-        backend=Namespace(gradient_checkpointing=True),
+        backend=Namespace(
+            gradient_checkpointing=True,
+            world_size=1,
+            context_parallel_size=1,
+            expert_model_parallel_size=1,
+            dp_replicate_size=1,
+        ),
     )
     ids = torch.tensor([[1, 2, 3, 4]])
-    full = build_model(args, device)
+    with pytest.raises(ValueError, match="Hopper"):
+        build_model(args, device)
+    full = build_miles_test_model(args, device)
     assert all(p.requires_grad and p.dtype == torch.bfloat16 for p in full.parameters())
     torch.testing.assert_close(full(ids), policy(ids).logits, rtol=0, atol=0)
 
     args.lora_rank = 4
-    frozen = build_model(args, device, reference=True)
+    frozen = build_miles_test_model(args, device, reference=True)
     assert (
         full.backbone.is_gradient_checkpointing
         and not frozen.backbone.is_gradient_checkpointing
     )
     assert not frozen.training and not any(p.requires_grad for p in frozen.parameters())
     torch.testing.assert_close(frozen(ids), ref(ids).logits, rtol=0, atol=0)
-    qv = build_model(args, device)
+    qv = build_miles_test_model(args, device)
     assert {
         name.split(".")[-3] for name, p in qv.named_parameters() if p.requires_grad
     } == {"q_proj", "v_proj"}
@@ -57,9 +65,9 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
         "lm_head",
     ]
     with pytest.raises(ValueError, match="experts-shared-outer-loras"):
-        build_model(args, device)
+        build_miles_test_model(args, device)
     args.experts_shared_outer_loras = True
-    adapted = build_model(args, device)
+    adapted = build_miles_test_model(args, device)
     logits = adapted(ids)
     torch.testing.assert_close(logits, full(ids), rtol=0, atol=0)
     logits.float().square().mean().backward()

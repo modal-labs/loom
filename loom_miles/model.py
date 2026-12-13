@@ -8,6 +8,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from loom.hardware import require_training_gpu
 from loom.layers.linear import attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOssLM, build_gpt_oss, configure_gpt_oss_training
@@ -15,21 +16,27 @@ from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, load_packed_snapshot
 from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.numerics import DType
+from loom.parallelism import ExpertParallel, Parallelism, default_ep_backend
+
+from .parallel import parallelism
 
 
-def _load(checkpoint: str | Path, device: torch.device, *, packed: bool) -> GptOssLM:
+def _load(
+    checkpoint: str | Path, device: torch.device, *, layout: Parallelism
+) -> GptOssLM:
     if checkpoint == CHECKPOINT_ID:
         return build_gpt_oss(
             "gpt-oss-20b",
             device,
             torch.bfloat16,
             "pretrained",
-            expert_weights="mxfp4" if packed else "bf16",
+            expert_weights="mxfp4",
+            parallelism=layout,
         )
     if not checkpoint or not Path(checkpoint).is_dir():
         raise ValueError(f"Expected a local GPT-OSS checkpoint or {CHECKPOINT_ID}")
 
-    from transformers import AutoConfig, GptOssForCausalLM, Mxfp4Config
+    from transformers import AutoConfig, GptOssForCausalLM
 
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     if config.model_type != "gpt_oss":
@@ -38,19 +45,23 @@ def _load(checkpoint: str | Path, device: torch.device, *, packed: bool) -> GptO
     quantization = getattr(config, "quantization_config", None)
     if quantization and quantization.get("quant_method") != "mxfp4":
         raise ValueError("Loom supports BF16 or MXFP4 GPT-OSS checkpoints")
-    if (
-        packed
-        and quantization
-        and (Path(checkpoint) / "model.safetensors.index.json").is_file()
-    ):
-        causal_lm = load_packed_snapshot(checkpoint, device)
+    if quantization:
+        if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
+            raise ValueError("Packed MXFP4 requires an indexed safetensors checkpoint")
+        owned = None
+        if layout.ep > 1:
+            count, remainder = divmod(config.num_local_experts, layout.ep)
+            if remainder:
+                raise ValueError("EP must evenly divide the number of experts")
+            start = torch.distributed.get_rank() % layout.ep * count
+            owned = (start, start + count)
+        causal_lm = load_packed_snapshot(checkpoint, device, expert_range=owned)
     else:
         causal_lm, info = GptOssForCausalLM.from_pretrained(
             checkpoint,
             config=config,
             local_files_only=True,
             use_safetensors=True,
-            quantization_config=Mxfp4Config(dequantize=True) if quantization else None,
             dtype=torch.bfloat16,
             device_map={"": str(device)},
             attn_implementation="eager",
@@ -112,20 +123,20 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
             raise ValueError(f"Unknown LoRA A initialization {method}")
 
 
-def build_model(
-    args: Any, device: torch.device, *, reference: bool = False
-) -> nn.Module:
-    """Build the policy and reference with matching compute for their frozen bases."""
+def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOssLM:
+    """Load checkpoint tensors and apply the requested trainable targets."""
     if args.lora_adapter_path or args.multi_lora:
         raise ValueError("Loom supports one new LoRA adapter or a training checkpoint")
     adapter = _lora(args) if args.lora_rank and not reference else None
-    major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 0
-    accelerated = major in (9, 10)
     model = _load(
         args.ref_load if reference else args.hf_checkpoint,
         device,
-        packed=accelerated and args.lora_rank > 0,
+        layout=parallelism(args.backend),
     )
+    if isinstance(model.backbone.layers[0].mlp.experts, PackedExperts) and not (
+        reference or adapter
+    ):
+        raise ValueError("Quantized GPT-OSS training requires --lora-rank")
     if reference:
         model.requires_grad_(False)
     elif adapter:
@@ -135,21 +146,41 @@ def build_model(
             for layer in model.backbone.layers:
                 attach_expert_lora(layer.mlp.experts, config.rank)
         _initialize_lora(model, args.lora_A_init_method)
-    # Native expert operands are prepared lazily, after FSDP placement.
+    return model.train(not reference)
+
+
+def build_model(
+    args: Any,
+    device: torch.device,
+    *,
+    reference: bool = False,
+    expert_parallel: ExpertParallel | None = None,
+) -> nn.Module:
+    """Build the policy and frozen reference with matching native kernels."""
+    family = require_training_gpu(device)
+    layout = parallelism(args.backend)
+    if (expert_parallel.group.size() if expert_parallel else 1) != layout.ep:
+        raise ValueError("Miles expert group does not match the requested EP size")
+    if family == "hopper" and not (args.lora_rank or reference):
+        raise ValueError("Full expert training requires Blackwell. Use LoRA on Hopper.")
+    model = _load_policy(args, device, reference=reference)
+    if model.backbone.config.attention_dropout:
+        raise ValueError("Loom FA4 requires zero attention dropout")
     packed = isinstance(model.backbone.layers[0].mlp.experts, PackedExperts)
-    experts = "eager"
-    if major == 10:
-        experts = "cute"
-    elif major == 9 and args.lora_rank:
-        experts = "fused" if packed else "grouped"
+    experts = "cute" if family == "blackwell" else ("fused" if packed else "grouped")
     configure_gpt_oss_training(
         model,
-        attention="fa4"
-        if accelerated and not model.backbone.config.attention_dropout
-        else "eager",
+        attention="fa4",
         experts=experts,
-        expert_compute=DType.MXFP4 if packed and major == 10 else DType.BF16,
+        expert_compute=DType.MXFP4 if packed and experts == "cute" else DType.BF16,
         checkpoint_layers=not reference and args.backend.gradient_checkpointing,
-        fuse_dense=accelerated and args.lora_rank > 0,
+        fuse_dense=bool(args.lora_rank),
     )
-    return model.train(not reference)
+    if layout.cp > 1:
+        model.configure_context_parallel("fa4")
+    if expert_parallel is not None:
+        # Miles supplies the actual padded token count with each microbatch.
+        model.configure_expert_parallel(
+            expert_parallel, backend=default_ep_backend(layout.ep)
+        )
+    return model

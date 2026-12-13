@@ -9,9 +9,11 @@ import torch.distributed as dist
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import PackedDocuments
+from loom.kernels._testing import reference_attention
 from loom.parallelism import ContextShard
 
 
+@reference_attention()
 def _compare_packed_model(rank: int, rendezvous: str) -> None:
     from loom.models.gpt_oss import configure_gpt_oss_training
 
@@ -43,8 +45,8 @@ def _compare_packed_model(rank: int, rendezvous: str) -> None:
                     layer.self_attn.sliding_window = 3
             ref.model.config.sliding_window = 3
         model = deepcopy(ref)
-        model.configure_context_parallel("torch")
         configure_gpt_oss_training(model, attention="eager", checkpoint_layers=True)
+        model.configure_context_parallel()
         tokens = torch.randint(0, ref.vocab_size, (1, 13))
         slots = torch.tensor([[0] * 3 + [1] * 7 + [2] * 3])
         expected = torch.cat(
@@ -103,7 +105,7 @@ def test_cp_defaults_to_all_tinker_targets_without_changing_unsharded_scope() ->
         parallelism=Parallelism(num_gpus=2, cp=2), lora_rank=2, num_adapters=2
     )
     assert cp.lora_scope == "tinker"
-    assert cp.cp_attention_backend == "auto"
+    assert cp.cp_attention_backend == "fa4"
     assert isinstance(cp.lm_head, LoRALinear)
     assert isinstance(cp.model.layers[0].self_attn.o_proj, LoRALinear)
     assert cp.model.layers[0].mlp.experts.expert_lora.num_adapters == 2

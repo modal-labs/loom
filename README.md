@@ -11,6 +11,32 @@ Loom is a multi-LoRA training backend for [Spindle](https://github.com/modal-lab
 - Keep model architectures independent from each other.
 - Focus on Blackwell performance (B200/GB200, B300/GB300).
 
+## Train with Miles
+
+The `loom` wheel includes [`loom_miles`](loom_miles/). Install Loom in the Miles environment on the Ray driver and workers, and put the [Miles checkout](https://github.com/radixark/miles/tree/43fc1b7e1ae493f3cb9c76a587b2394048ebd0f8) on `PYTHONPATH`.
+
+In a Python driver, call the patch before parsing arguments and select `--train-backend loom` explicitly.
+
+```python
+import loom_miles
+
+loom_miles.patch_miles()
+```
+
+For a two-B300 SFT smoke test, replace `/data/rollout.pt` with a file saved by Miles’ `--save-debug-rollout-data` containing 10 samples tokenized for GPT-OSS. This replays the same batch for six optimizer steps and achieves 34% MFU (BF16-relative).
+
+```bash
+python -m loom_miles.train \
+    --hf-checkpoint openai/gpt-oss-20b \
+    --actor-num-nodes 1 --actor-num-gpus-per-node 2 \
+    --context-parallel-size 2 --expert-model-parallel-size 2 --dp-replicate-size 1 \
+    --load-debug-rollout-data /data/rollout.pt --disable-rollout-global-dataset \
+    --num-rollout 6 --rollout-batch-size 10 --global-batch-size 10 --micro-batch-size 10 \
+    --loss-type sft_loss --log-probs-backend fused \
+    --lora-rank 32 --target-modules attn,mlp,unembed --experts-shared-outer-loras \
+    --lr 1e-4 --clip-grad 1.0
+```
+
 ## Run ShareGPT SFT
 
 Loom ships [GPT-OSS-20B](loom/models/gpt_oss/). The trainer loads the pinned checkpoint and Harmony tokenizer, streams fresh ShareGPT conversations, and trains rank-32 LoRA adapters on attention, experts, and the output head. Only assistant replies and their end markers contribute to the loss.
@@ -23,7 +49,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --cp 2 --ep 2 --expert-compute mxfp4 --context-length 8192 --steps 2
 ```
 
-The same two GPUs split the context and each own 16 experts per layer. Set `LOOM_GPU=GB200:2` for Grace Blackwell. On a local CUDA host with native BF16 support, use `uv run python -m loom.train --num-gpus 2` with the same training arguments.
+The same two GPUs split the context and each own 16 experts per layer. Set `LOOM_GPU=GB200:2` for Grace Blackwell. On a local Blackwell host, use `uv run python -m loom.train --num-gpus 2` with the same training arguments.
 
 | Option | What it controls |
 | --- | --- |
@@ -110,18 +136,6 @@ Base tensors retain Hugging Face paths such as `model.layers.0.self_attn.q_proj.
 - [Adapter I/O](loom/checkpoint.py) uses PEFT files for linear adapters. Keys use the `base_model.model.` prefix and `lora_A.weight` or `lora_B.weight` suffix. Pass `adapter_slot` to export or load one adapter.
 - Shared expert adapters use `loom_adapter_config.json` and `loom_adapter.safetensors`. Gate and up share A across experts. Down shares B.
 - For a full resume, save and load `{"train": TrainingState(model, optimizer, step)}` with PyTorch distributed checkpointing on all ranks. [TrainingState](loom/training_state.py) includes the per-rank stochastic rounding cursors when present. Restoring those cursors requires the same world size. The caller tracks data position and other RNG state.
-
-## Train with Miles
-
-The `loom` wheel includes [`loom_miles`](loom_miles/). Install Loom in the Miles environment on the Ray driver and workers. With a [Miles checkout](https://github.com/radixark/miles/tree/43fc1b7e1ae493f3cb9c76a587b2394048ebd0f8) on `PYTHONPATH`, replace `python train.py` or `python train_async.py` with the corresponding module. Keep your Miles data and rollout arguments.
-
-```bash
-python -m loom_miles.train --hf-checkpoint /path/to/gpt-oss-20b \
-    --global-batch-size 8 --lora-rank 32 --target-modules attn,mlp,unembed \
-    --experts-shared-outer-loras "${MILES_ARGS[@]}"
-```
-
-Both launchers default to Loom. In a Python driver, call `loom_miles.patch_miles()` before parsing arguments and select `--train-backend loom`. Miles handles rollouts, losses, and scheduling. Loom runs the GPT-OSS policy with DDP or FSDP, CP1, EP1, and one adapter per job. The actor keeps training state on GPU and returns full-vocabulary logits to Miles. Size microbatches accordingly. The Tinker multi-adapter server is outside this integration.
 
 ## Testing
 

@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _mix_forward(
@@ -102,7 +104,7 @@ class MixExperts(torch.autograd.Function):
             out,
             hidden,
             top_k,
-            WIDTH=triton.next_power_of_2(hidden),
+            WIDTH=next_power_of_2(hidden),
             HAS_BIAS=bias is not None,
             # HF rounds each weighted expert contribution before adding it.
             # BF16 FMA contraction changes top-k choices in downstream layers.
@@ -132,7 +134,7 @@ class MixExperts(torch.autograd.Function):
             *grad.stride(),
             hidden,
             weights.size(1),
-            WIDTH=triton.next_power_of_2(hidden),
+            WIDTH=next_power_of_2(hidden),
             HAS_BIAS=bias is not None,
         )
         return dvalues, dweights, None, None, None, None

@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from loom._testing import build_test_gpt_oss
+from loom.kernels._testing import reference_attention
 from loom.layers import linear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.models.gpt_oss import configure_gpt_oss_training
@@ -16,6 +17,7 @@ from loom.parallelism import ContextShard
 
 
 @pytest.mark.gpu
+@reference_attention()
 def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
     torch.manual_seed(381)
     model = build_test_gpt_oss(
@@ -25,8 +27,8 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
         num_adapters=2,
         lora_scope="tinker",
     )
-    model.configure_context_parallel("torch")
     configure_gpt_oss_training(model, attention="eager", fuse_dense=True)
+    model.configure_context_parallel()
     attention = model.backbone.layers[0].self_attn
     with torch.no_grad():
         for key, value in attention.named_parameters():
@@ -53,7 +55,6 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
                     x,
                     position_embeddings=model.backbone.rotary_emb(x, pos),
                     loom_context_parallel=shard,
-                    loom_attention_backend="torch",
                 )
             return (y.detach(), *torch.autograd.grad(y, (x, *params), probe))
 

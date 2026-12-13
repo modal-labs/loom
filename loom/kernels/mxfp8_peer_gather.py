@@ -13,6 +13,7 @@ from .blockscaled_moe import NativeFP4Weight
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvlink_moe import PeerPlan
 from .rounding_rng import RoundingReservation, SeedGenerator
+from .triton_utils import next_power_of_2
 
 
 @torch.no_grad()
@@ -94,7 +95,7 @@ def push_down_grad(
         route.pointers,
         hidden,
         topk,
-        triton.next_power_of_2(hidden),
+        next_power_of_2(hidden),
         num_warps=8,
     )
     route.synchronize()

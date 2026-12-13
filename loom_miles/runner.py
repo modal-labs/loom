@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from functools import cache
+from collections.abc import Callable, Iterable
+from functools import cache, partial
 from typing import Any
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
 
 from loom.engine import StepMetrics, StepRunner
-from loom.parallelism import Parallelism
 from loom.train import training_optimizer
 
 from .forward import miles_forward
+from .parallel import parallelism
 
 
 @cache
@@ -51,14 +51,15 @@ def enable_loom_scoring() -> None:
 
 
 class PolicyRunner(StepRunner):
-    """One CP1 policy. Miles controls step boundaries and loss normalization."""
+    """Miles controls step boundaries and which tokens contribute to the loss."""
 
     def __init__(self, model: nn.Module, args: Any, device: torch.device) -> None:
+        from miles.backends.fsdp_utils.lr_scheduler import get_lr_scheduler
+        from miles.backends.training_utils.parallel import get_parallel_state
+
         backend = args.backend
-        layout = Parallelism(
-            num_gpus=backend.world_size,
-            fsdp=backend.world_size // backend.dp_replicate_size,
-        )
+        layout = parallelism(backend)
+        self.cp = layout.cp
         runner, optimizer = training_optimizer(
             model,
             device,
@@ -72,25 +73,33 @@ class PolicyRunner(StepRunner):
                 eps=backend.adam_eps,
                 weight_decay=backend.weight_decay,
             )
-        super().__init__(runner, optimizer, forward_fn=miles_forward)
+        cp_group = get_parallel_state().cp.group if self.cp > 1 else None
+        super().__init__(
+            runner, optimizer, forward_fn=partial(miles_forward, cp_group=cp_group)
+        )
         self.clip_grad = backend.clip_grad
-        from miles.backends.fsdp_utils.lr_scheduler import get_lr_scheduler
-
         self.lr_scheduler = get_lr_scheduler(args, optimizer)
 
-    def apply_step(self) -> StepMetrics:
-        # All trainable parameters are either replicated or FSDP DTensors.
-        # clip_grad_norm_ returns the pre-clip norm, including every shard.
-        norm = torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(),
-            self.clip_grad if self.clip_grad > 0 else float("inf"),
+    def forward_backward_step(
+        self,
+        batches: Iterable[dict],
+        loss_closure: Callable[[torch.Tensor, dict], tuple[torch.Tensor, dict]],
+    ) -> list[dict]:
+        # Miles scales each local loss for a DP mean. Loom averages across
+        # DP x CP, so sum the disjoint response slices over CP exactly once.
+        def scaled(logits: torch.Tensor, batch: dict) -> tuple[torch.Tensor, dict]:
+            loss, log = loss_closure(logits, batch)
+            return loss * self.cp, log
+
+        return super().forward_backward_step(
+            batches, scaled if self.cp > 1 else loss_closure
         )
-        if isinstance(norm, DTensor):
-            norm = norm.full_tensor()
-        self.optimizer.step()
+
+    def apply_step(self) -> StepMetrics:
+        metrics = super().apply_step(max_grad_norm=self.clip_grad)
         self.lr_scheduler.step()
         return StepMetrics(
-            float(norm),
+            metrics.grad_norm,
             {
                 f"lr-pg_{i}": group["lr"]
                 for i, group in enumerate(self.optimizer.param_groups)

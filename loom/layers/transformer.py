@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from .adapter_routing import current_adapter_routing, routed_rows
 from .linear import Linear, project_attention_qkv
@@ -17,8 +16,6 @@ if TYPE_CHECKING:
 
 
 class CausalAttention(nn.Module):
-    cp_attention_backend: str = "auto"
-
     def __init__(self, width: int, heads: int) -> None:
         super().__init__()
         self.heads = heads
@@ -43,27 +40,21 @@ class CausalAttention(nn.Module):
             else (projection(x) for projection in projections)
         )
         q, k, v = (tensor.view(shape) for tensor in projected)
-        if context_parallel is None and packed is None:
-            y = F.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True
-            ).transpose(1, 2)
-        else:
-            from ..kernels.cp_attention import context_parallel_attention
+        from ..kernels.cp_attention import context_parallel_attention
 
-            y = context_parallel_attention(
-                q,
-                k,
-                v,
-                group=context_parallel.group if context_parallel else None,
-                sequence_layout=context_parallel.sequence_layout
-                if context_parallel
-                else "contiguous",
-                sequence_lengths=context_parallel.sequence_lengths
-                if context_parallel
-                else None,
-                packed=context_parallel.packed if context_parallel else packed,
-                backend=self.cp_attention_backend,
-            )
+        y = context_parallel_attention(
+            q,
+            k,
+            v,
+            group=context_parallel.group if context_parallel else None,
+            sequence_layout=context_parallel.sequence_layout
+            if context_parallel
+            else "contiguous",
+            sequence_lengths=context_parallel.sequence_lengths
+            if context_parallel
+            else None,
+            packed=context_parallel.packed if context_parallel else packed,
+        )
         return self.o_proj(y.reshape(batch, length, width))
 
 

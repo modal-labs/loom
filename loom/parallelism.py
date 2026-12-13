@@ -18,6 +18,8 @@ def default_ep_backend(ep: int) -> str:
 
     import torch
 
+    from .hardware import training_gpu_family
+
     if ep <= 1 or torch.cuda.device_count() < ep:
         return "torch"
     world = int(os.environ.get("WORLD_SIZE", ep))
@@ -26,7 +28,7 @@ def default_ep_backend(ep: int) -> str:
     if world > torch.cuda.device_count() or world % ep:
         return "torch"
     for i in range(world):
-        if torch.cuda.get_device_capability(i)[0] != 10:
+        if training_gpu_family(i) != "blackwell":
             return "torch"
         for j in range(i // ep * ep, i):
             if not (

@@ -1,6 +1,46 @@
-"""Published dense BF16 Tensor Core reference peaks for complete GPUs."""
+"""Training GPU support and published dense BF16 Tensor Core reference peaks."""
+
+from __future__ import annotations
 
 import math
+from typing import Literal
+
+import torch
+
+TrainingGPU = Literal["hopper", "blackwell"]
+_TRAINING_GPUS: dict[int, TrainingGPU] = {
+    90: "hopper",
+    100: "blackwell",
+    103: "blackwell",
+}
+
+
+def _sm(device: torch.device | int) -> int:
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return 0
+    if not torch.cuda.is_available():
+        return 0
+    major, minor = torch.cuda.get_device_capability(device)
+    return 10 * major + minor
+
+
+def training_gpu_family(device: torch.device | int) -> TrainingGPU | None:
+    """Identify a supported device without requiring one for optional kernels."""
+    return _TRAINING_GPUS.get(_sm(device))
+
+
+def require_training_gpu(device: torch.device) -> TrainingGPU:
+    """Reject unsupported workers before initializing NCCL or loading weights."""
+    sm = _sm(device)
+    family = _TRAINING_GPUS.get(sm)
+    if family is None:
+        found = f"SM{sm}" if sm else "no CUDA GPU"
+        raise ValueError(
+            "Loom targets Blackwell (SM100, SM103) and supports Hopper (SM90). "
+            f"Found {found} on {device}."
+        )
+    return family
+
 
 _A100 = (
     312,

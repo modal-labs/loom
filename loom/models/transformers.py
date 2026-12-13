@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from importlib.metadata import version
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import Tensor, nn
@@ -31,7 +31,6 @@ def _cp_attention(
     sliding_window: int | None = None,
     loom_context_parallel: ContextShard | None = None,
     loom_packed_documents: PackedDocuments | None = None,
-    loom_attention_backend: str = "auto",
     **kwargs: object,
 ) -> tuple[Tensor, None]:
     """Transformers computes projections and RoPE on the token owners before CP."""
@@ -56,7 +55,6 @@ def _cp_attention(
         scaling=scaling,
         sliding_window=sliding_window,
         sinks=s_aux,
-        backend=loom_attention_backend,
     )
     return out, None
 
@@ -81,7 +79,7 @@ class TransformersLM(BenchmarkLM):
     supports_context_parallel = True
     supports_zigzag_cp = True
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: str | None = None
+    cp_attention_backend: Literal["fa4"] | None = None
 
     def __init__(self, causal_lm: nn.Module) -> None:
         super().__init__()
@@ -96,11 +94,11 @@ class TransformersLM(BenchmarkLM):
     def backbone(self) -> nn.Module:
         return self.model
 
-    def configure_context_parallel(self, backend: str = "auto") -> None:
+    def configure_context_parallel(self, backend: Literal["fa4"] = "fa4") -> None:
         from transformers import AttentionInterface
 
-        if backend not in {"auto", "torch", "fa4"}:
-            raise ValueError("CP attention backend must be auto, torch or fa4")
+        if backend != "fa4":
+            raise ValueError("Loom context parallelism requires FA4")
         # No Transformers mask function is registered for this backend. Padding,
         # packed document boundaries and causal windows are handled in the kernel.
         AttentionInterface.register("loom_cp", _cp_attention)
@@ -126,7 +124,6 @@ class TransformersLM(BenchmarkLM):
                 position_ids=positions,
                 loom_context_parallel=context_parallel,
                 loom_packed_documents=packed,
-                loom_attention_backend=self.cp_attention_backend,
             ).last_hidden_state
         if context_parallel is not None:
             raise ValueError(

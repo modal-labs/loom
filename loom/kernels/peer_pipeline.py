@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 DEFAULT_GATE_CHUNK_ROWS = 32768
 
 
@@ -54,9 +56,7 @@ def stage_waves[T](
     with torch.cuda.stream(stream):
         # Each QuACK offset vector must start on a 16-byte boundary.
         offsets = cu.new_empty((chunks, triton.cdiv(e + 1, 4) * 4))[:, : e + 1]
-        _chunk_offsets[(chunks,)](
-            cu, offsets, m, chunk_rows, e, triton.next_power_of_2(e + 1)
-        )
+        _chunk_offsets[(chunks,)](cu, offsets, m, chunk_rows, e, next_power_of_2(e + 1))
     offsets.record_stream(consumer)
     for i in range(chunks):
         rows = slice(i * chunk_rows, min((i + 1) * chunk_rows, m))

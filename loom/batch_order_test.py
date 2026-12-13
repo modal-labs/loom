@@ -13,6 +13,7 @@ from torch.nn.parallel import DistributedDataParallel
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
+from loom.kernels._testing import reference_attention
 
 
 def test_stable_step_order_keeps_cap_even_when_it_requires_an_extra_call() -> None:
@@ -89,6 +90,7 @@ def test_rectangular_model_keeps_independent_rows_and_ordered_per_token_adapters
         order_adapter_microbatches([Microbatch(ids[:2], adapter_slots=slots[[1, 1]])])
 
 
+@reference_attention()
 def _worker(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -101,7 +103,7 @@ def _worker(rank: int, rendezvous: str) -> None:
     try:
         torch.manual_seed(483)
         baseline = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=3)
-        baseline.configure_context_parallel("torch")
+        baseline.configure_context_parallel()
         with torch.no_grad():
             for p in baseline.parameters():
                 if p.requires_grad:
@@ -182,13 +184,14 @@ def test_ddp_aligned_calls_match_independent_document_adamw(tmp_path: Path) -> N
     run_cpu_workers(_worker, (tmp_path / "gloo").as_uri())
 
 
+@reference_attention()
 def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
     import json
 
     from loom.tracing import capture_trace
 
     model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=2)
-    model.configure_context_parallel("torch")
+    model.configure_context_parallel()
     batches = [
         Microbatch(
             torch.arange(1, 11).unsqueeze(0),

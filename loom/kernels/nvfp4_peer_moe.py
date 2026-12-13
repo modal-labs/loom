@@ -35,6 +35,7 @@ from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .peer_slots import PeerSlots
 from .rounding_rng import RoundingReservation, SeedGenerator
 from .scatter_moe import _consume
+from .triton_utils import next_power_of_2
 
 
 @dataclass
@@ -235,7 +236,7 @@ def _dispatch_gate_up(
             peer_slots=peer_slots,
         )
         if low.size(1):
-            tile = min(2048, triton.next_power_of_2(low.size(1)))
+            tile = min(2048, next_power_of_2(low.size(1)))
             _pull[(source.numel(), triton.cdiv(low.size(1), tile))](
                 route.pointers + offset * x.element_size(),
                 source,
@@ -346,7 +347,7 @@ def _consume_slots(
     scores: Tensor | None = None,
     saved: Tensor | None = None,
 ) -> None:
-    tile = min(1024, triton.next_power_of_2(plan.hidden))
+    tile = min(1024, next_power_of_2(plan.hidden))
     _consume[(plan.tokens, triton.cdiv(plan.hidden, tile))](
         plan.slots.owner,
         scores,
@@ -463,7 +464,7 @@ def _replay_down_grad(
             plan.hidden,
             plan.topk,
             ordered,
-            triton.next_power_of_2(plan.hidden),
+            next_power_of_2(plan.hidden),
         )
     route.synchronize()
     ds = (
@@ -533,7 +534,7 @@ class _PeerDown(torch.autograd.Function):
                 y,
                 plan.hidden,
                 plan.topk,
-                triton.next_power_of_2(plan.hidden),
+                next_power_of_2(plan.hidden),
                 False,
                 saved,
                 enable_fp_fusion=False,
@@ -601,7 +602,7 @@ class _PeerDown(torch.autograd.Function):
                     ds,
                     plan.hidden,
                     plan.topk,
-                    triton.next_power_of_2(plan.hidden),
+                    next_power_of_2(plan.hidden),
                     ctx.ordered,
                 )
             if plan.gather_dy:
@@ -618,7 +619,7 @@ class _PeerDown(torch.autograd.Function):
                 )
             else:
                 dy = grad.new_empty((source.numel(), plan.hidden))
-                tile = min(8192, triton.next_power_of_2(plan.hidden))
+                tile = min(8192, next_power_of_2(plan.hidden))
                 _pull_weighted_dy[(source.numel(), triton.cdiv(plan.hidden, tile))](
                     plan.route.pointers,
                     plan.route.weight_pointers,

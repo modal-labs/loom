@@ -74,6 +74,7 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", [*sharded, "--cp", "2"])
     cp_args = bench.parse_args()
     assert cp_args.parallelism == Parallelism(num_gpus=2, cp=2, fsdp=2)
+    assert cp_args.attention == "fa4"
     assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
     monkeypatch.setattr(
@@ -89,6 +90,7 @@ def test_peer_default_requires_a_local_blackwell_fabric(
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (10, 0))
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
@@ -138,9 +140,7 @@ def test_layout_rejected_before_process_group(
     message: str,
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setattr(
-        sys, "argv", ["bench", "--model", "gpt-oss-20b", "--device", "cpu", *args]
-    )
+    monkeypatch.setattr(sys, "argv", ["bench", "--model", "gpt-oss-20b", *args])
     monkeypatch.setattr(bench.dist, "init_process_group", lambda *a: pytest.fail())
     with pytest.raises(SystemExit):
         bench.main()

@@ -10,6 +10,7 @@ import torch.distributed.checkpoint as dcp
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
+from loom.kernels._testing import reference_attention
 from loom.parallelism import Parallelism
 from loom.training_state import TrainingState
 
@@ -37,7 +38,7 @@ def _batches(step: int, replica: int) -> list[Microbatch]:
 def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
     torch.manual_seed(seed)
     model = build_test_gpt_oss(lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}])
-    model.configure_context_parallel("torch")
+    model.configure_context_parallel()
     with torch.no_grad():
         # HF initializes these to zero. Exercise GPT-OSS's expert-specific
         # biases, including gate/up channels that hit the activation clamp.
@@ -95,6 +96,7 @@ def _compare_local_shard(
     assert dormant
 
 
+@reference_attention()
 def _train_resume(rank: int, root: str, world: int) -> None:
     torch.set_num_threads(1)
     path = Path(root)

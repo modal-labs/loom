@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _weight_tile(
@@ -129,7 +131,7 @@ def _launch(
             in_features,
             out_features,
             experts,
-            triton.next_power_of_2(experts),
+            next_power_of_2(experts),
             transpose,
             bm,
             bn,

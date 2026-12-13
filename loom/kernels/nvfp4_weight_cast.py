@@ -11,6 +11,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._layouts import BlockedLayout, SliceLayout
 
 from .rounding_rng import RoundingReservation
+from .triton_utils import next_power_of_2
 
 
 @gluon.jit
@@ -319,7 +320,7 @@ def requantize_nvfp4_adjoint(
     allocate = torch.zeros if k % 128 or n % 128 else torch.empty
     out_sf = allocate(sf_shape, device=device, dtype=torch.uint8)
     # A masked tail keeps wide tiles on widths such as GPT-OSS's 2880.
-    bk = min(256, triton.next_power_of_2(k))
+    bk = min(256, next_power_of_2(k))
     with torch.cuda.device(device):
         stream = torch.cuda.current_stream(device)
         for tensor in (values, scales, expert_scales):

@@ -38,7 +38,7 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
             assert torch.equal(first, second)
 
 
-@pytest.mark.gpu(sm=(90, 100, 103, 107))
+@pytest.mark.gpu(sm=(90, 100, 103))
 def test_gpt_oss_fa4_forward_and_backward() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
@@ -69,7 +69,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
             assert relative_l2(grad, baseline) < 0.06
 
 
-@pytest.mark.gpu(sm=(90, 100, 103, 107))
+@pytest.mark.gpu(sm=(90, 100, 103))
 def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     np = pytest.importorskip("numpy")
     pytest.importorskip("flash_attn.cute")

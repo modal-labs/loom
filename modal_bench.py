@@ -85,8 +85,6 @@ def benchmark(
                 "--nproc-per-node=gpu",
                 "--module",
                 "loom.bench",
-                "--device",
-                "cuda",
                 *args,
                 *(["--trace-dir", str(traces)] if collect_traces else []),
                 "--output",

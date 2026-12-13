@@ -10,6 +10,8 @@ import torch
 from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
+from loom.hardware import require_training_gpu
+
 if TYPE_CHECKING:
     from flash_attn.cute.config import BwdConfig
 
@@ -158,6 +160,28 @@ def fa4_attention(
     query_key_lengths: tuple[tuple[int, int], ...] | None = None,
 ) -> Tensor:
     """Run the native BF16/FP16 kernel on [batch, sequence, heads, dim]."""
+    family = require_training_gpu(q.device)
+    if (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+    ):
+        raise ValueError("FA4 requires Q, K and V in the same FP16 or BF16 dtype")
+    if sinks is not None and sinks.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("FA4 requires FP16, BF16 or FP32 attention sinks")
+    d, dv = q.size(-1), v.size(-1)
+    limit = 256 if family == "hopper" else 128
+    if (
+        d % 8
+        or dv % 8
+        or (max(d, dv) > limit and (d, dv) not in ((192, 128), (256, 256)))
+    ):
+        raise ValueError(f"Unsupported FA4 head dimensions {(d, dv)} on {family}")
+
     from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
     # FA4 counts previous positions; Loom's window includes the current token.

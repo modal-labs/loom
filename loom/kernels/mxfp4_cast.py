@@ -9,6 +9,7 @@ from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
 from .mxfp8_training import _codes, _power, _scale_index, _scales
+from .triton_utils import next_power_of_2
 
 
 @triton.jit
@@ -82,7 +83,7 @@ def encode_mxfp4_rows(
         return
     experts = cu.numel() - 1 if cu is not None else 0
     # A single warp covers a full 2880-wide row without cross-warp reductions.
-    tile = min(4096, triton.next_power_of_2(k))
+    tile = min(4096, next_power_of_2(k))
     with torch.cuda.device(x.device):
         _cast_mxfp4[(m * triton.cdiv(k, tile),)](
             x,
@@ -91,7 +92,7 @@ def encode_mxfp4_rows(
             scales,
             k,
             experts,
-            triton.next_power_of_2(experts),
+            next_power_of_2(experts),
             tile,
             record_stride,
             num_warps=1,

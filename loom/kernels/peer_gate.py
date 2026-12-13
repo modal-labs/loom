@@ -32,6 +32,7 @@ from .mxfp8_training import _scale_index
 from .nvfp4_peer_gather import _record_stride
 from .nvlink_moe import PeerPlan
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+from .triton_utils import next_power_of_2
 
 
 @triton.jit
@@ -211,11 +212,11 @@ def _stage(
         _record_stride(k, mxfp4=mxfp4),
         sf_vec,
         e,
-        triton.next_power_of_2(e),
-        max(2 * sf_vec, triton.next_power_of_2(k // 2)),
+        next_power_of_2(e),
+        max(2 * sf_vec, next_power_of_2(k // 2)),
         local_low,
         width,
-        min(2048, triton.next_power_of_2(max(1, width))),
+        min(2048, next_power_of_2(max(1, width))),
         low_offset,
         num_warps=4,
     )

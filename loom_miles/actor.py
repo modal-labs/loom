@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
-from miles.backends.fsdp_utils import checkpoint
-from miles.backends.fsdp_utils.parallel import create_fsdp_parallel_state
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.data.rollout import DataIterator
-from miles.backends.training_utils.parallel import set_parallel_state
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 from miles.utils.context_utils import with_defer
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
@@ -22,15 +18,11 @@ from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import StepRunner
 
-from .forward import miles_forward
+from . import checkpoint
 from .model import build_model
+from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
 from .weights import LoomWeightIterator
-
-
-def _rounding_path(root: str, iteration: int) -> Path:
-    directory = Path(root).expanduser() / f"iter_{iteration:07d}"
-    return directory / f"loom_rounding_{dist.get_rank()}.json"
 
 
 class LoomTrainRayActor(TorchNativeTrainRayActor):
@@ -58,7 +50,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         ):
             raise ValueError("Independent DP recovery is unsupported by Loom")
         self._init_common(args, role, with_ref)
-        set_parallel_state(create_fsdp_parallel_state(args))
+        experts = initialize_parallelism(parallelism(args.backend))
         if args.debug_rollout_only:
             return 0
         if args.loss_type == "score_centering":
@@ -73,7 +65,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             raise ValueError("Quantized GPT-OSS rollout weights require --lora-rank")
         device = torch.device("cuda", torch.cuda.current_device())
         torch.manual_seed(args.backend.seed)
-        self.model = build_model(args, device)
+        self.model = build_model(args, device, expert_parallel=experts)
         self.runner = PolicyRunner(self.model, args, device)
         self.model_parts = [self.model]
         self.optimizer = self.runner.optimizer
@@ -83,28 +75,33 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.max_tokens_per_gpu = args.max_tokens_per_gpu
 
         if with_ref:
-            reference = build_model(args, device, reference=True)
-            self.ref_runner = StepRunner(reference, None, forward_fn=miles_forward)
+            reference = build_model(
+                args, device, reference=True, expert_parallel=experts
+            )
+            self.ref_runner = StepRunner(
+                reference, None, forward_fn=self.runner.forward_fn
+            )
         self.weight_updater = self._build_weight_updater(
             self.model, LoomWeightIterator.build
         )
-        payload = checkpoint.load(self)
-        if args.backend.load and payload is None:
-            raise RuntimeError(
-                f"Could not restore Miles checkpoint from {args.backend.load}"
-            )
-        rng = self.model.rounding_rng
-        if payload and rng is not None and not args.backend.no_load_rng:
-            if payload["metadata"]["world_size"] != dist.get_world_size():
-                raise ValueError(
-                    "Resuming stochastic rounding requires the saved world size"
-                )
-            path = _rounding_path(args.backend.load, payload["iteration"])
-            rng.load_state_dict(json.loads(path.read_text()))
-        checkpoint.finalize_load(self, payload)
+        checkpoint.load(self)
         self._restore_published_weight_version(int(args.start_rollout_id))
         self.prof.on_init_end()
         return int(args.start_rollout_id)
+
+    # Miles supplies the global, unpadded sequence lengths. Account for the
+    # trainable adapter graph and frozen base once across the training world.
+    @property
+    def _fwd_tflops(self) -> Callable[[list[int]], float]:
+        return lambda seq_lens: (
+            self.model.estimate_flops(seq_lens).forward / self._world_size / 1e12
+        )
+
+    @property
+    def _train_tflops(self) -> Callable[[list[int]], float]:
+        return lambda seq_lens: (
+            self.model.estimate_flops(seq_lens).total / self._world_size / 1e12
+        )
 
     def _step_runner(self) -> StepRunner:
         return self.runner
@@ -123,10 +120,4 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.micro_step += sum(num_microbatches)
 
     def _save_checkpoint(self, rollout_id: int) -> None:
-        # Miles saves Torch's global RNG. Persist the separate per-rank Philox
-        # cursor before Miles publishes this iteration in its checkpoint tracker.
-        if (rng := self.model.rounding_rng) is not None:
-            path = _rounding_path(self.args.backend.save, rollout_id + 1)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(rng.state_dict()))
         checkpoint.save(self, rollout_id)

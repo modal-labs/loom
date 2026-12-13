@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _global_token(
@@ -177,7 +179,7 @@ def pack(
     dv = v.size(-1)
     world = len(lengths)
     width = batch * heads * (dk + dv)
-    block = min(1024, triton.next_power_of_2(width))
+    block = min(1024, next_power_of_2(width))
     wire = k.new_empty((world * max_length, batch, heads, dk + dv))
     with torch.cuda.device(k.device):
         _pack[(max_length * triton.cdiv(width, block), world)](
@@ -210,7 +212,7 @@ def arrange(received: Tensor, lengths: tuple[int, ...], zigzag: bool) -> Tensor:
     """Copy wire rows to global causal order; discard collective padding."""
     max_length = max(lengths)
     width = received[0].numel()
-    block = min(1024, triton.next_power_of_2(width))
+    block = min(1024, next_power_of_2(width))
     ordered = received.new_empty((sum(lengths), *received.shape[1:]))
     with torch.cuda.device(received.device):
         _arrange[(max_length * triton.cdiv(width, block), len(lengths))](
@@ -335,7 +337,7 @@ def gather_document_prefixes(received: Tensor, index: Tensor) -> Tensor:
     """Pack all visible KV prefixes for one varlen attention call."""
     width = received[0].numel()
     tokens = index.numel()
-    block = min(1024, triton.next_power_of_2(width))
+    block = min(1024, next_power_of_2(width))
     output = received.new_empty((tokens, *received.shape[1:]))
     with torch.cuda.device(received.device):
         _gather_document_prefixes[(tokens * triton.cdiv(width, block),)](
@@ -350,7 +352,7 @@ def pack_document_grads(k: Tensor, v: Tensor, index: Tensor) -> Tensor:
     dv = v.size(-1)
     width = heads * (dk + dv)
     tokens = index.size(0)
-    block = min(1024, triton.next_power_of_2(width))
+    block = min(1024, next_power_of_2(width))
     wire = k.new_empty((tokens, 1, heads, dk + dv))
     with torch.cuda.device(k.device):
         _pack_document_grads[(tokens * triton.cdiv(width, block),)](

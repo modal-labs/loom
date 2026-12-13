@@ -12,6 +12,7 @@ from torch import Tensor
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
+from loom.kernels._testing import reference_attention
 from loom.kernels.cp_attention import context_parallel_attention
 
 
@@ -122,7 +123,6 @@ def _check_case(
             scaling=scale,
             sliding_window=window,
             sinks=local_sinks,
-            backend="fa4" if cuda else "torch",
             strategy=strategy,
             sequence_layout=sequence_layout,
             gather_stream=gather_stream,
@@ -271,11 +271,16 @@ def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
         dist.destroy_process_group()
 
 
+@reference_attention()
+def _gloo_worker(rank: int, rendezvous: str) -> None:
+    _worker(rank, rendezvous, False)
+
+
 def test_context_parallel_attention_gloo(tmp_path: Path) -> None:
-    run_cpu_workers(_worker, (tmp_path / "gloo").as_uri(), False)
+    run_cpu_workers(_gloo_worker, (tmp_path / "gloo").as_uri())
 
 
-@pytest.mark.gpu(count=2, sm=(90, 100, 103, 107))
+@pytest.mark.gpu(count=2, sm=(90, 100, 103))
 def test_context_parallel_attention_fa4_nccl(tmp_path: Path) -> None:
     pytest.importorskip("flash_attn.cute")
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), True), nprocs=2)
@@ -288,43 +293,7 @@ def test_context_parallel_attention_rejects_local_packed_offsets() -> None:
         context_parallel_attention(q, q, q, group=None, packed=packed)
 
 
-@pytest.mark.parametrize(
-    ("window", "with_sinks"), [(None, True), (23, True), (None, False)]
-)
-def test_tiled_torch_attention_bounds_saved_activations(
-    monkeypatch: pytest.MonkeyPatch, window: int | None, with_sinks: bool
-) -> None:
-    from loom.kernels import torch_attention as fallback
-
-    # Force several tile boundaries on a small CPU case so CI checks both axes.
-    monkeypatch.setattr(fallback, "_SCORE_ELEMENTS", 2048)
-    monkeypatch.setattr(fallback, "_QUERY_TOKENS", 16)
-    seq = 79
-    generator = torch.Generator().manual_seed(818)
-    q, k, v = [
-        torch.randn(
-            2, seq, heads, dim, generator=generator, dtype=torch.float64
-        ).requires_grad_()
-        for heads, dim in ((4, 7), (2, 7), (2, 5))
-    ]
-    sinks = (
-        torch.randn(4, generator=generator, dtype=q.dtype).requires_grad_()
-        if with_sinks
-        else None
-    )
-    leaves = (q, k, v) if sinks is None else (q, k, v, sinks)
-    input_storages = {t.untyped_storage().data_ptr() for t in leaves}
-
-    def audit_saved(t: Tensor) -> Tensor:
-        # Checkpointing only saves views of inputs and an empty checkpoint sentinel.
-        assert not t.numel() or t.untyped_storage().data_ptr() in input_storages
-        return t
-
-    with torch.autograd.graph.saved_tensors_hooks(audit_saved, lambda t: t):
-        actual = fallback.torch_attention(q, k, v, 0.25, window, sinks)
-    expected = _reference(q, k, v, (seq,), 0.25, window, sinks)
-    dy = torch.randn(actual.shape, generator=generator, dtype=actual.dtype)
-    grads = torch.autograd.grad(actual, leaves, dy)
-    ref = torch.autograd.grad(expected, leaves, dy)
-    for a, b in zip((actual, *grads), (expected, *ref), strict=True):
-        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-11)
+def test_context_parallel_attention_requires_accelerated_device() -> None:
+    q = torch.empty(1, 8, 2, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="Hopper"):
+        context_parallel_attention(q, q, q, group=None)

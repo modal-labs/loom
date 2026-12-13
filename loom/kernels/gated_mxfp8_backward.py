@@ -11,6 +11,7 @@ from ..layers.moe_config import MoEActivation
 from .blockscaled_cast import _scale_buffer
 from .moe_activation import _gate_terms
 from .rounding_rng import RoundingReservation
+from .triton_utils import next_power_of_2
 
 
 @triton.jit
@@ -345,7 +346,7 @@ def _launch_gated_backward(
                 replay,
                 width,
                 experts,
-                triton.next_power_of_2(experts),
+                next_power_of_2(experts),
                 MoEActivation(activation).value,
                 tile_rows,
                 tile_cols,

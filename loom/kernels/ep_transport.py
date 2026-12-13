@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _encode(
@@ -83,7 +85,7 @@ def encode_rows(x: torch.Tensor) -> torch.Tensor:
             scales,
             width,
             pitch,
-            triton.next_power_of_2(pitch - 4),
+            next_power_of_2(pitch - 4),
         )
     return wire
 
@@ -104,5 +106,5 @@ def decode_rows(wire: torch.Tensor, width: int, dtype: torch.dtype) -> torch.Ten
         if not wire.is_contiguous() or wire.storage_offset() % 4:
             wire = wire.clone(memory_format=torch.contiguous_format)
         scales = wire[:, -4:].view(torch.float32)
-        _decode[(rows,)](wire, scales, out, width, pitch, triton.next_power_of_2(width))
+        _decode[(rows,)](wire, scales, out, width, pitch, next_power_of_2(width))
     return out

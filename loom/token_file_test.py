@@ -108,8 +108,8 @@ def test_token_file_cli_trains_on_corpus_rows(
             "loom.bench",
             "--model",
             "gpt-oss-20b",
-            "--device",
-            "cpu",
+            "--dtype",
+            "fp32",
             "--seq-len",
             "4",
             "--token-file",
@@ -137,7 +137,7 @@ def test_token_file_cli_trains_on_corpus_rows(
         return model
 
     monkeypatch.setattr(bench, "build_model", capture_model_inputs)
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(report_path.read_text())
     assert seen == rows[:3].tolist()
     assert report["data"]["kind"] == "token_file"
@@ -223,8 +223,8 @@ def test_ragged_cli_reports_real_work(
             "6",
             "--microbatch-size",
             "2",
-            "--device",
-            "cpu",
+            "--dtype",
+            "fp32",
             "--warmup",
             "0",
             "--steps",
@@ -233,7 +233,7 @@ def test_ragged_cli_reports_real_work(
             str(report_path),
         ],
     )
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(report_path.read_text())
     # The first two rows share a width of five. The final row needs no padding.
     assert report["physical_input_tokens_per_step"] == 14
@@ -241,10 +241,11 @@ def test_ragged_cli_reports_real_work(
     assert report["padding_tokens_per_step"] == 2
     assert report["steps"][0]["target_tokens"] == 9
     useful = estimate_model_flops(
-        build_model(report["model"], lora_rank=report["lora_rank"]), [3, 5, 4]
+        build_model(report["model"], device="cpu", lora_rank=report["lora_rank"]),
+        [3, 5, 4],
     )
     assert report["mfu"]["global_flops_per_step"]["total"] == useful.total
-    assert report["mean"]["input_tokens_per_sec_per_rank"] == pytest.approx(
+    assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         12000 / report["mean"]["total_ms"]
     )
 
@@ -369,8 +370,8 @@ def test_ragged_manifest_batch_defaults(
             "gpt-oss-20b",
             "--token-file",
             str(path),
-            "--device",
-            "cpu",
+            "--dtype",
+            "fp32",
             "--warmup",
             "0",
             "--steps",
@@ -380,7 +381,7 @@ def test_ragged_manifest_batch_defaults(
             *options,
         ],
     )
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(report_path.read_text())
     assert report["sequences_per_step"] == rows
     assert report["real_input_tokens_per_step"] == tokens

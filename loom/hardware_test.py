@@ -1,6 +1,30 @@
 import pytest
+import torch
 
-from loom.hardware import resolve_peak
+from loom.hardware import require_training_gpu, resolve_peak
+
+
+def test_training_hardware_is_stricter_than_peak_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = torch.device("cuda", 1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for sm, family in [(90, "hopper"), (100, "blackwell"), (103, "blackwell")]:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda gpu: divmod(sm, 10)
+        )
+        assert require_training_gpu(device) == family
+    for sm in (80, 89, 120):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda gpu: divmod(sm, 10)
+        )
+        with pytest.raises(ValueError, match=f"SM{sm}"):
+            require_training_gpu(device)
+    with pytest.raises(ValueError, match="CUDA"):
+        require_training_gpu(torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="CUDA"):
+        require_training_gpu(device)
 
 
 @pytest.mark.parametrize(

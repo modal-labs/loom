@@ -94,7 +94,6 @@ def parse_args() -> argparse.Namespace:
         choices=["mxfp4", "bf16"],
         help="resident format of the released GPT-OSS expert projections",
     )
-    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     add_parallelism_arguments(parser)
     parser.add_argument(
         "--ep-backend",
@@ -140,7 +139,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--attention",
         choices=["eager", "flex", "fa4", "auto"],
-        help="attention backend; defaults to auto for CP (prefer FA4), eager otherwise",
+        help="attention backend; BF16 GPT-OSS uses FA4 by default",
     )
     parser.add_argument(
         "--experts",
@@ -219,7 +218,6 @@ def parse_args() -> argparse.Namespace:
             if args.model in GPT_OSS_PRESETS
             and args.experts in (None, "cute")
             and args.dtype in {"bf16", "auto"}
-            and args.device != "cpu"
             else "torch"
         )
     if args.moe_save_preactivation and (
@@ -238,6 +236,10 @@ def parse_args() -> argparse.Namespace:
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
+    if args.model in GPT_OSS_PRESETS and (
+        args.cp > 1 or args.dtype in ("auto", "bf16")
+    ):
+        args.attention = args.attention or "fa4"
     if args.pack_tokens is not None and (
         args.pack_tokens < 2
         or (args.cp == 1 and args.attention != "fa4")
@@ -275,12 +277,20 @@ def parse_args() -> argparse.Namespace:
             "bf16" if args.lora_rank == 0 or args.experts == "cute" else "mxfp4"
         )
     if args.experts is None:
-        args.experts = "fused" if args.expert_weights == "mxfp4" else "eager"
+        if args.expert_weights == "mxfp4":
+            args.experts = "fused"
+        elif args.model in GPT_OSS_PRESETS and args.dtype in ("auto", "bf16"):
+            args.experts = "cute" if args.lora_rank == 0 else "grouped"
+        else:
+            args.experts = "eager"
     args.attention = args.attention or ("auto" if args.cp > 1 else "eager")
     if args.attention == "auto" and args.cp == 1:
         parser.error("--attention auto requires --cp > 1")
-    if args.cp > 1 and args.attention == "flex":
-        parser.error("context-parallel attention supports FA4 or the PyTorch reference")
+    if args.cp > 1:
+        if args.attention not in ("auto", "fa4"):
+            parser.error("context-parallel attention requires FA4")
+        if args.model in GPT_OSS_PRESETS:
+            args.attention = "fa4"
     if (
         (args.attention != "eager" and args.cp == 1)
         or args.checkpoint_layers
@@ -605,26 +615,9 @@ def benchmark(
             )
     else:
         layout = [(length,) * args.microbatch_size for length in args.seq_len]
-    activities = args.trace_activities or (
-        "cpu,cuda" if device.type == "cuda" else "cpu"
-    )
-    if device.type == "cpu" and (
-        args.peak_tflops is not None or (args.trace_dir and "cuda" in activities)
-    ):
-        raise ValueError("CUDA traces and per-GPU peak TFLOP/s require a CUDA device")
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported(
-        including_emulation=False
-    )
-    if args.dtype == "bf16" and device.type == "cuda" and not use_bf16:
-        raise ValueError("This GPU lacks native BF16. Use --dtype fp32.")
-    base_format = DType.BF16 if use_bf16 else DType.FP32
-    if args.dtype != "auto":
-        base_format = DType(args.dtype)
+    activities = args.trace_activities or "cpu,cuda"
+    base_format = DType.BF16 if args.dtype == "auto" else DType(args.dtype)
     dtype = base_format.as_torch()
-    if args.attention in {"flex", "fa4"} and device.type != "cuda":
-        raise ValueError(f"{args.attention} attention requires CUDA")
     if (
         args.attention == "fa4"
         and cp > 1
@@ -633,26 +626,15 @@ def benchmark(
         raise ValueError("--attention fa4 with CP requires BF16 or FP16 model math")
     if args.attention == "fa4" and cp == 1 and dtype != torch.bfloat16:
         raise ValueError("--attention fa4 requires BF16 model math")
-    if args.fuse_dense and (device.type != "cuda" or dtype != torch.bfloat16):
-        raise ValueError("--fuse-dense requires CUDA and BF16")
-    if args.head_backend in {"fused", "quack", "combined"} and (
-        device.type != "cuda" or dtype != torch.bfloat16
-    ):
-        raise ValueError(f"--head-backend {args.head_backend} requires CUDA and BF16")
-    if args.experts == "grouped" and (device.type != "cuda" or dtype != torch.bfloat16):
-        raise ValueError("--experts grouped requires CUDA and BF16")
-    if args.experts == "cute" and (
-        device.type != "cuda"
-        or dtype != torch.bfloat16
-        or torch.cuda.get_device_capability(device)[0] != 10
-    ):
-        raise ValueError("--experts cute requires a Blackwell SM100/SM103 GPU and BF16")
-    if args.expert_weights == "mxfp4" and (
-        device.type != "cuda" or dtype != torch.bfloat16
-    ):
-        raise ValueError(
-            "packed MXFP4 expert execution requires CUDA and BF16 model math"
-        )
+    if dtype != torch.bfloat16:
+        if args.fuse_dense:
+            raise ValueError("--fuse-dense requires BF16")
+        if args.head_backend in {"fused", "quack", "combined"}:
+            raise ValueError(f"--head-backend {args.head_backend} requires BF16")
+        if args.experts in {"grouped", "cute"}:
+            raise ValueError(f"--experts {args.experts} requires BF16")
+        if args.expert_weights == "mxfp4":
+            raise ValueError("packed MXFP4 expert execution requires BF16 model math")
     torch.manual_seed(args.seed)
     model = build_model(
         args.model,
@@ -692,7 +674,7 @@ def benchmark(
 
         configure_gpt_oss_training(
             model,
-            attention="eager" if args.attention == "auto" else args.attention,
+            attention=args.attention,
             checkpoint_layers=args.checkpoint_layers,
             experts=args.experts,
             **(
@@ -708,9 +690,7 @@ def benchmark(
     if cp > 1:
         configure_cp = getattr(model, "configure_context_parallel", None)
         if configure_cp is not None:
-            configure_cp(
-                backend="torch" if args.attention == "eager" else args.attention
-            )
+            configure_cp(backend=args.attention)
         elif args.attention != "auto":
             raise ValueError(
                 "custom model must implement configure_context_parallel() to select a CP attention backend"
@@ -908,7 +888,7 @@ def benchmark(
         "cp_rank": cp_rank,
         "device": torch.cuda.get_device_name(device)
         if device.type == "cuda"
-        else "cpu",
+        else device.type,
         "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)
         if device.type == "cuda"
         else None,
@@ -1011,8 +991,6 @@ def benchmark(
         return
     real_tokens = sum(r["real_input_tokens_per_step"] for r in ranks)
     steps, averages = summarize(ranks, real_tokens, world_size)
-    if device.type == "cpu":
-        averages = {k.replace("_per_gpu", "_per_rank"): v for k, v in averages.items()}
     expert_precision = None
     if args.model in GPT_OSS_PRESETS:
         expert_precision = gpt_oss_expert_precision(
@@ -1115,7 +1093,9 @@ def benchmark(
 def main() -> None:
     args = parse_args()
     world_size = int(os.environ.get("WORLD_SIZE", 1))
-    with training_device(args.device) as device:
+    with training_device(
+        blackwell_only=args.experts == "cute" or args.ep_backend != "torch"
+    ) as device:
         benchmark(args, device, dist.get_rank() if world_size > 1 else 0, world_size)
 
 

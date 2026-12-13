@@ -6,6 +6,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 
 @triton.jit
 def _gather_sum(
@@ -111,7 +113,7 @@ def route_adjoint(
             *rows.stride(),
             order.stride(0),
             *scores.stride(),
-            triton.next_power_of_2(max(1, width)),
+            next_power_of_2(max(1, width)),
             num_warps=8,
         )
     return drows, dscores

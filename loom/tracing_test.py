@@ -7,6 +7,7 @@ import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, PackedDocuments
+from loom.kernels._testing import reference_attention
 from loom.tracing import capture_trace
 
 
@@ -91,12 +92,13 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
         pytest.param("cpu,cuda", marks=pytest.mark.gpu),
     ],
 )
+@reference_attention()
 def test_phase_trace_brackets_microbatches_and_updates_once(
     tmp_path: Path, activities: str
 ) -> None:
     device = "cuda" if "cuda" in activities else "cpu"
     model = build_test_gpt_oss(lora_scope="qv", device=device, lora_rank=2)
-    model.configure_context_parallel("torch")
+    model.configure_context_parallel()
     opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)
     batches = [

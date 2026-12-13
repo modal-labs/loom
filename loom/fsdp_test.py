@@ -14,6 +14,7 @@ from torch.distributed.tensor import DTensor
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
+from loom.kernels._testing import reference_attention
 from loom.models.gpt_oss.packed_test import make_packed
 from loom.parallelism import Parallelism
 from loom.train import temporary_update, training_optimizer
@@ -54,7 +55,7 @@ def _check_expert_resume(
         path = root / f"restore-fsdp-{layout.fsdp}"
         dcp.save({"train": source}, checkpoint_id=path)
         target = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
-        target.configure_context_parallel("torch")
+        target.configure_context_parallel()
         layout.configure_experts(target)
         restored = TrainingState(
             *training_optimizer(target, torch.device("cpu"), 0.001, parallelism=layout)
@@ -99,6 +100,7 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
         torch.testing.assert_close(actual[key], part, rtol=0, atol=0)
 
 
+@reference_attention()
 def _compare(rank: int, root: Path) -> None:
     mesh = Parallelism(num_gpus=4, fsdp=4, cp=2, ep=2)
     dist.init_process_group(
@@ -125,8 +127,8 @@ def _compare(rank: int, root: Path) -> None:
                 layer.mlp.router.weight.zero_()
                 layer.mlp.router.weight[:2, 0] = 1
                 layer.mlp.router.weight[2:, 0] = -1
-        reference.configure_context_parallel("torch")
-        model.configure_context_parallel("torch")
+        reference.configure_context_parallel()
+        model.configure_context_parallel()
         mesh.configure_experts(model)
         runner, optimizer = training_optimizer(
             model, torch.device("cpu"), 0.001, parallelism=mesh

@@ -78,8 +78,8 @@ def _custom_model(
 def build_model(
     name: str,
     *,
-    device: str | torch.device = "cpu",
-    dtype: torch.dtype | DType = torch.float32,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype | DType = torch.bfloat16,
     lora_rank: int = 0,
     num_adapters: int = 1,
     lora_scope: str | None = None,

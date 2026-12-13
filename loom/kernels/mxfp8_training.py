@@ -15,6 +15,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .triton_utils import next_power_of_2
+
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
@@ -194,7 +196,7 @@ def _activation_parts(
         k,
         *x.stride(),
         e,
-        triton.next_power_of_2(e),
+        next_power_of_2(e),
         scale_v_k,
         horizontal,
         vertical,

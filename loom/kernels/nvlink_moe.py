@@ -14,6 +14,7 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, stage_waves
+from .triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
@@ -59,7 +60,7 @@ def _pull_sum(
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    slot = row * K + tl.arange(0, triton.next_power_of_2(K))
+    slot = row * K + tl.arange(0, next_power_of_2(K))
     valid_route = slot < (row + 1) * K
     addr = tl.load(Map + slot, valid_route, 0)
     bases = tl.load(Ptrs + (addr >> 32))
@@ -256,9 +257,7 @@ class _Dispatch(torch.autograd.Function):
             for result, ptrs in ((out[rows], plan.pointers), (low[rows], low_ptrs)):
                 if result.size(1):
                     width = result.size(1)
-                    block = min(
-                        8192 if width >= 4096 else 2048, triton.next_power_of_2(width)
-                    )
+                    block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
                     _pull[(result.size(0), triton.cdiv(width, block))](
                         ptrs,
                         source[rows],
@@ -357,7 +356,7 @@ class _Combine(torch.autograd.Function):
         dy = grad.new_empty(source.numel(), grad.size(1))
         if dy.size(0):
             width = grad.size(1)
-            block = min(8192, triton.next_power_of_2(width)) if width >= 4096 else 512
+            block = min(8192, next_power_of_2(width)) if width >= 4096 else 512
             _pull_weighted_dy[(dy.size(0), triton.cdiv(width, block))](
                 plan.pointers,
                 plan.weight_pointers,
@@ -375,7 +374,7 @@ class _Combine(torch.autograd.Function):
                 ds,
                 grad.size(1),
                 scores.size(1),
-                triton.next_power_of_2(grad.size(1)),
+                next_power_of_2(grad.size(1)),
                 ctx.ordered,
             )
         return dy, ds, None, None, None, None
@@ -514,8 +513,8 @@ def _device_routes(
         plan.max_rows,
         row_alignment,
         ids.numel(),
-        min(32, triton.next_power_of_2(world)),
-        min(128, triton.next_power_of_2(experts)),
+        min(32, next_power_of_2(world)),
+        min(128, next_power_of_2(experts)),
         group_pad,
         subgroups,
         trim,

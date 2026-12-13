@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 
 import torch
+import torch.distributed as dist
 from miles.backends.training_utils.weight_update.hf_weight_iterator import (
     HfWeightIteratorBase,
 )
@@ -20,14 +21,21 @@ class LoomWeightIterator(HfWeightIteratorBase):
     def _units(
         self, tensors: Mapping[str, Tensor], *, materialize: bool
     ) -> Iterator[list[tuple[str, Tensor]]]:
-        if self.model.expert_parallel is not None:
-            raise ValueError("Miles rollout publication requires EP=1")
+        ep = self.model.expert_parallel
+        shards = set(self.model.expert_sharded_parameters()) if ep else set()
         for name, parameter in tensors.items():
-            # All ranks participate in FSDP gathers, including non-senders.
+            # Reassemble each owner's FSDP shards before concatenating the
+            # expert intervals in checkpoint order. Non-senders join both.
             value = parameter.detach()
             if isinstance(value, DTensor):
                 value = value.bfloat16().full_tensor()
-            elif materialize:
+            if ep and parameter in shards:
+                local = value.bfloat16().contiguous()
+                value = local.new_empty(
+                    (ep.group.size() * local.size(0), *local.shape[1:])
+                )
+                dist.all_gather_into_tensor(value, local, group=ep.group)
+            elif materialize and not isinstance(parameter, DTensor):
                 value = value.to(torch.bfloat16, copy=True)
             if materialize:
                 yield [(name, value.contiguous())]

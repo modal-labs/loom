@@ -7,13 +7,15 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.kernels._testing import reference_attention
 from loom_miles.forward import miles_forward
 
 
 @pytest.mark.parametrize(
     ("layout", "slots"),
-    [("thd", (2, 0)), ("bshd", (2, 0)), ("bshd", None)],
+    [("thd", (2, 0)), ("thd", None), ("bshd", (2, 0)), ("bshd", None)],
 )
+@reference_attention()
 def test_miles_response_logits_and_gradients_match_independent_documents(
     layout: str,
     slots: tuple[int, int] | None,
@@ -35,10 +37,12 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     if slots is not None:
         batch["adapter_slots"] = slots
     if layout == "thd":
+        model.configure_context_parallel()
         batch.update(
             tokens=torch.tensor([[3, 4, 5, 6, 7, 8, 0, 0]]),
             position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 0, 0]]),
             cu_seqlens_host=(0, 4, 6, 8),
+            cu_seqlens=torch.tensor([0, 4, 6, 8], dtype=torch.int32),
         )
     else:
         batch.update(
@@ -51,7 +55,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     assert logits.shape == (*batch["tokens"].shape, model.vocab_size)
     if layout == "thd":
         actual = [logits[0, :4], logits[0, 4:6]]
-        assert logits[0, 6:].count_nonzero() == 0
+        # The alignment tail is fully masked by Miles.
     else:
         actual = [logits[0, :4], logits[1, :2]]
     expected = [

@@ -18,6 +18,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..layers.moe_config import MoEActivation
+from .triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
@@ -363,7 +364,7 @@ class _FrozenBias(torch.autograd.Function):
         ctx: torch.autograd.function.FunctionCtx, x: Tensor, bias: Tensor, ids: Tensor
     ) -> Tensor:
         rows, width = x.shape
-        tile = min(2048, triton.next_power_of_2(width))
+        tile = min(2048, next_power_of_2(width))
         out = torch.empty_like(x)
         with torch.cuda.device(x.device):
             _bias_add[(rows * triton.cdiv(width, tile),)](

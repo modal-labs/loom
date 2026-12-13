@@ -3,37 +3,31 @@ from __future__ import annotations
 import faulthandler
 import json
 import os
-import runpy
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import pytest
-from torch.distributed import TCPStore
+import torch
+import torch.distributed as dist
 
+from loom import bench
 from loom._testing import build_test_gpt_oss, run_cpu_workers, use_small_gpt_oss
 from loom.flops import estimate_model_flops
 from loom.parallelism import Parallelism
 
 
 @use_small_gpt_oss()
-def _bench_worker(rank: int, port: int, args: list[str]) -> None:
-    # Use the parent's store for env://, as torchrun does.
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
-        RANK=str(rank),
-        LOCAL_RANK=str(rank),
-        WORLD_SIZE="2",
-        LOCAL_WORLD_SIZE="2",
-        TORCHELASTIC_USE_AGENT_STORE="True",
-    )
-    sys.argv = ["loom.bench", *args]
+def _bench_worker(rank: int, store: Path, args: list[str]) -> None:
+    os.environ["WORLD_SIZE"] = "2"
+    sys.argv = ["loom.bench", "--dtype", "fp32", *args]
     faulthandler.dump_traceback_later(90, exit=True)
+    dist.init_process_group("gloo", init_method=store.as_uri(), rank=rank, world_size=2)
     try:
-        runpy.run_module("loom.bench", run_name="__main__", alter_sys=True)
+        bench.benchmark(bench.parse_args(), torch.device("cpu"), rank, 2)
     finally:
+        dist.destroy_process_group()
         faulthandler.cancel_dump_traceback_later()
 
 
@@ -46,13 +40,10 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
     offsets = np.cumsum([0, 7, 7, 7, 7, 2, 7, 7, 6, 4, 3, 6], dtype=np.int64)
     np.savez(path, tokens=np.arange(offsets[-1], dtype=np.int32), offsets=offsets)
     output = tmp_path / "report.json"
-    store = TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
     run_cpu_workers(
         _bench_worker,
-        store.port,
+        tmp_path / "store",
         [
-            "--device",
-            "cpu",
             "--fsdp",
             str(fsdp),
             *(
@@ -134,6 +125,6 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
         **asdict(work),
         "total": work.total,
     }
-    assert report["mean"]["input_tokens_per_sec_per_rank"] == pytest.approx(
+    assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         57 * 1000 / (2 * report["mean"]["total_ms"])
     )

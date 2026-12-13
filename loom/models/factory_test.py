@@ -34,6 +34,8 @@ def test_lora_update_and_causal_chunked_head() -> None:
 
 
 def test_pretrained_weights_validation() -> None:
+    with pytest.raises(ValueError, match="Hopper"):
+        build_model("gpt-oss-20b", device="cpu", weights="pretrained")
     with pytest.raises(ValueError, match="random or pretrained"):
         build_model("gpt-oss-20b", weights="typo")
 
@@ -69,6 +71,7 @@ def test_custom_factory_api_and_cli(
     monkeypatch.setitem(sys.modules, external.__name__, external)
     model = build_model(
         "weight_test_model:build",
+        device="cpu",
         weights="pretrained",
         dtype=torch.float64,
         lora_rank=1,
@@ -85,11 +88,11 @@ def test_custom_factory_api_and_cli(
         "argv",
         [
             "bench",
-            *"--model weight_test_model:random_only --device cpu".split(),
+            *"--model weight_test_model:random_only --dtype fp32".split(),
             *"--steps 1 --warmup 0 --microbatches 1 --seq-len 4".split(),
         ],
     )
-    bench.main()
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(capsys.readouterr().out)
     assert report["steps"][0]["target_tokens"] == 3
     assert report["transformers"] is None

@@ -170,7 +170,7 @@ class StepRunner:
         self.optimizer.zero_grad(set_to_none=True)
 
     @_deterministic_training()
-    def apply_step(self) -> StepMetrics:
+    def apply_step(self, *, max_grad_norm: float = 0.0) -> StepMetrics:
         """Reduce accumulated EP gradients, measure the logical norm and update weights."""
         if self.optimizer is None:
             raise RuntimeError("apply_step requires an optimizer")
@@ -221,6 +221,17 @@ class StepRunner:
                 )
                 dist.all_reduce(square, group=group)
                 total_norm = square.sqrt()
+            if max_grad_norm > 0 and total_norm is not None:
+                # The norm includes each logical parameter once. Apply the
+                # same scale to all local replicas, EP shards and DTensors.
+                grads = [
+                    p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+                    for p in parameters
+                    if p.grad is not None
+                ]
+                if grads:
+                    scale = (max_grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
+                    torch._foreach_mul_(grads, scale)
             self.optimizer.step()
             grad_norm = total_norm.item() if total_norm is not None else 0.0
         return StepMetrics(grad_norm)

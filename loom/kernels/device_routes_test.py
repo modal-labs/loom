@@ -15,6 +15,7 @@ def test_route_maps(world: int, experts: int, align: int, slots: int) -> None:
     import triton
 
     from loom.kernels.nvlink_moe import _route_offsets, _route_slots
+    from loom.kernels.triton_utils import next_power_of_2
 
     rng = torch.Generator().manual_seed(1709)
     ids = torch.randint(world * experts, (world, slots), generator=rng)
@@ -64,8 +65,8 @@ def test_route_maps(world: int, experts: int, align: int, slots: int) -> None:
             capacity,
             align,
             slots,
-            min(32, triton.next_power_of_2(world)),
-            min(128, triton.next_power_of_2(experts)),
+            min(32, next_power_of_2(world)),
+            min(128, next_power_of_2(experts)),
         )
         assert fits.all().item()
         expected_ends = spans[rank].cumsum(0).int()

@@ -24,6 +24,7 @@ from .nvlink_moe import (
 )
 from .peer_slots import PeerSlots
 from .scatter_gemm import scatter_project
+from .triton_utils import next_power_of_2
 
 
 @triton.jit
@@ -40,7 +41,7 @@ def _consume(
 ) -> None:
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * B + tl.arange(0, B)
-    k = tl.arange(0, triton.next_power_of_2(K))
+    k = tl.arange(0, next_power_of_2(K))
     offset = (t * K + k[:, None]) * H + h[None, :]
     valid = (k[:, None] < K) & (h[None, :] < H)
     y = tl.load(Y + offset, valid, 0)
@@ -135,7 +136,7 @@ class _ScatterMoE(torch.autograd.Function):
         plan.route.stage(x)
         lx = x.new_empty((source.numel(), x.size(1)))
         width = x.size(1)
-        pull_tile = min(8192 if width >= 4096 else 2048, triton.next_power_of_2(width))
+        pull_tile = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
         _pull[(lx.size(0), triton.cdiv(x.size(1), pull_tile))](
             plan.route.pointers,
             source,
@@ -228,13 +229,11 @@ class _ScatterMoE(torch.autograd.Function):
                 ds,
                 plan.hidden,
                 plan.topk,
-                triton.next_power_of_2(plan.hidden),
+                next_power_of_2(plan.hidden),
             )
         dy = torch.empty_like(lx)
         dy_tile = (
-            min(8192, triton.next_power_of_2(plan.hidden))
-            if plan.hidden >= 4096
-            else 512
+            min(8192, next_power_of_2(plan.hidden)) if plan.hidden >= 4096 else 512
         )
         _pull_weighted_dy[(dy.size(0), triton.cdiv(plan.hidden, dy_tile))](
             plan.route.pointers,

@@ -21,7 +21,7 @@ from torch.nn.parallel import DistributedDataParallel
 from .checkpoint import save_adapter
 from .engine import Microbatch, balances_causal_shards, context_shard_widths, train_step
 from .flops import estimate_model_flops
-from .hardware import resolve_peak
+from .hardware import require_training_gpu, resolve_peak
 from .kernels.cp_layout import aligned_document_lengths
 from .models import MODEL_NAMES, build_model
 from .numerics import DType
@@ -34,24 +34,17 @@ BF16_MOE_TOKENS_PER_RANK = 49152
 
 
 @contextmanager
-def training_device(kind: str) -> Iterator[torch.device]:
+def training_device(*, blackwell_only: bool = False) -> Iterator[torch.device]:
     """Bind this worker to its device and initialize the torchrun process group."""
-    if kind == "auto":
-        kind = "cuda" if torch.cuda.is_available() else "cpu"
-    device = (
-        torch.device(kind, int(os.environ.get("LOCAL_RANK", 0)))
-        if kind == "cuda"
-        else torch.device("cpu")
-    )
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
+    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
+    family = require_training_gpu(device)
+    if blackwell_only and family != "blackwell":
+        raise ValueError("CuTe experts and peer EP require a Blackwell GPU")
+    torch.cuda.set_device(device)
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         # Peer workspaces register symmetric memory before the first collective.
         # Eager NCCL initialization binds the communicator to this worker's GPU.
-        dist.init_process_group(
-            "nccl" if kind == "cuda" else "gloo",
-            device_id=device if kind == "cuda" else None,
-        )
+        dist.init_process_group("nccl", device_id=device)
     yield device
     # On worker failure torchrun terminates peers, including those inside collectives.
     if dist.is_initialized():
@@ -223,12 +216,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     from .sft_data import sharegpt_batches
 
     rank = dist.get_rank() if dist.is_initialized() else 0
-    if device.type != "cuda" or not torch.cuda.is_bf16_supported(
-        including_emulation=False
-    ):
-        raise ValueError(
-            "pretrained GPT-OSS-20B needs a CUDA device with native BF16 for MXFP4 experts"
-        )
     torch.manual_seed(args.seed)
     model = build_model(
         args.model,
@@ -244,7 +231,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         raise ValueError(f"{args.model} supports contexts up to {model.max_seq_len}")
     configure_gpt_oss_training(
         model,
-        attention="eager",
+        attention="fa4",
         experts="fused"
         if args.expert_compute == DType.BF16 and args.ep_backend == "torch"
         else "cute",
@@ -254,7 +241,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         fuse_dense=True,
     )
     # The same varlen operator handles packed documents on one rank and across CP ranks.
-    model.configure_context_parallel()
+    model.configure_context_parallel("fa4")
     context_group = layout.create_context_group()
     ep_backend = layout.configure_experts(
         model, backend=args.ep_backend, tokens_per_rank=args.pack_tokens // layout.cp
@@ -627,9 +614,9 @@ def main() -> None:
                 *sys.argv[1:],
             ],
         )
-    if not torch.cuda.is_available():
-        parser.error("GPT-OSS-20B training requires CUDA with native BF16 support")
-    with training_device("cuda") as device:
+    with training_device(
+        blackwell_only=args.expert_compute != DType.BF16 or args.ep_backend == "peer"
+    ) as device:
         train(args, layout, device)
 
 
