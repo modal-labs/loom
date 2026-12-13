@@ -8,9 +8,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
-from loom.models import build_model
 from loom.parallelism import Parallelism
 from loom.training_state import TrainingState
 
@@ -37,9 +36,7 @@ def _batches(step: int, replica: int) -> list[Microbatch]:
 
 def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
     torch.manual_seed(seed)
-    model = build_model(
-        "gpt-oss-tiny", lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}]
-    )
+    model = build_test_gpt_oss(lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}])
     model.configure_context_parallel("torch")
     with torch.no_grad():
         # HF initializes these to zero. Exercise GPT-OSS's expert-specific

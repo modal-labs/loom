@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+import torch
+
+from loom._testing import small_gpt_oss_config
+from loom.models.transformers import random_causal_lm
+from loom_miles.model import build_model
+
+
+def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None:
+    device = torch.device("cpu")
+    config = small_gpt_oss_config()
+    policy = random_causal_lm(config, device, torch.bfloat16)
+    policy.save_pretrained(tmp_path / "policy")
+    ref = random_causal_lm(config, device, torch.bfloat16)
+    ref.save_pretrained(tmp_path / "reference")
+    args = Namespace(
+        hf_checkpoint=tmp_path / "policy",
+        ref_load=tmp_path / "reference",
+        lora_adapter_path=None,
+        multi_lora=False,
+        lora_rank=0,
+        lora_alpha=4,
+        lora_dropout=0.0,
+        lora_type="canonical_lora",
+        lora_A_init_method="kaiming",
+        hf_lora_targets=["q_proj", "v_proj"],
+        experts_shared_outer_loras=False,
+        backend=Namespace(gradient_checkpointing=True),
+    )
+    ids = torch.tensor([[1, 2, 3, 4]])
+    full = build_model(args, device)
+    assert all(p.requires_grad and p.dtype == torch.bfloat16 for p in full.parameters())
+    torch.testing.assert_close(full(ids), policy(ids).logits, rtol=0, atol=0)
+
+    args.lora_rank = 4
+    frozen = build_model(args, device, reference=True)
+    assert (
+        full.backbone.is_gradient_checkpointing
+        and not frozen.backbone.is_gradient_checkpointing
+    )
+    assert not frozen.training and not any(p.requires_grad for p in frozen.parameters())
+    torch.testing.assert_close(frozen(ids), ref(ids).logits, rtol=0, atol=0)
+    qv = build_model(args, device)
+    assert {
+        name.split(".")[-3] for name, p in qv.named_parameters() if p.requires_grad
+    } == {"q_proj", "v_proj"}
+
+    args.hf_lora_targets = [
+        *(f"model.layers.*.self_attn.{proj}_proj" for proj in "qkvo"),
+        "model.layers.*.mlp.experts.gate_up_proj",
+        "model.layers.*.mlp.experts.down_proj",
+        "lm_head",
+    ]
+    with pytest.raises(ValueError, match="experts-shared-outer-loras"):
+        build_model(args, device)
+    args.experts_shared_outer_loras = True
+    adapted = build_model(args, device)
+    logits = adapted(ids)
+    torch.testing.assert_close(logits, full(ids), rtol=0, atol=0)
+    logits.float().square().mean().backward()
+    trainable = [p for p in adapted.parameters() if p.requires_grad]
+    # Two factors per attention projection, six per expert bank, two for the head.
+    assert len(trainable) == config.num_hidden_layers * (4 * 2 + 6) + 2
+    assert all(p.dtype == torch.float32 and p.grad is not None for p in trainable)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Self
 
@@ -19,26 +19,28 @@ if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.engine import PackedDocuments
+    from loom.flops import FlopCount
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
-    # In Transformers 4.57.6 the other dimension and RoPE defaults already
+    if name != "gpt-oss-20b":
+        raise ValueError(f"Unknown GPT-OSS model {name!r}")
+    # In Transformers 5.19 the other dimension and RoPE defaults already
     # match openai/gpt-oss-20b. No checkpoint or remote code is fetched.
-    tiny = name == "gpt-oss-tiny"
     return transformers_library().GptOssConfig(
-        num_hidden_layers=2 if tiny else 24,
-        num_local_experts=4 if tiny else 32,
-        num_experts_per_tok=2 if tiny else 4,
-        hidden_size=64 if tiny else 2880,
-        intermediate_size=64 if tiny else 2880,
-        vocab_size=512 if tiny else 201088,
-        head_dim=16 if tiny else 64,
-        num_attention_heads=4 if tiny else 64,
-        num_key_value_heads=2 if tiny else 8,
-        pad_token_id=None if tiny else 199999,
-        eos_token_id=None if tiny else 200002,
+        num_hidden_layers=24,
+        num_local_experts=32,
+        num_experts_per_tok=4,
+        hidden_size=2880,
+        intermediate_size=2880,
+        vocab_size=201088,
+        head_dim=64,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        pad_token_id=199999,
+        eos_token_id=200002,
         use_cache=False,
     )
 
@@ -204,6 +206,11 @@ class GptOssLM(TransformersLM):
                 attention_mask={"full_attention": None, "sliding_attention": None},
             ).last_hidden_state
 
+    def estimate_flops(self, sequence_lengths: Sequence[int]) -> FlopCount:
+        from loom.flops import gpt_oss_model_flops
+
+        return gpt_oss_model_flops(self, sequence_lengths)
+
     def expert_row_counts(
         self,
         input_ids: Tensor,
@@ -218,7 +225,7 @@ class GptOssLM(TransformersLM):
             input_ids,
             routers,
             config.num_local_experts,
-            indices_slot=1,
+            indices_slot=-1,
             packed=packed,
             context_parallel=context_parallel,
         )
@@ -332,6 +339,7 @@ def build_gpt_oss(
     expert_weights: str | None = None,
     parallelism: Parallelism | None = None,
 ) -> GptOssLM:
+    config = gpt_oss_config(name)
     if weights == "pretrained":
         from .checkpoint import (
             CHECKPOINT_ID,
@@ -345,7 +353,7 @@ def build_gpt_oss(
 
             if dist.is_initialized():
                 parallelism.validate_runtime(dist.get_world_size())
-                total = gpt_oss_config(name).num_local_experts
+                total = config.num_local_experts
                 if total % parallelism.ep:
                     raise ValueError(
                         f"{total} GPT-OSS experts cannot be evenly sharded over EP{parallelism.ep}"
@@ -360,4 +368,4 @@ def build_gpt_oss(
         model.base_model_name_or_path = CHECKPOINT_ID
         model.base_model_revision = CHECKPOINT_REVISION
         return model
-    return GptOssLM(random_causal_lm(gpt_oss_config(name), device, dtype))
+    return GptOssLM(random_causal_lm(config, device, dtype))

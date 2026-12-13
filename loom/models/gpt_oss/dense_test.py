@@ -17,7 +17,7 @@ def test_split_half_rotary_matches_bf16_forward_and_backward() -> None:
     from loom.kernels.rotary import rotary
 
     torch.manual_seed(117)
-    # Match the frequency-major tables produced by the Transformers matmul.
+    # Exercise strided rotation tables as well as contiguous ones.
     angles = torch.randn(2, 32, 257, device="cuda").transpose(1, 2)
     cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
     q, k = (
@@ -137,7 +137,7 @@ def compare_dense(attention: str) -> dict[str, object]:
             inputs: tuple[torch.Tensor, ...],
             outputs: tuple[torch.Tensor, ...],
         ) -> None:
-            routes.append(outputs[1].detach().sort(dim=-1).values)
+            routes.append(outputs[-1].detach().sort(dim=-1).values)
 
         hooks = [
             layer.mlp.router.register_forward_hook(observe)

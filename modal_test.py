@@ -20,7 +20,7 @@ root = Path(__file__).parent
 project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
 image = (
     base_image.pip_install(*project["optional-dependencies"]["dev"])
-    .add_local_python_source("loom", "modal_bench")
+    .add_local_python_source("loom", "loom_miles", "modal_bench")
     .add_local_file(root / "pyproject.toml", "/root/pyproject.toml")
     .add_local_file(root / "conftest.py", "/root/conftest.py")
 )

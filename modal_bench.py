@@ -63,15 +63,10 @@ def benchmark(
     *args: str,
     collect_traces: bool = False,
     token_file: tuple[str, bytes, bytes | None] | None = None,
-    numerics_file: bytes | None = None,
 ) -> str | tuple[str, dict[str, bytes]]:
     with TemporaryDirectory() as directory:
         report = Path(directory) / "report.json"
         traces = Path(directory) / "traces"
-        if numerics_file is not None:
-            precision_path = Path(directory) / "numerics.json"
-            precision_path.write_bytes(numerics_file)
-            args = (*args, "--numerics", str(precision_path))
         if token_file is not None:
             suffix, tokens, manifest = token_file
             if suffix not in {".npy", ".npz"}:
@@ -114,7 +109,6 @@ def main(*args: str) -> str:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--token-file", type=Path)
-    parser.add_argument("--numerics", type=Path)
     options, bench_args = parser.parse_known_args(args)
     token_file = None
     if options.token_file is not None:
@@ -124,23 +118,15 @@ def main(*args: str) -> str:
             options.token_file.read_bytes(),
             manifest.read_bytes() if manifest.is_file() else None,
         )
-    numerics_file = (
-        options.numerics.read_bytes() if options.numerics is not None else None
-    )
     if options.trace_dir:
         report, traces = benchmark.remote(
-            *bench_args,
-            collect_traces=True,
-            token_file=token_file,
-            numerics_file=numerics_file,
+            *bench_args, collect_traces=True, token_file=token_file
         )
         options.trace_dir.mkdir(parents=True, exist_ok=True)
         for name, data in traces.items():
             (options.trace_dir / name).write_bytes(data)
     else:
-        report = benchmark.remote(
-            *bench_args, token_file=token_file, numerics_file=numerics_file
-        )
+        report = benchmark.remote(*bench_args, token_file=token_file)
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
         options.output.write_text(report)

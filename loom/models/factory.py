@@ -15,14 +15,8 @@ from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
 from .base import BenchmarkLM
 
-MODEL_NAMES = (
-    "tiny-dense",
-    "tiny-moe",
-    "gpt-oss-tiny",
-    "gpt-oss-20b",
-    "deepseek-v3-tiny",
-)
-GPT_OSS_PRESETS = {"gpt-oss-20b", "gpt-oss-tiny"}
+GPT_OSS_PRESETS = {"gpt-oss-20b"}
+MODEL_NAMES = tuple(sorted(GPT_OSS_PRESETS))
 
 
 def resolve_lora_scope(
@@ -32,7 +26,7 @@ def resolve_lora_scope(
     *,
     parallelism: Parallelism | None = None,
 ) -> str | None:
-    """CP presets adapt attention, the MLP and unembedding by default."""
+    """Presets using CP or EP adapt attention, the MLP and unembedding by default."""
     if (
         scope is None
         and rank > 0
@@ -154,17 +148,6 @@ def build_model(
     device = torch.device(device)
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
-    elif name not in MODEL_NAMES:
-        raise ValueError(
-            f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
-        )
-    elif weights == "pretrained" and name != "gpt-oss-20b":
-        raise ValueError("Pretrained preset weights are only available for gpt-oss-20b")
-    elif name in ("tiny-dense", "tiny-moe"):
-        from .tiny import TinyLM
-
-        with torch.device(device):
-            model = TinyLM(routed=name == "tiny-moe").to(dtype=dtype)
     elif name in GPT_OSS_PRESETS:
         from .gpt_oss import build_gpt_oss
 
@@ -177,9 +160,9 @@ def build_model(
             parallelism=parallelism,
         )
     else:
-        from .deepseek_v3 import build_deepseek_v3
-
-        model = build_deepseek_v3(device, dtype, lora_rank)
+        raise ValueError(
+            f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
+        )
     if num_adapters > 1 and not isinstance(model, BenchmarkLM):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(

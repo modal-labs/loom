@@ -6,8 +6,8 @@ import pytest
 import torch
 from torch import nn
 
+from loom._testing import build_test_gpt_oss
 from loom.layers.linear import LoRALinear
-from loom.models import build_model
 
 
 def _randomize_adapters(model: nn.Module) -> None:
@@ -21,7 +21,7 @@ def test_decoder_checkpoint_captures_slots_for_each_forward() -> None:
     from loom.models.gpt_oss import configure_gpt_oss_training
 
     torch.manual_seed(2248)
-    model = build_model("gpt-oss-tiny", lora_rank=2, num_adapters=3)
+    model = build_test_gpt_oss(lora_rank=2, num_adapters=3)
     _randomize_adapters(model)
     checkpointed = deepcopy(model)
     configure_gpt_oss_training(checkpointed, attention="eager", checkpoint_layers=True)
@@ -45,7 +45,7 @@ def test_decoder_checkpoint_captures_slots_for_each_forward() -> None:
 def test_model_slot_operand_precision_is_independent() -> None:
     from loom.parameter_policy import configure_parameter_numerics
 
-    model = build_model("gpt-oss-tiny", lora_rank=2, num_adapters=2)
+    model = build_test_gpt_oss(lora_rank=2, num_adapters=2)
     named = "model.layers.0."
     configure_parameter_numerics(
         model,
@@ -88,7 +88,7 @@ def test_mixed_packed_expert_rows_recover_source_token_slots() -> None:
     other = states.detach().clone().requires_grad_()
     slots = torch.tensor([0, 0, 0, 2, 2, 2])
     ids = torch.tensor([[0, 1], [1, 2], [2, 0], [2, 1], [0, 1], [0, 1]])
-    scores = torch.rand(6, 3, dtype=torch.bfloat16)
+    scores = torch.rand(ids.shape, dtype=torch.bfloat16)
     with use_adapter_routing(AdapterRouting.from_tokens(slots, slots, 3)):
         actual = bank(states, ids, scores)
     expected = torch.zeros_like(actual)

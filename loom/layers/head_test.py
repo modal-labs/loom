@@ -6,15 +6,17 @@ from copy import deepcopy
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, chunked_target_logprobs, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.models import build_model
 
 
 def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None:
     torch.manual_seed(107)
-    model = build_model("tiny-dense", lora_adapters=[{"rank": r} for r in (2, 3, 4)])
+    model = build_test_gpt_oss(
+        lora_adapters=[{"rank": r, "train_mlp": False} for r in (2, 3, 4)]
+    )
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("lora_B.weight"):

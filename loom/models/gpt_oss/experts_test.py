@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 import torch
 
-from loom.models import build_model
+from loom._testing import build_test_gpt_oss
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.models.gpt_oss.experts import grouped_forward
 
@@ -36,8 +36,8 @@ def compare_expert_bank(
     )
     patterns = torch.tensor([[3, 1, 0, 2], [4, 0, 2, 1], [2, 4, 1, 3]], device=device)
     routes = patterns[torch.arange(37, device=device).clamp(max=20) % 3]
-    x = torch.randn(1, 37, width, device=device, dtype=dtype, requires_grad=True)
-    scores = torch.randn(37, 6, device=device, dtype=dtype, requires_grad=True)
+    x = torch.randn(37, width, device=device, dtype=dtype, requires_grad=True)
+    scores = torch.randn(routes.shape, device=device, dtype=dtype, requires_grad=True)
     grad = torch.randn_like(x)
     expected = experts(x, routes, scores)
     wanted = torch.autograd.grad(expected, (x, scores), grad)
@@ -53,9 +53,7 @@ def compare_expert_bank(
 
 def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> dict[str, object]:
     torch.manual_seed(29)
-    base = build_model(
-        "gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=rank
-    )
+    base = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=rank)
     with torch.no_grad():
         for name, p in base.named_parameters():
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
@@ -137,8 +135,7 @@ def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
     from loom.models.gpt_oss.experts import cute_forward
 
     pytest.importorskip("transformers")
-    model = build_model(
-        "gpt-oss-tiny",
+    model = build_test_gpt_oss(
         dtype=torch.bfloat16,
         lora_rank=8,
         numerics={"*experts.gate_proj.lora_B.weight": {"forward": "fp32"}},
@@ -147,7 +144,7 @@ def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
     with pytest.raises(ValueError, match="BF16 operand compute"):
         cute_forward(
             bank,
-            torch.empty(1, 1, 64),
+            torch.empty(1, 64),
             torch.empty(1, 2, dtype=torch.int64),
-            torch.empty(1, 4),
+            torch.empty(1, 2),
         )

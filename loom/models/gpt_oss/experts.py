@@ -73,15 +73,13 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
     from loom.layers.moe import _Exchange, _invert, _plan
 
     bank, group = mlp.experts, mlp.experts.expert_group
-    scores, indices = mlp.router(hidden_states)
+    rows = hidden_states.reshape(-1, bank.hidden_size)
+    _, scores, indices = mlp.router(rows)
     if getattr(bank.forward, "__func__", None) is cute_forward:
         # CuTe dispatches inside the bank. Select at call time because training
         # can change the bank backend after the expert mesh is installed.
-        return bank(
-            hidden_states, router_indices=indices, routing_weights=scores
-        ), scores
-    indices = indices.sort(dim=1).values
-    rows = hidden_states.reshape(-1, bank.hidden_size)
+        return bank(rows, indices, scores).reshape_as(hidden_states), scores
+    indices, choices = indices.sort(dim=1)
     if torch.is_grad_enabled() and not rows.requires_grad:
         # All owners enter the return and dispatch adjoints, even if one
         # source has only frozen projections or its local experts get no rows.
@@ -128,10 +126,10 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
         # Each row has already been dispatched to a single expert. Apply actual
         # router weights at the source, where their gradient reaches the router.
         expert_ids = (ids % local)[:, None]
-        unit_weights = x.new_zeros((x.size(0), local)).scatter_(1, expert_ids, 1)
+        unit_weights = x.new_ones(expert_ids.shape)
         with use_adapter_routing(owner_routing):
             y = bank(
-                x.unsqueeze(0),
+                x,
                 router_indices=expert_ids,
                 routing_weights=unit_weights,
                 **lora_kwargs,
@@ -141,7 +139,7 @@ def _distributed_mlp(mlp: nn.Module, hidden_states: Tensor) -> tuple[Tensor, Ten
         local_y = bank.empty_forward(local_y)
     returned = _Exchange.apply(local_y, routes.receive, routes.send, group, False)
     values = returned.index_select(0, inverse).reshape(*indices.shape, rows.size(1))
-    weighted = (values * scores.gather(1, indices).unsqueeze(-1)).to(rows.dtype)
+    weighted = (values * scores.gather(1, choices).unsqueeze(-1)).to(rows.dtype)
     result = weighted[:, 0]
     for slot in range(1, top_k):
         result = result + weighted[:, slot]
@@ -194,8 +192,8 @@ def _dense_forward(
     top_k = router_indices.size(1)
     # HF accumulates into BF16 in ascending expert order. Keep that order per
     # token, then sort the assignments globally to form contiguous expert groups.
-    assignments = router_indices.sort(dim=1).values.flatten()
-    expert_ids, permutation = assignments.sort()
+    ordered, choices = router_indices.sort(dim=1)
+    expert_ids, permutation = ordered.flatten().sort()
     token_ids = permutation // top_k
     boundaries = torch.arange(1, self.num_experts + 1, device=states.device)
     offsets = torch.searchsorted(expert_ids, boundaries).int()
@@ -218,7 +216,8 @@ def _dense_forward(
     y = y + self.down_proj_bias.index_select(0, expert_ids)
     if adapter is not None:
         y = y + adapter.down(activated, offsets, groups)
-    y = (y * routing_weights[token_ids, expert_ids, None]).to(states.dtype)
+    scores = routing_weights.gather(1, choices).flatten()
+    y = (y * scores[permutation, None]).to(states.dtype)
     by_token = (
         torch.empty_like(y)
         .index_copy_(0, permutation, y)
@@ -271,11 +270,10 @@ def cute_forward(
         if adapter is not None
         else (None, None)
     )
-    # HF stores [expert,input,output] and a dense score matrix with one
-    # column per expert. Pass views of the original parameters so their HF
-    # checkpoint keys, optimizer identities and autograd edges stay intact.
-    router_indices = router_indices.sort(dim=1).values
-    active_scores = routing_weights.gather(1, router_indices)
+    # HF returns the scores in top-k order. Keep each score paired with
+    # its expert when sorting assignments for ordered BF16 accumulation.
+    router_indices, choices = router_indices.sort(dim=1)
+    active_scores = routing_weights.gather(1, choices)
     gate_up, down = (
         self.native_projections()
         if hasattr(self, "native_projections")

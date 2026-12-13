@@ -1,4 +1,11 @@
-"""Selected log probabilities with a split online softmax over vocabulary tiles."""
+"""Selected log probabilities with a split online softmax over vocabulary tiles.
+
+This provides a speed-of-light (~7 TB/s on B200) kernel to produce target
+logprobs while remaining numerically stable. It avoids the common "softmax
+collapse" bug while running at fp32 precision.
+
+The dense logprob tensor is never materialized. Supports score centering.
+"""
 
 from __future__ import annotations
 
@@ -247,6 +254,7 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
 
     The output matches target_tokens in shape and order. Repeated IDs accumulate
     gradients. -100 contributes zero value and gradient. K is intended to be small.
+    Nonzero K can be used for score centering.
     """
     if (
         logits.ndim != 2

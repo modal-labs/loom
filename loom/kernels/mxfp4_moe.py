@@ -128,7 +128,7 @@ def _run_experts(
 ) -> Tensor:
     states = hidden_states.reshape(-1, hidden_states.size(-1))
     # Keep the BF16 reduction order of the reference, which visits experts by ID.
-    ordered = router_indices.sort(dim=1).values
+    ordered, choices = router_indices.sort(dim=1)
     expert_ids, permutation = ordered.flatten().sort()
     ends = torch.searchsorted(
         expert_ids, torch.arange(1, self.num_experts + 1, device=states.device)
@@ -191,7 +191,7 @@ def _run_experts(
             projected = projected + down_bias.index_select(0, expert_ids)
             down_bias = None
         projected = projected + adapter.down(activated, ends, groups)
-    weights = routing_weights.gather(1, ordered)
+    weights = routing_weights.gather(1, choices)
     return MixExperts.apply(
         projected, weights, permutation, inverse, down_bias, ordered
     ).view_as(hidden_states)

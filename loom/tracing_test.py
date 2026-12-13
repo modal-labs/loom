@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, PackedDocuments
-from loom.models import build_model
 from loom.tracing import capture_trace
 
 
 def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> None:
-    model = build_model("tiny-dense", lora_rank=2)
+    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2)
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad])
     batch = Microbatch(torch.tensor([[1, 3, 5]]))
     path = tmp_path / "traces" / "rank0.json.gz"
@@ -50,7 +50,7 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
     tmp_path: Path,
     device: str,
 ) -> None:
-    model = build_model("tiny-dense", device=device, lora_rank=2, lora_scope="tinker")
+    model = build_test_gpt_oss(device=device, lora_rank=2, lora_scope="tinker")
     batch = Microbatch(torch.arange(1, 7, device=device).view(1, -1))
     path = tmp_path / "trace.json.gz"
     capture_trace(
@@ -95,7 +95,8 @@ def test_phase_trace_brackets_microbatches_and_updates_once(
     tmp_path: Path, activities: str
 ) -> None:
     device = "cuda" if "cuda" in activities else "cpu"
-    model = build_model("tiny-dense", device=device, lora_rank=2)
+    model = build_test_gpt_oss(lora_scope="qv", device=device, lora_rank=2)
+    model.configure_context_parallel("torch")
     opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)
     batches = [

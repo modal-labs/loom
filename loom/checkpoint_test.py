@@ -4,24 +4,24 @@ from pathlib import Path
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.checkpoint import load_adapter, save_adapter
-from loom.models import build_model
 
 safetensors = pytest.importorskip("safetensors.torch")
 BASE = {"base_model_name_or_path": "fixtures/seeded-base", "revision": "initial"}
 
 
 @pytest.mark.parametrize(
-    "preset,filename",
+    "scope,filename",
     [
-        ("tiny-dense", "adapter_model.safetensors"),
-        ("gpt-oss-tiny", "loom_adapter.safetensors"),
+        ("qv", "adapter_model.safetensors"),
+        ("all", "loom_adapter.safetensors"),
     ],
 )
 def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
-    tmp_path: Path, preset: str, filename: str
+    tmp_path: Path, scope: str, filename: str
 ) -> None:
-    model = build_model(preset, lora_rank=2, num_adapters=3)
+    model = build_test_gpt_oss(lora_scope=scope, lora_rank=2, num_adapters=3)
     with torch.no_grad():
         for param in model.parameters():
             if param.requires_grad:
@@ -31,7 +31,7 @@ def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
     save_adapter(model, source, adapter_slot=2, **BASE)
     save_adapter(model, untouched, adapter_slot=1, **BASE)
     load_adapter(model, source, adapter_slot=0, **BASE)
-    single = build_model(preset, lora_rank=2)
+    single = build_test_gpt_oss(lora_scope=scope, lora_rank=2)
     load_adapter(single, source, **BASE)
     for module, slot, expected in (
         (model, 0, source),
@@ -50,7 +50,7 @@ def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
 
 
 def test_strict_restore_checks_all_tensors_before_copy(tmp_path: Path) -> None:
-    model = build_model("tiny-dense", lora_rank=2)
+    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2)
     path = tmp_path / "adapter"
     with pytest.raises(ValueError, match="base_model_name_or_path"):
         save_adapter(model, path)
@@ -100,7 +100,7 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
     from transformers import AutoModelForCausalLM
 
     torch.manual_seed(10)
-    loom = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="qv").eval()
+    loom = build_test_gpt_oss(lora_rank=4, lora_scope="qv").eval()
     hf = AutoModelForCausalLM.from_config(
         loom.model.config, attn_implementation="eager"
     ).eval()
@@ -146,7 +146,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
 ) -> None:
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(5)
-    model = build_model("gpt-oss-tiny", lora_rank=3).eval()
+    model = build_test_gpt_oss(lora_rank=3).eval()
     native = transformers.AutoModelForCausalLM.from_config(
         model.model.config, attn_implementation="eager"
     ).eval()
@@ -203,7 +203,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
         assert not torch.allclose(model(ids), expected)
         load_adapter(model, tmp_path, **BASE)
         torch.testing.assert_close(model(ids), expected)
-    qv = build_model("gpt-oss-tiny", lora_rank=3, lora_scope="qv")
+    qv = build_test_gpt_oss(lora_rank=3, lora_scope="qv")
     with pytest.raises(ValueError, match="scope"):
         load_adapter(qv, tmp_path, **BASE)
 
@@ -217,7 +217,7 @@ def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(
         {"rank": 4},
     ]
     torch.manual_seed(27)
-    bank = build_model("gpt-oss-tiny", lora_adapters=configs)
+    bank = build_test_gpt_oss(lora_adapters=configs)
     with torch.no_grad():
         for p in bank.parameters():
             if p.requires_grad:
@@ -225,7 +225,7 @@ def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(
     ids = torch.tensor([[8, 2, 5, 1]])
     for slot, cfg in enumerate(configs):
         torch.manual_seed(27)
-        single = build_model("gpt-oss-tiny", lora_adapters=[cfg])
+        single = build_test_gpt_oss(lora_adapters=[cfg])
         directory = tmp_path / str(slot)
         save_adapter(bank, directory, adapter_slot=slot, **BASE)
         load_adapter(single, directory, **BASE)
@@ -252,31 +252,15 @@ def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(
                 load_adapter(bank, directory, adapter_slot=0, **BASE)
 
 
-def test_dense_scope_export_selects_exact_mlp_modules(tmp_path: Path) -> None:
-    # Numeric leaves also name decoder/expert ModuleList entries in these presets.
-    for preset in ("tiny-dense", "tiny-moe"):
-        model = build_model(
-            preset,
-            lora_adapters=[{"rank": 2, "train_attn": False, "train_unembed": False}],
-        )
-        path = tmp_path / preset
-        save_adapter(model, path, **BASE)
-        targets = json.loads((path / "adapter_config.json").read_text())[
-            "target_modules"
-        ]
-        matched = {
-            name
-            for name, _ in model.named_modules()
-            if name in targets or any(name.endswith("." + t) for t in targets)
-        }
-        from loom.layers import LoRALinear
+def test_peft_export_disambiguates_numeric_module_names(tmp_path: Path) -> None:
+    from loom.layers import LoRALinear
 
-        actual = {
-            name
-            for name, layer in model.named_modules()
-            if isinstance(layer, LoRALinear)
-        }
-        assert matched == actual
+    # A bare "0" would match the parent block too.
+    projection = LoRALinear(torch.nn.Linear(4, 4), rank=2)
+    model = torch.nn.Sequential(torch.nn.Sequential(projection))
+    save_adapter(model, tmp_path, **BASE)
+    config = json.loads((tmp_path / "adapter_config.json").read_text())
+    assert config["target_modules"] == ["0.0"]
 
 
 def test_peft_loads_flexible_attention_and_unembedding_without_expert_slot(
@@ -285,8 +269,7 @@ def test_peft_loads_flexible_attention_and_unembedding_without_expert_slot(
     from peft import PeftModel
     from transformers import AutoModelForCausalLM
 
-    model = build_model(
-        "gpt-oss-tiny",
+    model = build_test_gpt_oss(
         lora_adapters=[
             {"rank": 2, "train_mlp": False},
             {"rank": 4, "train_attn": False, "train_unembed": False},

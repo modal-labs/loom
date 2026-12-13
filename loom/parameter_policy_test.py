@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +12,7 @@ from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.numerics import DType, ParameterNumerics
 from loom.parallelism import Parallelism
-from loom.parameter_policy import configure_parameter_numerics
+from loom.parameter_policy import configure_fsdp_transport, configure_parameter_numerics
 
 
 def adapted_layer() -> LoRALinear:
@@ -32,6 +34,28 @@ def test_fsdp_wire_formats_follow_storage_and_gradient() -> None:
         model, parallelism=Parallelism(num_gpus=4, fsdp=2, cp=2)
     )
     assert hybrid["lora_A.weight"].gradient_all_reduce == DType.FP32
+
+
+def test_fsdp_transport_directions_are_independent() -> None:
+    model = adapted_layer()
+    layout = Parallelism(num_gpus=4, fsdp=2)
+    native = configure_parameter_numerics(model, parallelism=layout)
+    gather = configure_fsdp_transport(model, layout, all_gather="mxfp8")
+    assert gather["weight"].forward_all_gather == DType.MXFP8
+    assert gather["lora_A.weight"].gradient_reduce_scatter == DType.FP32
+    scatter = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+    assert scatter["weight"] == native["weight"]
+    assert scatter["lora_A.weight"].forward_all_gather == DType.FP32
+    assert scatter["lora_A.weight"].gradient_reduce_scatter == DType.MXFP8
+    assert scatter["lora_A.weight"].gradient_all_reduce == DType.FP32
+    assert configure_fsdp_transport(model, layout) == native
+
+    # Multi-adapter trainables use a local active-mask reduction, even under FSDP.
+    model = LoRALinear(
+        nn.Linear(4, 3, bias=False).requires_grad_(False), 2, num_adapters=2
+    )
+    with pytest.raises(ValueError, match="no sharded .*gradients"):
+        configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
 
 
 def test_discover_packed_and_trainable_storage() -> None:
@@ -188,29 +212,11 @@ def test_native_linear_fp32_master_bf16_compute() -> None:
         configure_parameter_numerics(model, {"biased.weight": {"forward": "bf16"}})
 
 
-def test_deepseek_router_declares_fp32_compute_with_bf16_storage(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("transformers")
-    from loom.models import build_model
-
-    model = build_model("deepseek-v3-tiny", dtype=torch.bfloat16, lora_rank=0)
-    policies = configure_parameter_numerics(model)
-    name = "model.layers.1.mlp.gate.weight"
-    assert policies[name].storage == policies[name].gradient == DType.BF16
-    assert policies[name].forward == policies[name].backward == DType.FP32
-    gate = model.get_submodule(name.removesuffix(".weight"))
-    linear = F.linear
-    operands = []
-
-    def observe(
-        x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        operands.append((x.dtype, w.dtype))
-        return linear(x, w, bias)
-
-    monkeypatch.setattr(F, "linear", observe)
-    gate(torch.randn(3, gate.weight.shape[1], dtype=torch.bfloat16))
-    assert operands == [(torch.float32, torch.float32)]
+def test_provider_can_declare_fp32_compute_with_bf16_storage() -> None:
+    model = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+    model.weight_operand_dtypes = {"weight": torch.float32}
+    policy = configure_parameter_numerics(model)["weight"]
+    assert policy.storage == policy.gradient == DType.BF16
+    assert policy.forward == policy.backward == DType.FP32
     with pytest.raises(ValueError, match="forward=bf16 is unsupported"):
-        configure_parameter_numerics(model, {name: {"forward": "bf16"}})
+        configure_parameter_numerics(model, {"weight": {"forward": "bf16"}})

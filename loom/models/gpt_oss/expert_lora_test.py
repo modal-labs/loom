@@ -29,7 +29,7 @@ def reference_forward(
     else:
         gate_up, down = bank.gate_up_proj, bank.down_proj
     for expert in range(bank.num_experts):
-        tokens = torch.where(indices == expert)[0]
+        tokens, choices = torch.where(indices == expert)
         x = states[tokens]
         gu = x @ gate_up[expert] + bank.gate_up_proj_bias[expert]
         g = gu[:, ::2] + F.linear(
@@ -44,7 +44,7 @@ def reference_forward(
         y = y + F.linear(
             F.linear(h, adapter.down_A[expert].to(x.dtype)), adapter.down_B.to(x.dtype)
         )
-        out = out.index_add(0, tokens, y * weights[tokens, expert, None])
+        out = out.index_add(0, tokens, y * weights[tokens, choices, None])
     return out.view_as(hidden)
 
 
@@ -67,8 +67,8 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
             p.normal_(std=0.05)
     dtype = bank.down_proj_bias.dtype
     indices = torch.tensor([[0, 1], [3, 0], [2, 0], [0, 1], [0, 3], [0, 1]])
-    x = torch.randn(2, 3, 32, dtype=dtype).requires_grad_()
-    scores = torch.randn(6, 5, dtype=dtype).requires_grad_()
+    x = torch.randn(6, 32, dtype=dtype).requires_grad_()
+    scores = torch.randn(indices.shape, dtype=dtype).requires_grad_()
     base = bank(x, indices, scores).detach()
     attach_expert_lora(bank, 3)
     torch.testing.assert_close(bank(x, indices, scores), base)

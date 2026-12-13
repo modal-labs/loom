@@ -11,6 +11,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     FSDPModule,
+    MixedPrecisionPolicy,
     fully_shard,
     register_fsdp_forward_method,
 )
@@ -76,6 +77,9 @@ def _shard_unit(
         mesh=mesh,
         ignored_params=ignored,
         shard_placement_fn=placement,
+        # Keep accumulation and replica reductions in FP32. The MXFP8 hook
+        # quantizes only for transport and returns an FP32 shard.
+        mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.float32),
         reshard_after_forward=True,
     )
     prepare_block_scaled_fsdp(module)

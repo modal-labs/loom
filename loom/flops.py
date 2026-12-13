@@ -15,7 +15,7 @@ from math import prod
 
 from torch import nn
 
-from .layers import LoRALinear, RoutedMLP
+from .layers import LoRALinear
 
 _flop_slot: ContextVar[int] = ContextVar("loom_flop_slot", default=0)
 
@@ -114,38 +114,19 @@ def _attention(
     pairs: int,
     heads: int,
     dx: bool,
-    *,
-    mla: bool = False,
 ) -> bool:
-    if mla:
-        # MLA first compresses Q and KV. K's rotary slice bypasses kv_b_proj.
-        q_latent = _project(c, attn.q_a_proj, rows, dx)
-        q = _project(c, attn.q_b_proj, rows, q_latent)
-        kv_latent = _project(c, attn.kv_a_proj_with_mqa, rows, dx)
-        v = _project(c, attn.kv_b_proj, rows, kv_latent)
-        k = kv_latent or v
-        qk_dim, v_dim = attn.qk_head_dim, attn.v_head_dim
-    else:
-        q = _project(c, attn.q_proj, rows, dx)
-        k = _project(c, attn.k_proj, rows, dx)
-        v = _project(c, attn.v_proj, rows, dx)
-        qk_dim = v_dim = attn.q_proj.out_features // heads
+    q = _project(c, attn.q_proj, rows, dx)
+    k = _project(c, attn.k_proj, rows, dx)
+    v = _project(c, attn.v_proj, rows, dx)
+    dim = attn.q_proj.out_features // heads
 
     # Count QK^T and PV only on mathematically visible pairs. Both operate on
     # the number of query heads, including when K/V heads are shared in GQA.
-    qk = 2 * heads * pairs * qk_dim
-    pv = 2 * heads * pairs * v_dim
+    work = 2 * heads * pairs * dim
     p = q or k
-    c.forward += qk + pv
-    c.backward_activation += qk * (int(q) + int(k)) + pv * (int(p) + int(v))
+    c.forward += 2 * work
+    c.backward_activation += work * (int(q) + int(k) + int(p) + int(v))
     return _project(c, attn.o_proj, rows, dx=p or v)
-
-
-def _dense(c: FlopCount, mlp: nn.Module, rows: int, dx: bool) -> bool:
-    for layer in mlp:
-        if isinstance(layer, (nn.Linear, LoRALinear)):
-            dx = _project(c, layer, rows, dx)
-    return dx
 
 
 def _gated_experts(
@@ -187,69 +168,35 @@ def _gated_experts(
     return dx
 
 
-def tiny_model_flops(model: nn.Module, lengths: Sequence[int]) -> FlopCount:
-    rows, pairs = sum(lengths), _pairs(lengths)
-    c = FlopCount()
-    dx = model.token_embedding.weight.requires_grad
-    for block in model.layers:
-        dx = _attention(c, block.attn, rows, pairs, block.attn.heads, dx)
-        if isinstance(block.mlp, RoutedMLP):
-            dgate = _project(c, block.mlp.router.gate, rows, dx)
-            dx = (
-                _dense(c, block.mlp.experts[0], rows * block.mlp.router.top_k, dx)
-                or dgate
-            )
-        else:
-            dx = _dense(c, block.mlp, rows, dx)
-    _project(c, model.lm_head, rows - len(lengths), dx)
-    return c
-
-
-def _swiglu(c: FlopCount, mlp: nn.Module, rows: int, dx: bool) -> bool:
-    gate = _project(c, mlp.gate_proj, rows, dx)
-    up = _project(c, mlp.up_proj, rows, dx)
-    return _project(c, mlp.down_proj, rows, gate or up)
-
-
-def transformers_model_flops(model: nn.Module, lengths: Sequence[int]) -> FlopCount:
+def gpt_oss_model_flops(model: nn.Module, lengths: Sequence[int]) -> FlopCount:
     rows, c = sum(lengths), FlopCount()
     config = model.model.config
-    mla = config.model_type == "deepseek_v3"
     dx = model.model.embed_tokens.weight.requires_grad
     for block in model.model.layers:
         attn, mlp = block.self_attn, block.mlp
         pairs = _pairs(lengths, getattr(attn, "sliding_window", None))
-        dx = _attention(c, attn, rows, pairs, config.num_attention_heads, dx, mla=mla)
-        if not mla:
-            dgate = _project(c, mlp.router, rows, dx)
-            experts = mlp.experts
-            assignments = rows * mlp.router.top_k
-            # Count one expert per assignment using the logical parameter shapes.
-            gate_elements = prod(experts.gate_up_proj.shape[1:])
-            down_elements = prod(experts.down_proj.shape[1:])
-            gate_dw = experts.gate_up_proj.requires_grad
-            down_dw = experts.down_proj.requires_grad
-            dx = (
-                _gated_experts(
-                    c,
-                    rows,
-                    assignments,
-                    dx,
-                    gate_elements,
-                    down_elements,
-                    gate_dw,
-                    down_dw,
-                    getattr(experts, "expert_lora", None),
-                )
-                or dgate
+        dx = _attention(c, attn, rows, pairs, config.num_attention_heads, dx)
+        dgate = _project(c, mlp.router, rows, dx)
+        experts = mlp.experts
+        assignments = rows * mlp.router.top_k
+        # Count one expert per assignment using the logical parameter shapes.
+        gate_elements = prod(experts.gate_up_proj.shape[1:])
+        down_elements = prod(experts.down_proj.shape[1:])
+        gate_dw = experts.gate_up_proj.requires_grad
+        down_dw = experts.down_proj.requires_grad
+        dx = (
+            _gated_experts(
+                c,
+                rows,
+                assignments,
+                dx,
+                gate_elements,
+                down_elements,
+                gate_dw,
+                down_dw,
+                getattr(experts, "expert_lora", None),
             )
-        elif hasattr(mlp, "experts"):
-            dgate = _project(c, mlp.gate, rows, dx)
-            shared = _swiglu(c, mlp.shared_experts, rows, dx)
-            dx = (
-                _swiglu(c, mlp.experts[0], rows * mlp.gate.top_k, dx) or shared or dgate
-            )
-        else:
-            dx = _swiglu(c, mlp, rows, dx)
+            or dgate
+        )
     _project(c, model.lm_head, rows - len(lengths), dx)
     return c

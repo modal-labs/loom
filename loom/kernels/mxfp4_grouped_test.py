@@ -87,10 +87,12 @@ def test_packed_projection_and_fused_expert_gradients() -> None:
     assert _relative_l2(dx, dx_ref) < 0.02
     patterns = torch.tensor([[3, 1, 0, 2], [4, 0, 2, 1], [2, 4, 1, 3]], device="cuda")
     indices = patterns[torch.arange(37, device="cuda").clamp(max=20) % 3]
-    h = torch.randn(1, 37, width, device="cuda", dtype=torch.bfloat16)
-    h[:, 0] = 0  # first row exercises clamp thresholds exactly
+    h = torch.randn(37, width, device="cuda", dtype=torch.bfloat16)
+    h[0] = 0  # first row exercises clamp thresholds exactly
     h.requires_grad_()
-    scores = torch.randn(37, 6, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.randn(
+        indices.shape, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
     grad = torch.randn_like(h)
     eager = ref(h, indices, scores)
     wanted = torch.autograd.grad(eager, (h, scores), grad)

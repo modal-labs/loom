@@ -11,7 +11,7 @@ import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -19,7 +19,6 @@ from loom.engine import (
     prepare_microbatch,
     train_step,
 )
-from loom.models import build_model
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
 from loom.training_state import TrainingState
@@ -83,8 +82,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
         _check_padded_rows(cp_group, cp_rank)
 
         def new_model() -> torch.nn.Module:
-            model = build_model(
-                "gpt-oss-tiny",
+            model = build_test_gpt_oss(
                 lora_adapters=[
                     {"rank": 3},
                     {"rank": 2, "train_attn": False, "train_mlp": False},
@@ -318,8 +316,7 @@ def _cuda_update_parity(rank: int, init: str) -> None:
     )
     try:
         torch.manual_seed(7295)
-        serial = build_model(
-            "gpt-oss-tiny",
+        serial = build_test_gpt_oss(
             dtype=torch.bfloat16,
             device=device,
             lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],

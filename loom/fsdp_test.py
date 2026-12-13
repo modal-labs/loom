@@ -12,9 +12,8 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
-from loom.models import build_model
 from loom.models.gpt_oss.packed_test import make_packed
 from loom.parallelism import Parallelism
 from loom.train import temporary_update, training_optimizer
@@ -54,7 +53,7 @@ def _check_expert_resume(
     for layout in (replace(mesh, fsdp=1), mesh):
         path = root / f"restore-fsdp-{layout.fsdp}"
         dcp.save({"train": source}, checkpoint_id=path)
-        target = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        target = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
         target.configure_context_parallel("torch")
         layout.configure_experts(target)
         restored = TrainingState(
@@ -72,7 +71,7 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
     def model() -> torch.nn.Module:
         # The training case above already round-trips expert AdamW moments.
         # Keep just Q/V adapters here to exercise the frozen packed weights.
-        net = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="qv")
+        net = build_test_gpt_oss(lora_rank=4, lora_scope="qv")
         for layer in net.backbone.layers:
             layer.mlp.experts = make_packed(net.backbone.config)
         return net
@@ -112,9 +111,9 @@ def _compare(rank: int, root: Path) -> None:
     try:
         cp = mesh.create_context_group()
         torch.manual_seed(71)
-        model = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        model = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
         torch.manual_seed(71)
-        reference = build_model("gpt-oss-tiny", lora_rank=4, lora_scope="tinker")
+        reference = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
         # Make one EP owner empty in the first group while its E-FSDP peer
         # receives tokens, forcing a matching zero-gradient reduction.
         with torch.no_grad():

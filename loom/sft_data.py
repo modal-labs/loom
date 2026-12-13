@@ -54,11 +54,7 @@ class _ChatEncoder:
         return ids, mask
 
 
-def _chat_encoder(model_name: str) -> _ChatEncoder:
-    if model_name != "gpt-oss-20b":
-        # Bytes 0..255 are literal UTF-8. Control and pad IDs cannot occur in text.
-        return _ChatEncoder([], [256], [257], 258, 258, str.encode, 512, 259)
-
+def _chat_encoder() -> _ChatEncoder:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -68,6 +64,7 @@ def _chat_encoder(model_name: str) -> _ChatEncoder:
     first = tokenizer.apply_chat_template(
         [{"role": "user", "content": ""}],
         tokenize=True,
+        return_dict=False,
         add_generation_prompt=False,
         strftime_now=TEMPLATE_DATE.strftime,
     )
@@ -99,7 +96,6 @@ def _chat_encoder(model_name: str) -> _ChatEncoder:
 def sharegpt_batches(
     *,
     data: Path | None,
-    model_name: str,
     context_length: int,
     batch_tokens: int,
     pack_tokens: int,
@@ -112,7 +108,7 @@ def sharegpt_batches(
     if not 0 <= rank < parallelism.num_gpus:
         raise ValueError("rank outside the training mesh")
     data_rank = rank // parallelism.cp
-    encoder = _chat_encoder(model_name)
+    encoder = _chat_encoder()
     if data is None:
         from huggingface_hub import hf_hub_download
 

@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 import torch
 
-from loom.models import build_model
+from loom._testing import build_test_gpt_oss
 from loom.models.gpt_oss import configure_gpt_oss_training
 
 
@@ -17,10 +17,10 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
     device = "cuda" if attention == "flex" else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
     torch.manual_seed(21)
-    model = build_model("gpt-oss-tiny", device=device, dtype=dtype, lora_rank=2)
+    model = build_test_gpt_oss(device=device, dtype=dtype, lora_rank=2)
     model.backbone.config.sliding_window = 3
     for layer in model.backbone.layers:
-        if layer.attention_type == "sliding_attention":
+        if layer.self_attn.layer_type == "sliding_attention":
             layer.self_attn.sliding_window = 3
         sinks = layer.self_attn.sinks
         with torch.no_grad():
@@ -39,7 +39,7 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
     assert all(layer.gradient_checkpointing for layer in checkpointed.backbone.layers)
     assert checkpointed.backbone.is_gradient_checkpointing
     assert not checkpointed.backbone.embed_tokens.weight.requires_grad
-    assert [layer.attention_type for layer in model.backbone.layers] == [
+    assert [layer.self_attn.layer_type for layer in model.backbone.layers] == [
         "sliding_attention",
         "full_attention",
     ]

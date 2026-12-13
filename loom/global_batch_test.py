@@ -12,12 +12,12 @@ import numpy as np
 import pytest
 from torch.distributed import TCPStore
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers, use_small_gpt_oss
 from loom.flops import estimate_model_flops
-from loom.models import build_model
 from loom.parallelism import Parallelism
 
 
+@use_small_gpt_oss()
 def _bench_worker(rank: int, port: int, args: list[str]) -> None:
     # Use the parent's store for env://, as torchrun does.
     os.environ.update(
@@ -55,8 +55,13 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
             "cpu",
             "--fsdp",
             str(fsdp),
+            *(
+                ["--fsdp-all-gather", "mxfp8", "--fsdp-reduce-scatter", "mxfp8_a2a"]
+                if fsdp > 1
+                else []
+            ),
             "--model",
-            "tiny-moe",
+            "gpt-oss-20b",
             "--lora-rank",
             "2",
             "--token-file",
@@ -78,6 +83,15 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
         ],
     )
     report = json.loads(output.read_text())
+    assert report["fsdp_reduce_scatter"] == ("mxfp8_a2a" if fsdp > 1 else None)
+    weights = report["numerics"]
+    base = weights["model.layers.0.self_attn.q_proj.weight"]
+    adapter = weights["model.layers.0.self_attn.q_proj.lora_A.weight"]
+    transport = "mxfp8" if fsdp > 1 else None
+    assert base["forward_all_gather"] == adapter["forward_all_gather"] == transport
+    assert base["gradient_reduce_scatter"] is None
+    assert adapter["gradient_reduce_scatter"] == transport
+    assert adapter["master"] == adapter["gradient"] == "fp32"
     assert report["global_batch_tokens"] == 60
     assert report["real_input_tokens_per_step"] == 57
     layout = report["parallelism"]
@@ -114,7 +128,7 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
             == 2 * rows
         )
 
-    model = build_model("tiny-moe", lora_rank=2)
+    model = build_test_gpt_oss(lora_rank=2)
     work = estimate_model_flops(model, lengths)
     assert report["mfu"]["global_flops_per_step"] == {
         **asdict(work),

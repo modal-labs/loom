@@ -20,10 +20,11 @@ class Tokenizer:
         messages: Sequence[dict[str, str]],
         *,
         tokenize: bool,
+        return_dict: bool,
         add_generation_prompt: bool,
         strftime_now: Callable[[str], str],
     ) -> list[int]:
-        assert tokenize and not add_generation_prompt
+        assert tokenize and not return_dict and not add_generation_prompt
         assert strftime_now("%Y-%m-%d") == "2025-08-05"
         assert [m["role"] for m in messages] == ["user", "assistant"]
         return [int(token) for m in messages for token in m["content"].split()]

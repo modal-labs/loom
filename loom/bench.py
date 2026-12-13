@@ -39,7 +39,7 @@ from .models import (
     resolve_lora_scope,
 )
 from .numerics import DType, UnrepresentedDType
-from .parallelism import Parallelism, default_ep_backend
+from .parallelism import default_ep_backend
 from .token_file import (
     RaggedRows,
     file_microbatches,
@@ -56,6 +56,7 @@ from .train import (
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
     default_microbatch_tokens,
+    parallelism_from_args,
     training_device,
     training_optimizer,
 )
@@ -67,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
-        default="tiny-dense",
+        required=True,
         help=f"{', '.join(MODEL_NAMES)}, or package.module:factory",
     )
     parser.add_argument(
@@ -178,7 +179,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lora-scope",
         choices=["all", "qv", "tinker"],
-        help="tinker adapts attention, MLP and output head (CP default); GPT-OSS also supports all (attention and experts) or qv",
+        help="tinker adapts attention, MLP and output head (CP or EP default); GPT-OSS also supports all (attention and experts) or qv",
     )
     parser.add_argument(
         "--head-chunk-size",
@@ -209,15 +210,9 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     try:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
-        args.parallelism = Parallelism(
-            num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp
-        )
+        args.parallelism = parallelism_from_args(args, world_size)
     except ValueError as error:
         parser.error(str(error))
-    if args.ep > 1 and args.model in MODEL_NAMES and args.model not in GPT_OSS_PRESETS:
-        parser.error(
-            f"{args.model} does not support expert parallelism; use gpt-oss-20b"
-        )
     if args.ep_backend is None:
         args.ep_backend = (
             default_ep_backend(args.ep)
@@ -401,19 +396,9 @@ def parse_args() -> argparse.Namespace:
     elif len(lengths) != args.microbatches:
         parser.error("provide one sequence length, or one per microbatch")
     args.seq_len = lengths
-    if args.routing and args.model == "tiny-dense":
-        parser.error("--routing requires an MoE model")
     if args.model not in MODEL_NAMES and ":" not in args.model:
         parser.error(
             f"unknown model {args.model!r}. Select a preset or package.module:factory"
-        )
-    if (
-        args.weights == "pretrained"
-        and args.model != "gpt-oss-20b"
-        and ":" not in args.model
-    ):
-        parser.error(
-            "--weights pretrained requires gpt-oss-20b or a factory that loads weights"
         )
     return args
 
@@ -743,16 +728,19 @@ def benchmark(
     )
     if args.moe_save_preactivation:
         model.configure_moe_recompute(DType(args.moe_save_preactivation))
-    from .parameter_policy import configure_parameter_numerics
+    from .parameter_policy import configure_fsdp_transport
 
     try:
-        policies = configure_parameter_numerics(
-            model, args.numerics, parallelism=args.parallelism
+        policies = configure_fsdp_transport(
+            model,
+            args.parallelism,
+            all_gather=args.fsdp_all_gather,
+            reduce_scatter=args.fsdp_reduce_scatter,
         )
         numerics = {name: policy.to_dict() for name, policy in policies.items()}
         numerics_unavailable = None
     except UnrepresentedDType as error:
-        if args.numerics is not None or ":" not in args.model:
+        if args.parallelism.fsdp > 1 or ":" not in args.model:
             raise
         # A custom provider can train with its own unmodeled formats.
         numerics = None
@@ -1037,6 +1025,8 @@ def benchmark(
         "seed": args.seed,
         "base_dtype": str(dtype),
         "numerics": numerics,
+        "fsdp_all_gather": args.fsdp_all_gather,
+        "fsdp_reduce_scatter": args.fsdp_reduce_scatter,
         "parameters": parameter_count,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,

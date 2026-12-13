@@ -7,22 +7,18 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
-from loom.models import build_model
 from loom.parallelism import Parallelism
 from loom.training_state import TrainingState
 
 
-@pytest.mark.parametrize("name", ["tiny-moe", "gpt-oss-tiny"])
-def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path, name: str) -> None:
-    if name == "gpt-oss-tiny":
-        pytest.importorskip("transformers")
+def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
     torch.manual_seed(88)
     batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
 
     def new_state() -> TrainingState:
-        model = build_model(name, lora_rank=2)
+        model = build_test_gpt_oss(lora_rank=2)
         opt = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad), lr=0.01
         )
@@ -53,7 +49,9 @@ def test_dcp_restores_lazy_adamw_slots(
     torch.manual_seed(42)
 
     def new_state() -> TrainingState:
-        model = build_model("tiny-dense", lora_rank=2, num_adapters=3).to(device)
+        model = build_test_gpt_oss(
+            device=device, lora_scope="qv", lora_rank=2, num_adapters=3
+        )
         opt = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad),
             lr=0.01,
@@ -115,7 +113,7 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
     from torch.distributed.checkpoint.state_dict import get_state_dict
 
     def new_state() -> TrainingState:
-        model = build_model("tiny-dense", lora_rank=2, num_adapters=2)
+        model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=2)
         return TrainingState(
             model, torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
         )
@@ -190,7 +188,7 @@ def _fsdp_resume(rank: int, root: Path) -> None:
 
         def state(*, sharded: bool) -> TrainingState:
             # Odd adapter ranks exercise uneven parameter and moment shards.
-            model = build_model("tiny-dense", lora_rank=3)
+            model = build_test_gpt_oss(lora_scope="qv", lora_rank=3)
             if sharded:
                 Parallelism(num_gpus=2, fsdp=2).configure_fsdp(model)
             trainable = (p for p in model.parameters() if p.requires_grad)
@@ -200,7 +198,9 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         original = state(sharded=True)
         with pytest.raises(ValueError, match="TrainingState"):
             save_adapter(
-                original.model, root / "adapter", base_model_name_or_path="tiny"
+                original.model,
+                root / "adapter",
+                base_model_name_or_path="fixtures/seeded-base",
             )
         dcp.save({"train": original}, checkpoint_id=root / "initial")
         plain = state(sharded=False)

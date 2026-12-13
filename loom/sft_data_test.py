@@ -9,12 +9,16 @@ import torch
 from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 from loom.parallelism import Parallelism
 from loom.prepare_data import TEMPLATE_DATE, sample_lengths
-from loom.sft_data import _chat_encoder, sharegpt_batches
+from loom.sft_data import _chat_encoder, _ChatEncoder, sharegpt_batches
 
 
 def test_stream_assigns_fresh_masked_packs_across_dp_fsdp_and_cp(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Use byte tokens so each token maps directly to a byte of source text.
+    encoder = _ChatEncoder([], [256], [257], 258, 258, str.encode, 512, 259)
+    monkeypatch.setattr("loom.sft_data._chat_encoder", lambda: encoder)
     mesh = Parallelism(num_gpus=8, fsdp=2, cp=2)
     path = tmp_path / "conversations.json"
     path.write_text(
@@ -35,7 +39,6 @@ def test_stream_assigns_fresh_masked_packs_across_dp_fsdp_and_cp(
     streams = [
         sharegpt_batches(
             data=path,
-            model_name="gpt-oss-tiny",
             context_length=600,
             batch_tokens=4576,
             pack_tokens=736,
@@ -98,7 +101,7 @@ def test_harmony_masks_follow_structured_roles_and_preserve_native_chat(
     monkeypatch.setattr(
         AutoTokenizer, "from_pretrained", lambda *_args, **_kwargs: tokenizer
     )
-    encoder = _chat_encoder("gpt-oss-20b")
+    encoder = _chat_encoder()
     messages = [
         {"role": "user", "content": "First"},
         {"role": "assistant", "content": "One"},
@@ -109,6 +112,7 @@ def test_harmony_masks_follow_structured_roles_and_preserve_native_chat(
     assert ids == tokenizer.apply_chat_template(
         messages,
         tokenize=True,
+        return_dict=False,
         add_generation_prompt=False,
         strftime_now=TEMPLATE_DATE.strftime,
     )

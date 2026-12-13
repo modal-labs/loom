@@ -5,9 +5,9 @@ from copy import deepcopy
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.engine import _deterministic_training, train_step
 from loom.kernels.fa4 import fa4_attention
-from loom.models import build_model
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches
 
@@ -43,7 +43,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(71)
-    model = build_model("gpt-oss-tiny", device="cuda", dtype=torch.bfloat16)
+    model = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         for layer in model.backbone.layers:
             layer.self_attn.sinks.copy_(torch.linspace(-2, 3, 4, device="cuda"))
@@ -74,9 +74,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     np = pytest.importorskip("numpy")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
-    model = build_model(
-        "gpt-oss-tiny", device="cuda", dtype=torch.bfloat16, lora_rank=2
-    )
+    model = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=2)
     with torch.no_grad():
         for name, p in model.named_parameters():
             if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):

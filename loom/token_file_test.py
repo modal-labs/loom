@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from loom import bench
+from loom._testing import use_small_gpt_oss
 from loom.prepare_data import sample_lengths
 from loom.token_file import (
     RaggedRows,
@@ -92,6 +93,7 @@ def test_repartitioning_file_preserves_row_ids(tmp_path: Path, device: str) -> N
         assert seen == rows[:6].tolist()
 
 
+@use_small_gpt_oss()
 def test_token_file_cli_trains_on_corpus_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,6 +106,8 @@ def test_token_file_cli_trains_on_corpus_rows(
         "argv",
         [
             "loom.bench",
+            "--model",
+            "gpt-oss-20b",
             "--device",
             "cpu",
             "--seq-len",
@@ -190,6 +194,7 @@ def test_ragged_offsets_must_delimit_complete_rows(
         load_token_file(path)
 
 
+@use_small_gpt_oss()
 def test_ragged_cli_reports_real_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -208,6 +213,8 @@ def test_ragged_cli_reports_real_work(
         "argv",
         [
             "loom.bench",
+            "--model",
+            "gpt-oss-20b",
             "--token-file",
             str(path),
             "--global-batch-tokens",
@@ -234,7 +241,7 @@ def test_ragged_cli_reports_real_work(
     assert report["padding_tokens_per_step"] == 2
     assert report["steps"][0]["target_tokens"] == 9
     useful = estimate_model_flops(
-        build_model("tiny-dense", lora_rank=report["lora_rank"]), [3, 5, 4]
+        build_model(report["model"], lora_rank=report["lora_rank"]), [3, 5, 4]
     )
     assert report["mfu"]["global_flops_per_step"]["total"] == useful.total
     assert report["mean"]["input_tokens_per_sec_per_rank"] == pytest.approx(
@@ -331,6 +338,7 @@ def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(world: int) 
         ({}, [], 4, 15),
     ],
 )
+@use_small_gpt_oss()
 def test_ragged_manifest_batch_defaults(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -357,6 +365,8 @@ def test_ragged_manifest_batch_defaults(
         "argv",
         [
             "loom.bench",
+            "--model",
+            "gpt-oss-20b",
             "--token-file",
             str(path),
             "--device",

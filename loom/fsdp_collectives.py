@@ -1,4 +1,4 @@
-"""MXFP8 transport for the flat, rank-major buffers of one FSDP2 unit."""
+"""Communication for the flat, rank-major buffers of one FSDP2 unit."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class _AllGather(DefaultAllGather):
         self.wire.unpack(received, output_tensor, reduce=False)
 
 
-class _ReduceScatter(DefaultReduceScatter):
+class _MXFP8AllToAll(DefaultReduceScatter):
     def __init__(self, wire: _Wire, rng: SeedGenerator) -> None:
         self.wire = wire
         self.rng = rng
@@ -176,4 +176,4 @@ def install_fsdp_collectives(
                     "MXFP8 reduce-scatter needs a SeedGenerator on the model device"
                 )
             module.set_force_sum_reduction_for_comms(True)
-            module.set_custom_reduce_scatter(_ReduceScatter(_Wire(scatter), rng))
+            module.set_custom_reduce_scatter(_MXFP8AllToAll(_Wire(scatter), rng))

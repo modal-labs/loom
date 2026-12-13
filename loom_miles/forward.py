@@ -8,12 +8,14 @@ import torch
 from torch import Tensor, nn
 from torch.nn.utils.rnn import pad_sequence
 
+from loom.engine import PackedDocuments
+
 
 def miles_forward(model: nn.Module, batch: dict) -> Tensor:
     """Return full logits in the token layout emitted by Miles get_batch.
 
-    Each document starts at position zero. For packed THD, run one padded
-    model forward across independent documents, then restore the packed rows.
+    Each document starts at position zero. FA4 consumes packed THD
+    directly. Other backends pad independent documents and restore the rows.
     Miles' response layout owns target shifting, mask selection and loss scaling.
     """
     if batch.get("multimodal_train_inputs"):
@@ -77,6 +79,17 @@ def miles_forward(model: nn.Module, batch: dict) -> Tensor:
         raise ValueError(
             "Expected CP=1 Miles THD boundaries for whole documents and any tail padding"
         )
+    base = (
+        model.module
+        if isinstance(model, nn.parallel.DistributedDataParallel)
+        else model
+    )
+    if slots is None and base.backbone.config._attn_implementation == "loom_fa4":
+        # Miles already reset positions and built device offsets, including
+        # the optional final segment of fully masked alignment padding.
+        widths = (*lengths, padding) if padding else tuple(lengths)
+        packed = PackedDocuments(widths, batch["position_ids"], batch["cu_seqlens"])
+        return model(tokens, packed=packed)
     documents = tokens[0, : ends[-1]].split(lengths)
     logits = forward(pad_sequence([documents[i] for i in order], batch_first=True))
     # Alignment padding is outside every response. Leave zero logits in those rows.

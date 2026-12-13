@@ -3,13 +3,13 @@ requires = ["uv_build>=0.13.7,<0.14"]
 build-backend = "uv_build"
 
 [project]
-name = "loom-trainer"
-version = "0.1.0"
-description = "A small PyTorch training engine and microbatch benchmark"
+name = "loom"
+version = "0.0.1"
+description = "A PyTorch training engine for distributed mixture-of-experts models and multi-LoRA fine-tuning."
 requires-python = ">=3.13"
 dependencies = [
     "torch==2.12.1",
-    "transformers==4.57.6",
+    "transformers>=5.19,<6",
     "accelerate==1.12.0",
     "numpy>=1.26",
     "ijson>=3.3,<4",
@@ -44,12 +44,12 @@ select = ["E4", "E7", "E9", "F", "ANN", "I"]
 ignore = ["ANN401"]
 
 [tool.uv.build-backend]
-module-name = "loom"
+module-name = ["loom", "loom_miles"]
 module-root = ""
 source-exclude = ["*_test.py", "_testing.py"]
 
 [tool.pytest.ini_options]
-testpaths = ["loom"]
+testpaths = ["loom", "loom_miles"]
 markers = [
     "gpu(count=1, sm=None, sm_min=0): require local CUDA GPUs with an exact SM from a tuple or a minimum SM",
 ]

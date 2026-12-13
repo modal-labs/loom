@@ -6,8 +6,8 @@ from copy import deepcopy
 import pytest
 import torch
 
-from loom.miles import miles_forward
-from loom.models import build_model
+from loom._testing import build_test_gpt_oss
+from loom_miles.forward import miles_forward
 
 
 @pytest.mark.parametrize(
@@ -19,11 +19,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     slots: tuple[int, int] | None,
 ) -> None:
     torch.manual_seed(17)
-    model = build_model(
-        "gpt-oss-tiny" if slots else "tiny-dense",
-        lora_rank=2,
-        num_adapters=3 if slots else 1,
-    )
+    model = build_test_gpt_oss(lora_rank=2, num_adapters=3 if slots else 1)
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
@@ -89,7 +85,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
 
 
 def test_sharded_or_ambiguous_miles_pack_rejected() -> None:
-    model = build_model("tiny-dense")
+    model = build_test_gpt_oss()
     batch = {"tokens": torch.tensor([[3, 4, 5]]), "total_lengths": [4, 2]}
     with pytest.raises(ValueError, match="CP=1"):
         miles_forward(model, batch)

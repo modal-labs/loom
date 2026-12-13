@@ -1,8 +1,7 @@
-"""Shared wrapper and initialization for optional Hugging Face causal language models."""
+"""Shared wrapper and initialization for Hugging Face causal language models."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from importlib.metadata import version
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
     from loom.engine import PackedDocuments
-    from loom.flops import FlopCount
     from loom.parallelism import ContextShard
 
 
@@ -137,8 +135,3 @@ class TransformersLM(BenchmarkLM):
         if packed is not None:
             raise ValueError("packed documents require GPT-OSS varlen FA4 attention")
         return self.backbone(input_ids=input_ids, use_cache=False).last_hidden_state
-
-    def estimate_flops(self, sequence_lengths: Sequence[int]) -> FlopCount:
-        from ..flops import transformers_model_flops
-
-        return transformers_model_flops(self, sequence_lengths)

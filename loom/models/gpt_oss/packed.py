@@ -50,7 +50,7 @@ class PackedExperts(BlockScaledModule):
             resident_experts = stop - start
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
-        self.alpha = 1.702
+        self.alpha = getattr(config, "swiglu_alpha", 1.702)
         self.limit = getattr(config, "swiglu_limit", 7.0)
         for name, k, n in (
             ("gate_up_proj", self.hidden_size, 2 * self.intermediate_size),
@@ -190,8 +190,8 @@ class PackedExperts(BlockScaledModule):
     ) -> Tensor:
         states = hidden_states.reshape(-1, self.hidden_size)
         top_k = router_indices.shape[-1]
-        assignments = router_indices.sort(dim=-1).values.flatten()
-        experts, permutation = assignments.sort()
+        ordered, choices = router_indices.sort(dim=-1)
+        experts, permutation = ordered.flatten().sort()
         tokens = permutation // top_k
         ends = torch.searchsorted(
             experts, torch.arange(1, self.num_experts + 1, device=experts.device)
@@ -215,7 +215,8 @@ class PackedExperts(BlockScaledModule):
         out = out + self.down_proj_bias.index_select(0, experts)
         if adapter is not None:
             out = out + adapter.down(activated, ends, groups)
-        out = (out * routing_weights[tokens, experts, None]).to(states.dtype)
+        scores = routing_weights.gather(1, choices).flatten()
+        out = (out * scores[permutation, None]).to(states.dtype)
         ordered = (
             torch.empty_like(out)
             .index_copy_(0, permutation, out)

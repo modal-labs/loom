@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -18,7 +19,7 @@ from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.numerics import DType
 from loom.parallelism import Parallelism
-from loom.parameter_policy import configure_parameter_numerics
+from loom.parameter_policy import configure_fsdp_transport, configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
 
 
@@ -51,6 +52,26 @@ class _Layer(BlockScaledModule):
         )
 
 
+def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
+    # Observe the actual collective. The optimizer sees BF16 leaf gradients
+    # even though FSDP reduces those gradients in FP32.
+    model = nn.Linear(3, 4, device=device, dtype=torch.bfloat16)
+    policies = configure_fsdp_transport(model, layout, reduce_scatter="fp32")
+    assert policies["weight"].gradient == DType.BF16
+    assert policies["weight"].gradient_reduce_scatter == DType.FP32
+    layout.configure_fsdp(model)
+    with patch.object(
+        dist, "reduce_scatter_tensor", wraps=dist.reduce_scatter_tensor
+    ) as reduce:
+        model(torch.ones(1, 3, device=device, dtype=torch.bfloat16)).sum().backward()
+    assert reduce.call_count == 1
+    assert reduce.call_args.kwargs["input"].dtype == torch.float32
+    assert reduce.call_args.kwargs["output"].dtype == torch.float32
+    torch.testing.assert_close(
+        model.weight.grad.to_local(), torch.ones_like(model.weight.to_local())
+    )
+
+
 def _wire_oracle(rank: int, root: Path, backend: str) -> None:
     device = torch.device("cpu")
     if backend == "nccl":
@@ -64,18 +85,20 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         timeout=timedelta(seconds=90),
     )
     try:
+        layout = Parallelism(num_gpus=2, fsdp=2)
+        _check_fp32_reduction(layout, device)
         torch.manual_seed(91)
         model = _Layer().to(device)
         ref = _Layer().to(device)
         ref.load_state_dict(model.state_dict())
-        layout = Parallelism(num_gpus=2, fsdp=2)
-        rules = {
-            "weight": {
-                "forward_all_gather": "mxfp8",
-                "gradient_reduce_scatter": "mxfp8",
-            }
-        }
-        policies = configure_parameter_numerics(model, rules, parallelism=layout)
+        policies = configure_fsdp_transport(
+            model, layout, all_gather="mxfp8", reduce_scatter="mxfp8_a2a"
+        )
+        assert policies["by_row"].forward_all_gather == DType.NVFP4
+        assert policies["bias"].forward_all_gather == DType.FP32
+        assert policies["bias"].gradient_reduce_scatter == DType.FP32
+        assert policies["frozen"].forward_all_gather == DType.MXFP8
+        assert policies["frozen"].gradient_reduce_scatter is None
         _, optimizer = training_optimizer(model, device, 0.001, parallelism=layout)
         assert configure_parameter_numerics(model) == policies
         cursor = model.fsdp_rounding_rng.state_dict()
@@ -94,12 +117,14 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         # The last shard has one padded row. Quantization starts at each shard boundary.
         def exchange(t: Tensor, rng: SeedGenerator | None = None) -> Tensor:
             rows = nn.functional.pad(t, (0, 0, 0, 1)).view(2, -1)
-            return unpack_mxfp8(pack_mxfp8(rows, rng=rng), rows.size(1)).view(10, 11)[
-                :9
-            ]
+            unpacked = unpack_mxfp8(
+                pack_mxfp8(rows, rng=rng), rows.size(1), dtype=t.dtype
+            )
+            return unpacked.view(-1, t.size(1))[: t.size(0)]
 
         with torch.no_grad():
             ref.weight.copy_(exchange(ref.weight))
+            ref.frozen.copy_(exchange(ref.frozen))
         expected = []
         xs, dys = (
             torch.randn(2, 5, 11, device=device),

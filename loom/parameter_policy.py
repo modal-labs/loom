@@ -98,6 +98,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             parallelism.fsdp if gathered else parallelism.ep if param in sharded else 1
         )
         replicas = parallelism.num_gpus // degree
+        reduction = DType.FP32 if gathered and gradient is not None else gradient
         weights[name] = _Weight(
             param,
             ParameterNumerics(
@@ -107,8 +108,8 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                 master=DType.FP32 if gradient == DType.FP32 else None,
                 gradient=gradient,
                 forward_all_gather=storage if gathered else None,
-                gradient_reduce_scatter=gradient if gathered else None,
-                gradient_all_reduce=gradient if replicas > 1 else None,
+                gradient_reduce_scatter=reduction if gathered else None,
+                gradient_all_reduce=reduction if replicas > 1 else None,
             ),
             layer,
             operand,
@@ -137,6 +138,53 @@ def wire_policies(
     """Resolve only parameters with a non-default transport format."""
     weights = _model_weights(model, layout)
     return {weights[name].tensor: weights[name].policy for name in model._fsdp_wire}
+
+
+def configure_fsdp_transport(
+    model: nn.Module,
+    layout: Parallelism,
+    *,
+    all_gather: str = "native",
+    reduce_scatter: str | None = None,
+) -> dict[str, ParameterNumerics]:
+    """Resolve communication after EP placement and before FSDP2 sharding."""
+    if all_gather not in ("native", "mxfp8"):
+        raise ValueError(f"unsupported FSDP all-gather format: {all_gather}")
+    if reduce_scatter not in (None, "fp32", "mxfp8_a2a"):
+        raise ValueError(f"unsupported FSDP reduce-scatter strategy: {reduce_scatter}")
+    if layout.fsdp == 1:
+        if all_gather != "native" or reduce_scatter is not None:
+            raise ValueError("FSDP communication requires fsdp > 1")
+        return configure_parameter_numerics(model, parallelism=layout)
+
+    compress_weights = all_gather == "mxfp8"
+    compress_grads = reduce_scatter == "mxfp8_a2a"
+    if not (compress_weights or compress_grads or getattr(model, "_fsdp_wire", None)):
+        return configure_parameter_numerics(model, parallelism=layout)
+
+    # Only matrices with an actual FSDP collective are eligible. Packed weights
+    # keep their checkpoint bytes, and frozen weights have no gradient.
+    rules = {}
+    for name, weight in _model_weights(model, layout).items():
+        policy = weight.policy
+        if weight.tensor.ndim < 2 or policy.forward_all_gather is None:
+            continue
+        if policy.storage not in (DType.FP32, DType.BF16):
+            continue
+        rules[name] = {
+            "forward_all_gather": DType.MXFP8 if compress_weights else policy.storage
+        }
+        if policy.gradient_reduce_scatter is not None:
+            rules[name]["gradient_reduce_scatter"] = (
+                DType.MXFP8 if compress_grads else DType.FP32
+            )
+    if compress_weights and not rules:
+        raise ValueError("no sharded FP32/BF16 matrices eligible for MXFP8 all-gather")
+    if compress_grads and not any(
+        "gradient_reduce_scatter" in rule for rule in rules.values()
+    ):
+        raise ValueError("no sharded matrix gradients eligible for MXFP8 all-to-all")
+    return configure_parameter_numerics(model, rules, parallelism=layout)
 
 
 def _merged(
@@ -233,7 +281,10 @@ def configure_parameter_numerics(
             desired = getattr(requested, field)
             if actual is None or weight.policy.storage not in (DType.FP32, DType.BF16):
                 continue
-            if desired in (DType.MXFP8, weight.policy.storage):
+            native = (
+                weight.policy.storage if field == "forward_all_gather" else DType.FP32
+            )
+            if desired in (DType.MXFP8, native):
                 supported.add(field)
                 if desired == DType.MXFP8:
                     formats[field] = desired

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import summarize
 
 
@@ -65,6 +66,7 @@ def test_mfu_uses_sum_of_work_and_peaks_with_elapsed_time() -> None:
     assert summarize_mfu([rank(None, 1)], times)["global_flops_per_step"] is None
 
 
+@use_small_gpt_oss()
 def test_phase_trace_cli_passes_real_lengths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -76,6 +78,8 @@ def test_phase_trace_cli_passes_real_lengths(
         "argv",
         [
             "loom.bench",
+            "--model",
+            "gpt-oss-20b",
             *"--device cpu --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
             *"--warmup 0 --steps 1 --trace-mode phases".split(),
             "--trace-dir",
@@ -113,7 +117,7 @@ def test_cli_rejects_incompatible_options(
 ) -> None:
     from loom.bench import parse_args
 
-    monkeypatch.setattr(sys, "argv", ["loom.bench", *options])
+    monkeypatch.setattr(sys, "argv", ["loom.bench", "--model", "gpt-oss-20b", *options])
     with pytest.raises(SystemExit):
         parse_args()
     assert message in capsys.readouterr().err
@@ -131,7 +135,7 @@ def test_microbatch_token_limit_without_global_budget(
         [
             "loom.bench",
             "--model",
-            "gpt-oss-tiny",
+            "gpt-oss-20b",
             "--attention",
             "fa4",
             "--token-file",
@@ -143,46 +147,22 @@ def test_microbatch_token_limit_without_global_budget(
     assert parse_args().pack_tokens == 1024
 
 
+@use_small_gpt_oss()
 def test_grouped_experts_require_gpt_oss_cuda_bf16(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from loom import bench
 
-    monkeypatch.setattr(
-        sys, "argv", ["loom.bench", "--model", "tiny-moe", "--experts", "grouped"]
-    )
+    base = ["loom.bench", "--experts", "grouped", "--model"]
+    monkeypatch.setattr(sys, "argv", [*base, "custom:factory"])
     with pytest.raises(SystemExit):
         bench.parse_args()
     assert "GPT-OSS preset" in capsys.readouterr().err
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "loom.bench",
-            "--model",
-            "gpt-oss-tiny",
-            "--experts",
-            "grouped",
-            "--lora-rank",
-            "0",
-        ],
-    )
+    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--lora-rank", "0"])
     with pytest.raises(SystemExit):
         bench.parse_args()
     assert "frozen expert weights" in capsys.readouterr().err
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "loom.bench",
-            "--device",
-            "cpu",
-            "--model",
-            "gpt-oss-20b",
-            "--experts",
-            "grouped",
-        ],
-    )
+    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--device", "cpu"])
     with pytest.raises(ValueError, match="CUDA and BF16"):
         bench.main()
 
@@ -220,16 +200,19 @@ def test_pretrained_cli_resolves_resident_expert_format(
             parse_args()
 
 
+@use_small_gpt_oss()
 def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
     from loom import bench
 
-    monkeypatch.setattr(sys, "argv", ["loom.bench", "--head-chunk-size", "4"])
+    monkeypatch.setattr(
+        sys, "argv", ["loom.bench", "--model", "gpt-oss-20b", "--head-chunk-size", "4"]
+    )
     assert bench.parse_args().head_backend == "eager"
     base = ["loom.bench", "--head-backend", "fused"]
     for flags in (
-        ["--head-chunk-size", "4"],
-        ["--model", "gpt-oss-tiny"],
-        ["--model", "gpt-oss-tiny", "--head-chunk-size", "4", "--lora-rank", "0"],
+        ["--model", "custom:factory", "--lora-rank", "2", "--head-chunk-size", "4"],
+        ["--model", "gpt-oss-20b"],
+        ["--model", "gpt-oss-20b", "--head-chunk-size", "4", "--lora-rank", "0"],
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         with pytest.raises(SystemExit):
@@ -237,12 +220,13 @@ def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         sys,
         "argv",
-        [*base, "--model", "gpt-oss-tiny", "--head-chunk-size", "4", "--device", "cpu"],
+        [*base, "--model", "gpt-oss-20b", "--head-chunk-size", "4", "--device", "cpu"],
     )
     with pytest.raises(ValueError, match="--head-backend fused requires CUDA and BF16"):
         bench.main()
 
 
+@use_small_gpt_oss()
 def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -251,7 +235,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     output = tmp_path / "report.json"
     command = [
         "bench",
-        *"--model gpt-oss-tiny --device cpu --seq-len 7".split(),
+        *"--model gpt-oss-20b --device cpu --seq-len 7".split(),
         *"--microbatch-size 2 --microbatches 1 --num-adapters 2".split(),
         *"--head-chunk-size 3 --warmup 0 --steps 2".split(),
         "--output",
@@ -272,10 +256,12 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
         "experts.down_proj",
     }
     assert baseline["lora_rank"] == 32
-    parameters_per_adapter_per_layer = 3 * baseline["lora_rank"] * (64 + 4 * 64)
+    cfg = small_gpt_oss_config()
+    width = cfg.hidden_size + cfg.num_local_experts * cfg.intermediate_size
+    per_layer = 3 * baseline["lora_rank"] * width
     assert (
         baseline["expert_precision"]["expert_adapter_parameters"]
-        == 2 * baseline["num_adapters"] * parameters_per_adapter_per_layer
+        == cfg.num_hidden_layers * baseline["num_adapters"] * per_layer
     )
     monkeypatch.setattr(
         sys, "argv", [*command, "--checkpoint-layers", "--experts", "eager"]

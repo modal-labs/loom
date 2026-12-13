@@ -1,17 +1,13 @@
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.models import build_model
 
 
-@pytest.mark.parametrize(
-    "name", ["tiny-dense", "tiny-moe", "gpt-oss-tiny", "deepseek-v3-tiny"]
-)
-def test_lora_update_and_causal_chunked_head(name: str) -> None:
-    if not name.startswith("tiny-"):
-        pytest.importorskip("transformers")
+def test_lora_update_and_causal_chunked_head() -> None:
     torch.manual_seed(9)
-    model = build_model(name, lora_rank=4)
+    model = build_test_gpt_oss(lora_rank=4)
     ids = torch.randint(model.vocab_size, (2, 7))
     logits = model(ids)
     changed = ids.clone()
@@ -38,8 +34,6 @@ def test_lora_update_and_causal_chunked_head(name: str) -> None:
 
 
 def test_pretrained_weights_validation() -> None:
-    with pytest.raises(ValueError, match="only available for gpt-oss-20b"):
-        build_model("deepseek-v3-tiny", weights="pretrained")
     with pytest.raises(ValueError, match="random or pretrained"):
         build_model("gpt-oss-20b", weights="typo")
 

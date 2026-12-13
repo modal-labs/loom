@@ -1,58 +1,19 @@
-"""Count actual matmuls on a small implementation that skips masked attention work."""
+"""Check GPT-OSS useful FLOPs against the actual eager forward and backward."""
 
 import pytest
 import torch
-from torch.nn import functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
+from loom._testing import build_test_gpt_oss
 from loom.flops import estimate_model_flops
-from loom.models import build_model
 
 
-def prefix_attention(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, is_causal: bool
-) -> torch.Tensor:
-    assert is_causal
-    rows = []
-    for pos in range(query.shape[-2]):
-        prefix = slice(None, pos + 1)
-        scores = query[:, :, pos : pos + 1] @ key[:, :, prefix].transpose(-1, -2)
-        probs = torch.softmax(scores * (query.shape[-1] ** -0.5), dim=-1)
-        rows.append(probs @ value[:, :, prefix])
-    return torch.cat(rows, dim=-2)
-
-
-@pytest.mark.parametrize("name", ["tiny-dense", "tiny-moe"])
 @pytest.mark.parametrize("rank", [0, 3])
-def test_useful_flops_match_profiled_autograd(
-    name: str, rank: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Execute only the valid attention pairs and next-token head rows. Ordinary
-    # eager SDPA or a full logits tensor may evaluate additional masked positions.
+def test_useful_flops_match_native_eager_trace(rank: int) -> None:
     torch.manual_seed(17)
-    model = build_model(name, lora_rank=rank)
-    ids = torch.randint(model.vocab_size, (2, 7))
-    with torch.no_grad():
-        native = model(ids)[:, :-1]
-    monkeypatch.setattr(F, "scaled_dot_product_attention", prefix_attention)
-    with FlopCounterMode(display=False) as counter:
-        logits = model.lm_head(model.forward_hidden(ids)[:, :-1])
-        loss = F.cross_entropy(logits.flatten(0, 1), ids[:, 1:].flatten())
-        forward = counter.get_total_flops()
-        loss.backward()
-        backward = counter.get_total_flops() - forward
-    torch.testing.assert_close(logits, native)
-    estimate = estimate_model_flops(model, [ids.size(1)] * ids.size(0))
-    assert estimate.forward == forward
-    assert estimate.backward == backward
-
-
-@pytest.mark.parametrize("name", ["gpt-oss-tiny", "deepseek-v3-tiny"])
-@pytest.mark.parametrize("rank", [0, 3])
-def test_hf_useful_flops_match_native_eager_trace(name: str, rank: int) -> None:
-    pytest.importorskip("transformers")
-    torch.manual_seed(17)
-    model = build_model(name, lora_rank=rank)
+    model = build_test_gpt_oss(lora_rank=rank)
+    # FlopCounterMode counts per-expert mm calls but misses HF's grouped_mm.
+    model.model.set_experts_implementation("eager")
     ids = torch.randint(model.vocab_size, (2, 7))
     masked_pairs = []
 
@@ -66,10 +27,9 @@ def test_hf_useful_flops_match_native_eager_trace(name: str, rank: int) -> None:
 
     for layer in model.model.layers:
         layer.self_attn.register_forward_pre_hook(inspect_mask, with_kwargs=True)
-    if name == "gpt-oss-tiny":
-        # Exercise both sliding-window and full attention at smoke-test lengths.
-        model.model.config.sliding_window = 3
-        model.model.layers[0].self_attn.sliding_window = 3
+    # Exercise both sliding-window and full attention with short sequences.
+    model.model.config.sliding_window = 3
+    model.model.layers[0].self_attn.sliding_window = 3
     with FlopCounterMode(display=False) as counter:
         hidden = model.forward_hidden(ids)
         loss = model.lm_head(hidden[:, :-1].contiguous()).sum()

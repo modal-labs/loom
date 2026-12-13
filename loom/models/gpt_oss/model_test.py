@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss
 from loom.models import build_model
 
 
@@ -39,7 +40,7 @@ def test_lora_base_keys_and_gradients_match_merged_reference() -> None:
     from loom.layers import LoRALinear
 
     torch.manual_seed(11)
-    adapted = build_model("gpt-oss-tiny", lora_rank=2, lora_scope="qv")
+    adapted = build_test_gpt_oss(lora_rank=2, lora_scope="qv")
     stock = transformers.AutoModelForCausalLM.from_config(
         adapted.backbone.config, attn_implementation="eager"
     )

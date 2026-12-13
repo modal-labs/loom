@@ -12,7 +12,6 @@ from transformers.models.gpt_oss.modeling_gpt_oss import (
     ALL_ATTENTION_FUNCTIONS,
     GptOssAttention,
     GptOssRMSNorm,
-    GptOssRotaryEmbedding,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
@@ -30,15 +29,6 @@ _OPTIONS = {
 _compiled_rms = torch.compile(GptOssRMSNorm.forward, **_OPTIONS)
 
 
-def _rotation_tables(
-    self: GptOssRotaryEmbedding, x: Tensor, position_ids: Tensor
-) -> tuple[Tensor, Tensor]:
-    # The HF frequency matmul returns [B, D/2, S] transposed. Pack once
-    # so all layers and their backwards share the same two compact tables.
-    cos, sin = self._loom_original_forward(x, position_ids)
-    return cos.contiguous(), sin.contiguous()
-
-
 def _rms(self: GptOssRMSNorm, hidden_states: Tensor) -> Tensor:
     return normalized_input(hidden_states, partial(_compiled_rms, self))
 
@@ -49,17 +39,14 @@ def _attention(
     position_embeddings: tuple[Tensor, Tensor],
     attention_mask: Tensor | None = None,
     past_key_values: Cache | None = None,
-    cache_position: Tensor | None = None,
     **kwargs: Any,
 ) -> tuple[Tensor, Tensor | None]:
-    if past_key_values is not None or "past_key_value" in kwargs:
-        if past_key_values is not None:
-            kwargs["past_key_values"] = past_key_values
+    if past_key_values is not None:
         return self._loom_original_forward(
             hidden_states,
             position_embeddings,
             attention_mask,
-            cache_position=cache_position,
+            past_key_values=past_key_values,
             **kwargs,
         )
     # Rotate contiguous [batch, sequence, heads, head_dim] projection outputs.
@@ -86,9 +73,7 @@ def _attention(
         q, k = rotary(q, k, cos, sin)
     else:
         q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
-    attend = (
-        eager_attention_forward if name == "eager" else ALL_ATTENTION_FUNCTIONS[name]
-    )
+    attend = ALL_ATTENTION_FUNCTIONS.get_interface(name, eager_attention_forward)
     out, weights = attend(
         self,
         q.transpose(1, 2),
@@ -119,11 +104,7 @@ def configure_dense(backbone: nn.Module, enabled: bool) -> None:
         raise ValueError(
             "fused GPT-OSS dense operations require CUDA BF16 with frozen-base LoRA"
         )
-    for modules, implementation in (
-        (norms, _rms),
-        ([backbone.rotary_emb], _rotation_tables),
-        (attention, _attention),
-    ):
+    for modules, implementation in ((norms, _rms), (attention, _attention)):
         for module in modules:
             if enabled and not hasattr(module, "_loom_original_forward"):
                 module._loom_original_forward = module.forward

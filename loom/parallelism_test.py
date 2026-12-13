@@ -58,16 +58,29 @@ def test_unrecognized_layout(config: dict[str, int]) -> None:
 
 def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setattr(sys, "argv", ["bench"])
-    assert bench.parse_args().parallelism == Parallelism(num_gpus=2)
-    monkeypatch.setattr(sys, "argv", ["bench", "--fsdp", "2"])
-    assert bench.parse_args().parallelism == Parallelism(num_gpus=2, fsdp=2)
-    monkeypatch.setattr(sys, "argv", ["bench", "--cp", "2", "--fsdp", "2"])
+    base = ["bench", "--model", "gpt-oss-20b"]
+    monkeypatch.setattr(sys, "argv", base)
+    dp_args = bench.parse_args()
+    assert dp_args.parallelism == Parallelism(num_gpus=2)
+    assert dp_args.fsdp_reduce_scatter is None
+    sharded = [*base, "--fsdp", "2"]
+    monkeypatch.setattr(sys, "argv", sharded)
+    fsdp_args = bench.parse_args()
+    assert fsdp_args.parallelism == Parallelism(num_gpus=2, fsdp=2)
+    assert fsdp_args.fsdp_reduce_scatter == "fp32"
+    for strategy in ("fp32", "mxfp8_a2a"):
+        monkeypatch.setattr(sys, "argv", [*sharded, "--fsdp-reduce-scatter", strategy])
+        assert bench.parse_args().fsdp_reduce_scatter == strategy
+    monkeypatch.setattr(sys, "argv", [*sharded, "--cp", "2"])
     cp_args = bench.parse_args()
     assert cp_args.parallelism == Parallelism(num_gpus=2, cp=2, fsdp=2)
     assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
-    monkeypatch.setattr(sys, "argv", ["bench", "--cp", "2", "--head-chunk-size", "0"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*base, "--cp", "2", "--head-chunk-size", "0"],
+    )
     assert bench.parse_args().head_chunk_size == 0
 
 
@@ -109,7 +122,11 @@ def test_peer_default_requires_a_local_blackwell_fabric(
     ("args", "message"),
     [
         (["--dp", "1"], "unrecognized arguments: --dp"),
-        (["--ep", "2"], "does not support expert parallelism"),
+        (["--fsdp-all-gather", "mxfp8"], "requires --fsdp > 1"),
+        (["--fsdp-reduce-scatter", "fp32"], "requires --fsdp > 1"),
+        (["--fsdp", "2", "--fsdp-reduce-scatter", "bf16"], "invalid choice"),
+        (["--fsdp", "2", "--fsdp-reduce-scatter", "mxfp8"], "invalid choice"),
+        (["--ep", "3"], "ep=3 must divide num_gpus=2"),
         (["--cp", "3"], "cp=3 must divide num_gpus=2"),
         (["--fsdp", "3"], "fsdp=3 must divide num_gpus=2"),
     ],
@@ -121,7 +138,9 @@ def test_layout_rejected_before_process_group(
     message: str,
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setattr(sys, "argv", ["bench", "--device", "cpu", *args])
+    monkeypatch.setattr(
+        sys, "argv", ["bench", "--model", "gpt-oss-20b", "--device", "cpu", *args]
+    )
     monkeypatch.setattr(bench.dist, "init_process_group", lambda *a: pytest.fail())
     with pytest.raises(SystemExit):
         bench.main()

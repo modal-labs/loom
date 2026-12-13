@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
-from loom._testing import run_cpu_workers
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -18,11 +18,10 @@ from loom.engine import (
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
-from loom.models import build_model
 from loom.train import temporary_update
 
 
-class TinyLM(nn.Module):
+class TokenClassifier(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.embedding = nn.Embedding(17, 5)
@@ -46,7 +45,7 @@ def test_packed_microbatch_expands_document_slots_including_physical_padding() -
 
 def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None:
     torch.manual_seed(456)
-    model = build_model("tiny-dense", lora_rank=2, num_adapters=3)
+    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=3)
     reference = deepcopy(model)
     optim = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.2)
     ref_optim = torch.optim.AdamW(reference.parameters(), lr=0.01, weight_decay=0.2)
@@ -123,7 +122,7 @@ def assert_update_agrees(model: torch.nn.Module, reference: torch.nn.Module) -> 
 @pytest.mark.parametrize("chunk", [0, 3])
 def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     torch.manual_seed(1)
-    model = TinyLM()
+    model = TokenClassifier()
     reference = deepcopy(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
@@ -159,7 +158,7 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
 
 
 def test_zero_targets_rejected_before_optimizer_step() -> None:
-    model = TinyLM()
+    model = TokenClassifier()
     optimizer = torch.optim.AdamW(model.parameters())
     with pytest.raises(ValueError, match="at least one selected"):
         train_step(model, optimizer, batches_for_rank(1))
@@ -172,7 +171,7 @@ def _distributed_adapter_update(rank: int, store: str) -> None:
     )
     try:
         torch.manual_seed(819)
-        model = build_model("tiny-dense", lora_rank=2, num_adapters=4)
+        model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=4)
         reference = deepcopy(model)
         runner = DistributedDataParallel(
             model, find_unused_parameters=model.ddp_find_unused_parameters
@@ -209,7 +208,7 @@ def _run_distributed_update(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
         torch.manual_seed(3)
-        model = TinyLM()
+        model = TokenClassifier()
         reference = deepcopy(model)
         ddp = DistributedDataParallel(model)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)

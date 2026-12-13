@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.models import build_model
 
 
@@ -12,7 +13,7 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     transformers = pytest.importorskip("transformers")
-    from loom.models.gpt_oss import checkpoint, gpt_oss_config
+    from loom.models.gpt_oss import checkpoint
 
     formats = []
 
@@ -22,7 +23,7 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
         formats.append(expert_weights)
         with torch.device(device):
             return transformers.AutoModelForCausalLM.from_config(
-                gpt_oss_config("gpt-oss-tiny"), dtype=dtype
+                small_gpt_oss_config(), dtype=dtype
             )
 
     monkeypatch.setattr(checkpoint, "load_pretrained", load_small_model)
@@ -40,7 +41,7 @@ def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_reques
 
 def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     transformers = pytest.importorskip("transformers")
-    loom = build_model("gpt-oss-tiny", dtype=torch.bfloat16)
+    loom = build_test_gpt_oss(dtype=torch.bfloat16)
     stock = transformers.AutoModelForCausalLM.from_config(
         loom.backbone.config, dtype=torch.bfloat16, attn_implementation="eager"
     )

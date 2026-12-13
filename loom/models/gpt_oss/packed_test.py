@@ -8,28 +8,13 @@ import pytest
 import torch
 
 from loom import BlockScaledTensor, DType
+from loom._testing import small_gpt_oss_config
 from loom.kernels.mxfp4_reference import decode_weight
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
-
-
-def tiny_config() -> GptOssConfig:
-    transformers = pytest.importorskip("transformers")
-    return transformers.GptOssConfig(
-        hidden_size=32,
-        intermediate_size=32,
-        head_dim=16,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        num_hidden_layers=2,
-        num_local_experts=4,
-        num_experts_per_tok=2,
-        vocab_size=64,
-        use_cache=False,
-    )
 
 
 def make_packed(config: GptOssConfig) -> PackedExperts:
@@ -64,9 +49,10 @@ def test_nibble_order_and_power_of_two_scales(device: str) -> None:
 
 
 def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
-    config = tiny_config()
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 
+    config = small_gpt_oss_config()
+    config.hidden_size = config.intermediate_size = 32
     torch.manual_seed(13)
     packed = make_packed(config)
     dense = GptOssExperts(config).to(torch.bfloat16).requires_grad_(False)
@@ -78,8 +64,8 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
         getattr(dense, key + "_bias").copy_(getattr(packed, key + "_bias"))
     # Expert 2 receives zero assignments. Expert 0 occurs in every token.
     indices = torch.tensor([[0, 1], [3, 0], [1, 0], [0, 1], [0, 3]])
-    weights = torch.softmax(torch.randn(5, 4, dtype=torch.bfloat16), dim=1)
-    hidden = torch.randn(1, 5, 32, dtype=torch.bfloat16)
+    weights = torch.softmax(torch.randn(indices.shape, dtype=torch.bfloat16), dim=1)
+    hidden = torch.randn(5, 32, dtype=torch.bfloat16)
     projection = torch.randn_like(hidden)
     results = []
     for provider in [dense, packed]:
@@ -110,7 +96,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     pytest.importorskip("accelerate")
     transformers = pytest.importorskip("transformers")
     safe = pytest.importorskip("safetensors.torch")
-    config = tiny_config()
+    config = small_gpt_oss_config()
     model = transformers.AutoModelForCausalLM.from_config(
         config, dtype=torch.bfloat16, attn_implementation="eager"
     )

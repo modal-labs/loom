@@ -75,6 +75,7 @@ def tokenized_conversations(
             tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
+                return_dict=False,
                 add_generation_prompt=False,
                 strftime_now=TEMPLATE_DATE.strftime,
             ),

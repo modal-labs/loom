@@ -7,6 +7,8 @@ from copy import deepcopy
 import pytest
 import torch
 
+from loom._testing import small_gpt_oss_config
+
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize(("rank", "tiles"), [(8, False), (5, True)])
@@ -15,13 +17,13 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
     from loom.models.gpt_oss.experts import attach_expert_lora
 
     from .expert_lora_test import reference_forward
-    from .packed_test import make_packed, tiny_config
+    from .packed_test import make_packed
 
     if not tiles and not hasattr(torch.nn.functional, "grouped_mm"):
         pytest.skip("the native grouped GEMM path requires Torch grouped_mm")
     packed_forward = tile_fused_forward if tiles else fused_forward
     torch.manual_seed(842)
-    config = tiny_config()
+    config = small_gpt_oss_config()
     config.hidden_size, config.intermediate_size = 128, 96
     bank = make_packed(config).to("cuda")
     attach_expert_lora(bank, rank)
@@ -35,14 +37,11 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
     indices = torch.tensor(
         [[0, 1] if i % 5 == 0 else [3, 0] for i in range(rows)], device="cuda"
     )
-    selected = torch.randn(rows, 2, device="cuda").softmax(-1).to(torch.bfloat16)
-    gates = selected.new_zeros(rows, 4).scatter_(1, indices, selected)
-    states = torch.randn(1, rows, 128, device="cuda", dtype=torch.bfloat16) * 0.35
+    gates = torch.randn(rows, 2, device="cuda").softmax(-1).to(torch.bfloat16)
+    states = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16) * 0.35
     # Strided signed cotangent, including masked contributions.
-    upstream = torch.randn(128, rows, device="cuda", dtype=torch.bfloat16).T.unsqueeze(
-        0
-    )
-    upstream[:, ::11, :] = 0
+    upstream = torch.randn(128, rows, device="cuda", dtype=torch.bfloat16).T
+    upstream[::11, :] = 0
     runs = []
     for model, forward in ((reference, reference_forward), (bank, packed_forward)):
         x = states.detach().clone().requires_grad_()
@@ -78,7 +77,6 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
             for name, p in model.named_parameters()
             if not p.requires_grad
         )
-        assert (w.grad.masked_select(gates == 0) == 0).all()
         runs.append(values)
     expected, actual = runs
     for name in expected:
