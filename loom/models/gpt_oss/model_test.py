@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -51,6 +53,53 @@ def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
     assert (expert, attention) == (437_944_320, 31_850_496)
     assert sum(p.numel() for p in trainables.values()) == 469_794_816
     assert all(p.dtype == torch.float32 for p in trainables.values())
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
+    from loom.checkpoint import save_adapter
+    from loom.engine import Microbatch
+    from loom.train import TrainingConfig, prepare_training
+
+    adapters = [LoRAConfig(4, train_mlp=False, train_unembed=False), LoRAConfig(8)]
+    torch.manual_seed(17)
+    exact = build_test_gpt_oss(
+        device="cuda", dtype=torch.bfloat16, lora_adapters=adapters
+    )
+    torch.manual_seed(17)
+    pooled = build_test_gpt_oss(
+        device="cuda", dtype=torch.bfloat16, max_lora_rank=16, num_adapters=2
+    )
+    exact.base_model_name_or_path = pooled.base_model_name_or_path = "fixtures/seed17"
+    for param in exact.parameters():
+        if param.requires_grad:
+            torch.nn.init.normal_(param, std=0.02)
+    config = TrainingConfig(
+        attention="eager", experts="cute", head_backend="combined", head_chunk_size=32
+    )
+    ids = torch.randint(exact.vocab_size, (2, 49), device="cuda")
+    mixed = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device="cuda"))
+    with (
+        prepare_training(exact, config, lr=0.001) as ref,
+        prepare_training(pooled, config, lr=0.001) as training,
+    ):
+        # Reuse a trained slot for a narrower, attention-only adapter.
+        training.add_adapter(LoRAConfig(8), adapter_slot=0, seed=42)
+        training.step([Microbatch(ids[:1])])
+        training.remove_adapter(adapter_slot=0)
+        for slot in range(2):
+            save_adapter(exact, tmp_path / str(slot), adapter_slot=slot)
+            training.load_adapter(tmp_path / str(slot), adapter_slot=slot)
+        expected, actual = ref.step([mixed]), training.step([mixed])
+        assert actual.loss == pytest.approx(expected.loss)
+        assert actual.grad_norm == pytest.approx(expected.grad_norm)
+        for name, param in exact.named_parameters():
+            other = pooled.get_parameter(name)
+            if not param.numel():
+                assert other.grad is None and other not in training.optimizer.state
+            elif param.requires_grad:
+                active = tuple(slice(size) for size in param.shape)
+                torch.testing.assert_close(other[active], param)
 
 
 def test_lora_base_keys_and_gradients_match_merged_reference() -> None:

@@ -60,6 +60,7 @@ class _ModelOptions(TypedDict, total=False, closed=True):
     device: str | torch.device
     dtype: torch.dtype | DType
     lora_rank: int
+    max_lora_rank: int | None
     num_adapters: int
     lora_adapters: Sequence[LoRAConfig | dict] | None
     weights: str
@@ -82,6 +83,7 @@ def build_model(
     device: str | torch.device = "cuda",
     dtype: torch.dtype | DType = torch.bfloat16,
     lora_rank: int = 0,
+    max_lora_rank: int | None = None,
     num_adapters: int = 1,
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
@@ -93,6 +95,7 @@ def build_model(
 
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
+    Set max_lora_rank to reserve num_adapters empty, reusable indices instead.
 
     A factory returns a PyTorch module with a positive int vocab_size and forward(ids)
     producing [batch, sequence, vocab] logits. It must implement flop_count(batch)
@@ -104,6 +107,14 @@ def build_model(
     if parallelism is not None:
         parallelism.validate_runtime()
     configs = ()
+    if max_lora_rank is not None:
+        if type(max_lora_rank) is not int or max_lora_rank < 1:
+            raise ValueError("max_lora_rank must be a positive integer")
+        if lora_rank or lora_adapters is not None:
+            raise ValueError(
+                "max_lora_rank is exclusive with lora_rank and lora_adapters"
+            )
+        lora_rank = max_lora_rank
     if lora_adapters is not None:
         if not lora_adapters or lora_rank or num_adapters != 1:
             raise ValueError(
@@ -165,14 +176,25 @@ def build_model(
             raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
         attach = getattr(model, "attach_adapters", None)
+        if max_lora_rank is not None and not isinstance(model, Model):
+            raise ValueError("Dynamic adapters require a loom.models.Model")
         if attach is not None:
             attach(configs or (LoRAConfig(lora_rank),) * num_adapters)
-        elif configs:
+        elif configs or max_lora_rank is not None:
             from ..layers.linear import attach_configured_lora
 
-            attach_configured_lora(model, configs)
+            attach_configured_lora(
+                model, configs or (LoRAConfig(lora_rank),) * num_adapters
+            )
         else:
             attach_lora(model, lora_rank, num_adapters=num_adapters)
+        if max_lora_rank is not None:
+            from ..adapters import set_adapter_layout
+
+            assert isinstance(model, Model)
+            model.max_lora_rank = max_lora_rank
+            model.ddp_find_unused_parameters = True
+            set_adapter_layout(model, (None,) * num_adapters)
     if numerics is not None:
         from ..parameter_policy import configure_parameter_numerics
 

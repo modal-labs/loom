@@ -11,7 +11,7 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.layers.lora_config import LoRAConfig
 from loom.parallelism import Parallelism
-from loom.train import training_optimizer
+from loom.train import prepare_training, training_optimizer
 from loom.training_state import TrainingState
 
 
@@ -63,6 +63,43 @@ def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
     torch.testing.assert_close(
         original.model.state_dict(), restored.model.state_dict(), rtol=0, atol=0
     )
+
+
+def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
+    torch.manual_seed(91)
+    source = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
+    target = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
+    config = LoRAConfig(2, train_unembed=False)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    batch = [Microbatch(ids, adapter_slots=torch.tensor([1]))]
+    with (
+        prepare_training(source, lr=0.01) as original,
+        prepare_training(target, lr=0.01) as resumed,
+    ):
+        original.add_adapter(config, adapter_slot=1, seed=42)
+        original.step(batch)
+        saved = TrainingState(original.model, original.optimizer, step=1)
+        dcp.save({"train": saved}, checkpoint_id=tmp_path)
+
+        # Restore over a different live adapter, including its Adam moments.
+        resumed.add_adapter(LoRAConfig(4), adapter_slot=0, seed=11)
+        resumed.step([Microbatch(ids, adapter_slots=torch.tensor([0]))])
+        restored = TrainingState(resumed.model, resumed.optimizer)
+        dcp.load({"train": restored}, checkpoint_id=tmp_path)
+        assert target.lora_adapters == (None, config)
+        assert restored.step == 1
+        torch.testing.assert_close(
+            resumed.optimizer.state_dict(),
+            original.optimizer.state_dict(),
+            rtol=0,
+            atol=0,
+        )
+
+        original.step(batch)
+        resumed.step(batch)
+        torch.testing.assert_close(
+            target.state_dict(), source.state_dict(), rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize("active", [(), (0, 0, 2)])

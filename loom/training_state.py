@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,8 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.optim import Adam, AdamW
 
 from .block_scaled_tensor import _checkpoint_parts
+from .layers.lora_config import LoRAConfig
+from .models.base import Model
 from .optimizer.adam import MasterAdamW, adam_state
 from .parallelism import expert_shards
 
@@ -51,15 +54,17 @@ class TrainingState:
                 "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
                 f"only, got {type(self.optimizer).__qualname__}"
             )
-        model = (
-            self.model.module
-            if isinstance(self.model, nn.parallel.DistributedDataParallel)
-            else self.model
-        )
+        model = self._unwrapped
         if self.rounding_rng is None:
             self.rounding_rng = getattr(model, "rounding_rng", None)
         if self.fsdp_rounding_rng is None:
             self.fsdp_rounding_rng = getattr(model, "fsdp_rounding_rng", None)
+
+    @property
+    def _unwrapped(self) -> nn.Module:
+        if isinstance(self.model, nn.parallel.DistributedDataParallel):
+            return self.model.module
+        return self.model
 
     def _rounding_generators(self) -> Iterator[tuple[str, SeedGenerator]]:
         if self.rounding_rng is not None:
@@ -192,6 +197,13 @@ class TrainingState:
             model_state, optimizer_state, loading=False
         )
         state = {"model": model_state, "optimizer": optimizer_state, "step": self.step}
+        model = self._unwrapped
+        if isinstance(model, Model) and model.max_lora_rank is not None:
+            # One DCP leaf keeps the schema independent of which slots are vacant.
+            state["adapter_layout"] = json.dumps(
+                {"max_lora_rank": model.max_lora_rank, "configs": model.lora_adapters},
+                default=asdict,
+            )
         for name, generator in self._rounding_generators():
             # Expert computation and gradient reduction consume draws independently.
             # Keep each stream's cursor under a distinct DCP key on each rank.
@@ -201,6 +213,23 @@ class TrainingState:
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
+        model = self._unwrapped
+        if isinstance(model, Model) and model.max_lora_rank is not None:
+            from .adapters import set_adapter_layout
+
+            if "adapter_layout" not in state_dict:
+                raise ValueError("checkpoint is missing the dynamic adapter layout")
+            layout = json.loads(state_dict["adapter_layout"])
+            if layout["max_lora_rank"] != model.max_lora_rank:
+                raise ValueError("checkpoint adapter capacity differs from model")
+            configs = tuple(
+                LoRAConfig(**c) if c is not None else None for c in layout["configs"]
+            )
+            # Check count and all logical ranks before changing any layer.
+            set_adapter_layout(model, configs)
+        elif "adapter_layout" in state_dict:
+            raise ValueError("checkpoint requires a dynamic adapter model")
+
         model_state, saved = self._expert_views(
             state_dict["model"], state_dict["optimizer"], loading=True
         )

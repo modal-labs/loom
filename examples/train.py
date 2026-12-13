@@ -145,7 +145,9 @@ def _run_steps(
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
-                        lora=asdict(model.lora_adapters[0]),
+                        lora=asdict(adapter)
+                        if (adapter := model.lora_adapters[0])
+                        else None,
                         parallelism=layout.report(),
                         fsdp_all_gather=args.fsdp_all_gather,
                         fsdp_reduce_scatter=args.fsdp_reduce_scatter,

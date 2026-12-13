@@ -33,7 +33,10 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     """Parameters whose gradients use Loom's active-mask reducer instead of FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
     # even if different adapters or individual experts were active on each rank.
-    multi = getattr(model, "num_adapters", 1) > 1
+    multi = (
+        getattr(model, "num_adapters", 1) > 1
+        or getattr(model, "max_lora_rank", None) is not None
+    )
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }

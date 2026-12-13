@@ -1,0 +1,133 @@
+"""In-place LoRA lifecycle between optimizer steps."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from math import sqrt
+
+import torch
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel
+
+from .layers.expert_lora import ExpertLoRA
+from .layers.linear import LoRALinear, _LinearFactors
+from .layers.lora_config import LoRAConfig
+from .models.base import Model
+
+
+def _layers(model: Model) -> Iterator[tuple[str, LoRALinear | ExpertLoRA]]:
+    for layer in model.modules():
+        if isinstance(layer, LoRALinear):
+            if layer.lora_target is None:
+                raise ValueError("Dynamic LoRA projections must declare their target")
+            yield layer.lora_target, layer
+        expert = getattr(layer, "expert_lora", None)
+        if isinstance(expert, ExpertLoRA):
+            yield "train_mlp", expert
+
+
+def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> None:
+    """Restore logical ranks without touching parameters or optimizer state."""
+    if model.max_lora_rank is None or len(configs) != model.num_adapters:
+        raise ValueError("Adapter layout does not match the reserved capacity")
+    if any(c is not None and c.rank > model.max_lora_rank for c in configs):
+        raise ValueError("Adapter rank exceeds max_lora_rank")
+    for target, layer in _layers(model):
+        for slot, config in enumerate(configs):
+            layer.adapter_for_slot(slot).rank = (
+                config.rank if config is not None and getattr(config, target) else 0
+            )
+    model.lora_adapters = configs
+
+
+def _parameters(factors: _LinearFactors | ExpertLoRA) -> Iterator[torch.Tensor]:
+    # Slot zero owns the other slots as children. Never recurse into those.
+    if isinstance(factors, ExpertLoRA):
+        yield from factors.parameters(recurse=False)
+    else:
+        yield factors.lora_A.weight
+        yield factors.lora_B.weight
+
+
+class AdapterSlot:
+    """A view of one preallocated index across all model projections."""
+
+    def __init__(self, model: nn.Module, slot: int) -> None:
+        if isinstance(model, DistributedDataParallel):
+            model = model.module
+        if not isinstance(model, Model) or model.max_lora_rank is None:
+            raise ValueError(
+                "Reserve dynamic adapters with max_lora_rank when building the model"
+            )
+        if type(slot) is not int or not 0 <= slot < model.num_adapters:
+            raise ValueError(f"adapter_slot must be in [0, {model.num_adapters})")
+        self.model = model
+        self.slot = slot
+        self.capacity = model.max_lora_rank
+        self.factors = [
+            (target, layer.adapter_for_slot(slot)) for target, layer in _layers(model)
+        ]
+
+    @property
+    def config(self) -> LoRAConfig | None:
+        return self.model.lora_adapters[self.slot]
+
+    def validate(self, config: LoRAConfig) -> None:
+        if not isinstance(config, LoRAConfig) or config.rank > self.capacity:
+            raise ValueError(
+                f"Expected a LoRAConfig with rank <= max_lora_rank ({self.capacity})"
+            )
+
+    @torch.no_grad()
+    def reset(
+        self, config: LoRAConfig | None, optimizer: torch.optim.Optimizer | None
+    ) -> None:
+        """Forget this index's weights and training history, preserving all leaf identities."""
+        for target, factors in self.factors:
+            for param in _parameters(factors):
+                param.grad = None
+                if optimizer is not None:
+                    optimizer.state.pop(param, None)
+                param.zero_()
+            factors.rank = (
+                config.rank if config is not None and getattr(config, target) else 0
+            )
+        configs = list(self.model.lora_adapters)
+        configs[self.slot] = config
+        self.model.lora_adapters = tuple(configs)
+
+    @torch.no_grad()
+    def initialize(
+        self, config: LoRAConfig, optimizer: torch.optim.Optimizer, *, seed: int
+    ) -> None:
+        self.validate(config)
+        if self.config is not None:
+            raise ValueError(f"Adapter slot {self.slot} is occupied")
+        device = next(self.model.parameters()).device
+        generator = torch.Generator(device=device).manual_seed(seed)
+        self.reset(config, optimizer)
+        ep = getattr(self.model, "expert_parallel", None)
+
+        def initialize_a(weight: torch.Tensor) -> None:
+            bound = 1 / sqrt(weight.size(-1))
+            weight.uniform_(-bound, bound, generator=generator)
+
+        for _, factors in self.factors:
+            rank = factors.rank
+            if not rank:
+                continue
+            if isinstance(factors, ExpertLoRA):
+                initialize_a(factors.gate_A[:rank])
+                initialize_a(factors.up_A[:rank])
+                down = factors.down_A[:, :rank]
+                if ep is None:
+                    initialize_a(down)
+                else:
+                    # Draw in global expert order so initialization is invariant to EP.
+                    full = down.new_empty(
+                        (ep.group.size() * len(down), *down.shape[1:])
+                    )
+                    initialize_a(full)
+                    down.copy_(full.chunk(ep.group.size())[ep.group.rank()])
+            else:
+                initialize_a(factors.lora_A.weight[:rank])

@@ -41,7 +41,7 @@ class ExpertLoRA(nn.Module):
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
         rank = ranks[0]
-        self.rank = self.lora_alpha = rank
+        self.rank = rank
         self.compute_dtypes: dict[str, torch.dtype] = {}
 
         def factor(*shape: int, zero: bool = False) -> nn.Parameter:
@@ -63,6 +63,21 @@ class ExpertLoRA(nn.Module):
         self.extra_adapters = nn.ModuleList(
             ExpertLoRA(hidden, intermediate, experts, r, device) for r in ranks[1:]
         )
+
+    @property
+    def lora_alpha(self) -> int:
+        return self.rank
+
+    def _factor(self, name: str) -> Tensor:
+        """Narrow the rank axis while leaving the registered parameter at capacity."""
+        weight: Tensor = getattr(self, name)
+        axis = -2 if name.endswith("_A") else -1
+        if self.rank == weight.size(axis):
+            return weight
+        # An empty slice in a mixed bank must not create a zero Adam gradient.
+        if self.rank == 0:
+            weight = weight.detach()
+        return weight.narrow(axis, 0, self.rank)
 
     def adapter_for_slot(self, slot: int) -> ExpertLoRA:
         if not 0 <= slot < self.num_adapters:
@@ -95,12 +110,12 @@ class ExpertLoRA(nn.Module):
             return None, None
         names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
         if len(banks) == 1:
-            return tuple(getattr(banks[0], name) for name in names), None
+            return tuple(banks[0]._factor(name) for name in names), None
 
         def stacked(name: str) -> Tensor:
             factors = []
             for bank in banks:
-                tensor = getattr(bank, name)
+                tensor = bank._factor(name)
                 if bank.rank < rank:
                     pad = (
                         (0, 0, 0, rank - bank.rank)
@@ -132,11 +147,12 @@ class ExpertLoRA(nn.Module):
     def _shared_gate_up(self, states: Tensor) -> Tensor:
         ga = self.compute_dtypes.get("gate_A", states.dtype)
         ua = self.compute_dtypes.get("up_A", states.dtype)
+        gate_a, up_a = self._factor("gate_A"), self._factor("up_A")
         if ga == ua:
-            outer = torch.cat((self.gate_A, self.up_A)).to(ga)
+            outer = torch.cat((gate_a, up_a)).to(ga)
             return F.linear(states.to(ga), outer)
-        gate = F.linear(states.to(ga), self.gate_A.to(ga))
-        up = F.linear(states.to(ua), self.up_A.to(ua))
+        gate = F.linear(states.to(ga), gate_a.to(ga))
+        up = F.linear(states.to(ua), up_a.to(ua))
         return torch.cat((gate, up), dim=1)
 
     def source_gate_up(self, states: Tensor) -> Tensor:
@@ -237,8 +253,8 @@ class ExpertLoRA(nn.Module):
                     else states.dtype
                 )
                 gate, up = gate.to(dtype), up.to(dtype)
-            gate = grouped_linear(gate, self.gate_B, ends)
-            up = grouped_linear(up, self.up_B, ends)
+            gate = grouped_linear(gate, self._factor("gate_B"), ends)
+            up = grouped_linear(up, self._factor("up_B"), ends)
             if overrides:
                 return gate.to(states.dtype), up.to(states.dtype)
             return gate, up
@@ -301,7 +317,7 @@ class ExpertLoRA(nn.Module):
             up,
             activation,
             dtype,
-            down_a=self.down_A if project else None,
+            down_a=self._factor("down_A") if project else None,
             ends=ends,
         )
         return act, self._down(act, ends, reduced)
@@ -321,8 +337,10 @@ class ExpertLoRA(nn.Module):
             a_dtype = overrides.get("down_A", activated.dtype)
             b_dtype = overrides.get("down_B", activated.dtype)
             if reduced is None:
-                reduced = grouped_linear(activated.to(a_dtype), self.down_A, ends)
+                reduced = grouped_linear(
+                    activated.to(a_dtype), self._factor("down_A"), ends
+                )
             if overrides:
                 reduced = reduced.to(b_dtype)
-            delta = F.linear(reduced, self.down_B.to(b_dtype))
+            delta = F.linear(reduced, self._factor("down_B").to(b_dtype))
             return delta.to(activated.dtype) if overrides else delta

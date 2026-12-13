@@ -26,7 +26,8 @@ class Model(nn.Module, ABC):
     lm_head: nn.Linear | LoRALinear
     base_model_name_or_path: str
     base_model_revision: str
-    lora_adapters: tuple[LoRAConfig, ...] = ()
+    lora_adapters: tuple[LoRAConfig | None, ...] = ()
+    max_lora_rank: int | None = None
     num_adapters = 0
     pad_token_id = 0
     ddp_find_unused_parameters = False
@@ -73,9 +74,15 @@ class Model(nn.Module, ABC):
         if adapter_slots is not None:
             if self.num_adapters < 1:
                 raise ValueError("adapter_slots require a model with LoRA adapters")
-            context = use_adapter_routing(
-                AdapterRouting.from_tokens(adapter_slots, input_ids, self.num_adapters)
+            routing = AdapterRouting.from_tokens(
+                adapter_slots, input_ids, self.num_adapters
             )
+            for slot, _, _ in routing.spans:
+                if self.lora_adapters and self.lora_adapters[slot] is None:
+                    raise ValueError(f"LoRA adapter slot {slot} is unloaded")
+            context = use_adapter_routing(routing)
+        elif self.lora_adapters and self.lora_adapters[0] is None:
+            raise ValueError("LoRA adapter slot 0 is unloaded")
         with context:
             hidden = self.forward_hidden(
                 input_ids, packed=packed, context_parallel=context_parallel

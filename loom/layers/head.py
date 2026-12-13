@@ -48,7 +48,7 @@ class CombinedHead:
         from ..kernels.head import CombinedLogprobs
 
         factors = self.head.adapter_for_slot(slot)
-        a, b = factors.lora_A.weight, factors.lora_B.weight
+        a, b = factors.active_weights()
         if slot != self.slot:
             # This cache belongs to one invocation of chunked_target_logprobs.
             # Do not retain a copy on the module across optimizer steps.

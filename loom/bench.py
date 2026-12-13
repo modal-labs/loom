@@ -887,7 +887,9 @@ def _benchmark(
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
         "num_adapters": args.num_adapters,
-        "lora_adapters": [asdict(config) for config in model.lora_adapters]
+        "lora_adapters": [
+            asdict(config) if config else None for config in model.lora_adapters
+        ]
         if isinstance(model, Model) and model.lora_adapters
         else args.lora_adapters,
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],

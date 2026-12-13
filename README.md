@@ -170,6 +170,31 @@ with prepare_training(model, config, lr=1e-4) as training:
     result = training.step([batch])
 ```
 
+### Dynamically loading adapters
+
+Use `training.load_adapter(directory, adapter_slot=0)` to load a saved adapter between steps. Set `max_lora_rank` and `num_adapters` when building the model to reserve space. Each adapter can target any combination of attention, MLP and output head at any positive rank up to the limit. Multiples of 8 avoid alignment padding in the grouped BF16 kernels.
+
+This example uses the imports, batches and training config above. It saves a new adapter, then loads it alongside a second adapter.
+
+```python
+model = build_model(
+    "gpt-oss-20b", weights="pretrained", expert_weights="mxfp4",
+    num_adapters=2, max_lora_rank=32,
+)
+with prepare_training(model, config, lr=1e-4) as training:
+    training.add_adapter(LoRAConfig(rank=16), adapter_slot=0, seed=42)
+    training.step([Microbatch(ids)])  # Defaults to index 0.
+    training.save_adapter("adapter-16", adapter_slot=0)
+    training.remove_adapter(adapter_slot=0)
+    training.add_adapter(LoRAConfig(rank=8, train_mlp=False), adapter_slot=0, seed=27)
+    training.load_adapter("adapter-16", adapter_slot=1)
+    training.step([batch])  # Uses both adapters.
+```
+
+Call these methods between steps on every rank with the same arguments. `model.lora_adapters` lists the current configs, with `None` for vacant indices. Routing to a vacant index raises an error. Loading infers rank and targets from the snapshot and can replace a live adapter. Both removal and replacement clear that index's gradients and AdamW history. To resume with optimizer state, restore a `TrainingState` checkpoint with the same capacity.
+
+The bank reserves FP32 weights for every target at maximum rank. AdamW allocates moments at that capacity when a parameter first receives a gradient. With FSDP, dynamic adapters stay outside the sharded parameter groups and use the multi-adapter gradient reducer. EP still partitions expert-specific factors. Snapshot files contain only active targets at their logical rank. Use `lora_adapters` for exact-size allocation when the configuration is fixed.
+
 For a custom objective, call the model with `head_chunk_size` and explicit `target_ids` of shape `[B, S]` or `[B, S, K]`. The [chunked head](loom/layers/head.py) returns differentiable scores in the same shape. Use `combined` for a BF16 LoRA head with FP32 logits. The specialized `fused` backend requires a frozen head and a single target per row.
 
 ### Routed experts

@@ -195,7 +195,7 @@ def policy_tflops(
 ) -> float:
     """Miles supplies global unpadded lengths and expects per-GPU policy TFLOPs."""
     adapters = model.lora_adapters
-    if len(adapters) > 1:
+    if len(adapters) > 1 or adapters == (None,):
         raise ValueError("Miles FLOP accounting requires a single adapter per job")
     batch = FlopBatch(
         lengths=tuple(seq_lens),

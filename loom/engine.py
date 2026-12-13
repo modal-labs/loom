@@ -697,6 +697,25 @@ def _order_step_documents(
     return microbatches, None
 
 
+def _invalid_adapter_slots(
+    batches: Sequence[Microbatch], adapters: Sequence[object]
+) -> bool | Tensor:
+    """Check known document endpoints on the host and ambiguous gaps on device."""
+    invalid: bool | Tensor = False
+    for batch in batches:
+        for first, last in batch._slot_bounds or ((0, 0),):
+            if first >= len(adapters) or last >= len(adapters):
+                return True
+            if adapters[first] is None or adapters[last] is None:
+                return True
+            # Sorted token IDs can skip a vacant slot inside a document.
+            for slot in range(first + 1, last):
+                if adapters[slot] is None:
+                    assert batch.adapter_slots is not None
+                    invalid = batch.adapter_slots.eq(slot).any() | invalid
+    return invalid
+
+
 def train_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -756,10 +775,24 @@ def train_step(
         else batch["target_ids"].numel()
         for batch in batches
     )
-    if group is not None:
-        count = torch.as_tensor(count, dtype=torch.int64, device=device)
-        dist.all_reduce(count, group=group)
-    target_tokens = int(count)
+    if group is not None and getattr(module, "max_lora_rank", None) is not None:
+        # Reject a missing adapter on every rank before any model collectives.
+        # Use the existing token-count reduction and its single host read.
+        invalid = _invalid_adapter_slots(microbatches, getattr(module, "lora_adapters"))
+        totals = torch.empty(2, dtype=torch.int64, device=device)
+        totals[0] = count
+        totals[1] = invalid
+        dist.all_reduce(totals, group=group)
+        target_tokens, invalid_count = totals.tolist()
+        if invalid_count:
+            raise ValueError(
+                "A microbatch references an invalid or unloaded LoRA adapter slot"
+            )
+    else:
+        if group is not None:
+            count = torch.as_tensor(count, dtype=torch.int64, device=device)
+            dist.all_reduce(count, group=group)
+        target_tokens = int(count)
     if target_tokens == 0:
         raise ValueError(
             "an optimizer step needs at least one selected next-token target"

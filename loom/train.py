@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 from .engine import (
     Microbatch,
     StepResult,
+    _invalid_adapter_slots,
     balances_causal_shards,
     context_shard_widths,
     train_step,
@@ -169,6 +171,53 @@ class PreparedTraining:
     ep_backend: str | None
     policies: dict[str, ParameterNumerics] | None
     numerics_unavailable: str | None
+
+    def add_adapter(
+        self, config: LoRAConfig, *, adapter_slot: int = 0, seed: int = 0
+    ) -> None:
+        """Initialize a vacant index on every rank between steps."""
+        from .adapters import AdapterSlot
+
+        AdapterSlot(self.model, adapter_slot).initialize(
+            config, self.optimizer, seed=seed
+        )
+
+    def remove_adapter(self, *, adapter_slot: int = 0) -> None:
+        """Clear one adapter and its optimizer state, retaining the reserved capacity."""
+        from .adapters import AdapterSlot
+
+        slot = AdapterSlot(self.model, adapter_slot)
+        if slot.config is None:
+            raise ValueError(f"Adapter slot {adapter_slot} is already unloaded")
+        slot.reset(None, self.optimizer)
+
+    def load_adapter(self, directory: str | Path, *, adapter_slot: int = 0) -> None:
+        """Load a weight snapshot into one index and start with fresh AdamW state."""
+        from .checkpoint import load_adapter
+
+        load_adapter(
+            self.model, directory, adapter_slot=adapter_slot, optimizer=self.optimizer
+        )
+
+    def save_adapter(self, directory: str | Path, *, adapter_slot: int = 0) -> None:
+        """Export one adapter on rank zero. All training ranks call together."""
+        from .checkpoint import save_adapter
+
+        if not dist.is_initialized():
+            save_adapter(self.model, directory, adapter_slot=adapter_slot)
+            return
+        # EP owners gather expert factors. Replicas already hold identical weights.
+        success = torch.zeros(
+            (), dtype=torch.int32, device=next(self.model.parameters()).device
+        )
+        try:
+            if dist.get_rank() == 0 or getattr(self.model, "expert_parallel", None):
+                save_adapter(self.model, directory, adapter_slot=adapter_slot)
+            success.fill_(1)
+        finally:
+            dist.broadcast(success, src=0)
+        if not success.item():
+            raise RuntimeError("Rank zero failed to export the adapter")
 
     def step(self, microbatches: Sequence[Microbatch]) -> StepResult:
         return train_step(
@@ -369,15 +418,17 @@ def batch_flop_count(
 ) -> FlopCount:
     """Resolve document routing once, before calling the model's pure estimator."""
     flop_count = require_flop_count(model)
-    adapters: tuple[LoRAConfig, ...] = getattr(model, "lora_adapters", ())
+    adapters: tuple[LoRAConfig | None, ...] = getattr(model, "lora_adapters", ())
     slots = adapter_slots if adapter_slots is not None else (0,) * len(lengths)
     groups: dict[LoRAConfig | None, list[int]] = {}
     for length, slot in zip(lengths, slots, strict=True):
-        if length == 0:  # An entirely padded document contributes no useful work.
-            continue
         if not 0 <= slot < max(1, len(adapters)):
             raise ValueError("Invalid adapter slot for FLOP accounting")
         config = adapters[slot] if adapters else None
+        if adapters and config is None:
+            raise ValueError(f"LoRA adapter slot {slot} is unloaded")
+        if length == 0:  # An entirely padded document contributes no useful work.
+            continue
         groups.setdefault(config, []).append(length)
 
     count = FlopCount()
@@ -402,6 +453,8 @@ def step_utilization(
     useful, physical, slots = [], [], []
     real_work = padded_work = 0
     unavailable = False
+    configs = getattr(model, "lora_adapters", ())
+    invalid = _invalid_adapter_slots(batches, configs) if configs else False
     if rank % layout.cp == 0:
         # CP peers share documents. EP places their experts on the same mesh.
         zigzag = balances_causal_shards(model) and layout.cp > 1
@@ -423,16 +476,16 @@ def step_utilization(
                 # Splitting a document at an adapter boundary would drop
                 # attention pairs across that boundary.
                 if first != last:
-                    configs = getattr(model, "lora_adapters", ())
-                    unavailable |= len(set(configs[first : last + 1])) != 1
-        if not unavailable:
+                    unavailable |= len(set(configs[first : last + 1]) - {None}) != 1
+        if not unavailable and invalid is not True:
             real_work = batch_flop_count(model, useful, adapter_slots=slots).total
             padded_work = batch_flop_count(model, physical, adapter_slots=slots).total
-    # Sum one availability flag with the totals to avoid reporting partial MFU.
-    work = [sum(useful), real_work, sum(physical), padded_work, int(unavailable)]
+    # Coordinate invalid routes as well as unavailable estimates across ranks.
+    work = [sum(useful), real_work, sum(physical), padded_work, int(unavailable), 0]
     peak_bytes = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
     if dist.is_initialized():
         counts = torch.tensor(work, device=device, dtype=torch.int64)
+        counts[-1] = invalid
         maxima = torch.tensor(
             [elapsed_ms, peak_bytes], device=device, dtype=torch.float64
         )
@@ -440,7 +493,12 @@ def step_utilization(
         dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
         work = counts.tolist()
         elapsed_ms, peak_bytes = maxima.tolist()
-    tokens, unpadded, padded_tokens, padded, missing = work
+        invalid = work[-1]
+    if invalid:
+        raise ValueError(
+            "FLOP accounting references an invalid or unloaded LoRA adapter slot"
+        )
+    tokens, unpadded, padded_tokens, padded, missing, _ = work
     capacity = (
         peak_tflops * elapsed_ms * 1e9
         if peak_tflops and elapsed_ms > 0 and not missing

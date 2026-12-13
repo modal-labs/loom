@@ -226,7 +226,10 @@ class GptOss(Model):
         adapter = getattr(bank, "expert_lora", None)
         rank = (
             max(
-                (adapter.adapter_for_slot(i).rank for i in range(adapter.num_adapters)),
+                (
+                    adapter.adapter_for_slot(i).gate_A.size(0)
+                    for i in range(adapter.num_adapters)
+                ),
                 default=0,
             )
             if adapter is not None

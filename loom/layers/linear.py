@@ -174,13 +174,26 @@ class _LinearFactors(nn.Module):
         self.compute_dtypes: dict[str, torch.dtype] = {}
         self.lora_A = nn.Linear(base.in_features, rank, **options)
         self.lora_B = nn.Linear(rank, base.out_features, **options)
-        self.lora_alpha = rank
+        self.rank = rank
         nn.init.zeros_(self.lora_B.weight)
         if not rank:
             self.requires_grad_(False)
 
+    @property
+    def lora_alpha(self) -> int:
+        return self.rank
 
-class LoRALinear(nn.Module):
+    def active_weights(self) -> tuple[Tensor, Tensor]:
+        """Use only the active rank while keeping the original FP32 parameters."""
+        a, b = self.lora_A.weight, self.lora_B.weight
+        if self.rank == self.lora_A.out_features:
+            return a, b
+        if not self.rank:
+            a, b = a.detach(), b.detach()
+        return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
+
+
+class LoRALinear(_LinearFactors):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
     bias: nn.Parameter | None
@@ -196,7 +209,6 @@ class LoRALinear(nn.Module):
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
     ) -> None:
-        super().__init__()
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
         if (
@@ -214,25 +226,21 @@ class LoRALinear(nn.Module):
             raise ValueError(
                 "LoRA requires a plain nn.Linear or Loom Linear without custom forward or hooks"
             )
-        self.in_features = base.in_features
-        self.out_features = base.out_features
-        self.weight = base.weight
-        self.register_parameter("bias", base.bias)
-        self.lora_alpha = rank
-        self.projection = projection
-        self.overlap_lora = False
-        self.fuse_lora_add = False
-        self.compute_dtypes = (
-            base.compute_dtypes.copy() if isinstance(base, Linear) else {}
-        )
         ranks = slot_ranks if slot_ranks is not None else (rank,) * num_adapters
         if len(ranks) != num_adapters or min(ranks) < 0 or not any(ranks):
             raise ValueError(
                 "Expected one nonnegative rank per slot and at least one active slot"
             )
-        primary = _LinearFactors(base, ranks[0])
-        self.lora_alpha = ranks[0]
-        self.lora_A, self.lora_B = primary.lora_A, primary.lora_B
+        super().__init__(base, ranks[0])
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.weight = base.weight
+        self.register_parameter("bias", base.bias)
+        self.projection = projection
+        self.overlap_lora = False
+        self.fuse_lora_add = False
+        if isinstance(base, Linear):
+            self.compute_dtypes.update(base.compute_dtypes)
         self.num_adapters = num_adapters
         self.extra_adapters = nn.ModuleList(_LinearFactors(base, r) for r in ranks[1:])
 
@@ -249,16 +257,17 @@ class LoRALinear(nn.Module):
             rank=adapter.rank if adapter else 0,
         )
 
-    def adapter_for_slot(self, slot: int) -> LoRALinear | _LinearFactors:
+    def adapter_for_slot(self, slot: int) -> _LinearFactors:
         if not 0 <= slot < self.num_adapters:
             raise ValueError("dense LoRA slot out of range")
         return (
             self if slot == 0 else cast(_LinearFactors, self.extra_adapters[slot - 1])
         )
 
-    def _update(self, x: Tensor, factors: LoRALinear | _LinearFactors) -> Tensor:
-        if factors.lora_A.out_features == 0:
+    def _update(self, x: Tensor, factors: _LinearFactors) -> Tensor:
+        if not factors.rank:
             return x.new_zeros(()).expand(*x.shape[:-1], self.out_features)
+        a, b = factors.active_weights()
         overrides = factors.compute_dtypes
         adapt_precision = "lora_A" in overrides or "lora_B" in overrides
         # Explicit arithmetic wins over an enclosing AMP scope. Leave the base
@@ -271,13 +280,11 @@ class LoRALinear(nn.Module):
             a_dtype = overrides.get("lora_A", x.dtype)
             b_dtype = overrides.get("lora_B", x.dtype)
             with adapter_range(f"{self.projection}.A"):
-                reduced = project_lora_a(
-                    x.to(a_dtype), factors.lora_A.weight.to(a_dtype)
-                )
+                reduced = project_lora_a(x.to(a_dtype), a.to(a_dtype))
             with adapter_range(f"{self.projection}.B"):
                 if adapt_precision:
                     reduced = reduced.to(b_dtype)
-                update = F.linear(reduced, factors.lora_B.weight.to(b_dtype))
+                update = F.linear(reduced, b.to(b_dtype))
                 if adapt_precision:
                     update = update.to(x.dtype)
         return update
@@ -293,7 +300,7 @@ class LoRALinear(nn.Module):
             factors = (
                 self if routing is None else self.adapter_for_slot(routing.spans[0][0])
             )
-            if not factors.lora_A.out_features:
+            if not factors.rank:
                 return base.to(torch.promote_types(base.dtype, x.dtype))
             return base + self._update(x, factors)
         rows = x.reshape(-1, x.size(-1))
@@ -309,12 +316,12 @@ class LoRALinear(nn.Module):
         if (
             base.dtype == x.dtype
             and not torch.is_autocast_enabled(x.device.type)
-            and any(not f.lora_A.out_features for f in factors)
+            and any(not f.rank for f in factors)
         ):
             base_chunks = base.reshape(-1, self.out_features).split(widths, dim=0)
             return torch.cat(
                 [
-                    b + self._update(chunk, f) if f.lora_A.out_features else b
+                    b + self._update(chunk, f) if f.rank else b
                     for chunk, b, f in zip(chunks, base_chunks, factors, strict=True)
                 ]
             ).reshape_as(base)
@@ -370,7 +377,7 @@ def _contiguous_projections(
     ]
     # Dedicated per-slot paths preserve heterogeneous operand overrides, omitted
     # projections and module hooks. This experiment targets ordinary frozen BF16 projections.
-    if any(not f.lora_A.out_features for group in factors for f in group):
+    if any(not f.rank for group in factors for f in group):
         return None
     if len(layers) > 1 and (
         torch.is_autocast_enabled(x.device.type)
@@ -416,15 +423,16 @@ def _contiguous_projections(
             with adapter_range("qkv.A"):
                 # Materialize only the narrow factors. Checkpoints and FP32 masters
                 # remain separate, so autograd routes each dA to the original parameter.
-                weight = torch.cat([f.lora_A.weight.to(x.dtype) for f in group])
+                weights = [f.active_weights() for f in group]
+                weight = torch.cat([a.to(x.dtype) for a, _ in weights])
                 reduced = project_lora_a(chunk, weight).split(
-                    [f.lora_A.out_features for f in group], dim=-1
+                    [f.rank for f in group], dim=-1
                 )
-            for i, (layer, low, f) in enumerate(
-                zip(layers, reduced, group, strict=True)
+            for i, (layer, low, (_, b)) in enumerate(
+                zip(layers, reduced, weights, strict=True)
             ):
                 with adapter_range(f"{layer.projection}.B"):
-                    outputs[i].append(F.linear(low, f.lora_B.weight.to(x.dtype)))
+                    outputs[i].append(F.linear(low, b.to(x.dtype)))
         # With fusion the caller reads each span directly. Otherwise pack on
         # the producer stream so the copy can overlap the frozen projection.
         for i, (layer, parts) in enumerate(zip(layers, outputs, strict=True)):
