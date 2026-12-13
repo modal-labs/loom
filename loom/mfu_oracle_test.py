@@ -5,13 +5,24 @@ import torch
 from torch.utils.flop_counter import FlopCounterMode
 
 from loom._testing import build_test_gpt_oss
-from loom.flops import estimate_model_flops
+from loom.flops import FlopBatch
+from loom.layers.lora_config import LoRAConfig
 
 
-@pytest.mark.parametrize("rank", [0, 3])
-def test_useful_flops_match_native_eager_trace(rank: int) -> None:
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        LoRAConfig(3),
+        LoRAConfig(3, train_mlp=False, train_unembed=False),
+        LoRAConfig(3, train_attn=False, train_unembed=False),
+        LoRAConfig(3, train_attn=False, train_mlp=False),
+    ],
+    ids=["full", "all", "attention", "mlp", "head"],
+)
+def test_useful_flops_match_native_eager_trace(config: LoRAConfig | None) -> None:
     torch.manual_seed(17)
-    model = build_test_gpt_oss(lora_rank=rank)
+    model = build_test_gpt_oss(lora_adapters=[config] if config else None)
     # FlopCounterMode counts per-expert mm calls but misses HF's grouped_mm.
     model.model.set_experts_implementation("eager")
     ids = torch.randint(model.vocab_size, (2, 7))
@@ -60,7 +71,10 @@ def test_useful_flops_match_native_eager_trace(rank: int) -> None:
         assert accounted_bmm == counts["Global"][torch.ops.aten.bmm]
         return work
 
-    estimate = estimate_model_flops(model, [7, 7])
-    assert estimate is not None
+    estimate = model.flop_count(FlopBatch(lengths=(7, 7), lora=config))
     assert estimate.forward == useful_work(forward_ops)
     assert estimate.total == useful_work(all_ops)
+    inference = model.flop_count(
+        FlopBatch(lengths=(7, 7), lora=config, forward_only=True)
+    )
+    assert inference.forward == inference.total == estimate.forward

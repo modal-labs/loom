@@ -7,6 +7,7 @@ import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.checkpoint import load_adapter, save_adapter
+from loom.layers.lora_config import LoRAConfig
 
 safetensors = pytest.importorskip("safetensors.torch")
 
@@ -20,16 +21,19 @@ BASE: _Base = {"base_model_name_or_path": "fixtures/seeded-base", "revision": "i
 
 
 @pytest.mark.parametrize(
-    "scope,filename",
+    "config,filename",
     [
-        ("qv", "adapter_model.safetensors"),
-        ("all", "loom_adapter.safetensors"),
+        (
+            LoRAConfig(2, train_mlp=False, train_unembed=False),
+            "adapter_model.safetensors",
+        ),
+        (LoRAConfig(2, train_unembed=False), "loom_adapter.safetensors"),
     ],
 )
 def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
-    tmp_path: Path, scope: str, filename: str
+    tmp_path: Path, config: LoRAConfig, filename: str
 ) -> None:
-    model = build_test_gpt_oss(lora_scope=scope, lora_rank=2, num_adapters=3)
+    model = build_test_gpt_oss(lora_adapters=[config] * 3)
     with torch.no_grad():
         for param in model.parameters():
             if param.requires_grad:
@@ -39,7 +43,7 @@ def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
     save_adapter(model, source, adapter_slot=2, **BASE)
     save_adapter(model, untouched, adapter_slot=1, **BASE)
     load_adapter(model, source, adapter_slot=0, **BASE)
-    single = build_test_gpt_oss(lora_scope=scope, lora_rank=2)
+    single = build_test_gpt_oss(lora_adapters=[config])
     load_adapter(single, source, **BASE)
     for module, slot, expected in (
         (model, 0, source),
@@ -58,7 +62,9 @@ def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
 
 
 def test_strict_restore_checks_all_tensors_before_copy(tmp_path: Path) -> None:
-    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2)
+    model = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)]
+    )
     path = tmp_path / "adapter"
     with pytest.raises(ValueError, match="base_model_name_or_path"):
         save_adapter(model, path)
@@ -115,7 +121,9 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
     from transformers import AutoModelForCausalLM
 
     torch.manual_seed(10)
-    loom = build_test_gpt_oss(lora_rank=4, lora_scope="qv").eval()
+    loom = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(4, train_mlp=False, train_unembed=False)]
+    ).eval()
     hf = AutoModelForCausalLM.from_config(
         loom.model.config, attn_implementation="eager"
     ).eval()
@@ -137,7 +145,7 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
     assert keys == {
         f"base_model.model.model.layers.{i}.self_attn.{proj}.lora_{letter}.weight"
         for i in range(2)
-        for proj in ("q_proj", "v_proj")
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj")
         for letter in ("A", "B")
     }
     peft_model = peft.PeftModel.from_pretrained(hf, path).eval()
@@ -161,7 +169,9 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
 ) -> None:
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(5)
-    model = build_test_gpt_oss(lora_rank=3, lora_scope="all").eval()
+    model = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(3, train_unembed=False)]
+    ).eval()
     native = transformers.AutoModelForCausalLM.from_config(
         model.model.config, attn_implementation="eager"
     ).eval()
@@ -218,9 +228,11 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
         assert not torch.allclose(model(ids), expected)
         load_adapter(model, tmp_path, **BASE)
         torch.testing.assert_close(model(ids), expected)
-    qv = build_test_gpt_oss(lora_rank=3, lora_scope="qv")
+    attention = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(3, train_mlp=False, train_unembed=False)]
+    )
     with pytest.raises(ValueError, match="scope"):
-        load_adapter(qv, tmp_path, **BASE)
+        load_adapter(attention, tmp_path, **BASE)
 
 
 def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(

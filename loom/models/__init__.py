@@ -1,12 +1,11 @@
 """Causal language models and training presets."""
 
-from .base import CausalLM
-from .factory import GPT_OSS_PRESETS, MODEL_NAMES, build_model, resolve_lora_scope
+from .base import Model
+from .factory import GPT_OSS_PRESETS, MODEL_NAMES, build_model
 
 __all__ = [
     "GPT_OSS_PRESETS",
     "MODEL_NAMES",
-    "CausalLM",
+    "Model",
     "build_model",
-    "resolve_lora_scope",
 ]

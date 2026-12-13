@@ -4,18 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Self
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import torch
 from torch import Tensor, nn
 
+from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.layers.linear import replay_lora_inputs
+from loom.layers.linear import linear_flops, replay_lora_inputs
+from loom.layers.moe import gated_moe_flops
+from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
-from ..base import _count_expert_rows
-from ..transformers import TransformersLM, random_causal_lm, transformers_library
+from ..base import Model, _count_expert_rows
+from ..transformers import random_hf_model, register_cp_attention
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -25,7 +29,6 @@ if TYPE_CHECKING:
     )
 
     from loom.engine import PackedDocuments
-    from loom.flops import FlopCount
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
@@ -37,17 +40,17 @@ if TYPE_CHECKING:
     # nn.ModuleList erases the element type of Hugging Face's decoder stack.
     class Backbone(GptOssModel):
         layers: Sequence[GptOssDecoderLayer]
-else:
-    Backbone = nn.Module
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
+    from transformers import GptOssConfig
+
     from .checkpoint import PRESETS
 
     if (preset := PRESETS.get(name)) is None:
         raise ValueError(f"Unknown GPT-OSS model {name!r}")
     # Both releases share the same attention, expert widths and YaRN settings.
-    return transformers_library().GptOssConfig(
+    return GptOssConfig(
         num_hidden_layers=preset.num_hidden_layers,
         num_local_experts=preset.num_local_experts,
         num_experts_per_tok=4,
@@ -64,17 +67,35 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOssLM(TransformersLM[Backbone]):
+class GptOss(Model):
+    supports_context_parallel = True
+    supports_zigzag_cp = True
+    cp_attention_strategy = "all-gather"
+    cp_attention_backend: Literal["fa4"] | None = None
     loom_fuse_dense = False
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
     rounding_rng: SeedGenerator | None = None
-    lora_targets = ("q_proj", "v_proj")
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
+
+    def __init__(self, hf_model: nn.Module) -> None:
+        super().__init__()
+        self.transformers_version = version("transformers")
+        # Register both children under their original checkpoint names.
+        self.model: Backbone = getattr(hf_model, "model")
+        self.lm_head = getattr(hf_model, "lm_head")
+        config = self.model.config
+        self.pad_token_id = config.pad_token_id or 0
+        self.vocab_size = config.vocab_size
+        self.max_seq_len = config.max_position_embeddings
+
+    @property
+    def backbone(self) -> Backbone:
+        return self.model
 
     def decoder_layers(self) -> Sequence[GptOssDecoderLayer]:
         return self.backbone.layers
@@ -99,7 +120,6 @@ class GptOssLM(TransformersLM[Backbone]):
                 "experts.up_proj",
                 "experts.down_proj",
             )
-        self.lora_scope = "tinker"
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         layers = range(len(self.decoder_layers()))
@@ -107,14 +127,14 @@ class GptOssLM(TransformersLM[Backbone]):
             raise ValueError(
                 "Broad GPT-OSS snapshots require expert adapters in every layer"
             )
-        if self.lora_scope == "all" and dense != {
+
+        attention = dense - {"lm_head"}
+        if attention and attention != {
             f"model.layers.{i}.self_attn.{target}"
             for i in layers
-            for target in ("q_proj", "k_proj", "v_proj", "o_proj")
+            for target in self.lora_attention_targets
         }:
-            raise ValueError(
-                "Broad GPT-OSS snapshots require Q/K/V/O attention adapters"
-            )
+            raise ValueError("Attention LoRA requires all Q/K/V/O projections")
 
     def configure_training(self, config: TrainingConfig) -> None:
         from .packed import PackedExperts
@@ -157,6 +177,12 @@ class GptOssLM(TransformersLM[Backbone]):
             if device.type != "meta":
                 self.rounding_rng.to(device)
         return self
+
+    def configure_context_parallel(self, backend: Literal["fa4"] = "fa4") -> None:
+        if backend != "fa4":
+            raise ValueError("Loom context parallelism requires FA4")
+        self.backbone.set_attn_implementation(register_cp_attention())
+        self.cp_attention_backend = backend
 
     def configure_expert_parallel(
         self,
@@ -253,6 +279,27 @@ class GptOssLM(TransformersLM[Backbone]):
             )
         if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
+        kwargs: dict[str, Any] = {}
+        if context_parallel is not None:
+            if self.cp_attention_backend is None:
+                raise ValueError(
+                    "configure_context_parallel() before passing a context shard"
+                )
+            kwargs["loom_context_parallel"] = context_parallel
+            kwargs["position_ids"] = context_parallel.position_ids
+        elif packed is not None:
+            kwargs["position_ids"] = packed.position_ids
+            kwargs["loom_packed_documents"] = packed
+            if self.cp_attention_backend is None:
+                if self.backbone.config._attn_implementation != "loom_fa4":
+                    raise ValueError(
+                        "packed documents require GPT-OSS varlen FA4 attention"
+                    )
+                # FA4 derives the document and window masks from the varlen offsets.
+                kwargs["attention_mask"] = {
+                    "full_attention": None,
+                    "sliding_attention": None,
+                }
         replay = (
             getattr(self.backbone.layers[0].mlp.experts, "save_preactivation", None)
             is not None
@@ -260,27 +307,46 @@ class GptOssLM(TransformersLM[Backbone]):
             and not self.backbone.gradient_checkpointing
         )
         with replay_lora_inputs() if replay else nullcontext():
-            if packed is None or self.cp_attention_backend is not None:
-                return super().forward_hidden(
-                    input_ids, packed=packed, context_parallel=context_parallel
-                )
-            if self.backbone.config._attn_implementation != "loom_fa4":
-                raise ValueError(
-                    "packed documents require GPT-OSS varlen FA4 attention"
-                )
             return self.backbone(
-                input_ids=input_ids,
-                use_cache=False,
-                position_ids=packed.position_ids,
-                loom_packed_documents=packed,
-                # FA4 derives the document and window masks from the varlen offsets.
-                attention_mask={"full_attention": None, "sliding_attention": None},
+                input_ids=input_ids, use_cache=False, **kwargs
             ).last_hidden_state
 
-    def estimate_flops(self, sequence_lengths: Sequence[int]) -> FlopCount:
-        from .metrics import estimate_flops
-
-        return estimate_flops(self, sequence_lengths)
+    def flop_count(self, batch: FlopBatch) -> FlopCount:
+        """Compose logical layer costs without reading parameters or adapter slots."""
+        config = self.backbone.config
+        width = config.hidden_size
+        count = FlopCount()
+        # Frozen embeddings need no gradient. Each first adapted projection
+        # starts the backward path through subsequent frozen operators.
+        input_grad = batch.train_base
+        for block in self.decoder_layers():
+            attn = attention_flops(
+                batch,
+                width=width,
+                heads=config.num_attention_heads,
+                kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                window=block.self_attn.sliding_window,
+                input_grad=input_grad,
+            )
+            moe = gated_moe_flops(
+                batch,
+                width=width,
+                intermediate=config.intermediate_size,
+                experts=config.num_local_experts,
+                top_k=block.mlp.router.top_k,
+                input_grad=bool(attn.backward),
+            )
+            count += attn + moe
+            input_grad = bool(moe.backward)
+        return count + linear_flops(
+            batch,
+            width,
+            config.vocab_size,
+            rows=batch.tokens - len(batch.lengths),
+            input_grad=input_grad,
+            rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
+        )
 
     def expert_precision(self, backend: str, pretrained: bool) -> dict[str, Any]:
         from .metrics import expert_precision
@@ -307,28 +373,6 @@ class GptOssLM(TransformersLM[Backbone]):
         )
 
 
-def attach_gpt_oss_lora(
-    model: GptOssLM, rank: int, scope: str, *, num_adapters: int = 1
-) -> None:
-    """Freeze base weights, then install attention and optionally expert factors."""
-    from loom.layers import attach_lora
-
-    if scope == "all":
-        model.lora_targets = ("q_proj", "k_proj", "v_proj", "o_proj")
-    attach_lora(model, rank, num_adapters=num_adapters)
-    if scope == "all":
-        from .experts import attach_expert_lora
-
-        for bank in model.expert_banks():
-            attach_expert_lora(bank, rank, num_adapters=num_adapters)
-        model.lora_targets += (
-            "experts.gate_proj",
-            "experts.up_proj",
-            "experts.down_proj",
-        )
-    model.lora_scope = scope
-
-
 def configure_gpt_oss_training(
     model: nn.Module,
     *,
@@ -341,7 +385,7 @@ def configure_gpt_oss_training(
     fuse_dense: bool = False,
 ) -> None:
     """Select GPT-OSS attention, expert execution and decoder recomputation."""
-    if not isinstance(model, GptOssLM) or model.backbone.config.model_type != "gpt_oss":
+    if not isinstance(model, GptOss) or model.backbone.config.model_type != "gpt_oss":
         raise ValueError(
             "attention and decoder checkpoint options require a GPT-OSS model"
         )
@@ -419,7 +463,7 @@ def build_gpt_oss(
     *,
     expert_weights: str | None = None,
     parallelism: Parallelism | None = None,
-) -> GptOssLM:
+) -> GptOss:
     device = torch.device(device)
     if device.type != "meta":
         require_training_gpu(device)
@@ -428,15 +472,15 @@ def build_gpt_oss(
         from .checkpoint import PRESETS, load_pretrained
 
         preset = PRESETS[name]
-        causal_lm = load_pretrained(
+        hf_model = load_pretrained(
             preset,
             device,
             dtype,
             expert_weights=expert_weights or "bf16",
             parallelism=parallelism,
         )
-        model = GptOssLM(causal_lm)
+        model = GptOss(hf_model)
         model.base_model_name_or_path = preset.checkpoint
         model.base_model_revision = preset.revision
         return model
-    return GptOssLM(random_causal_lm(config, device, dtype))
+    return GptOss(random_hf_model(config, device, dtype))

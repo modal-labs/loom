@@ -14,6 +14,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from ..flops import FlopBatch, FlopCount
 from ..kernels.autograd import Function, FunctionCtx
 from ..tracing import adapter_range
 from .adapter_routing import current_adapter_routing
@@ -108,6 +109,28 @@ def _project(
         )
 
 
+def linear_flops(
+    batch: FlopBatch,
+    inputs: int,
+    outputs: int,
+    *,
+    input_grad: bool,
+    rank: int = 0,
+    rows: int | None = None,
+) -> FlopCount:
+    """A base projection and optional rank-R update on the same input."""
+    rows = batch.tokens if rows is None else rows
+    base = batch.gemm(
+        rows, inputs, outputs, input_grad=input_grad, weight_grad=batch.train_base
+    )
+    if not rank:
+        return base
+    a = batch.gemm(rows, inputs, rank, input_grad=input_grad, weight_grad=True)
+    # Even at a frozen input, B needs an input gradient to train A.
+    b = batch.gemm(rows, rank, outputs, input_grad=True, weight_grad=True)
+    return base + a + b
+
+
 class Linear(nn.Linear):
     """An nn.Linear with optional operand precision on a bias-free weight.
 
@@ -127,6 +150,16 @@ class Linear(nn.Linear):
             in_features, out_features, bias=bias, device=device, dtype=dtype
         )
         self.compute_dtypes: dict[str, torch.dtype] = {}
+
+    def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
+        """Estimate this projection with the supplied logical adapter, if any."""
+        return linear_flops(
+            batch,
+            self.in_features,
+            self.out_features,
+            input_grad=input_grad,
+            rank=batch.lora.rank if batch.lora else 0,
+        )
 
     def forward(self, input: Tensor) -> Tensor:
         return _project(
@@ -152,6 +185,7 @@ class LoRALinear(nn.Module):
 
     bias: nn.Parameter | None
     loom_head_backend: str
+    lora_target: str | None = None
 
     def __init__(
         self,
@@ -201,6 +235,19 @@ class LoRALinear(nn.Module):
         self.lora_A, self.lora_B = primary.lora_A, primary.lora_B
         self.num_adapters = num_adapters
         self.extra_adapters = nn.ModuleList(_LinearFactors(base, r) for r in ranks[1:])
+
+    def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
+        """Use the projection's target group and the requested logical rank."""
+        adapter = batch.lora
+        if adapter and self.lora_target and not getattr(adapter, self.lora_target):
+            adapter = None
+        return linear_flops(
+            batch,
+            self.in_features,
+            self.out_features,
+            input_grad=input_grad,
+            rank=adapter.rank if adapter else 0,
+        )
 
     def adapter_for_slot(self, slot: int) -> LoRALinear | _LinearFactors:
         if not 0 <= slot < self.num_adapters:
@@ -461,6 +508,7 @@ def attach_lora(model: nn.Module, rank: int, *, num_adapters: int = 1) -> None:
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)
     setattr(model, "num_adapters", num_adapters)
+    setattr(model, "lora_adapters", (LoRAConfig(rank),) * num_adapters)
     if num_adapters > 1:
         setattr(model, "ddp_find_unused_parameters", True)
 
@@ -493,6 +541,7 @@ def attach_configured_lora(
                         num_adapters=len(ranks),
                         slot_ranks=ranks,
                     )
+                    replacements[path].lora_target = field
                     matched.add(field)
                 break
     if expert_bank:

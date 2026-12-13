@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     import torch
     from transformers import GptOssConfig
 
-    from loom.models.gpt_oss import GptOssLM
+    from loom.models.gpt_oss import GptOss
     from loom.parallelism import ExpertParallel
 
 
@@ -40,20 +40,20 @@ def small_gpt_oss_config() -> GptOssConfig:
 
 @contextmanager
 def use_small_gpt_oss() -> Generator[None]:
-    from loom.models.gpt_oss import GptOssLM
-    from loom.models.transformers import random_causal_lm
+    from loom.models.gpt_oss import GptOss
+    from loom.models.transformers import random_hf_model
 
     def build(
         name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
-    ) -> GptOssLM:
+    ) -> GptOss:
         assert name == "gpt-oss-20b" and weights == "random"
-        return GptOssLM(random_causal_lm(small_gpt_oss_config(), device, dtype))
+        return GptOss(random_hf_model(small_gpt_oss_config(), device, dtype))
 
     with patch("loom.models.gpt_oss.build_gpt_oss", build):
         yield
 
 
-def build_test_gpt_oss(**kwargs: Any) -> GptOssLM:
+def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     import torch
 
     from loom.models import build_model
@@ -70,7 +70,7 @@ def build_miles_test_model(
     *,
     reference: bool = False,
     expert_parallel: ExpertParallel | None = None,
-) -> GptOssLM:
+) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
     from loom.models.gpt_oss import configure_gpt_oss_training
     from loom.train import ActivationCheckpointing

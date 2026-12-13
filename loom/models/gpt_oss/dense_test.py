@@ -6,8 +6,8 @@ from copy import deepcopy
 import pytest
 import torch
 
-from loom.layers import attach_lora
-from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
+from loom.layers.lora_config import LoRAConfig
+from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -114,8 +114,8 @@ def compare_dense(attention: str) -> dict[str, float]:
         hf = AutoModelForCausalLM.from_config(
             config, attn_implementation="eager", dtype=torch.bfloat16
         )
-    eager = GptOssLM(hf).train()
-    attach_lora(eager, 8)
+    eager = GptOss(hf).train()
+    eager.attach_adapters((LoRAConfig(8, train_mlp=False, train_unembed=False),))
     with torch.no_grad():
         for name, p in eager.named_parameters():
             if ".lora_B.weight" in name:
@@ -131,7 +131,7 @@ def compare_dense(attention: str) -> dict[str, float]:
     ids = torch.randint(512, (1, 513), device="cuda")
 
     def run(
-        model: GptOssLM,
+        model: GptOss,
     ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
         routes = []
 

@@ -13,9 +13,9 @@ from loom.models import build_model
 def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> None:
     transformers = pytest.importorskip("transformers")
     from loom.models.gpt_oss import checkpoint
-    from loom.models.transformers import random_causal_lm
+    from loom.models.transformers import random_hf_model
 
-    base = random_causal_lm(small_gpt_oss_config(), "meta", torch.bfloat16)
+    base = random_hf_model(small_gpt_oss_config(), "meta", torch.bfloat16)
     with patch.object(
         transformers.AutoModelForCausalLM, "from_pretrained", return_value=base
     ) as load:

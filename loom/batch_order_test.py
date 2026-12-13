@@ -14,6 +14,7 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.lora_config import LoRAConfig
 
 
 def test_stable_step_order_keeps_cap_even_when_it_requires_an_extra_call() -> None:
@@ -109,7 +110,9 @@ def _worker(rank: int, rendezvous: str) -> None:
     )
     try:
         torch.manual_seed(483)
-        baseline = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=3)
+        baseline = build_test_gpt_oss(
+            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3
+        )
         baseline.configure_context_parallel()
         with torch.no_grad():
             for p in baseline.parameters():
@@ -199,7 +202,9 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
 
     from loom.tracing import capture_trace
 
-    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=2)
+    model = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 2
+    )
     model.configure_context_parallel()
     batches = [
         Microbatch(

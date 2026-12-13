@@ -1,10 +1,16 @@
+from __future__ import annotations
+
+import sys
 from collections.abc import Sequence
 
 import pytest
 import torch
 
-from loom.flops import FlopCount, estimate_model_flops
+from loom.flops import FlopBatch, FlopCount
+from loom.layers import LoRALinear
+from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
+from loom.train import batch_flop_count, prepare_training
 
 
 def visible_pairs(lengths: Sequence[int], window: int | None = None) -> int:
@@ -32,43 +38,57 @@ def test_gpt_oss_gqa_window_and_active_experts() -> None:
     attention = (
         4 * q * (blocks // 2) * (visible_pairs(lengths, 128) + visible_pairs(lengths))
     )
-    assert estimate_model_flops(model, lengths) == FlopCount(
+    assert model.flop_count(FlopBatch(lengths=tuple(lengths))) == FlopCount(
         linear + attention, linear + 2 * attention, linear
     )
 
 
-def test_custom_provider_can_supply_or_omit_estimate() -> None:
+def test_custom_models_must_report_flops(monkeypatch: pytest.MonkeyPatch) -> None:
     model = torch.nn.Embedding(9, 9)
-    assert estimate_model_flops(model, [3]) is None
-    setattr(model, "estimate_flops", lambda lengths: FlopCount(sum(lengths), 0, 0))
-    assert estimate_model_flops(model, [5, 2]) == FlopCount(forward=7)
+    setattr(model, "vocab_size", 9)
+    monkeypatch.setattr(
+        sys.modules[__name__], "build_custom", lambda **kwargs: model, raising=False
+    )
+    with pytest.raises(TypeError, match="flop_count"):
+        build_model(f"{__name__}:build_custom", device="cpu")
+    with pytest.raises(TypeError, match="flop_count"), prepare_training(model, lr=1e-3):
+        pass
+    setattr(model, "flop_count", lambda batch: FlopCount(batch.tokens))
+    assert batch_flop_count(model, [5, 2]) == FlopCount(forward=7)
     with pytest.raises(ValueError, match="two tokens"):
-        estimate_model_flops(model, [1])
+        batch_flop_count(model, [1])
 
 
-def test_extra_resident_adapters_do_not_inflate_useful_flops() -> None:
-    single = build_model("gpt-oss-20b", device="meta", lora_rank=8, lora_scope="all")
-    mixed = build_model(
-        "gpt-oss-20b", device="meta", lora_rank=8, lora_scope="all", num_adapters=4
+def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
+    base = build_model("gpt-oss-20b", device="meta")
+    mixed = build_model("gpt-oss-20b", device="meta", lora_rank=8, num_adapters=4)
+    workload = FlopBatch(lengths=(512, 514), lora=LoRAConfig(64, train_unembed=False))
+    assert base.flop_count(workload) == mixed.flop_count(workload)
+    assert base.flop_count(workload) != base.flop_count(
+        FlopBatch(lengths=workload.lengths)
     )
-    assert estimate_model_flops(single, [512, 514]) == estimate_model_flops(
-        mixed, [512, 514]
-    )
+    # The resident adapter trains the head, but the requested one does not.
+    head = mixed.lm_head
+    assert isinstance(head, LoRALinear)
+    assert head.flop_count(workload).backward_weight == 0
 
 
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:
     from loom.models.gpt_oss.packed import PackedExperts
 
     model = build_model(
-        "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8, lora_scope="qv"
+        "gpt-oss-20b",
+        device="meta",
+        dtype=torch.bfloat16,
+        lora_adapters=[LoRAConfig(8, train_mlp=False, train_unembed=False)],
     )
-    dense_count = estimate_model_flops(model, [512, 514])
+    dense_count = batch_flop_count(model, [512, 514])
     dense = model.expert_precision("eager", pretrained=True)
     parameters = sum(p.numel() for p in model.parameters())
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
     packed = model.expert_precision("eager", pretrained=True)
-    assert estimate_model_flops(model, [512, 514]) == dense_count
+    assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
     logical = packed["logical_projection_elements"]
     assert logical == dense["logical_projection_elements"]

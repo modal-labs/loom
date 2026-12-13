@@ -1,15 +1,11 @@
-"""Shared wrapper and initialization for Hugging Face causal language models."""
+"""Hugging Face model initialization and context-parallel attention."""
 
 from __future__ import annotations
 
-from importlib.metadata import version
-from types import ModuleType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-
-from .base import CausalLM
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel
@@ -59,78 +55,23 @@ def _cp_attention(
     return out, None
 
 
-def transformers_library() -> ModuleType:
-    import transformers
+def register_cp_attention() -> str:
+    from transformers import AttentionInterface
 
-    return transformers
+    # The kernel handles padding, document boundaries and causal windows.
+    # No Transformers mask function is needed for this backend.
+    name = "loom_cp"
+    AttentionInterface.register(name, _cp_attention)
+    return name
 
 
-def random_causal_lm(
+def random_hf_model(
     config: PretrainedConfig, device: torch.device | str, dtype: torch.dtype
 ) -> PreTrainedModel:
+    from transformers import AutoModelForCausalLM
+
     # Initialize weights directly on the target device in the requested dtype.
     with torch.device(device):
-        return transformers_library().AutoModelForCausalLM.from_config(
+        return AutoModelForCausalLM.from_config(
             config, dtype=dtype, attn_implementation="eager"
         )
-
-
-class TransformersLM[Backbone: PreTrainedModel](CausalLM):
-    supports_context_parallel = True
-    supports_zigzag_cp = True
-    cp_attention_strategy = "all-gather"
-    cp_attention_backend: Literal["fa4"] | None = None
-
-    def __init__(self, causal_lm: nn.Module) -> None:
-        super().__init__()
-        self.transformers_version = version("transformers")
-        # HF exposes these children dynamically through nn.Module.__getattr__.
-        config = getattr(causal_lm, "config")
-        self.pad_token_id = config.pad_token_id or 0
-        self.model: Backbone = getattr(causal_lm, "model")
-        self.lm_head = getattr(causal_lm, "lm_head")
-        self.vocab_size = config.vocab_size
-        self.max_seq_len = config.max_position_embeddings
-
-    @property
-    def backbone(self) -> Backbone:
-        return self.model
-
-    def configure_context_parallel(self, backend: Literal["fa4"] = "fa4") -> None:
-        from transformers import AttentionInterface
-
-        if backend != "fa4":
-            raise ValueError("Loom context parallelism requires FA4")
-        # No Transformers mask function is registered for this backend. Padding,
-        # packed document boundaries and causal windows are handled in the kernel.
-        AttentionInterface.register("loom_cp", _cp_attention)
-        self.backbone.set_attn_implementation("loom_cp")
-        self.cp_attention_backend = backend
-
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        if self.cp_attention_backend is not None:
-            positions = (
-                context_parallel.position_ids
-                if context_parallel
-                else (packed.position_ids if packed is not None else None)
-            )
-            return self.backbone(
-                input_ids=input_ids,
-                use_cache=False,
-                position_ids=positions,
-                loom_context_parallel=context_parallel,
-                loom_packed_documents=packed,
-            ).last_hidden_state
-        if context_parallel is not None:
-            raise ValueError(
-                "configure_context_parallel() before passing a context shard"
-            )
-        if packed is not None:
-            raise ValueError("packed documents require GPT-OSS varlen FA4 attention")
-        return self.backbone(input_ids=input_ids, use_cache=False).last_hidden_state

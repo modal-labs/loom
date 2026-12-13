@@ -8,6 +8,7 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.engine import _deterministic_training, train_step
 from loom.kernels.attention.fa4 import fa4_attention
+from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches
 from loom.train import ActivationCheckpointing
@@ -77,7 +78,9 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
     model = build_test_gpt_oss(
-        device="cuda", dtype=torch.bfloat16, lora_rank=2, lora_scope="all"
+        device="cuda",
+        dtype=torch.bfloat16,
+        lora_adapters=[LoRAConfig(2, train_unembed=False)],
     )
     with torch.no_grad():
         for name, p in model.named_parameters():

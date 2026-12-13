@@ -11,32 +11,19 @@ import torch
 from torch import nn
 from typing_extensions import TypedDict
 
+from ..flops import require_flop_count
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
-from .base import CausalLM
+from .base import Model
 from .gpt_oss.checkpoint import PRESETS
 
 if TYPE_CHECKING:
-    from .gpt_oss import GptOssLM
+    from .gpt_oss import GptOss
 
 GPT_OSS_PRESETS = frozenset(PRESETS)
 MODEL_NAMES = tuple(PRESETS)
-
-
-def resolve_lora_scope(name: str, rank: int, scope: str | None) -> str | None:
-    """The trainable tensors depend on the model and adapter, never the mesh."""
-    if rank > 0:
-        if name in GPT_OSS_PRESETS and scope in (None, "all", "qv", "tinker"):
-            return scope or "tinker"
-        if scope == "tinker":
-            return scope
-    if scope is not None:
-        raise ValueError(
-            "lora_scope requires a positive rank and a supported target set"
-        )
-    return None
 
 
 def _custom_model(
@@ -65,6 +52,7 @@ def _custom_model(
     vocab_size = getattr(model, "vocab_size", None)
     if not isinstance(vocab_size, int) or vocab_size < 1:
         raise ValueError(f"{spec} must expose a positive integer vocab_size")
+    require_flop_count(model)
     return model
 
 
@@ -73,7 +61,6 @@ class _ModelOptions(TypedDict, total=False, closed=True):
     dtype: torch.dtype | DType
     lora_rank: int
     num_adapters: int
-    lora_scope: str | None
     lora_adapters: Sequence[LoRAConfig | dict] | None
     weights: str
     expert_weights: str | None
@@ -84,7 +71,7 @@ class _ModelOptions(TypedDict, total=False, closed=True):
 @overload
 def build_model(
     name: Literal["gpt-oss-20b", "gpt-oss-120b"], **kwargs: Unpack[_ModelOptions]
-) -> GptOssLM: ...
+) -> GptOss: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
@@ -96,7 +83,6 @@ def build_model(
     dtype: torch.dtype | DType = torch.bfloat16,
     lora_rank: int = 0,
     num_adapters: int = 1,
-    lora_scope: str | None = None,
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
     expert_weights: str | None = None,
@@ -105,8 +91,12 @@ def build_model(
 ) -> nn.Module:
     """Build a preset or 'module:factory'. A factory receives device and dtype keywords.
 
+    A positive lora_rank creates identical adapters on all preset targets.
+    Use lora_adapters to choose ranks and targets separately for each adapter.
+
     A factory returns a PyTorch module with a positive int vocab_size and forward(ids)
-    producing [batch, sequence, vocab] logits. It can expose lora_targets to opt in
+    producing [batch, sequence, vocab] logits. It must implement flop_count(batch)
+    for MFU reporting. It can expose lora_targets to opt in
     to Loom's linear adapters. Only pretrained loads receive a weights keyword.
     Numerics rules use canonical parameter names. Parallelism describes the
     intended trainer layout; the trainer owns distributed initialization.
@@ -115,23 +105,15 @@ def build_model(
         parallelism.validate_runtime()
     configs = ()
     if lora_adapters is not None:
-        if (
-            not lora_adapters
-            or lora_rank
-            or num_adapters != 1
-            or lora_scope is not None
-        ):
+        if not lora_adapters or lora_rank or num_adapters != 1:
             raise ValueError(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
         configs = tuple(
             c if isinstance(c, LoRAConfig) else LoRAConfig(**c) for c in lora_adapters
         )
-        num_adapters, lora_scope, lora_rank = (
-            len(configs),
-            "tinker",
-            max(c.rank for c in configs),
-        )
+        num_adapters = len(configs)
+        lora_rank = max(c.rank for c in configs)
     if (
         type(num_adapters) is not int
         or num_adapters < 1
@@ -144,7 +126,6 @@ def build_model(
         raise ValueError("lora_rank must be nonnegative")
     if isinstance(dtype, DType):
         dtype = dtype.as_torch()
-    lora_scope = resolve_lora_scope(name, lora_rank, lora_scope)
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
     if expert_weights is not None and (
@@ -156,13 +137,12 @@ def build_model(
     if expert_weights == "mxfp4" and not lora_rank:
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
-    preset = None
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
     elif name in GPT_OSS_PRESETS:
         from .gpt_oss import build_gpt_oss
 
-        model = preset = build_gpt_oss(
+        model = build_gpt_oss(
             name,
             device,
             dtype,
@@ -174,32 +154,25 @@ def build_model(
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
-    if num_adapters > 1 and not isinstance(model, CausalLM):
+    if num_adapters > 1 and not isinstance(model, Model):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(
                 "custom multi-adapter models must accept adapter_slots in forward "
-                "and route their LoRA layers, or inherit CausalLM"
+                "and route their LoRA layers, or inherit from loom.models.Model"
             )
     if parallelism is not None and parallelism.cp > 1:
         if not getattr(model, "supports_context_parallel", False):
             raise ValueError(f"Model {name} does not support context parallelism")
-    if lora_scope == "tinker":
-        configs = configs or (LoRAConfig(lora_rank),) * num_adapters
+    if lora_rank:
         attach = getattr(model, "attach_adapters", None)
-        if attach is None:
+        if attach is not None:
+            attach(configs or (LoRAConfig(lora_rank),) * num_adapters)
+        elif configs:
             from ..layers.linear import attach_configured_lora
 
             attach_configured_lora(model, configs)
-            setattr(model, "lora_scope", "tinker")
         else:
-            attach(configs)
-    elif lora_scope:
-        from .gpt_oss import attach_gpt_oss_lora
-
-        assert preset is not None
-        attach_gpt_oss_lora(preset, lora_rank, lora_scope, num_adapters=num_adapters)
-    elif lora_rank:
-        attach_lora(model, lora_rank, num_adapters=num_adapters)
+            attach_lora(model, lora_rank, num_adapters=num_adapters)
     if numerics is not None:
         from ..parameter_policy import configure_parameter_numerics
 

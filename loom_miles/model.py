@@ -8,9 +8,10 @@ from typing import Any
 import torch
 from torch import nn
 
+from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOssLM, build_gpt_oss
+from loom.models.gpt_oss import GptOss, build_gpt_oss
 from loom.models.gpt_oss.checkpoint import (
     PRESETS,
     load_packed_snapshot,
@@ -26,7 +27,7 @@ from .parallel import parallelism
 
 def _load(
     checkpoint: str | Path, device: torch.device, *, layout: Parallelism
-) -> GptOssLM:
+) -> GptOss:
     official = {preset.checkpoint: name for name, preset in PRESETS.items()}
     if name := official.get(str(checkpoint)):
         return build_gpt_oss(
@@ -55,7 +56,7 @@ def _load(
         if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
             raise ValueError("Packed MXFP4 requires an indexed safetensors checkpoint")
         owned = owned_expert_range(config.num_local_experts, layout)
-        causal_lm = load_packed_snapshot(checkpoint, device, expert_range=owned)
+        hf_model = load_packed_snapshot(checkpoint, device, expert_range=owned)
     else:
         loaded = GptOssForCausalLM.from_pretrained(
             checkpoint,
@@ -69,15 +70,15 @@ def _load(
         )
         if not isinstance(loaded, tuple):
             raise RuntimeError("Transformers did not return checkpoint loading info")
-        causal_lm, info = loaded
+        hf_model, info = loaded
         if info["missing_keys"] or info["unexpected_keys"]:
             raise ValueError(f"GPT-OSS checkpoint does not match its config: {info}")
-    model = GptOssLM(causal_lm)
+    model = GptOss(hf_model)
     model.base_model_name_or_path = str(checkpoint)
     return model
 
 
-def _lora(args: Any) -> tuple[tuple[str, ...], LoRAConfig]:
+def _lora(args: Any) -> LoRAConfig:
     if args.lora_alpha != args.lora_rank:
         raise ValueError("Loom requires --lora-alpha equal to --lora-rank")
     if args.lora_type != "canonical_lora" or args.lora_dropout:
@@ -85,14 +86,14 @@ def _lora(args: Any) -> tuple[tuple[str, ...], LoRAConfig]:
 
     # Miles expands groups into HF paths, but accepts explicit leaves as well.
     # Layer-specific selectors would change the set of trainable weights.
-    attention = GptOssLM.lora_attention_targets
+    attention = GptOss.lora_attention_targets
     paths = {f"model.layers.*.self_attn.{name}": name for name in attention}
     for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
         paths[f"model.layers.*.mlp.experts.{name}"] = name
     targets = {paths.get(t, t) for t in args.hf_lora_targets or ()}
     selected = tuple(name for name in attention if name in targets)
-    if selected not in ((), GptOssLM.lora_targets, attention):
-        raise ValueError("Loom supports Q/V or Q/K/V/O attention LoRA")
+    if selected and selected != attention:
+        raise ValueError("Attention LoRA requires all Q/K/V/O projections")
     experts = targets.difference(attention, {"lm_head"})
     if experts:
         if experts not in (
@@ -102,7 +103,7 @@ def _lora(args: Any) -> tuple[tuple[str, ...], LoRAConfig]:
             raise ValueError(f"Unsupported GPT-OSS LoRA targets: {sorted(experts)}")
         if not args.experts_shared_outer_loras:
             raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
-    return selected, LoRAConfig(
+    return LoRAConfig(
         rank=args.lora_rank,
         train_attn=bool(selected),
         train_mlp=bool(experts),
@@ -126,7 +127,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
             raise ValueError(f"Unknown LoRA A initialization {method}")
 
 
-def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOssLM:
+def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOss:
     """Load checkpoint tensors and apply the requested trainable targets."""
     if args.lora_adapter_path or args.multi_lora:
         raise ValueError("Loom supports one new LoRA adapter or a training checkpoint")
@@ -143,8 +144,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOssL
     if reference:
         model.requires_grad_(False)
     elif adapter:
-        model.lora_attention_targets, config = adapter
-        model.attach_adapters((config,))
+        model.attach_adapters((adapter,))
         _initialize_lora(model, args.lora_A_init_method)
     return model.train(not reference)
 
@@ -155,7 +155,7 @@ def build_model(
     *,
     reference: bool = False,
     expert_parallel: ExpertParallel | None = None,
-) -> GptOssLM:
+) -> GptOss:
     """Build the policy and frozen reference with matching native kernels."""
     family = require_training_gpu(device)
     layout = parallelism(args.backend)
@@ -188,3 +188,18 @@ def build_model(
         expert_parallel=expert_parallel,
     )
     return model
+
+
+def policy_tflops(
+    model: GptOss, world_size: int, seq_lens: list[int], *, forward_only: bool = False
+) -> float:
+    """Miles supplies global unpadded lengths and expects per-GPU policy TFLOPs."""
+    adapters = model.lora_adapters
+    if len(adapters) > 1:
+        raise ValueError("Miles FLOP accounting requires a single adapter per job")
+    batch = FlopBatch(
+        lengths=tuple(seq_lens),
+        lora=adapters[0] if adapters else None,
+        forward_only=forward_only,
+    )
+    return model.flop_count(batch).total / world_size / 1e12

@@ -10,10 +10,11 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from ..flops import FlopBatch, FlopCount
 from ..kernels.autograd import Function, FunctionCtx
 from ..kernels.moe.routed_rows import CombineRows, DispatchRows, PermuteRows
 from ..numerics import DType
-from .linear import project_lora_a
+from .linear import linear_flops, project_lora_a
 from .mixed_lora import mixed_mlp, validate_mixed_lora
 from .moe_config import MoEActivation
 
@@ -21,6 +22,49 @@ if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
     from ..kernels.moe.native_peer import NativePeerPlan
     from ..kernels.rounding_rng import SeedGenerator
+
+
+def gated_moe_flops(
+    batch: FlopBatch,
+    *,
+    width: int,
+    intermediate: int,
+    experts: int,
+    top_k: int,
+    input_grad: bool,
+) -> FlopCount:
+    """Top-k router, gated experts and optional shared-outer LoRA."""
+    tokens = batch.tokens
+    routes = tokens * top_k
+    router = batch.gemm(
+        tokens, width, experts, input_grad=input_grad, weight_grad=batch.train_base
+    )
+    gate_up = batch.gemm(
+        routes,
+        width,
+        2 * intermediate,
+        input_grad=input_grad,
+        weight_grad=batch.train_base,
+    )
+    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
+    if rank:
+        # Gate and up share their A projections across experts. Their B
+        # projections and both down factors run once per routed token.
+        gate_up += batch.gemm(
+            tokens, width, 2 * rank, input_grad=input_grad, weight_grad=True
+        )
+        gate_up += batch.gemm(
+            routes, rank, 2 * intermediate, input_grad=True, weight_grad=True
+        )
+    down = linear_flops(
+        batch,
+        intermediate,
+        width,
+        rows=routes,
+        rank=rank,
+        input_grad=bool(gate_up.backward),
+    )
+    return router + gate_up + down
 
 
 def _exchange(

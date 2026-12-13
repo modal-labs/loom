@@ -56,6 +56,7 @@ The same two GPUs split the context and each own 16 experts per layer. Set `LOOM
 | `--batch-tokens` | Maximum tokens across all data ranks per optimizer update, including CP alignment. Defaults to 1,048,576. Unused capacity stays empty. |
 | `--microbatch-tokens` | Maximum tokens on one data rank before CP splits the pack. The default depends on activation checkpointing. It fits at least one aligned document and stays within the batch cap. |
 | `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. Both GPT-OSS presets support up to 131,072. |
+| `--no-train-attn`, `--no-train-mlp`, `--no-train-unembed` | Disable adapters on the attention projections, expert MLPs, or output head. Leave at least one group enabled. |
 | `--head-chunk-size` | Tokens per output projection. Each rank alternates forward and backward on chunks of 4,096 by default, with FP32 logits over the full vocabulary. |
 | `--data` | Local ShareGPT JSON array. Omit to use the pinned dataset. |
 | `--output-dir` | Save an adapter, or a distributed training checkpoint when EP or FSDP exceeds one. Modal downloads the result to this directory. |
@@ -86,17 +87,30 @@ uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
     --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 131072 \
-    --lora-scope tinker --fuse-dense --head-backend combined --head-chunk-size 4096 \
+    --fuse-dense --head-backend combined --head-chunk-size 4096 \
     --warmup 1 --steps 2 --output result.json
 ```
 
 The [generator](examples/prepare_data.py) samples lengths approximately uniformly by document from 512 through the context cap. Use the same `--cp` for generation and replay so the generator reserves enough alignment space. Keep the JSON manifest beside the token file. Without a file, `--microbatches 2 --seq-len 256,128` generates two synthetic microbatches.
 
-Both presets default to `--lora-scope tinker` for every parallel layout. This trains attention, experts, and the output head. `all` leaves the head frozen. `qv` adapts only query and value projections. Use `--lora-rank 0` for full training.
+Both presets adapt attention (Q, K, V, O), the expert MLPs, and the output head by default. Choose any nonempty combination with `train_attn`, `train_mlp`, and `train_unembed` in `--lora-adapters`. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Use `--lora-rank 0` for full training.
 
 ### Metrics and traces
 
 Training warms up on the first batch, restores the adapters and RNG state, and discards the temporary AdamW state before timing. Each step reports wall time, peak memory, token counts, and padded and unpadded MFU. [Useful model FLOPs](loom/flops.py) count forward, activation gradients, and trainable weight gradients. Whole-step MFU divides this work by elapsed time and the sum of [dense BF16 GPU peaks](loom/hardware.py), including for quantized runs.
+
+Call `model.flop_count(batch)` to get a [FlopCount](loom/flops.py) before loading weights. Custom models must implement `flop_count(batch: FlopBatch) -> FlopCount` for MFU reporting. Omit `lora` for full training, or pass `forward_only=True` for scoring. The trainer groups documents by logical adapter configuration and sums their estimates. If a single document mixes adapter ranks or targets, the trainer still reports token counts and leaves MFU unset. Splitting that document for accounting would lose attention pairs across the split.
+
+```python
+from loom import LoRAConfig
+from loom.flops import FlopBatch
+from loom.models import build_model
+
+model = build_model("gpt-oss-20b", device="meta")
+batch = FlopBatch(lengths=(8192, 16384), lora=LoRAConfig(rank=32))
+work = model.flop_count(batch)
+print(work.forward, work.backward_activation, work.backward_weight)
+```
 
 Training captures a separate replay in `traces/rank-0000.json.gz` and one file per additional rank. Use `--no-trace` to skip it. Benchmarks opt in with `--trace-dir traces`. Open a file in [Perfetto](https://ui.perfetto.dev/).
 

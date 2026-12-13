@@ -19,11 +19,19 @@ from loom.engine import (
     prepare_microbatch,
     train_step,
 )
+from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
-from loom.models.gpt_oss import GptOssLM
+from loom.layers.lora_config import LoRAConfig
+from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
+from loom.train import step_utilization
 from loom.training_state import TrainingState
+
+_ADAPTERS = (
+    LoRAConfig(rank=3),
+    LoRAConfig(rank=2, train_attn=False, train_mlp=False),
+)
 
 
 def _logical_batches(dp_rank: int, step: int) -> list[Microbatch]:
@@ -43,9 +51,7 @@ def _logical_batches(dp_rank: int, step: int) -> list[Microbatch]:
     return [packed, Microbatch(torch.flip(ids, (1,)), adapter_slots=torch.tensor([1]))]
 
 
-def _check_step_utilization(model: GptOssLM, dp_rank: int, mesh: Parallelism) -> None:
-    from loom.train import step_utilization
-
+def _check_step_utilization(model: GptOss, dp_rank: int, mesh: Parallelism) -> None:
     lengths, widths = ((5, 7), (9, 2)), ((8, 12), (12, 4))
     real = lengths[dp_rank]
     # Real IDs also contain the pad ID; only one position is a supervised target.
@@ -62,11 +68,49 @@ def _check_step_utilization(model: GptOssLM, dp_rank: int, mesh: Parallelism) ->
     assert reported["physical_tokens"] == 36
     assert reported["unpadded_tokens"] == 23
     for scope, sizes in (("padded", widths), ("unpadded", lengths)):
-        flops = model.estimate_flops([n for replica in sizes for n in replica]).total
+        flops = model.flop_count(
+            FlopBatch(
+                lengths=tuple(n for replica in sizes for n in replica),
+                lora=_ADAPTERS[0],
+            )
+        ).total
         assert reported[f"model_flops_{scope}"] == flops
         assert reported[f"mfu_{scope}_percent"] == pytest.approx(
             100 * flops / (slowest_ms / 1000 * peak * 1e12)
         )
+
+
+def test_step_utilization_sums_per_document_adapter_flops() -> None:
+    widths, real = (8, 12), (5, 9)
+    pack = Microbatch(
+        torch.arange(sum(widths))[None],
+        packed=PackedDocuments.from_lengths(widths, "cpu", real_lengths=real),
+        adapter_slots=torch.tensor([0, 1]),
+    )
+    model = build_test_gpt_oss(lora_adapters=_ADAPTERS)
+    singles = [build_test_gpt_oss(lora_adapters=[config]) for config in _ADAPTERS]
+    reported = step_utilization(model, [pack], Parallelism(), 25.0, 8.0)
+    for scope, lengths in (("padded", widths), ("unpadded", real)):
+        expected = sum(
+            single.flop_count(FlopBatch(lengths=(length,), lora=config)).total
+            for single, config, length in zip(singles, _ADAPTERS, lengths, strict=True)
+        )
+        assert reported[f"model_flops_{scope}"] == expected
+
+
+def test_step_utilization_preserves_attention_across_adapter_boundaries() -> None:
+    batch = Microbatch(
+        torch.arange(6)[None], adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1]])
+    )
+    same = build_test_gpt_oss(lora_adapters=[_ADAPTERS[0]] * 2)
+    expected = same.flop_count(FlopBatch(lengths=(6,), lora=_ADAPTERS[0]))
+    stats = step_utilization(same, [batch], Parallelism(), 10.0, 8.0)
+    assert stats["model_flops_unpadded"] == expected.total
+
+    mixed = build_test_gpt_oss(lora_adapters=_ADAPTERS)
+    stats = step_utilization(mixed, [batch], Parallelism(), 10.0, 8.0)
+    assert stats["unpadded_tokens"] == 6
+    assert stats["mfu_unpadded_percent"] is stats["mfu_padded_percent"] is None
 
 
 @reference_attention()
@@ -83,13 +127,9 @@ def _compare_updates(rank: int, directory: Path) -> None:
         assert dist.get_rank(cp_group) == cp_rank
         _check_padded_rows(cp_group, cp_rank)
 
-        def new_model() -> GptOssLM:
+        def new_model() -> GptOss:
             model = build_test_gpt_oss(
-                lora_adapters=[
-                    {"rank": 3},
-                    {"rank": 2, "train_attn": False, "train_mlp": False},
-                    {"rank": 4},
-                ],
+                lora_adapters=[*_ADAPTERS, LoRAConfig(rank=4)],
             )
             model.configure_context_parallel()
             return model

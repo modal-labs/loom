@@ -200,8 +200,8 @@ def test_ragged_offsets_must_delimit_complete_rows(
 def test_ragged_cli_reports_real_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loom.flops import estimate_model_flops
     from loom.models import build_model
+    from loom.train import batch_flop_count
 
     path = tmp_path / "rows.npz"
     np.savez(
@@ -242,11 +242,10 @@ def test_ragged_cli_reports_real_work(
     assert report["real_input_tokens_per_step"] == 12
     assert report["padding_tokens_per_step"] == 2
     assert report["steps"][0]["target_tokens"] == 9
-    useful = estimate_model_flops(
+    useful = batch_flop_count(
         build_model(report["model"], device="cpu", lora_rank=report["lora_rank"]),
         [3, 5, 4],
     )
-    assert useful is not None
     assert report["mfu"]["global_flops_per_step"]["total"] == useful.total
     assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         12000 / report["mean"]["total_ms"]

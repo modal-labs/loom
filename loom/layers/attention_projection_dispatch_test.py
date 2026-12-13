@@ -25,7 +25,6 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
         dtype=torch.bfloat16,
         lora_rank=8,
         num_adapters=2,
-        lora_scope="tinker",
     )
     configure_gpt_oss_training(model, attention="eager", fuse_dense=True)
     model.configure_context_parallel()

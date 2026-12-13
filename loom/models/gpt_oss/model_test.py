@@ -4,8 +4,9 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
-from loom.models.gpt_oss import GptOssLM
+from loom.models.gpt_oss import GptOss
 
 
 @pytest.mark.parametrize(
@@ -23,7 +24,7 @@ def test_gpt_oss_dimensions_without_allocating_weights(
 ) -> None:
     pytest.importorskip("transformers")
     model = build_model(name, device="meta", dtype=torch.bfloat16)
-    assert isinstance(model, GptOssLM)
+    assert isinstance(model, GptOss)
     assert sum(p.numel() for p in model.parameters()) == parameters
     assert all(
         p.dtype == torch.bfloat16 and p.device.type == "meta"
@@ -42,10 +43,8 @@ def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
         "gpt-oss-20b",
         device="meta",
         dtype=torch.bfloat16,
-        lora_rank=64,
-        lora_scope="all",
+        lora_adapters=[LoRAConfig(64, train_unembed=False)],
     )
-    assert model.lora_scope == "all"
     trainables = {name: p for name, p in model.named_parameters() if p.requires_grad}
     expert = sum(p.numel() for n, p in trainables.items() if ".expert_lora." in n)
     attention = sum(p.numel() for n, p in trainables.items() if ".self_attn." in n)
@@ -59,7 +58,9 @@ def test_lora_base_keys_and_gradients_match_merged_reference() -> None:
     from loom.layers import LoRALinear
 
     torch.manual_seed(11)
-    adapted = build_test_gpt_oss(lora_rank=2, lora_scope="qv")
+    adapted = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)]
+    )
     stock = transformers.AutoModelForCausalLM.from_config(
         adapted.backbone.config, attn_implementation="eager"
     )

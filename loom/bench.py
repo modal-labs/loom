@@ -33,16 +33,9 @@ from .engine import (
     context_token_counts,
     prepare_microbatch,
 )
-from .flops import estimate_model_flops
 from .hardware import resolve_peak, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
-from .models import (
-    GPT_OSS_PRESETS,
-    MODEL_NAMES,
-    CausalLM,
-    build_model,
-    resolve_lora_scope,
-)
+from .models import GPT_OSS_PRESETS, MODEL_NAMES, Model, build_model
 from .numerics import DType
 from .parallelism import default_ep_backend, expert_shards
 from .token_file import (
@@ -58,6 +51,7 @@ from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
     ActivationCheckpointing,
     TrainingConfig,
+    batch_flop_count,
     prepare_training,
     training_device,
 )
@@ -169,12 +163,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lora-rank",
         type=int,
-        help=f"adapter rank, 0 for full training (default {DEFAULT_LORA_RANK} on presets, 0 on custom factories)",
-    )
-    parser.add_argument(
-        "--lora-scope",
-        choices=["all", "qv", "tinker"],
-        help="tinker adapts attention, MLP and output head (default); GPT-OSS also supports all (attention and experts) or qv",
+        help=f"rank for all adapter targets, 0 for full training (default {DEFAULT_LORA_RANK} on presets, 0 on custom factories)",
     )
     parser.add_argument(
         "--head-chunk-size",
@@ -314,12 +303,8 @@ def parse_args() -> argparse.Namespace:
     if args.lora_adapters is not None:
         from .layers.lora_config import LoRAConfig
 
-        if (
-            args.lora_rank is not None
-            or args.lora_scope is not None
-            or args.num_adapters != 1
-        ):
-            parser.error("--lora-adapters supplies rank, scope and adapter count")
+        if args.lora_rank is not None or args.num_adapters != 1:
+            parser.error("--lora-adapters supplies rank, targets and adapter count")
         if not isinstance(args.lora_adapters, list) or not args.lora_adapters:
             parser.error("--lora-adapters requires a nonempty list of JSON objects")
         try:
@@ -329,24 +314,15 @@ def parse_args() -> argparse.Namespace:
         args.lora_adapters = [asdict(slot) for slot in slots]
         args.num_adapters = len(slots)
         args.lora_rank = max(slot.rank for slot in slots)
-        args.lora_scope = "tinker"
     if args.lora_rank is None:
         args.lora_rank = DEFAULT_LORA_RANK if args.model in MODEL_NAMES else 0
     if args.num_adapters < 1 or (args.num_adapters > 1 and not args.lora_rank):
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
-    try:
-        args.lora_scope = resolve_lora_scope(
-            args.model, args.lora_rank, args.lora_scope
-        )
-    except ValueError as error:
-        parser.error(str(error))
     if args.fuse_dense and (args.model not in GPT_OSS_PRESETS or args.lora_rank < 1):
         parser.error("--fuse-dense requires a GPT-OSS LoRA preset")
     if args.head_chunk_size is None:
         args.head_chunk_size = (
-            CausalLM.cp_head_chunk_size
-            if args.cp > 1 and args.model in MODEL_NAMES
-            else 0
+            Model.cp_head_chunk_size if args.cp > 1 and args.model in MODEL_NAMES else 0
         )
     if args.head_backend in {"quack", "combined"} and (
         args.head_chunk_size <= 0 or args.model not in MODEL_NAMES
@@ -357,13 +333,13 @@ def parse_args() -> argparse.Namespace:
     adapts_head = (
         any(slot["train_unembed"] for slot in args.lora_adapters)
         if args.lora_adapters is not None
-        else args.lora_scope == "tinker"
+        else args.model in MODEL_NAMES and args.lora_rank > 0
     )
     if args.head_backend == "combined" and not adapts_head:
         parser.error("--head-backend combined requires LoRA on the output head")
     if args.head_backend == "fused" and adapts_head:
         parser.error(
-            "--head-backend fused requires a frozen head, select --lora-scope all or qv"
+            "--head-backend fused requires a frozen head. Set train_unembed to false for every adapter in --lora-adapters"
         )
     if args.head_backend == "fused" and (
         args.model not in GPT_OSS_PRESETS
@@ -493,16 +469,10 @@ def summarize_mfu(
         "numerator": "Useful model matmul FLOPs, counting two per multiply-add at every operand precision.",
         "denominator": "dense_bf16_tensor_core_peak",
         "dense_bf16_peak_tflops_by_rank": peaks,
-        "global_flops_per_step": None,
         "aggregate_peak_tflops": peak,
         "forward_backward_percent": None,
         "step_percent": None,
     }
-    if any(count is None for count in counts):
-        result["unavailable_reason"] = (
-            "A model provider did not supply FLOP accounting."
-        )
-        return result
     work = {key: sum(count[key] for count in counts) for key in counts[0]}
     work["total"] = sum(work.values())
     result["global_flops_per_step"] = work
@@ -608,11 +578,7 @@ def _benchmark(
         **(
             {"lora_adapters": args.lora_adapters}
             if args.lora_adapters is not None
-            else {
-                "lora_rank": args.lora_rank,
-                "num_adapters": args.num_adapters,
-                "lora_scope": args.lora_scope,
-            }
+            else {"lora_rank": args.lora_rank, "num_adapters": args.num_adapters}
         ),
         weights=args.weights,
         expert_weights=args.expert_weights,
@@ -836,14 +802,11 @@ def _benchmark(
     if packed_widths is not None:
         local["max_documents_per_pack"] = max(map(len, layout))
         local["max_physical_tokens_per_pack"] = max(map(sum, packed_widths))
-    flop_slots = document_slots if args.lora_adapters is not None else None
-    count = estimate_model_flops(model, real_lengths, adapter_slots=flop_slots)
+    count = batch_flop_count(model, real_lengths, adapter_slots=document_slots)
     # Only CP peers share sequences. Credit their useful FLOPs once.
-    local["useful_flops_per_step"] = (
-        {key: n // cp + int(cp_rank < n % cp) for key, n in asdict(count).items()}
-        if count is not None
-        else None
-    )
+    local["useful_flops_per_step"] = {
+        key: n // cp + int(cp_rank < n % cp) for key, n in asdict(count).items()
+    }
     local["compute_peak"] = resolve_peak(local["device"], str(dtype), args.peak_tflops)
     if args.routing:
         from .layers.adapter_routing import AdapterRouting, use_adapter_routing
@@ -924,8 +887,9 @@ def _benchmark(
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
         "num_adapters": args.num_adapters,
-        "lora_adapters": args.lora_adapters,
-        "lora_scope": args.lora_scope,
+        "lora_adapters": [asdict(config) for config in model.lora_adapters]
+        if isinstance(model, Model) and model.lora_adapters
+        else args.lora_adapters,
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "head_backend": args.head_backend,

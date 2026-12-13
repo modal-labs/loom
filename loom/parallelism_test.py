@@ -78,7 +78,6 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cp_args.attention == "fa4"
     assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
-    assert dp_args.lora_scope == fsdp_args.lora_scope == cp_args.lora_scope == "tinker"
     monkeypatch.setattr(
         sys,
         "argv",

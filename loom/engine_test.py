@@ -22,6 +22,7 @@ from loom.engine import (
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers import LoRALinear
 from loom.layers.head import chunked_target_logprobs
+from loom.layers.lora_config import LoRAConfig
 from loom.train import temporary_update
 
 
@@ -61,7 +62,9 @@ def test_packed_microbatch_expands_document_slots_including_physical_padding() -
 
 def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None:
     torch.manual_seed(456)
-    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=3)
+    model = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3
+    )
     reference = deepcopy(model)
     optim = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.2)
     ref_optim = torch.optim.AdamW(reference.parameters(), lr=0.01, weight_decay=0.2)
@@ -195,7 +198,9 @@ def _distributed_adapter_update(rank: int, store: str) -> None:
     )
     try:
         torch.manual_seed(819)
-        model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=4)
+        model = build_test_gpt_oss(
+            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 4
+        )
         reference = deepcopy(model)
         runner = DistributedDataParallel(
             model, find_unused_parameters=model.ddp_find_unused_parameters

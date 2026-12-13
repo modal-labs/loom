@@ -46,7 +46,7 @@ def test_summary_uses_slowest_rank_each_step_before_averaging() -> None:
 def test_mfu_uses_sum_of_work_and_peaks_with_elapsed_time() -> None:
     from loom.bench import summarize_mfu
 
-    def rank(work: dict[str, int] | None, peak: float | None) -> dict[str, object]:
+    def rank(work: dict[str, int], peak: float | None) -> dict[str, object]:
         return {"useful_flops_per_step": work, "compute_peak": {"tflops_per_gpu": peak}}
 
     counts = {
@@ -65,7 +65,6 @@ def test_mfu_uses_sum_of_work_and_peaks_with_elapsed_time() -> None:
     assert mfu["forward_backward_percent"] == pytest.approx(75.0)
     assert mfu["step_tflops_per_rank"] == pytest.approx(0.9)
     assert summarize_mfu([rank(counts, None)], times)["step_percent"] is None
-    assert summarize_mfu([rank(None, 1)], times)["global_flops_per_step"] is None
 
 
 @use_small_gpt_oss()
@@ -197,7 +196,6 @@ def test_pretrained_cli_resolves_resident_expert_format(
     base = ["loom.bench", "--model", model, "--weights", "pretrained"]
     for flags, expected in (
         ([], ("mxfp4", "fused")),
-        (["--lora-scope", "qv"], ("mxfp4", "fused")),
         (["--expert-weights", "bf16"], ("bf16", "grouped")),
         (["--lora-rank", "0"], ("bf16", "cute")),
         (["--experts", "eager"], ("mxfp4", "eager")),
@@ -208,15 +206,7 @@ def test_pretrained_cli_resolves_resident_expert_format(
         args = parse_args()
         assert (args.expert_weights, args.experts) == expected
         assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
-        assert args.lora_scope == (
-            None
-            if args.lora_rank == 0
-            else "qv"
-            if "--lora-scope" in flags
-            else "tinker"
-        )
     for flags in (
-        ["--lora-scope", "all", "--lora-rank", "0"],
         ["--expert-weights", "mxfp4", "--experts", "grouped"],
         ["--expert-weights", "mxfp4", "--experts", "cute"],
         ["--expert-weights", "mxfp4", "--lora-rank", "0"],
@@ -254,8 +244,8 @@ def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) 
             "gpt-oss-20b",
             "--head-chunk-size",
             "4",
-            "--lora-scope",
-            "all",
+            "--lora-adapters",
+            json.dumps([{"rank": 32, "train_unembed": False}]),
             "--dtype",
             "fp32",
         ],
@@ -273,8 +263,10 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     output = tmp_path / "report.json"
     command = [
         "bench",
-        *"--model gpt-oss-20b --lora-scope all --dtype fp32 --seq-len 7".split(),
-        *"--microbatch-size 2 --microbatches 1 --num-adapters 2".split(),
+        *"--model gpt-oss-20b --dtype fp32 --seq-len 7".split(),
+        *"--microbatch-size 2 --microbatches 1".split(),
+        "--lora-adapters",
+        json.dumps([{"rank": 32, "train_unembed": False}] * 2),
         *"--head-chunk-size 3 --warmup 0 --steps 2".split(),
         "--output",
         str(output),
@@ -284,18 +276,23 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     baseline = json.loads(output.read_text())
     assert baseline["activation_checkpointing"] == "moe_mxfp8"
     assert baseline["experts"] == "eager"
-    assert baseline["lora_scope"] == "all"
-    assert set(baseline["lora_targets"]) == {
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
+    assert (
+        baseline["lora_adapters"]
+        == [{"rank": 32, "train_attn": True, "train_mlp": True, "train_unembed": False}]
+        * 2
+    )
+    cfg = small_gpt_oss_config()
+    attention_targets = {
+        f"model.layers.{i}.self_attn.{projection}"
+        for i in range(cfg.num_hidden_layers)
+        for projection in ("q_proj", "k_proj", "v_proj", "o_proj")
+    }
+    assert set(baseline["lora_targets"]) == attention_targets | {
         "experts.gate_proj",
         "experts.up_proj",
         "experts.down_proj",
     }
     assert baseline["lora_rank"] == 32
-    cfg = small_gpt_oss_config()
     width = cfg.hidden_size + cfg.num_local_experts * cfg.intermediate_size
     per_layer = 3 * baseline["lora_rank"] * width
     assert (

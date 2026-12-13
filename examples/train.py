@@ -28,8 +28,8 @@ from loom.cli import (
     parallelism_from_args,
 )
 from loom.hardware import require_training_gpu, resolve_peak
-from loom.layers import LoRALinear
-from loom.models import MODEL_NAMES, CausalLM, build_model
+from loom.layers.lora_config import LoRAConfig
+from loom.models import MODEL_NAMES, Model, build_model
 from loom.models.gpt_oss.packed import packed_expert_formats
 from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
@@ -51,16 +51,20 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         args.model,
         device=device,
         dtype=torch.bfloat16,
-        lora_rank=args.lora_rank,
-        lora_scope="tinker",
+        lora_adapters=[
+            LoRAConfig(
+                rank=args.lora_rank,
+                train_attn=args.train_attn,
+                train_mlp=args.train_mlp,
+                train_unembed=args.train_unembed,
+            )
+        ],
         parallelism=layout,
         weights="pretrained",
         expert_weights="mxfp4",
     )
-    if not isinstance(model, CausalLM) or not isinstance(model.lm_head, LoRALinear):
-        raise ValueError(
-            "This SFT example requires a causal LM with a LoRA output head"
-        )
+    if not isinstance(model, Model):
+        raise ValueError("This SFT example requires a loom.models.Model")
     if args.context_length > model.max_seq_len:
         raise ValueError(f"{args.model} supports contexts up to {model.max_seq_len}")
     config = TrainingConfig(
@@ -77,7 +81,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
-        head_backend="combined",
+        head_backend="combined" if args.train_unembed else "fused",
         head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
     )
     with prepare_training(
@@ -90,7 +94,7 @@ def _run_steps(
     args: argparse.Namespace,
     layout: Parallelism,
     device: torch.device,
-    model: CausalLM,
+    model: Model,
     training: PreparedTraining,
 ) -> None:
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -141,6 +145,7 @@ def _run_steps(
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
+                        lora=asdict(model.lora_adapters[0]),
                         parallelism=layout.report(),
                         fsdp_all_gather=args.fsdp_all_gather,
                         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -218,6 +223,17 @@ def main() -> None:
         default=DEFAULT_LORA_RANK,
         help="adapter rank (default: %(default)s)",
     )
+    for flag, target in (
+        ("attn", "attention projections"),
+        ("mlp", "expert MLPs"),
+        ("unembed", "the output head"),
+    ):
+        parser.add_argument(
+            f"--train-{flag}",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=f"apply LoRA to {target}",
+        )
     parser.add_argument(
         "--num-gpus",
         type=int,
@@ -286,6 +302,8 @@ def main() -> None:
         parser.error(str(error))
     if min(args.lora_rank, args.steps) < 1:
         parser.error("LoRA rank and steps must be positive")
+    if not (args.train_attn or args.train_mlp or args.train_unembed):
+        parser.error("Enable at least one LoRA target")
     if args.ep_backend is None:
         args.ep_backend = default_ep_backend(args.ep)
     if args.ep_backend == "peer" and args.ep == 1:

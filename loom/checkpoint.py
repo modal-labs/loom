@@ -144,7 +144,7 @@ def _adapter(
         "target_modules": targets,
     }
     weights = _slot_weights(layers, experts, slot)
-    if getattr(model, "lora_scope", None) == "all" or active_experts:
+    if active_experts:
         validate = getattr(model, "validate_adapter_snapshot", None)
         if validate is None:
             raise ValueError(

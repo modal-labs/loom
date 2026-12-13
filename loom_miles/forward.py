@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import aligned_document_lengths
-from loom.models.gpt_oss import GptOssLM
+from loom.models.gpt_oss import GptOss
 from loom.parallelism import ContextShard
 
 
@@ -91,7 +91,7 @@ def miles_forward(
         if isinstance(model, nn.parallel.DistributedDataParallel)
         else model
     )
-    if isinstance(base, GptOssLM) and base.ep_backend == "peer":
+    if isinstance(base, GptOss) and base.ep_backend == "peer":
         assert base.expert_parallel is not None
         group = base.expert_parallel.group
         count = tokens.numel()

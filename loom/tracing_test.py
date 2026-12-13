@@ -8,11 +8,14 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.lora_config import LoRAConfig
 from loom.tracing import capture_trace
 
 
 def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> None:
-    model = build_test_gpt_oss(lora_scope="qv", lora_rank=2)
+    model = build_test_gpt_oss(
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)]
+    )
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad])
     batch = Microbatch(torch.tensor([[1, 3, 5]]))
     path = tmp_path / "traces" / "rank0.json.gz"
@@ -33,7 +36,7 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> N
     for i in range(2):
         assert names.count(f"loom.layer.{i}.forward") == 2
         assert names.count(f"loom.layer.{i}.backward") == 2
-    for projection in ("q_proj", "v_proj"):
+    for projection in ("q_proj", "k_proj", "v_proj", "o_proj"):
         for factor in ("A", "B"):
             assert names.count(f"loom.lora.{projection}.{factor}") == 4
     assert optimizer.state and all(
@@ -51,7 +54,7 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
     tmp_path: Path,
     device: str,
 ) -> None:
-    model = build_test_gpt_oss(device=device, lora_rank=2, lora_scope="tinker")
+    model = build_test_gpt_oss(device=device, lora_rank=2)
     batch = Microbatch(torch.arange(1, 7, device=device).view(1, -1))
     path = tmp_path / "trace.json.gz"
     capture_trace(
@@ -97,7 +100,10 @@ def test_phase_trace_brackets_microbatches_and_updates_once(
     tmp_path: Path, activities: str
 ) -> None:
     device = "cuda" if "cuda" in activities else "cpu"
-    model = build_test_gpt_oss(lora_scope="qv", device=device, lora_rank=2)
+    model = build_test_gpt_oss(
+        device=device,
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)],
+    )
     model.configure_context_parallel()
     opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)

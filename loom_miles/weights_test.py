@@ -19,7 +19,7 @@ def test_miles_rollout_buckets() -> None:
     )
     from loom_miles.weights import LoomWeightIterator
 
-    model = build_test_gpt_oss(dtype=torch.bfloat16, lora_rank=4, lora_scope="tinker")
+    model = build_test_gpt_oss(dtype=torch.bfloat16, lora_rank=4)
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
@@ -88,11 +88,7 @@ def _ep_round_trip(rank: int, root: Path) -> None:
         # Full BF16 and adapter-only sync both reconstruct the HF expert order.
         for lora in (0, 4):
             torch.manual_seed(42)
-            model = build_test_gpt_oss(
-                dtype=torch.bfloat16,
-                lora_rank=lora,
-                lora_scope="tinker" if lora else None,
-            )
+            model = build_test_gpt_oss(dtype=torch.bfloat16, lora_rank=lora)
             with torch.no_grad():
                 for p in model.parameters():
                     if p.requires_grad:

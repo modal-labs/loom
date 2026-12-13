@@ -22,9 +22,10 @@ from .engine import (
     context_shard_widths,
     train_step,
 )
-from .flops import estimate_model_flops
+from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu
 from .kernels.attention.cp_layout import aligned_document_lengths
+from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .parallelism import ExpertParallel, Parallelism, default_ep_backend, expert_shards
 
@@ -201,6 +202,7 @@ def prepare_training(
     """Prepare an unwrapped model once, then release peer memory after its last step."""
     from .parameter_policy import configure_fsdp_transport
 
+    require_flop_count(model)
     layout = config.parallelism
     device = next(model.parameters()).device
     if device.type == "cuda":
@@ -359,6 +361,34 @@ def temporary_update(
                 rng.load_state_dict(cursor)
 
 
+def batch_flop_count(
+    model: nn.Module,
+    lengths: Sequence[int],
+    *,
+    adapter_slots: Sequence[int] | None = None,
+) -> FlopCount:
+    """Resolve document routing once, before calling the model's pure estimator."""
+    flop_count = require_flop_count(model)
+    adapters: tuple[LoRAConfig, ...] = getattr(model, "lora_adapters", ())
+    slots = adapter_slots if adapter_slots is not None else (0,) * len(lengths)
+    groups: dict[LoRAConfig | None, list[int]] = {}
+    for length, slot in zip(lengths, slots, strict=True):
+        if length == 0:  # An entirely padded document contributes no useful work.
+            continue
+        if not 0 <= slot < max(1, len(adapters)):
+            raise ValueError("Invalid adapter slot for FLOP accounting")
+        config = adapters[slot] if adapters else None
+        groups.setdefault(config, []).append(length)
+
+    count = FlopCount()
+    for config, docs in groups.items():
+        part = flop_count(FlopBatch(lengths=tuple(docs), lora=config))
+        if not isinstance(part, FlopCount):
+            raise TypeError("flop_count(batch) must return a FlopCount")
+        count += part
+    return count
+
+
 def step_utilization(
     model: nn.Module,
     batches: Sequence[Microbatch],
@@ -369,8 +399,9 @@ def step_utilization(
     """Global SFT model work at true and padded document lengths over the slowest rank's step."""
     rank = dist.get_rank() if dist.is_initialized() else 0
     device = batches[0].input_ids.device
-    useful, physical = [], []
-    work = [0, 0, 0, 0]
+    useful, physical, slots = [], [], []
+    real_work = padded_work = 0
+    unavailable = False
     if rank % layout.cp == 0:
         # CP peers share documents. EP places their experts on the same mesh.
         zigzag = balances_causal_shards(model) and layout.cp > 1
@@ -378,25 +409,27 @@ def step_utilization(
             if batch.packed is None:
                 rows, width = batch.input_ids.shape
                 useful.extend([width] * rows)
-                physical.extend(
-                    [sum(context_shard_widths(width, layout.cp, zigzag))] * rows
-                )
+                widths = (sum(context_shard_widths(width, layout.cp, zigzag)),) * rows
             else:
-                useful.extend(n for n in batch.packed.real_lengths if n)
+                useful.extend(batch.packed.real_lengths)
                 widths = batch.packed.physical_lengths
                 if zigzag:
                     widths = aligned_document_lengths(widths, 2 * layout.cp)
                 elif sum(widths) < layout.cp:
                     widths = (*widths[:-1], widths[-1] + layout.cp - sum(widths))
-                physical.extend(widths)
-        for offset, lengths in ((0, useful), (2, physical)):
-            if lengths:
-                count = estimate_model_flops(model, lengths)
-                if count is None:
-                    raise ValueError(
-                        "SFT model must provide estimate_flops for step MFU"
-                    )
-                work[offset : offset + 2] = [sum(lengths), count.total]
+            physical.extend(widths)
+            for first, last in batch._slot_bounds or ((0, 0),) * len(widths):
+                slots.append(first)
+                # Splitting a document at an adapter boundary would drop
+                # attention pairs across that boundary.
+                if first != last:
+                    configs = getattr(model, "lora_adapters", ())
+                    unavailable |= len(set(configs[first : last + 1])) != 1
+        if not unavailable:
+            real_work = batch_flop_count(model, useful, adapter_slots=slots).total
+            padded_work = batch_flop_count(model, physical, adapter_slots=slots).total
+    # Sum one availability flag with the totals to avoid reporting partial MFU.
+    work = [sum(useful), real_work, sum(physical), padded_work, int(unavailable)]
     peak_bytes = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
     if dist.is_initialized():
         counts = torch.tensor(work, device=device, dtype=torch.int64)
@@ -407,17 +440,19 @@ def step_utilization(
         dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
         work = counts.tolist()
         elapsed_ms, peak_bytes = maxima.tolist()
-    tokens, unpadded, padded_tokens, padded = work
+    tokens, unpadded, padded_tokens, padded, missing = work
     capacity = (
-        peak_tflops * elapsed_ms * 1e9 if peak_tflops and elapsed_ms > 0 else None
+        peak_tflops * elapsed_ms * 1e9
+        if peak_tflops and elapsed_ms > 0 and not missing
+        else None
     )
     return {
         "total_ms": elapsed_ms,
         "peak_allocated_bytes": int(peak_bytes) if device.type == "cuda" else None,
         "physical_tokens": padded_tokens,
         "unpadded_tokens": tokens,
-        "model_flops_unpadded": unpadded,
-        "model_flops_padded": padded,
+        "model_flops_unpadded": None if missing else unpadded,
+        "model_flops_padded": None if missing else padded,
         "dense_bf16_peak_tflops": peak_tflops,
         "mfu_unpadded_percent": 100 * unpadded / capacity if capacity else None,
         "mfu_padded_percent": 100 * padded / capacity if capacity else None,

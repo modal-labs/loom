@@ -17,7 +17,8 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
-from loom.models.gpt_oss import GptOssLM
+from loom.layers.lora_config import LoRAConfig
+from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.packed_test import make_packed
 from loom.parallelism import ExpertParallel, Parallelism, expert_shards
 from loom.parameter_policy import configure_parameter_numerics
@@ -104,7 +105,7 @@ def _check_expert_resume(
     for layout in (replace(mesh, fsdp=1), mesh):
         path = root / f"restore-fsdp-{layout.fsdp}"
         dcp.save({"train": source}, checkpoint_id=path)
-        target = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
+        target = build_test_gpt_oss(lora_rank=4)
         target.configure_context_parallel()
         layout.configure_experts(target)
         restored = TrainingState(
@@ -119,15 +120,17 @@ def _check_expert_resume(
 def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
     """Restore packed components from E-FSDP into the corresponding EP owner."""
 
-    def model() -> GptOssLM:
+    def model() -> GptOss:
         # The training case above already round-trips expert AdamW moments.
-        # Keep just Q/V adapters here to exercise the frozen packed weights.
-        net = build_test_gpt_oss(lora_rank=4, lora_scope="qv")
+        # Keep just attention adapters here to exercise the frozen packed weights.
+        net = build_test_gpt_oss(
+            lora_adapters=[LoRAConfig(4, train_mlp=False, train_unembed=False)]
+        )
         for layer in net.backbone.layers:
             layer.mlp.experts = make_packed(net.backbone.config)
         return net
 
-    def state(net: GptOssLM, layout: Parallelism) -> TrainingState:
+    def state(net: GptOss, layout: Parallelism) -> TrainingState:
         layout.configure_experts(net)
         job = TrainingState(
             *training_optimizer(net, torch.device("cpu"), 0.001, parallelism=layout)
@@ -166,9 +169,9 @@ def _compare(rank: int, root: Path) -> None:
     try:
         cp = mesh.create_context_group()
         torch.manual_seed(71)
-        model = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
+        model = build_test_gpt_oss(lora_rank=4)
         torch.manual_seed(71)
-        reference = build_test_gpt_oss(lora_rank=4, lora_scope="tinker")
+        reference = build_test_gpt_oss(lora_rank=4)
         # Make one EP owner empty in the first group while its E-FSDP peer
         # receives tokens, forcing a matching zero-gradient reduction.
         with torch.no_grad():

@@ -14,8 +14,8 @@ import torch.distributed as dist
 
 from loom import bench
 from loom._testing import build_test_gpt_oss, run_cpu_workers, use_small_gpt_oss
-from loom.flops import estimate_model_flops
 from loom.parallelism import Parallelism
+from loom.train import batch_flop_count
 
 
 @use_small_gpt_oss()
@@ -120,8 +120,7 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
         )
 
     model = build_test_gpt_oss(lora_rank=2)
-    work = estimate_model_flops(model, lengths)
-    assert work is not None
+    work = batch_flop_count(model, lengths)
     assert report["mfu"]["global_flops_per_step"] == {
         **asdict(work),
         "total": work.total,

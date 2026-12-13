@@ -7,12 +7,41 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 
+from ..flops import FlopBatch, FlopCount
 from .adapter_routing import current_adapter_routing, routed_rows
-from .linear import Linear, project_attention_qkv
+from .linear import Linear, linear_flops, project_attention_qkv
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
+
+
+def attention_flops(
+    batch: FlopBatch,
+    *,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    input_grad: bool,
+    window: int | None = None,
+) -> FlopCount:
+    """Q/K/V/O projections and the two contractions over visible causal pairs."""
+    rank = batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+    q_width, kv_width = heads * head_dim, kv_heads * head_dim
+    q = linear_flops(batch, width, q_width, rank=rank, input_grad=input_grad)
+    kv = linear_flops(batch, width, kv_width, rank=rank, input_grad=input_grad)
+    # Q, K and V share the same training target. Each contraction has
+    # two input adjoints when gradients flow through the attention map.
+    grad = bool(q.backward)
+    pairs = 0
+    for n in batch.lengths:
+        visible = n if window is None else min(n, window)
+        pairs += visible * (visible + 1) // 2 + (n - visible) * visible
+    work = 4 * q_width * pairs
+    attention = FlopCount(forward=work, backward_activation=2 * work if grad else 0)
+    out = linear_flops(batch, q_width, width, rank=rank, input_grad=grad)
+    return q + kv + kv + attention + out
 
 
 class CausalAttention(nn.Module):
@@ -23,6 +52,17 @@ class CausalAttention(nn.Module):
         self.k_proj = Linear(width, width, bias=False)
         self.v_proj = Linear(width, width, bias=False)
         self.o_proj = Linear(width, width, bias=False)
+
+    def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
+        width = self.q_proj.in_features
+        return attention_flops(
+            batch,
+            width=width,
+            heads=self.heads,
+            kv_heads=self.heads,
+            head_dim=width // self.heads,
+            input_grad=input_grad,
+        )
 
     def forward(
         self,

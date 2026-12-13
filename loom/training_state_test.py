@@ -9,6 +9,7 @@ from torch.distributed.tensor import DTensor
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
+from loom.layers.lora_config import LoRAConfig
 from loom.parallelism import Parallelism
 from loom.train import training_optimizer
 from loom.training_state import TrainingState
@@ -76,7 +77,8 @@ def test_dcp_restores_lazy_adamw_slots(
 
     def new_state() -> TrainingState:
         model = build_test_gpt_oss(
-            device=device, lora_scope="qv", lora_rank=2, num_adapters=3
+            device=device,
+            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3,
         )
         opt = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad),
@@ -139,7 +141,9 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
     from torch.distributed.checkpoint.state_dict import get_state_dict
 
     def new_state() -> TrainingState:
-        model = build_test_gpt_oss(lora_scope="qv", lora_rank=2, num_adapters=2)
+        model = build_test_gpt_oss(
+            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 2
+        )
         return TrainingState(
             model, torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
         )
@@ -259,7 +263,9 @@ def _fsdp_resume(rank: int, root: Path) -> None:
 
         def state(*, sharded: bool) -> TrainingState:
             # Odd adapter ranks exercise uneven parameter and moment shards.
-            model = build_test_gpt_oss(lora_scope="qv", lora_rank=3)
+            model = build_test_gpt_oss(
+                lora_adapters=[LoRAConfig(3, train_mlp=False, train_unembed=False)]
+            )
             if sharded:
                 Parallelism(num_gpus=2, fsdp=2).configure_fsdp(model)
             trainable = (p for p in model.parameters() if p.requires_grad)

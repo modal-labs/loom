@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import cast
 
 import torch
@@ -23,7 +24,7 @@ from miles.utils.workers.rpc.common.wire_types import Pickled
 from loom.engine import StepRunner
 
 from . import checkpoint
-from .model import build_model
+from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
 from .weights import LoomWeightIterator
@@ -95,19 +96,13 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.prof.on_init_end()
         return int(args.start_rollout_id)
 
-    # Miles supplies the global, unpadded sequence lengths. Account for the
-    # trainable adapter graph and frozen base once across the training world.
     @property
     def _fwd_tflops(self) -> Callable[[list[int]], float]:
-        return lambda seq_lens: (
-            self.model.estimate_flops(seq_lens).forward / self._world_size / 1e12
-        )
+        return partial(policy_tflops, self.model, self._world_size, forward_only=True)
 
     @property
     def _train_tflops(self) -> Callable[[list[int]], float]:
-        return lambda seq_lens: (
-            self.model.estimate_flops(seq_lens).total / self._world_size / 1e12
-        )
+        return partial(policy_tflops, self.model, self._world_size)
 
     def _step_runner(self) -> MilesStepRunner:
         # The two runners expose identical StepMetrics fields via separate dataclasses.

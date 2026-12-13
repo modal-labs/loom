@@ -10,8 +10,9 @@ import torch.distributed.checkpoint as dcp
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
+from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
-from loom.models.gpt_oss import GptOssLM
+from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState
 
@@ -118,10 +119,9 @@ def _train_resume(rank: int, root: str, world: int) -> None:
         cp = mesh.create_context_group()
         serial = _state(mesh=None, seed=417)
         local = _state(mesh=mesh, seed=417)
-        assert isinstance(local.model, GptOssLM) and isinstance(serial.model, GptOssLM)
-        assert local.model.estimate_flops([5, 3, 6]) == serial.model.estimate_flops(
-            [5, 3, 6]
-        )
+        assert isinstance(local.model, GptOss) and isinstance(serial.model, GptOss)
+        workload = FlopBatch(lengths=(5, 3, 6), lora=serial.model.lora_adapters[1])
+        assert local.model.flop_count(workload) == serial.model.flop_count(workload)
         for step in range(2):
             batches = _batches(step, replica)
             whole_batch = [b for i in range(mesh.dp) for b in _batches(step, i)]
