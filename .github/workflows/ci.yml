@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Ruff and ty
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - &setup-uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          activate-environment: true
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - &install
+        name: Install CPU dependencies
+        shell: bash
+        run: |
+          # Keep the locked PyPI Triton wheel. The PyTorch index serves a different build.
+          uv export --locked --extra dev --prune torch --no-emit-project |
+            uv pip install --no-deps -r -
+          uv pip install --no-sources --torch-backend cpu -e .
+      - name: Check formatting
+        run: ruff format --check
+      - name: Lint
+        run: ruff check
+      - name: Type check
+        run: ty check
+
+  cpu:
+    name: CPU tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *setup-uv
+      - *install
+      - name: CPU tests
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: pytest -m 'not gpu' -n 2 -q -rs

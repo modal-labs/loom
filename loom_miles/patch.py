@@ -1,0 +1,207 @@
+"""Register Loom on the Miles driver, leaving its native trainer selections intact."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from functools import wraps
+from typing import Any
+
+_ACTOR = "loom_miles.actor.LoomTrainRayActor"
+_ArgsProvider = Callable[[argparse.ArgumentParser], argparse.ArgumentParser]
+
+
+def _validate_lora(args: argparse.Namespace) -> None:
+    """Resolve the same HF targets that the rollout engine receives."""
+    from miles.utils.lora.arguments import _resolve_lora_targets, load_hf_config
+    from miles.utils.lora.utils import targets_expert_leaves
+
+    if args.multi_lora_n_adapters:
+        raise ValueError(
+            "Loom's Miles actor supports a single adapter per training job"
+        )
+    if args.lora_adapter_path or args.lora_adapter_convert_save:
+        raise ValueError("Use --load to resume a Loom training checkpoint")
+    if args.lora_rank < 0:
+        raise ValueError("--lora-rank must be nonnegative")
+    args.multi_lora = False
+    args.lora_type = args.lora_type or "canonical_lora"
+    if not args.lora_rank:
+        return
+    if args.lora_alpha is None:
+        args.lora_alpha = args.lora_rank
+    if (
+        args.lora_alpha != args.lora_rank
+        or args.lora_type != "canonical_lora"
+        or args.lora_dropout
+    ):
+        raise ValueError(
+            "Loom requires canonical_lora, alpha equal to rank and zero dropout"
+        )
+    if args.lora_train_only or args.check_weight_update_equal:
+        raise ValueError("Loom LoRA requires adapter-only weight updates")
+    args.hf_lora_targets = _resolve_lora_targets(
+        args, load_hf_config(args.hf_checkpoint)
+    )
+    args.lora_adapter_targets = list(args.hf_lora_targets)
+    if (
+        targets_expert_leaves(args.hf_lora_targets)
+        and not args.experts_shared_outer_loras
+    ):
+        raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
+    if args.experts_shared_outer_loras:
+        args.sglang_experts_shared_outer_loras = True
+
+
+def _validate_config(config: Any) -> None:
+    """Check resolved options, including the offload defaults chosen by Miles."""
+    from .parallel import parallelism
+
+    backend = config.backend
+    layout = parallelism(backend)
+    if layout.cp > 1:
+        if config.allgather_cp:
+            raise ValueError("Loom CP requires zigzag slicing. Remove --allgather-cp")
+        # Each zigzag shard holds two equal chunks, including any alignment tail.
+        pad = config.data_pad_size_multiplier
+        if pad != 1 and (pad < 2 or pad % 2):
+            raise ValueError(
+                "Loom CP requires --data-pad-size-multiplier 1 or a positive even number"
+            )
+    if backend.global_batch_size is None or backend.global_batch_size < 1:
+        raise ValueError(
+            "The Miles learning rate schedule requires a positive --global-batch-size"
+        )
+    if not config.use_dynamic_global_batch_size:
+        micro = 1 if config.use_dynamic_batch_size else backend.micro_batch_size
+        if micro < 1 or backend.global_batch_size % (layout.dp * micro):
+            raise ValueError(
+                f"--global-batch-size must be divisible by DP ({layout.dp}) "
+                "times the fixed --micro-batch-size, or by DP for dynamic batches"
+            )
+    if backend.save and (backend.async_save or backend.no_save_optim):
+        raise ValueError("Loom uses synchronous Miles checkpoints with optimizer state")
+    if config.offload_train or backend.optimizer_cpu_offload:
+        raise ValueError("Loom requires GPU-resident training state")
+    if (
+        config.lora_rank
+        and config.colocate
+        and config.offload_rollout
+        and not config.lora_base_cpu_backup
+    ):
+        raise ValueError(
+            "Colocated LoRA rollout offload requires --lora-base-cpu-backup"
+        )
+    if (
+        backend.optimizer != "adam"
+        or backend.fp16
+        or backend.kernel_backend != "native"
+    ):
+        raise ValueError("Loom requires AdamW, BF16 and native kernels")
+    if not config.lora_rank and backend.keep_fp32_master:
+        raise ValueError(
+            "Set --lora-rank for FP32 adapters or --no-keep-fp32-master for full BF16 training"
+        )
+    if (
+        config.true_on_policy_mode
+        or config.use_routing_replay
+        or config.use_rollout_routing_replay
+    ):
+        raise ValueError(
+            "Loom does not implement Miles routing replay or true-on-policy mode"
+        )
+    if config.use_critic or config.ref_update_interval:
+        raise ValueError(
+            "Loom supports a policy actor with an optional fixed reference"
+        )
+
+
+def patch_miles() -> None:
+    """Add --train-backend loom to Miles' Python and Ray entrypoints, once per driver."""
+    from miles.backends.fsdp_utils import arguments as fsdp_args
+    from miles.ray.specs.train import TrainerSpec
+    from miles.utils import arguments
+
+    if getattr(TrainerSpec, "_loom_patched", False):
+        return
+
+    # Both Miles' preliminary parser and its full parser use this provider.
+    # Keep the public selection distinct until the backend-specific args are built.
+    add_arguments = arguments.AllConfig.add_arguments
+    detect = arguments.parse_args_train_backend
+    load = fsdp_args.load_fsdp_args
+    validate = arguments.validate_lora_args
+    create = TrainerSpec.create
+
+    # Miles' preliminary parser consumes --help before backend flags are added.
+    # Defer Loom's help to the full parser, leaving native backend discovery intact.
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument("--train-backend")
+
+    def loom_selected() -> bool:
+        return selector.parse_known_args()[0].train_backend == "loom"
+
+    def add_backend(parser: argparse.ArgumentParser) -> None:
+        add_arguments(parser=parser)
+        backend = parser._option_string_actions["--train-backend"]
+        if backend.choices is not None:
+            backend.choices = (*backend.choices, "loom")
+
+    @wraps(detect)
+    def detect_backend() -> str:
+        # Use Miles' typed FSDP options, including LR scheduling and checkpoint flags.
+        return "fsdp" if loom_selected() else detect()
+
+    @wraps(load)
+    def load_backend(
+        extra_args_provider: _ArgsProvider | None = None,
+    ) -> argparse.Namespace:
+        if extra_args_provider is None or not loom_selected():
+            return load(extra_args_provider)
+        # Register EP before Miles captures which fields belong to config.backend.
+        parser = fsdp_args.build_fsdp_parser()
+        parser.prog = "Loom training (Miles)"
+        cp = parser._option_string_actions["--context-parallel-size"]
+        cp.help = (
+            "Ranks sharing each document via zigzag context parallelism (default 1)."
+        )
+        parser.add_argument(
+            "--expert-model-parallel-size",
+            type=int,
+            default=1,
+            help="Ranks sharing each expert bank (default 1).",
+        )
+        args = fsdp_args.load_args_from_parser(extra_args_provider(parser))
+        # Miles checks native FSDP's CP=1 before it dispatches backend validation.
+        # Restore Loom's degree below, before constructing the typed config.
+        args._loom_cp, args.context_parallel_size = args.context_parallel_size, 1
+        return args
+
+    @wraps(validate)
+    def validate_backend(args: argparse.Namespace) -> None:
+        if args.train_backend != "loom":
+            return validate(args)
+        args.context_parallel_size = vars(args).pop("_loom_cp")
+        if args.cluster_backend != "ray":
+            raise ValueError("Loom requires the Miles Ray launcher")
+        _validate_lora(args)
+        args.train_backend = "fsdp"
+        args.train_env_vars = {**args.train_env_vars, "LOOM_MILES_BACKEND": "1"}
+
+    def create_spec(cls: type, config: Any) -> Any:
+        spec = create(config)
+        if (
+            config.train_backend == "fsdp"
+            and config.train_env_vars.get("LOOM_MILES_BACKEND") == "1"
+        ):
+            _validate_config(config)
+            # Ray imports this path in another process. No worker-local registry patch.
+            return spec.model_copy(update={"worker_class": _ACTOR})
+        return spec
+
+    setattr(arguments.AllConfig, "add_arguments", staticmethod(add_backend))
+    setattr(arguments, "parse_args_train_backend", detect_backend)
+    setattr(fsdp_args, "load_fsdp_args", load_backend)
+    setattr(arguments, "validate_lora_args", validate_backend)
+    setattr(TrainerSpec, "create", classmethod(create_spec))
+    setattr(TrainerSpec, "_loom_patched", True)

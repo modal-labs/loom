@@ -1,0 +1,125 @@
+"""Miles Ray worker for the Loom trainer. Imported directly by worker class path."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from functools import partial
+from typing import cast
+
+import torch
+import torch.distributed as dist
+from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.data.rollout import DataIterator
+from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+from miles.backends.training_utils.torch_native.step_runner import (
+    StepRunner as MilesStepRunner,
+)
+from miles.utils.context_utils import with_defer
+from miles.utils.ft_utils.indep_dp import IndepDPInfo
+from miles.utils.profile_utils import TrainProfiler
+from miles.utils.timer import Timer
+from miles.utils.tracking_utils.tracking import init_tracking
+from miles.utils.workers.rpc.common.wire_types import Pickled
+
+from loom.engine import StepRunner
+
+from . import checkpoint
+from .model import build_model, policy_tflops
+from .parallel import initialize_parallelism, parallelism
+from .runner import PolicyRunner, enable_loom_scoring
+from .weights import LoomWeightIterator
+
+
+class LoomTrainRayActor(TorchNativeTrainRayActor):
+    backend_name = "loom"
+
+    @with_defer(lambda: Timer().start("train_wait"))
+    def init(
+        self,
+        args: Pickled,
+        role: str,
+        *,
+        ckpt_load_config: MegatronCkptLoadConfig | None = None,
+        with_ref: bool = False,
+        with_opd_teacher: bool = False,
+        recv_ckpt_src_rank: int | None = None,
+        indep_dp_info: IndepDPInfo,
+        indep_dp_store_addr: str | None,
+    ) -> int:
+        if role != "actor" or with_opd_teacher or ckpt_load_config is not None:
+            raise ValueError("Loom supports the Miles torch-native policy actor")
+        if (
+            recv_ckpt_src_rank is not None
+            or indep_dp_info.quorum_id
+            or indep_dp_store_addr
+        ):
+            raise ValueError("Independent DP recovery is unsupported by Loom")
+        self._init_common(args, role, with_ref)
+        experts = initialize_parallelism(parallelism(args.backend))
+        if args.debug_rollout_only:
+            return 0
+        if args.loss_type == "score_centering":
+            enable_loom_scoring()
+        if dist.get_rank() == 0:
+            init_tracking(args, primary=False)
+        if args.start_rollout_id is None:
+            args.start_rollout_id = 0
+        self.prof = TrainProfiler(args)
+        self.load_hf_assets()
+        if not args.lora_rank and getattr(self.hf_config, "quantization_config", None):
+            raise ValueError("Quantized GPT-OSS rollout weights require --lora-rank")
+        device = torch.device("cuda", torch.cuda.current_device())
+        torch.manual_seed(args.backend.seed)
+        self.model = build_model(args, device, expert_parallel=experts)
+        self.runner = PolicyRunner(self.model, args, device)
+        self.model_parts = [self.model]
+        self.optimizer = self.runner.optimizer
+        assert self.optimizer is not None
+        self.optimizers = [self.optimizer]
+        self.lr_scheduler = self.runner.lr_scheduler
+        self.global_step = self.micro_step = 0
+        self.max_tokens_per_gpu = args.max_tokens_per_gpu
+
+        if with_ref:
+            reference = build_model(
+                args, device, reference=True, expert_parallel=experts
+            )
+            self.ref_runner = cast(
+                MilesStepRunner,
+                StepRunner(reference, None, forward_fn=self.runner.forward_fn),
+            )
+        self.weight_updater = self._build_weight_updater(
+            self.model, LoomWeightIterator.build
+        )
+        checkpoint.load(self)
+        self._restore_published_weight_version(int(args.start_rollout_id))
+        self.prof.on_init_end()
+        return int(args.start_rollout_id)
+
+    @property
+    def _fwd_tflops(self) -> Callable[[list[int]], float]:
+        return partial(policy_tflops, self.model, self._world_size, forward_only=True)
+
+    @property
+    def _train_tflops(self) -> Callable[[list[int]], float]:
+        return partial(policy_tflops, self.model, self._world_size)
+
+    def _step_runner(self) -> MilesStepRunner:
+        # The two runners expose identical StepMetrics fields via separate dataclasses.
+        return cast(MilesStepRunner, self.runner)
+
+    def _optimizer_steps(
+        self,
+        runner: MilesStepRunner,
+        data_iterator: DataIterator,
+        num_microbatches: list[int],
+        rollout_id: int,
+    ) -> None:
+        super()._optimizer_steps(runner, data_iterator, num_microbatches, rollout_id)
+        # Miles persists these counters, but the torch-native loop only logs
+        # rollout-local step indices. Exclude forward-only and compile passes.
+        self.global_step += len(num_microbatches)
+        self.micro_step += sum(num_microbatches)
+
+    def _save_checkpoint(self, rollout_id: int) -> None:
+        checkpoint.save(self, rollout_id)

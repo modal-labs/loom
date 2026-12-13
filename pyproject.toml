@@ -1,0 +1,80 @@
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "loom"
+version = "0.0.1"
+description = "A PyTorch training engine for distributed mixture-of-experts models and multi-LoRA fine-tuning."
+license = "MIT"
+license-files = ["LICENSE", "NOTICE", "licenses/Apache-2.0.txt"]
+requires-python = ">=3.13"
+dependencies = [
+    "torch==2.15.0",
+    "triton; sys_platform == 'linux'",
+    "transformers>=5.19,<6",
+    "accelerate==1.12.0",
+    "numpy>=1.26",
+    "safetensors>=0.4.3",
+    "modal>=1.7,<2",
+    "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz ; sys_platform == 'linux'",
+    "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux'",
+    "nvidia-cudnn-frontend==1.35.1; sys_platform == 'linux'",
+    "flash-attn-4[cu13]==4.0.0b43; sys_platform == 'linux'",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.8,<4",
+    "peft==0.18.0",
+    "ruff>=0.9.6,<1",
+    "ty>=1.4.0",
+]
+
+[dependency-groups]
+examples = ["ijson>=3.3,<4"]
+
+[tool.uv]
+default-groups = ["examples"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
+
+[tool.ruff]
+target-version = "py313"
+include = ["*.py", "*.pyi", "pyproject.toml"]
+extend-exclude = ["benchmarks"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "ANN", "I", "TID251"]
+# Dynamic framework boundaries may explicitly accept Any.
+ignore = ["ANN401"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"triton.next_power_of_2".msg = "Use loom.kernels.triton_utils.next_power_of_2. SGLang can replace Triton's helper with a host-only function."
+
+[tool.ty.analysis]
+# Triton JIT replaces device signatures with host launchers and evaluates
+# constexpr annotations itself. Keep checking the Python around the kernels.
+replace-imports-with-any = ["triton", "triton.**"]
+# Miles is supplied by the calling application. CUTLASS uses an executable
+# .pth file and cuda.bindings.driver is a binary module without stubs.
+allowed-unresolved-imports = ["miles", "miles.**", "cutlass", "cutlass.**", "cuda.bindings.driver"]
+
+[tool.uv.build-backend]
+module-name = ["loom", "loom_miles"]
+module-root = ""
+source-exclude = ["*_test.py", "_testing.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["loom", "loom_miles", "examples"]
+markers = [
+    "gpu(count=1, sm=None, sm_min=0): require local CUDA GPUs with an exact SM from a tuple or a minimum SM",
+]

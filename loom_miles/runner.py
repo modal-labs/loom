@@ -1,0 +1,110 @@
+"""Loom execution with Miles' optimizer, loss and batch conventions."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from functools import cache, partial
+from typing import Any
+
+import torch
+from torch import nn
+
+from loom.engine import StepMetrics, StepRunner
+from loom.train import training_optimizer
+
+from .forward import miles_forward
+from .parallel import parallelism
+
+
+@cache
+def enable_loom_scoring() -> None:
+    """Use Loom for the dense score-centering case in this Ray worker."""
+    from miles.backends.training_utils.loss.hub.score_centering.selected_log_probs import (
+        _SelectedLogProbs,
+    )
+
+    from loom.kernels.logprobs import logprobs_extract
+
+    # Miles handles ID validation, chunking, temperature, and restricted
+    # sampling support before calling this autograd function.
+    original = _SelectedLogProbs.apply
+
+    def apply(
+        logits: torch.Tensor,
+        ids: torch.Tensor,
+        group: torch.distributed.ProcessGroup | None,
+        vocab_size: int,
+        with_entropy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not with_entropy
+            and group is None
+            and vocab_size == logits.size(1)
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+        ):
+            selected = logprobs_extract(logits, ids.masked_fill(ids == -1, -100))
+            return selected, logits.new_zeros(logits.size(0))
+        return original(logits, ids, group, vocab_size, with_entropy)
+
+    setattr(_SelectedLogProbs, "apply", staticmethod(apply))
+
+
+class PolicyRunner(StepRunner):
+    """Miles controls step boundaries and which tokens contribute to the loss."""
+
+    def __init__(self, model: nn.Module, args: Any, device: torch.device) -> None:
+        from miles.backends.fsdp_utils.lr_scheduler import get_lr_scheduler
+        from miles.backends.training_utils.parallel import get_parallel_state
+
+        backend = args.backend
+        layout = parallelism(backend)
+        self.cp = layout.cp
+        runner, optimizer = training_optimizer(
+            model,
+            device,
+            backend.lr,
+            broadcast_buffers=False,
+            parallelism=layout,
+        )
+        for group in optimizer.param_groups:
+            group.update(
+                betas=(backend.adam_beta1, backend.adam_beta2),
+                eps=backend.adam_eps,
+                weight_decay=backend.weight_decay,
+            )
+        cp_group = get_parallel_state().cp.group if self.cp > 1 else None
+        super().__init__(
+            runner, optimizer, forward_fn=partial(miles_forward, cp_group=cp_group)
+        )
+        self.clip_grad = backend.clip_grad
+        self.lr_scheduler = get_lr_scheduler(args, optimizer)
+
+    def forward_backward_step(
+        self,
+        batches: Iterable[dict],
+        loss_closure: Callable[[torch.Tensor, dict], tuple[torch.Tensor, dict]],
+    ) -> list[dict]:
+        # Miles scales each local loss for a DP mean. Loom averages across
+        # DP x CP, so sum the disjoint response slices over CP exactly once.
+        def scaled(logits: torch.Tensor, batch: dict) -> tuple[torch.Tensor, dict]:
+            loss, log = loss_closure(logits, batch)
+            return loss * self.cp, log
+
+        return super().forward_backward_step(
+            batches, scaled if self.cp > 1 else loss_closure
+        )
+
+    def apply_step(self, *, max_grad_norm: float | None = None) -> StepMetrics:
+        metrics = super().apply_step(
+            max_grad_norm=self.clip_grad if max_grad_norm is None else max_grad_norm
+        )
+        self.lr_scheduler.step()
+        assert self.optimizer is not None
+        return StepMetrics(
+            metrics.grad_norm,
+            {
+                f"lr-pg_{i}": group["lr"]
+                for i, group in enumerate(self.optimizer.param_groups)
+            },
+        )

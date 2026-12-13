@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from copy import deepcopy
+
+import pytest
+import torch
+
+from loom._testing import build_test_gpt_oss
+from loom.kernels.attention._testing import reference_attention
+from loom_miles.forward import miles_forward
+
+
+@pytest.mark.parametrize(
+    ("layout", "slots"),
+    [("thd", (2, 0)), ("thd", None), ("bshd", (2, 0)), ("bshd", None)],
+)
+@reference_attention()
+def test_miles_response_logits_and_gradients_match_independent_documents(
+    layout: str,
+    slots: tuple[int, int] | None,
+) -> None:
+    torch.manual_seed(17)
+    model = build_test_gpt_oss(lora_rank=2, num_adapters=3 if slots else 1)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.requires_grad:
+                p.normal_(std=0.05)
+    reference = deepcopy(model)
+    docs = [torch.tensor([3, 4, 5, 6]), torch.tensor([7, 8])]
+    batch: dict = {
+        "total_lengths": [4, 2],
+        "response_lengths": [2, 1],
+        "loss_masks": [torch.tensor([1, 0]), torch.tensor([1])],
+        "unconcat_tokens": docs,
+    }
+    if slots is not None:
+        batch["adapter_slots"] = slots
+    if layout == "thd":
+        model.configure_context_parallel()
+        batch.update(
+            tokens=torch.tensor([[3, 4, 5, 6, 7, 8, 0, 0]]),
+            position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 0, 0]]),
+            cu_seqlens_host=(0, 4, 6, 8),
+            cu_seqlens=torch.tensor([0, 4, 6, 8], dtype=torch.int32),
+        )
+    else:
+        batch.update(
+            tokens=torch.tensor([[3, 4, 5, 6], [7, 8, 0, 0]]),
+            position_ids=torch.tensor([[0, 1, 2, 3], [0, 1, 0, 0]]),
+            max_seq_lens=[4, 4],
+        )
+
+    logits = miles_forward(model, batch)
+    assert logits.shape == (*batch["tokens"].shape, model.vocab_size)
+    if layout == "thd":
+        actual = [logits[0, :4], logits[0, 4:6]]
+        # The alignment tail is fully masked by Miles.
+    else:
+        actual = [logits[0, :4], logits[1, :2]]
+    expected = [
+        reference(doc[None], adapter_slots=torch.full_like(doc[None], slots[i]))[0]
+        if slots
+        else reference(doc[None])[0]
+        for i, doc in enumerate(docs)
+    ]
+
+    def response_loss(logit_rows: Sequence[torch.Tensor]) -> torch.Tensor:
+        loss = logit_rows[0].new_zeros(())
+        for scores, doc, length, mask in zip(
+            logit_rows,
+            docs,
+            batch["response_lengths"],
+            batch["loss_masks"],
+            strict=True,
+        ):
+            response_scores = scores[-length - 1 : -1].log_softmax(-1)
+            logprobs = response_scores.gather(-1, doc[-length:, None]).squeeze(-1)
+            loss = loss - (logprobs * mask).sum()
+        return loss
+
+    torch.testing.assert_close(actual, expected)
+    response_loss(actual).backward()
+    response_loss(expected).backward()
+    for name, p in model.named_parameters():
+        torch.testing.assert_close(p.grad, reference.get_parameter(name).grad)
+        if slots and ".extra_adapters.0." in name:
+            assert p.grad is None
+
+
+def test_sharded_or_ambiguous_miles_pack_rejected() -> None:
+    model = build_test_gpt_oss()
+    batch = {"tokens": torch.tensor([[3, 4, 5]]), "total_lengths": [4, 2]}
+    with pytest.raises(ValueError, match="CP=1"):
+        miles_forward(model, batch)
+    batch["cu_seqlens_host"] = (0, 4, 6)
+    with pytest.raises(ValueError, match="CP=1"):
+        miles_forward(model, batch)

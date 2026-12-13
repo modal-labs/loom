@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import sys
+from collections.abc import Sequence
+
+import pytest
+import torch
+
+from loom.flops import FlopBatch, FlopCount
+from loom.layers import LoRALinear
+from loom.layers.lora_config import LoRAConfig
+from loom.models import build_model
+from loom.train import batch_flop_count, prepare_training
+
+
+def visible_pairs(lengths: Sequence[int], window: int | None = None) -> int:
+    return sum(
+        1
+        for length in lengths
+        for q in range(length)
+        for k in range(q + 1)
+        if window is None or q - k < window
+    )
+
+
+def test_gpt_oss_gqa_window_and_active_experts() -> None:
+    model = build_model("gpt-oss-20b", device="meta")
+    blocks, width, q_heads, kv_heads, head = 24, 2880, 64, 8, 64
+    experts, top_k, ff, vocab = 32, 4, 2880, 201088
+    lengths = [132, 3]  # Includes a partial sliding window and a saturated one.
+    rows = sum(lengths)
+    q, kv = q_heads * head, kv_heads * head
+    projections = width * (q + kv + kv) + q * width
+    router = width * experts
+    active_experts = top_k * (width * 2 * ff + ff * width)
+    head_linear = (rows - len(lengths)) * width * vocab
+    linear = 2 * (rows * blocks * (projections + router + active_experts) + head_linear)
+    attention = (
+        4 * q * (blocks // 2) * (visible_pairs(lengths, 128) + visible_pairs(lengths))
+    )
+    assert model.flop_count(FlopBatch(lengths=tuple(lengths))) == FlopCount(
+        linear + attention, linear + 2 * attention, linear
+    )
+
+
+def test_custom_models_must_report_flops(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = torch.nn.Embedding(9, 9)
+    setattr(model, "vocab_size", 9)
+    monkeypatch.setattr(
+        sys.modules[__name__], "build_custom", lambda **kwargs: model, raising=False
+    )
+    with pytest.raises(TypeError, match="flop_count"):
+        build_model(f"{__name__}:build_custom", device="cpu")
+    with pytest.raises(TypeError, match="flop_count"), prepare_training(model, lr=1e-3):
+        pass
+    setattr(model, "flop_count", lambda batch: FlopCount(batch.tokens))
+    assert batch_flop_count(model, [5, 2]) == FlopCount(forward=7)
+    with pytest.raises(ValueError, match="two tokens"):
+        batch_flop_count(model, [1])
+
+
+def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
+    base = build_model("gpt-oss-20b", device="meta")
+    mixed = build_model("gpt-oss-20b", device="meta", lora_rank=8, num_adapters=4)
+    workload = FlopBatch(lengths=(512, 514), lora=LoRAConfig(64, train_unembed=False))
+    assert base.flop_count(workload) == mixed.flop_count(workload)
+    assert base.flop_count(workload) != base.flop_count(
+        FlopBatch(lengths=workload.lengths)
+    )
+    # The resident adapter trains the head, but the requested one does not.
+    head = mixed.lm_head
+    assert isinstance(head, LoRALinear)
+    assert head.flop_count(workload).backward_weight == 0
+
+
+def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:
+    from loom.models.gpt_oss.packed import PackedExperts
+
+    model = build_model(
+        "gpt-oss-20b",
+        device="meta",
+        dtype=torch.bfloat16,
+        lora_adapters=[LoRAConfig(8, train_mlp=False, train_unembed=False)],
+    )
+    dense_count = batch_flop_count(model, [512, 514])
+    dense = model.expert_precision("eager", pretrained=True)
+    parameters = sum(p.numel() for p in model.parameters())
+    for layer in model.backbone.layers:
+        layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
+    packed = model.expert_precision("eager", pretrained=True)
+    assert batch_flop_count(model, [512, 514]) == dense_count
+    assert sum(p.numel() for p in model.parameters()) == parameters
+    logical = packed["logical_projection_elements"]
+    assert logical == dense["logical_projection_elements"]
+    assert packed["resident_projection_bytes"] == logical * 17 // 32
+    assert dense["resident_projection_bytes"] == logical * 2
+    assert packed["resident_format"] == "mxfp4_e2m1_e8m0"
+    assert packed["forward_arithmetic"] == packed["input_gradient_arithmetic"] == "bf16"
+    assert (
+        packed["router_score_dtype"]
+        == packed["router_weight_dtype"]
+        == "torch.bfloat16"
+    )
+
+
+def test_packed_backend_switching_and_metadata() -> None:
+    pytest.importorskip("triton")
+    from loom.kernels.moe.mxfp4_mlp import fused_forward, tile_fused_forward
+    from loom.models.gpt_oss.experts import configure_experts
+    from loom.models.gpt_oss.packed import PackedExperts
+
+    model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
+    for layer in model.backbone.layers:
+        layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
+    for backend, expected, decode in [
+        ("fused-tiles", tile_fused_forward, "inside_gemm_tile"),
+        ("fused", fused_forward, "temporary_bf16_projection"),
+        ("eager", PackedExperts.forward, "temporary_bf16_projection"),
+    ]:
+        configure_experts(model.backbone, backend)
+        assert model.backbone.layers[0].mlp.experts.forward.__func__ is expected
+        metadata = model.expert_precision(backend, pretrained=True)
+        assert metadata["weight_decode"] == decode

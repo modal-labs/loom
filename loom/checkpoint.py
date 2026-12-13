@@ -1,0 +1,399 @@
+"""PEFT linear adapters and native GPT-OSS snapshots with shared expert factors."""
+
+from __future__ import annotations
+
+import errno
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, cast
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
+from torch.nn.parallel import DistributedDataParallel
+
+from .adapters import AdapterSlot
+from .layers import LoRALinear
+from .layers.expert_lora import ExpertLoRA
+from .layers.lora_config import LoRAConfig
+from .parallelism import expert_shards
+
+_PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
+_EXPERT_FILES = ("loom_adapter_config.json", "loom_adapter.safetensors")
+_EXPERT_FORMAT = "loom.gpt_oss_lora.v1"
+_EXPERT_AXES = {
+    "gate_proj": {"lora_A": None, "lora_B": 0},
+    "up_proj": {"lora_A": None, "lora_B": 0},
+    "down_proj": {"lora_A": 0, "lora_B": None},
+}
+
+
+def _slot_weights(
+    layers: Mapping[str, LoRALinear], experts: Mapping[str, ExpertLoRA], slot: int
+) -> dict[str, Tensor]:
+    weights = {
+        f"{path}.{key}.weight": getattr(layer.adapter_for_slot(slot), key).weight
+        for path, layer in layers.items()
+        if layer.adapter_for_slot(slot).lora_A.out_features
+        for key in ("lora_A", "lora_B")
+    }
+    for path, layer in experts.items():
+        bank = path.removesuffix(".expert_lora")
+        factors = layer.adapter_for_slot(slot)
+        if not factors.gate_A.size(0):
+            continue
+        for projection, axes in _EXPERT_AXES.items():
+            for factor in axes:
+                attr = (
+                    f"{projection.removesuffix('_proj')}_{factor.removeprefix('lora_')}"
+                )
+                weights[f"{bank}.{projection}.{factor}.weight"] = getattr(factors, attr)
+    return weights
+
+
+def _adapter(
+    model: nn.Module,
+    base_model_name_or_path: str | None,
+    revision: str | None,
+    slot: int,
+    requested: LoRAConfig | None = None,
+) -> tuple[dict[str, Any], dict[str, Tensor], tuple[str, str]]:
+    if isinstance(model, DistributedDataParallel):
+        model = model.module
+    dynamic = getattr(model, "max_lora_rank", None) is not None
+    if not dynamic and (
+        isinstance(model, FSDPModule)
+        or getattr(model, "expert_parallel", None) is not None
+    ):
+        raise ValueError(
+            "Adapter files require unsharded weights. Use TrainingState with "
+            "torch.distributed.checkpoint on all ranks for FSDP or EP."
+        )
+    known_base = getattr(model, "base_model_name_or_path", None)
+    known_revision = getattr(model, "base_model_revision", None)
+    if (
+        known_base
+        and base_model_name_or_path is not None
+        and known_base != base_model_name_or_path
+    ):
+        raise ValueError("base_model_name_or_path conflicts with the loaded base")
+    if known_revision and revision is not None and known_revision != revision:
+        raise ValueError("revision conflicts with the loaded base")
+    base = known_base or base_model_name_or_path
+    if not base:
+        raise ValueError(
+            "Supply base_model_name_or_path identifying the exact base weights"
+        )
+
+    layers = {name: m for name, m in model.named_modules() if isinstance(m, LoRALinear)}
+    experts = {
+        name: cast(ExpertLoRA, module)
+        for name, module in model.named_modules()
+        if name.endswith(".expert_lora")
+    }
+    if not (layers or experts):
+        raise ValueError("Model has no Loom LoRA layers")
+    bank_sizes = {m.num_adapters for m in (*layers.values(), *experts.values())}
+    if len(bank_sizes) != 1:
+        raise ValueError("adapter bank sizes differ across layers")
+    num_adapters = bank_sizes.pop()
+    if type(slot) is not int or not 0 <= slot < num_adapters:
+        raise ValueError(f"adapter_slot must be in [0, {num_adapters})")
+    if dynamic:
+        requested = requested or getattr(model, "lora_adapters")[slot]
+        if requested is None:
+            raise ValueError(f"Adapter slot {slot} is unloaded")
+    if requested is None:
+        active_dense = {
+            path: layer
+            for path, layer in layers.items()
+            if layer.adapter_for_slot(slot).rank
+        }
+        active_experts = {
+            path: layer
+            for path, layer in experts.items()
+            if layer.adapter_for_slot(slot).rank
+        }
+        ranks = {
+            layer.adapter_for_slot(slot).rank
+            for layer in (*active_dense.values(), *active_experts.values())
+        }
+        if len(ranks) != 1:
+            raise ValueError(
+                "Expected one shared rank for all active layers in the slot"
+            )
+        rank = ranks.pop()
+    else:
+        active_dense = {
+            path: layer
+            for path, layer in layers.items()
+            if layer.lora_target and getattr(requested, layer.lora_target)
+        }
+        active_experts = experts if requested.train_mlp else {}
+        rank = requested.rank
+
+    # PEFT suffixes must identify exactly the selected modules. A numeric leaf
+    # such as Sequential's '0' also matches decoder blocks and expert containers.
+    inactive_names = {
+        path.rsplit(".", 1)[-1]
+        for path, _ in model.named_modules()
+        if path not in active_dense
+        and not {"extra_adapters", "expert_lora", "lora_A", "lora_B"}.intersection(
+            path.split(".")
+        )
+    }
+    targets = sorted(
+        {
+            path
+            if path.rsplit(".", 1)[-1] in inactive_names
+            else path.rsplit(".", 1)[-1]
+            for path in active_dense
+        }
+    )
+    config = {
+        "base_model_name_or_path": base,
+        "revision": known_revision or revision,
+        "r": rank,
+        "lora_alpha": rank,
+        "target_modules": targets,
+    }
+    weights = _slot_weights(active_dense, active_experts, slot)
+    if active_experts:
+        validate = getattr(model, "validate_adapter_snapshot", None)
+        if validate is None:
+            raise ValueError(
+                "Expert adapter snapshots require model-specific validation"
+            )
+        validate(set(active_experts), set(active_dense))
+        exported = {
+            id(param)
+            for other in range(num_adapters)
+            for param in _slot_weights(layers, experts, other).values()
+        }
+        if any(
+            param.requires_grad and id(param) not in exported
+            for param in model.parameters()
+        ):
+            raise ValueError(
+                "The model has trainable parameters outside the broad GPT-OSS adapter"
+            )
+        config.update(
+            format=_EXPERT_FORMAT,
+            expert_axis=_EXPERT_AXES,
+            target_modules=targets + [f"experts.{p}" for p in _EXPERT_AXES],
+        )
+        files = _EXPERT_FILES
+    else:
+        weights = {f"base_model.model.{key}": value for key, value in weights.items()}
+        config.update(
+            peft_type="LORA",
+            task_type="CAUSAL_LM",
+            bias="none",
+            lora_dropout=0.0,
+            fan_in_fan_out=False,
+            inference_mode=True,
+        )
+        files = _PEFT_FILES
+    if any(param.is_meta for param in weights.values()):
+        raise ValueError("Materialize the adapter parameters before checkpoint I/O")
+    return config, weights, files
+
+
+def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
+    """Infer logical targets. The full config and key set are checked before writing."""
+    names = [
+        name
+        for name in (_PEFT_FILES[0], _EXPERT_FILES[0])
+        if (directory / name).is_file()
+    ]
+    if len(names) != 1:
+        raise ValueError("Expected exactly one PEFT or Loom adapter config")
+    config = json.loads((directory / names[0]).read_text())
+    targets = config.get("target_modules")
+    if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+        raise ValueError("Expected a list of adapter target_modules")
+    enabled = {
+        layer.lora_target
+        for path, layer in slot.model.named_modules()
+        if isinstance(layer, LoRALinear)
+        and (path in targets or path.rsplit(".", 1)[-1] in targets)
+    }
+    spec = LoRAConfig(
+        rank=config.get("r"),
+        train_attn="train_attn" in enabled,
+        train_mlp="train_mlp" in enabled or names[0] == _EXPERT_FILES[0],
+        train_unembed="train_unembed" in enabled,
+    )
+    slot.validate(spec)
+    return spec
+
+
+def _logical_view(key: str, param: Tensor, rank: int) -> Tensor:
+    axis = -2 if key.endswith(".lora_A.weight") else -1
+    return param if param.size(axis) == rank else param.narrow(axis, 0, rank)
+
+
+def _check_config(actual: dict[str, Any], expected: dict[str, Any]) -> None:
+    # Ordinary PEFT may reorder target_modules and omit fields with default values.
+    actual = dict(actual)
+    for key, value in expected.items():
+        if key == "inference_mode":
+            continue
+        default = {"bias": "none", "fan_in_fan_out": False, "lora_dropout": 0.0}.get(
+            key
+        )
+        if (
+            key == "target_modules"
+            and isinstance(actual.get(key), list)
+            and all(isinstance(name, str) for name in actual[key])
+        ):
+            actual[key] = sorted(actual[key])
+            value = sorted(value)
+        if actual.get(key, default) != value:
+            raise ValueError(
+                f"Incompatible adapter {key}: expected {value!r}, got {actual.get(key)!r}"
+            )
+    for key in (
+        "rank_pattern",
+        "alpha_pattern",
+        "use_dora",
+        "use_rslora",
+        "use_qalora",
+        "lora_bias",
+        "alora_invocation_tokens",
+        "modules_to_save",
+        "layer_replication",
+        "target_parameters",
+        "trainable_token_indices",
+        "arrow_config",
+    ):
+        if actual.get(key):
+            raise ValueError(f"Unsupported adapter configuration {key}")
+    if actual.get("init_lora_weights", True) not in (True, False, "gaussian"):
+        raise ValueError("Unsupported adapter init_lora_weights for an unchanged base")
+
+
+def save_adapter(
+    model: nn.Module,
+    directory: str | Path,
+    *,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+    adapter_slot: int = 0,
+) -> None:
+    """Save one unmerged adapter slot, using the native format for GPT-OSS expert factors.
+
+    Use a new/empty directory or an existing matching snapshot. The caller supplies
+    the base identity for custom models. Pretrained presets provide their own.
+    With dynamic EP all ranks participate and rank zero writes the snapshot.
+    """
+    if isinstance(model, DistributedDataParallel):
+        model = model.module
+    config, params, names = _adapter(
+        model, base_model_name_or_path, revision, adapter_slot
+    )
+    ep = getattr(model, "expert_parallel", None)
+    owners = expert_shards(model) if ep is not None else set()
+    tensors = {}
+    for key, param in params.items():
+        value = _logical_view(key, param.detach(), config["r"])
+        if ep is not None and param in owners:
+            # Gather a single logical factor at a time in global expert order.
+            full = value.new_empty((ep.group.size() * len(value), *value.shape[1:]))
+            dist.all_gather_into_tensor(full, value.contiguous(), group=ep.group)
+            value = full
+        if ep is None or dist.get_rank() == 0:
+            tensors[key] = value.cpu().contiguous()
+    if ep is None or dist.get_rank() == 0:
+        _write_snapshot(Path(directory), config, names, tensors)
+
+
+def _write_snapshot(
+    directory: Path,
+    config: dict[str, Any],
+    names: tuple[str, str],
+    tensors: dict[str, Tensor],
+) -> None:
+    from safetensors.torch import save_file
+
+    config_name, weights_name = names
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory.parent) as tmp:
+        staging = Path(tmp)
+        (staging / config_name).write_text(json.dumps(config, indent=2) + "\n")
+        save_file(tensors, staging / weights_name, metadata={"format": "pt"})
+        try:
+            staging.rename(directory)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            # Readers of an existing snapshot see either complete set of weights.
+            current = json.loads((directory / config_name).read_text())
+            _check_config(current, config)
+            (staging / weights_name).replace(directory / weights_name)
+
+
+@torch.no_grad()
+def load_adapter(
+    model: nn.Module,
+    directory: str | Path,
+    *,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+    adapter_slot: int = 0,
+    optimizer: torch.optim.Optimizer | None = None,
+) -> None:
+    """Restore one adapter slot in place after validating the snapshot and base identity."""
+    from safetensors.torch import load_file
+
+    if isinstance(model, DistributedDataParallel):
+        model = model.module
+    directory = Path(directory)
+    slot = None
+    requested = None
+    if getattr(model, "max_lora_rank", None) is not None:
+        slot = AdapterSlot(model, adapter_slot)
+        requested = _snapshot_config(directory, slot)
+    config, params, (config_name, weights_name) = _adapter(
+        model, base_model_name_or_path, revision, adapter_slot, requested
+    )
+    if not (directory / config_name).is_file() and any(
+        (directory / name).is_file() for name in (_PEFT_FILES[0], _EXPERT_FILES[0])
+    ):
+        raise ValueError("Snapshot requires a model with the matching LoRA scope")
+    _check_config(json.loads((directory / config_name).read_text()), config)
+    state = load_file(directory / weights_name)
+    if state.keys() != params.keys():
+        raise ValueError(
+            f"Adapter tensor keys differ: {sorted(state.keys() ^ params.keys())}"
+        )
+    ep = getattr(model, "expert_parallel", None)
+    owners = expert_shards(model) if ep is not None else set()
+    copies = []
+    for key, param in params.items():
+        value = state[key]
+        target = _logical_view(key, param, config["r"])
+        if ep is not None and param in owners:
+            experts = ep.group.size() * target.size(0)
+            if value.ndim != target.ndim or value.size(0) != experts:
+                raise ValueError(
+                    f"Incompatible adapter tensor {key}: expected global expert order"
+                )
+            value = value.narrow(0, ep.group.rank() * target.size(0), target.size(0))
+        if value.shape != target.shape or not value.is_floating_point():
+            raise ValueError(
+                f"Incompatible adapter tensor {key}: {value.shape}, {value.dtype}"
+            )
+        copies.append((target, value))
+    if slot is not None:
+        slot.reset(requested, optimizer)
+    else:
+        for param in params.values():
+            param.grad = None
+            if optimizer is not None:
+                optimizer.state.pop(param, None)
+    for target, value in copies:
+        target.copy_(value)

@@ -1,0 +1,459 @@
+"""Peer projections and their adjoints against all-to-all on two NVLink GPUs."""
+
+from __future__ import annotations
+
+from typing import Literal, TypedDict
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import Tensor
+
+from loom.numerics import DType
+
+GateUpBackend = Literal["peer", "staged"]
+NativeFormat = Literal["mxfp4", "nvfp4", "mxfp8"]
+
+
+class _ActivationOptions(TypedDict, total=False):
+    gate_up_bias: Tensor
+    down_bias: Tensor
+
+
+def _check_peer(
+    dev: torch.device,
+    *,
+    backend: GateUpBackend = "staged",
+    align_experts: bool = False,
+    fuse_gate_grad_cast: bool = False,
+    mixed: bool = False,
+    biased: NativeFormat | None = None,
+) -> None:
+    from loom.kernels.moe.blockscaled import (
+        NativeMXFP4Weight,
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.native_peer import native_peer_moe, prepare_native_peer_moe
+    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+
+    rank = dist.get_rank()
+    group = dist.group.WORLD
+    assert group is not None
+    t, k, e, h, i = 131, 2, 3, 256, 128
+    r = 5 if biased else 16
+    seed_gen = SeedGenerator(5611 + rank, dev)
+    activation = "clipped_swiglu" if biased else "softcapped_swiglu"
+    reference = build_moe_plan(
+        dev,
+        group=group,
+        backend="cute",
+        activation=activation,
+        ordered_bf16_sum=bool(biased),
+        save_preactivation=DType.MXFP8 if biased else None,
+    )
+    if biased:
+        prepared = build_moe_plan(
+            dev,
+            group=group,
+            activation=activation,
+            ordered_bf16_sum=True,
+            peer=MoEWorkspace(
+                tokens_per_rank=t,
+                topk=k,
+                hidden=h,
+                experts_per_rank=e,
+                lora_rank=r,
+                compute=DType(biased),
+                rounding_rng=seed_gen,
+            ),
+        )
+        plan = prepared._peer
+        assert plan is not None
+    else:
+        plan = prepare_native_peer_moe(
+            group,
+            dev,
+            tokens=t,
+            topk=k,
+            hidden=h,
+            experts_per_rank=e,
+            rank=r + (-r % 8),
+            capacity=t * k + 17,
+            align_experts=align_experts,
+            rounding_rng=seed_gen,
+        )
+    try:
+        if biased:
+            plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
+        plan.gate_up_backend = backend
+        plan.fuse_gate_grad_cast = fuse_gate_grad_cast
+        torch.manual_seed(4801 + rank)
+
+        def packed_weight(n: int, width: int) -> InklingPackedWeight:
+            w = torch.randn(e, n, width, dtype=torch.bfloat16, device=dev) * width**-0.5
+            return InklingPackedWeight.quantize(
+                w, "mxfp8" if biased == "mxfp8" else "nvfp4"
+            )
+
+        def mx_bank(n: int, width: int) -> NativeMXFP4Weight:
+            shape = (e, n, width // 32)
+            codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=dev)
+            scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=dev)
+            return NativeMXFP4Weight.from_checkpoint(codes, scales)
+
+        if biased == "mxfp4":
+            gu, down = mx_bank(2 * i, h), mx_bank(h, i)
+        elif biased == "mxfp8":
+            gu = NativeMXFP8Weight.prepare(packed_weight(2 * i, h))
+            down = NativeMXFP8Weight.prepare(packed_weight(h, i))
+        else:
+            packed_gu, packed_down = packed_weight(2 * i, h), packed_weight(h, i)
+            gu = NativeNVFP4Weight.prepare(packed_gu, adjoint_mode="dynamic-rne")
+            down = NativeNVFP4Weight.prepare(packed_down, adjoint_mode="dynamic-rne")
+        options: _ActivationOptions = {}
+        if biased:
+            t -= 21 * rank
+            options = dict(
+                gate_up_bias=torch.randn(e, 2 * i, device=dev, dtype=torch.bfloat16),
+                down_bias=torch.randn(e, h, device=dev, dtype=torch.bfloat16),
+            )
+        shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
+        if mixed:
+            shapes = tuple((3, *s) for s in shapes)
+        factors = tuple(
+            (torch.randn(shape, device=dev) * shape[-1] ** -0.5).requires_grad_()
+            for shape in shapes
+        )
+        for idx in (0, 2, 5):
+            dist.broadcast(factors[idx].detach(), src=0, group=group)
+        row = torch.arange(t, device=dev)
+        # One route per owner per token. The second pass changes which experts
+        # receive no rows. Both include spare capacity on each rank.
+        routes = (
+            torch.stack(((row + rank) % e, torch.full_like(row, e + 1)), dim=-1).int(),
+            torch.stack((torch.full_like(row, 2), e + (row + rank) % e), dim=-1).int(),
+        )
+        xs = tuple(
+            torch.randn(t, h, device=dev, dtype=torch.bfloat16).requires_grad_()
+            for _ in routes
+        )
+        scores = tuple(torch.rand(t, k, device=dev, requires_grad=True) for _ in routes)
+        dys = tuple(torch.randn_like(x) for x in xs)
+        # Slot 2 stays idle. On the second pass all source rows on rank 1
+        # belong to one adapter, while its experts still serve both adapters.
+        assignments = (
+            (row >= (t + rank) // 2).to(row.dtype),
+            (row >= t // 3).to(row.dtype) if rank == 0 else torch.ones_like(row),
+        )
+
+        # Exercise a frozen pass and an odd rank in the same padded workspace.
+        adapters = (None if biased else factors, factors)
+
+        def run(peer: bool) -> list[Tensor]:
+            ys = []
+            for x, ids, s, assignment, lora in zip(
+                xs, routes, scores, assignments, adapters, strict=True
+            ):
+                if mixed and not peer:
+                    # Independent single-adapter all-to-all reference. Each
+                    # output depends only on the adapter assigned to that token.
+                    separate = [
+                        run_moe(
+                            reference,
+                            x,
+                            ids,
+                            s,
+                            gu,
+                            down,
+                            lora=tuple(w[a] for w in factors),
+                            **options,
+                        )
+                        for a in range(2)
+                    ]
+                    ys.append(
+                        torch.where(assignment[:, None] == 0, separate[0], separate[1])
+                    )
+                elif peer and not biased:
+                    ys.append(
+                        native_peer_moe(
+                            x,
+                            ids,
+                            s,
+                            gu,
+                            down,
+                            plan=plan,
+                            lora=lora,
+                            activation=activation,
+                            adapter_slots=assignment if mixed else None,
+                        )
+                    )
+                else:
+                    ys.append(
+                        run_moe(
+                            prepared if peer else reference,
+                            x,
+                            ids,
+                            s,
+                            gu,
+                            down,
+                            lora=lora,
+                            adapter_slots=assignment if mixed else None,
+                            **options,
+                        )
+                    )
+            # Both forwards have already reused the same symmetric buffers.
+            # Check each input, score and factor gradient before any optimizer step.
+            values = [y.detach() for y in ys]
+            for j in (1, 0):
+                active = adapters[j] or ()
+                grads = list(
+                    torch.autograd.grad(ys[j], (xs[j], scores[j], *active), dys[j])
+                )
+                if active:
+                    for idx in (2, 4, 7):  # replicated gate-A, up-A and down-B
+                        grads[idx] = grads[idx].contiguous()
+                        dist.all_reduce(grads[idx], group=group)
+                values.extend(grads)
+            return values
+
+        # The serial reference uses deterministic MXFP8 casts.
+        assert plan.stochastic_rounding
+        plan.stochastic_rounding = False
+        # Compare the default all-to-all and peer saves. The first biased
+        # microbatch has no expert adapter, the second does.
+        policy = prepared if biased else plan
+        expected, got = run(False), run(True)
+        if biased:
+            assert policy.save_preactivation == DType.MXFP8
+            policy.save_preactivation = None
+        names = ["y0", "y1"]
+        for j in (1, 0):
+            names.extend((f"dx{j}", f"dScores{j}"))
+            if adapters[j]:
+                names.extend(
+                    f"d{proj}{side}{j}"
+                    for proj in ("Gate", "Up", "Down")
+                    for side in ("A", "B")
+                )
+
+        def compare(values: list[Tensor], refs: list[Tensor]) -> None:
+            errors = torch.stack(
+                [
+                    (actual.float() - ref.float()).norm()
+                    / ref.float().norm().clamp_min(1e-12)
+                    for actual, ref in zip(values, refs, strict=True)
+                ]
+            )
+            dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+            for name, error in zip(names, errors.tolist(), strict=True):
+                output = name.startswith(("y", "dScores"))
+                if biased and output:
+                    assert error == 0, (name, error)
+                else:
+                    assert error < (1e-3 if output else 1e-2), (name, error)
+
+        compare(got, expected)
+        if mixed:
+            for name, value in zip(names, got, strict=True):
+                if name.startswith(("dGate", "dUp", "dDown")):
+                    assert torch.count_nonzero(value[2]) == 0
+        assert seed_gen.state_dict()["block_offset"] == 0
+        if biased or mixed:
+            # Both route tables are live across scratch reuse. Compare with
+            # identical Philox draws, including the gradient through the router.
+            adapters = (factors, factors)
+            plan.stochastic_rounding = True
+            start = seed_gen.state_dict()
+            baseline = run(True)
+            end = seed_gen.state_dict()
+            for precision in (DType.BF16, DType.MXFP8):
+                policy.save_preactivation = precision
+                if precision == DType.MXFP8:
+                    # Isolate down replay from compression in SwiGLU backward.
+                    plan.replay_down = False
+                    seed_gen.load_state_dict(start)
+                    baseline = run(True)
+                    plan.replay_down = True
+                seed_gen.load_state_dict(start)
+                replay = run(True)
+                assert seed_gen.state_dict() == end
+                for actual, ref in zip(replay, baseline, strict=True):
+                    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+            policy.save_preactivation = None
+        if fuse_gate_grad_cast:
+            plan.stochastic_rounding = True
+            gu = NativeNVFP4Weight.prepare(packed_gu)
+            down = NativeNVFP4Weight.prepare(packed_down)
+            state = seed_gen.state_dict()
+            first = run(True)
+            # Each backward rounds both activation gradients and both transposes.
+            activation_draws = plan.route.max_rows * (h + 2 * i)
+            weight_draws = e * (2 * i * h + h * i)
+            assert seed_gen.state_dict()["block_offset"] - state["block_offset"] == (
+                len(routes) * (activation_draws + weight_draws) // 16
+            )
+            second = run(True)
+            assert not torch.equal(first[2], second[2])  # input gradients
+            for name, a, b in zip(names, first, second, strict=True):
+                if name.startswith(("y", "dScores", "dDown")):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+            seed_gen.load_state_dict(state)
+            replay = run(True)
+            for a, b in zip(first, replay, strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+            # Exercise local, push and peer-gather casting plus both dX epilogues
+            # using the same random words for the same expert row/column.
+            plan.fuse_gate_grad_cast = False
+            for plan.scatter_dx, plan.gather_dy, plan.push_dy in (
+                (False, False, False),
+                (True, False, True),
+                (True, True, False),
+            ):
+                seed_gen.load_state_dict(state)
+                compare(run(True), first)
+    finally:
+        if biased:
+            prepared.close()
+        else:
+            plan.close()
+
+
+def _worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    try:
+        # Reuse the same ranks and compiled kernels, with fresh buffers per case.
+        _check_peer(dev, backend="peer")
+        _check_peer(dev, fuse_gate_grad_cast=True)
+        _check_peer(dev, biased="mxfp8")
+        _check_peer(dev, biased="mxfp4")
+        _check_peer(dev, biased="nvfp4")
+        _check_peer(dev, mixed=True, align_experts=True, fuse_gate_grad_cast=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, sm=(100, 103))
+def test_blockscaled_peer_reuse_matches_native_all_to_all(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)
+
+
+def _check_bf16(dev: torch.device) -> None:
+    from loom.kernels.moe.fp8_block import FP8BlockWeight
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.mxfp4_reference import decode_weight
+    from loom.kernels.moe.native_peer import PeerBank
+    from loom.kernels.moe.torch_mlp import ReloadableWeight
+    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+
+    group = dist.group.WORLD
+    assert group is not None
+    rank = dist.get_rank()
+    torch.manual_seed(324 + rank)
+    t, k, e, h, i, r = 131 - 17 * rank, 2, 3, 256, 128, 8
+    reference = build_moe_plan(dev, group=group, backend="torch")
+    prepared = build_moe_plan(
+        dev,
+        group=group,
+        peer=MoEWorkspace(
+            tokens_per_rank=131, topk=k, hidden=h, experts_per_rank=e, lora_rank=r
+        ),
+    )
+    assert prepared._peer is not None
+    prepared._peer.gate_chunk_rows = 73
+    row = torch.arange(t, device=dev)
+    ids = torch.stack(((row + rank) % e, torch.full_like(row, e + 1)), dim=-1).int()
+    x = torch.randn(t, h, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    scores = torch.rand(t, k, device=dev, requires_grad=True)
+    shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
+    factors = tuple(
+        (torch.randn(shape, device=dev) * shape[-1] ** -0.5).requires_grad_()
+        for shape in shapes
+    )
+    for idx in (0, 2, 5):
+        dist.broadcast(factors[idx].detach(), src=0, group=group)
+
+    def weight(fmt: DType, n: int, width: int) -> PeerBank:
+        w = torch.randn(e, width, n, device=dev, dtype=x.dtype).mT * width**-0.5
+        if fmt == DType.BF16:
+            return w.requires_grad_()
+        if fmt == DType.FP8_BLOCK:
+            scales = torch.full((e, n // 128, width // 128), 0.013, device=dev)
+            return FP8BlockWeight(
+                (w / 0.013).to(torch.float8_e4m3fn).contiguous(), scales
+            )
+        if fmt == DType.MXFP4:
+            blocks = torch.randint(
+                256, (e, n, width // 32, 16), dtype=torch.uint8, device=dev
+            )
+            exponents = torch.randint(
+                120, 124, blocks.shape[:-1], dtype=torch.uint8, device=dev
+            )
+            return ReloadableWeight(
+                w.shape, dev, lambda: decode_weight(blocks, exponents)
+            )
+        return InklingPackedWeight.quantize(w, fmt)
+
+    try:
+        for fmt in (DType.BF16, DType.FP8_BLOCK, DType.MXFP8, DType.NVFP4, DType.MXFP4):
+            w1, w2 = weight(fmt, 2 * i, h), weight(fmt, h, i)
+            train = fmt == DType.BF16
+            b1, b2 = (
+                torch.randn(e, n, device=dev, dtype=x.dtype, requires_grad=train)
+                for n in (2 * i, h)
+            )
+            lora = () if train else factors
+            params = (x, scores, *lora)
+            if isinstance(w1, Tensor) and isinstance(w2, Tensor):
+                params += (w1, w2, b1, b2)
+
+            def run(peer: bool) -> tuple[Tensor, ...]:
+                y = run_moe(
+                    prepared if peer else reference,
+                    x,
+                    ids,
+                    scores,
+                    w1,
+                    w2,
+                    # Use FP32 scatter-add for the reference bias gradients.
+                    gate_up_bias=b1 if peer else b1.float(),
+                    down_bias=b2 if peer else b2.float(),
+                    lora=lora or None,
+                )
+                return y.detach(), *torch.autograd.grad(y, params, dy)
+
+            ref, actual = run(False), run(True)
+            errors = torch.stack(
+                [
+                    (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)
+                    for a, b in zip(actual, ref, strict=True)
+                ]
+            )
+            dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+            assert errors[0] < 0.001 and errors.max() < 0.012, (fmt, errors.tolist())
+    finally:
+        prepared.close()
+
+
+def _bf16_worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    try:
+        _check_bf16(dev)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, sm=(90, 100, 103))
+def test_bf16_peer_matches_all_to_all(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_bf16_worker, args=(peer_store,), nprocs=2)

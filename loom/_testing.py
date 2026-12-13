@@ -1,0 +1,130 @@
+"""Model and process helpers for colocated tests."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from functools import cache
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+if TYPE_CHECKING:
+    import torch
+    from transformers import GptOssConfig
+
+    from loom.models.gpt_oss import GptOss
+    from loom.parallelism import ExpertParallel
+
+
+def small_gpt_oss_config() -> GptOssConfig:
+    """Exercise both attention patterns without allocating a full checkpoint."""
+    from transformers import GptOssConfig
+
+    return GptOssConfig(
+        num_hidden_layers=2,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        hidden_size=64,
+        intermediate_size=64,
+        vocab_size=512,
+        head_dim=16,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        pad_token_id=None,
+        eos_token_id=None,
+        use_cache=False,
+    )
+
+
+@contextmanager
+def use_small_gpt_oss() -> Generator[None]:
+    from loom.models.gpt_oss import GptOss
+    from loom.models.transformers import random_hf_model
+
+    def build(
+        name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
+    ) -> GptOss:
+        assert name == "gpt-oss-20b" and weights == "random"
+        return GptOss(random_hf_model(small_gpt_oss_config(), device, dtype))
+
+    with patch("loom.models.gpt_oss.build_gpt_oss", build):
+        yield
+
+
+def build_test_gpt_oss(**kwargs: Any) -> GptOss:
+    import torch
+
+    from loom.models import build_model
+
+    kwargs.setdefault("device", "cpu")
+    kwargs.setdefault("dtype", torch.float32)
+    with use_small_gpt_oss():
+        return build_model("gpt-oss-20b", **kwargs)
+
+
+def build_miles_test_model(
+    args: Any,
+    device: torch.device,
+    *,
+    reference: bool = False,
+    expert_parallel: ExpertParallel | None = None,
+) -> GptOss:
+    """CPU reference for Miles checkpoint, parallelism and gradient tests."""
+    from loom.models.gpt_oss import configure_gpt_oss_training
+    from loom.train import ActivationCheckpointing
+    from loom_miles.model import _load_policy
+
+    assert device.type == "cpu"
+    model = _load_policy(args, device, reference=reference)
+    configure_gpt_oss_training(
+        model,
+        attention="eager",
+        activation_checkpointing=ActivationCheckpointing.LAYER
+        if not reference and args.backend.gradient_checkpointing
+        else None,
+    )
+    if args.backend.context_parallel_size > 1:
+        model.configure_context_parallel()
+    if expert_parallel is not None:
+        model.configure_expert_parallel(expert_parallel, backend="torch")
+    return model
+
+
+@cache
+def preload_cpu_workers() -> None:
+    """Start one interpreter for fresh CPU ranks without forking pytest."""
+    if sys.platform == "linux":
+        from multiprocessing import forkserver, set_forkserver_preload
+
+        set_forkserver_preload(
+            [
+                "torch.distributed.checkpoint",
+                "transformers.models.gpt_oss.modeling_gpt_oss",
+                "loom.models",
+                "pytest",
+            ]
+        )
+        # Transformers probes CUDA on import. Hide devices before the server
+        # preloads it so its children never inherit an initialized CUDA runtime.
+        with patch.dict(os.environ, CUDA_VISIBLE_DEVICES=""):
+            forkserver.ensure_running()
+
+
+def _cpu_worker(
+    rank: int, worker: Callable[..., None], args: tuple[object, ...]
+) -> None:
+    # DCP can otherwise create CUDA streams even for CPU checkpoints.
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    worker(rank, *args)
+
+
+def run_cpu_workers(
+    worker: Callable[..., None], *args: object, nprocs: int = 2
+) -> None:
+    import torch.multiprocessing as mp
+
+    preload_cpu_workers()
+    method = "forkserver" if sys.platform == "linux" else "spawn"
+    mp.start_processes(_cpu_worker, (worker, args), nprocs=nprocs, start_method=method)

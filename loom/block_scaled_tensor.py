@@ -1,0 +1,459 @@
+"""Frozen, row-blocked weights with a single logical parameter per projection."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Self
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
+from torch.distributed.tensor import DTensor, Replicate, Shard
+
+from .numerics import DType
+
+# Logical columns per block, packed values dtype, scale dtype.
+_LAYOUTS = {
+    DType.MXFP4: (32, torch.uint8, torch.uint8),
+    DType.MXFP8: (32, torch.float8_e4m3fn, torch.uint8),
+    DType.NVFP4: (16, torch.uint8, torch.float8_e4m3fn),
+}
+_PARTS = ("blocks", "scales", "expert_scales")
+aten = torch.ops.aten
+c10d = torch.ops._c10d_functional
+
+
+class BlockScaledTensor(Tensor):
+    """A frozen [N, K] matrix or [E, N, K] bank. Kernels consume the parts directly.
+
+    MXFP4 retains the checkpoint's [..., K/32, 16] bytes. MXFP8 and NVFP4
+    store [..., K] E4M3 values and [..., K/2] packed bytes respectively.
+    NVFP4 may also have an FP32 outer scale per matrix. The logical torch dtype
+    is BF16. The storage format is a Loom DType in `.format`.
+    """
+
+    format: DType
+    blocks: Tensor
+    scales: Tensor
+    expert_scales: Tensor | None
+
+    if TYPE_CHECKING:
+        # TensorBase's overloaded constructor only describes ordinary dense tensors.
+        def __init__(
+            self,
+            blocks: Tensor,
+            scales: Tensor,
+            expert_scales: Tensor | None = None,
+            *,
+            format: DType,
+            _flat: bool = False,
+        ) -> None: ...
+
+    @staticmethod
+    def __new__(
+        cls: type[Self],
+        blocks: Tensor,
+        scales: Tensor,
+        expert_scales: Tensor | None = None,
+        *,
+        format: DType,
+        _flat: bool = False,
+    ) -> Self:
+        fmt = DType(format)
+        if fmt not in _LAYOUTS:
+            raise ValueError(f"expected a row-wise block-scaled format, got {fmt}")
+        width, values_dtype, scale_dtype = _LAYOUTS[fmt]
+        if scales.ndim not in (2, 3) or not scales.size(-1):
+            raise ValueError("expected scales of shape [N, groups] or [E, N, groups]")
+        shape = (*scales.shape[:-1], scales.size(-1) * width)
+        if fmt == DType.MXFP4:
+            packed_shape = (*scales.shape, 16)
+        elif fmt == DType.NVFP4:
+            packed_shape = (*shape[:-1], shape[-1] // 2)
+        else:
+            packed_shape = shape
+        if (
+            blocks.shape != packed_shape
+            or blocks.dtype != values_dtype
+            or scales.dtype != scale_dtype
+        ):
+            raise ValueError(
+                f"{fmt} expects {values_dtype} blocks {packed_shape} and {scale_dtype} scales"
+            )
+        if expert_scales is not None:
+            if fmt != DType.NVFP4:
+                raise ValueError(f"{fmt} only uses block scales")
+            if (
+                expert_scales.dtype != torch.float32
+                or expert_scales.shape != shape[:-2]
+            ):
+                raise ValueError("expected one FP32 outer scale per matrix")
+        for t in (blocks, scales, expert_scales):
+            if t is not None and (
+                t.device != blocks.device
+                or t.requires_grad
+                or (t.ndim > 0 and t.stride(-1) != 1)
+            ):
+                raise ValueError("expected frozen, row-contiguous parts on one device")
+        stride = tuple(s * width for s in scales.stride()[:-1]) + (1,)
+        if _flat:
+            shape, stride = (scales.numel() * width,), (1,)
+        self = Tensor._make_wrapper_subclass(
+            cls, shape, strides=stride, dtype=torch.bfloat16, device=blocks.device
+        )
+        self.format = fmt
+        self.blocks, self.scales, self.expert_scales = blocks, scales, expert_scales
+        return self
+
+    @property
+    def parts(self) -> tuple[Tensor, ...]:
+        if self.expert_scales is None:
+            return self.blocks, self.scales
+        return self.blocks, self.scales, self.expert_scales
+
+    @property
+    def storage_bytes(self) -> int:
+        return sum(t.nbytes for t in self.parts)
+
+    def __repr__(self, *, tensor_contents: str | None = None) -> str:
+        return f"BlockScaledTensor({tuple(self.shape)}, format={self.format}, device={self.device})"
+
+    # PyTorch accepts requires_grad= at runtime, but its stub names it mode.
+    def requires_grad_(self, requires_grad: bool = True) -> Self:  # ty: ignore[lost-keyword-for-regular-parameter]
+        if requires_grad:
+            raise ValueError("packed weights require requires_grad=False")
+        super().requires_grad_(False)
+        return self
+
+    def __tensor_flatten__(self) -> tuple[list[str], DType]:
+        return list(_PARTS[: len(self.parts)]), self.format
+
+    @classmethod
+    def __tensor_unflatten__(
+        cls,
+        inner: dict[str, Tensor],
+        fmt: DType,
+        outer_size: torch.Size,
+        outer_stride: tuple[int, ...],
+    ) -> Self:
+        return cls(
+            **inner, format=fmt, _flat=outer_size is not None and len(outer_size) == 1
+        )
+
+    # PyTorch calls this classmethod in place of Tensor's disabled dispatch sentinel.
+    @classmethod
+    def __torch_dispatch__(  # ty: ignore[incompatible-method-override]
+        cls,
+        func: torch._ops.OpOverload,
+        types: tuple[type, ...],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        x, *rest = args
+        kwargs = kwargs or {}
+        if func in (
+            aten.detach.default,
+            aten.alias.default,
+            aten.clone.default,
+            aten._to_copy.default,
+            aten.empty_like.default,
+        ):
+            if kwargs.get("dtype", x.dtype) != x.dtype:
+                raise TypeError(
+                    "casting a block-scaled weight requires explicit conversion"
+                )
+            options = {k: v for k, v in kwargs.items() if k != "dtype"}
+            return cls(
+                *(func(t, **options) for t in x.parts),
+                format=x.format,
+                _flat=x.ndim == 1,
+            )
+        if func == aten.copy_.default:
+            y = rest[0]
+            if (
+                not isinstance(y, cls)
+                or x.format != y.format
+                or x.shape != y.shape
+                or len(x.parts) != len(y.parts)
+            ):
+                raise ValueError(
+                    "copy_ requires matching block-scaled shapes and formats"
+                )
+            for dest, src in zip(x.parts, y.parts, strict=True):
+                func(dest, src, *rest[1:], **kwargs)
+            return x
+        if func in (aten.split.Tensor, aten.split_with_sizes.default):
+            dim = (rest[1] if len(rest) > 1 else 0) % x.ndim
+            if dim == x.ndim - 1:
+                raise ValueError("shard block-scaled weights across matrices or rows")
+            blocks = func(x.blocks, rest[0], dim)
+            scales = func(x.scales, rest[0], dim)
+            outer = x.expert_scales
+            sidecars = (
+                func(outer, rest[0], dim)
+                if outer is not None and dim < outer.ndim
+                else [outer] * len(blocks)
+            )
+            return [
+                cls(*parts, format=x.format)
+                for parts in zip(blocks, scales, sidecars, strict=True)
+            ]
+        if func in (aten.slice.Tensor, aten.select.int):
+            dim = (rest[0] if rest else 0) % x.ndim
+            if dim == x.ndim - 1:
+                raise ValueError("shard block-scaled weights across matrices or rows")
+            if func == aten.select.int and (dim != 0 or x.ndim != 3):
+                raise ValueError("select an entire block-scaled matrix")
+            outer = x.expert_scales
+            if outer is not None and dim < outer.ndim:
+                outer = func(outer, dim, *rest[1:])
+            return cls(
+                func(x.blocks, dim, *rest[1:]),
+                func(x.scales, dim, *rest[1:]),
+                outer,
+                format=x.format,
+            )
+        if func == aten.new_empty.default and tuple(rest[0]) == (0,):
+            # FSDP also builds empty dim-0 metadata when E < world size.
+            return cls(
+                *(t[:0] if t.ndim else t for t in x.parts), format=x.format, _flat=True
+            )
+        if func == aten.new_zeros.default:
+            *prefix, k = rest[0]
+            if len(prefix) != x.ndim - 1 or k != x.size(-1):
+                raise ValueError("expected the same block-scaled input width")
+            parts = [
+                t.new_zeros((*prefix, *t.shape[len(prefix) :]))
+                for t in (x.blocks, x.scales)
+            ]
+            if x.expert_scales is not None:
+                parts.append(x.expert_scales.new_zeros(prefix[:-1]))
+            return cls(*parts, format=x.format)
+        # DTensor.full_tensor() gathers on dim 0, then reorders row shards.
+        if func == c10d._wrap_tensor_autograd.default:
+            return c10d.wait_tensor.default(x)
+        if func in (c10d.all_gather_into_tensor.default, c10d.wait_tensor.default):
+            return cls(
+                *(
+                    func(t.view(torch.uint8), *rest).view(t.dtype) if t.ndim else t
+                    for t in x.parts
+                ),
+                format=x.format,
+            )
+        if func == aten.cat.default:
+            dim = (rest[0] if rest else 0) % x[0].ndim
+            fmt = x[0].format
+            if dim == x[0].ndim - 1 or any(t.format != fmt for t in x):
+                raise ValueError("concatenate matching block-scaled matrices or rows")
+            parts = []
+            for values in zip(*(t.parts for t in x), strict=True):
+                first = values[0]
+                if dim >= first.ndim:
+                    if any(not torch.equal(first, t) for t in values[1:]):
+                        raise ValueError("row shards require identical outer scales")
+                    parts.append(first)
+                else:
+                    parts.append(
+                        torch.cat([t.view(torch.uint8) for t in values], dim).view(
+                            first.dtype
+                        )
+                    )
+            return cls(*parts, format=fmt)
+        if func in (aten.view.default, aten.as_strided.default):
+            # FSDP retains a flat storage alias and restores the original view.
+            shape = tuple(rest[0])
+            flat = shape in ((-1,), (x.numel(),))
+            if x.is_contiguous() and (flat or shape == x.shape):
+                if func == aten.view.default or (
+                    tuple(rest[1]) == x.stride() and (len(rest) < 3 or rest[2] == 0)
+                ):
+                    return cls(*x.parts, format=x.format, _flat=flat)
+            if (
+                func == aten.view.default
+                and x.ndim == 3
+                and shape == (1, x.size(0) * x.size(1), x.size(2))
+            ):
+                outer = x.expert_scales
+                if outer is not None:
+                    if not torch.equal(outer, outer[:1].expand_as(outer)):
+                        raise ValueError("row shards require identical outer scales")
+                    outer = outer[:1]
+                return cls(
+                    x.blocks.view(1, -1, *x.blocks.shape[2:]),
+                    x.scales.view(1, -1, x.scales.size(-1)),
+                    outer,
+                    format=x.format,
+                )
+        raise NotImplementedError(f"BlockScaledTensor does not implement {func}")
+
+    def fsdp_pre_all_gather(
+        self,
+        mesh: DeviceMesh,
+        outer_size: torch.Size,
+        outer_stride: tuple[int, ...],
+        module: nn.Module,
+        mp_policy: MixedPrecisionPolicy,
+    ) -> tuple[tuple[Tensor, ...], bool]:
+        rows = self.ndim == 3 and outer_size[1] != self.size(1)
+        dim = int(rows)
+        if outer_size[dim] != self.size(dim) * mesh.size():
+            raise ValueError("block-scaled FSDP requires evenly sized shards")
+        # Row-sharded matrices already have their complete outer scales.
+        parts = self.parts if self.ndim == 3 and not rows else self.parts[:2]
+        return parts, rows
+
+    def fsdp_post_all_gather(
+        self,
+        outputs: tuple[Tensor, ...],
+        rows: bool,
+        param_dtype: torch.dtype,
+        *,
+        out: Self | None = None,
+    ) -> tuple[Self, list[Tensor]] | None:
+        if not rows or self.size(0) == 1:
+            # These views share the all-gather buffers reused by FSDP.
+            if out is not None:
+                return None
+            if rows:
+                outputs = tuple(t.view(1, -1, *t.shape[2:]) for t in outputs)
+            outer = outputs[2] if len(outputs) == 3 else self.expert_scales
+            return type(self)(*outputs[:2], outer, format=self.format), []
+
+        # A rank-major gather of [E, N/world, ...] must interleave ranks inside E.
+        experts = self.size(0)
+        ranks = outputs[0].size(0) // experts
+        if out is None:
+            parts = [
+                t.new_empty((experts, ranks * t.size(1), *t.shape[2:])) for t in outputs
+            ]
+        else:
+            parts = [out.blocks, out.scales]
+        # Backward rehydrates the same frozen bytes saved by forward. Mirror
+        # FSDP's own copy-out so autograd sees no mutation of those values.
+        with torch.autograd._unsafe_preserve_version_counter(tuple(parts)):
+            for src, dest in zip(outputs, parts, strict=True):
+                dest.unflatten(1, (ranks, -1)).copy_(
+                    src.unflatten(0, (ranks, experts)).transpose(0, 1)
+                )
+        if out is None:
+            return type(self)(*parts, self.expert_scales, format=self.format), parts
+        return None
+
+
+def prepare_block_scaled_ddp(module: nn.Module) -> None:
+    """Synchronize packed parameters once before DDP flattens ordinary weights."""
+    ignored: set[str] = set(getattr(module, "_ddp_params_and_buffers_to_ignore", ()))
+    for name, weight in module.named_parameters():
+        if not isinstance(weight, BlockScaledTensor) or name in ignored:
+            continue
+        # DDP would concatenate these frozen weights with logical BF16 tensors.
+        for part in weight.parts:
+            data = part.contiguous()
+            dist.broadcast(data.view(-1).view(torch.uint8), src=0)
+            if data is not part:
+                part.copy_(data)
+        ignored.add(name)
+    if ignored:
+        setattr(module, "_ddp_params_and_buffers_to_ignore", ignored)
+
+
+def prepare_block_scaled_fsdp(module: nn.Module) -> None:
+    """Call once after fully_shard for expert banks using Shard(1).
+
+    FSDP's nonzero-dimension copy-out reshapes every gathered component
+    to the *logical* weight size. Request rank-major copy-out for these frozen
+    parameters only. Their DTensor placements remain Shard(1) and the tensor's
+    post-gather hook restores row order using each physical component's shape.
+    """
+    assert isinstance(module, FSDPModule)
+    for group in module._get_fsdp_state()._fsdp_param_groups:
+        for param in group.fsdp_params:
+            local = _local(param.sharded_param)
+            if isinstance(local, BlockScaledTensor) and param.fsdp_placement.dim == 1:
+                if param.sharded_param.requires_grad:
+                    raise ValueError("block-scaled FSDP requires frozen weights")
+                param.fsdp_placement = Shard(0)
+
+
+def _local(t: Tensor) -> Tensor:
+    return t.to_local() if isinstance(t, DTensor) else t
+
+
+def _checkpoint_parts(weight: Tensor) -> dict[str, Tensor]:
+    local = _local(weight)
+    if not isinstance(local, BlockScaledTensor):
+        return {}
+    parts = dict(zip(_PARTS, local.parts))
+    if isinstance(weight, DTensor):
+        for name, value in parts.items():
+            # An outer scale belongs to a whole matrix, including every row shard.
+            placements = [
+                Replicate()
+                if name == "expert_scales" and p.is_shard(weight.ndim - 2)
+                else p
+                for p in weight.placements
+            ]
+            parts[name] = DTensor.from_local(
+                value, weight.device_mesh, placements, run_check=False
+            )
+    return parts
+
+
+class BlockScaledModule(nn.Module):
+    """Base for an existing weight owner. No child modules or duplicate buffers.
+
+    Register weights as ordinary frozen nn.Parameters. The checkpoint keys are
+    also readable attributes so distributed checkpoint can resolve nested names.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        for part in _PARTS:
+            base = name.removesuffix("_" + part)
+            if base != name and (p := self._parameters.get(base)) is not None:
+                if part in (parts := _checkpoint_parts(p)):
+                    return parts[part]
+        return super().__getattr__(name)
+
+    def _save_to_state_dict(
+        self, destination: dict[str, Tensor], prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        for name, param in self.named_parameters(recurse=False, remove_duplicate=False):
+            key = prefix + name
+            if parts := _checkpoint_parts(destination[key]):
+                del destination[key]
+                destination.update({f"{key}_{k}": v for k, v in parts.items()})
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Tensor], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        for name, param in self.named_parameters(recurse=False, remove_duplicate=False):
+            local = _local(param)
+            if not isinstance(local, BlockScaledTensor):
+                continue
+            key = prefix + name
+            keys = [f"{key}_{part}" for part in _PARTS[: len(local.parts)]]
+            if not any(k in state_dict for k in keys):
+                continue
+            if key in state_dict or not all(k in state_dict for k in keys):
+                raise ValueError(f"expected exactly the packed components {keys}")
+            parts = [state_dict.pop(k) for k in keys]
+            if any(isinstance(t, DTensor) != isinstance(param, DTensor) for t in parts):
+                raise ValueError(f"checkpoint sharding differs for {key}")
+            value = BlockScaledTensor(*map(_local, parts), format=local.format)
+            if isinstance(param, DTensor):
+                expected = _checkpoint_parts(param)
+                for src, dest in zip(parts, expected.values(), strict=True):
+                    if (
+                        not isinstance(src, DTensor)
+                        or not isinstance(dest, DTensor)
+                        or src.placements != dest.placements
+                        or src.device_mesh != dest.device_mesh
+                    ):
+                        raise ValueError(f"checkpoint sharding differs for {key}")
+                value = DTensor.from_local(
+                    value, param.device_mesh, param.placements, run_check=False
+                )
+            state_dict[key] = value
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

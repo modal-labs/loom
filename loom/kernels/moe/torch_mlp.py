@@ -1,0 +1,157 @@
+"""Portable grouped PyTorch reference for Loom's gated MoE operators."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeIs
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+from ...numerics import DType
+from ..autograd import Function, FunctionCtx
+
+
+@dataclass(frozen=True)
+class ReloadableWeight:
+    """Decode a freshly gathered expert projection separately for forward and backward."""
+
+    shape: torch.Size
+    device: torch.device
+    dequantize: Callable[[], Tensor]
+
+
+if TYPE_CHECKING:
+    from .blockscaled import _NativeWeight
+    from .cute_mlp import ExpertBank
+    from .fp8_block import FP8BlockWeight
+    from .inkling_quant import InklingPackedWeight
+    from .mxfp8_training import MXFP8TrainingWeight
+
+    DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
+
+
+def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+    return getattr(bank, "native_blockscaled", False)
+
+
+class _ReferencePackedCtx(FunctionCtx):
+    weight: DecodableWeight
+
+
+class _ReferencePacked(Function):
+    """Decode one bank for forward or dX, releasing the decoded bank after each."""
+
+    @staticmethod
+    def forward(
+        ctx: _ReferencePackedCtx, x: Tensor, weight: DecodableWeight, ends: Tensor
+    ) -> Tensor:
+        ctx.weight = weight
+        ctx.save_for_backward(ends)
+        return F.grouped_mm(x, weight.dequantize().mT, offs=ends)
+
+    @staticmethod
+    def backward(ctx: _ReferencePackedCtx, dy: Tensor) -> tuple[Tensor, None, None]:
+        (ends,) = ctx.saved_tensors
+        return (
+            F.grouped_mm(dy.contiguous(), ctx.weight.dequantize(), offs=ends),
+            None,
+            None,
+        )
+
+
+def _activation(
+    gu: Tensor, delta_gate: Tensor | None, delta_up: Tensor | None, activation: str
+) -> Tensor:
+    g, u = gu[:, ::2], gu[:, 1::2]
+    if delta_gate is not None:
+        assert delta_up is not None
+        g, u = g + delta_gate, u + delta_up
+    g, u = g.float(), u.float()
+    if activation == "swiglu":
+        return (F.silu(g) * u).to(gu.dtype)
+    if activation == "clipped_swiglu":
+        g = g.clamp(max=7.0)
+        return (g * torch.sigmoid(1.702 * g) * (u.clamp(-7.0, 7.0) + 1.0)).to(gu.dtype)
+    if activation != "softcapped_swiglu":
+        raise ValueError(f"unknown MoE activation {activation}")
+    return ((4 * torch.tanh(g / 4)) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))).to(
+        gu.dtype
+    )
+
+
+_activation_cuda = torch.compile(_activation, fullgraph=True)
+
+
+def _reference_projection(
+    rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
+) -> Tensor:
+    from .grouped_linear import grouped_linear
+
+    if isinstance(weight, torch.Tensor):
+        return grouped_linear(rows, weight, ends)
+    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+        return _ReferencePacked.apply(rows, weight, ends)
+    return grouped_linear(rows, weight.dequantize(), ends)
+
+
+def torch_mlp(
+    x: Tensor,
+    ends: Tensor,
+    gate_up: Tensor | DecodableWeight,
+    down: Tensor | DecodableWeight,
+    lora: tuple[Tensor, ...] | None,
+    *,
+    shared_reduced: Tensor | None = None,
+    activation: str = "swiglu",
+    save_preactivation: DType | None = None,
+    gate_up_bias: Tensor | None = None,
+    down_bias: Tensor | None = None,
+) -> Tensor:
+    from .grouped_linear import grouped_linear
+
+    if gate_up_bias is not None or down_bias is not None:
+        counts = torch.diff(ends, prepend=ends.new_zeros(1))
+        ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
+            counts, output_size=x.size(0)
+        )
+    gu = _reference_projection(x, gate_up, ends)
+    if gate_up_bias is not None:
+        gu = gu + gate_up_bias.index_select(0, ids).to(gu.dtype)
+    dg = du = None
+    if lora is not None:
+        ga, gb, ua, ub, da, db = lora
+        shared = (
+            shared_reduced
+            if shared_reduced is not None
+            else F.linear(x, torch.cat((ga, ua)).to(x.dtype))
+        )
+        rg, ru = shared.chunk(2, dim=1)
+        dg = grouped_linear(rg, gb, ends)
+        du = grouped_linear(ru, ub, ends)
+    z = None
+    if save_preactivation is not None and gu.size(0):
+        from .recompute import checkpointed_activation
+
+        act, z = checkpointed_activation(
+            gu,
+            dg,
+            du,
+            activation,
+            save_preactivation,
+            down_a=da if lora is not None else None,
+            ends=ends,
+        )
+    else:
+        gate_fn = _activation_cuda if gu.is_cuda else _activation
+        act = gate_fn(gu, dg, du, activation)
+    y = _reference_projection(act, down, ends)
+    if down_bias is not None:
+        y = y + down_bias.index_select(0, ids).to(y.dtype)
+    if lora is not None:
+        if z is None:
+            z = grouped_linear(act, da, ends)
+        y = y + F.linear(z, db.to(x.dtype))
+    return y
