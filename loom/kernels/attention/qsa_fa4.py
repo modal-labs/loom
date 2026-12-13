@@ -55,7 +55,7 @@ def _group_mask(
     row = seqlen_info.offset_q + q_idx[0]
     group = kv_idx[0] >> 2
     width = cutlass.const_expr(cute.size(scores.shape))
-    if cutlass.const_expr(width == 1):
+    if cutlass.const_expr(width == 1 and len(aux_tensors) > 1):
         word = aux_tensors[1][group >> 5, row]
     else:
         word = aux_tensors[0][row, group >> 5]

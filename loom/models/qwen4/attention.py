@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Iterator
 from functools import lru_cache
 from itertools import pairwise
@@ -12,6 +13,7 @@ import torch
 from torch import Tensor
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
+from loom.hardware import training_gpu_family
 from loom.kernels.attention.cp_exchange import Repartition
 from loom.kernels.attention.cp_gather import GatherKV, query_regions
 from loom.kernels.attention.qsa_select import prepare_index, select_groups
@@ -29,42 +31,88 @@ if TYPE_CHECKING:
 type Lengths = tuple[tuple[int, int], ...]
 
 
+# On B300, sparse and masked FA4 break even around 8K visible keys.
+_SPARSE_MIN_KEYS = 8192
+
+
+@lru_cache
+def _blackwell(
+    device: torch.device, group: torch.distributed.ProcessGroup | None
+) -> bool:
+    # Unequal all-to-all splits must agree even on a mixed CP group.
+    supported = training_gpu_family(device) == "blackwell"
+    if group is None:
+        return supported
+    flag = torch.tensor(int(supported), device=device)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
+    return bool(flag.item())
+
+
+def _use_sparse(q: Tensor, k: Tensor, longest: int, cp: ContextShard | None) -> bool:
+    # Use global document lengths for CP planning, never local shard sizes.
+    if (
+        longest < _SPARSE_MIN_KEYS
+        or q.dtype != torch.bfloat16
+        or q.size(-1) != 256
+        or q.size(-2) != 8 * k.size(-2)
+        or not _blackwell(q.device, cp.group if cp is not None else None)
+    ):
+        return False
+    from loom.kernels.attention.qsa_sparse import sparse_offsets_fit
+
+    return sparse_offsets_fit(longest, q.size(-2))
+
+
 @lru_cache(maxsize=128)
 def _query_widths(
-    documents: tuple[int, ...], widths: tuple[int, ...]
+    documents: tuple[int, ...], widths: tuple[int, ...], *, sparse: bool = False
 ) -> tuple[int, ...]:
-    """Balance masked attention work while leaving token ownership unchanged."""
-    if len(widths) == 1:
+    """Balance indexed attention work while leaving token ownership unchanged."""
+    # For small shards the extra query and output exchanges cost more than
+    # the imbalance. Keep the original layout and still use sparse attention.
+    if len(widths) == 1 or (sparse and sum(widths) < len(widths) * _SPARSE_MIN_KEYS):
         return widths
     # B300 FA4 time scales with twice the causal pairs plus a per-key cost.
     # A prefix of x queries costs x² + k*x. Its suffix still reads all n
     # keys, costing n² - x² + k*n. Charge half the extra prefix read at a cut.
     k = 3072
-    work = sum(n * (n + k) for n in documents)
+
+    # Beyond the crossover, selected pages grow more slowly than the
+    # causal prefix. B300 sweeps including selection and backward fit
+    # an effective key count proportional to the square root of length.
+    def cost(n: int) -> int:
+        keys = isqrt(n * _SPARSE_MIN_KEYS) if sparse and n > _SPARSE_MIN_KEYS else n
+        return n * (keys + k)
+
+    costs = tuple(map(cost, documents))
+    work = sum(costs)
     size, world = sum(widths), len(widths)
     cuts = [0]
     offset = prior = i = 0
     for rank in range(1, world):
         target = work * rank // world - prior
-        while target > documents[i] * (documents[i] + k):
-            n = documents[i]
-            target -= n * (n + k)
-            prior += n * (n + k)
-            offset += n
+        while target > costs[i]:
+            target -= costs[i]
+            prior += costs[i]
+            offset += documents[i]
             i += 1
-        prefix = min(documents[i], isqrt(target + (k // 4) ** 2) - k // 4)
+        n = documents[i]
+        if sparse and n >= _SPARSE_MIN_KEYS:
+            prefix = bisect_left(range(n + 1), target, key=cost)
+        else:
+            prefix = min(n, isqrt(target + (k // 4) ** 2) - k // 4)
         cuts.append(max(cuts[-1] + 1, min(offset + prefix, size - world + rank)))
     cuts.append(size)
     return tuple(b - a for a, b in pairwise(cuts))
 
 
-def _runs(lengths: Lengths) -> Iterator[Lengths]:
-    """Keep consecutive whole documents together in one FA4 launch."""
+def _runs(lengths: Lengths, *, sparse: bool) -> Iterator[Lengths]:
+    """Isolate sparse documents and CP suffixes, batching the rest in FA4."""
     start = 0
     for i, (nq, nk) in enumerate(lengths):
         # A split document has a different causal offset. Isolate it so
         # fixed-length FA4 can skip its unused backward tiles.
-        if nq != nk:
+        if nq != nk or (sparse and nk >= _SPARSE_MIN_KEYS):
             if i > start:
                 yield lengths[start:i]
             yield lengths[i : i + 1]
@@ -96,7 +144,7 @@ def _select(
     rotary_dim: int,
     theta: float,
     lengths: Lengths,
-) -> Tensor:
+) -> Tensor | None:
     """Selection bits shared by all query heads.
 
     The indexer is discrete. Pool each document's keys once, then score short
@@ -105,6 +153,10 @@ def _select(
     assert indexer.token_budget is not None
     budget = indexer.token_budget // 4
     longest = max(n for _, n in lengths)
+    # An isolated short run needs only causality. In particular, FA4
+    # cannot infer the leading dimension of a one-token [1, 1] mask.
+    if longest // 4 <= budget:
+        return None
     words = (longest + 127) // 128
     flags = q.new_full((q.size(0), words), -1, dtype=torch.int32)
     rotary = _group_rotary(longest // 4, rotary_dim, theta, k.dtype, k.device)
@@ -156,7 +208,8 @@ class Attention(GatedAttention):
         # travels with K/V in one collective even for a short local prefix.
         index_q = index_k = None
         assert self.indexer.token_budget is not None
-        if max(lengths) // 4 > self.indexer.token_budget // 4:
+        longest = max(lengths)
+        if longest // 4 > self.indexer.token_budget // 4:
             dim = self.indexer.index_head_dim
             assert dim is not None
             with torch.no_grad():
@@ -170,10 +223,15 @@ class Attention(GatedAttention):
                     rotary,
                 )
         pairs = tuple((n, n) for n in lengths)
+        sparse = index_q is not None and _use_sparse(q, k, longest, cp)
         widths = None
         if cp is not None:
             original = cp.contiguous_lengths
-            widths = original if index_q is None else _query_widths(lengths, original)
+            widths = (
+                original
+                if index_q is None
+                else _query_widths(lengths, original, sparse=sparse)
+            )
             if widths != original:
                 assert index_q is not None
                 if torch.is_grad_enabled() and not q.requires_grad:
@@ -208,7 +266,7 @@ class Attention(GatedAttention):
         if index_q is None or index_k is None:
             out = attention(q, k, v, pairs, None)
         else:
-            runs = tuple(_runs(pairs))
+            runs = tuple(_runs(pairs, sparse=sparse))
             nq = [sum(n for n, _ in sizes) for sizes in runs]
             nk = [sum(n for _, n in sizes) for sizes in runs]
             outputs = []
@@ -224,7 +282,17 @@ class Attention(GatedAttention):
                 groups = _select(
                     self.indexer, iq, ik, rotary[0].size(-1), self.theta, sizes
                 )
-                outputs.append(attention(qr, kr, vr, sizes, groups))
+                if (
+                    sparse
+                    and groups is not None
+                    and len(sizes) == 1
+                    and kr.size(0) >= _SPARSE_MIN_KEYS
+                ):
+                    from loom.kernels.attention.qsa_sparse import sparse_attention
+
+                    outputs.append(sparse_attention(qr, kr, vr, groups))
+                else:
+                    outputs.append(attention(qr, kr, vr, sizes, groups))
             out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         if cp is not None and widths != cp.contiguous_lengths:
             out = Repartition.apply(

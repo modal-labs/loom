@@ -66,3 +66,55 @@ def test_qsa_group_selection_and_masked_backward() -> None:
             assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
         repeated = torch.autograd.grad(out, (q, k, v), dy)
         assert all(torch.equal(a, b) for a, b in zip(grads, repeated, strict=True))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_sparse_qsa_suffix() -> None:
+    from .qsa_sparse import sparse_attention, sparse_offsets_fit
+
+    # A one-token prefix can push the padded page table past 2**31.
+    assert sparse_offsets_fit(262144, 16)
+    assert not sparse_offsets_fit(370688, 16)
+
+    # A CP suffix with an unaligned diagonal, a partial four-token page,
+    # and a second dKV reduction chunk. Keep some whole key tiles empty.
+    torch.manual_seed(391)
+    nq, nk = 4113, 5139
+    with torch.device("cuda"):
+        q, k, v = (
+            torch.randn(n, h, 256, dtype=torch.bfloat16, requires_grad=True)
+            for n, h in ((nq, 8), (nk, 1), (nk, 1))
+        )
+        dy = torch.randn_like(q)
+        flags = torch.randint(
+            -(2**31), 2**31, (nq, (nk + 127) // 128), dtype=torch.int32
+        )
+        flags[:, 1::4] = 0
+        flags[:, 0] |= 1
+        key = torch.arange(nk)
+        keep = ((flags[:, key // 128] >> (key // 4 % 32)) & 1).bool()
+        keep &= key <= torch.arange(nk - nq, nk)[:, None]
+
+    ref = F.scaled_dot_product_attention(
+        q.float().transpose(0, 1),
+        k.float().transpose(0, 1),
+        v.float().transpose(0, 1),
+        attn_mask=keep,
+        enable_gqa=True,
+    ).transpose(0, 1)
+    expected = torch.autograd.grad(ref, (q, k, v), dy)
+    with _deterministic_training():
+
+        def run() -> tuple[torch.Tensor, ...]:
+            out = sparse_attention(q, k, v, flags)
+            return out, *torch.autograd.grad(out, (q, k, v), dy)
+
+        first = run()
+        second = run()
+        for actual, repeated, target in zip(
+            first, second, (ref, *expected), strict=True
+        ):
+            assert torch.equal(actual.view(torch.uint8), repeated.view(torch.uint8))
+            assert (
+                actual.float() - target.float()
+            ).norm() < 0.01 * target.float().norm()
