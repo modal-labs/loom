@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 import torch
 
+from examples.prepare_data import TEMPLATE_DATE, sample_lengths
+from examples.sft_data import _chat_encoder, _ChatEncoder, sharegpt_batches
 from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
 from loom.parallelism import Parallelism
-from loom.prepare_data import TEMPLATE_DATE, sample_lengths
-from loom.sft_data import _chat_encoder, _ChatEncoder, sharegpt_batches
 
 
 def test_stream_assigns_fresh_masked_packs_across_dp_fsdp_and_cp(
@@ -18,7 +18,7 @@ def test_stream_assigns_fresh_masked_packs_across_dp_fsdp_and_cp(
 ) -> None:
     # Use byte tokens so each token maps directly to a byte of source text.
     encoder = _ChatEncoder([], [256], [257], 258, 258, str.encode, 512, 259)
-    monkeypatch.setattr("loom.sft_data._chat_encoder", lambda: encoder)
+    monkeypatch.setattr("examples.sft_data._chat_encoder", lambda: encoder)
     mesh = Parallelism(num_gpus=8, fsdp=2, cp=2)
     path = tmp_path / "conversations.json"
     path.write_text(

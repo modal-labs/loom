@@ -12,15 +12,15 @@ from pathlib import Path
 
 import modal
 
-from modal_bench import base_image, gpu
+from modal_bench import examples_image, gpu
 
 app = modal.App("loom-test")
 cache = modal.Volume.from_name("loom-test-kernels", version=2, create_if_missing=True)
 root = Path(__file__).parent
 project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
 image = (
-    base_image.pip_install(*project["optional-dependencies"]["dev"])
-    .add_local_python_source("loom", "loom_miles", "modal_bench")
+    examples_image.pip_install(*project["optional-dependencies"]["dev"])
+    .add_local_python_source("loom", "loom_miles", "examples", "modal_bench")
     .add_local_file(root / "pyproject.toml", "/root/pyproject.toml")
     .add_local_file(root / "conftest.py", "/root/conftest.py")
 )

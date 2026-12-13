@@ -12,9 +12,11 @@ import ijson
 import numpy as np
 import torch
 
-from .engine import Microbatch
-from .models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
-from .parallelism import Parallelism
+from loom.engine import Microbatch
+from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
+from loom.parallelism import Parallelism
+from loom.token_file import RaggedRows, file_microbatches, pack_file_rows
+
 from .prepare_data import (
     DATASET,
     DATASET_REVISION,
@@ -23,7 +25,6 @@ from .prepare_data import (
     chat_messages,
     sample_lengths,
 )
-from .token_file import RaggedRows, file_microbatches, pack_file_rows
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,7 @@ import argparse
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,24 +27,32 @@ base_image = (
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})
     .pip_install_from_pyproject(str(Path(__file__).with_name("pyproject.toml")))
 )
-image = base_image.add_local_python_source(
-    "loom",
-    ignore=[
-        "**",
-        "!**/*.py",
-        "**/*_test.py",
-        "**/_testing.py",
-        "**/.*",
-        "**/__pycache__",
-    ],
+examples_image = base_image
+if modal.is_local():
+    project = tomllib.loads(Path(__file__).with_name("pyproject.toml").read_text())
+    examples_image = base_image.pip_install(*project["dependency-groups"]["examples"])
+
+source_ignore = [
+    "**",
+    "!**/*.py",
+    "**/*_test.py",
+    "**/_testing.py",
+    "**/.*",
+    "**/__pycache__",
+]
+image = base_image.add_local_python_source("loom", ignore=source_ignore)
+train_image = examples_image.add_local_python_source(
+    "loom", "examples", ignore=source_ignore
 )
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)
 
 
-@app.function(image=image, gpu=gpu, cpu=8, timeout=3600)
+@app.function(image=train_image, gpu=gpu, cpu=8, timeout=3600)
 def train_on_gpu(args: list[str], files: modal.Volume) -> dict[str, list[str]]:
-    subprocess.run([sys.executable, "-m", "loom.train", *args], cwd="/root", check=True)
+    subprocess.run(
+        [sys.executable, "-m", "examples.train", *args], cwd="/root", check=True
+    )
     artifacts = {}
     for name in ("output", "traces"):
         directory = Path("/loom-run") / name

@@ -12,7 +12,6 @@ dependencies = [
     "transformers>=5.19,<6",
     "accelerate==1.12.0",
     "numpy>=1.26",
-    "ijson>=3.3,<4",
     "safetensors>=0.4.3",
     "modal>=1.7,<2",
     "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz ; sys_platform == 'linux'",
@@ -24,6 +23,12 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8"]
 dev = ["pytest>=8", "pytest-xdist>=3.8,<4", "peft==0.18.0", "ruff>=0.9.6,<1"]
+
+[dependency-groups]
+examples = ["ijson>=3.3,<4"]
+
+[tool.uv]
+default-groups = ["examples"]
 
 [[tool.uv.index]]
 name = "pytorch-cu132"
@@ -52,7 +57,7 @@ module-root = ""
 source-exclude = ["*_test.py", "_testing.py"]
 
 [tool.pytest.ini_options]
-testpaths = ["loom", "loom_miles"]
+testpaths = ["loom", "loom_miles", "examples"]
 markers = [
     "gpu(count=1, sm=None, sm_min=0): require local CUDA GPUs with an exact SM from a tuple or a minimum SM",
 ]

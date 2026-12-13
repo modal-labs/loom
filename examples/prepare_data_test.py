@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from loom.prepare_data import main, sample_lengths, select_prefixes, select_windows
+from examples.prepare_data import main, sample_lengths, select_prefixes, select_windows
 from loom.token_file import pack_file_rows
 
 
@@ -84,6 +84,26 @@ def test_cp2_canonical_batch_fits_packed_trainer_budget() -> None:
     assert sum(map(sum, widths)) < budget
 
 
+def test_cp2_packs_whole_documents_before_partitioning_across_dp() -> None:
+    # An equal document split needs three calls on one rank and two on the other.
+    budget, cap = 1 << 20, 1 << 18
+    lengths = sample_lengths(8192, budget, 43, cp=2)
+    cursor = 0
+    loads = []
+    for rank in range(2):
+        layout, widths, (start, stop) = pack_file_rows(
+            lengths, lengths, cap, 2, rank, alignment=4
+        )
+        assert start == cursor
+        assert [n for pack in layout for n in pack] == lengths[start:stop]
+        assert len(layout) == 2
+        loads.append(list(map(sum, widths)))
+        cursor = stop
+    assert cursor == len(lengths)
+    assert loads == [[261_132, 261_264], [260_892, 260_268]]
+    assert sum(map(sum, loads)) == 1_043_556
+
+
 @pytest.mark.parametrize(
     ("option", "cp", "alignment"),
     [("--batch-tokens", 4, 8), ("--global-batch-tokens", 1, 1)],
@@ -103,7 +123,7 @@ def test_cp_ragged_preparation_records_sampling_layout(
         sys,
         "argv",
         [
-            "loom.prepare_data",
+            "examples.prepare_data",
             "--output",
             str(path),
             "--context-length",
@@ -117,7 +137,7 @@ def test_cp_ragged_preparation_records_sampling_layout(
         ],
     )
     with (
-        patch("loom.prepare_data.urlopen", return_value=records),
+        patch("examples.prepare_data.urlopen", return_value=records),
         patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()),
     ):
         main()

@@ -39,7 +39,7 @@ python -m loom_miles.train \
 
 ## Run ShareGPT SFT
 
-Loom ships [GPT-OSS-20B](loom/models/gpt_oss/). The trainer loads the pinned checkpoint and Harmony tokenizer, streams fresh ShareGPT conversations, and trains rank-32 LoRA adapters on attention, experts, and the output head. Only assistant replies and their end markers contribute to the loss.
+Run the [SFT example](examples/train.py) from a Loom checkout. It loads the pinned [GPT-OSS-20B](loom/models/gpt_oss/) checkpoint and trains rank-32 LoRA adapters on attention, experts, and the output head. The [data loader](examples/sft_data.py) encodes ShareGPT conversations with the Harmony tokenizer and masks the loss to assistant replies and their end markers.
 
 Use Python 3.13 or newer. Modal uses Python 3.14. Run `uv run modal setup` once if you need to authenticate.
 
@@ -49,7 +49,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --cp 2 --ep 2 --expert-compute mxfp4 --context-length 8192 --steps 2
 ```
 
-The same two GPUs split the context and each own 16 experts per layer. Set `LOOM_GPU=GB200:2` for Grace Blackwell. On a local Blackwell host, use `uv run python -m loom.train --num-gpus 2` with the same training arguments.
+The same two GPUs split the context and each own 16 experts per layer. Set `LOOM_GPU=GB200:2` for Grace Blackwell. On a local Blackwell host, use `uv run python -m examples.train --num-gpus 2` with the same training arguments.
 
 | Option | What it controls |
 | --- | --- |
@@ -69,7 +69,7 @@ With FP4 peer EP, Loom can save gate/up preactivations and recompute SwiGLU duri
 The benchmark replays the same tokens on each step and scores every next-token target within a document. Pass `--model gpt-oss-20b` or an importable `package.module:factory`. Weights default to seeded random initialization.
 
 ```bash
-uv run python -m loom.prepare_data --context-length 32768 --cp 2 \
+uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
     --output .bench-data/sharegpt.npz
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
@@ -78,7 +78,7 @@ LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --moe-save-preactivation bf16 --warmup 1 --steps 2 --output result.json
 ```
 
-The [generator](loom/prepare_data.py) samples lengths approximately uniformly by document from 512 through the context cap. Use the same `--cp` for generation and replay so the generator reserves enough alignment space. Keep the JSON manifest beside the token file. Without a file, `--microbatches 2 --seq-len 256,128` generates two synthetic microbatches.
+The [generator](examples/prepare_data.py) samples lengths approximately uniformly by document from 512 through the context cap. Use the same `--cp` for generation and replay so the generator reserves enough alignment space. Keep the JSON manifest beside the token file. Without a file, `--microbatches 2 --seq-len 256,128` generates two synthetic microbatches.
 
 For comparable runs, set `--lora-scope` explicitly. The benchmark defaults to `tinker` with CP or EP and `all` otherwise. `tinker` trains attention, experts, and the output head. `all` leaves the head frozen. `qv` adapts only query and value projections. Use `--lora-rank 0` for full training.
 

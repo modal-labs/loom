@@ -765,10 +765,10 @@ wheels = [
 name = "loom"
 version = "0.0.1"
 source = { editable = "." }
+default-groups = ["examples"]
 dependencies = [
     { name = "accelerate" },
     { name = "flash-attn-4", extra = ["cu13"], marker = "sys_platform == 'linux'" },
-    { name = "ijson" },
     { name = "modal" },
     { name = "numpy" },
     { name = "nvidia-cudnn-frontend", marker = "sys_platform == 'linux'" },
@@ -791,11 +791,15 @@ test = [
     { name = "pytest" },
 ]
 
+[package.dev-dependencies]
+examples = [
+    { name = "ijson" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = "==1.12.0" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "sys_platform == 'linux'", specifier = "==4.0.0b43" },
-    { name = "ijson", specifier = ">=3.3,<4" },
     { name = "modal", specifier = ">=1.7,<2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "nvidia-cudnn-frontend", marker = "sys_platform == 'linux'", specifier = "==1.35.0" },
@@ -812,6 +816,9 @@ requires-dist = [
     { name = "transformers", specifier = ">=5.19,<6" },
 ]
 provides-extras = ["test", "dev"]
+
+[package.metadata.requires-dev]
+examples = [{ name = "ijson", specifier = ">=3.3,<4" }]
 
 [[package]]
 name = "markdown-it-py"

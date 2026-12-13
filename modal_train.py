@@ -1,4 +1,4 @@
-"""Launch the Loom training CLI on a Modal GPU node."""
+"""Launch the ShareGPT training example on a Modal GPU node."""
 
 from __future__ import annotations
 

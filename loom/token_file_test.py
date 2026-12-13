@@ -9,7 +9,6 @@ import torch
 
 from loom import bench
 from loom._testing import use_small_gpt_oss
-from loom.prepare_data import sample_lengths
 from loom.token_file import (
     RaggedRows,
     file_microbatches,
@@ -248,26 +247,6 @@ def test_ragged_cli_reports_real_work(
     assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         12000 / report["mean"]["total_ms"]
     )
-
-
-def test_cp2_packs_whole_documents_before_partitioning_across_dp() -> None:
-    # An equal document split needs three calls on one rank and two on the other.
-    budget, cap = 1 << 20, 1 << 18
-    lengths = sample_lengths(8192, budget, 43, cp=2)
-    cursor = 0
-    loads = []
-    for rank in range(2):
-        layout, widths, (start, stop) = pack_file_rows(
-            lengths, lengths, cap, 2, rank, alignment=4
-        )
-        assert start == cursor
-        assert [n for pack in layout for n in pack] == lengths[start:stop]
-        assert len(layout) == 2
-        loads.append(list(map(sum, widths)))
-        cursor = stop
-    assert cursor == len(lengths)
-    assert loads == [[261_132, 261_264], [260_892, 260_268]]
-    assert sum(map(sum, loads)) == 1_043_556
 
 
 def test_partial_packs_balance_concurrent_calls_across_dp() -> None:
