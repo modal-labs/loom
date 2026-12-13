@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import socket
+import time
 from array import array
 from contextlib import ExitStack
 from math import gcd
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     )
 
 _Result = TypeVar("_Result")
+_FD_TIMEOUT = 15
 
 
 @overload
@@ -64,14 +66,22 @@ def _exchange_fds(
     """Send the allocation itself over a Unix socket. FD numbers are process-local."""
     handles = [-1] * len(addresses)
     handles[rank] = fd
+    rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [fd]))]
     for step in range(1, len(addresses)):
         peer = (rank + step) % len(addresses)
-        sock.sendmsg(
-            [b"x"],
-            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [fd]))],
-            0,
-            addresses[peer],
-        )
+        # Python's timed send polls first. gVisor never reports POLLOUT for
+        # unconnected Unix datagrams, even when sendmsg can deliver the FD.
+        sock.setblocking(False)
+        deadline = time.monotonic() + _FD_TIMEOUT
+        while True:
+            try:
+                sock.sendmsg([b"x"], rights, 0, addresses[peer])
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"sending CUDA FD to peer {peer}") from exc
+                time.sleep(0.001)
+        sock.settimeout(_FD_TIMEOUT)
         _, received, _, sender = socket.recv_fds(sock, 1, 1)
         for item in received:
             stack.callback(os.close, item)
@@ -176,7 +186,6 @@ class PeerSlots:
                     sock = stack.enter_context(
                         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                     )
-                    sock.settimeout(15)
                     raw = b"\x00loom-" + os.urandom(16)
                     sock.bind(raw)
             except (RuntimeError, OSError) as exc:
