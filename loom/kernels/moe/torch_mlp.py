@@ -75,11 +75,11 @@ def _activation(
     if activation == "clipped_swiglu":
         g = g.clamp(max=7.0)
         return (g * torch.sigmoid(1.702 * g) * (u.clamp(-7.0, 7.0) + 1.0)).to(gu.dtype)
-    if activation != "softcapped_swiglu":
-        raise ValueError(f"unknown MoE activation {activation}")
-    return ((4 * torch.tanh(g / 4)) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))).to(
-        gu.dtype
-    )
+    if activation == "softcapped_swiglu":
+        return (
+            (4 * torch.tanh(g / 4)) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+        ).to(gu.dtype)
+    raise ValueError(f"unknown MoE activation {activation}")
 
 
 _activation_cuda = torch.compile(_activation, fullgraph=True)
