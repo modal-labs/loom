@@ -8,6 +8,7 @@ from typing import Self
 
 class MoEActivation(StrEnum):
     SWIGLU = "swiglu"
+    CLAMPED_SWIGLU = "clamped_swiglu"
     CLIPPED_SWIGLU = "clipped_swiglu"
     SOFTCAPPED_SWIGLU = "softcapped_swiglu"
     GPT_OSS = CLIPPED_SWIGLU

@@ -17,6 +17,7 @@ from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
 from .base import Model, ModelPreset
+from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
 from .qwen3.checkpoint import PRESETS as _qwen3
@@ -24,6 +25,7 @@ from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
 
 if TYPE_CHECKING:
+    from .deepseek_v41.model import DeepseekV41
     from .gpt_oss import GptOss
     from .inkling2 import Inkling2
     from .qwen3 import Qwen3
@@ -37,6 +39,7 @@ PRESETS: dict[str, ModelPreset] = {
     **_inkling2,
     **_qwen3_5,
     **_qwen4,
+    **_deepseek_v41,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -124,6 +127,11 @@ def build_model(
     **kwargs: Unpack[_ModelOptions],
 ) -> Qwen4Moe: ...
 @overload
+def build_model(
+    name: Literal["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"],
+    **kwargs: Unpack[_ModelOptions],
+) -> DeepseekV41: ...
+@overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
 
@@ -203,6 +211,12 @@ def build_model(
     device = torch.device(device)
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
+    elif name in _deepseek_v41:
+        from .deepseek_v41.loader import build_deepseek
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("DeepSeek V4.1 uses a frozen base and requires LoRA")
+        model = build_deepseek(_deepseek_v41[name], device, dtype, weights, parallelism)
     elif name in _gpt_oss:
         from .gpt_oss import build_gpt_oss
 

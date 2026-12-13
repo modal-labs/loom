@@ -1,0 +1,244 @@
+"""Shared expert ownership, LoRA sharding and execution plans for routed decoders."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+import torch
+from torch import Tensor, nn
+
+from loom.block_scaled_tensor import BlockScaledModule
+from loom.kernels.moe.router import gather_scores
+from loom.layers.expert_lora import ExpertLoRA
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
+from loom.layers.moe_config import MoEActivation
+from loom.numerics import DType
+
+from .base import Model
+
+if TYPE_CHECKING:
+    from loom.kernels.moe.cute_mlp import ExpertBank as Operand
+    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers.lora_config import LoRAConfig
+    from loom.parallelism import ExpertParallel
+
+
+class ExpertBank(BlockScaledModule):
+    """Local gate/up and down parameters with an optional expert adapter."""
+
+    activation = MoEActivation.SWIGLU
+    gate_up_proj: nn.Parameter
+    down_proj: nn.Parameter
+
+    def __init__(
+        self,
+        hidden: int,
+        intermediate: int,
+        experts: int,
+        expert_range: tuple[int, int] | None,
+    ) -> None:
+        super().__init__()
+        self.total_experts = experts
+        self.expert_range = expert_range or (0, experts)
+        start, stop = self.expert_range
+        if not 0 <= start < stop <= experts:
+            raise ValueError("invalid expert range")
+        self.hidden_size = hidden
+        self.intermediate_size = intermediate
+        self.expert_lora: ExpertLoRA | None = None
+        self.moe_plan: MoEPlan | None = None
+
+    @property
+    def num_experts(self) -> int:
+        return self.down_proj.size(0)
+
+    def operands(self) -> tuple[Operand, Operand]:
+        return self.gate_up_proj, self.down_proj
+
+    def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
+        yield self, "gate_up_proj"
+        yield self, "down_proj"
+        if self.expert_lora is not None:
+            for i in range(self.expert_lora.num_adapters):
+                adapter = self.expert_lora.adapter_for_slot(i)
+                for name in ("gate_B", "up_B", "down_A"):
+                    yield adapter, name
+
+    def shard(self, start: int, stop: int) -> None:
+        if self.expert_range not in {(0, self.total_experts), (start, stop)}:
+            raise ValueError("loaded expert range differs from the EP group")
+        self.expert_range = start, stop
+        for owner, name in self.sharded_leaves():
+            param = getattr(owner, name)
+            if param.size(0) == self.total_experts:
+                local = param.detach()[start:stop].clone()
+                setattr(
+                    owner, name, nn.Parameter(local, requires_grad=param.requires_grad)
+                )
+
+    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+        plan = self.moe_plan
+        if plan is None:
+            if self.num_experts != self.total_experts:
+                raise RuntimeError(
+                    "configure EP and its workspace before using sharded experts"
+                )
+            plan = build_moe_plan(
+                x.device,
+                activation=self.activation,
+                ordered_bf16_sum=self.activation == MoEActivation.SWIGLU
+                and x.dtype == torch.bfloat16,
+                save_preactivation=None,
+            )
+        factors, slots = (
+            self.expert_lora.routed_factors(indices, plan.group)
+            if self.expert_lora is not None
+            else (None, None)
+        )
+        if plan.ordered_bf16_sum:
+            # HF accumulates contributions in ascending expert order.
+            indices, order = indices.sort(dim=1)
+            scores = gather_scores(scores, order)
+        return run_moe(
+            plan,
+            x,
+            indices,
+            scores,
+            *self.operands(),
+            lora=factors,
+            adapter_slots=slots,
+        )
+
+
+class RoutedModel(Model):
+    """Share one execution plan and NVLink workspace across the sparse layers."""
+
+    expert_adapter_format = "loom.expert_lora.v1"
+    expert_parallel: ExpertParallel | None = None
+    ep_backend: str | None = None
+    peer_tokens_per_rank = 0
+    _expert_backend = "auto"
+    _expert_lora_capacity = 0
+
+    _compute = DType.BF16
+    _save_preactivation: DType | None = None
+    _ordered_sum = False
+    _top_k: int
+    rounding_rng: SeedGenerator | None = None
+
+    def expert_banks(self) -> tuple[ExpertBank, ...]:
+        return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
+
+    def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
+        return tuple(
+            getattr(owner, name)
+            for bank in self.expert_banks()
+            for owner, name in bank.sharded_leaves()
+        )
+
+    def attach_expert_lora(self, configs: tuple[LoRAConfig, ...]) -> None:
+        ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
+        if not any(ranks):
+            return
+        self._expert_lora_capacity = max(ranks)
+        for bank in self.expert_banks():
+            if bank.expert_lora is not None:
+                raise ValueError("expert adapters already attached")
+            # Initialize identically to EP1, then retain only this rank's expert rows.
+            bank.expert_lora = ExpertLoRA(
+                bank.hidden_size,
+                bank.intermediate_size,
+                bank.total_experts,
+                self._expert_lora_capacity,
+                bank.down_proj.device,
+                num_adapters=len(ranks),
+                slot_ranks=ranks,
+            )
+            if bank.num_experts != bank.total_experts:
+                bank.shard(*bank.expert_range)
+        self.lora_targets += (
+            "experts.gate_proj",
+            "experts.up_proj",
+            "experts.down_proj",
+        )
+
+    def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
+        banks = self.expert_banks()
+        bank = banks[0]
+        group = self.expert_parallel.group if self.expert_parallel is not None else None
+        plan = build_moe_plan(
+            bank.down_proj.device,
+            group=group,
+            backend=self._expert_backend,
+            ordered_bf16_sum=self._ordered_sum,
+            activation=bank.activation,
+            save_preactivation=self._save_preactivation,
+            schedule="packed" if group is not None and peer is None else "serial",
+            peer=peer,
+        )
+        for bank in banks:
+            bank.moe_plan = plan
+
+    def configure_expert_parallel(
+        self, ep: ExpertParallel, *, backend: str, tokens_per_rank: int | None = None
+    ) -> None:
+        if self.expert_parallel is not None:
+            raise ValueError("expert parallelism is already configured")
+        if backend not in {"torch", "peer"}:
+            raise ValueError("EP requires torch or peer")
+        if backend == "peer" and self._expert_backend == "torch":
+            raise ValueError("peer EP requires the auto or cute expert backend")
+        banks = self.expert_banks()
+        count, remainder = divmod(banks[0].total_experts, ep.group.size())
+        if remainder:
+            raise ValueError("experts must divide evenly across EP ranks")
+        start = ep.group.rank() * count
+        for bank in banks:
+            bank.shard(start, start + count)
+            bank.moe_plan = None
+        self.expert_parallel = ep
+        self.ep_backend = backend
+        if backend == "torch":
+            self._prepare_experts()
+        elif tokens_per_rank is not None:
+            self.reserve_peer_workspace(tokens_per_rank)
+
+    def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
+        if self.ep_backend != "peer" or tokens_per_rank < 1:
+            raise ValueError("a positive capacity and peer EP are required")
+        if tokens_per_rank <= self.peer_tokens_per_rank:
+            return
+        self.close_expert_parallel()
+        bank = self.expert_banks()[0]
+        self._prepare_experts(
+            MoEWorkspace(
+                tokens_per_rank=tokens_per_rank,
+                topk=self._top_k,
+                hidden=bank.hidden_size,
+                experts_per_rank=bank.num_experts,
+                lora_rank=self._expert_lora_capacity,
+                compute=self._compute,
+                rounding_rng=self.rounding_rng,
+            )
+        )
+        self.peer_tokens_per_rank = tokens_per_rank
+
+    def close_expert_parallel(self) -> None:
+        if self.peer_tokens_per_rank:
+            banks = self.expert_banks()
+            plan = banks[0].moe_plan
+            assert plan is not None
+            plan.close()
+            for bank in banks:
+                bank.moe_plan = None
+            self.peer_tokens_per_rank = 0
+
+    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
+        return {
+            "resident_dtype": DType.BF16,
+            "forward_arithmetic": DType.BF16,
+            "input_gradient_arithmetic": DType.BF16,
+            "experts_per_rank": self.expert_banks()[0].num_experts,
+            "expert_projection_weight_gradients": False,
+        }

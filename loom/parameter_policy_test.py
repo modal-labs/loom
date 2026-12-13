@@ -7,6 +7,7 @@ from torch.nn import functional as F
 from transformers import GptOssConfig
 
 from loom.layers import Linear, LoRALinear
+from loom.layers.host_embedding import MXFP8Embedding
 from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.numerics import DType, ParameterNumerics
@@ -55,6 +56,16 @@ def test_fsdp_transport_directions_are_independent() -> None:
     )
     with pytest.raises(ValueError, match="no sharded .*gradients"):
         configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+
+
+def test_host_embedding_has_one_policy_and_no_collectives() -> None:
+    model = MXFP8Embedding(19, 128)
+    setattr(model, "host_parameter_names", ("weight", "scale"))
+    for fsdp in (1, 2):
+        policy = configure_fsdp_transport(model, Parallelism(num_gpus=2, fsdp=fsdp))
+        assert policy == {
+            "weight": ParameterNumerics(storage=DType.MXFP8, master=None, gradient=None)
+        }
 
 
 def test_discover_packed_and_trainable_storage() -> None:

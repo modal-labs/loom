@@ -9,3 +9,4 @@ class AttentionBackend(StrEnum):
     FLEX = "flex"
     RELATIVE = "relative"
     FA4 = "fa4"
+    SPARSE_MLA = "sparse_mla"

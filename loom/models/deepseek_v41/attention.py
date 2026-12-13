@@ -1,0 +1,323 @@
+"""Local windows and document-local sparse latent attention with cross-layer reuse."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from loom.kernels.attention.cp_exchange import WindowKV
+from loom.kernels.attention.cp_gather import GatherKV
+from loom.kernels.attention.latent_rope import latent_rope
+from loom.kernels.attention.mla_indexer import select_indices
+from loom.kernels.attention.sparse_mla import sparse_mla
+from loom.numerics import DType
+
+from .checkpoint import DeepseekV41Config
+
+if TYPE_CHECKING:
+    from loom.engine import PackedDocuments
+    from loom.parallelism import ContextShard
+
+    from .model import LayerRouting
+
+
+def _table(pos: Tensor, c: DeepseekV41Config, *, compressed: bool) -> Tensor:
+    dim = c.qk_rope_head_dim
+    base = c.compress_rope_theta if compressed else c.rope_theta
+    lanes = torch.arange(dim // 2, device=pos.device, dtype=torch.float32)
+    freq = 1.0 / (base ** (2 * lanes / dim))
+    if compressed:
+        # YaRN on indexed layers only. The uncompressed window uses plain RoPE.
+        def boundary(turns: int) -> float:
+            return dim * math.log(65536 / (turns * 2 * math.pi)) / (2 * math.log(base))
+
+        low = max(0, math.floor(boundary(32)))
+        high = min(dim - 1, math.ceil(boundary(1)))
+        ramp = ((lanes - low) / max(high - low, 1e-3)).clamp(0, 1)
+        freq = freq / 16 * ramp + freq * (1 - ramp)
+    phase = pos.flatten().float()[:, None] * freq
+    return torch.stack((phase.cos(), phase.sin()), dim=-1).flatten(1)
+
+
+@dataclass(frozen=True)
+class Sequence:
+    ids: Tensor
+    positions: Tensor
+    cp: ContextShard | None
+    documents: tuple[int, ...]
+    query_ranges: tuple[tuple[int, int], ...]
+    window: Tensor
+    rotary: Tensor
+    indexed_rotary: Tensor
+    global_positions: Tensor
+
+    @classmethod
+    def prepare(
+        cls,
+        ids: Tensor,
+        packed: PackedDocuments | None,
+        cp: ContextShard | None,
+        c: DeepseekV41Config,
+    ) -> Sequence:
+        batch, length = ids.shape
+        if cp is not None:
+            if cp.contiguous_lengths[cp.group.rank()] != length:
+                raise ValueError("DeepSeek requires contiguous context shards")
+            packed = cp.packed
+            if cp.group.size() == 1:
+                cp = None
+        full = length if cp is None else cp.global_length
+        start = 0 if cp is None else cp.start
+        if packed is not None:
+            if batch != 1 or sum(packed.physical_lengths) != full:
+                raise ValueError("Packed documents must cover one complete row")
+            pos = packed.position_ids
+            documents = packed.physical_lengths
+            ranges = []
+            for size in documents:
+                # Each packed document has its own causal coordinate system.
+                ranges.append((max(0, start), min(size, start + length)))
+                start -= size
+            query_ranges = tuple(ranges)
+        else:
+            pos = torch.arange(full, device=ids.device).expand(batch, -1)
+            documents = (full,) * batch
+            query_ranges = ((start, start + length),) * batch
+        local = pos if cp is None else cp.position_ids
+        halo = c.sliding_window - 1 if cp is not None else 0
+        columns = torch.arange(length, device=ids.device, dtype=torch.int32)
+        rows = torch.arange(batch, device=ids.device, dtype=torch.int32)
+        last = rows[:, None] * (length + halo) + columns + halo
+        offset = torch.arange(
+            1 - c.sliding_window, 1, device=ids.device, dtype=torch.int32
+        )
+        window = torch.where(
+            local[..., None] + offset >= 0, last[..., None] + offset, -1
+        ).flatten(0, 1)
+        return cls(
+            ids,
+            local,
+            cp,
+            documents,
+            query_ranges,
+            window,
+            _table(local, c, compressed=False),
+            _table(local, c, compressed=True),
+            pos,
+        )
+
+
+class Memory(NamedTuple):
+    """The decoder passes immutable source outputs to later layers and their replays."""
+
+    kv: Tensor
+    keys: Tensor
+    indices: Tensor
+    candidates: tuple[Tensor | None, ...]
+
+
+class Compressor(nn.Module):
+    def __init__(self, c: DeepseekV41Config, ratio: int) -> None:
+        super().__init__()
+        self.ratio = ratio
+        self.wkv = nn.Linear(c.hidden_size, c.head_dim, bias=False)
+        self.wgate = (
+            nn.Linear(c.hidden_size, c.head_dim, bias=False) if ratio == 2 else None
+        )
+        self.norm = nn.RMSNorm(c.head_dim, eps=c.rms_norm_eps)
+
+    def forward(self, x: Tensor, seq: Sequence) -> tuple[Tensor, Tensor]:
+        cp = seq.cp
+        # Gather projections before pooling. A CP cut can bisect a pair,
+        # and an odd document's final token must never pair with the next one.
+        if self.wgate is not None:
+            full = x.float()
+            value = F.linear(full, self.wkv.weight.float())
+            gate = F.linear(full, self.wgate.weight.float())
+        else:
+            value, gate = self.wkv(x).chunk(2, dim=-1)
+        if cp is not None:
+            value, gate = GatherKV.apply(
+                value.unsqueeze(-2),
+                gate.unsqueeze(-2),
+                cp.contiguous_lengths,
+                "contiguous",
+                ((0, cp.global_length),),
+                cp.group,
+            )
+            value, gate = value.squeeze(-2), gate.squeeze(-2)
+        if self.wgate is None:
+            return self.norm(
+                torch.cat((value, gate), dim=-1).flatten(0, 1)
+            ), seq.global_positions.flatten()
+
+        def pairs(t: Tensor) -> Tensor:
+            parts = t.flatten(0, 1).split(seq.documents, dim=0)
+            return torch.cat([part[: len(part) // 2 * 2] for part in parts]).unflatten(
+                0, (-1, 2)
+            )
+
+        latent = (pairs(value) * pairs(gate).softmax(1)).sum(1)
+        return self.norm(latent.to(x.dtype)), pairs(seq.global_positions.unsqueeze(-1))[
+            :, 0, 0
+        ]
+
+
+class Indexer(nn.Module):
+    def __init__(self, c: DeepseekV41Config, source: bool) -> None:
+        super().__init__()
+        self.wq_b = nn.Linear(
+            c.q_lora_rank, c.index_n_heads * c.index_head_dim, bias=False
+        )
+        self.weights_proj = nn.Linear(c.hidden_size, c.index_n_heads, bias=False)
+        if source:
+            self.wk = nn.Linear(c.head_dim, c.index_head_dim, bias=False)
+            self.k_norm = nn.RMSNorm(c.index_head_dim, eps=c.rms_norm_eps)
+
+    @torch.no_grad()
+    def select(
+        self,
+        c: DeepseekV41Config,
+        layer: int,
+        x: Tensor,
+        qr: Tensor,
+        keys: Tensor,
+        seq: Sequence,
+        candidates: tuple[Tensor | None, ...],
+        offset: int,
+    ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
+        ratio = c.compress_ratios[layer]
+        q = self.wq_b(qr).reshape(-1, c.index_n_heads, c.index_head_dim)
+        q = latent_rope(q, seq.indexed_rotary, format=DType.MXFP4)
+        weights = (
+            self.weights_proj(x.flatten(0, 1))
+            * (c.index_head_dim * c.index_n_heads) ** -0.5
+        )
+        ids = seq.window.new_full((q.size(0), c.index_topk), -1)
+        updated = []
+        q_pos = k_pos = 0
+        for i, (start, end) in enumerate(seq.query_ranges):
+            n = seq.documents[i]
+            size = n // ratio
+            previous = candidates[i] if candidates else None
+            if start < end:
+                part = slice(q_pos, q_pos + end - start)
+                idx, new = select_indices(
+                    q[part],
+                    keys[k_pos : k_pos + size],
+                    weights[part],
+                    ratio=ratio,
+                    start=start,
+                    topk=c.index_topk,
+                    candidate_blocks=previous,
+                    produce_candidates=layer == c.candidate_source_layer_id,
+                    block_size=c.candidate_block_size,
+                    topk_blocks=c.candidate_topk_blocks,
+                )
+                ids[part, : idx.size(-1)] = torch.where(
+                    idx >= 0, idx + (offset + k_pos), -1
+                )
+                if layer == c.candidate_source_layer_id:
+                    previous = new
+                q_pos += end - start
+            updated.append(previous)
+            k_pos += size
+        return torch.cat((seq.window, ids), dim=1), tuple(updated)
+
+
+class Attention(nn.Module):
+    def __init__(self, c: DeepseekV41Config, layer: int) -> None:
+        super().__init__()
+        self.config, self.layer = c, layer
+        h, d = c.hidden_size, c.head_dim
+        self.wq_a = nn.Linear(h, c.q_lora_rank, bias=False)
+        self.q_norm = nn.RMSNorm(c.q_lora_rank, eps=c.rms_norm_eps)
+        self.wq_b = nn.Linear(c.q_lora_rank, c.num_attention_heads * d, bias=False)
+        self.wkv = nn.Linear(h, d, bias=False)
+        self.kv_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
+        self.attn_sink = nn.Parameter(
+            torch.empty(c.num_attention_heads, dtype=torch.float32)
+        )
+        self.wo_a = nn.Linear(
+            c.num_attention_heads * d // c.o_groups,
+            c.o_groups * c.o_lora_rank,
+            bias=False,
+        )
+        self.wo_b = nn.Linear(c.o_groups * c.o_lora_rank, h, bias=False)
+        source = layer in c.kv_source_layer_ids
+        self.compressor = Compressor(c, c.compress_ratios[layer]) if source else None
+        self.indexer = Indexer(c, source) if layer in c.index_source_layer_ids else None
+
+    def _memory(
+        self,
+        x: Tensor,
+        qr: Tensor,
+        seq: Sequence,
+        memory: Memory | None,
+        offset: int,
+        routing: LayerRouting | None,
+    ) -> Memory:
+        c = self.config
+        if self.indexer is None:
+            assert memory is not None
+            return memory
+        if self.compressor is not None:
+            latent, pos = self.compressor(x, seq)
+            rotary = _table(pos, c, compressed=True)
+            with torch.no_grad():
+                keys = self.indexer.k_norm(self.indexer.wk(latent))
+                keys = latent_rope(keys, rotary, format=DType.MXFP4)
+            kv = latent_rope(latent, rotary, format=DType.NVFP4)
+            candidates = ()
+        else:
+            assert memory is not None
+            kv, keys, _, candidates = memory
+        # Indexing is discrete. Only the compressed latent needs a gradient.
+        if routing is not None and routing.attention is not None:
+            indices, candidates = routing.attention
+        else:
+            indices, candidates = self.indexer.select(
+                c, self.layer, x, qr, keys, seq, candidates, offset
+            )
+            if routing is not None:
+                routing.attention = indices, candidates
+        return Memory(kv, keys, indices, candidates)
+
+    def forward(
+        self,
+        x: Tensor,
+        seq: Sequence,
+        memory: Memory | None,
+        routing: LayerRouting | None = None,
+    ) -> tuple[Tensor, Memory | None]:
+        c = self.config
+        indexed = c.compress_ratios[self.layer] > 0
+        rotary = seq.indexed_rotary if indexed else seq.rotary
+        qr = self.q_norm(self.wq_a(x))
+        q = latent_rope(
+            self.wq_b(qr).reshape(-1, c.num_attention_heads, c.head_dim), rotary
+        )
+        window = latent_rope(self.kv_norm(self.wkv(x)), rotary, format=DType.MXFP8)
+        if seq.cp is not None:
+            halves = WindowKV.apply(
+                *window.chunk(2, dim=-1), c.sliding_window - 1, seq.cp
+            )
+            window = torch.cat(halves, dim=-1)
+        kv = window.flatten(0, 1)
+        indices = seq.window
+        if indexed:
+            memory = self._memory(x, qr, seq, memory, kv.size(0), routing)
+            indices = memory.indices
+            kv = torch.cat((kv, memory.kv))
+        out = sparse_mla(q, kv, indices, self.attn_sink, c.head_dim**-0.5)
+        out = latent_rope(out, rotary, inverse=True, format=DType.MXFP8)
+        # The first output projection is block-diagonal, one block per head group.
+        groups = out.view(-1, c.o_groups, self.wo_a.in_features)
+        weight = self.wo_a.weight.view(c.o_groups, c.o_lora_rank, -1)
+        projected = torch.einsum("tgd,grd->tgr", groups, weight)
+        return self.wo_b(projected.reshape(*x.shape[:2], -1)), memory
