@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from .parallelism import Parallelism
 
 
+def _expert_banks(model: nn.Module) -> tuple[nn.Module, ...]:
+    return tuple(getattr(model, "expert_banks", tuple)())
+
+
 def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]:
     """Parameters whose gradients use Loom's active-mask reducer instead of FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
@@ -33,20 +37,28 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
-    owners = (
-        expert_shards(model)
-        if layout.ep > 1
-        and layout.efsdp > 1
-        and hasattr(model, "expert_sharded_parameters")
-        else set()
-    )
-    for module in model.modules():
-        experts = getattr(module, "experts", None)
-        if layout.ep > 1 and isinstance(experts, nn.Module):
-            # Shared LoRA factors are used on the source before dispatch.
-            local.update(p for p in experts.parameters() if p not in owners)
-        elif isinstance(experts, nn.ModuleList):
-            local.update(p for p in experts.parameters() if p.requires_grad)
+    banks = _expert_banks(model)
+    if layout.ep > 1:
+        if not hasattr(model, "expert_sharded_parameters"):
+            raise ValueError(
+                "EP requires the model to declare expert_sharded_parameters()"
+            )
+        owners = expert_shards(model)
+        bank_parameters = {p for bank in banks for p in bank.parameters()}
+        if layout.efsdp == 1:
+            # Even without a bank hook, these are distinct weights on EP peers.
+            # Dense FSDP would splice together rows from unrelated experts.
+            local.update(owners)
+        elif not owners.issubset(bank_parameters):
+            raise ValueError(
+                "E-FSDP requires expert_banks() covering every expert shard"
+            )
+        # Shared LoRA factors are used on the source before dispatch.
+        local.update(bank_parameters - owners)
+    else:
+        for bank in banks:
+            if isinstance(bank, nn.ModuleList):
+                local.update(p for p in bank.parameters() if p.requires_grad)
     return local
 
 
@@ -87,7 +99,7 @@ def _shard_unit(
 
 
 def _shard_experts(
-    model: nn.Module,
+    banks: tuple[nn.Module, ...],
     layout: Parallelism,
     ranks: torch.Tensor,
     device: str,
@@ -112,17 +124,15 @@ def _shard_experts(
                 out = out + param[:0].sum().to(rows.dtype)
         return out
 
-    for module in model.modules():
-        bank = getattr(module, "experts", None)
-        if not isinstance(bank, nn.Module):
-            continue
+    for bank in banks:
         _shard_unit(bank, mesh, ignored, expert_bank=True)
+        assert isinstance(bank, FSDPModule)
         # Dispatch already summed contributions from every source in an EP
         # group. Average over the whole training world just like dense weights.
         bank.set_gradient_divide_factor(float(layout.num_gpus))
         if device == "cpu":
             bank.set_force_sum_reduction_for_comms(True)
-        bank.empty_forward = MethodType(empty_forward, bank)
+        setattr(bank, "empty_forward", MethodType(empty_forward, bank))
         register_fsdp_forward_method(bank, "empty_forward")
 
 
@@ -139,6 +149,9 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
     if getattr(model, "_fsdp_wire_layout", layout) != layout:
         raise ValueError("FSDP wire formats were configured for a different layout")
 
+    ignored = local_parameters(model, layout)
+    banks = _expert_banks(model)
+    blocks = tuple(getattr(model, "decoder_layers", tuple)())
     device = next(model.parameters()).device.type
     ranks = torch.arange(layout.num_gpus, device="cpu")
     # CP determines the token layout only. Its peers can shard weights too.
@@ -149,10 +162,16 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
         if layout.dense_replicas == 1
         else ("replicate", "fsdp"),
     )
-    ignored = local_parameters(model, layout)
+    for bank in banks:
+        prepare = getattr(bank, "prepare_for_fsdp", None)
+        if prepare is not None and any(
+            isinstance(p, BlockScaledTensor) and p not in ignored
+            for p in bank.parameters()
+        ):
+            prepare()
     if layout.ep > 1 and layout.efsdp > 1:
-        _shard_experts(model, layout, ranks, device, ignored)
-    for block in getattr(getattr(model, "backbone", model), "layers", ()):
+        _shard_experts(banks, layout, ranks, device, ignored)
+    for block in blocks:
         _shard_unit(block, mesh, ignored)
     _shard_unit(model, mesh, ignored)
     if hasattr(model, "expert_row_counts"):

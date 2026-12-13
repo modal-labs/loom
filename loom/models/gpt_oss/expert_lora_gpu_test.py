@@ -8,12 +8,13 @@ import pytest
 import torch
 
 from loom._testing import small_gpt_oss_config
+from loom.numerics import DType
 
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize(("rank", "tiles"), [(8, False), (5, True)])
 def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
-    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
+    from loom.kernels.moe.mxfp4_mlp import fused_forward, tile_fused_forward
     from loom.models.gpt_oss.experts import attach_expert_lora
 
     from .expert_lora_test import reference_forward
@@ -31,6 +32,7 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
         for p in bank.expert_lora.parameters():
             p.normal_(std=0.065)
     reference = deepcopy(bank)
+    bank.save_preactivation = DType.BF16
 
     # Expert 0 is always routed, expert 2 is empty, and token-local expert order varies.
     rows = 73
@@ -48,8 +50,7 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
         w = gates.detach().clone().requires_grad_()
         y = forward(model, x, indices, w)
         if model is bank:
-            # The packed base also has its own grouped GEMMs. Verify all three
-            # trainable expert-local projections specifically used the CUDA path.
+            # The checkpointed activation owns the third projection (down A).
             assert y.grad_fn is not None
             pending, seen = [y.grad_fn], set()
             while pending:
@@ -60,7 +61,10 @@ def test_packed_fused_expert_lora_backward(rank: int, tiles: bool) -> None:
             grouped_nodes = sum(
                 type(n).__name__ == "_GroupedLinearBackward" for n in seen
             )
-            assert grouped_nodes == 3
+            assert grouped_nodes == 2
+            assert any(
+                type(n).__name__ == "_CheckpointedActivationBackward" for n in seen
+            )
         y.backward(upstream)
         assert x.grad is not None and w.grad is not None
         values = {

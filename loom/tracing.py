@@ -121,7 +121,7 @@ def _decoder_ranges(
         if isinstance(model, nn.parallel.DistributedDataParallel)
         else model
     )
-    layers = getattr(getattr(module, "backbone", module), "layers", ())
+    layers = getattr(module, "decoder_layers", tuple)()
     labels: dict[nn.Module, str] = {
         layer: f"loom.layer.{i}" for i, layer in enumerate(layers)
     }

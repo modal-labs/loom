@@ -121,9 +121,11 @@ def compare_dense(attention: str) -> dict[str, float]:
             if ".lora_B.weight" in name:
                 p.normal_(std=0.01)
     fused = deepcopy(eager)
-    configure_gpt_oss_training(eager, attention=attention, checkpoint_layers=False)
     configure_gpt_oss_training(
-        fused, attention=attention, checkpoint_layers=False, fuse_dense=True
+        eager, attention=attention, activation_checkpointing=None
+    )
+    configure_gpt_oss_training(
+        fused, attention=attention, activation_checkpointing=None, fuse_dense=True
     )
     assert eager.state_dict().keys() == fused.state_dict().keys()
     ids = torch.randint(512, (1, 513), device="cuda")
@@ -165,7 +167,7 @@ def compare_dense(attention: str) -> dict[str, float]:
         for a, b in zip(grads, ref_grads, strict=True)
     ]
     configure_gpt_oss_training(
-        fused, attention=attention, checkpoint_layers=False, fuse_dense=False
+        fused, attention=attention, activation_checkpointing=None, fuse_dense=False
     )
     assert all(not hasattr(m, "_loom_original_forward") for m in fused.modules())
     with torch.no_grad():

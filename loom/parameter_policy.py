@@ -103,7 +103,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                 storage=storage,
                 forward=compute,
                 backward=backward,
-                master=DType.FP32 if gradient == DType.FP32 else None,
+                master=DType.FP32 if param.requires_grad else None,
                 gradient=gradient,
                 forward_all_gather=storage if gathered else None,
                 gradient_reduce_scatter=reduction if gathered else None,

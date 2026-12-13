@@ -10,7 +10,33 @@ from torch.distributed.tensor import DTensor
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.parallelism import Parallelism
+from loom.train import training_optimizer
 from loom.training_state import TrainingState
+
+
+@pytest.mark.parametrize("optimizer", [torch.optim.Adam, torch.optim.AdamW])
+def test_snapshot_does_not_advance_fresh_optimizer(
+    optimizer: type[torch.optim.Adam],
+) -> None:
+    model = torch.nn.Linear(2, 2)
+    opt = optimizer(model.parameters())
+    snapshot = TrainingState(model, opt).state_dict()
+    assert not opt.state
+    assert snapshot["optimizer"]["state"]["weight"]["step"].item() == -1
+    model(torch.ones(1, 2)).sum().backward()
+    opt.step()
+    assert opt.state[model.weight]["step"].item() == 1
+
+
+def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
+    class CustomAdamW(torch.optim.AdamW):
+        pass
+
+    model = torch.nn.Linear(2, 2)
+    optimizer = CustomAdamW(model.parameters())
+    with pytest.raises(TypeError, match="CustomAdamW"):
+        TrainingState(model, optimizer)
+    assert not optimizer.state
 
 
 def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
@@ -179,6 +205,47 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
     run_cpu_workers(_rounding_resume, str(tmp_path / "store"), str(tmp_path / "ckpt"))
 
 
+def _check_master_resharding(root: Path) -> None:
+    """Resume the same sub-BF16 update across DDP and uneven FSDP shards."""
+
+    def state(fsdp: int) -> TrainingState:
+        model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16)
+        torch.nn.init.ones_(model.weight)
+        layout = Parallelism(num_gpus=2, fsdp=fsdp)
+        return TrainingState(
+            *training_optimizer(model, torch.device("cpu"), 1e-3, parallelism=layout)
+        )
+
+    def update(job: TrainingState) -> None:
+        job.optimizer.zero_grad(set_to_none=True)
+        job.model(torch.ones(1, 3, dtype=torch.bfloat16)).sum().backward()
+        job.optimizer.step()
+        job.step += 1
+
+    def full(job: TrainingState) -> dict[str, torch.Tensor]:
+        p = next(job.model.parameters())
+        return {
+            name: t.full_tensor() if isinstance(t, DTensor) else t
+            for name, t in {"weight": p, **job.optimizer.state[p]}.items()
+        }
+
+    source = state(1)
+    update(source)
+    assert torch.all(full(source)["weight"] == 1)
+    assert torch.all(full(source)["master"] < 1)
+    for degree in (2, 1):
+        path = root / f"master-fsdp-{degree}"
+        dcp.save({"train": source}, checkpoint_id=path)
+        resumed = state(degree)
+        dcp.load({"train": resumed}, checkpoint_id=path)
+        torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
+        update(source)
+        update(resumed)
+        torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
+        assert torch.all(full(resumed)["weight"] < 1)
+        source = resumed
+
+
 def _fsdp_resume(rank: int, root: Path) -> None:
     import torch.distributed as dist
 
@@ -188,6 +255,7 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
     )
     try:
+        _check_master_resharding(root)
 
         def state(*, sharded: bool) -> TrainingState:
             # Odd adapter ranks exercise uneven parameter and moment shards.

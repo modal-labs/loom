@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
 import torch
@@ -10,19 +12,55 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
-from loom.kernels.mxfp4_reference import decode_weight, reference_projection
+from loom.kernels.moe.mxfp4_reference import decode_weight, reference_projection
 from loom.numerics import DType
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
-    from loom.kernels.blockscaled_moe import (
+    from loom.kernels.moe.blockscaled import (
         NativeMXFP4Weight,
         NativeMXFP8Weight,
         NativeNVFP4Weight,
     )
+    from loom.kernels.moe.cute_mlp import ExpertBank
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.expert_lora import ExpertLoRA
+
+    from .experts import DenseExperts
+
+
+def eager_activation(
+    bank: DenseExperts | PackedExperts,
+    pre: Tensor,
+    states: Tensor,
+    tokens: Tensor,
+    ends: Tensor,
+    source_lora: Tensor | None,
+) -> tuple[Tensor, Tensor | None]:
+    """Activation and down adapter shared by eager and grouped GPT-OSS experts."""
+    adapter = getattr(bank, "expert_lora", None)
+    gate_delta = up_delta = groups = None
+    if adapter is not None:
+        adapter, groups = adapter.route_rows(tokens, ends)
+        gate_delta, up_delta = adapter.gate_up(
+            states, tokens, ends, groups, source_lora
+        )
+    save = getattr(bank, "save_preactivation", None)
+    if save is not None and pre.is_cuda:
+        from loom.kernels.moe.mxfp4_mlp import checkpointed_swiglu
+
+        return checkpointed_swiglu(
+            bank, pre, adapter, gate_delta, up_delta, ends, groups, save
+        )
+    gate, up = pre[:, ::2], pre[:, 1::2]
+    if gate_delta is not None and up_delta is not None:
+        gate, up = gate + gate_delta, up + up_delta
+    gate = gate.clamp(max=bank.limit)
+    up = up.clamp(min=-bank.limit, max=bank.limit)
+    activated = (up + 1) * (gate * torch.sigmoid(gate * bank.alpha))
+    delta = adapter.down(activated, ends, groups) if adapter is not None else None
+    return activated, delta
 
 
 class PackedExperts(BlockScaledModule):
@@ -33,7 +71,9 @@ class PackedExperts(BlockScaledModule):
     down_proj: BlockScaledTensor
     gate_up_proj_bias: nn.Parameter
     down_proj_bias: nn.Parameter
+    save_preactivation: DType | None = None
     forward_dtype = DType.BF16
+    _sharded = False
     grad_rng: SeedGenerator | None = None
     projection_backend = "triton_decode_bf16_grouped_mm"
 
@@ -83,6 +123,11 @@ class PackedExperts(BlockScaledModule):
                 ),
             )
 
+    def prepare_for_fsdp(self) -> None:
+        """Release prepared operands so FSDP can reshard after every forward."""
+        self.clear_native_operands()
+        self._sharded = True
+
     def clear_native_operands(self) -> None:
         self.__dict__.pop("_native_operands", None)
         self.__dict__.pop("_operand_stamp", None)
@@ -98,54 +143,70 @@ class PackedExperts(BlockScaledModule):
         self.clear_native_operands()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def native_projections(
-        self,
-    ) -> tuple[Tensor | NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight, ...]:
-        """Prepare owner-local operands once and invalidate them when weights change."""
-        from loom.kernels.blockscaled_moe import (
+    def _native_projection(
+        self, name: str
+    ) -> NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight:
+        from loom.kernels.moe.blockscaled import (
             NativeMXFP4Weight,
             NativeMXFP8Weight,
             NativeNVFP4Weight,
         )
-        from loom.kernels.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.inkling_quant import InklingPackedWeight
 
-        banks = self.gate_up_proj.parts, self.down_proj.parts
+        # Resolve the parameter on each invocation. FSDP gathers it again before
+        # backward and may replace its storage between the two calls.
+        def packed() -> InklingPackedWeight:
+            return InklingPackedWeight.quantize(self._decode(name), self.forward_dtype)
+
+        if self.forward_dtype == DType.MXFP8:
+            if self._sharded:
+                return NativeMXFP8Weight.prepare_sharded(packed, grad_rng=self.grad_rng)
+            return NativeMXFP8Weight.prepare(packed(), grad_rng=self.grad_rng)
+
+        def prepare_fp4() -> NativeMXFP4Weight | NativeNVFP4Weight:
+            if self.forward_dtype == DType.MXFP4:
+                weight: BlockScaledTensor = getattr(self, name)
+                return NativeMXFP4Weight.from_checkpoint(
+                    *weight.parts, grad_rng=self.grad_rng
+                )
+            if self.forward_dtype == DType.NVFP4:
+                return NativeNVFP4Weight.prepare(
+                    packed(), adjoint_mode="dynamic-rne", grad_rng=self.grad_rng
+                )
+            raise ValueError("unsupported native expert format")
+
+        operand = prepare_fp4()
+        return replace(operand, reload=prepare_fp4) if self._sharded else operand
+
+    def _decode(self, name: str) -> Tensor:
+        weight: BlockScaledTensor = getattr(self, name)
+        return decode_weight(*weight.parts)
+
+    def native_projections(self) -> tuple[ExpertBank, ...]:
+        """Cache prepared operands only when the owner retains its weights."""
+        banks = {"gate_up_proj": self.gate_up_proj, "down_proj": self.down_proj}
         if self.forward_dtype == DType.BF16:
-            # Decode only this layer. The checkpoint remains in the original MXFP4 layout.
-            return tuple(decode_weight(*bank) for bank in banks)
+            if not self._sharded:
+                return tuple(decode_weight(*weight.parts) for weight in banks.values())
+            from loom.kernels.moe.torch_mlp import ReloadableWeight
+
+            return tuple(
+                ReloadableWeight(
+                    weight.shape, weight.device, partial(self._decode, name)
+                )
+                for name, weight in banks.items()
+            )
+        if self._sharded:
+            return tuple(self._native_projection(name) for name in banks)
         stamp = (
             self.forward_dtype,
             id(self.grad_rng),
-            *((id(t), t._version) for bank in banks for t in bank),
+            *((id(t), t._version) for bank in banks.values() for t in bank.parts),
         )
         if getattr(self, "_operand_stamp", None) != stamp:
-            if self.forward_dtype == DType.MXFP4:
-                operands = tuple(
-                    NativeMXFP4Weight.from_checkpoint(*bank, grad_rng=self.grad_rng)
-                    for bank in banks
-                )
-            elif self.forward_dtype == DType.MXFP8:
-                operands = tuple(
-                    NativeMXFP8Weight.prepare(
-                        InklingPackedWeight.quantize(decode_weight(*bank), DType.MXFP8),
-                        grad_rng=self.grad_rng,
-                    )
-                    for bank in banks
-                )
-            elif self.forward_dtype == DType.NVFP4:
-                # NVFP4 uses a different scale encoding. Requantize once from the
-                # canonical checkpoint and retain it for portable checkpoint saves.
-                operands = tuple(
-                    NativeNVFP4Weight.prepare(
-                        InklingPackedWeight.quantize(decode_weight(*bank), DType.NVFP4),
-                        adjoint_mode="dynamic-rne",
-                        grad_rng=self.grad_rng,
-                    )
-                    for bank in banks
-                )
-            else:
-                raise ValueError("unsupported native expert format")
-            self._native_operands = operands
+            self._native_operands = tuple(
+                self._native_projection(name) for name in banks
+            )
             self._operand_stamp = stamp
         return self._native_operands
 
@@ -206,22 +267,13 @@ class PackedExperts(BlockScaledModule):
         x = states.index_select(0, tokens)
         gate_up = reference_projection(x, ends, *self.gate_up_proj.parts)
         gate_up = gate_up + self.gate_up_proj_bias.index_select(0, experts)
-        gate, up = gate_up[:, ::2], gate_up[:, 1::2]
-        adapter = getattr(self, "expert_lora", None)
-        if adapter is not None:
-            adapter, groups = adapter.route_rows(tokens, ends)
-            gate_delta, up_delta = adapter.gate_up(
-                states, tokens, ends, groups, source_lora
-            )
-            gate, up = gate + gate_delta, up + up_delta
-        gate = gate.clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
-        glu = gate * torch.sigmoid(gate * self.alpha)
-        activated = (up + 1) * glu
+        activated, down_delta = eager_activation(
+            self, gate_up, states, tokens, ends, source_lora
+        )
         out = reference_projection(activated, ends, *self.down_proj.parts)
         out = out + self.down_proj_bias.index_select(0, experts)
-        if adapter is not None:
-            out = out + adapter.down(activated, ends, groups)
+        if down_delta is not None:
+            out = out + down_delta
         scores = routing_weights.gather(1, choices).flatten()
         out = (out * scores[permutation, None]).to(states.dtype)
         ordered = (

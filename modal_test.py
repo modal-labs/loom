@@ -36,9 +36,9 @@ def _kernel_cache_env() -> dict[str, str]:
     driver_cache.mkdir(parents=True, exist_ok=True)
     # QuACK's own source hash doesn't cover Loom's custom epilogue classes.
     digest = hashlib.sha256()
-    for path in sorted((root / "loom/kernels").glob("*.py")):
+    for path in sorted((root / "loom/kernels").rglob("*.py")):
         if not path.name.endswith("_test.py"):
-            digest.update(path.name.encode())
+            digest.update(path.relative_to(root).as_posix().encode())
             digest.update(path.read_bytes())
     return {
         "CUDA_CACHE_PATH": str(driver_cache),

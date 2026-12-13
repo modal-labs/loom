@@ -18,15 +18,7 @@ import torch
 import torch.distributed as dist
 
 from loom.checkpoint import save_adapter
-from loom.engine import train_step
-from loom.hardware import resolve_peak
-from loom.layers import LoRALinear
-from loom.models import MODEL_NAMES, build_model
-from loom.models.gpt_oss import GptOssLM, configure_gpt_oss_training
-from loom.parallelism import default_ep_backend
-from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
-from loom.train import (
-    BF16_MOE_TOKENS_PER_RANK,
+from loom.cli import (
     DEFAULT_LORA_RANK,
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
@@ -34,17 +26,25 @@ from loom.train import (
     aligned_document_width,
     default_microbatch_tokens,
     parallelism_from_args,
+)
+from loom.hardware import resolve_peak
+from loom.layers import LoRALinear
+from loom.models import MODEL_NAMES, CausalLM, build_model
+from loom.parallelism import default_ep_backend
+from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
+from loom.train import (
+    PreparedTraining,
+    TrainingConfig,
+    prepare_training,
     step_utilization,
     temporary_update,
     training_device,
-    training_optimizer,
 )
 
 from .sft_data import sharegpt_batches
 
 
 def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -> None:
-    rank = dist.get_rank() if dist.is_initialized() else 0
     torch.manual_seed(args.seed)
     model = build_model(
         args.model,
@@ -56,41 +56,45 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         weights="pretrained",
         expert_weights="mxfp4",
     )
-    if not isinstance(model, GptOssLM) or not isinstance(model.lm_head, LoRALinear):
-        raise ValueError("This SFT example requires GPT-OSS with a LoRA output head")
+    if not isinstance(model, CausalLM) or not isinstance(model.lm_head, LoRALinear):
+        raise ValueError(
+            "This SFT example requires a causal LM with a LoRA output head"
+        )
     if args.context_length > model.max_seq_len:
         raise ValueError(f"{args.model} supports contexts up to {model.max_seq_len}")
-    configure_gpt_oss_training(
-        model,
+    config = TrainingConfig(
+        parallelism=layout,
+        microbatch_tokens=args.pack_tokens,
         attention="fa4",
         experts="fused"
         if args.expert_compute == DType.BF16 and args.ep_backend == "torch"
         else "cute",
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
-        checkpoint_layers=args.checkpoint_layers,
+        activation_checkpointing=args.activation_checkpointing,
         fuse_dense=True,
+        ep_backend=args.ep_backend,
+        fsdp_all_gather=args.fsdp_all_gather,
+        fsdp_reduce_scatter=args.fsdp_reduce_scatter,
+        head_backend="combined",
+        head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
     )
-    # The same varlen operator handles packed documents on one rank and across CP ranks.
-    model.configure_context_parallel("fa4")
-    context_group = layout.create_context_group()
-    ep_backend = layout.configure_experts(
-        model, backend=args.ep_backend, tokens_per_rank=args.pack_tokens // layout.cp
-    )
-    if args.moe_save_preactivation:
-        model.configure_moe_recompute(DType(args.moe_save_preactivation))
-    if layout.fsdp > 1:
-        from loom.parameter_policy import configure_fsdp_transport
+    with prepare_training(
+        model, config, lr=args.lr, broadcast_buffers=False
+    ) as training:
+        _run_steps(args, layout, device, model, training)
 
-        configure_fsdp_transport(
-            model,
-            layout,
-            all_gather=args.fsdp_all_gather,
-            reduce_scatter=args.fsdp_reduce_scatter,
-        )
-    runner, optimizer = training_optimizer(
-        model, device, args.lr, broadcast_buffers=False, parallelism=layout
-    )
+
+def _run_steps(
+    args: argparse.Namespace,
+    layout: Parallelism,
+    device: torch.device,
+    model: CausalLM,
+    training: PreparedTraining,
+) -> None:
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    runner, optimizer = training.model, training.optimizer
+    head_chunk_size = training.head_chunk_size
     batches = sharegpt_batches(
         data=args.data,
         context_length=args.context_length,
@@ -109,8 +113,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         dist.all_gather_object(peaks, peak)
     known_peaks = [p for p in peaks if p is not None]
     aggregate_peak = sum(known_peaks) if len(known_peaks) == len(peaks) else None
-    head_chunk_size = args.head_chunk_size or model.cp_head_chunk_size
-    model.lm_head.loom_head_backend = "combined"
+    assert head_chunk_size is not None
     for step in range(1, args.steps + 1):
         microbatches = next(batches, None)
         if microbatches is None:
@@ -118,25 +121,12 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                 f"ShareGPT exhausted before optimizer update {step} could be filled"
             )
         if step == 1:
-            with temporary_update(runner, optimizer) as scratch:
-                train_step(
-                    runner,
-                    scratch,
-                    microbatches,
-                    context_group=context_group,
-                    head_chunk_size=head_chunk_size,
-                )
+            training.warmup(microbatches)
             torch.cuda.synchronize(device)
             if dist.is_initialized():
                 dist.barrier()
         torch.cuda.reset_peak_memory_stats(device)
-        result = train_step(
-            runner,
-            optimizer,
-            microbatches,
-            context_group=context_group,
-            head_chunk_size=head_chunk_size,
-        )
+        result = training.step(microbatches)
         metrics = asdict(result) | step_utilization(
             model, microbatches, layout, result.total_ms, aggregate_peak
         )
@@ -154,9 +144,8 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                         microbatches_per_rank=len(microbatches),
                         head_chunk_size=head_chunk_size,
                         head_backend=model.lm_head.loom_head_backend,
-                        checkpoint_layers=args.checkpoint_layers,
-                        ep_backend=ep_backend,
-                        moe_save_preactivation=args.moe_save_preactivation,
+                        activation_checkpointing=args.activation_checkpointing,
+                        ep_backend=training.ep_backend,
                         expert_compute=args.expert_compute,
                         expert_grad_rounding=args.expert_grad_rounding
                         if args.expert_compute != DType.BF16
@@ -186,7 +175,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                 runner,
                 scratch,
                 microbatches,
-                context_group=context_group,
+                context_group=training.context_group,
                 head_chunk_size=head_chunk_size,
                 activities=args.trace_activities or "cpu,cuda",
                 mode=args.trace_mode,
@@ -201,29 +190,17 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
                 path=path,
             )
         print(f"Saved Perfetto trace to {path}", file=sys.stderr, flush=True)
-    if ep_backend:
-        model.close_expert_parallel()
 
 
 def _training_defaults(args: argparse.Namespace, cp: int) -> None:
-    """Pick one activation policy for all layers. Never split an input document."""
-    peer = (
-        args.ep_backend == "peer"
-        and args.expert_compute in (DType.MXFP4, DType.NVFP4)
-        and not args.checkpoint_layers
-    )
+    """Fit a whole document without overriding explicit microbatch budgets."""
     if args.pack_tokens is None:
         args.pack_tokens = default_microbatch_tokens(
             args.context_length,
             args.batch_tokens,
             cp,
-            preactivation=(args.moe_save_preactivation or DType.BF16) if peer else None,
+            activation_checkpointing=args.activation_checkpointing,
         )
-    if not args.moe_save_preactivation:
-        if peer and args.pack_tokens <= BF16_MOE_TOKENS_PER_RANK * cp:
-            args.moe_save_preactivation = DType.BF16
-        else:
-            args.checkpoint_layers = True
 
 
 def main() -> None:
@@ -294,7 +271,7 @@ def main() -> None:
     validate_trace_arguments(parser, args)
     launched = "LOCAL_RANK" in os.environ
     if args.num_gpus is not None and args.num_gpus < 1:
-        parser.error("--num-gpus must be positive for GPT-OSS-20B training")
+        parser.error("--num-gpus must be positive for GPT-OSS training")
     world = int(os.environ["WORLD_SIZE"]) if launched else (args.num_gpus or 1)
     if (
         launched
@@ -310,13 +287,6 @@ def main() -> None:
         parser.error("LoRA rank and steps must be positive")
     if args.ep_backend is None:
         args.ep_backend = default_ep_backend(args.ep)
-    if args.moe_save_preactivation and (
-        args.ep_backend != "peer"
-        or args.expert_compute not in (DType.MXFP4, DType.NVFP4)
-    ):
-        parser.error(
-            "--moe-save-preactivation requires FP4 expert compute with peer EP"
-        )
     if args.ep_backend == "peer" and args.ep == 1:
         parser.error("--ep-backend peer requires EP > 1")
     if args.num_gpus and args.num_gpus > torch.cuda.device_count():

@@ -73,6 +73,7 @@ def build_miles_test_model(
 ) -> GptOssLM:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
     from loom.models.gpt_oss import configure_gpt_oss_training
+    from loom.train import ActivationCheckpointing
     from loom_miles.model import _load_policy
 
     assert device.type == "cpu"
@@ -80,7 +81,9 @@ def build_miles_test_model(
     configure_gpt_oss_training(
         model,
         attention="eager",
-        checkpoint_layers=not reference and args.backend.gradient_checkpointing,
+        activation_checkpointing=ActivationCheckpointing.LAYER
+        if not reference and args.backend.gradient_checkpointing
+        else None,
     )
     if args.backend.context_parallel_size > 1:
         model.configure_context_parallel()

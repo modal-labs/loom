@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
-from collections.abc import Mapping, Sized
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -145,26 +145,12 @@ def _adapter(
     }
     weights = _slot_weights(layers, experts, slot)
     if getattr(model, "lora_scope", None) == "all" or active_experts:
-        layers_module = model.get_submodule("model.layers")
-        assert isinstance(layers_module, Sized)
-        depth = len(layers_module)
-        expected = {f"model.layers.{i}.mlp.experts.expert_lora" for i in range(depth)}
-        if active_experts.keys() != expected:
+        validate = getattr(model, "validate_adapter_snapshot", None)
+        if validate is None:
             raise ValueError(
-                "Broad GPT-OSS snapshots require expert adapters in every layer"
+                "Expert adapter snapshots require model-specific validation"
             )
-        expected_attention = {
-            f"model.layers.{i}.self_attn.{target}"
-            for i in range(depth)
-            for target in ("q_proj", "k_proj", "v_proj", "o_proj")
-        }
-        if (
-            getattr(model, "lora_scope", None) == "all"
-            and active_dense.keys() != expected_attention
-        ):
-            raise ValueError(
-                "Broad GPT-OSS snapshots require Q/K/V/O attention adapters"
-            )
+        validate(set(active_experts), set(active_dense))
         exported = {id(param) for param in weights.values()}
         for other in range(num_adapters):
             if other != slot:

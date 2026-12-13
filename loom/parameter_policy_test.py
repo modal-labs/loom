@@ -95,7 +95,7 @@ def test_discover_packed_and_trainable_storage() -> None:
             )
             assert policy.forward == policy.backward == DType.BF16
     low_precision = policies["low_precision"]
-    assert low_precision.master is None
+    assert low_precision.master == DType.FP32
     assert (
         low_precision.forward
         == low_precision.storage
@@ -215,6 +215,7 @@ def test_provider_can_declare_fp32_compute_with_bf16_storage() -> None:
     setattr(model, "weight_operand_dtypes", {"weight": torch.float32})
     policy = configure_parameter_numerics(model)["weight"]
     assert policy.storage == policy.gradient == DType.BF16
+    assert policy.master == DType.FP32
     assert policy.forward == policy.backward == DType.FP32
     with pytest.raises(ValueError, match="forward=bf16 is unsupported"):
         configure_parameter_numerics(model, {"weight": {"forward": "bf16"}})

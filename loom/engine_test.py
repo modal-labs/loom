@@ -17,11 +17,11 @@ from loom.engine import (
     PackedDocuments,
     StepRunner,
     _deterministic,
-    chunked_target_logprobs,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers import LoRALinear
+from loom.layers.head import chunked_target_logprobs
 from loom.train import temporary_update
 
 
@@ -38,6 +38,15 @@ class TokenClassifier(nn.Module):
         if head_chunk_size:
             return chunked_target_logprobs(hidden, self.head, ids, head_chunk_size)
         return self.head(hidden)
+
+
+def test_packed_loss_excludes_padding_and_document_boundaries() -> None:
+    packed = PackedDocuments.from_lengths((4, 4, 2), "cpu", real_lengths=(2, 3, 0))
+    ids = torch.arange(10).view(1, -1)
+    batch = Microbatch(ids, packed=packed)
+    assert ids[batch.loss_mask].tolist() == [1, 5, 6]
+    masked = Microbatch(ids, packed=packed, loss_mask=ids.ne(5))
+    assert ids[masked.loss_mask].tolist() == [1, 6]
 
 
 def test_packed_microbatch_expands_document_slots_including_physical_padding() -> None:

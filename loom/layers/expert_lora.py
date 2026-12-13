@@ -11,7 +11,8 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..kernels.grouped_linear import grouped_linear
+from ..kernels.moe.grouped_linear import grouped_linear
+from ..numerics import DType
 from ..tracing import adapter_range
 from .adapter_routing import current_adapter_routing
 
@@ -256,7 +257,58 @@ class ExpertLoRA(nn.Module):
             0, torch.cat([rows for _, _, rows, _ in groups]), combined
         )
 
-    def _down(self, activated: Tensor, ends: Tensor) -> Tensor:
+    def checkpointed_down(
+        self,
+        pre: Tensor,
+        gate: Tensor,
+        up: Tensor,
+        ends: Tensor,
+        groups: ExpertGroups | None,
+        activation: str,
+        dtype: DType,
+    ) -> tuple[Tensor, Tensor]:
+        """Save the combined gate/up and replay the input of each down-A factor."""
+        from ..kernels.moe.recompute import checkpointed_activation
+
+        if groups is not None:
+            parts = [
+                self.adapter_for_slot(slot).checkpointed_down(
+                    pre.index_select(0, rows),
+                    gate.index_select(0, rows),
+                    up.index_select(0, rows),
+                    offsets,
+                    None,
+                    activation,
+                    dtype,
+                )
+                for slot, _, rows, offsets in groups
+            ]
+            order = torch.cat([rows for _, _, rows, _ in groups])
+
+            def restore(column: int) -> Tensor:
+                values = torch.cat([part[column] for part in parts])
+                return torch.empty_like(values).index_copy_(0, order, values)
+
+            return restore(0), restore(1)
+
+        # Explicit down-A compute overrides retain their original projection.
+        project = (
+            self.rank and self.compute_dtypes.get("down_A", pre.dtype) == pre.dtype
+        )
+        act, reduced = checkpointed_activation(
+            pre,
+            gate,
+            up,
+            activation,
+            dtype,
+            down_a=self.down_A if project else None,
+            ends=ends,
+        )
+        return act, self._down(act, ends, reduced)
+
+    def _down(
+        self, activated: Tensor, ends: Tensor, reduced: Tensor | None = None
+    ) -> Tensor:
         if not self.rank:
             return activated.new_zeros((len(activated), self.down_B.size(0)))
         overrides = self.compute_dtypes
@@ -268,7 +320,8 @@ class ExpertLoRA(nn.Module):
         ):
             a_dtype = overrides.get("down_A", activated.dtype)
             b_dtype = overrides.get("down_B", activated.dtype)
-            reduced = grouped_linear(activated.to(a_dtype), self.down_A, ends)
+            if reduced is None:
+                reduced = grouped_linear(activated.to(a_dtype), self.down_A, ends)
             if overrides:
                 reduced = reduced.to(b_dtype)
             delta = F.linear(reduced, self.down_B.to(b_dtype))

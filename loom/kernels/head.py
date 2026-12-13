@@ -28,8 +28,8 @@ class CombinedLogprobs(Function):
         # supplying the trainable edge without differentiating through the pack.
         inputs = torch.cat((x, z), dim=1) if z.size(1) else x
         logits = torch.mm(inputs, packed.T, out_dtype=torch.float32)
-        out = logits.new_empty(x.size(0))
-        labels = labels.view(-1, 1)
+        out = logits.new_empty(labels.shape)
+        labels = labels.view(x.size(0), -1)
         stats = _logprobs(logits, labels, out)
         ctx.save_for_backward(z, packed, logits, labels, stats)
         return out

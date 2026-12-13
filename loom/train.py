@@ -1,12 +1,13 @@
-"""Shared training setup, warmup, step metrics and CLI options."""
+"""Shared training setup, warmup and step metrics."""
 
 from __future__ import annotations
 
-import argparse
 import os
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
+from enum import StrEnum
 
 import torch
 import torch.distributed as dist
@@ -14,16 +15,224 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
-from .engine import Microbatch, balances_causal_shards, context_shard_widths
+from .engine import (
+    Microbatch,
+    StepResult,
+    balances_causal_shards,
+    context_shard_widths,
+    train_step,
+)
 from .flops import estimate_model_flops
 from .hardware import require_training_gpu
 from .kernels.cp_layout import aligned_document_lengths
-from .numerics import DType
-from .parallelism import Parallelism, expert_shards
+from .numerics import DType, ParameterNumerics, UnrepresentedDType
+from .parallelism import ExpertParallel, Parallelism, default_ep_backend, expert_shards
 
-DEFAULT_LORA_RANK = 32
-DEFAULT_MICROBATCH_TOKENS = 1 << 18
-BF16_MOE_TOKENS_PER_RANK = 49152
+
+class ActivationCheckpointing(StrEnum):
+    """Recompute the whole layer or save gate/up for selective SwiGLU replay."""
+
+    LAYER = "layer"
+    MOE_BF16 = "moe_bf16"
+    MOE_MXFP8 = "moe_mxfp8"
+
+    @property
+    def preactivation(self) -> DType | None:
+        if self is ActivationCheckpointing.LAYER:
+            return None
+        return DType.MXFP8 if self is ActivationCheckpointing.MOE_MXFP8 else DType.BF16
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainingConfig:
+    """Execution settings shared by policy, reference and standalone training."""
+
+    parallelism: Parallelism = Parallelism()
+    microbatch_tokens: int | None = None
+    attention: str = "auto"
+    experts: str = "auto"
+    expert_compute: DType = DType.BF16
+    expert_grad_rounding: str = "stochastic"
+    ep_backend: str | None = None
+    activation_checkpointing: ActivationCheckpointing | None = (
+        ActivationCheckpointing.MOE_MXFP8
+    )
+    fuse_dense: bool = False
+    head_backend: str = "eager"
+    head_chunk_size: int | None = None
+    fsdp_all_gather: str = "native"
+    fsdp_reduce_scatter: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
+            raise ValueError("microbatch_tokens must be positive")
+        if self.activation_checkpointing is not None:
+            object.__setattr__(
+                self,
+                "activation_checkpointing",
+                ActivationCheckpointing(self.activation_checkpointing),
+            )
+        if self.head_chunk_size is not None and self.head_chunk_size < 0:
+            raise ValueError("head_chunk_size must be nonnegative")
+        if self.head_backend not in {"eager", "fused", "combined", "quack"}:
+            raise ValueError(f"unknown output head backend {self.head_backend!r}")
+
+
+def prepare_model(
+    model: nn.Module,
+    config: TrainingConfig,
+    *,
+    expert_parallel: ExpertParallel | None = None,
+) -> str | None:
+    """Install model kernels and partition the experts before FSDP or optimizer setup.
+
+    A host runtime can supply its existing EP group and reserve peer memory
+    later when it knows the actual microbatch size.
+    """
+    layout = config.parallelism
+    layout.validate_runtime(dist.get_world_size() if dist.is_initialized() else 1)
+    if config.head_backend != "eager":
+        head = getattr(model, "lm_head", None)
+        if head is None or not config.head_chunk_size:
+            raise ValueError(
+                "accelerated output heads require lm_head and positive head_chunk_size"
+            )
+        if config.head_backend == "fused" and (
+            not isinstance(head, nn.Linear) or head.weight.requires_grad
+        ):
+            raise ValueError(
+                "--head-backend fused requires a frozen linear output head"
+            )
+        if config.head_backend == "combined":
+            from .layers import LoRALinear
+
+            if not isinstance(head, LoRALinear):
+                raise ValueError("combined head requires a LoRA output projection")
+        head.loom_head_backend = config.head_backend
+
+    configure = getattr(model, "configure_training", None)
+    if configure is not None:
+        configure(config)
+    elif (
+        config.activation_checkpointing is ActivationCheckpointing.LAYER
+        or config.fuse_dense
+        or config.experts not in ("auto", "eager")
+        or config.expert_compute != DType.BF16
+    ):
+        raise ValueError(
+            "model must implement configure_training() for these execution settings"
+        )
+    if layout.cp > 1:
+        if not getattr(model, "supports_context_parallel", False):
+            raise ValueError("model does not support context parallelism")
+        configure_cp = getattr(model, "configure_context_parallel", None)
+        if configure_cp is None and config.attention != "auto":
+            raise ValueError(
+                "custom model must implement configure_context_parallel() to select a CP attention backend"
+            )
+        if configure_cp is not None and not getattr(
+            model, "cp_attention_backend", None
+        ):
+            if config.attention == "auto":
+                configure_cp()
+            else:
+                configure_cp(backend=config.attention)
+
+    tokens = config.microbatch_tokens
+    backend = config.ep_backend or default_ep_backend(layout.ep)
+    if backend != "torch" and tokens is None and expert_parallel is None:
+        raise ValueError("peer training requires microbatch_tokens per context group")
+    ep_backend = layout.configure_experts(
+        model,
+        backend=backend,
+        tokens_per_rank=(tokens + layout.cp - 1) // layout.cp
+        if tokens is not None and backend != "torch"
+        else None,
+        expert_parallel=expert_parallel,
+    )
+    return ep_backend
+
+
+@dataclass
+class PreparedTraining:
+    """The wrapped model and optimizer use the same topology and parameter groups."""
+
+    model: nn.Module
+    optimizer: torch.optim.AdamW
+    context_group: dist.ProcessGroup | None
+    head_chunk_size: int | None
+    ep_backend: str | None
+    policies: dict[str, ParameterNumerics] | None
+    numerics_unavailable: str | None
+
+    def step(self, microbatches: Sequence[Microbatch]) -> StepResult:
+        return train_step(
+            self.model,
+            self.optimizer,
+            microbatches,
+            head_chunk_size=self.head_chunk_size,
+            context_group=self.context_group,
+        )
+
+    def warmup(self, microbatches: Sequence[Microbatch]) -> None:
+        """Compile the actual training path while preserving weights and optimizer state."""
+        with temporary_update(self.model, self.optimizer) as scratch:
+            train_step(
+                self.model,
+                scratch,
+                microbatches,
+                head_chunk_size=self.head_chunk_size,
+                context_group=self.context_group,
+            )
+
+
+@contextmanager
+def prepare_training(
+    model: nn.Module,
+    config: TrainingConfig = TrainingConfig(),
+    *,
+    lr: float,
+    broadcast_buffers: bool = True,
+) -> Generator[PreparedTraining]:
+    """Prepare an unwrapped model once, then release peer memory after its last step."""
+    from .parameter_policy import configure_fsdp_transport
+
+    layout = config.parallelism
+    device = next(model.parameters()).device
+    if device.type == "cuda":
+        require_training_gpu(device)
+    try:
+        backend = prepare_model(model, config)
+        context_group = layout.create_context_group()
+        unavailable = None
+        try:
+            policies = configure_fsdp_transport(
+                model,
+                layout,
+                all_gather=config.fsdp_all_gather,
+                reduce_scatter=config.fsdp_reduce_scatter,
+            )
+        except UnrepresentedDType as error:
+            if layout.fsdp > 1:
+                raise
+            # A custom provider can own formats Loom does not model.
+            policies, unavailable = None, str(error)
+        runner, optimizer = training_optimizer(
+            model, device, lr, parallelism=layout, broadcast_buffers=broadcast_buffers
+        )
+        yield PreparedTraining(
+            runner,
+            optimizer,
+            context_group,
+            config.head_chunk_size,
+            backend,
+            policies,
+            unavailable,
+        )
+    finally:
+        close = getattr(model, "close_expert_parallel", None)
+        if layout.ep > 1 and close is not None:
+            close()
 
 
 @contextmanager
@@ -52,7 +261,9 @@ def training_optimizer(
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
+    """Wrap the model for training, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters
+    from .optimizer import MasterAdamW
 
     runner = model
     configured = getattr(model, "loom_parallelism", None)
@@ -99,9 +310,12 @@ def training_optimizer(
         )
         if group
     ]
-    optimizer = torch.optim.AdamW(
-        groups, lr=lr, fused=device.type == "cuda", foreach=False
+    optimizer_cls = (
+        MasterAdamW
+        if any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
+        else torch.optim.AdamW
     )
+    optimizer = optimizer_cls(groups, lr=lr, fused=device.type == "cuda", foreach=False)
     return runner, optimizer
 
 
@@ -122,8 +336,8 @@ def temporary_update(
         for p in group["params"]
     ]
     saved = [p.detach().clone() for p in params]
-    # Use temporary moments. Only the adapters need a copy, even for a sharded base.
-    scratch = torch.optim.AdamW([dict(group) for group in optimizer.param_groups])
+    # Keep warmup on the same optimizer path, including any FP32 masters.
+    scratch = type(optimizer)([dict(group) for group in optimizer.param_groups])
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device
@@ -202,93 +416,3 @@ def step_utilization(
         "mfu_unpadded_percent": 100 * unpadded / capacity if capacity else None,
         "mfu_padded_percent": 100 * padded / capacity if capacity else None,
     }
-
-
-def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--cp", type=int, default=1, help="ranks splitting each logical microbatch"
-    )
-    parser.add_argument(
-        "--ep", type=int, default=1, help="ranks distributing the model's experts"
-    )
-    parser.add_argument(
-        "--fsdp",
-        type=int,
-        default=1,
-        help="dense weight shards per replica, with expert sharding across FSDP / EP ranks when FSDP exceeds EP",
-    )
-    parser.add_argument(
-        "--fsdp-all-gather",
-        choices=("native", "mxfp8"),
-        default="native",
-        help="transport for sharded FP32/BF16 matrices, including frozen weights (default: native)",
-    )
-    parser.add_argument(
-        "--fsdp-reduce-scatter",
-        choices=("fp32", "mxfp8_a2a"),
-        help="FP32 reduce-scatter (default) or MXFP8 all-to-all with FP32 accumulation",
-    )
-
-
-def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallelism:
-    layout = Parallelism(num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp)
-    if layout.fsdp > 1:
-        args.fsdp_reduce_scatter = args.fsdp_reduce_scatter or "fp32"
-    elif args.fsdp_all_gather != "native" or args.fsdp_reduce_scatter is not None:
-        raise ValueError("FSDP communication requires --fsdp > 1")
-    return layout
-
-
-def add_microbatch_tokens_argument(parser: argparse.ArgumentParser) -> None:
-    """Use the same physical microbatch budget and historical destination on both CLIs."""
-    parser.add_argument(
-        "--microbatch-tokens",
-        dest="pack_tokens",
-        metavar="TOKENS",
-        type=int,
-        help=(
-            "maximum tokens including padding per packed microbatch in a CP group, "
-            "before context sharding. Defaults fit a whole aligned document "
-            "and the global batch."
-        ),
-    )
-    parser.add_argument(
-        "--pack-tokens", dest="pack_tokens", type=int, help=argparse.SUPPRESS
-    )
-
-
-def aligned_document_width(context: int, cp: int) -> int:
-    return aligned_document_lengths((context,), 2 * cp if cp > 1 else 1)[0]
-
-
-def add_checkpoint_arguments(parser: argparse.ArgumentParser) -> None:
-    policy = parser.add_mutually_exclusive_group()
-    policy.add_argument(
-        "--checkpoint-layers",
-        action="store_true",
-        help="recompute every GPT-OSS decoder layer in backward",
-    )
-    policy.add_argument(
-        "--moe-save-preactivation",
-        choices=("bf16", "mxfp8"),
-        help="keep attention and routing state and recompute SwiGLU in every peer MoE",
-    )
-
-
-def default_microbatch_tokens(
-    context: int,
-    batch_tokens: int | None,
-    cp: int,
-    *,
-    preactivation: str | None = None,
-) -> int:
-    """Fit a whole CP-aligned document, even when it exceeds the packing target."""
-    cap = DEFAULT_MICROBATCH_TOKENS
-    if preactivation:
-        # Measured local token budgets on GPT-OSS-20B with rank-32 expert LoRA.
-        cap = min(
-            cap,
-            cp * (65536 if preactivation == DType.MXFP8 else BF16_MOE_TOKENS_PER_RANK),
-        )
-    cap = max(aligned_document_width(context, cp), cap)
-    return min(batch_tokens, cap) if batch_tokens is not None else cap

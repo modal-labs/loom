@@ -7,9 +7,28 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import Microbatch, chunked_target_logprobs, train_step
+from loom.engine import Microbatch, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
+from loom.layers.head import chunked_target_logprobs
+
+
+def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
+    head = torch.nn.Linear(8, 17)
+    x = torch.randn(2, 5, 8, requires_grad=True)
+    ids = torch.arange(10).view(2, 5)
+    labels = torch.stack((ids, ids, ids + 1), dim=-1)
+    labels[1, 1, 2] = -100
+    values = chunked_target_logprobs(x, head, ids, 3, target_ids=labels)
+    full = head(x).log_softmax(-1).gather(-1, labels.clamp_min(0))
+    expected = full.masked_fill(labels == -100, 0)
+    torch.testing.assert_close(values, expected)
+    upstream = torch.randn_like(values)
+    inputs = (x, *head.parameters())
+    torch.testing.assert_close(
+        torch.autograd.grad(values, inputs, upstream),
+        torch.autograd.grad(expected, inputs, upstream),
+    )
 
 
 def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None:
@@ -94,6 +113,12 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
             * scale
         )
         (dlogits,) = torch.autograd.grad(expected, logits)
+        candidates = torch.stack([ids, ids.roll(1, -1)], dim=-1)
+        with use_adapter_routing(route):
+            selected = chunked_target_logprobs(x, head, ids, 5, target_ids=candidates)
+        expected_scores = logits.log_softmax(-1).unsqueeze(0).gather(-1, candidates)
+        torch.testing.assert_close(selected, expected_scores, atol=2e-6, rtol=1e-6)
+        selected_dx = torch.autograd.grad(-selected[mask][:, 0].sum() * scale, x)[0]
         with use_adapter_routing(route):
             # Apply the reference adjoint through the independent, unfused projections.
             ref = torch.autograd.grad(
@@ -104,6 +129,7 @@ def test_combined_head_mixed_adapters_and_updated_weights() -> None:
             )
         torch.testing.assert_close(actual, expected.float(), atol=2e-6, rtol=1e-6)
         grads = torch.autograd.grad(actual, inputs, allow_unused=True)
+        torch.testing.assert_close(selected_dx, grads[0])
         assert grads[-2:] == (None, None)
         assert (grads[0][~mask] == 0).all()
         for g, r in zip(grads, ref, strict=True):

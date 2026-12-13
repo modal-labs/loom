@@ -7,7 +7,7 @@ from torch import distributed as dist
 from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
-from loom.layers.moe import reduce_shared_lora_grads, routed_moe
+from loom.layers.moe import build_moe_plan, reduce_shared_lora_grads, run_moe
 
 
 def _one(
@@ -99,17 +99,13 @@ def _worker(rank: int, path: str) -> None:
                 if adapters
                 else None
             )
-            got = routed_moe(
-                xx,
-                routes[rank],
-                ss,
-                gg,
-                ww,
+            plan = build_moe_plan(
+                xx.device,
                 group=dist.group.WORLD,
                 activation="softcapped_swiglu",
-                lora=ff,
                 schedule=schedule,
             )
+            got = run_moe(plan, xx, routes[rank], ss, gg, ww, lora=ff)
             got.backward(dy[rank])
             if ff:
                 reduce_shared_lora_grads(ff, dist.group.WORLD)

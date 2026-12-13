@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from loom.hardware import require_training_gpu
 from loom.layers.linear import replay_lora_inputs
 from loom.numerics import DType
+from loom.train import ActivationCheckpointing
 
 from ..base import _count_expert_rows
 from ..transformers import TransformersLM, random_causal_lm, transformers_library
@@ -26,7 +27,12 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopCount
     from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
+    from loom.train import TrainingConfig
+
+    from .experts import DenseExperts
+    from .packed import PackedExperts
 
     # nn.ModuleList erases the element type of Hugging Face's decoder stack.
     class Backbone(GptOssModel):
@@ -36,14 +42,16 @@ else:
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
-    if name != "gpt-oss-20b":
+    from .checkpoint import PRESETS
+
+    if (preset := PRESETS.get(name)) is None:
         raise ValueError(f"Unknown GPT-OSS model {name!r}")
-    # In Transformers 5.19 the other dimension and RoPE defaults already
-    # match openai/gpt-oss-20b. No checkpoint or remote code is fetched.
+    # Both releases share the same attention, expert widths and YaRN settings.
     return transformers_library().GptOssConfig(
-        num_hidden_layers=24,
-        num_local_experts=32,
+        num_hidden_layers=preset.num_hidden_layers,
+        num_local_experts=preset.num_local_experts,
         num_experts_per_tok=4,
+        router_aux_loss_coef=0.9,
         hidden_size=2880,
         intermediate_size=2880,
         vocab_size=201088,
@@ -67,6 +75,74 @@ class GptOssLM(TransformersLM[Backbone]):
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
+
+    def decoder_layers(self) -> Sequence[GptOssDecoderLayer]:
+        return self.backbone.layers
+
+    def expert_banks(self) -> tuple[DenseExperts | PackedExperts, ...]:
+        return tuple(layer.mlp.experts for layer in self.decoder_layers())
+
+    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
+        from loom.layers.linear import attach_configured_lora
+
+        from .experts import attach_expert_lora
+
+        attach_configured_lora(self, configs, expert_bank=True)
+        ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
+        if any(ranks):
+            for bank in self.expert_banks():
+                attach_expert_lora(
+                    bank, max(ranks), num_adapters=len(ranks), slot_ranks=ranks
+                )
+            self.lora_targets += (
+                "experts.gate_proj",
+                "experts.up_proj",
+                "experts.down_proj",
+            )
+        self.lora_scope = "tinker"
+
+    def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
+        layers = range(len(self.decoder_layers()))
+        if experts != {f"model.layers.{i}.mlp.experts.expert_lora" for i in layers}:
+            raise ValueError(
+                "Broad GPT-OSS snapshots require expert adapters in every layer"
+            )
+        if self.lora_scope == "all" and dense != {
+            f"model.layers.{i}.self_attn.{target}"
+            for i in layers
+            for target in ("q_proj", "k_proj", "v_proj", "o_proj")
+        }:
+            raise ValueError(
+                "Broad GPT-OSS snapshots require Q/K/V/O attention adapters"
+            )
+
+    def configure_training(self, config: TrainingConfig) -> None:
+        from .packed import PackedExperts
+
+        weight = self.backbone.embed_tokens.weight
+        accelerated = weight.is_cuda and weight.dtype == torch.bfloat16
+        attention = config.attention
+        if attention == "auto":
+            attention = "fa4" if accelerated or config.parallelism.cp > 1 else "eager"
+        experts = config.experts
+        if experts == "auto":
+            if not accelerated:
+                experts = "eager"
+            elif require_training_gpu(weight.device) == "blackwell":
+                experts = "cute"
+            elif isinstance(self.expert_banks()[0], PackedExperts):
+                experts = "fused"
+            else:
+                experts = "grouped"
+        configure_gpt_oss_training(
+            self,
+            attention=attention,
+            experts=experts,
+            expert_compute=config.expert_compute,
+            expert_grad_rounding=config.expert_grad_rounding,
+            activation_checkpointing=config.activation_checkpointing,
+            fuse_dense=config.fuse_dense,
+        )
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse)
@@ -105,6 +181,10 @@ class GptOssLM(TransformersLM[Backbone]):
 
     def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
         """Grow collectively between microbatches, with the same bound on every peer."""
+        from loom.layers.moe import MoEWorkspace
+
+        from .experts import prepare_expert_plan
+
         ep = self.expert_parallel
         if ep is None or self.ep_backend == "torch" or tokens_per_rank < 1:
             raise ValueError("a positive capacity and peer EP are required")
@@ -121,74 +201,33 @@ class GptOssLM(TransformersLM[Backbone]):
             if adapter is not None
             else 0
         )
-        topk = self.backbone.config.num_experts_per_tok
-        # The workspace is shared across layers. All source ranks can
-        # route all their tokens to experts owned by a single rank.
-        capacity = tokens_per_rank * topk * ep.group.size()
-        if getattr(bank, "forward_dtype", DType.BF16) in (DType.MXFP4, DType.NVFP4):
-            from loom.kernels.nvfp4_peer_moe import prepare_fp4_peer_moe
-
-            plan = prepare_fp4_peer_moe(
-                ep.group,
-                bank.down_proj_bias.device,
-                tokens=tokens_per_rank,
-                topk=topk,
+        prepare_expert_plan(
+            self.backbone,
+            ep.group,
+            peer=MoEWorkspace(
+                tokens_per_rank=tokens_per_rank,
+                topk=self.backbone.config.num_experts_per_tok,
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
-                rank=max(8, rank + (-rank % 8)),
-                capacity=capacity,
-                stochastic_rounding=self.rounding_rng is not None,
+                lora_rank=rank,
+                compute=getattr(bank, "forward_dtype", DType.BF16),
                 rounding_rng=self.rounding_rng,
-            )
-        else:
-            from loom.kernels.nvlink_moe import prepare_peer_plan
-
-            plan = prepare_peer_plan(
-                ep.group,
-                bank.down_proj_bias.device,
-                max_rows=capacity,
-                max_width=bank.hidden_size + 2 * rank,
-                max_slots=tokens_per_rank * topk,
-                graphable=True,
-            )
-            plan.trim_rows = True
-        for layer in self.backbone.layers:
-            layer.mlp.experts.peer_plan = plan
+            ),
+        )
         self.peer_tokens_per_rank = tokens_per_rank
-
-    def configure_moe_recompute(self, dtype: DType) -> None:
-        """Retain post-LoRA gate/up and recompute the activation for down-A gradients."""
-        if dtype not in (DType.BF16, DType.MXFP8):
-            raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
-        bank = self.backbone.layers[0].mlp.experts
-        plan = getattr(bank, "peer_plan", None)
-        if (
-            not hasattr(plan, "save_preactivation")
-            or getattr(bank, "expert_lora", None) is None
-        ):
-            raise ValueError(
-                "selective MoE recomputation requires FP4 peer EP and expert LoRA"
-            )
-        plan.save_preactivation = DType(dtype)
 
     def close_expert_parallel(self) -> None:
         """Collectively release the peer workspace after all updates and tracing."""
-        plan = getattr(self.backbone.layers[0].mlp.experts, "peer_plan", None)
-        if plan is not None:
-            if hasattr(plan, "close"):
-                plan.close()
+        if self.peer_tokens_per_rank:
+            self.backbone.layers[0].mlp.experts.moe_plan.close()
             for layer in self.backbone.layers:
-                del layer.mlp.experts.peer_plan
+                del layer.mlp.experts.moe_plan
             self.peer_tokens_per_rank = 0
 
     def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
         from .experts import expert_shards
 
-        return tuple(
-            p
-            for layer in self.backbone.layers
-            for p in expert_shards(layer.mlp.experts)
-        )
+        return tuple(p for bank in self.expert_banks() for p in expert_shards(bank))
 
     def forward_hidden(
         self,
@@ -207,11 +246,11 @@ class GptOssLM(TransformersLM[Backbone]):
             raise ValueError(
                 "configure the expert mesh before forwarding a sharded GPT-OSS checkpoint"
             )
-        plan = getattr(self.backbone.layers[0].mlp.experts, "peer_plan", None)
-        if self.ep_backend in ("peer", "nvfp4-peer") and plan is None:
+        if self.ep_backend in ("peer", "nvfp4-peer") and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
-            getattr(plan, "save_preactivation", None) is not None
+            getattr(self.backbone.layers[0].mlp.experts, "save_preactivation", None)
+            is not None
             and torch.is_grad_enabled()
             and not self.backbone.gradient_checkpointing
         )
@@ -234,9 +273,14 @@ class GptOssLM(TransformersLM[Backbone]):
             ).last_hidden_state
 
     def estimate_flops(self, sequence_lengths: Sequence[int]) -> FlopCount:
-        from loom.flops import gpt_oss_model_flops
+        from .metrics import estimate_flops
 
-        return gpt_oss_model_flops(self, sequence_lengths)
+        return estimate_flops(self, sequence_lengths)
+
+    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, Any]:
+        from .metrics import expert_precision
+
+        return expert_precision(self, backend, pretrained)
 
     def expert_row_counts(
         self,
@@ -270,8 +314,8 @@ def attach_gpt_oss_lora(
     if scope == "all":
         from .experts import attach_expert_lora
 
-        for layer in model.model.layers:
-            attach_expert_lora(layer.mlp.experts, rank, num_adapters=num_adapters)
+        for bank in model.expert_banks():
+            attach_expert_lora(bank, rank, num_adapters=num_adapters)
         model.lora_targets += (
             "experts.gate_proj",
             "experts.up_proj",
@@ -284,7 +328,8 @@ def configure_gpt_oss_training(
     model: nn.Module,
     *,
     attention: str,
-    checkpoint_layers: bool = False,
+    activation_checkpointing: ActivationCheckpointing
+    | None = ActivationCheckpointing.MOE_MXFP8,
     experts: str = "eager",
     expert_compute: DType = DType.BF16,
     expert_grad_rounding: str = "stochastic",
@@ -310,6 +355,11 @@ def configure_gpt_oss_training(
 
     if expert_grad_rounding not in {"nearest", "stochastic"}:
         raise ValueError("expert gradient rounding must be nearest or stochastic")
+    # The same policy is used by local experts and by plans rebuilt for EP
+    # or a larger peer workspace. CPU reference models use ordinary autograd.
+    save = activation_checkpointing.preactivation if activation_checkpointing else None
+    for bank in model.expert_banks():
+        bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
     configure_experts(model.backbone, experts, compute=expert_compute)
     rng = None
     if (
@@ -341,7 +391,7 @@ def configure_gpt_oss_training(
 
         configure_dense(model.backbone, fuse_dense)
         model.loom_fuse_dense = fuse_dense
-    if checkpoint_layers:
+    if activation_checkpointing is ActivationCheckpointing.LAYER:
         # Frozen token embeddings have no gradient in LoRA runs. The non-reentrant
         # implementation still propagates gradients to adapters inside the block.
         kwargs: dict[str, object] = {"use_reentrant": False}
@@ -352,6 +402,8 @@ def configure_gpt_oss_training(
         model.backbone.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs=kwargs
         )
+    elif model.backbone.gradient_checkpointing:
+        model.backbone.gradient_checkpointing_disable()
 
 
 def build_gpt_oss(
@@ -368,31 +420,18 @@ def build_gpt_oss(
         require_training_gpu(device)
     config = gpt_oss_config(name)
     if weights == "pretrained":
-        from .checkpoint import (
-            CHECKPOINT_ID,
-            CHECKPOINT_REVISION,
-            load_pretrained,
-        )
+        from .checkpoint import PRESETS, load_pretrained
 
-        options = {}
-        if parallelism is not None and parallelism.ep > 1 and expert_weights == "mxfp4":
-            import torch.distributed as dist
-
-            if dist.is_initialized():
-                parallelism.validate_runtime(dist.get_world_size())
-                total = config.num_local_experts
-                if total % parallelism.ep:
-                    raise ValueError(
-                        f"{total} GPT-OSS experts cannot be evenly sharded over EP{parallelism.ep}"
-                    )
-                local = total // parallelism.ep
-                start = (dist.get_rank() % parallelism.ep) * local
-                options["expert_range"] = (start, start + local)
+        preset = PRESETS[name]
         causal_lm = load_pretrained(
-            device, dtype, expert_weights=expert_weights or "bf16", **options
+            preset,
+            device,
+            dtype,
+            expert_weights=expert_weights or "bf16",
+            parallelism=parallelism,
         )
         model = GptOssLM(causal_lm)
-        model.base_model_name_or_path = CHECKPOINT_ID
-        model.base_model_revision = CHECKPOINT_REVISION
+        model.base_model_name_or_path = preset.checkpoint
+        model.base_model_revision = preset.revision
         return model
     return GptOssLM(random_causal_lm(config, device, dtype))

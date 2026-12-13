@@ -7,6 +7,7 @@ import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.models.gpt_oss import configure_gpt_oss_training
+from loom.train import ActivationCheckpointing
 
 
 @pytest.mark.parametrize(
@@ -33,7 +34,9 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
 
     checkpointed = deepcopy(model)
     configure_gpt_oss_training(
-        checkpointed, attention=attention, checkpoint_layers=True
+        checkpointed,
+        attention=attention,
+        activation_checkpointing=ActivationCheckpointing.LAYER,
     )
     assert checkpointed.state_dict().keys() == model.state_dict().keys()
     assert all(layer.gradient_checkpointing for layer in checkpointed.backbone.layers)

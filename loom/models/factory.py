@@ -15,38 +15,26 @@ from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism
-from .base import BenchmarkLM
+from .base import CausalLM
+from .gpt_oss.checkpoint import PRESETS
 
 if TYPE_CHECKING:
     from .gpt_oss import GptOssLM
 
-GPT_OSS_PRESETS = {"gpt-oss-20b"}
-MODEL_NAMES = tuple(sorted(GPT_OSS_PRESETS))
+GPT_OSS_PRESETS = frozenset(PRESETS)
+MODEL_NAMES = tuple(PRESETS)
 
 
-def resolve_lora_scope(
-    name: str,
-    rank: int,
-    scope: str | None,
-    *,
-    parallelism: Parallelism | None = None,
-) -> str | None:
-    """Presets using CP or EP adapt attention, the MLP and unembedding by default."""
-    if (
-        scope is None
-        and rank > 0
-        and name in MODEL_NAMES
-        and parallelism is not None
-        and (parallelism.cp > 1 or parallelism.ep > 1)
-    ):
-        return "tinker"
-    if scope == "tinker" and rank > 0:
-        return scope
-    if name in GPT_OSS_PRESETS and rank > 0 and scope in (None, "all", "qv"):
-        return scope or "all"
+def resolve_lora_scope(name: str, rank: int, scope: str | None) -> str | None:
+    """The trainable tensors depend on the model and adapter, never the mesh."""
+    if rank > 0:
+        if name in GPT_OSS_PRESETS and scope in (None, "all", "qv", "tinker"):
+            return scope or "tinker"
+        if scope == "tinker":
+            return scope
     if scope is not None:
         raise ValueError(
-            "lora_scope must be all or qv and requires GPT-OSS with a positive LoRA rank"
+            "lora_scope requires a positive rank and a supported target set"
         )
     return None
 
@@ -95,7 +83,7 @@ class _ModelOptions(TypedDict, total=False, closed=True):
 
 @overload
 def build_model(
-    name: Literal["gpt-oss-20b"], **kwargs: Unpack[_ModelOptions]
+    name: Literal["gpt-oss-20b", "gpt-oss-120b"], **kwargs: Unpack[_ModelOptions]
 ) -> GptOssLM: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
@@ -156,19 +144,15 @@ def build_model(
         raise ValueError("lora_rank must be nonnegative")
     if isinstance(dtype, DType):
         dtype = dtype.as_torch()
-    lora_scope = resolve_lora_scope(
-        name, lora_rank, lora_scope, parallelism=parallelism
-    )
+    lora_scope = resolve_lora_scope(name, lora_rank, lora_scope)
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
     if expert_weights is not None and (
-        name != "gpt-oss-20b"
+        name not in GPT_OSS_PRESETS
         or weights != "pretrained"
         or expert_weights not in {"mxfp4", "bf16"}
     ):
-        raise ValueError(
-            "expert_weights selects mxfp4 or bf16 for pretrained gpt-oss-20b"
-        )
+        raise ValueError("expert_weights selects mxfp4 or bf16 for pretrained GPT-OSS")
     if expert_weights == "mxfp4" and not lora_rank:
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
@@ -190,35 +174,25 @@ def build_model(
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
-    if num_adapters > 1 and not isinstance(model, BenchmarkLM):
+    if num_adapters > 1 and not isinstance(model, CausalLM):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(
                 "custom multi-adapter models must accept adapter_slots in forward "
-                "and route their LoRA layers, or inherit BenchmarkLM"
+                "and route their LoRA layers, or inherit CausalLM"
             )
     if parallelism is not None and parallelism.cp > 1:
         if not getattr(model, "supports_context_parallel", False):
             raise ValueError(f"Model {name} does not support context parallelism")
-        configure_cp = getattr(model, "configure_context_parallel", None)
-        if configure_cp is not None:
-            configure_cp()
     if lora_scope == "tinker":
-        from ..layers.linear import attach_configured_lora
-
         configs = configs or (LoRAConfig(lora_rank),) * num_adapters
-        attach_configured_lora(model, configs, expert_bank=name in GPT_OSS_PRESETS)
-        if preset is not None and any(c.train_mlp for c in configs):
-            from .gpt_oss.experts import attach_expert_lora
+        attach = getattr(model, "attach_adapters", None)
+        if attach is None:
+            from ..layers.linear import attach_configured_lora
 
-            ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
-            for layer in preset.backbone.layers:
-                attach_expert_lora(
-                    layer.mlp.experts,
-                    max(ranks),
-                    num_adapters=len(ranks),
-                    slot_ranks=ranks,
-                )
-        setattr(model, "lora_scope", "tinker")
+            attach_configured_lora(model, configs)
+            setattr(model, "lora_scope", "tinker")
+        else:
+            attach(configs)
     elif lora_scope:
         from .gpt_oss import attach_gpt_oss_lora
 

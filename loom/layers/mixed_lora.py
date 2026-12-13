@@ -8,10 +8,11 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.grouped_linear import grouped_linear
+from ..kernels.moe.grouped_linear import grouped_linear
+from ..numerics import DType
 
 if TYPE_CHECKING:
-    from ..kernels.peer_pipeline import GateWaves
+    from ..kernels.moe.peer_pipeline import GateWaves
     from .moe import ExpertWeight
 
 
@@ -95,6 +96,7 @@ def mixed_mlp(
     shared_reduced: Tensor,
     backend: str,
     activation: str,
+    save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     gate_waves: GateWaves | None = None,
@@ -106,7 +108,7 @@ def mixed_mlp(
     cluster_n: int = 1,
 ) -> Tensor:
     """Wide projections use expert groups. LoRA uses (expert, adapter) subgroups."""
-    from ..kernels.torch_moe import (
+    from ..kernels.moe.torch_mlp import (
         _activation,
         _activation_cuda,
         _reference_projection,
@@ -126,7 +128,7 @@ def mixed_mlp(
 
     cu = F.pad(ends, (1, 0))
     if backend == "cute":
-        from ..kernels.cute_moe import _config, _ExpertProjection
+        from ..kernels.moe.cute_mlp import _config, _ExpertProjection
 
         config = _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
 
@@ -162,8 +164,22 @@ def mixed_mlp(
         )
 
     dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
-    if backend == "cute":
-        from ..kernels.moe_activation import gated_activation
+    z = None
+    if save_preactivation is not None:
+        from ..kernels.moe.recompute import checkpointed_activation
+
+        act, z = checkpointed_activation(
+            pre,
+            dg,
+            du,
+            activation,
+            save_preactivation,
+            down_a=down_a.transpose(0, 1).flatten(0, 1),
+            ends=adapter_ends,
+            use_cute=backend == "cute",
+        )
+    elif backend == "cute":
+        from ..kernels.moe.activation import gated_activation
 
         act = gated_activation(pre, dg, du, activation=activation)
     else:
@@ -172,7 +188,8 @@ def mixed_mlp(
     y = project(act, down)
     if down_bias is not None:
         y = y + down_bias.index_select(0, experts).to(y.dtype)
-    z = expert_adapter(act, down_a)
+    if z is None:
+        z = expert_adapter(act, down_a)
     # Keep large activations in expert order. Only the small shared factors
     # are repeated; autograd sums their gradients over all local experts.
     down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)

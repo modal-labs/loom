@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.kernels.mxfp4_reference import decode_weight
+from loom.kernels.moe.mxfp4_reference import decode_weight
 from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 

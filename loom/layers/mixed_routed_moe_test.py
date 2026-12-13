@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from loom._testing import run_cpu_workers
-from loom.layers import MoEActivation, routed_moe
+from loom.layers import MoEActivation, MoEPlan, build_moe_plan, run_moe
 from loom.layers.moe import reduce_shared_lora_grads
 
 
@@ -31,13 +31,12 @@ def _weights(
 
 
 class _MoEOptions(TypedDict, total=False):
-    activation: str
-    backend: str
     gate_up_bias: Tensor
     down_bias: Tensor
 
 
 def _separate_calls(
+    plan: MoEPlan,
     x: Tensor,
     ids: Tensor,
     scores: Tensor,
@@ -51,7 +50,8 @@ def _separate_calls(
     for adapter in range(lora[0].shape[0]):
         tokens = torch.where(slots == adapter)[0]
         if tokens.numel():
-            out = routed_moe(
+            out = run_moe(
+                plan,
                 x[tokens],
                 ids[tokens],
                 scores[tokens],
@@ -83,13 +83,15 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
     if partial:
         for w in lora[:-1]:
             w.requires_grad_(False)
+    plan = build_moe_plan(x.device, activation=activation, backend="torch")
     opts = _MoEOptions(
-        activation=activation, gate_up_bias=bg, down_bias=bd, backend="torch"
+        gate_up_bias=bg,
+        down_bias=bd,
     )
-    actual = routed_moe(
-        x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
+    actual = run_moe(
+        plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
     )
-    expected = _separate_calls(x, ids, scores, gate, down, lora, slots, **opts)
+    expected = _separate_calls(plan, x, ids, scores, gate, down, lora, slots, **opts)
     leaves = [w for w in (x, scores, gate, down, bg, bd, *lora) if w.requires_grad]
     dy = torch.randn_like(x)
     torch.testing.assert_close(actual, expected)
@@ -116,7 +118,8 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
 def test_mixed_rejects_invalid_slot_map(bad_slots: Tensor) -> None:
     lora = _weights(3, 1, 2, 2, 1, "cpu")
     with pytest.raises(ValueError, match="adapter"):
-        routed_moe(
+        run_moe(
+            build_moe_plan("cpu"),
             torch.ones(1, 2),
             torch.zeros(1, 1, dtype=torch.long),
             torch.ones(1, 1),
@@ -129,7 +132,8 @@ def test_mixed_rejects_invalid_slot_map(bad_slots: Tensor) -> None:
 
 def test_mixed_expert_source_rejects_fragmented_adapter_rows() -> None:
     with pytest.raises(ValueError, match="sorted"):
-        routed_moe(
+        run_moe(
+            build_moe_plan("cpu"),
             torch.ones(3, 2),
             torch.zeros(3, 1, dtype=torch.long),
             torch.ones(3, 1),
@@ -157,10 +161,9 @@ def _mixed_worker(rank: int, store: str) -> None:
         lora = _weights(4, e, h, i, 3, "cpu")
         exp = slice(2 * rank, 2 * rank + 2)
         tokens = slice(3 * rank, 3 * rank + 3)
+        local = build_moe_plan(x.device, activation="softcapped_swiglu")
         for schedule, routes in (("serial", ids), ("packed", ids % 2)):
-            expected = _separate_calls(
-                x, routes, scores, gu, down, lora, slots, activation="softcapped_swiglu"
-            )
+            expected = _separate_calls(local, x, routes, scores, gu, down, lora, slots)
             want = torch.autograd.grad(expected, (x, scores, gu, down, *lora), dy)
             xx, ss, gg, dd = (
                 t.detach().requires_grad_()
@@ -170,7 +173,14 @@ def _mixed_worker(rank: int, store: str) -> None:
                 (w[:, exp] if j in (1, 3, 4) else w).detach().requires_grad_()
                 for j, w in enumerate(lora)
             )
-            out = routed_moe(
+            plan = build_moe_plan(
+                xx.device,
+                activation=local.activation,
+                schedule=schedule,
+                group=dist.group.WORLD,
+            )
+            out = run_moe(
+                plan,
                 xx,
                 routes[tokens],
                 ss,
@@ -178,9 +188,6 @@ def _mixed_worker(rank: int, store: str) -> None:
                 dd,
                 lora=factors,
                 adapter_slots=slots[tokens],
-                activation="softcapped_swiglu",
-                schedule=schedule,
-                group=dist.group.WORLD,
             )
             out.backward(dy[tokens])
             # Simulate optimizers that accumulate into a strided gradient view.
@@ -225,14 +232,15 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
     lora = _weights(4, e, h, i, 5, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
+    plan = build_moe_plan(x.device, backend="cute", activation="clipped_swiglu")
     opts = _MoEOptions(
-        backend="cute",
-        activation="gpt_oss",
         gate_up_bias=w(e, 2 * i).detach().float().requires_grad_(),
         down_bias=w(e, h).detach().float().requires_grad_(),
     )
-    y = routed_moe(x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts)
-    ref = _separate_calls(x, ids, scores, gate, down, lora, slots, **opts)
+    y = run_moe(
+        plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
+    )
+    ref = _separate_calls(plan, x, ids, scores, gate, down, lora, slots, **opts)
     dy = torch.randn_like(x)
     leaves = (x, scores, gate, down, *lora, opts["gate_up_bias"], opts["down_bias"])
     for actual, expected in zip(

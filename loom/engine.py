@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence, Sized
+from collections.abc import Callable, Generator, Iterable, Sequence, Sized
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import accumulate, repeat
@@ -17,7 +17,6 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.checkpoint import checkpoint
 
 from .kernels.cp_layout import aligned_document_lengths, document_zigzag_spans
 from .parallelism import ContextShard, ExpertParallel, expert_shards
@@ -264,6 +263,20 @@ class PackedDocuments:
                 "each packed document needs a real length within its physical width"
             )
 
+    def target_mask(self) -> Tensor:
+        """Only predict real tokens with a predecessor in the same document."""
+        if self.real_lengths == self.physical_lengths:
+            return self.position_ids.ne(0)
+        # RoPE positions may be clipped in padding, so use physical offsets.
+        mask = torch.zeros(
+            (1, sum(self.physical_lengths)), dtype=torch.bool, device="cpu"
+        )
+        start = 0
+        for width, real in zip(self.physical_lengths, self.real_lengths, strict=True):
+            mask[:, start + 1 : start + real] = True
+            start += width
+        return mask.to(self.position_ids.device)
+
     @classmethod
     def from_lengths(
         cls,
@@ -326,12 +339,12 @@ class Microbatch:
             positions = self.packed.position_ids
             if (
                 ids.size(0) != 1
+                or sum(self.packed.physical_lengths) != ids.size(1)
                 or positions.shape != ids.shape
                 or positions.device != ids.device
             ):
                 raise ValueError("packed positions must match the single input row")
-            # A document's first ID is never predicted by the preceding document.
-            valid = positions.ne(0)
+            valid = self.packed.target_mask()
             object.__setattr__(
                 self, "loss_mask", valid if mask is None else valid & mask
             )
@@ -593,207 +606,6 @@ class StepResult:
     backward_ms: float
     optimizer_ms: float
     total_ms: float
-
-
-class _ChunkedSFTLoss(torch.autograd.Function):
-    """Compute each head VJP while its logits are live, before visiting the next chunk."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        states: Tensor,
-        targets: Tensor,
-        chunk_size: int | tuple[int, ...],
-        project: Callable,
-        routes: Iterator,
-        scale: float,
-        *params: Tensor,
-    ) -> Tensor:
-        from .tracing import operator_range
-
-        total = states.new_zeros((), dtype=torch.float32)
-        dx = torch.empty_like(states)
-        grads: list[Tensor | None] = [None] * len(params)
-        for rows, labels, dest in zip(
-            states.split(chunk_size),
-            targets.flatten().split(chunk_size),
-            dx.split(chunk_size),
-            strict=True,
-        ):
-            # Detaching here keeps the decoder graph intact for a single backward.
-            with torch.enable_grad(), operator_range("head.forward"):
-                x = rows.detach().requires_grad_()
-                loss = -project(x, labels, next(routes)).sum()
-                scaled_loss = loss * scale
-            with operator_range("head.backward"):
-                total.add_(loss.detach())
-                drows, *chunk_grads = torch.autograd.grad(
-                    scaled_loss, (x, *params), allow_unused=True
-                )
-                dest.copy_(drows)
-                for i, grad in enumerate(chunk_grads):
-                    if grad is not None:
-                        if (accumulated := grads[i]) is None:
-                            grads[i] = grad
-                        else:
-                            accumulated.add_(grad)
-        # Keep the actual parameter accumulation and DDP hooks in the outer graph.
-        ctx.save_for_backward(dx, *grads)
-        return total * scale
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx: Any, upstream: Tensor) -> tuple[Tensor | None, ...]:
-        dx, *grads = ctx.saved_tensors
-        return (
-            dx * upstream,
-            None,
-            None,
-            None,
-            None,
-            None,
-            *(g * upstream if g is not None else None for g in grads),
-        )
-
-
-def chunked_target_logprobs(
-    hidden: Tensor,
-    lm_head: nn.Module,
-    input_ids: Tensor,
-    head_chunk_size: int,
-    *,
-    target_ids: Tensor | None = None,
-    loss_scale: float | None = None,
-    target_mask: Tensor | None = None,
-) -> Tensor:
-    """Return per-target logprobs, or a normalized scalar for a known SFT objective."""
-    if head_chunk_size <= 0:
-        raise ValueError("head_chunk_size must be positive")
-    backend = getattr(lm_head, "loom_head_backend", "eager")
-    if backend == "fused":
-        if loss_scale is not None:
-            raise ValueError("the frozen fused head returns per-target logprobs")
-        from .kernels.head import frozen_target_logprobs
-
-        return frozen_target_logprobs(
-            hidden, lm_head, input_ids, head_chunk_size, target_ids=target_ids
-        )
-
-    targets = input_ids[:, 1:] if target_ids is None else target_ids
-    if target_mask is not None:
-        if loss_scale is None:
-            raise ValueError("target_mask requires an SFT loss scale")
-        targets = targets.masked_fill(~target_mask, -100)
-    if backend in ("quack", "combined"):
-        if (
-            targets.dtype not in (torch.int32, torch.int64)
-            or targets.device != hidden.device
-        ):
-            raise ValueError(
-                "head targets must be int32 or int64 on the hidden-state device"
-            )
-        vocab_size = getattr(lm_head, "out_features")
-        torch._assert_async(
-            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
-            "invalid target for the LM head",
-        )
-    states = (hidden[:, :-1] if target_ids is None else hidden).reshape(
-        -1, hidden.size(-1)
-    )
-
-    from .layers.adapter_routing import (
-        AdapterRouting,
-        current_adapter_routing,
-        use_adapter_routing,
-    )
-    from .layers.linear import LoRALinear
-
-    routing = current_adapter_routing() if isinstance(lm_head, LoRALinear) else None
-    if routing is not None and target_ids is None:
-        routing = routing.without_last_column(input_ids.size(1))
-    if backend == "quack":
-        from quack.cross_entropy import cross_entropy
-
-    def project_linear(
-        rows: Tensor, labels: Tensor, route: AdapterRouting | None
-    ) -> Tensor:
-        # Autograd replays this function after the model forward's context has exited.
-        with use_adapter_routing(route):
-            logits = lm_head(rows)
-            if backend == "quack":
-                return -cross_entropy(
-                    logits,
-                    labels,
-                    reduction="none",
-                    inplace_backward=loss_scale is not None,
-                )
-            return -F.cross_entropy(logits.float(), labels, reduction="none")
-
-    if backend == "combined":
-        from .layers.head import CombinedHead
-
-        widths: int | tuple[int, ...] = head_chunk_size
-        if targets.numel() != states.size(0):
-            raise ValueError("combined head requires one target per hidden-state row")
-        project = CombinedHead(lm_head, states)
-        # Split on adapter boundaries too, so each VJP needs only one packed weight.
-        routes: Iterator[int] = repeat(0)
-        if routing is not None:
-            chunks = [
-                (slot, min(head_chunk_size, stop - i))
-                for slot, start, stop in routing.spans
-                for i in range(start, stop, head_chunk_size)
-            ]
-            widths = tuple(size for _, size in chunks)
-            routes = (slot for slot, _ in chunks)
-        return _project_chunks(
-            states, targets, widths, project, routes, lm_head, loss_scale
-        )
-
-    linear_routes = (
-        routing.chunks(head_chunk_size) if routing is not None else repeat(None)
-    )
-    return _project_chunks(
-        states,
-        targets,
-        head_chunk_size,
-        project_linear,
-        linear_routes,
-        lm_head,
-        loss_scale,
-    )
-
-
-def _project_chunks[Route](
-    states: Tensor,
-    targets: Tensor,
-    widths: int | tuple[int, ...],
-    project: Callable[[Tensor, Tensor, Route], Tensor],
-    routes: Iterator[Route],
-    lm_head: nn.Module,
-    loss_scale: float | None,
-) -> Tensor:
-    if loss_scale is not None:
-        params = (p for p in lm_head.parameters() if p.requires_grad)
-        return _ChunkedSFTLoss.apply(
-            states, targets, widths, project, routes, loss_scale, *params
-        )
-
-    logprobs = []
-    # A single SplitBackward joins chunk gradients. Independent slices would
-    # each zero and accumulate a full hidden-state gradient in backward.
-    for rows, labels in zip(
-        states.split(widths),
-        targets.reshape(-1).split(widths),
-        strict=True,
-    ):
-        route = next(routes)
-        if torch.is_grad_enabled():
-            values = checkpoint(project, rows, labels, route, use_reentrant=False)
-        else:
-            values = project(rows, labels, route)
-        logprobs.append(values)
-    return torch.cat(logprobs).view_as(targets)
 
 
 def _loss_sum(output: Tensor, batch: dict, head_chunk_size: int) -> Tensor:

@@ -57,18 +57,17 @@ def test_extra_resident_adapters_do_not_inflate_useful_flops() -> None:
 
 
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:
-    from loom.bench import gpt_oss_expert_precision
     from loom.models.gpt_oss.packed import PackedExperts
 
     model = build_model(
         "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8, lora_scope="qv"
     )
     dense_count = estimate_model_flops(model, [512, 514])
-    dense = gpt_oss_expert_precision(model, "eager", pretrained=True)
+    dense = model.expert_precision("eager", pretrained=True)
     parameters = sum(p.numel() for p in model.parameters())
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
-    packed = gpt_oss_expert_precision(model, "eager", pretrained=True)
+    packed = model.expert_precision("eager", pretrained=True)
     assert estimate_model_flops(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
     logical = packed["logical_projection_elements"]
@@ -86,8 +85,7 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
 
 def test_packed_backend_switching_and_metadata() -> None:
     pytest.importorskip("triton")
-    from loom.bench import gpt_oss_expert_precision
-    from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
+    from loom.kernels.moe.mxfp4_mlp import fused_forward, tile_fused_forward
     from loom.models.gpt_oss.experts import configure_experts
     from loom.models.gpt_oss.packed import PackedExperts
 
@@ -101,5 +99,5 @@ def test_packed_backend_switching_and_metadata() -> None:
     ]:
         configure_experts(model.backbone, backend)
         assert model.backbone.layers[0].mlp.experts.forward.__func__ is expected
-        metadata = gpt_oss_expert_precision(model, backend, pretrained=True)
+        metadata = model.expert_precision(backend, pretrained=True)
         assert metadata["weight_decode"] == decode

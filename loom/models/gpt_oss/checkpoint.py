@@ -1,15 +1,61 @@
-"""Load the pinned GPT-OSS checkpoint with packed or BF16 expert weights."""
+"""Load pinned GPT-OSS checkpoints with packed or BF16 expert weights."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
-CHECKPOINT_ID = "openai/gpt-oss-20b"
-CHECKPOINT_REVISION = "6cee5e81ee83917806bbde320786a8fb61efebee"
+if TYPE_CHECKING:
+    from loom.parallelism import Parallelism
+
+
+@dataclass(frozen=True)
+class GptOssPreset:
+    checkpoint: str
+    revision: str
+    num_hidden_layers: int
+    num_local_experts: int
+
+
+PRESETS = {
+    "gpt-oss-20b": GptOssPreset(
+        checkpoint="openai/gpt-oss-20b",
+        revision="6cee5e81ee83917806bbde320786a8fb61efebee",
+        num_hidden_layers=24,
+        num_local_experts=32,
+    ),
+    "gpt-oss-120b": GptOssPreset(
+        checkpoint="openai/gpt-oss-120b",
+        revision="b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+        num_hidden_layers=36,
+        num_local_experts=128,
+    ),
+}
+
+
+def owned_expert_range(
+    total: int, parallelism: Parallelism | None
+) -> tuple[int, int] | None:
+    """Select the checkpoint rows owned by this rank before loading packed weights."""
+    from torch import distributed as dist
+
+    if parallelism is None or parallelism.ep == 1:
+        return None
+    local, remainder = divmod(total, parallelism.ep)
+    if remainder:
+        raise ValueError(
+            f"{total} GPT-OSS experts cannot be evenly sharded over EP{parallelism.ep}"
+        )
+    if not dist.is_initialized():
+        return None
+    parallelism.validate_runtime(dist.get_world_size())
+    start = (dist.get_rank() % parallelism.ep) * local
+    return start, start + local
 
 
 def load_packed_snapshot(
@@ -76,11 +122,12 @@ def load_packed_snapshot(
 
 
 def load_pretrained(
+    preset: GptOssPreset,
     device: str | torch.device,
     dtype: torch.dtype,
     *,
     expert_weights: str | None = "bf16",
-    expert_range: tuple[int, int] | None = None,
+    parallelism: Parallelism | None = None,
 ) -> torch.nn.Module:
     if dtype != torch.bfloat16:
         raise ValueError(
@@ -89,16 +136,17 @@ def load_pretrained(
     if expert_weights == "mxfp4":
         from huggingface_hub import snapshot_download
 
+        owned = owned_expert_range(preset.num_local_experts, parallelism)
         directory = snapshot_download(
-            CHECKPOINT_ID,
-            revision=CHECKPOINT_REVISION,
+            preset.checkpoint,
+            revision=preset.revision,
             allow_patterns=[
                 "config.json",
                 "model.safetensors.index.json",
                 "model-*.safetensors",
             ],
         )
-        return load_packed_snapshot(directory, device, expert_range=expert_range)
+        return load_packed_snapshot(directory, device, expert_range=owned)
     if expert_weights not in (None, "bf16"):
         raise ValueError("GPT-OSS expert weights must be mxfp4 or bf16")
 
@@ -106,8 +154,8 @@ def load_pretrained(
     from transformers.utils.quantization_config import Mxfp4Config
 
     return AutoModelForCausalLM.from_pretrained(
-        CHECKPOINT_ID,
-        revision=CHECKPOINT_REVISION,
+        preset.checkpoint,
+        revision=preset.revision,
         use_safetensors=True,
         quantization_config=Mxfp4Config(dequantize=True),
         dtype=dtype,

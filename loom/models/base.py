@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard
 
 
-class BenchmarkLM(nn.Module):
+class CausalLM(nn.Module):
     vocab_size: int
     max_seq_len: int
     lm_head: nn.Linear | LoRALinear
@@ -78,7 +78,7 @@ class BenchmarkLM(nn.Module):
             else:
                 hidden = self.forward_hidden(input_ids)
             if head_chunk_size:
-                from ..engine import chunked_target_logprobs
+                from ..layers.head import chunked_target_logprobs
 
                 return chunked_target_logprobs(
                     hidden,
@@ -94,7 +94,7 @@ class BenchmarkLM(nn.Module):
 
 @torch.no_grad()
 def _count_expert_rows(
-    model: BenchmarkLM,
+    model: CausalLM,
     input_ids: Tensor,
     routers: Sequence[nn.Module],
     num_experts: int,

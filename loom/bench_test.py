@@ -8,6 +8,7 @@ import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import summarize
+from loom.train import ActivationCheckpointing
 
 
 def test_summary_uses_slowest_rank_each_step_before_averaging() -> None:
@@ -146,7 +147,24 @@ def test_microbatch_token_limit_without_global_budget(
             "1024",
         ],
     )
-    assert parse_args().pack_tokens == 1024
+    args = parse_args()
+    assert args.pack_tokens == 1024
+    assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+
+
+def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.bench import parse_args
+
+    base = ["loom.bench", "--model", "gpt-oss-20b", "--activation-checkpointing"]
+    for policy in ActivationCheckpointing:
+        monkeypatch.setattr(sys, "argv", [*base, policy.value])
+        assert parse_args().activation_checkpointing is policy
+    custom = ["loom.bench", "--model", "custom:factory"]
+    monkeypatch.setattr(sys, "argv", custom)
+    assert parse_args().activation_checkpointing is None
+    monkeypatch.setattr(sys, "argv", [*custom, "--activation-checkpointing", "layer"])
+    with pytest.raises(SystemExit):
+        parse_args()
 
 
 @use_small_gpt_oss()
@@ -169,12 +187,14 @@ def test_grouped_experts_require_gpt_oss_bf16(
         bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
 
 
+@pytest.mark.parametrize("model", ["gpt-oss-20b", "gpt-oss-120b"])
 def test_pretrained_cli_resolves_resident_expert_format(
+    model: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loom.bench import parse_args
 
-    base = ["loom.bench", "--model", "gpt-oss-20b", "--weights", "pretrained"]
+    base = ["loom.bench", "--model", model, "--weights", "pretrained"]
     for flags, expected in (
         ([], ("mxfp4", "fused")),
         (["--lora-scope", "qv"], ("mxfp4", "fused")),
@@ -187,8 +207,13 @@ def test_pretrained_cli_resolves_resident_expert_format(
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         args = parse_args()
         assert (args.expert_weights, args.experts) == expected
+        assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
         assert args.lora_scope == (
-            None if args.lora_rank == 0 else "qv" if "--lora-scope" in flags else "all"
+            None
+            if args.lora_rank == 0
+            else "qv"
+            if "--lora-scope" in flags
+            else "tinker"
         )
     for flags in (
         ["--lora-scope", "all", "--lora-rank", "0"],
@@ -215,6 +240,7 @@ def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) 
         ["--model", "custom:factory", "--lora-rank", "2", "--head-chunk-size", "4"],
         ["--model", "gpt-oss-20b"],
         ["--model", "gpt-oss-20b", "--head-chunk-size", "4", "--lora-rank", "0"],
+        ["--model", "gpt-oss-20b", "--head-chunk-size", "4"],
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         with pytest.raises(SystemExit):
@@ -222,7 +248,17 @@ def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         sys,
         "argv",
-        [*base, "--model", "gpt-oss-20b", "--head-chunk-size", "4", "--dtype", "fp32"],
+        [
+            *base,
+            "--model",
+            "gpt-oss-20b",
+            "--head-chunk-size",
+            "4",
+            "--lora-scope",
+            "all",
+            "--dtype",
+            "fp32",
+        ],
     )
     with pytest.raises(ValueError, match="--head-backend fused requires BF16"):
         bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
@@ -237,7 +273,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     output = tmp_path / "report.json"
     command = [
         "bench",
-        *"--model gpt-oss-20b --dtype fp32 --seq-len 7".split(),
+        *"--model gpt-oss-20b --lora-scope all --dtype fp32 --seq-len 7".split(),
         *"--microbatch-size 2 --microbatches 1 --num-adapters 2".split(),
         *"--head-chunk-size 3 --warmup 0 --steps 2".split(),
         "--output",
@@ -246,6 +282,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch.setattr(sys, "argv", command)
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
+    assert baseline["activation_checkpointing"] == "moe_mxfp8"
     assert baseline["experts"] == "eager"
     assert baseline["lora_scope"] == "all"
     assert set(baseline["lora_targets"]) == {
@@ -266,11 +303,13 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
         == cfg.num_hidden_layers * baseline["num_adapters"] * per_layer
     )
     monkeypatch.setattr(
-        sys, "argv", [*command, "--checkpoint-layers", "--experts", "eager"]
+        sys,
+        "argv",
+        [*command, "--activation-checkpointing", "layer", "--experts", "eager"],
     )
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     checkpointed = json.loads(output.read_text())
-    assert checkpointed["checkpoint_layers"]
+    assert checkpointed["activation_checkpointing"] == "layer"
     for actual, expected in zip(checkpointed["steps"], baseline["steps"], strict=True):
         assert actual["target_tokens"] == expected["target_tokens"]
         assert actual["loss"] == pytest.approx(expected["loss"], abs=1e-6)

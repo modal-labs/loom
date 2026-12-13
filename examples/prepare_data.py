@@ -15,12 +15,13 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
+from loom.models.gpt_oss.checkpoint import PRESETS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 DATASET = "anon8231489123/ShareGPT_Vicuna_unfiltered"
+TOKENIZER = PRESETS["gpt-oss-20b"]  # Shared Harmony tokenizer for both sizes.
 DATASET_REVISION = "192ab2185289094fc556ec8ce5ce1e8e587154ca"
 SOURCE_FILE = "ShareGPT_V3_unfiltered_cleaned_split.json"
 LONG_SOURCE_FILE = "HTML_cleaned_raw_dataset/sg_90k_part1_html_cleaned.json"
@@ -80,10 +81,12 @@ def load_tokenizer(*, local_files_only: bool = False) -> PreTrainedTokenizerBase
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
-        CHECKPOINT_ID, revision=CHECKPOINT_REVISION, local_files_only=local_files_only
+        TOKENIZER.checkpoint,
+        revision=TOKENIZER.revision,
+        local_files_only=local_files_only,
     )
     if tokenizer is None:
-        raise ValueError(f"No tokenizer found for {CHECKPOINT_ID}")
+        raise ValueError(f"No tokenizer found for {TOKENIZER.checkpoint}")
     return tokenizer
 
 
@@ -262,8 +265,8 @@ def prepare(
             "source_url": source_url,
             "dataset_card_license": "apache-2.0",
             "dataset_card_url": f"https://huggingface.co/datasets/{DATASET}/blob/{DATASET_REVISION}/README.md",
-            "tokenizer": CHECKPOINT_ID,
-            "tokenizer_revision": CHECKPOINT_REVISION,
+            "tokenizer": TOKENIZER.checkpoint,
+            "tokenizer_revision": TOKENIZER.revision,
             "template_date": TEMPLATE_DATE.isoformat(),
             "window_policy": WINDOW_POLICY if context_length is None else RAGGED_POLICY,
             "selected_conversations": len(source_rows),

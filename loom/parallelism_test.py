@@ -8,6 +8,7 @@ import torch
 
 from loom import bench
 from loom.parallelism import Parallelism
+from loom.train import ActivationCheckpointing
 
 
 def test_data_dense_and_expert_layouts_use_the_same_ranks() -> None:
@@ -77,6 +78,7 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cp_args.attention == "fa4"
     assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
+    assert dp_args.lora_scope == fsdp_args.lora_scope == cp_args.lora_scope == "tinker"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -110,8 +112,11 @@ def test_peer_default_requires_a_local_blackwell_fabric(
         monkeypatch.setattr(sys, "argv", [*argv, dtype])
         args = bench.parse_args()
         assert (args.ep_backend, args.experts) == ("peer", "cute")
+        assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
     monkeypatch.setattr(sys, "argv", [*argv, "bf16", "--ep-backend", "torch"])
-    assert bench.parse_args().ep_backend == "torch"
+    args = bench.parse_args()
+    assert args.ep_backend == "torch"
+    assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
     monkeypatch.setattr(sys, "argv", [*argv, "bf16"])
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     assert bench.parse_args().ep_backend == "torch"

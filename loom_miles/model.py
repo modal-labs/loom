@@ -9,14 +9,17 @@ import torch
 from torch import nn
 
 from loom.hardware import require_training_gpu
-from loom.layers.linear import attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOssLM, build_gpt_oss, configure_gpt_oss_training
-from loom.models.gpt_oss.checkpoint import CHECKPOINT_ID, load_packed_snapshot
-from loom.models.gpt_oss.experts import attach_expert_lora
+from loom.models.gpt_oss import GptOssLM, build_gpt_oss
+from loom.models.gpt_oss.checkpoint import (
+    PRESETS,
+    load_packed_snapshot,
+    owned_expert_range,
+)
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.numerics import DType
-from loom.parallelism import ExpertParallel, Parallelism, default_ep_backend
+from loom.parallelism import ExpertParallel, Parallelism
+from loom.train import ActivationCheckpointing, TrainingConfig, prepare_model
 
 from .parallel import parallelism
 
@@ -24,9 +27,10 @@ from .parallel import parallelism
 def _load(
     checkpoint: str | Path, device: torch.device, *, layout: Parallelism
 ) -> GptOssLM:
-    if checkpoint == CHECKPOINT_ID:
+    official = {preset.checkpoint: name for name, preset in PRESETS.items()}
+    if name := official.get(str(checkpoint)):
         return build_gpt_oss(
-            "gpt-oss-20b",
+            name,
             device,
             torch.bfloat16,
             "pretrained",
@@ -34,7 +38,9 @@ def _load(
             parallelism=layout,
         )
     if not checkpoint or not Path(checkpoint).is_dir():
-        raise ValueError(f"Expected a local GPT-OSS checkpoint or {CHECKPOINT_ID}")
+        raise ValueError(
+            f"Expected a local GPT-OSS checkpoint or one of {', '.join(official)}"
+        )
 
     from transformers import AutoConfig, GptOssForCausalLM
 
@@ -48,13 +54,7 @@ def _load(
     if quantization:
         if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
             raise ValueError("Packed MXFP4 requires an indexed safetensors checkpoint")
-        owned = None
-        if layout.ep > 1:
-            count, remainder = divmod(config.num_local_experts, layout.ep)
-            if remainder:
-                raise ValueError("EP must evenly divide the number of experts")
-            start = torch.distributed.get_rank() % layout.ep * count
-            owned = (start, start + count)
+        owned = owned_expert_range(config.num_local_experts, layout)
         causal_lm = load_packed_snapshot(checkpoint, device, expert_range=owned)
     else:
         loaded = GptOssForCausalLM.from_pretrained(
@@ -136,7 +136,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOssL
         device,
         layout=parallelism(args.backend),
     )
-    if isinstance(model.backbone.layers[0].mlp.experts, PackedExperts) and not (
+    if isinstance(model.expert_banks()[0], PackedExperts) and not (
         reference or adapter
     ):
         raise ValueError("Quantized GPT-OSS training requires --lora-rank")
@@ -144,10 +144,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> GptOssL
         model.requires_grad_(False)
     elif adapter:
         model.lora_attention_targets, config = adapter
-        attach_configured_lora(model, (config,), expert_bank=True)
-        if config.train_mlp:
-            for layer in model.backbone.layers:
-                attach_expert_lora(layer.mlp.experts, config.rank)
+        model.attach_adapters((config,))
         _initialize_lora(model, args.lora_A_init_method)
     return model.train(not reference)
 
@@ -169,21 +166,25 @@ def build_model(
     model = _load_policy(args, device, reference=reference)
     if model.backbone.config.attention_dropout:
         raise ValueError("Loom FA4 requires zero attention dropout")
-    packed = isinstance(model.backbone.layers[0].mlp.experts, PackedExperts)
-    experts = "cute" if family == "blackwell" else ("fused" if packed else "grouped")
-    configure_gpt_oss_training(
+    packed = isinstance(model.expert_banks()[0], PackedExperts)
+    # Miles owns the process groups and supplies the actual padded size per batch.
+    prepare_model(
         model,
-        attention="fa4",
-        experts=experts,
-        expert_compute=DType.MXFP4 if packed and experts == "cute" else DType.BF16,
-        checkpoint_layers=not reference and args.backend.gradient_checkpointing,
-        fuse_dense=bool(args.lora_rank),
+        TrainingConfig(
+            parallelism=layout,
+            attention="fa4",
+            expert_compute=DType.MXFP4
+            if packed and family == "blackwell"
+            else DType.BF16,
+            activation_checkpointing=(
+                None
+                if reference
+                else ActivationCheckpointing.LAYER
+                if args.backend.gradient_checkpointing
+                else ActivationCheckpointing.MOE_MXFP8
+            ),
+            fuse_dense=bool(args.lora_rank),
+        ),
+        expert_parallel=expert_parallel,
     )
-    if layout.cp > 1:
-        model.configure_context_parallel("fa4")
-    if expert_parallel is not None:
-        # Miles supplies the actual padded token count with each microbatch.
-        model.configure_expert_parallel(
-            expert_parallel, backend=default_ep_backend(layout.ep)
-        )
     return model

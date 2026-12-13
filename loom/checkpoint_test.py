@@ -161,7 +161,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
 ) -> None:
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(5)
-    model = build_test_gpt_oss(lora_rank=3).eval()
+    model = build_test_gpt_oss(lora_rank=3, lora_scope="all").eval()
     native = transformers.AutoModelForCausalLM.from_config(
         model.model.config, attn_implementation="eager"
     ).eval()

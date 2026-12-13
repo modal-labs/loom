@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable, cast
 
@@ -12,16 +12,17 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
-from ..kernels.routed_rows import CombineRows, DispatchRows, PermuteRows
+from ..kernels.moe.routed_rows import CombineRows, DispatchRows, PermuteRows
+from ..numerics import DType
 from .linear import project_lora_a
+from .mixed_lora import mixed_mlp, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
-    from ..kernels.cute_moe import ExpertBank as ExpertWeight
-    from ..kernels.nvfp4_peer_moe import NativePeerPlan
-    from ..kernels.nvlink_moe import PeerPlan
-    from ..kernels.persistent_moe import PersistentPlan
-    from ..kernels.scatter_moe import ScatterPlan
+    from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
+    from ..kernels.moe.fp4_peer import NativePeerPlan
+    from ..kernels.moe.nvlink import PeerPlan
+    from ..kernels.rounding_rng import SeedGenerator
 
 
 def _exchange(
@@ -32,7 +33,7 @@ def _exchange(
     fp8: bool,
 ) -> Tensor:
     if fp8:
-        from ..kernels.ep_transport import decode_rows, encode_rows
+        from ..kernels.moe.ep_transport import decode_rows, encode_rows
 
         wire = encode_rows(rows)
     else:
@@ -167,216 +168,245 @@ def _project_source(
         return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
 
 
-def moe_fn(
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MoEWorkspace:
+    """Bounds for a peer workspace shared across layers on the same mesh."""
+
+    tokens_per_rank: int
+    topk: int
+    hidden: int
+    experts_per_rank: int
+    lora_rank: int = 0
+    compute: DType = DType.BF16
+    rounding_rng: SeedGenerator | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class MoEPlan:
+    """Reusable execution policy. The plan never holds model weights or activations."""
+
+    group: dist.ProcessGroup | None
+    activation: MoEActivation
+    ordered_bf16_sum: bool
+    save_preactivation: DType | None
+    _local_mlp: Callable[..., Tensor] | None = None
+    _backend: str = "cute"
+    _mixed_mlp: Callable[..., Tensor] | None = None
+    _schedule: str = "serial"
+    _fp8: bool = False
+    _projection_stream: torch.cuda.Stream | None = None
+    _kernel_options: dict[str, Any] = field(default_factory=dict)
+    _peer: PeerPlan | None = None
+    _fp4: NativePeerPlan | None = None
+
+    @property
+    def uses_peer(self) -> bool:
+        return self._peer is not None or self._fp4 is not None
+
+    def close(self) -> None:
+        """Release peer buffers collectively after all backwards and graph replays."""
+        if self._fp4 is not None:
+            self._fp4.close()
+            self._fp4 = None
+        self._peer = None
+        self._local_mlp = None
+
+
+def build_moe_plan(
+    device: torch.device | str,
+    *,
+    group: dist.ProcessGroup | None = None,
+    activation: str | MoEActivation = MoEActivation.SWIGLU,
+    ordered_bf16_sum: bool = False,
+    save_preactivation: DType | None = DType.MXFP8,
+    backend: str = "auto",
+    peer: MoEWorkspace | None = None,
+    schedule: str = "serial",
+    wire_dtype: str = "bf16",
+    projection_stream: torch.cuda.Stream | None = None,
+    local_mlp: Callable[..., Tensor] | None = None,
+    kernel_options: dict[str, Any] | None = None,
+) -> MoEPlan:
+    """Choose expert kernels and communication once, before forwarding any rows.
+
+    Pass an EP group for all-to-all or also supply peer bounds for direct NVLink
+    routing. Every peer must prepare the same capacity and use the plan in the
+    same order. Independent concurrent forwards require separate workspaces.
+    Local and all-to-all paths infer expert shapes from the current tensors.
+    Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
+    BF16 for uncompressed replay or None for ordinary autograd.
+    """
+    device = torch.device(device)
+    activation = MoEActivation(activation)
+    if save_preactivation not in (DType.MXFP8, DType.BF16, None):
+        raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
+    if device.type != "cuda" or local_mlp is not None:
+        save_preactivation = None
+    if group is not None and group.size() == 1:
+        group = None
+    if backend not in ("auto", "torch", "cute"):
+        raise ValueError("backend must be auto, torch or cute")
+    if wire_dtype not in ("bf16", "fp8") or (
+        wire_dtype == "fp8" and device.type != "cuda"
+    ):
+        raise ValueError("wire_dtype must be bf16, or fp8 on a CUDA device")
+    if schedule not in ("serial", "overlap", "packed", "pipeline"):
+        raise ValueError("schedule must be serial, overlap, packed or pipeline")
+    if schedule in ("overlap", "pipeline") and (
+        device.type != "cuda" or projection_stream is None
+    ):
+        raise ValueError("overlap requires a CUDA projection stream")
+    peer_plan = None
+    if peer is not None:
+        if (
+            group is None
+            or backend == "torch"
+            or wire_dtype != "bf16"
+            or schedule != "serial"
+            or projection_stream is not None
+            or local_mlp is not None
+        ):
+            raise ValueError(
+                "direct peer routing requires CuTe, an EP group and the default communication settings"
+            )
+        if (
+            min(peer.tokens_per_rank, peer.hidden, peer.experts_per_rank, peer.topk)
+            <= 0
+            or peer.lora_rank < 0
+        ):
+            raise ValueError(
+                "peer dimensions must be positive and LoRA rank nonnegative"
+            )
+        # Every source may route all of its rows to one owner.
+        assignments = peer.tokens_per_rank * peer.topk
+        capacity = assignments * group.size()
+        if peer.compute in (DType.MXFP4, DType.NVFP4):
+            from ..kernels.moe.fp4_peer import prepare_fp4_peer_moe
+
+            if kernel_options:
+                raise ValueError("FP4 peer routing owns its kernel schedule")
+            workspace = prepare_fp4_peer_moe(
+                group,
+                device,
+                tokens=peer.tokens_per_rank,
+                topk=peer.topk,
+                hidden=peer.hidden,
+                experts_per_rank=peer.experts_per_rank,
+                rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
+                capacity=capacity,
+                stochastic_rounding=peer.rounding_rng is not None,
+                rounding_rng=peer.rounding_rng,
+            )
+            return MoEPlan(
+                group=group,
+                activation=activation,
+                ordered_bf16_sum=ordered_bf16_sum,
+                save_preactivation=save_preactivation,
+                _fp4=workspace,
+            )
+        if peer.compute not in (DType.BF16, DType.MXFP8):
+            raise ValueError("peer compute requires BF16, MXFP8, MXFP4 or NVFP4")
+        from ..kernels.moe.nvlink import prepare_peer_plan
+
+        peer_plan = prepare_peer_plan(
+            group,
+            device,
+            max_rows=capacity,
+            max_width=peer.hidden + 2 * peer.lora_rank,
+            max_slots=assignments,
+            graphable=True,
+        )
+        peer_plan.trim_rows = True
+        backend = "cute"
+
+    if backend == "auto":
+        sm100 = (
+            device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+        )
+        backend = "cute" if sm100 and find_spec("quack") is not None else "torch"
+    use_mixed_mlp = local_mlp is None
+    if local_mlp is None:
+        if backend == "torch":
+            from ..kernels.moe.torch_mlp import torch_mlp as local_mlp
+
+            if kernel_options or schedule == "pipeline":
+                raise ValueError("a CuTe kernel schedule requires the cute backend")
+        else:
+            from ..kernels.moe.cute_mlp import routed_mlp as local_mlp
+    return MoEPlan(
+        group=group,
+        activation=activation,
+        ordered_bf16_sum=ordered_bf16_sum,
+        save_preactivation=save_preactivation,
+        _local_mlp=local_mlp,
+        _backend=backend,
+        _mixed_mlp=mixed_mlp if use_mixed_mlp else None,
+        _schedule=schedule,
+        _fp8=wire_dtype == "fp8",
+        _projection_stream=projection_stream
+        if schedule in ("overlap", "pipeline")
+        else None,
+        _peer=peer_plan,
+        _kernel_options=dict(kernel_options or {}),
+    )
+
+
+def run_moe(
+    plan: MoEPlan,
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
     gate_up: ExpertWeight,
     down: ExpertWeight,
     *,
-    activation: str | MoEActivation = MoEActivation.SWIGLU,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
-    group: dist.ProcessGroup | None = None,
-    schedule: str = "serial",
-    projection_stream: torch.cuda.Stream | None = None,
-    backend: str = "auto",
-    persistent_plan: PersistentPlan | None = None,
-    scatter_plan: ScatterPlan | None = None,
-    peer_plan: PeerPlan | NativePeerPlan | None = None,
-    local_mlp: Callable[..., Tensor] | None = None,
-    kernel_options: dict[str, Any] | None = None,
-    wire_dtype: str = "bf16",
-    ordered_bf16_sum: bool = False,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
-    """Evaluate a gated MoE for [tokens, hidden] states and [tokens, k] IDs and scores.
+    """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
 
-    Peer plans pipeline NVLink reads with gate/up GEMMs by default. Leave the
-    all-to-all schedule at its default and tune gate_chunk_rows on the plan.
-    BF16 and MXFP8 use a PeerPlan. For frozen MXFP4 or NVFP4 banks, use the packed
-    workspace for source-side quantization, direct gate/up gather and down
-    scatter, and the corresponding MXFP8 communication in backward.
-    group=None runs locally. Pass an explicit EP process group to shard experts.
-    Hidden width, intermediate width, expert count and top-k come from the inputs.
-    Weights use [E,2I,H] interleaved gate/up and [E,H,I] down. Optional biases
-    use [E,2I] and [E,H]. The activation selects the model's gating formula.
-
-    Set ordered_bf16_sum to round after each weighted term and each addition
-    in the supplied top-k order. The default accumulates the mixture in FP32.
-
-    Each rank owns a contiguous interval of experts. Gate and up A and down B
-    are replicated across the group. Sum their gradients once after accumulation.
-    For mixed LoRA, stack each of the six factors on a leading adapter axis and
-    pass nondecreasing int32 or int64 adapter_slots [tokens]. Each route for a source token
-    uses the same slot, with slot numbering shared by all expert-parallel ranks.
-    The torch and cute paths group rows by expert and then adapter. Custom
-    local_mlp functions receive both the usual expert ends and adapter_ends
-    containing one end per (local expert, adapter) subgroup.
-    The local MLP takes interleaved gate/up weights. Both base tensors can also
-    be frozen InklingPackedWeight objects. All ranks must use matching schedules.
+    Weights use interleaved gate/up [E,2I,H] and down [E,H,I]. Each EP rank
+    owns a contiguous expert interval. Gate/up A and down B are shared across
+    experts. For mixed LoRA, stack all six factors on their leading adapter
+    axis and pass nondecreasing integer adapter slots, one per source token.
     """
-    activation = MoEActivation(activation)
-    if peer_plan is not None and backend == "auto":
-        backend = "peer"
-    if ordered_bf16_sum and (
-        states.dtype != torch.bfloat16 or backend in ("scatter", "persistent")
-    ):
-        raise ValueError(
-            "ordered BF16 accumulation requires BF16 states with grouped or peer routing"
-        )
+    if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
+        raise ValueError("ordered BF16 accumulation requires BF16 states")
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
-    if backend in {"peer", "nvfp4-peer"}:
-        from ..kernels.nvlink_moe import PeerPlan
+    if plan.group is not None and torch.is_grad_enabled() and not states.requires_grad:
+        # A frozen source may still serve a remote owner. Every participant
+        # must enter both collective adjoints.
+        states = states.detach().requires_grad_()
+    if plan._fp4 is not None:
+        from ..kernels.moe.blockscaled import NativeFP4Weight
+        from ..kernels.moe.fp4_peer import fp4_peer_moe
 
-        if isinstance(peer_plan, PeerPlan):
-            # BF16 and MXFP8 use the same grouped projection and adjoint as local CuTe.
-            backend = "cute"
-    if backend in {"peer", "nvfp4-peer"}:
-        from ..kernels.blockscaled_moe import NativeFP4Weight
-        from ..kernels.nvfp4_peer_moe import NativePeerPlan, fp4_peer_moe
-
-        if (
-            not isinstance(peer_plan, NativePeerPlan)
-            or peer_plan.route.group is not group
-        ):
-            raise ValueError("prepare a native FP4 plan for this EP group")
-        if (
-            wire_dtype != "bf16"
-            or schedule != "serial"
-            or any(
-                v is not None
-                for v in (
-                    local_mlp,
-                    persistent_plan,
-                    scatter_plan,
-                    projection_stream,
-                )
-            )
-            or kernel_options
-        ):
-            raise ValueError(
-                "the FP4 peer backend owns communication and uses shared-outer LoRA"
-            )
-        if torch.is_grad_enabled() and not states.requires_grad:
-            # Every owner must participate in the input-gradient exchange.
-            states = states.detach().requires_grad_()
+        # Only the borrowed view belongs to this forward and its backward.
+        view = plan._fp4.for_tokens(states.size(0))
+        view.save_preactivation = (
+            plan.save_preactivation if torch.is_grad_enabled() else None
+        )
         return fp4_peer_moe(
             states,
             expert_ids,
             scores.float(),
             cast(NativeFP4Weight, gate_up),
             cast(NativeFP4Weight, down),
+            plan=view,
+            activation=plan.activation,
+            ordered_bf16_sum=plan.ordered_bf16_sum,
             lora=lora,
             adapter_slots=adapter_slots,
             gate_up_bias=gate_up_bias,
             down_bias=down_bias,
-            ordered_bf16_sum=ordered_bf16_sum,
-            plan=peer_plan,
-            activation=activation,
             events=events,
         )
-    if adapter_slots is not None:
-        from .mixed_lora import validate_mixed_lora
-
-        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
-        if backend in ("scatter", "persistent") or (
-            peer_plan is not None and backend != "cute"
-        ):
-            raise ValueError("mixed adapters require the torch, cute, or peer backend")
-    if backend == "scatter":
-        if scatter_plan is None or group is None or scatter_plan.group is not group:
-            raise ValueError("prepare a scatter plan for this EP process group")
-        if (
-            any(
-                v is not None
-                for v in (
-                    persistent_plan,
-                    peer_plan,
-                    local_mlp,
-                    gate_up_bias,
-                    down_bias,
-                    lora,
-                    projection_stream,
-                    events,
-                )
-            )
-            or wire_dtype != "bf16"
-            or schedule != "serial"
-            or set(kernel_options or {}) - {"scatter_forward"}
-        ):
-            raise ValueError(
-                "the scatter backend takes bias-free BF16 banks, owns communication "
-                "and accepts the scatter_forward kernel option"
-            )
-        from ..kernels.scatter_moe import scatter_moe
-
-        return scatter_moe(
-            states,
-            expert_ids,
-            scores,
-            cast(Tensor, gate_up),
-            cast(Tensor, down),
-            plan=scatter_plan,
-            activation=activation,
-            **(kernel_options or {}),
-        )
-    if scatter_plan is not None:
-        raise ValueError("scatter_plan requires the scatter backend")
-    if backend == "persistent":
-        from ..kernels.inkling_quant import InklingPackedWeight
-        from ..kernels.persistent_moe import persistent_moe
-
-        if (
-            persistent_plan is None
-            or persistent_plan.group is not group
-            or persistent_plan.activation != activation
-        ):
-            raise ValueError(
-                "prepare a persistent plan for this process group and activation"
-            )
-        if (
-            any(
-                v is not None
-                for v in (
-                    local_mlp,
-                    gate_up_bias,
-                    down_bias,
-                    projection_stream,
-                    events,
-                    peer_plan,
-                )
-            )
-            or kernel_options
-            or wire_dtype != "bf16"
-            or schedule != "serial"
-        ):
-            raise ValueError(
-                "the persistent backend takes bias-free banks and schedules its own communication"
-            )
-        if not isinstance(gate_up, (Tensor, InklingPackedWeight)) or not isinstance(
-            down, (Tensor, InklingPackedWeight)
-        ):
-            raise ValueError(
-                "the persistent backend requires BF16 or packed expert weights"
-            )
-        return persistent_moe(
-            states, expert_ids, scores, gate_up, down, plan=persistent_plan, lora=lora
-        )
-    if persistent_plan is not None:
-        raise ValueError("persistent_plan requires the persistent backend")
-    if group is not None and dist.get_world_size(group) == 1:
-        group = None
-    if wire_dtype not in ("bf16", "fp8") or (
-        wire_dtype == "fp8" and not states.is_cuda
-    ):
-        raise ValueError("wire_dtype must be bf16, or fp8 on a CUDA device")
-    fp8 = wire_dtype == "fp8"
-    if schedule not in ("serial", "overlap", "packed", "pipeline"):
-        raise ValueError("schedule must be serial, overlap, packed or pipeline")
+    local_mlp = plan._local_mlp
+    if local_mlp is None:
+        raise RuntimeError("MoE plan is closed")
     if (
         expert_ids.ndim != 2
         or expert_ids.shape != scores.shape
@@ -385,71 +415,69 @@ def moe_fn(
         raise ValueError(
             "expected expert IDs and route scores of shape [source tokens, top_k]"
         )
-    if backend not in ("auto", "torch", "cute"):
-        raise ValueError(
-            "backend must be auto, torch, cute, persistent, scatter or peer"
-        )
-    if local_mlp is None:
-        if backend == "auto":
-            sm100 = (
-                states.is_cuda
-                and torch.cuda.get_device_capability(states.device)[0] == 10
-            )
-            backend = "cute" if sm100 and find_spec("quack") is not None else "torch"
-        if backend == "torch":
-            from ..kernels.torch_moe import torch_mlp as local_mlp
-
-            if kernel_options or schedule == "pipeline":
-                raise ValueError("a CuTe kernel schedule requires the cute backend")
-        else:
-            from ..kernels.cute_moe import routed_mlp as local_mlp
-    options: dict[str, Any] = {**(kernel_options or {}), "activation": activation}
+    options = {**plan._kernel_options, "activation": plan.activation}
+    if plan.save_preactivation is not None and torch.is_grad_enabled():
+        options["save_preactivation"] = plan.save_preactivation
     if adapter_slots is not None:
-        from ..kernels.torch_moe import torch_mlp
-
-        if states.is_cuda:
-            from ..kernels.cute_moe import routed_mlp
-
-        if local_mlp is torch_mlp or (states.is_cuda and local_mlp is routed_mlp):
-            from .mixed_lora import mixed_mlp
-
-            options["backend"] = "torch" if local_mlp is torch_mlp else "cute"
-            local_mlp = mixed_mlp
+        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
+        if plan._mixed_mlp is not None:
+            options["backend"] = plan._backend
+            local_mlp = plan._mixed_mlp
     if gate_up_bias is not None:
         options["gate_up_bias"] = gate_up_bias
     if down_bias is not None:
         options["down_bias"] = down_bias
-    if peer_plan is not None:
-        from ..kernels.nvlink_moe import PeerPlan, peer_moe
+    if plan._peer is not None:
+        from ..kernels.moe.nvlink import peer_moe
 
-        if not isinstance(peer_plan, PeerPlan):
-            raise ValueError("a native FP4 peer plan requires the peer backend")
-        if group is None or peer_plan.group is not group or schedule != "serial" or fp8:
-            raise ValueError(
-                "direct peer routing requires its prepared EP group, serial schedule and BF16 wire"
-            )
         if events is not None:
             events["start"] = torch.cuda.Event(enable_timing=True)
             events["start"].record()
-        if torch.is_grad_enabled() and not states.requires_grad:
-            states = states.detach().requires_grad_()
         return peer_moe(
             states,
             expert_ids,
             scores.float(),
             gate_up,
             down,
-            plan=peer_plan,
+            plan=plan._peer,
             lora=lora,
             local_mlp=local_mlp,
             options=options,
-            ordered_bf16_sum=ordered_bf16_sum,
+            ordered_bf16_sum=plan.ordered_bf16_sum,
             adapter_slots=adapter_slots,
         )
-    if group is not None and torch.is_grad_enabled() and not states.requires_grad:
-        # A frozen source can still serve trainable rows from a peer. Every rank
-        # must enter the dispatch adjoint when a peer needs an input gradient.
-        states = states.detach().requires_grad_()
+    return _grouped_routes(
+        states,
+        expert_ids,
+        scores,
+        gate_up,
+        down,
+        plan=plan,
+        lora=lora,
+        adapter_slots=adapter_slots,
+        local_mlp=local_mlp,
+        options=options,
+        events=events,
+    )
+
+
+def _grouped_routes(
+    states: Tensor,
+    expert_ids: Tensor,
+    scores: Tensor,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
+    *,
+    plan: MoEPlan,
+    lora: tuple[Tensor, ...] | None,
+    adapter_slots: Tensor | None,
+    local_mlp: Callable[..., Tensor],
+    options: dict[str, Any],
+    events: dict[str, torch.cuda.Event] | None,
+) -> Tensor:
+    """Group routed rows locally, exchanging them via all-to-all when EP is enabled."""
+    group = plan.group
+    schedule = plan._schedule
     local_experts = gate_up.shape[0]
     pipeline = schedule == "pipeline"
     if pipeline and (
@@ -462,12 +490,7 @@ def moe_fn(
         raise ValueError(
             "pipeline requires shared LoRA and the adapter epilogue or a native block-scaled bank"
         )
-    if lora is None or schedule not in ("overlap", "pipeline"):
-        projection_stream = None
-    elif not states.is_cuda or projection_stream is None:
-        raise ValueError(
-            "overlap requires a CUDA projection stream on the states device"
-        )
+    projection_stream = plan._projection_stream if lora is not None else None
 
     def mark(name: str) -> None:
         if events is not None:
@@ -481,7 +504,7 @@ def moe_fn(
             states,
             lora,
             adapter_slots,
-            use_cute=options.get("backend", backend) != "torch",
+            use_cute=plan._backend != "torch",
         )
         mark("A_end")
         return result
@@ -535,7 +558,7 @@ def moe_fn(
         projection_stream.wait_stream(main)
     mark("dispatch_start")
     with torch.profiler.record_function("loom.moe.dispatch"):
-        incoming = exchange(send_rows, fp8)
+        incoming = exchange(send_rows, plan._fp8)
     mark("dispatch_end")
 
     def exchange_reduced(values: Tensor) -> Tensor:
@@ -577,8 +600,7 @@ def moe_fn(
                 main.wait_stream(projection_stream)
                 reduced.record_stream(main)
             local_a = exchange_reduced(reduced)
-    # Each backend accepts a different subset of weights and keyword options.
-    local_y = cast(Callable[..., Tensor], local_mlp)(
+    local_y = local_mlp(
         local_x,
         expert_ends,
         gate_up,
@@ -590,10 +612,12 @@ def moe_fn(
     returned = local_y
     if group is not None:
         peer_order = PermuteRows.apply(local_y, recv_inverse, routes.local_order)
-        returned = _Exchange.apply(peer_order, routes.receive, routes.send, group, fp8)
-    if ordered_bf16_sum:
+        returned = _Exchange.apply(
+            peer_order, routes.receive, routes.send, group, plan._fp8
+        )
+    if plan.ordered_bf16_sum:
         if returned.is_cuda:
-            from ..kernels.expert_mix import MixExperts
+            from ..kernels.moe.expert_mix import MixExperts
 
             return MixExperts.apply(
                 returned.contiguous(),
@@ -625,6 +649,3 @@ def reduce_shared_lora_grads(
             dist.all_reduce(wire, group=group)
             if wire is not grad:
                 grad.copy_(wire)
-
-
-routed_moe = moe_fn

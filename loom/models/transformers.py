@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import Tensor, nn
 
-from .base import BenchmarkLM
+from .base import CausalLM
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel
@@ -75,7 +75,7 @@ def random_causal_lm(
         )
 
 
-class TransformersLM[Backbone: PreTrainedModel](BenchmarkLM):
+class TransformersLM[Backbone: PreTrainedModel](CausalLM):
     supports_context_parallel = True
     supports_zigzag_cp = True
     cp_attention_strategy = "all-gather"

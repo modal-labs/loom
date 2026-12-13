@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -71,6 +72,59 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     torch.testing.assert_close(
         model.weight.grad.to_local(), torch.ones_like(model.weight.to_local())
     )
+
+
+def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
+    from loom._testing import small_gpt_oss_config
+    from loom.hardware import training_gpu_family
+    from loom.kernels.moe.blockscaled import NativeMXFP8Weight
+    from loom.kernels.moe.torch_mlp import ReloadableWeight, _ReferencePacked
+    from loom.models.gpt_oss.packed import PackedExperts
+    from loom.models.gpt_oss.packed_test import make_packed
+
+    if device.type == "cuda" and training_gpu_family(device) != "blackwell":
+        return
+
+    class Projection(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            config = small_gpt_oss_config()
+            config.hidden_size, config.intermediate_size = 224, 352
+            config.num_local_experts = 3
+            self.bank = make_packed(config).to(device)
+            if device.type == "cuda":
+                self.bank.forward_dtype = DType.MXFP8
+
+        def expert_banks(self) -> tuple[PackedExperts]:
+            return (self.bank,)
+
+        def forward(self, x: Tensor, cu: Tensor) -> Tensor:
+            down = self.bank.native_projections()[1]
+            if isinstance(down, NativeMXFP8Weight):
+                self.operand = weakref.ref(down.forward_operand.qdata)
+                return down.project(x, cu)
+            if isinstance(down, ReloadableWeight):
+                return _ReferencePacked.apply(x, down, cu[1:])
+            assert isinstance(down, Tensor)
+            return nn.functional.grouped_mm(x, down.mT, offs=cu[1:])
+
+    # Reuse the ragged native MXFP8 test's GEMM shapes. Three experts on two
+    # ranks also require interleaving the gathered rows within each expert.
+    torch.manual_seed(35)
+    model = Projection()
+    x = torch.randn(299, 352, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(299, 224, device=device, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 117, 117, 299], device=device, dtype=torch.int32)
+    reference = model(x, cu)
+    (dx,) = torch.autograd.grad(reference, x, dy)
+    layout.configure_fsdp(model)
+    y = model(x, cu)
+    assert isinstance(model.bank.down_proj, DTensor)
+    if device.type == "cuda":
+        assert model.operand() is None
+    y.backward(dy)
+    torch.testing.assert_close(y, reference, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
 
 
 def _wire_oracle(rank: int, root: Path, backend: str) -> None:
@@ -153,6 +207,7 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
             assert model.fsdp_rounding_rng.state_dict()["block_offset"] > 0
             scratch.step()
         assert model.fsdp_rounding_rng.state_dict() == cursor
+        _check_packed_projection(layout, device)
     finally:
         dist.destroy_process_group()
 

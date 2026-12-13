@@ -1,4 +1,4 @@
-"""Miles checkpoint boundaries with global expert axes for EP models."""
+"""Loom training state with Miles' rollout metadata and checkpoint tracker."""
 
 from __future__ import annotations
 
@@ -18,10 +18,6 @@ from miles.backends.training_utils.checkpoint.tracker import (
 from loom.training_state import TrainingState
 
 
-def _rounding_path(directory: Path) -> Path:
-    return directory / f"loom_rounding_{dist.get_rank()}.json"
-
-
 def _rng() -> dict[str, torch.Tensor]:
     state = {"torch": torch.get_rng_state()}
     if torch.cuda.is_available():
@@ -33,17 +29,6 @@ def save(actor: Any, rollout_id: int) -> None:
     root = Path(actor.args.backend.save).expanduser()
     iteration = rollout_id + 1
     directory = root / f"iter_{iteration:07d}"
-    if actor.model.expert_parallel is None:
-        # Miles saves Torch's RNG. Persist the separate Philox cursor before
-        # Miles publishes the new iteration in its checkpoint tracker.
-        if (rng := actor.model.rounding_rng) is not None:
-            directory.mkdir(parents=True, exist_ok=True)
-            _rounding_path(directory).write_text(json.dumps(rng.state_dict()))
-        miles.save(actor, rollout_id)
-        return
-
-    # Miles treats plain parameters as replicas. TrainingState supplies the
-    # global expert offsets for both weights and Adam moments, plus SR cursors.
     state = TrainingState(actor.model, actor.optimizer, actor.global_step)
     dcp.save(
         {
@@ -70,8 +55,11 @@ def save(actor: Any, rollout_id: int) -> None:
     dist.barrier()
 
 
-def _load_experts(actor: Any) -> dict:
+def load(actor: Any) -> None:
     backend = actor.args.backend
+    if not backend.load:
+        miles.finalize_load(actor, None)
+        return
     root = Path(backend.load).expanduser()
     iteration = backend.ckpt_step
     if iteration is None:
@@ -102,27 +90,4 @@ def _load_experts(actor: Any) -> dict:
         torch.set_rng_state(rng["torch"])
         if "cuda" in rng:
             torch.cuda.set_rng_state(rng["cuda"])
-    return {"metadata": metadata, "iteration": iteration}
-
-
-def load(actor: Any) -> None:
-    backend = actor.args.backend
-    if backend.load and actor.model.expert_parallel is not None:
-        payload = _load_experts(actor)
-    else:
-        payload = miles.load(actor)
-        if backend.load and payload is None:
-            raise RuntimeError(
-                f"Could not restore Miles checkpoint from {backend.load}"
-            )
-        rng = actor.model.rounding_rng
-        if payload and rng is not None and not backend.no_load_rng:
-            if payload["metadata"]["world_size"] != dist.get_world_size():
-                raise ValueError(
-                    "Resuming stochastic rounding requires the saved world size"
-                )
-            directory = (
-                Path(backend.load).expanduser() / f"iter_{payload['iteration']:07d}"
-            )
-            rng.load_state_dict(json.loads(_rounding_path(directory).read_text()))
-    miles.finalize_load(actor, payload)
+    miles.finalize_load(actor, {"metadata": metadata, "iteration": iteration})

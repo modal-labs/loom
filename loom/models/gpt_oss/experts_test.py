@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import TypedDict
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.layers import build_moe_plan
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.models.gpt_oss.experts import grouped_forward
+from loom.numerics import DType
+from loom.parallelism import ExpertParallel
+from loom.train import ActivationCheckpointing
 
 
 def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
@@ -74,10 +79,13 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterEr
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
     grouped = deepcopy(base)
+    configure_gpt_oss_training(grouped, attention="eager", experts=backend)
     configure_gpt_oss_training(
-        grouped, attention="eager", checkpoint_layers=True, experts=backend
+        base, attention="eager", activation_checkpointing=ActivationCheckpointing.LAYER
     )
-    configure_gpt_oss_training(base, attention="eager", checkpoint_layers=True)
+    assert all(
+        bank.save_preactivation == DType.MXFP8 for bank in grouped.expert_banks()
+    )
     assert grouped.state_dict().keys() == base.state_dict().keys()
     ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
 
@@ -161,6 +169,7 @@ def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
         numerics={"*experts.gate_proj.lora_B.weight": {"forward": "fp32"}},
     )
     bank = model.backbone.layers[0].mlp.experts
+    bank.moe_plan = build_moe_plan("cpu")
     with pytest.raises(ValueError, match="BF16 operand compute"):
         cute_forward(
             bank,
@@ -168,3 +177,24 @@ def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
             torch.empty(1, 2, dtype=torch.int64),
             torch.empty(1, 2),
         )
+
+
+def test_growing_peer_workspace_preserves_activation_replay() -> None:
+    model = build_test_gpt_oss(lora_rank=5)
+    bank = model.backbone.layers[0].mlp.experts
+    model.expert_parallel = ExpertParallel(Mock(), None)
+    model.ep_backend = "peer"
+    bank.save_preactivation = DType.MXFP8
+    first, second = Mock(), Mock()
+    with patch(
+        "loom.models.gpt_oss.experts.build_moe_plan", side_effect=[first, second]
+    ) as build_plan:
+        model.reserve_peer_workspace(128)
+        model.reserve_peer_workspace(256)
+    assert [
+        call.kwargs["save_preactivation"] for call in build_plan.call_args_list
+    ] == [DType.MXFP8] * 2
+    first.close.assert_called_once()
+    assert all(layer.mlp.experts.moe_plan is second for layer in model.backbone.layers)
+    model.close_expert_parallel()
+    second.close.assert_called_once()

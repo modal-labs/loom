@@ -39,7 +39,7 @@ python -m loom_miles.train \
 
 ## Run ShareGPT SFT
 
-Run the [SFT example](examples/train.py) from a Loom checkout. It loads the pinned [GPT-OSS-20B](loom/models/gpt_oss/) checkpoint and trains rank-32 LoRA adapters on attention, experts, and the output head. The [data loader](examples/sft_data.py) encodes ShareGPT conversations with the Harmony tokenizer and masks the loss to assistant replies and their end markers.
+Run the [SFT example](examples/train.py) from a Loom checkout. It defaults to GPT-OSS-20B. Pass `--model gpt-oss-120b` to use the larger [GPT-OSS preset](loom/models/gpt_oss/checkpoint.py). Both train rank-32 LoRA adapters on attention, experts, and the output head. The [data loader](examples/sft_data.py) encodes ShareGPT conversations with the Harmony tokenizer and masks the loss to assistant replies and their end markers.
 
 Use Python 3.13 or newer. Modal uses Python 3.14. Run `uv run modal setup` once if you need to authenticate.
 
@@ -54,33 +54,45 @@ The same two GPUs split the context and each own 16 experts per layer. Set `LOOM
 | Option | What it controls |
 | --- | --- |
 | `--batch-tokens` | Maximum tokens across all data ranks per optimizer update, including CP alignment. Defaults to 1,048,576. Unused capacity stays empty. |
-| `--microbatch-tokens` | Maximum tokens on one data rank before CP splits the pack. The long-context target is 262,144. The default fits at least one aligned document and stays within the batch cap. |
-| `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. GPT-OSS-20B supports up to 131,072. |
+| `--microbatch-tokens` | Maximum tokens on one data rank before CP splits the pack. The default depends on activation checkpointing. It fits at least one aligned document and stays within the batch cap. |
+| `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. Both GPT-OSS presets support up to 131,072. |
 | `--head-chunk-size` | Tokens per output projection. Each rank alternates forward and backward on chunks of 4,096 by default, with FP32 logits over the full vocabulary. |
 | `--data` | Local ShareGPT JSON array. Omit to use the pinned dataset. |
 | `--output-dir` | Save an adapter, or a distributed training checkpoint when EP or FSDP exceeds one. Modal downloads the result to this directory. |
 
 The [packer](loom/token_file.py) keeps documents whole, resets positions, isolates attention, and masks targets across boundaries. Each data rank performs the same number of backward calls. CP peers split each pack and exchange keys and values.
 
-With FP4 peer EP, Loom can save gate/up preactivations and recompute SwiGLU during backward. The automatic policy saves BF16 through 49,152 tokens per CP rank and checkpoints every layer above that. Force one policy with `--checkpoint-layers` or `--moe-save-preactivation bf16|mxfp8`. MXFP8 saves use a default target of 65,536 tokens per CP rank.
+### Activation checkpointing
+
+Use `--activation-checkpointing` to select one policy for every decoder layer. Both GPT-OSS presets default to `moe_mxfp8` in training and benchmarks. In Python, use `TrainingConfig(activation_checkpointing=ActivationCheckpointing.MOE_MXFP8)` from [loom.train](loom/train.py).
+
+| Policy | What backward recomputes | Default microbatch target |
+| --- | --- | --- |
+| `moe_mxfp8` | Rebuild SwiGLU from compressed gate/up values, including the LoRA updates. | 65,536 tokens per CP rank |
+| `moe_bf16` | Rebuild SwiGLU from BF16 gate/up values without compression. | 49,152 tokens per CP rank |
+| `layer` | Replay the entire layer, including attention, CP communication, routing, and expert projections. | 262,144 tokens per CP group |
+
+Both MoE policies keep attention and routing state. They work with local execution, all-to-all EP, and direct peer EP. The FP4 peer LoRA kernel also replays the down projection for router gradients. With MXFP8 saves it retains the exact packed input for that projection. Compression can change the gradients through SwiGLU. Expert weight precision is configured separately.
+
+With CP2 the default target is 131,072 tokens per microbatch. Targets are capped at 262,144 tokens per CP group before accounting for document length and the batch cap. Setting `--microbatch-tokens` changes the budget without switching policies. Actual memory use depends on the model, hardware, and routing.
 
 ## Benchmark a fixed batch
 
-The benchmark replays the same tokens on each step and scores every next-token target within a document. Pass `--model gpt-oss-20b` or an importable `package.module:factory`. Weights default to seeded random initialization.
+The benchmark replays the same tokens on each step and scores every next-token target within a document. Choose `--model gpt-oss-20b`, `--model gpt-oss-120b`, or an importable `package.module:factory`. Weights default to seeded random initialization.
 
 ```bash
 uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
     --output .bench-data/sharegpt.npz
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
-    --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 65536 \
+    --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 131072 \
     --lora-scope tinker --fuse-dense --head-backend combined --head-chunk-size 4096 \
-    --moe-save-preactivation bf16 --warmup 1 --steps 2 --output result.json
+    --warmup 1 --steps 2 --output result.json
 ```
 
 The [generator](examples/prepare_data.py) samples lengths approximately uniformly by document from 512 through the context cap. Use the same `--cp` for generation and replay so the generator reserves enough alignment space. Keep the JSON manifest beside the token file. Without a file, `--microbatches 2 --seq-len 256,128` generates two synthetic microbatches.
 
-For comparable runs, set `--lora-scope` explicitly. The benchmark defaults to `tinker` with CP or EP and `all` otherwise. `tinker` trains attention, experts, and the output head. `all` leaves the head frozen. `qv` adapts only query and value projections. Use `--lora-rank 0` for full training.
+Both presets default to `--lora-scope tinker` for every parallel layout. This trains attention, experts, and the output head. `all` leaves the head frozen. `qv` adapts only query and value projections. Use `--lora-rank 0` for full training.
 
 ### Metrics and traces
 
@@ -103,7 +115,13 @@ With `--fsdp` greater than one, select each direction independently.
 - `--fsdp-all-gather native` (default) sends weights in their stored format. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen projections, embeddings, routers, and the output head. Rounding can change expert selection. Packed expert weights keep their original bytes.
 - `--fsdp-reduce-scatter fp32` (default) reduces gradients in FP32. `mxfp8_a2a` stochastically rounds sharded matrix gradients to MXFP8, exchanges them via all-to-all, and sums them in FP32 on the owner. FSDP replica all-reduces stay in FP32.
 
-Loom resolves these choices into [per-parameter policies](loom/parameter_policy.py) for each FSDP2 group. The benchmark reports the result under `numerics`. `--expert-weights` sets benchmark storage. `--expert-compute` selects BF16, MXFP8, MXFP4, or NVFP4 arithmetic. Native block-scaled compute requires Blackwell. LoRA uses FP32 masters, gradients, and AdamW moments.
+Loom resolves these choices into [per-parameter policies](loom/parameter_policy.py) for each FSDP2 group. The benchmark reports the result under `numerics`. `--expert-weights` sets benchmark storage. `--expert-compute` selects BF16, MXFP8, MXFP4, or NVFP4 arithmetic. Native block-scaled compute requires Blackwell. LoRA uses FP32 masters, gradients, and AdamW moments. Full training with BF16 or FP16 parameters also keeps FP32 masters and moments.
+
+### Prepare a training step
+
+[TrainingConfig and prepare_training](loom/train.py) configure the model kernels, create the rank groups, partition the experts, set up FSDP transport, and build the optimizer. Pass the same `Parallelism` to `build_model` for rank-local checkpoint loading and to `TrainingConfig` for execution. Use one training context for the whole run. Exiting it releases peer memory.
+
+Custom models can implement `configure_training(config)` to select kernels and `decoder_layers()` to expose blocks for FSDP and tracing. EP models declare rank-owned tensors through `expert_sharded_parameters()`. For expert FSDP, `expert_banks()` returns the modules that own those tensors.
 
 ### Multiple adapters
 
@@ -112,8 +130,9 @@ Pass one adapter index per document. Loom groups documents by adapter before pac
 ```python
 import torch
 from loom import LoRAConfig
-from loom.engine import Microbatch, train_step
+from loom.engine import Microbatch
 from loom.models import build_model
+from loom.train import TrainingConfig, prepare_training
 
 model = build_model(
     "gpt-oss-20b",
@@ -123,11 +142,32 @@ model = build_model(
     expert_weights="mxfp4",
     lora_adapters=[LoRAConfig(rank=8), LoRAConfig(rank=16, train_unembed=False)],
 )
-optimizer = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
 ids = torch.randint(model.vocab_size, (3, 128), device="cuda")
 batch = Microbatch(ids, adapter_slots=torch.tensor([1, 0, 1], device="cuda"))
-result = train_step(model, optimizer, [batch])
+config = TrainingConfig(head_chunk_size=4096, head_backend="combined")
+with prepare_training(model, config, lr=1e-4) as training:
+    training.warmup([batch])
+    result = training.step([batch])
 ```
+
+For a custom objective, call the model with `head_chunk_size` and explicit `target_ids` of shape `[B, S]` or `[B, S, K]`. The [chunked head](loom/layers/head.py) returns differentiable scores in the same shape. Use `combined` for a BF16 LoRA head with FP32 logits. The specialized `fused` backend requires a frozen head and a single target per row.
+
+### Routed experts
+
+[build_moe_plan](loom/layers/moe.py) chooses [MoE kernels](loom/kernels/moe/) and allocates any peer workspace once. Pass the current weights and routes to each call so that FSDP can release its gathered tensors after forward.
+
+```python
+from loom.layers import build_moe_plan, run_moe
+
+plan = build_moe_plan(device, activation="swiglu")
+try:
+    output = run_moe(plan, states, expert_ids, scores, gate_up, down)
+    loss_fn(output).backward()
+finally:
+    plan.close()
+```
+
+For `T` tokens, hidden size `H` and intermediate size `I`, supply states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. Supply `group` for EP and `peer=MoEWorkspace(...)` for direct NVLink routing. Share a plan across sequential layers with compatible shapes. All ranks must close it after the last backward.
 
 ### Checkpoints
 
@@ -135,7 +175,7 @@ Base tensors retain Hugging Face paths such as `model.layers.0.self_attn.q_proj.
 
 - [Adapter I/O](loom/checkpoint.py) uses PEFT files for linear adapters. Keys use the `base_model.model.` prefix and `lora_A.weight` or `lora_B.weight` suffix. Pass `adapter_slot` to export or load one adapter.
 - Shared expert adapters use `loom_adapter_config.json` and `loom_adapter.safetensors`. Gate and up share A across experts. Down shares B.
-- For a full resume, save and load `{"train": TrainingState(model, optimizer, step)}` with PyTorch distributed checkpointing on all ranks. [TrainingState](loom/training_state.py) includes the per-rank stochastic rounding cursors when present. Restoring those cursors requires the same world size. The caller tracks data position and other RNG state.
+- For a full resume, save and load `{"train": TrainingState(model, optimizer, step)}` with PyTorch distributed checkpointing on all ranks. [TrainingState](loom/training_state.py) includes the per-rank stochastic rounding cursors when present. Restoring those cursors requires the same world size. The caller tracks data position and other RNG state. Miles stores the training state under `iter_XXXXXXX/loom/` at every EP degree.
 
 ## Testing
 

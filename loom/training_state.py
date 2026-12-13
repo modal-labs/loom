@@ -15,13 +15,13 @@ from torch.distributed.checkpoint.state_dict import (
     get_state_dict,
     set_model_state_dict,
     set_optimizer_state_dict,
-    set_state_dict,
 )
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
-from torch.optim import AdamW, Optimizer
+from torch.optim import Adam, AdamW
 
 from .block_scaled_tensor import _checkpoint_parts
+from .optimizer import MasterAdamW, adam_state
 from .parallelism import expert_shards
 
 if TYPE_CHECKING:
@@ -32,17 +32,25 @@ if TYPE_CHECKING:
 class TrainingState:
     """Pass {"train": TrainingState(...)} to DCP save/load on every rank.
 
-    To resume an older mixed-adapter AdamW checkpoint with absent moment keys,
+    Supports PyTorch Adam, AdamW and Loom's FP32 master variant. To resume an
+    older mixed-adapter checkpoint with absent moment keys,
     load into a fresh optimizer with DefaultLoadPlanner(allow_partial_load=True).
     """
 
     model: nn.Module
-    optimizer: Optimizer
+    optimizer: Adam
     step: int = 0
     rounding_rng: SeedGenerator | None = None
     fsdp_rounding_rng: SeedGenerator | None = None
 
     def __post_init__(self) -> None:
+        # Subclasses can use additional per-parameter state. Never let DCP
+        # discover an unknown schema by stepping the live optimizer.
+        if type(self.optimizer) not in (Adam, AdamW, MasterAdamW):
+            raise TypeError(
+                "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
+                f"only, got {type(self.optimizer).__qualname__}"
+            )
         model = (
             self.model.module
             if isinstance(self.model, nn.parallel.DistributedDataParallel)
@@ -59,17 +67,14 @@ class TrainingState:
         if self.fsdp_rounding_rng is not None:
             yield "fsdp_rounding_rng", self.fsdp_rounding_rng
 
-    def _adamw_template(self, *, moments: bool) -> AdamW:
+    def _adam_template(self, *, moments: bool) -> Adam:
         # DCP calls state_dict() both to save and to allocate the destination of
-        # a load. It otherwise runs a dummy optimizer step on a fresh AdamW.
-        shadow = AdamW([dict(group) for group in self.optimizer.param_groups])
+        # a load. It otherwise runs a dummy step on a fresh optimizer.
+        shadow = type(self.optimizer)(
+            [dict(group) for group in self.optimizer.param_groups]
+        )
         sharded = bool(FullyShardedDataParallel.fsdp_modules(self.model))
         for group in shadow.param_groups:
-            dtype = (
-                torch.float64
-                if not group["fused"] and torch.get_default_dtype() == torch.float64
-                else torch.float32
-            )
             for param in group["params"]:
                 existing = self.optimizer.state.get(param)
                 if existing:
@@ -88,14 +93,14 @@ class TrainingState:
                     if type(param) is nn.Parameter and not sharded
                     else param.device
                 )
-                step_device = device if group["capturable"] or group["fused"] else "cpu"
-                # A negative step identifies a never-trained slot. All moment
-                # destinations must be distinct: DCP may fill them with live data.
-                entry["step"] = torch.full((), -1, dtype=dtype, device=step_device)
-                entry["exp_avg"] = torch.zeros_like(param, device=device)
-                entry["exp_avg_sq"] = torch.zeros_like(param, device=device)
-                if group["amsgrad"]:
-                    entry["max_exp_avg_sq"] = torch.zeros_like(param, device=device)
+                entry.update(
+                    adam_state(
+                        param,
+                        group,
+                        master=isinstance(shadow, MasterAdamW),
+                        staging=device,
+                    )
+                )
         return shadow
 
     def _expert_views(
@@ -138,7 +143,7 @@ class TrainingState:
                         stride=owner.stride(),
                     )
                 return local.reshape(()) if scalar else local
-            # Dormant AdamW slots stage on CPU even for a CUDA model. Building
+            # Dormant slots stage on CPU even for a CUDA model. Building
             # metadata around each tensor on its own device avoids copying them.
             device = value.device.type
             if isinstance(value, DTensor):
@@ -151,7 +156,7 @@ class TrainingState:
                     ),
                     stride=value.stride(),
                 )
-            # Each owner can have its own lazy AdamW counter. A scalar step
+            # Each owner can have its own lazy Adam counter. A scalar step
             # would otherwise be deduplicated by DCP as replicated state.
             local = value.reshape(1) if scalar else value
             return DTensor.from_local(local, mesh(device), [Shard(0)])
@@ -181,11 +186,7 @@ class TrainingState:
     def state_dict(self) -> dict:
         # Keep the same schema when DCP reshards between plain and FSDP models,
         # even before the first update or when a rank has unused parameters.
-        opt = (
-            self._adamw_template(moments=True)
-            if type(self.optimizer) is AdamW
-            else self.optimizer
-        )
+        opt = self._adam_template(moments=True)
         model_state, optimizer_state = get_state_dict(self.model, opt)
         model_state, optimizer_state = self._expert_views(
             model_state, optimizer_state, loading=False
@@ -203,30 +204,22 @@ class TrainingState:
         model_state, saved = self._expert_views(
             state_dict["model"], state_dict["optimizer"], loading=True
         )
-        if type(self.optimizer) is AdamW:
-            set_model_state_dict(self.model, model_state)
-            opt = self._adamw_template(moments=False)
-            # Drop dormant placeholders before AdamW moves restored moments to
-            # the parameter's device. Only active adapters need GPU memory.
-            active = {
-                key: entry
-                for key, entry in saved["state"].items()
-                if entry["step"].item() != -1
-            }
-            set_optimizer_state_dict(
-                self.model,
-                opt,
-                {**saved, "state": active},
-                options=StateDictOptions(strict=False),
-            )
-            self.optimizer.load_state_dict(opt.state_dict())
-        else:
-            set_state_dict(
-                self.model,
-                self.optimizer,
-                model_state_dict=model_state,
-                optim_state_dict=saved,
-            )
+        set_model_state_dict(self.model, model_state)
+        opt = self._adam_template(moments=False)
+        # Drop dormant placeholders before Adam moves restored moments to
+        # the parameter's device. Only active adapters need GPU memory.
+        active = {
+            key: entry
+            for key, entry in saved["state"].items()
+            if entry["step"].item() != -1
+        }
+        set_optimizer_state_dict(
+            self.model,
+            opt,
+            {**saved, "state": active},
+            options=StateDictOptions(strict=False),
+        )
+        self.optimizer.load_state_dict(opt.state_dict())
         self.step = state_dict["step"]
         for name, generator in self._rounding_generators():
             if name not in state_dict:

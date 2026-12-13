@@ -5,26 +5,45 @@ import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.models import build_model
+from loom.models.gpt_oss import GptOssLM
 
 
-def test_gpt_oss_20b_dimensions_without_allocating_weights() -> None:
+@pytest.mark.parametrize(
+    "name,layers,experts,parameters",
+    [
+        ("gpt-oss-20b", 24, 32, 20_914_757_184),
+        ("gpt-oss-120b", 36, 128, 116_829_156_672),
+    ],
+)
+def test_gpt_oss_dimensions_without_allocating_weights(
+    name: str,
+    layers: int,
+    experts: int,
+    parameters: int,
+) -> None:
     pytest.importorskip("transformers")
-    model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16)
-    assert sum(p.numel() for p in model.parameters()) == 20_914_757_184
+    model = build_model(name, device="meta", dtype=torch.bfloat16)
+    assert isinstance(model, GptOssLM)
+    assert sum(p.numel() for p in model.parameters()) == parameters
     assert all(
         p.dtype == torch.bfloat16 and p.device.type == "meta"
         for p in model.parameters()
     )
     config = model.backbone.config
-    assert (config.num_local_experts, config.num_experts_per_tok) == (32, 4)
-    assert config.layer_types == ["sliding_attention", "full_attention"] * 12
+    assert len(model.backbone.layers) == layers
+    assert (config.num_local_experts, config.num_experts_per_tok) == (experts, 4)
+    assert config.layer_types == ["sliding_attention", "full_attention"] * (layers // 2)
     assert config.sliding_window == 128
 
 
 def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
     pytest.importorskip("transformers")
     model = build_model(
-        "gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=64
+        "gpt-oss-20b",
+        device="meta",
+        dtype=torch.bfloat16,
+        lora_rank=64,
+        lora_scope="all",
     )
     assert model.lora_scope == "all"
     trainables = {name: p for name, p in model.named_parameters() if p.requires_grad}

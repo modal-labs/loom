@@ -17,9 +17,10 @@ from loom.layers.adapter_routing import (
     use_adapter_routing,
 )
 from loom.layers.expert_lora import ExpertLoRA
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
-from .packed import PackedExperts
+from .packed import PackedExperts, eager_activation
 
 if TYPE_CHECKING:
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
         down_proj: nn.Parameter
         down_proj_bias: nn.Parameter
         expert_lora: ExpertLoRA
+        save_preactivation: DType | None
 
 
 def attach_expert_lora(
@@ -66,7 +68,7 @@ def attach_expert_lora(
     # PackedExperts' native forward already handles the adapter. Transformers'
     # reference bank stores raw Parameters, so install our adapter-aware forward.
     if not isinstance(bank, PackedExperts) and "forward" not in vars(bank):
-        bank.forward = MethodType(eager_adapter_forward, bank)
+        bank.forward = MethodType(eager_forward, bank)
 
 
 def _expert_leaves(bank: nn.Module) -> Iterator[tuple[nn.Module, str]]:
@@ -86,18 +88,21 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
         yield getattr(module, name)
 
 
+def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
+    """CuTe routes inside the bank, after its FSDP all-gather."""
+    rows = hidden_states.reshape(-1, mlp.experts.hidden_size)
+    _, scores, indices = mlp.router(rows)
+    return mlp.experts(rows, indices, scores).reshape_as(hidden_states), scores
+
+
 def _distributed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
     """Route token copies to their owners and mix them in HF's global expert order."""
-    from loom.kernels.routed_rows import DispatchRows, PermuteRows
+    from loom.kernels.moe.routed_rows import DispatchRows, PermuteRows
     from loom.layers.moe import _Exchange, _invert, _plan
 
     bank, group = mlp.experts, mlp.experts.expert_group
     rows = hidden_states.reshape(-1, bank.hidden_size)
     _, scores, indices = mlp.router(rows)
-    if getattr(bank.forward, "__func__", None) is cute_forward:
-        # CuTe dispatches inside the bank. Select at call time because training
-        # can change the bank backend after the expert mesh is installed.
-        return bank(rows, indices, scores).reshape_as(hidden_states), scores
     indices, choices = indices.sort(dim=1)
     if torch.is_grad_enabled() and not rows.requires_grad:
         # All owners enter the return and dispatch adjoints, even if one
@@ -196,7 +201,45 @@ def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
         if isinstance(bank, PackedExperts):
             bank.clear_native_operands()
         bank.expert_group = group
-        layer.mlp.forward = MethodType(_distributed_mlp, layer.mlp)
+    _configure_routing(backbone)
+
+
+def prepare_expert_plan(
+    backbone: Backbone,
+    group: dist.ProcessGroup | None,
+    *,
+    peer: MoEWorkspace | None = None,
+) -> MoEPlan:
+    """All decoder layers share one workspace and the checkpoint's gating rules."""
+    bank = backbone.layers[0].mlp.experts
+    plan = build_moe_plan(
+        bank.down_proj_bias.device,
+        group=group,
+        backend="cute",
+        activation="clipped_swiglu",
+        ordered_bf16_sum=True,
+        save_preactivation=getattr(bank, "save_preactivation", None),
+        schedule="packed" if group is not None and peer is None else "serial",
+        peer=peer,
+    )
+    for layer in backbone.layers:
+        layer.mlp.experts.moe_plan = plan
+    return plan
+
+
+def _configure_routing(backbone: Backbone) -> None:
+    """Resolve dispatch when either the expert backend or the EP mesh changes."""
+    bank = backbone.layers[0].mlp.experts
+    group = getattr(bank, "expert_group", None)
+    cute = getattr(bank.forward, "__func__", None) is cute_forward
+    if cute:
+        prepare_expert_plan(backbone, group)
+    for layer in backbone.layers:
+        if not cute:
+            layer.mlp.experts.__dict__.pop("moe_plan", None)
+        if group is not None:
+            dispatch = _routed_mlp if cute else _distributed_mlp
+            layer.mlp.forward = MethodType(dispatch, layer.mlp)
 
 
 def _dense_forward(
@@ -220,22 +263,13 @@ def _dense_forward(
     x = states.index_select(0, token_ids)
     gate_up = matmul(x, self.gate_up_proj, offs=offsets)
     gate_up = gate_up + self.gate_up_proj_bias.index_select(0, expert_ids)
-    gate, up = gate_up[:, ::2], gate_up[:, 1::2]
-    adapter = getattr(self, "expert_lora", None)
-    if adapter is not None:
-        adapter, groups = adapter.route_rows(token_ids, offsets)
-        gate_delta, up_delta = adapter.gate_up(
-            states, token_ids, offsets, groups, source_lora
-        )
-        gate, up = gate + gate_delta, up + up_delta
-    gate = gate.clamp(max=self.limit)
-    up = up.clamp(min=-self.limit, max=self.limit)
-    glu = gate * torch.sigmoid(gate * self.alpha)
-    activated = (up + 1) * glu
+    activated, down_delta = eager_activation(
+        self, gate_up, states, token_ids, offsets, source_lora
+    )
     y = matmul(activated, self.down_proj, offs=offsets)
     y = y + self.down_proj_bias.index_select(0, expert_ids)
-    if adapter is not None:
-        y = y + adapter.down(activated, offsets, groups)
+    if down_delta is not None:
+        y = y + down_delta
     scores = routing_weights.gather(1, choices).flatten()
     y = (y * scores[permutation, None]).to(states.dtype)
     by_token = (
@@ -261,14 +295,14 @@ def grouped_forward(
     )
 
 
-def eager_adapter_forward(
+def eager_forward(
     self: DenseExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
     source_lora: Tensor | None = None,
 ) -> Tensor:
-    from loom.kernels.grouped_linear import split_mm
+    from loom.kernels.moe.grouped_linear import split_mm
 
     return _dense_forward(
         self, hidden_states, router_indices, routing_weights, split_mm, source_lora
@@ -281,12 +315,10 @@ def cute_forward(
     router_indices: Tensor,
     routing_weights: Tensor,
 ) -> Tensor:
-    from loom.layers.moe import moe_fn
-
-    group = getattr(self, "expert_group", None)
+    plan: MoEPlan = getattr(self, "moe_plan")
     adapter = getattr(self, "expert_lora", None)
     factors, slots = (
-        adapter.routed_factors(router_indices, group)
+        adapter.routed_factors(router_indices, plan.group)
         if adapter is not None
         else (None, None)
     )
@@ -299,24 +331,14 @@ def cute_forward(
         if isinstance(self, PackedExperts)
         else (self.gate_up_proj.mT, self.down_proj.mT)
     )
-    plan = getattr(self, "peer_plan", None)
     with torch.autocast(hidden_states.device.type, enabled=False):
-        out = moe_fn(
+        out = run_moe(
+            plan,
             hidden_states.reshape(-1, self.hidden_size),
             router_indices,
             active_scores,
             gate_up,
             down,
-            group=group,
-            schedule="packed"
-            if group is not None and factors is not None and plan is None
-            else "serial",
-            ordered_bf16_sum=True,
-            backend="peer" if plan is not None else "cute",
-            peer_plan=plan.for_tokens(router_indices.size(0))
-            if hasattr(plan, "for_tokens")
-            else plan,
-            activation="clipped_swiglu",
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
             lora=factors,
@@ -329,6 +351,9 @@ def configure_experts(
     backbone: Backbone, backend: str, *, compute: DType = DType.BF16
 ) -> None:
     banks = [layer.mlp.experts for layer in backbone.layers]
+    plan: MoEPlan | None = getattr(banks[0], "moe_plan", None)
+    if plan is not None and plan.uses_peer:
+        raise ValueError("close the peer workspace before changing expert kernels")
     # Validate every layer before replacing any kernel on a live model.
     forward = None
     label = "triton_decode_bf16_grouped_mm"
@@ -364,7 +389,7 @@ def configure_experts(
             raise ValueError(
                 "fused GPT-OSS experts require resident packed MXFP4 weights"
             )
-        from loom.kernels.mxfp4_moe import fused_forward, tile_fused_forward
+        from loom.kernels.moe.mxfp4_mlp import fused_forward, tile_fused_forward
 
         if backend == "fused":
             forward, label = fused_forward, "mxfp4_transient_bf16_grouped_mm_fused"
@@ -415,7 +440,11 @@ def configure_experts(
             bank.projection_backend = label
         if forward is not None:
             bank.forward = MethodType(forward, bank)
-        elif not isinstance(bank, PackedExperts) and hasattr(bank, "expert_lora"):
-            bank.forward = MethodType(eager_adapter_forward, bank)
+        elif not isinstance(bank, PackedExperts) and (
+            hasattr(bank, "expert_lora")
+            or getattr(bank, "save_preactivation", None) is not None
+        ):
+            bank.forward = MethodType(eager_forward, bank)
         else:
             bank.__dict__.pop("forward", None)
+    _configure_routing(backbone)

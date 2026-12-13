@@ -198,8 +198,11 @@ class Parallelism:
         *,
         backend: str = "torch",
         tokens_per_rank: int | None = None,
+        expert_parallel: ExpertParallel | None = None,
     ) -> str | None:
         """Shard a supported model before constructing its optimizer, on all ranks."""
+        if expert_parallel is not None and expert_parallel.group.size() != self.ep:
+            raise ValueError("expert group does not match the requested EP size")
         if self.ep == 1:
             if backend != "torch":
                 raise ValueError("an expert-parallel backend requires ep > 1")
@@ -210,7 +213,7 @@ class Parallelism:
         if configure is None:
             raise ValueError("this model does not implement expert parallelism")
         configure(
-            self.create_expert_groups(),
+            expert_parallel or self.create_expert_groups(),
             backend=backend,
             tokens_per_rank=tokens_per_rank,
         )

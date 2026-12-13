@@ -10,16 +10,65 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.kernels._testing import reference_attention
 from loom.layers import LoRALinear
+from loom.models.gpt_oss import GptOssLM
 from loom.models.gpt_oss.packed_test import make_packed
-from loom.parallelism import Parallelism, expert_shards
+from loom.parallelism import ExpertParallel, Parallelism, expert_shards
+from loom.parameter_policy import configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
 from loom.training_state import TrainingState
+
+
+class _CustomModel(torch.nn.Module):
+    """EP ownership is declared independently of module names or bank hooks."""
+
+    def __init__(self, ep: ExpertParallel) -> None:
+        super().__init__()
+        self.expert_parallel = ep
+        self.bank = torch.nn.Linear(2, 4, bias=False)
+        self.dense = torch.nn.Linear(4, 4, bias=False)
+        torch.nn.init.constant_(self.bank.weight, ep.group.rank() + 1)
+        torch.nn.init.eye_(self.dense.weight)
+
+    def expert_sharded_parameters(self) -> tuple[torch.nn.Parameter, ...]:
+        return tuple(self.bank.parameters())
+
+    def forward(self, rows: torch.Tensor) -> torch.Tensor:
+        return self.dense(self.bank(rows))
+
+
+def _custom_owner(rank: int, root: Path) -> None:
+    layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
+    dist.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        ep = layout.create_expert_groups()
+        assert ep is not None
+        model = _CustomModel(ep)
+        owner = model.bank.weight
+        policies = configure_parameter_numerics(model, parallelism=layout)
+        assert policies["bank.weight"].forward_all_gather is None
+        layout.configure_fsdp(model)
+        assert model.bank.weight is owner
+        assert isinstance(model.dense.weight, DTensor)
+        out = model(torch.ones(1, 2))
+        torch.testing.assert_close(out, torch.full_like(out, 2 * (rank + 1)))
+        out.sum().backward()
+        torch.testing.assert_close(owner.grad, torch.ones_like(owner))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_fsdp_does_not_combine_unrelated_expert_owners(tmp_path: Path) -> None:
+    run_cpu_workers(_custom_owner, tmp_path)
 
 
 def _batches(replica: int) -> list[Microbatch]:
@@ -70,7 +119,7 @@ def _check_expert_resume(
 def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
     """Restore packed components from E-FSDP into the corresponding EP owner."""
 
-    def model() -> torch.nn.Module:
+    def model() -> GptOssLM:
         # The training case above already round-trips expert AdamW moments.
         # Keep just Q/V adapters here to exercise the frozen packed weights.
         net = build_test_gpt_oss(lora_rank=4, lora_scope="qv")
@@ -78,11 +127,14 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
             layer.mlp.experts = make_packed(net.backbone.config)
         return net
 
-    def state(net: torch.nn.Module, layout: Parallelism) -> TrainingState:
+    def state(net: GptOssLM, layout: Parallelism) -> TrainingState:
         layout.configure_experts(net)
-        return TrainingState(
+        job = TrainingState(
             *training_optimizer(net, torch.device("cpu"), 0.001, parallelism=layout)
         )
+        for bank in net.expert_banks():
+            assert bank._sharded == (layout.efsdp > 1)
+        return job
 
     torch.manual_seed(17)
     source = model()
@@ -131,6 +183,11 @@ def _compare(rank: int, root: Path) -> None:
         reference.configure_context_parallel()
         model.configure_context_parallel()
         mesh.configure_experts(model)
+        assert model.expert_parallel is not None
+        undeclared = _CustomModel(model.expert_parallel)
+        with pytest.raises(ValueError, match="expert_banks"):
+            mesh.configure_fsdp(undeclared)
+        assert not any(isinstance(m, FSDPModule) for m in undeclared.modules())
         runner, optimizer = training_optimizer(
             model, torch.device("cpu"), 0.001, parallelism=mesh
         )

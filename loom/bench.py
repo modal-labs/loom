@@ -8,24 +8,30 @@ import math
 import os
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from itertools import groupby
 from pathlib import Path
 from statistics import mean
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
+from .cli import (
+    DEFAULT_LORA_RANK,
+    add_checkpoint_arguments,
+    add_microbatch_tokens_argument,
+    add_parallelism_arguments,
+    default_microbatch_tokens,
+    parallelism_from_args,
+)
 from .engine import (
     Microbatch,
-    StepResult,
     balances_causal_shards,
     context_shard_widths,
     context_token_counts,
     prepare_microbatch,
-    train_step,
 )
 from .flops import estimate_model_flops
 from .hardware import resolve_peak
@@ -33,11 +39,11 @@ from .kernels.cp_layout import aligned_document_lengths
 from .models import (
     GPT_OSS_PRESETS,
     MODEL_NAMES,
-    BenchmarkLM,
+    CausalLM,
     build_model,
     resolve_lora_scope,
 )
-from .numerics import DType, UnrepresentedDType
+from .numerics import DType
 from .parallelism import default_ep_backend, expert_shards
 from .token_file import (
     RaggedRows,
@@ -50,18 +56,11 @@ from .token_file import (
 )
 from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
-    DEFAULT_LORA_RANK,
-    add_checkpoint_arguments,
-    add_microbatch_tokens_argument,
-    add_parallelism_arguments,
-    default_microbatch_tokens,
-    parallelism_from_args,
+    ActivationCheckpointing,
+    TrainingConfig,
+    prepare_training,
     training_device,
-    training_optimizer,
 )
-
-if TYPE_CHECKING:
-    from .models.gpt_oss import GptOssLM
 
 DEFAULT_MICROBATCHES = 4
 
@@ -77,7 +76,7 @@ def parse_args() -> argparse.Namespace:
         "--weights",
         choices=["random", "pretrained"],
         default="random",
-        help="load released weights for gpt-oss-20b, or initialize locally",
+        help="load released weights for GPT-OSS, or initialize locally",
     )
     parser.add_argument(
         "--expert-compute",
@@ -148,7 +147,7 @@ def parse_args() -> argparse.Namespace:
         choices=["eager", "grouped", "cute", "fused", "fused-tiles"],
         help="GPT-OSS expert matrix multiplication backend",
     )
-    add_checkpoint_arguments(parser)
+    add_checkpoint_arguments(parser, default=None)
     parser.add_argument(
         "--pad-to-longest",
         action="store_true",
@@ -180,7 +179,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lora-scope",
         choices=["all", "qv", "tinker"],
-        help="tinker adapts attention, MLP and output head (CP or EP default); GPT-OSS also supports all (attention and experts) or qv",
+        help="tinker adapts attention, MLP and output head (default); GPT-OSS also supports all (attention and experts) or qv",
     )
     parser.add_argument(
         "--head-chunk-size",
@@ -222,12 +221,8 @@ def parse_args() -> argparse.Namespace:
             and args.dtype in {"bf16", "auto"}
             else "torch"
         )
-    if args.moe_save_preactivation and (
-        args.ep_backend == "torch"
-        or args.model not in GPT_OSS_PRESETS
-        or args.expert_compute not in ("mxfp4", "nvfp4")
-    ):
-        parser.error("--moe-save-preactivation requires GPT-OSS with FP4 peer EP")
+    if args.model in GPT_OSS_PRESETS and args.activation_checkpointing is None:
+        args.activation_checkpointing = ActivationCheckpointing.MOE_MXFP8
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")
@@ -254,7 +249,7 @@ def parse_args() -> argparse.Namespace:
         )
     if args.expert_compute != "bf16":
         if (
-            args.model != "gpt-oss-20b"
+            args.model not in GPT_OSS_PRESETS
             or args.weights != "pretrained"
             or args.expert_weights not in (None, "mxfp4")
             or args.experts not in (None, "cute")
@@ -265,13 +260,13 @@ def parse_args() -> argparse.Namespace:
             )
         args.experts, args.expert_weights = "cute", "mxfp4"
     if args.expert_weights is not None and (
-        args.model != "gpt-oss-20b" or args.weights != "pretrained"
+        args.model not in GPT_OSS_PRESETS or args.weights != "pretrained"
     ):
         parser.error(
-            "--expert-weights selects the resident format of pretrained gpt-oss-20b"
+            "--expert-weights selects the resident format of pretrained GPT-OSS"
         )
     if (
-        args.model == "gpt-oss-20b"
+        args.model in GPT_OSS_PRESETS
         and args.weights == "pretrained"
         and args.expert_weights is None
     ):
@@ -295,7 +290,7 @@ def parse_args() -> argparse.Namespace:
             args.attention = "fa4"
     if (
         (args.attention != "eager" and args.cp == 1)
-        or args.checkpoint_layers
+        or args.activation_checkpointing is not None
         or args.experts != "eager"
     ) and args.model not in GPT_OSS_PRESETS:
         parser.error(
@@ -341,7 +336,7 @@ def parse_args() -> argparse.Namespace:
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
     try:
         args.lora_scope = resolve_lora_scope(
-            args.model, args.lora_rank, args.lora_scope, parallelism=args.parallelism
+            args.model, args.lora_rank, args.lora_scope
         )
     except ValueError as error:
         parser.error(str(error))
@@ -349,7 +344,7 @@ def parse_args() -> argparse.Namespace:
         parser.error("--fuse-dense requires a GPT-OSS LoRA preset")
     if args.head_chunk_size is None:
         args.head_chunk_size = (
-            BenchmarkLM.cp_head_chunk_size
+            CausalLM.cp_head_chunk_size
             if args.cp > 1 and args.model in MODEL_NAMES
             else 0
         )
@@ -358,6 +353,17 @@ def parse_args() -> argparse.Namespace:
     ):
         parser.error(
             f"--head-backend {args.head_backend} requires a preset and positive --head-chunk-size"
+        )
+    adapts_head = (
+        any(slot["train_unembed"] for slot in args.lora_adapters)
+        if args.lora_adapters is not None
+        else args.lora_scope == "tinker"
+    )
+    if args.head_backend == "combined" and not adapts_head:
+        parser.error("--head-backend combined requires LoRA on the output head")
+    if args.head_backend == "fused" and adapts_head:
+        parser.error(
+            "--head-backend fused requires a frozen head, select --lora-scope all or qv"
         )
     if args.head_backend == "fused" and (
         args.model not in GPT_OSS_PRESETS
@@ -515,67 +521,24 @@ def summarize_mfu(
     return result
 
 
-def gpt_oss_expert_precision(
-    model: GptOssLM, backend: str, pretrained: bool
-) -> dict[str, Any]:
-    banks = [layer.mlp.experts for layer in model.backbone.layers]
-    projection_tensors = [
-        w for bank in banks for w in (bank.gate_up_proj, bank.down_proj)
-    ]
-    logical_elements = sum(w.numel() for w in projection_tensors)
-    if hasattr(banks[0], "precision_metadata"):
-        metadata = dict(banks[0].precision_metadata)
-        metadata["weight_decode"] = (
-            "native_blockscaled_mma"
-            if banks[0].forward_dtype != "bf16"
-            else "inside_gemm_tile"
-            if backend == "fused-tiles"
-            else "temporary_bf16_projection"
-        )
-        resident_bytes = sum(bank.resident_projection_bytes for bank in banks)
-    else:
-        resident_bytes = sum(
-            w.to_local().nbytes if isinstance(w, DTensor) else w.nbytes
-            for w in projection_tensors
-        )
-        dtype = str(projection_tensors[0].dtype).removeprefix("torch.")
-        metadata = {
-            "resident_format": dtype,
-            "forward_arithmetic": dtype,
-            "input_gradient_arithmetic": dtype,
-            "projection_backend": backend,
-        }
-    ep = getattr(model, "expert_parallel", None)
-    degree = dist.get_world_size(ep.group) if ep is not None else 1
-    sharded = expert_shards(model) if ep is not None else set()
-    logical_elements *= degree
-    metadata.update(
-        experts_per_rank=banks[0].down_proj_bias.shape[0],
-        router_weight_dtype=str(model.backbone.layers[0].mlp.router.weight.dtype),
-        # The pinned GPT-OSS router passes its projection dtype to top-k softmax.
-        router_score_dtype=str(model.backbone.layers[0].mlp.router.weight.dtype),
-        checkpoint_format="mxfp4_e2m1_e8m0" if pretrained else None,
-        logical_projection_elements=logical_elements,
-        resident_projection_bytes=resident_bytes,
-        expert_projection_weight_gradients=banks[0].gate_up_proj.requires_grad,
-        expert_adapter_parameters=sum(
-            p.numel() * (degree if p in sharded else 1)
-            for bank in banks
-            if hasattr(bank, "expert_lora")
-            for p in bank.expert_lora.parameters()
-        ),
-    )
-    return metadata
-
-
 def benchmark(
     args: argparse.Namespace, device: torch.device, rank: int, world_size: int
+) -> None:
+    with ExitStack() as stack:
+        _benchmark(args, device, rank, world_size, stack)
+
+
+def _benchmark(
+    args: argparse.Namespace,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    stack: ExitStack,
 ) -> None:
     args.parallelism.validate_runtime(world_size)
     cp = args.parallelism.cp
     dp = args.parallelism.dp
     dp_rank, cp_rank = divmod(rank, cp)
-    context_group = args.parallelism.create_context_group()
     rows = None
     widths = None
     packed_widths = None
@@ -602,7 +565,7 @@ def benchmark(
                     context,
                     None,
                     cp,
-                    preactivation=args.moe_save_preactivation,
+                    activation_checkpointing=args.activation_checkpointing,
                 )
         else:
             if args.pack_tokens:
@@ -655,72 +618,39 @@ def benchmark(
         expert_weights=args.expert_weights,
         parallelism=args.parallelism,
     )
-    if args.head_backend == "fused":
-        if (
-            not isinstance(model.lm_head, torch.nn.Linear)
-            or model.lm_head.weight.requires_grad
-        ):
-            raise ValueError(
-                "--head-backend fused requires a frozen linear output head"
-            )
-    if args.head_backend in {"fused", "quack", "combined"}:
-        setattr(model.lm_head, "loom_head_backend", args.head_backend)
-    if args.model in GPT_OSS_PRESETS and (
-        args.attention != "eager"
-        or args.checkpoint_layers
-        or args.experts != "eager"
-        or args.fuse_dense
-    ):
-        from .models.gpt_oss import configure_gpt_oss_training
-
-        configure_gpt_oss_training(
-            model,
-            attention=args.attention,
-            checkpoint_layers=args.checkpoint_layers,
-            experts=args.experts,
-            expert_compute=DType(args.expert_compute),
-            expert_grad_rounding=args.expert_grad_rounding,
-            fuse_dense=args.fuse_dense,
-        )
-    if cp > 1:
-        configure_cp = getattr(model, "configure_context_parallel", None)
-        if configure_cp is not None:
-            configure_cp(backend=args.attention)
-        elif args.attention != "auto":
-            raise ValueError(
-                "custom model must implement configure_context_parallel() to select a CP attention backend"
-            )
-    tokens_per_rank = None
-    if args.ep_backend != "torch":
-        capacity = args.pack_tokens or (
-            context * args.microbatch_size
-            if isinstance(rows, RaggedRows)
-            else max(map(sum, layout))
-        )
-        tokens_per_rank = (capacity + cp - 1) // cp
-    ep_backend = args.parallelism.configure_experts(
-        model, backend=args.ep_backend, tokens_per_rank=tokens_per_rank
+    capacity = args.pack_tokens or (
+        context * args.microbatch_size
+        if isinstance(rows, RaggedRows)
+        else max(map(sum, layout))
     )
-    if args.moe_save_preactivation:
-        configure_recompute = getattr(model, "configure_moe_recompute")
-        configure_recompute(DType(args.moe_save_preactivation))
-    from .parameter_policy import configure_fsdp_transport
-
-    try:
-        policies = configure_fsdp_transport(
-            model,
-            args.parallelism,
-            all_gather=args.fsdp_all_gather,
-            reduce_scatter=args.fsdp_reduce_scatter,
+    config = TrainingConfig(
+        parallelism=args.parallelism,
+        microbatch_tokens=capacity,
+        attention=args.attention,
+        experts=args.experts,
+        expert_compute=DType(args.expert_compute),
+        expert_grad_rounding=args.expert_grad_rounding,
+        activation_checkpointing=args.activation_checkpointing,
+        fuse_dense=args.fuse_dense,
+        ep_backend=args.ep_backend,
+        fsdp_all_gather=args.fsdp_all_gather,
+        fsdp_reduce_scatter=args.fsdp_reduce_scatter,
+        head_backend=args.head_backend,
+        head_chunk_size=args.head_chunk_size,
+    )
+    training = stack.enter_context(
+        prepare_training(
+            model, config, lr=args.lr, broadcast_buffers=args.expert_weights != "mxfp4"
         )
-        numerics = {name: policy.to_dict() for name, policy in policies.items()}
-        numerics_unavailable = None
-    except UnrepresentedDType as error:
-        if args.parallelism.fsdp > 1 or ":" not in args.model:
-            raise
-        # A custom provider can train with its own unmodeled formats.
-        numerics = None
-        numerics_unavailable = str(error)
+    )
+    runner, optimizer = training.model, training.optimizer
+    ep_backend, context_group = training.ep_backend, training.context_group
+    numerics = (
+        {name: policy.to_dict() for name, policy in training.policies.items()}
+        if training.policies is not None
+        else None
+    )
+    numerics_unavailable = training.numerics_unavailable
     sharded = expert_shards(model) if ep_backend else set()
     parameter_count = 0
     trainable_by_dtype = Counter()
@@ -843,30 +773,13 @@ def benchmark(
             layout = [tuple(real_lengths[i] for i in pack) or (0,) for pack in packs]
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
-    runner, optimizer = training_optimizer(
-        model,
-        device,
-        args.lr,
-        parallelism=args.parallelism,
-        broadcast_buffers=args.expert_weights != "mxfp4",
-    )
-
-    def run_step() -> StepResult:
-        return train_step(
-            runner,
-            optimizer,
-            batches,
-            head_chunk_size=args.head_chunk_size,
-            context_group=context_group,
-        )
-
     for _ in range(args.warmup):
-        run_step()
+        training.step(batches)
     if world_size > 1:
         dist.barrier()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    results = [asdict(run_step()) for _ in range(args.steps)]
+    results = [asdict(training.step(batches)) for _ in range(args.steps)]
     counts = [
         context_token_counts(batch, lengths, cp, cp_rank, balance_causal=balance_causal)
         for batch, lengths in zip(batches, layout, strict=True)
@@ -981,9 +894,6 @@ def benchmark(
             "activities": activities.split(","),
             "with_stack": args.trace_stacks,
         }
-    close_experts = getattr(model, "close_expert_parallel", None)
-    if ep_backend and close_experts is not None:
-        close_experts()
     ranks = [local] * world_size
     if world_size > 1:
         dist.all_gather_object(ranks, local)
@@ -991,14 +901,7 @@ def benchmark(
         return
     real_tokens = sum(r["real_input_tokens_per_step"] for r in ranks)
     steps, averages = summarize(ranks, real_tokens, world_size)
-    expert_precision = None
-    if args.model in GPT_OSS_PRESETS:
-        from .models.gpt_oss import GptOssLM
-
-        assert isinstance(model, GptOssLM)
-        expert_precision = gpt_oss_expert_precision(
-            model, args.experts, args.weights == "pretrained"
-        )
+    precision = getattr(model, "expert_precision", None)
     report = {
         "model": args.model,
         "data": data,
@@ -1030,10 +933,13 @@ def benchmark(
         "expert_grad_rounding": args.expert_grad_rounding
         if args.expert_compute != "bf16"
         else None,
-        "expert_precision": expert_precision,
+        "expert_precision": (
+            precision(args.experts, pretrained=args.weights == "pretrained")
+            if precision is not None
+            else None
+        ),
         "ep_backend": ep_backend,
-        "moe_save_preactivation": args.moe_save_preactivation,
-        "checkpoint_layers": args.checkpoint_layers,
+        "activation_checkpointing": args.activation_checkpointing,
         "fuse_dense": args.fuse_dense,
         "optimizer": "AdamW",
         "fused_optimizer": device.type == "cuda",
@@ -1078,10 +984,11 @@ def benchmark(
             report["max_sequences_per_microbatch"] = max(
                 r["max_documents_per_pack"] for r in ranks
             )
-    if args.weights == "pretrained" and args.model == "gpt-oss-20b":
-        from .models.gpt_oss.checkpoint import CHECKPOINT_ID, CHECKPOINT_REVISION
+    if args.weights == "pretrained" and args.model in GPT_OSS_PRESETS:
+        from .models.gpt_oss.checkpoint import PRESETS
 
-        report.update(checkpoint=CHECKPOINT_ID, revision=CHECKPOINT_REVISION)
+        preset = PRESETS[args.model]
+        report.update(checkpoint=preset.checkpoint, revision=preset.revision)
     if args.head_backend == "fused":
         report["head_gradient_schedule"] = (
             "Each chunk computes its per-target hidden-state adjoint during forward. Backward scales it by the upstream loss gradient."

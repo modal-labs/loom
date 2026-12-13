@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,34 +10,50 @@ from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.models import build_model
 
 
-def test_pretrained_python_api_preserves_bf16_default_and_forwards_packed_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> None:
     transformers = pytest.importorskip("transformers")
     from loom.models.gpt_oss import checkpoint
+    from loom.models.transformers import random_causal_lm
 
-    formats = []
+    base = random_causal_lm(small_gpt_oss_config(), "meta", torch.bfloat16)
+    with patch.object(
+        transformers.AutoModelForCausalLM, "from_pretrained", return_value=base
+    ) as load:
+        model = build_model("gpt-oss-20b", device="meta", weights="pretrained")
+    assert (
+        load.call_args.args
+        == (model.base_model_name_or_path,)
+        == ("openai/gpt-oss-20b",)
+    )
+    assert (
+        load.call_args.kwargs["revision"]
+        == model.base_model_revision
+        == "6cee5e81ee83917806bbde320786a8fb61efebee"
+    )
+    assert load.call_args.kwargs["quantization_config"].dequantize
 
-    def load_small_model(
-        device: torch.device | str, dtype: torch.dtype, *, expert_weights: str
-    ) -> torch.nn.Module:
-        formats.append(expert_weights)
-        with torch.device(device):
-            return transformers.AutoModelForCausalLM.from_config(
-                small_gpt_oss_config(), dtype=dtype
-            )
-
-    monkeypatch.setattr(checkpoint, "load_pretrained", load_small_model)
-    for expert_weights in (None, "mxfp4"):
-        build_model(
-            "gpt-oss-20b",
+    with (
+        patch("huggingface_hub.snapshot_download", return_value="snapshot") as fetch,
+        patch.object(checkpoint, "load_packed_snapshot", return_value=base) as packed,
+    ):
+        model = build_model(
+            "gpt-oss-120b",
             device="meta",
-            dtype=torch.bfloat16,
             lora_rank=2,
             weights="pretrained",
-            expert_weights=expert_weights,
+            expert_weights="mxfp4",
         )
-    assert formats == ["bf16", "mxfp4"]
+    assert (
+        fetch.call_args.args
+        == (model.base_model_name_or_path,)
+        == ("openai/gpt-oss-120b",)
+    )
+    assert (
+        fetch.call_args.kwargs["revision"]
+        == model.base_model_revision
+        == "b5c939de8f754692c1647ca79fbf85e8c1e70f8a"
+    )
+    packed.assert_called_once_with("snapshot", torch.device("meta"), expert_range=None)
 
 
 def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
