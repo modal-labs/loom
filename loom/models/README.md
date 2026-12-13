@@ -6,6 +6,7 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | --- | --- | ---: |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b` (default), `gpt-oss-120b` | 131,072 |
 | [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 
 ## Qwen3
@@ -20,6 +21,17 @@ LOOM_GPU=B300 uv run modal run -m modal_train::main \
 The FP8 presets require pretrained weights, BF16 activations and LoRA. Loom stores E4M3 weights with one scale per 128×128 block. FSDP shards must align to 128 rows.
 
 Blackwell decodes each projection to BF16 for forward and backward. Hopper uses PyTorch `scaled_mm` for FP8 forward and BF16 for input gradients.
+
+## Hybrid Qwen
+
+These presets train LoRA adapters on the frozen BF16 text decoder. Vision and multi-token prediction weights are skipped. Use `--weights pretrained` with the benchmark. The SFT example loads the pinned checkpoint automatically.
+
+CP splits the microbatch into contiguous ranges and keeps each document's convolution and recurrent state separate. Gated DeltaNet exchanges recurrent state and a short convolution history across ranks. Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
+
+```bash
+LOOM_GPU=B300 uv run modal run -m modal_train::main \
+    --model qwen3.5-4b --context-length 8192 --microbatch-tokens 32768 --steps 2
+```
 
 ## Inkling 2
 

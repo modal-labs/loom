@@ -25,30 +25,44 @@ def _rms_rope(
     DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
     HALF: tl.constexpr,
+    ROTARY: tl.constexpr,
+    ZERO_CENTERED: tl.constexpr,
 ) -> None:
     # One token and a tile of heads share the same rotation table.
     pid = tl.program_id(0)
     token = pid // tl.cdiv(HEADS, BLOCK_H)
     heads = (pid % tl.cdiv(HEADS, BLOCK_H)) * BLOCK_H + tl.arange(0, BLOCK_H)
     cols = tl.arange(0, HALF)
-    left = (token.to(tl.int64) * HEADS + heads[:, None]) * DIM + cols[None, :]
-    right = left + DIM // 2
+    # For partial RoPE, pair the two halves of the rotary prefix, then
+    # pair consecutive blocks of the unrotated suffix for the RMS reduction.
+    half_rot: tl.constexpr = ROTARY // 2
+    first = (cols // half_rot) * ROTARY + cols % half_rot
+    second = first + half_rot
+    left = (token.to(tl.int64) * HEADS + heads[:, None]) * DIM + first[None, :]
+    right = left + half_rot
     valid = (heads[:, None] < HEADS) & (cols[None, :] < DIM // 2)
     a = tl.load(x + left, valid, 0).to(tl.float32)
     b = tl.load(x + right, valid, 0).to(tl.float32)
-    w0 = tl.load(gain + cols, cols < DIM // 2, 0).to(tl.float32)
-    w1 = tl.load(gain + DIM // 2 + cols, cols < DIM // 2, 0).to(tl.float32)
+    w0 = tl.load(gain + first, cols < DIM // 2, 0).to(tl.float32)
+    w1 = tl.load(gain + second, cols < DIM // 2, 0).to(tl.float32)
+    if ZERO_CENTERED:
+        w0 += 1.0
+        w1 += 1.0
     inv = tl.rsqrt(tl.sum(a * a + b * b, 1) / DIM + eps)[:, None]
     if cos is not None:
-        table = (token % table_rows) * DIM + cols
-        c0 = tl.load(cos + table, cols < DIM // 2, 0).to(tl.float32)
-        s0 = tl.load(sin + table, cols < DIM // 2, 0).to(tl.float32)
-        c1 = tl.load(cos + table + DIM // 2, cols < DIM // 2, 0).to(tl.float32)
-        s1 = tl.load(sin + table + DIM // 2, cols < DIM // 2, 0).to(tl.float32)
+        table = (token % table_rows) * ROTARY + cols
+        c0 = tl.load(cos + table, cols < half_rot, 1).to(tl.float32)
+        s0 = tl.load(sin + table, cols < half_rot, 0).to(tl.float32)
+        c1 = tl.load(cos + table + half_rot, cols < half_rot, 1).to(tl.float32)
+        s1 = tl.load(sin + table + half_rot, cols < half_rot, 0).to(tl.float32)
     if dy is None:
-        # Match BF16 rounding at the normalization, gain and RoPE products.
-        u = (a * inv).to(tl.bfloat16).to(tl.float32) * w0
-        v = (b * inv).to(tl.bfloat16).to(tl.float32) * w1
+        if ZERO_CENTERED:
+            u = (a * inv) * w0
+            v = (b * inv) * w1
+        else:
+            # Standard RMSNorm rounds before the gain, zero-centered after.
+            u = (a * inv).to(tl.bfloat16).to(tl.float32) * w0
+            v = (b * inv).to(tl.bfloat16).to(tl.float32) * w1
         if cos is not None:
             u = u.to(tl.bfloat16).to(tl.float32)
             v = v.to(tl.bfloat16).to(tl.float32)
@@ -64,8 +78,11 @@ def _rms_rope(
                 ((u * c0).to(tl.bfloat16) + (v * s1).to(tl.bfloat16)).to(tl.float32),
                 ((v * c1).to(tl.bfloat16) - (u * s0).to(tl.bfloat16)).to(tl.float32),
             )
-        u = (u * w0).to(tl.bfloat16).to(tl.float32)
-        v = (v * w1).to(tl.bfloat16).to(tl.float32)
+        if ZERO_CENTERED:
+            u, v = u * w0, v * w1
+        else:
+            u = (u * w0).to(tl.bfloat16).to(tl.float32)
+            v = (v * w1).to(tl.bfloat16).to(tl.float32)
         dot = tl.sum(u * a + v * b, 1)[:, None] / DIM
         coeff = dot * inv * inv
         u, v = (u - a * coeff) * inv, (v - b * coeff) * inv
@@ -79,6 +96,7 @@ def _run(
     eps: float,
     cos: Tensor | None,
     sin: Tensor | None,
+    zero_centered: bool,
     dy: Tensor | None = None,
 ) -> Tensor:
     dim = x.size(-1)
@@ -94,11 +112,13 @@ def _run(
         dy,
         out,
         eps,
-        cos.numel() // dim if cos is not None else 1,
+        cos.numel() // cos.size(-1) if cos is not None else 1,
         heads,
         dim,
         block_h,
         next_power_of_2(dim // 2),
+        cos.size(-1) if cos is not None else dim,
+        zero_centered,
         # RoPE rounds each BF16 product before adding. Contracting them to an
         # FMA changes about a quarter of the output elements on Blackwell.
         enable_fp_fusion=cos is None,
@@ -108,6 +128,7 @@ def _run(
 
 class _RMSCtx(FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None]):
     eps: float
+    zero_centered: bool
 
 
 class _RMSNorm(Function):
@@ -119,27 +140,46 @@ class _RMSNorm(Function):
         eps: float,
         cos: Tensor | None,
         sin: Tensor | None,
+        zero_centered: bool,
     ) -> Tensor:
         ctx.eps = eps
+        ctx.zero_centered = zero_centered
         ctx.save_for_backward(x, gain, cos, sin)
-        return _run(x, gain, eps, cos, sin)
+        return _run(x, gain, eps, cos, sin, zero_centered)
 
     @staticmethod
-    def backward(ctx: _RMSCtx, dy: Tensor) -> tuple[Tensor, None, None, None, None]:
+    def backward(
+        ctx: _RMSCtx, dy: Tensor
+    ) -> tuple[Tensor, None, None, None, None, None]:
         x, gain, cos, sin = ctx.saved_tensors
-        return _run(x, gain, ctx.eps, cos, sin, dy.contiguous()), None, None, None, None
+        return (
+            _run(x, gain, ctx.eps, cos, sin, ctx.zero_centered, dy.contiguous()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def frozen_rms_norm(
-    x: Tensor, gain: Tensor, eps: float, *, rotary: tuple[Tensor, Tensor] | None = None
+    x: Tensor,
+    gain: Tensor,
+    eps: float,
+    *,
+    rotary: tuple[Tensor, Tensor] | None = None,
+    zero_centered: bool = False,
 ) -> Tensor:
-    """Normalize the last dimension. Rotary tables are [1 or B,T,D] for [B,T,H,D]."""
+    """Normalize [B,T,H,D], optionally rotating a prefix of width R dividing D."""
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
         or x.size(-1) % 2
         or gain.shape != (x.size(-1),)
-        or gain.dtype != x.dtype
+        or (
+            gain.dtype != x.dtype
+            and not (zero_centered and gain.dtype == torch.float32)
+        )
         or gain.device != x.device
         or gain.requires_grad
     ):
@@ -153,7 +193,10 @@ def frozen_rms_norm(
             x.ndim != 4
             or cos.ndim != 3
             or cos.shape[0] not in (1, x.size(0))
-            or cos.shape[1:] != (x.size(1), x.size(-1))
+            or cos.size(1) != x.size(1)
+            or cos.size(-1) < 2
+            or cos.size(-1) % 2
+            or x.size(-1) % cos.size(-1)
             or sin.shape != cos.shape
             or any(
                 t.dtype != x.dtype or t.device != x.device or t.requires_grad
@@ -162,4 +205,6 @@ def frozen_rms_norm(
         ):
             raise ValueError("Expected frozen, matching split-half BF16 rotary tables")
         cos, sin = cos.contiguous(), sin.contiguous()
-    return _RMSNorm.apply(x.contiguous(), gain.contiguous(), eps, cos, sin)
+    return _RMSNorm.apply(
+        x.contiguous(), gain.contiguous(), eps, cos, sin, zero_centered
+    )

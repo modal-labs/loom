@@ -421,6 +421,19 @@ wheels = [
 ]
 
 [[package]]
+name = "fla-core"
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "einops" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/03/42/11591d138035cc0a28e3ad0aef2d7a3d516980ed08d2540a69d90083137b/fla_core-0.6.1.tar.gz", hash = "sha256:48cf4c8ff42242d18042828170cda272738f79e5f732955a509bdd4d59c712b5", size = 961669, upload-time = "2026-12-03T20:02:55.183Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/7a/895d31c3ae543ddd517ec44c09c15740ada20e589156778096a8650214a0/fla_core-0.6.1-py3-none-any.whl", hash = "sha256:e8834fdee5f7886e9bc71923916d0e6c3bb2a3ff8ce4538dcc16d1f4190f2dd7", size = 1344047, upload-time = "2026-12-03T20:02:53.759Z" },
+]
+
+[[package]]
 name = "flash-attn-4"
 version = "4.0.0b43"
 source = { registry = "https://pypi.org/simple" }
@@ -765,6 +778,7 @@ source = { editable = "." }
 default-groups = ["examples"]
 dependencies = [
     { name = "accelerate" },
+    { name = "fla-core", marker = "sys_platform == 'linux'" },
     { name = "flash-attn-4", extra = ["cu13"], marker = "sys_platform == 'linux'" },
     { name = "modal" },
     { name = "numpy" },
@@ -798,6 +812,7 @@ examples = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = "==1.12.0" },
+    { name = "fla-core", marker = "sys_platform == 'linux'", specifier = "==0.6.1" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "sys_platform == 'linux'", specifier = "==4.0.0b43" },
     { name = "modal", specifier = ">=1.7,<2" },
     { name = "numpy", specifier = ">=1.26" },
