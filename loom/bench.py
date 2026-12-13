@@ -34,7 +34,7 @@ from .engine import (
     prepare_microbatch,
 )
 from .flops import estimate_model_flops
-from .hardware import resolve_peak
+from .hardware import resolve_peak, training_gpu_family
 from .kernels.cp_layout import aligned_document_lengths
 from .models import (
     GPT_OSS_PRESETS,
@@ -82,7 +82,7 @@ def parse_args() -> argparse.Namespace:
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
         default="bf16",
-        help="GPT-OSS expert GEMM operand format; native block-scaled compute requires Blackwell",
+        help="GPT-OSS expert format. Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     parser.add_argument(
         "--expert-grad-rounding",
@@ -93,14 +93,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--expert-weights",
         choices=["mxfp4", "bf16"],
-        help="resident format of the released GPT-OSS expert projections",
+        help="format to load from the released GPT-OSS expert projections",
     )
     add_parallelism_arguments(parser)
-    parser.add_argument(
-        "--ep-backend",
-        choices=("torch", "peer", "nvfp4-peer"),
-        help="defaults to peer for local CuTe experts on peer-addressable Blackwell GPUs",
-    )
     parser.add_argument(
         "--dtype", choices=["auto", "fp32", "fp16", "bf16"], default="auto"
     )
@@ -226,10 +221,8 @@ def parse_args() -> argparse.Namespace:
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")
-        if args.model in GPT_OSS_PRESETS:
-            if args.experts not in (None, "cute"):
-                parser.error("GPT-OSS peer communication requires --experts cute")
-            args.experts = "cute"
+        if args.model in GPT_OSS_PRESETS and args.experts not in (None, "cute"):
+            parser.error("omit --experts to select the GPT-OSS peer kernels")
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
@@ -256,9 +249,16 @@ def parse_args() -> argparse.Namespace:
             or args.lora_rank == 0
         ):
             parser.error(
-                "native block-scaled expert compute requires pretrained GPT-OSS LoRA with packed MXFP4 weights and the CuTe backend"
+                "block-scaled experts require pretrained GPT-OSS LoRA with packed MXFP4 weights and the default expert backend"
             )
-        args.experts, args.expert_weights = "cute", "mxfp4"
+        args.expert_weights = "mxfp4"
+    if (
+        args.model in GPT_OSS_PRESETS
+        and args.experts is None
+        and (args.ep_backend != "torch" or args.expert_compute != "bf16")
+    ):
+        device = int(os.environ.get("LOCAL_RANK", 0))
+        args.experts = "auto" if training_gpu_family(device) == "hopper" else "cute"
     if args.expert_weights is not None and (
         args.model not in GPT_OSS_PRESETS or args.weights != "pretrained"
     ):
@@ -596,7 +596,7 @@ def _benchmark(
             raise ValueError("--fuse-dense requires BF16")
         if args.head_backend in {"fused", "quack", "combined"}:
             raise ValueError(f"--head-backend {args.head_backend} requires BF16")
-        if args.experts in {"grouped", "cute"}:
+        if args.experts in {"auto", "grouped", "cute"}:
             raise ValueError(f"--experts {args.experts} requires BF16")
         if args.expert_weights == "mxfp4":
             raise ValueError("packed MXFP4 expert execution requires BF16 model math")
@@ -902,6 +902,15 @@ def _benchmark(
     real_tokens = sum(r["real_input_tokens_per_step"] for r in ranks)
     steps, averages = summarize(ranks, real_tokens, world_size)
     precision = getattr(model, "expert_precision", None)
+    expert_precision = (
+        precision(args.experts, pretrained=args.weights == "pretrained")
+        if precision is not None
+        else None
+    )
+    compute, storage = args.expert_compute, args.expert_weights
+    if expert_precision is not None and "resident_dtype" in expert_precision:
+        compute = expert_precision["forward_arithmetic"]
+        storage = expert_precision["resident_dtype"]
     report = {
         "model": args.model,
         "data": data,
@@ -928,16 +937,13 @@ def _benchmark(
         if cp > 1
         else None,
         "experts": args.experts if args.model in GPT_OSS_PRESETS else None,
-        "expert_weights": args.expert_weights,
-        "expert_compute": args.expert_compute,
+        "expert_weights": storage,
+        "expert_compute": compute,
+        "requested_expert_compute": args.expert_compute,
         "expert_grad_rounding": args.expert_grad_rounding
-        if args.expert_compute != "bf16"
+        if compute != "bf16"
         else None,
-        "expert_precision": (
-            precision(args.experts, pretrained=args.weights == "pretrained")
-            if precision is not None
-            else None
-        ),
+        "expert_precision": expert_precision,
         "ep_backend": ep_backend,
         "activation_checkpointing": args.activation_checkpointing,
         "fuse_dense": args.fuse_dense,
@@ -1003,9 +1009,7 @@ def _benchmark(
 def main() -> None:
     args = parse_args()
     world_size = int(os.environ.get("WORLD_SIZE", 1))
-    with training_device(
-        blackwell_only=args.experts == "cute" or args.ep_backend != "torch"
-    ) as device:
+    with training_device(blackwell_only=args.experts == "cute") as device:
         benchmark(args, device, dist.get_rank() if world_size > 1 else 0, world_size)
 
 

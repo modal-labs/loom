@@ -61,8 +61,8 @@ class BlockScaledTensor(Tensor):
         _flat: bool = False,
     ) -> Self:
         fmt = DType(format)
-        if not fmt.is_block_scaled:
-            raise ValueError(f"expected a block-scaled format, got {fmt}")
+        if fmt not in _LAYOUTS:
+            raise ValueError(f"expected a row-wise block-scaled format, got {fmt}")
         width, values_dtype, scale_dtype = _LAYOUTS[fmt]
         if scales.ndim not in (2, 3) or not scales.size(-1):
             raise ValueError("expected scales of shape [N, groups] or [E, N, groups]")

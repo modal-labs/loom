@@ -9,11 +9,11 @@ from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
 from ..quack import gemm
-from .blockscaled import NativeFP4Weight
+from .blockscaled import NativePeerWeight
 from .cute_mlp import _factor_gradients
-from .fp4_peer import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
 from .gated_mxfp8_backward import gated_mxfp8_backward, gated_mxfp8_replay_backward
 from .inkling_dequant_cuda import cast_nvfp4_rows
+from .native_peer import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
 
 
 class _PeerGateActivationCtx(
@@ -31,7 +31,7 @@ class _PeerGateActivationCtx(
         Tensor,
     ]
 ):
-    load_bank: Callable[[], NativeFP4Weight]
+    load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
     activation: str
 
@@ -49,7 +49,7 @@ class PeerGateActivation(Function):
         slots: Tensor,
         cu: Tensor,
         lora_cu: Tensor,
-        bank: NativeFP4Weight,
+        bank: NativePeerWeight,
         expert_scales: Tensor | None,
         plan: NativePeerPlan,
         activation: str,

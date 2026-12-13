@@ -1,4 +1,4 @@
-"""Publish NVFP4 or MXFP4 source tokens and gather NVFP4 W13 over NVLink."""
+"""Publish block-scaled source tokens and gather NVFP4 W13 over NVLink."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from ...numerics import DType
 from ..triton_utils import next_power_of_2
 from .blockscaled import NativeNVFP4Weight
+from .gated_mxfp8_backward import _save_preact_mxfp8
 from .inkling_dequant_cuda import _nvfp4_candidate
 from .nvlink import PeerPlan
 from .peer_slots import PeerSlots
@@ -47,31 +49,73 @@ def _pack_source_rows(
     tl.store((record + STRIDE - 4).to(tl.pointer_type(tl.float32)), outer)
 
 
-def _record_stride(k: int, *, mxfp4: bool = False) -> int:
+@triton.jit
+def _pack_mxfp8_rows(
+    X: tl.tensor,
+    Packed: tl.tensor,
+    K: tl.constexpr,
+    STRIDE: tl.constexpr,
+    TILE: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.program_id(1) * TILE
+    col = start + tl.arange(0, TILE)
+    x = tl.load(X + row * K + col, col < K, 0)
+    even, odd = tl.split(x.reshape(TILE // 2, 2))
+    record = Packed + row * STRIDE
+    # Saved preactivations use the same RNE E4M3 pairs and one scale per 32.
+    _save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
+
+
+def _record_layout(k: int, fmt: DType = DType.NVFP4) -> tuple[int, int, int]:
+    """Bytes of codes, values per scale, and padded byte stride per source row."""
     alignment = 32 if k < 64 else 128
-    payload_bytes = k // 2 + (k // 32 if mxfp4 else k // 16 + 4)
-    return (payload_bytes + alignment - 1) // alignment * alignment
+    codes = k if fmt == DType.MXFP8 else k // 2
+    sf_vec = 16 if fmt == DType.NVFP4 else 32
+    payload = codes + k // sf_vec + (4 if fmt == DType.NVFP4 else 0)
+    return codes, sf_vec, (payload + alignment - 1) // alignment * alignment
 
 
-def publish_mxfp4_rows(x: torch.Tensor, route: PeerPlan) -> None:
-    """Quantize each source token once, writing E2M1 codes and E8M0 scales to peer memory."""
-    from .mxfp4_cast import encode_mxfp4_rows
-
+def _mx_destination(
+    x: torch.Tensor, route: PeerPlan, fmt: DType
+) -> tuple[torch.Tensor, int]:
     m, k = x.shape
     destination = route.buffers[0][0]
-    stride = _record_stride(k, mxfp4=True)
+    _, _, stride = _record_layout(k, fmt)
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
+        or not k
         or k % 32
+        or destination.device != x.device
         or m > route.max_rows
         or m * stride > min(destination.nbytes, 2 * route.max_rows * k)
     ):
         raise ValueError(
             "expected contiguous BF16 tokens with width divisible by 32 and sufficient peer storage"
         )
-    encode_mxfp4_rows(x, destination.view(torch.uint8), record_stride=stride)
+    return destination.view(torch.uint8), stride
+
+
+def publish_mxfp4_rows(x: torch.Tensor, route: PeerPlan) -> None:
+    """Quantize each source token once, writing E2M1 codes and E8M0 scales to peer memory."""
+    from .mxfp4_cast import encode_mxfp4_rows
+
+    destination, stride = _mx_destination(x, route, DType.MXFP4)
+    encode_mxfp4_rows(x, destination, record_stride=stride)
+
+
+def publish_mxfp8_rows(x: torch.Tensor, route: PeerPlan) -> None:
+    """Write E4M3 codes and E8M0 scales directly to each source token's peer record."""
+    destination, stride = _mx_destination(x, route, DType.MXFP8)
+    m, k = x.shape
+    if m:
+        tile = min(2048, next_power_of_2(k))
+        with torch.cuda.device(x.device):
+            _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
+                x, destination, k, stride, tile, num_warps=2
+            )
 
 
 def publish_nvfp4_rows(
@@ -84,7 +128,7 @@ def publish_nvfp4_rows(
     m, k = x.shape
     if peer_slots is None:
         destination = plan.buffers[0][0]
-        stride = _record_stride(k)
+        _, _, stride = _record_layout(k)
     else:
         _, destination = peer_slots.buffers()
         stride = destination.stride(0) * destination.element_size()
@@ -291,7 +335,7 @@ def gather_gate_up(
             raise ValueError("TMA gather4 reads the peer slot table directly")
         if cache_tiles is None:
             cache_tiles = peer_slots is None and plan.pointers.numel() > 2 and wide
-        stride = _record_stride(k)
+        _, _, stride = _record_layout(k)
         if cache_tiles:
             scratch_offset = (plan.max_slots // topk) * stride
             scratch_end = scratch_offset + m * stride

@@ -11,6 +11,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.hardware import require_training_gpu
 from loom.layers.adapter_routing import (
     AdapterRouting,
     current_adapter_routing,
@@ -20,7 +21,7 @@ from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
-from .packed import PackedExperts, eager_activation
+from .packed import PackedExperts, eager_activation, packed_expert_formats
 
 if TYPE_CHECKING:
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
@@ -89,7 +90,7 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
 
 
 def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
-    """CuTe routes inside the bank, after its FSDP all-gather."""
+    """Route inside the bank, after its FSDP all-gather."""
     rows = hidden_states.reshape(-1, mlp.experts.hidden_size)
     _, scores, indices = mlp.router(rows)
     return mlp.experts(rows, indices, scores).reshape_as(hidden_states), scores
@@ -215,7 +216,7 @@ def prepare_expert_plan(
     plan = build_moe_plan(
         bank.down_proj_bias.device,
         group=group,
-        backend="cute",
+        backend="auto",
         activation="clipped_swiglu",
         ordered_bf16_sum=True,
         save_preactivation=getattr(bank, "save_preactivation", None),
@@ -231,14 +232,14 @@ def _configure_routing(backbone: Backbone) -> None:
     """Resolve dispatch when either the expert backend or the EP mesh changes."""
     bank = backbone.layers[0].mlp.experts
     group = getattr(bank, "expert_group", None)
-    cute = getattr(bank.forward, "__func__", None) is cute_forward
-    if cute:
+    routed = getattr(bank.forward, "__func__", None) is routed_forward
+    if routed:
         prepare_expert_plan(backbone, group)
     for layer in backbone.layers:
-        if not cute:
+        if not routed:
             layer.mlp.experts.__dict__.pop("moe_plan", None)
         if group is not None:
-            dispatch = _routed_mlp if cute else _distributed_mlp
+            dispatch = _routed_mlp if routed else _distributed_mlp
             layer.mlp.forward = MethodType(dispatch, layer.mlp)
 
 
@@ -309,7 +310,7 @@ def eager_forward(
     )
 
 
-def cute_forward(
+def routed_forward(
     self: DenseExperts | PackedExperts,
     hidden_states: Tensor,
     router_indices: Tensor,
@@ -349,7 +350,9 @@ def cute_forward(
 
 def configure_experts(
     backbone: Backbone, backend: str, *, compute: DType = DType.BF16
-) -> None:
+) -> DType:
+    """Configure resident projections and return their actual GEMM arithmetic."""
+    compute = DType(compute)
     banks = [layer.mlp.experts for layer in backbone.layers]
     plan: MoEPlan | None = getattr(banks[0], "moe_plan", None)
     if plan is not None and plan.uses_peer:
@@ -357,35 +360,16 @@ def configure_experts(
     # Validate every layer before replacing any kernel on a live model.
     forward = None
     label = "triton_decode_bf16_grouped_mm"
-    if compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8) or (
-        compute == DType.BF16
-        and backend == "cute"
-        and isinstance(banks[0], PackedExperts)
-    ):
-        if backend != "cute" or not all(
-            isinstance(bank, PackedExperts) for bank in banks
-        ):
-            raise ValueError(
-                "native block-scaled compute needs the CuTe backend and packed checkpoint weights"
-            )
-        for bank in banks:
-            if (
-                not bank.down_proj.is_cuda
-                or torch.cuda.get_device_capability(bank.down_proj.device)[0] != 10
-            ):
-                raise ValueError("packed CuTe experts require Blackwell SM100/SM103")
-            if (bank.alpha, bank.limit) != (1.702, 7):
-                raise ValueError("CuTe clipped SwiGLU requires alpha=1.702 and limit=7")
-        forward = cute_forward
-        label = (
-            "cute_transient_bf16_grouped_mm"
-            if compute == DType.BF16
-            else "cute_blockscaled_grouped_mm"
-        )
-    elif compute != DType.BF16:
+    storage = DType.MXFP4
+    packed = all(isinstance(bank, PackedExperts) for bank in banks)
+    if compute not in (DType.BF16, DType.MXFP4, DType.NVFP4, DType.MXFP8):
         raise ValueError(f"unsupported expert compute dtype {compute}")
-    elif backend in {"fused", "fused-tiles"}:
-        if not all(isinstance(bank, PackedExperts) for bank in banks):
+    if compute != DType.BF16 and (backend not in {"auto", "cute"} or not packed):
+        raise ValueError(
+            "block-scaled experts require a routed backend and packed checkpoint weights"
+        )
+    if backend in {"fused", "fused-tiles"}:
+        if not packed:
             raise ValueError(
                 "fused GPT-OSS experts require resident packed MXFP4 weights"
             )
@@ -395,45 +379,53 @@ def configure_experts(
             forward, label = fused_forward, "mxfp4_transient_bf16_grouped_mm_fused"
         else:
             forward, label = tile_fused_forward, "triton_packed_grouped_bf16_fused"
-    elif backend in {"grouped", "cute"}:
+    elif backend in {"auto", "grouped", "cute"}:
         if backend == "grouped" and any(
             p.requires_grad for bank in banks for p in bank.parameters(recurse=False)
         ):
             raise ValueError(
                 "grouped GPT-OSS experts require frozen expert weights (LoRA)"
             )
-        for bank in banks:
-            for name in ("gate_up_proj", "down_proj"):
-                weight = getattr(bank, name, None)
-                if (
-                    isinstance(bank, PackedExperts)
-                    or not isinstance(weight, Tensor)
-                    or not weight.is_cuda
-                    or weight.dtype != torch.bfloat16
+        if backend == "grouped" or not packed:
+            for bank in banks:
+                if isinstance(bank, PackedExperts) or any(
+                    not weight.is_cuda or weight.dtype != torch.bfloat16
+                    for weight in (bank.gate_up_proj, bank.down_proj)
                 ):
                     raise ValueError(
                         f"{backend} GPT-OSS experts require resident BF16 CUDA weights"
                     )
-            if backend == "cute":
-                if torch.cuda.get_device_capability(bank.gate_up_proj.device)[0] != 10:
-                    raise ValueError(
-                        "CuTe GPT-OSS experts require a Blackwell SM100/SM103 GPU"
-                    )
+        if backend == "grouped":
+            if not callable(getattr(F, "grouped_mm", None)):
+                raise ValueError(
+                    "grouped GPT-OSS experts require torch.nn.functional.grouped_mm"
+                )
+            forward = grouped_forward
+        else:
+            family = require_training_gpu(banks[0].down_proj.device)
+            if family != "blackwell" and backend == "cute":
+                raise ValueError("CuTe experts require Blackwell")
+            storage, compute = packed_expert_formats(compute, family)
+            for bank in banks:
                 if (bank.alpha, bank.limit) != (1.702, 7):
                     raise ValueError(
-                        "CuTe GPT-OSS activation requires alpha=1.702 and limit=7"
+                        "routed GPT-OSS activation requires alpha=1.702 and limit=7"
                     )
-        if backend == "grouped" and not callable(getattr(F, "grouped_mm", None)):
-            raise ValueError(
-                "grouped GPT-OSS experts require torch.nn.functional.grouped_mm"
+            forward = routed_forward
+            label = (
+                "hopper_transient_bf16"
+                if family == "hopper"
+                else "cute_transient_bf16_grouped_mm"
+                if compute == DType.BF16
+                else "cute_blockscaled_grouped_mm"
             )
-        forward = cute_forward if backend == "cute" else grouped_forward
     elif backend != "eager":
         raise ValueError(
-            "GPT-OSS experts must be eager, grouped, cute, fused or fused-tiles"
+            "GPT-OSS experts must be auto, eager, grouped, cute, fused or fused-tiles"
         )
     for bank in banks:
         if isinstance(bank, PackedExperts):
+            bank.prepare_storage(storage)
             if bank.forward_dtype != compute:
                 bank.clear_native_operands()
             bank.forward_dtype = compute
@@ -448,3 +440,4 @@ def configure_experts(
         else:
             bank.__dict__.pop("forward", None)
     _configure_routing(backbone)
+    return compute

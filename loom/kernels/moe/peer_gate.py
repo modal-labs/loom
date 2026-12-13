@@ -1,4 +1,4 @@
-"""Grouped Blackwell gate/up GEMMs that leave room for concurrent peer transfers."""
+"""Grouped gate/up GEMMs that leave room for concurrent peer transfers."""
 
 from __future__ import annotations
 
@@ -29,9 +29,9 @@ from quack.rounding import RoundingMode
 from ...numerics import DType
 from ..quack import round_bf16
 from ..triton_utils import next_power_of_2
-from .blockscaled import NativeFP4Weight, NativeMXFP4Weight
+from .blockscaled import NativePeerWeight
 from .mxfp8_training import _scale_index
-from .nvfp4_peer_gather import _record_stride
+from .nvfp4_peer_gather import _record_layout
 from .nvlink import PeerPlan
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
 
@@ -47,11 +47,13 @@ def _gather_packed(
     OUTER: tl.tensor,
     K: tl.constexpr,
     TOPK: tl.constexpr,
+    CODE_BYTES: tl.constexpr,
     STRIDE: tl.constexpr,
     SF_VEC: tl.constexpr,
     E: tl.constexpr,
     EW: tl.constexpr,
     WIDTH: tl.constexpr,
+    SCALE_WIDTH: tl.constexpr,
     LOW: tl.tensor,
     LOW_WIDTH: tl.constexpr,
     LOW_TILE: tl.constexpr,
@@ -64,16 +66,16 @@ def _gather_packed(
     peer_base = tl.load(PEERS + owner)
     record = (peer_base + token * STRIDE).to(tl.pointer_type(tl.uint8))
     col = tl.arange(0, WIDTH)
-    q = tl.load(record + col, (col < K // 2) & (slot >= 0), 0)
-    tl.store(Q + row.to(tl.int64) * (K // 2) + col, q, col < K // 2)
+    q = tl.load(record + col, (col < CODE_BYTES) & (slot >= 0), 0)
+    tl.store(Q + row.to(tl.int64) * CODE_BYTES + col, q, col < CODE_BYTES)
     ids = tl.arange(0, EW)
     ends = tl.load(CU + ids + 1, ids < E, 0x7FFFFFFF)
     expert = tl.sum((row >= ends).to(tl.int32), 0)
     start = tl.load(CU + expert)
     # SM100 blockscaled GEMM aligns each expert to a separate 128-row scale tile.
     pm = (start // 128 + expert) * 128 + row - start
-    group = tl.arange(0, WIDTH * 2 // SF_VEC)
-    sf = tl.load(record + K // 2 + group, (group < K // SF_VEC) & (slot >= 0), 0)
+    group = tl.arange(0, SCALE_WIDTH)
+    sf = tl.load(record + CODE_BYTES + group, (group < K // SF_VEC) & (slot >= 0), 0)
     tiles: tl.constexpr = tl.cdiv(K // SF_VEC, 4)
     # Zero the final scale atom's padding when the last K tile is partial.
     tl.store(S + _scale_index(pm, group, tiles), sf, group < tiles * 4)
@@ -182,53 +184,58 @@ _Operands = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
 def _stage(
     source: torch.Tensor,
     cu: torch.Tensor,
-    expert_scales: torch.Tensor | None,
+    bank: NativePeerWeight,
     pointers: torch.Tensor,
     topk: int,
-    k: int,
     local_low: torch.Tensor | None = None,
     low_offset: int = 0,
 ) -> _Operands:
-    m, e = source.numel(), cu.numel() - 1
-    mxfp4 = expert_scales is None
-    sf_vec = 32 if mxfp4 else 16
-    q = torch.empty((m, k // 2), device=source.device, dtype=torch.uint8)
+    m = source.numel()
+    e, _, k = bank.shape
+    codes, sf_vec, stride = _record_layout(k, bank.weight_format)
+    q = torch.empty((m, codes), device=source.device, dtype=torch.uint8)
     scales = torch.empty(
         (1, triton.cdiv(m, 128) + e - 1, triton.cdiv(k // sf_vec, 4), 32, 4, 4),
         device=source.device,
         dtype=torch.uint8,
     )
-    outer = None if mxfp4 else torch.empty(m, device=source.device, dtype=torch.float32)
+    outer = (
+        torch.empty(m, device=source.device, dtype=torch.float32)
+        if bank.weight_format == DType.NVFP4
+        else None
+    )
     width = 0 if local_low is None else local_low.size(1)
     _gather_packed[(m,)](
         pointers,
         source,
         cu,
-        expert_scales,
+        bank.expert_scales,
         q,
         scales,
         outer,
         k,
         topk,
-        _record_stride(k, mxfp4=mxfp4),
+        codes,
+        stride,
         sf_vec,
         e,
         next_power_of_2(e),
-        max(2 * sf_vec, next_power_of_2(k // 2)),
+        next_power_of_2(codes),
+        max(4, next_power_of_2(k // sf_vec)),
         local_low,
         width,
         min(2048, next_power_of_2(max(1, width))),
         low_offset,
         num_warps=4,
     )
-    sf_dtype = torch.float8_e8m0fnu if mxfp4 else torch.float8_e4m3fn
-    return q.view(torch.float4_e2m1fn_x2), scales.view(sf_dtype), outer
+    sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
+    return q.view(bank.forward_operand.qdata.dtype), scales.view(sf_dtype), outer
 
 
 def _gate_up(
     operands: _Operands,
     cu: torch.Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     out: torch.Tensor,
     *,
     pipelined: bool = False,
@@ -305,7 +312,7 @@ def gate_mm(
 def gather_gate_up(
     source: torch.Tensor,
     cu: torch.Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     route: PeerPlan,
     topk: int,
     *,
@@ -322,7 +329,7 @@ def gather_gate_up(
     """
     e, n, k = bank.shape
     if (
-        (bank.expert_scales is None and not isinstance(bank, NativeMXFP4Weight))
+        (bank.expert_scales is not None) != (bank.weight_format == DType.NVFP4)
         or not source.is_cuda
         or source.ndim != 1
         or source.dtype != torch.int64
@@ -337,7 +344,7 @@ def gather_gate_up(
         or (gather_stream is not None and gather_stream.device != source.device)
         or k % 32
     ):
-        raise ValueError("invalid native FP4 gate/up routes, expert bank or offsets")
+        raise ValueError("invalid block-scaled gate/up routes, expert bank or offsets")
     if bias is not None and (
         bias.shape != (e, n)
         or bias.device != source.device
@@ -371,10 +378,9 @@ def gather_gate_up(
         return _stage(
             source[rows],
             local,
-            bank.expert_scales,
+            bank,
             route.pointers,
             topk,
-            k,
             None if local_low is None else local_low[rows],
             low_offset,
         )

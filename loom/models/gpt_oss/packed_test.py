@@ -8,10 +8,11 @@ import pytest
 import torch
 
 from loom import BlockScaledTensor, DType
-from loom._testing import small_gpt_oss_config
+from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.kernels.moe.mxfp4_reference import decode_weight
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
+from loom.train import TrainingConfig
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -26,6 +27,55 @@ def make_packed(config: GptOssConfig) -> PackedExperts:
         bank.gate_up_proj_bias.normal_(std=0.03)
         bank.down_proj_bias.normal_(std=0.03)
     return bank
+
+
+@pytest.mark.parametrize(
+    "requested", [DType.BF16, DType.MXFP4, DType.MXFP8, DType.NVFP4]
+)
+def test_hopper_routed_experts_use_transient_bf16(
+    requested: DType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.torch_mlp import ReloadableWeight
+    from loom.models.gpt_oss import experts
+
+    model = build_test_gpt_oss(dtype=torch.bfloat16)
+    for layer in model.backbone.layers:
+        layer.mlp.experts = make_packed(model.backbone.config)
+    bank = model.expert_banks()[0]
+    assert isinstance(bank, PackedExperts)
+    original = bank.gate_up_proj
+    expected = decode_weight(*original.parts)
+    if requested in (DType.MXFP8, DType.NVFP4):
+        expected = InklingPackedWeight.quantize(expected, requested).dequantize()
+
+    # Exercise the storage policy and routed forward on CPU without launching CUDA.
+    monkeypatch.setattr(experts, "require_training_gpu", lambda device: "hopper")
+    model.configure_training(
+        TrainingConfig(ep_backend="peer", expert_compute=requested)
+    )
+    expected_storage = DType.MXFP4 if requested == DType.BF16 else requested
+    assert bank.storage_dtype == expected_storage
+    if expected_storage == DType.MXFP4:
+        assert bank.gate_up_proj is original
+    assert bank.forward_dtype == bank.backward_dtype == DType.BF16
+    assert bank.grad_rng is None
+    gate, down = bank.native_projections()
+    assert isinstance(gate, ReloadableWeight) and isinstance(down, ReloadableWeight)
+    torch.testing.assert_close(gate.dequantize(), expected, rtol=0, atol=0)
+    states = torch.randn(4, bank.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.tensor([[0, 1], [1, 0], [3, 0], [0, 2]])
+    out = bank(states, ids, torch.full_like(ids, 0.5, dtype=torch.bfloat16))
+    out.sum().backward()
+    assert states.grad is not None and states.grad.isfinite().all()
+    precision = model.expert_precision("auto", pretrained=True)
+    assert precision["resident_dtype"] == expected_storage
+    assert (
+        precision["forward_arithmetic"]
+        == precision["input_gradient_arithmetic"]
+        == "bf16"
+    )
+    assert precision["weight_decode"] == "temporary_bf16_projection"
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

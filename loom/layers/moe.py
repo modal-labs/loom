@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.distributed as dist
@@ -20,8 +20,7 @@ from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
-    from ..kernels.moe.fp4_peer import NativePeerPlan
-    from ..kernels.moe.nvlink import PeerPlan
+    from ..kernels.moe.native_peer import NativePeerPlan
     from ..kernels.rounding_rng import SeedGenerator
 
 
@@ -196,18 +195,16 @@ class MoEPlan:
     _fp8: bool = False
     _projection_stream: torch.cuda.Stream | None = None
     _kernel_options: dict[str, Any] = field(default_factory=dict)
-    _peer: PeerPlan | None = None
-    _fp4: NativePeerPlan | None = None
+    _peer: NativePeerPlan | None = None
 
     @property
     def uses_peer(self) -> bool:
-        return self._peer is not None or self._fp4 is not None
+        return self._peer is not None
 
     def close(self) -> None:
         """Release peer buffers collectively after all backwards and graph replays."""
-        if self._fp4 is not None:
-            self._fp4.close()
-            self._fp4 = None
+        if self._peer is not None:
+            self._peer.close()
         self._peer = None
         self._local_mlp = None
 
@@ -280,43 +277,33 @@ def build_moe_plan(
         # Every source may route all of its rows to one owner.
         assignments = peer.tokens_per_rank * peer.topk
         capacity = assignments * group.size()
-        if peer.compute in (DType.MXFP4, DType.NVFP4):
-            from ..kernels.moe.fp4_peer import prepare_fp4_peer_moe
+        from ..hardware import require_training_gpu
+        from ..kernels.moe.native_peer import prepare_native_peer_moe
 
-            if kernel_options:
-                raise ValueError("FP4 peer routing owns its kernel schedule")
-            workspace = prepare_fp4_peer_moe(
-                group,
-                device,
-                tokens=peer.tokens_per_rank,
-                topk=peer.topk,
-                hidden=peer.hidden,
-                experts_per_rank=peer.experts_per_rank,
-                rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-                capacity=capacity,
-                stochastic_rounding=peer.rounding_rng is not None,
-                rounding_rng=peer.rounding_rng,
-            )
-            return MoEPlan(
-                group=group,
-                activation=activation,
-                ordered_bf16_sum=ordered_bf16_sum,
-                save_preactivation=save_preactivation,
-                _fp4=workspace,
-            )
-        if peer.compute not in (DType.BF16, DType.MXFP8):
-            raise ValueError("peer compute requires BF16, MXFP8, MXFP4 or NVFP4")
-        from ..kernels.moe.nvlink import prepare_peer_plan
-
-        peer_plan = prepare_peer_plan(
+        if peer.compute not in (
+            DType.BF16,
+            DType.MXFP8,
+            DType.MXFP4,
+            DType.NVFP4,
+            DType.FP8_BLOCK,
+        ):
+            raise ValueError("unsupported expert peer precision")
+        if kernel_options and peer.compute in (DType.MXFP4, DType.NVFP4):
+            raise ValueError("FP4 peer routing owns its kernel schedule")
+        family = require_training_gpu(device)
+        peer_plan = prepare_native_peer_moe(
             group,
             device,
-            max_rows=capacity,
-            max_width=peer.hidden + 2 * peer.lora_rank,
-            max_slots=assignments,
-            graphable=True,
+            tokens=peer.tokens_per_rank,
+            topk=peer.topk,
+            hidden=peer.hidden,
+            experts_per_rank=peer.experts_per_rank,
+            rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
+            capacity=capacity,
+            compute=DType.BF16 if family == "hopper" else peer.compute,
+            stochastic_rounding=peer.rounding_rng is not None,
+            rounding_rng=peer.rounding_rng,
         )
-        peer_plan.trim_rows = True
         backend = "cute"
 
     if backend == "auto":
@@ -380,30 +367,39 @@ def run_moe(
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
         states = states.detach().requires_grad_()
-    if plan._fp4 is not None:
-        from ..kernels.moe.blockscaled import NativeFP4Weight
-        from ..kernels.moe.fp4_peer import fp4_peer_moe
+    if plan._peer is not None:
+        from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
+        from ..kernels.moe.native_peer import PeerBank, native_peer_moe
 
-        # Only the borrowed view belongs to this forward and its backward.
-        view = plan._fp4.for_tokens(states.size(0))
+        view = plan._peer.for_tokens(states.size(0))
         view.save_preactivation = (
             plan.save_preactivation if torch.is_grad_enabled() else None
         )
-        return fp4_peer_moe(
-            states,
-            expert_ids,
-            scores.float(),
-            cast(NativeFP4Weight, gate_up),
-            cast(NativeFP4Weight, down),
-            plan=view,
-            activation=plan.activation,
-            ordered_bf16_sum=plan.ordered_bf16_sum,
-            lora=lora,
-            adapter_slots=adapter_slots,
-            gate_up_bias=gate_up_bias,
-            down_bias=down_bias,
-            events=events,
-        )
+        # Trainable MXFP8 uses independent vertical casts for the FP32 dW GEMM.
+        if isinstance(gate_up, MXFP8TrainingWeight) != isinstance(
+            down, MXFP8TrainingWeight
+        ):
+            raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
+        if (
+            not plan._kernel_options
+            and isinstance(gate_up, PeerBank)
+            and isinstance(down, PeerBank)
+        ):
+            return native_peer_moe(
+                states,
+                expert_ids,
+                scores.float(),
+                gate_up,
+                down,
+                plan=view,
+                activation=plan.activation,
+                ordered_bf16_sum=plan.ordered_bf16_sum,
+                lora=lora,
+                adapter_slots=adapter_slots,
+                gate_up_bias=gate_up_bias,
+                down_bias=down_bias,
+                events=events,
+            )
     local_mlp = plan._local_mlp
     if local_mlp is None:
         raise RuntimeError("MoE plan is closed")
@@ -433,13 +429,15 @@ def run_moe(
         if events is not None:
             events["start"] = torch.cuda.Event(enable_timing=True)
             events["start"].record()
+        view.route.gate_chunk_rows = view.gate_chunk_rows
+        view.route.gather_stream = view.projection_stream
         return peer_moe(
             states,
             expert_ids,
             scores.float(),
             gate_up,
             down,
-            plan=plan._peer,
+            plan=view.route,
             lora=lora,
             local_mlp=local_mlp,
             options=options,

@@ -72,7 +72,7 @@ Use `--activation-checkpointing` to select one policy for every decoder layer. B
 | `moe_bf16` | Rebuild SwiGLU from BF16 gate/up values without compression. | 49,152 tokens per CP rank |
 | `layer` | Replay the entire layer, including attention, CP communication, routing, and expert projections. | 262,144 tokens per CP group |
 
-Both MoE policies keep attention and routing state. They work with local execution, all-to-all EP, and direct peer EP. The FP4 peer LoRA kernel also replays the down projection for router gradients. With MXFP8 saves it retains the exact packed input for that projection. Compression can change the gradients through SwiGLU. Expert weight precision is configured separately.
+Both MoE policies keep attention and routing state. They work with local execution, all-to-all EP, and direct peer EP. The native Blackwell MXFP8 and FP4 peer LoRA kernels also replay the down projection for router gradients. With MXFP8 saves they retain the exact packed input for that projection. Compression can change the gradients through SwiGLU. Expert weight precision is configured separately.
 
 With CP2 the default target is 131,072 tokens per microbatch. Targets are capped at 262,144 tokens per CP group before accounting for document length and the batch cap. Setting `--microbatch-tokens` changes the budget without switching policies. Actual memory use depends on the model, hardware, and routing.
 
@@ -110,12 +110,18 @@ Training captures a separate replay in `traces/rank-0000.json.gz` and one file p
 
 [Parallelism](loom/parallelism.py) takes keyword arguments `num_gpus`, `cp`, `ep`, and `fsdp`. The CLI infers the world size from torchrun. Each degree must divide the world size. CP and EP can vary independently. There are `num_gpus // cp` data ranks. FSDP shards dense weights across `fsdp` GPUs. When FSDP exceeds EP, EP must divide FSDP and each expert is sharded across `fsdp // ep` GPUs.
 
+With `--ep` greater than one, Loom defaults to `--ep-backend peer` for compatible local Hopper and Blackwell groups with mutual GPU access. Use `--ep-backend torch` for all-to-all. Choose expert precision independently with `--expert-compute`.
+
 With `--fsdp` greater than one, select each direction independently.
 
 - `--fsdp-all-gather native` (default) sends weights in their stored format. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen projections, embeddings, routers, and the output head. Rounding can change expert selection. Packed expert weights keep their original bytes.
 - `--fsdp-reduce-scatter fp32` (default) reduces gradients in FP32. `mxfp8_a2a` stochastically rounds sharded matrix gradients to MXFP8, exchanges them via all-to-all, and sums them in FP32 on the owner. FSDP replica all-reduces stay in FP32.
 
-Loom resolves these choices into [per-parameter policies](loom/parameter_policy.py) for each FSDP2 group. The benchmark reports the result under `numerics`. `--expert-weights` sets benchmark storage. `--expert-compute` selects BF16, MXFP8, MXFP4, or NVFP4 arithmetic. Native block-scaled compute requires Blackwell. LoRA uses FP32 masters, gradients, and AdamW moments. Full training with BF16 or FP16 parameters also keeps FP32 masters and moments.
+For LoRA, keep the default FP32 reduce-scatter. FSDP reduce-scatters the sharded adapter gradients. Frozen weights have no gradients to communicate. LoRA uses FP32 masters, gradients, and AdamW moments. Full training with BF16 or FP16 parameters also keeps FP32 masters and moments.
+
+Loom resolves these choices into [per-parameter policies](loom/parameter_policy.py) for each FSDP2 group. The benchmark reports the result under `numerics`.
+
+For GPT-OSS, `--expert-weights` selects the format to load. `--expert-compute` accepts BF16, MXFP8, MXFP4 or NVFP4. Blackwell supports all four natively. Hopper keeps the original MXFP4 checkpoint for BF16 and MXFP4 requests, or converts it once for MXFP8 and NVFP4, then decodes one projection at a time for BF16 math. The benchmark reports the requested format, resident format and actual arithmetic separately.
 
 ### Prepare a training step
 
@@ -168,6 +174,17 @@ finally:
 ```
 
 For `T` tokens, hidden size `H` and intermediate size `I`, supply states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. Supply `group` for EP and `peer=MoEWorkspace(...)` for direct NVLink routing. Share a plan across sequential layers with compatible shapes. All ranks must close it after the last backward.
+
+On a single host with mutual peer access, Hopper and Blackwell pipeline gate/up reads over NVLink. The down projection and input gradient GEMMs write directly to the source GPUs. Trainable MXFP8 master weights use a separate peer return step so they can compute FP32 weight gradients.
+
+| Frozen expert format | Blackwell | Hopper |
+| --- | --- | --- |
+| BF16 | BF16 | BF16 |
+| MXFP8 | MXFP8 | Decode to BF16 |
+| NVFP4 or MXFP4 | FP4 forward, MXFP8 input gradients | Decode to BF16 |
+| FP8 with 128×128 blocks | MXFP8 when both banks can be converted exactly, otherwise BF16 | Decode to BF16 |
+
+For a model with 128×128 checkpoint blocks, use [FP8BlockWeight](loom/kernels/moe/fp8_block.py) with E4M3 values and FP32 or UE8M0 `weight_scale_inv`. The format is `DType.FP8_BLOCK`. For separate gate and up weights, `FP8BlockWeight.from_gate_up(gate, up)` preserves their independent scales. To use native MXFP8, call `as_native()` on both banks at load time and use the results only if both succeed. Otherwise pass the original banks to `run_moe`. This format is available through the MoE API for custom architectures.
 
 ### Checkpoints
 

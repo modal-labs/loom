@@ -1,4 +1,4 @@
-"""Check chunked W13 graph replay across expert boundaries and padded NVFP4 scales."""
+"""Check chunked W13 graph replay across expert boundaries and padded scales."""
 
 from __future__ import annotations
 
@@ -9,19 +9,34 @@ import torch
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_staged_gate_replays_changing_routes_and_offsets() -> None:
-    from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
+    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
-    from loom.kernels.moe.nvfp4_peer_gather import publish_nvfp4_rows
+    from loom.kernels.moe.nvfp4_peer_gather import (
+        publish_mxfp8_rows,
+        publish_nvfp4_rows,
+    )
     from loom.kernels.moe.nvlink import PeerPlan
     from loom.kernels.moe.peer_gate import gather_gate_up
 
     torch.manual_seed(652)
-    e, t, h, n, topk = 5, 59, 352, 128, 4
+    e, t, n, topk = 5, 59, 128, 4
+    h = 2272 if fmt == "mxfp8" else 352
     m = t * topk
     x = torch.randn((t, h), device="cuda", dtype=torch.bfloat16)
     w = torch.randn((e, n, h), device=x.device, dtype=x.dtype) * h**-0.5
-    bank = NativeNVFP4Weight.prepare(InklingPackedWeight.quantize(w, "nvfp4"))
+    packed = InklingPackedWeight.quantize(w, fmt)
+    if fmt == "mxfp8":
+        bank = NativeMXFP8Weight.prepare(packed)
+        publish = publish_mxfp8_rows
+        bias = torch.randn((e, n), device=x.device, dtype=x.dtype)
+        # RNE rounds 464 to the top finite code, then raises the scale above it.
+        x[0, 0], x[1, -1] = 464, 466
+    else:
+        bank = NativeNVFP4Weight.prepare(packed)
+        publish = publish_nvfp4_rows
+        bias = None
     width = 32
     features = torch.randn(t, width, device=x.device, dtype=x.dtype)
     records = x.new_empty(t * (h + width))
@@ -33,13 +48,13 @@ def test_staged_gate_replays_changing_routes_and_offsets() -> None:
         pointers=torch.tensor([records.data_ptr()], device=x.device),
         max_rows=t,
     )
-    publish_nvfp4_rows(x, plan)
     source = torch.randperm(m, device=x.device)
     source[-11:] = -1
     cu = torch.tensor([0, 0, 9, 9, 186, m], dtype=torch.int32, device=x.device)
     producer = torch.cuda.Stream(x.device)
 
     def gate() -> torch.Tensor:
+        publish(x, plan)
         return gather_gate_up(
             source,
             cu,
@@ -47,6 +62,7 @@ def test_staged_gate_replays_changing_routes_and_offsets() -> None:
             plan,
             topk,
             local_low=local_low,
+            bias=bias,
             gather_stream=producer,
             chunk_rows=47,
         )
@@ -58,9 +74,13 @@ def test_staged_gate_replays_changing_routes_and_offsets() -> None:
     for offsets in ([0, 0, 9, 9, 186, m], [0, 56, 66, 183, m, m]):
         cu.copy_(torch.tensor(offsets, device=cu.device, dtype=cu.dtype))
         source.copy_(source.roll(31))
+        x.neg_()
         graph.replay()
         rows = x[source.clamp_min(0) // topk].masked_fill((source < 0)[:, None], 0)
-        assert torch.equal(actual, bank.project(rows, cu))
+        expected = bank.project(rows, cu)
+        if bias is not None:
+            expected += bias.repeat_interleave(cu.diff(), 0, output_size=m)
+        assert torch.equal(actual, expected)
         expected_low = features[source.clamp_min(0) // topk].masked_fill(
             (source < 0)[:, None], 0
         )

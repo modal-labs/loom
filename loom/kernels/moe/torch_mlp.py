@@ -26,10 +26,11 @@ class ReloadableWeight:
 if TYPE_CHECKING:
     from .blockscaled import _NativeWeight
     from .cute_mlp import ExpertBank
+    from .fp8_block import FP8BlockWeight
     from .inkling_quant import InklingPackedWeight
     from .mxfp8_training import MXFP8TrainingWeight
 
-    DecodableWeight = InklingPackedWeight | ReloadableWeight
+    DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
 
 
 def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:

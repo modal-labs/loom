@@ -125,7 +125,12 @@ class GptOssLM(TransformersLM[Backbone]):
         if attention == "auto":
             attention = "fa4" if accelerated or config.parallelism.cp > 1 else "eager"
         experts = config.experts
-        if experts == "auto":
+        # Peer routing selects the family-specific expert kernel in the MoE plan.
+        if (
+            experts == "auto"
+            and config.ep_backend != "peer"
+            and config.expert_compute == DType.BF16
+        ):
             if not accelerated:
                 experts = "eager"
             elif require_training_gpu(weight.device) == "blackwell":
@@ -161,16 +166,16 @@ class GptOssLM(TransformersLM[Backbone]):
         tokens_per_rank: int | None = None,
     ) -> None:
         """Give each owner a contiguous interval of checkpoint experts."""
-        from .experts import cute_forward, shard_experts
+        from .experts import routed_forward, shard_experts
 
         if self.expert_parallel is not None:
             raise ValueError("GPT-OSS expert parallelism is already configured")
-        if backend not in {"torch", "peer", "nvfp4-peer"}:
+        if backend not in {"torch", "peer"}:
             raise ValueError("GPT-OSS expert parallelism requires torch or peer")
         if backend != "torch":
             bank = self.backbone.layers[0].mlp.experts
-            if getattr(bank.forward, "__func__", None) is not cute_forward:
-                raise ValueError("peer EP requires the CuTe expert backend")
+            if getattr(bank.forward, "__func__", None) is not routed_forward:
+                raise ValueError("peer EP requires the auto or cute expert backend")
             if tokens_per_rank is not None and tokens_per_rank < 1:
                 raise ValueError("peer EP needs a positive token capacity per rank")
         shard_experts(self.backbone, ep.group)
@@ -211,7 +216,7 @@ class GptOssLM(TransformersLM[Backbone]):
                 experts_per_rank=bank.num_experts,
                 lora_rank=rank,
                 compute=getattr(bank, "forward_dtype", DType.BF16),
-                rounding_rng=self.rounding_rng,
+                rounding_rng=getattr(bank, "grad_rng", None),
             ),
         )
         self.peer_tokens_per_rank = tokens_per_rank
@@ -246,7 +251,7 @@ class GptOssLM(TransformersLM[Backbone]):
             raise ValueError(
                 "configure the expert mesh before forwarding a sharded GPT-OSS checkpoint"
             )
-        if self.ep_backend in ("peer", "nvfp4-peer") and not self.peer_tokens_per_rank:
+        if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
             getattr(self.backbone.layers[0].mlp.experts, "save_preactivation", None)
@@ -360,7 +365,7 @@ def configure_gpt_oss_training(
     save = activation_checkpointing.preactivation if activation_checkpointing else None
     for bank in model.expert_banks():
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
-    configure_experts(model.backbone, experts, compute=expert_compute)
+    expert_compute = configure_experts(model.backbone, experts, compute=expert_compute)
     rng = None
     if (
         expert_compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8)

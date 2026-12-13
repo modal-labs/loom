@@ -1,4 +1,4 @@
-"""Native FP4 grouped down projection with local or peer stores."""
+"""Block-scaled grouped down projection with local or peer stores."""
 
 from __future__ import annotations
 
@@ -24,9 +24,10 @@ from quack.gemm_tvm_ffi_utils import (
 )
 from quack.rounding import RoundingMode
 
+from ...numerics import DType
 from ..quack import round_bf16
-from .blockscaled import NativeFP4Weight, NativeMXFP4Weight
-from .inkling_dequant_cuda import cast_nvfp4_rows
+from .blockscaled import NativeMXFP4Weight, NativeMXFP8Weight, NativePeerWeight
+from .inkling_dequant_cuda import cast_mxfp8_rows, cast_nvfp4_rows
 from .mxfp4_cast import cast_mxfp4_rows
 from .scatter_gemm import _ScatterTile
 
@@ -42,11 +43,10 @@ def _compile(
     cluster_m: int,
     with_residual: bool,
     *,
-    adjoint: bool = False,
-    mxfp4: bool = False,
+    fmt: DType,
     with_bias: bool = False,
 ) -> tuple[Callable[..., None], type]:
-    nvfp4 = not (adjoint or mxfp4)
+    nvfp4 = fmt == DType.NVFP4
     ops = {
         "outer": ColVecLoad("outer"),
         "bias": RowVecLoad("bias"),
@@ -85,7 +85,7 @@ def _compile(
     cls = scatter._mint(
         tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
     )
-    value_dtype = Float8E4M3FN if adjoint else Float4E2M1FN
+    value_dtype = Float8E4M3FN if fmt == DType.MXFP8 else Float4E2M1FN
     scale_dtype = Float8E4M3FN if nvfp4 else Float8E8M0FNU
     a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
         value_dtype,
@@ -140,7 +140,7 @@ def _compile(
 def scatter_down(
     act: torch.Tensor,
     cu: torch.Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     slots: torch.Tensor | None,
     peer_tensor: torch.Tensor,
     residual: torch.Tensor | None = None,
@@ -155,8 +155,8 @@ def scatter_down(
     owns remote memory, inter-rank synchronization and the gradient calculation.
     Return the packed operand for exact replay when gate/up saves are compressed.
     """
-    if not isinstance(bank, NativeFP4Weight):
-        raise ValueError("down scatter requires a native MXFP4 or NVFP4 weight")
+    if not isinstance(bank, NativePeerWeight):
+        raise ValueError("down scatter requires a native block-scaled weight")
     experts, n, k = bank.shape
     m = act.size(0)
     if (
@@ -174,7 +174,7 @@ def scatter_down(
             for t in (act, cu, peer_tensor)
         )
     ):
-        raise ValueError("invalid native FP4 projection operands or expert offsets")
+        raise ValueError("invalid block-scaled projection operands or expert offsets")
     if slots is not None and (
         slots.shape != (m,)
         or slots.dtype != torch.int32
@@ -203,6 +203,9 @@ def scatter_down(
         if isinstance(bank, NativeMXFP4Weight):
             a = cast_mxfp4_rows(act, cu)
             packed = a.qdata, a.scale, None
+        elif isinstance(bank, NativeMXFP8Weight):
+            q, scales = cast_mxfp8_rows(act, cu)
+            packed = q, scales, None
         else:
             packed = cast_nvfp4_rows(act, cu, bank.expert_scales)
     scatter_packed_down(packed, cu, bank, slots, peer_tensor, residual, bias)
@@ -213,7 +216,7 @@ def scatter_down(
 def scatter_packed_down(
     packed: PackedDown,
     cu: torch.Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     slots: torch.Tensor | None,
     peer_tensor: torch.Tensor,
     residual: torch.Tensor | None,
@@ -221,9 +224,10 @@ def scatter_packed_down(
 ) -> None:
     """Keep the projection and BF16 additions identical for both store modes."""
     q, s, outer = packed
-    mxfp4 = isinstance(bank, NativeMXFP4Weight)
-    if (outer is None) != mxfp4:
+    if (outer is not None) != (bank.weight_format == DType.NVFP4):
         raise ValueError("only NVFP4 activations require an outer scale")
+    if q.dtype != bank.forward_operand.qdata.dtype:
+        raise ValueError("packed activation codes must match the expert format")
     m, n = q.size(0), bank.shape[1]
     with torch.cuda.device(bank.device):
         capability = torch.cuda.get_device_capability(bank.device)
@@ -235,7 +239,7 @@ def scatter_packed_down(
             config.tile_n,
             config.cluster_m,
             residual is not None,
-            mxfp4=mxfp4,
+            fmt=bank.weight_format,
             with_bias=bias is not None,
         )
         vectors = {}

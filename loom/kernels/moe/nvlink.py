@@ -241,6 +241,49 @@ def _grid(rows: int, width: int) -> tuple[int, int]:
     return (rows, triton.cdiv(width, 512))
 
 
+def gather_rows(
+    x: Tensor,
+    shared: Tensor | None,
+    source: Tensor,
+    topk: int,
+    plan: PeerPlan,
+    cu: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor | None, GateWaves | None]:
+    """Pull published BF16 rows, optionally overlapping each wave with W13."""
+    out = x.new_empty(source.numel(), x.size(1))
+    low = x.new_empty(source.numel(), shared.size(1) if shared is not None else 0)
+    low_ptrs = (
+        plan.pointers + 2 * plan.max_rows * x.size(1) if shared is not None else None
+    )
+
+    def gather(rows: slice, offsets: Tensor | None) -> None:
+        for result, ptrs in ((out[rows], plan.pointers), (low[rows], low_ptrs)):
+            if result.size(1):
+                width = result.size(1)
+                block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
+                _pull[(result.size(0), triton.cdiv(width, block))](
+                    ptrs,
+                    source[rows],
+                    result,
+                    width,
+                    topk,
+                    block,
+                    num_warps=4 if width >= 4096 else 8,
+                )
+
+    waves = None
+    if cu is not None:
+        assert plan.gate_chunk_rows is not None and plan.gather_stream is not None
+        # Advance this iterator inside the gate projection. Eagerly queuing
+        # every pull here lets the producer monopolize SMs before the first GEMM.
+        waves = stage_waves(
+            cu, source.numel(), plan.gate_chunk_rows, plan.gather_stream, gather
+        )
+    elif out.size(0):
+        gather(slice(None), None)
+    return out, low, low_ptrs, waves
+
+
 class _DispatchCtx(FunctionCtx[Tensor, Tensor | None]):
     plan: PeerPlan
 
@@ -257,39 +300,9 @@ class _Dispatch(Function):
         cu: Tensor | None,
     ) -> tuple[Tensor, Tensor, GateWaves | None]:
         plan.stage(x, extra=shared)
-        out = x.new_empty(source.numel(), x.size(1))
-        low = x.new_empty(source.numel(), shared.size(1) if shared is not None else 0)
-        low_ptrs = (
-            plan.pointers + 2 * plan.max_rows * x.size(1)
-            if shared is not None
-            else None
+        out, low, low_ptrs, waves = gather_rows(
+            x, shared, source, dest.size(1), plan, cu
         )
-
-        def gather(rows: slice, offsets: Tensor | None) -> None:
-            for result, ptrs in ((out[rows], plan.pointers), (low[rows], low_ptrs)):
-                if result.size(1):
-                    width = result.size(1)
-                    block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
-                    _pull[(result.size(0), triton.cdiv(width, block))](
-                        ptrs,
-                        source[rows],
-                        result,
-                        width,
-                        dest.size(1),
-                        block,
-                        num_warps=4 if width >= 4096 else 8,
-                    )
-
-        waves = None
-        if cu is not None:
-            assert plan.gate_chunk_rows is not None and plan.gather_stream is not None
-            # Advance this iterator inside the gate projection. Eagerly queuing
-            # every pull here lets the producer monopolize SMs before the first GEMM.
-            waves = stage_waves(
-                cu, source.numel(), plan.gate_chunk_rows, plan.gather_stream, gather
-            )
-        elif out.size(0):
-            gather(slice(None), None)
         ctx.save_for_backward(dest, low_ptrs)
         ctx.plan = plan
         return out, low, waves

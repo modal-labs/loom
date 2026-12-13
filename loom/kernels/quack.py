@@ -26,6 +26,9 @@ else:
     from quack.gemm_interface import gemm as gemm
 
 
-def round_bf16(x: F2) -> F2:
+def round_bf16[T: (F2, Float32)](x: T) -> T:
+    # Hopper epilogues work on scalar lanes, Blackwell on packed FP32 pairs.
+    if isinstance(x, Float32):
+        return x.to(BFloat16).to(Float32)
     # QuACK declares both lanes as object. In a GEMM epilogue they are CuTe FP32 scalars.
-    return F2(x.lo.to(BFloat16).to(Float32), x.hi.to(BFloat16).to(Float32))  # ty: ignore[missing-attribute]
+    return F2(x.lo.to(BFloat16).to(Float32), x.hi.to(BFloat16).to(Float32))

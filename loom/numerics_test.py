@@ -12,10 +12,13 @@ def test_public_dtypes_and_policy_json_roundtrip() -> None:
     for native in (torch.float32, torch.float16, torch.bfloat16):
         assert DType.from_torch(native).as_torch() == native
         assert not DType.from_torch(native).is_block_scaled
-    for packed in (DType.MXFP8, DType.MXFP4, DType.NVFP4):
+    for packed in (DType.FP8_BLOCK, DType.MXFP8, DType.MXFP4, DType.NVFP4):
         assert packed.is_block_scaled
         with pytest.raises(ValueError, match="block-scaled"):
             packed.as_torch()
+    assert (
+        ParameterNumerics.from_dict({"storage": "fp8_block"}).storage is DType.FP8_BLOCK
+    )
     with pytest.raises(ValueError):
         DType.from_torch(torch.uint8)
 

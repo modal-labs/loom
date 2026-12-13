@@ -19,30 +19,10 @@ def expert_shards(model: nn.Module) -> set[nn.Parameter]:
 
 
 def default_ep_backend(ep: int) -> str:
-    """Use direct peer waves only for a local Blackwell group with P2P access."""
-    import os
+    """Use direct peer communication on a supported local fabric."""
+    from .hardware import peer_gpu_family
 
-    import torch
-
-    from .hardware import training_gpu_family
-
-    if ep <= 1 or torch.cuda.device_count() < ep:
-        return "torch"
-    world = int(os.environ.get("WORLD_SIZE", ep))
-    if world > int(os.environ.get("LOCAL_WORLD_SIZE", torch.cuda.device_count())):
-        return "torch"
-    if world > torch.cuda.device_count() or world % ep:
-        return "torch"
-    for i in range(world):
-        if training_gpu_family(i) != "blackwell":
-            return "torch"
-        for j in range(i // ep * ep, i):
-            if not (
-                torch.cuda.can_device_access_peer(i, j)
-                and torch.cuda.can_device_access_peer(j, i)
-            ):
-                return "torch"
-    return "peer"
+    return "peer" if peer_gpu_family(ep) is not None else "torch"
 
 
 @dataclass(frozen=True)
@@ -207,8 +187,12 @@ class Parallelism:
             if backend != "torch":
                 raise ValueError("an expert-parallel backend requires ep > 1")
             return None
-        if backend not in {"torch", "peer", "nvfp4-peer"}:
+        if backend not in {"torch", "peer"}:
             raise ValueError("EP backend must be torch or peer")
+        if backend != "torch" and default_ep_backend(self.ep) != "peer":
+            raise ValueError(
+                "peer EP requires local Hopper or Blackwell GPUs with mutual P2P access"
+            )
         configure = getattr(model, "configure_expert_parallel", None)
         if configure is None:
             raise ValueError("this model does not implement expert parallelism")

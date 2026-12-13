@@ -10,6 +10,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 
 from loom.flops import FlopCount, current_flop_slot
+from loom.hardware import training_gpu_family
 from loom.layers import LoRALinear
 
 from .packed import PackedExperts
@@ -186,6 +187,13 @@ def expert_precision(model: GptOssLM, backend: str, pretrained: bool) -> dict[st
             "projection_backend": backend,
         }
     ep = model.expert_parallel
+    if (
+        model.ep_backend == "peer"
+        and training_gpu_family(banks[0].down_proj_bias.device) == "hopper"
+    ):
+        metadata["projection_backend"] = (
+            "hopper_peer_transient_bf16" if packed else "hopper_peer_bf16"
+        )
     degree = ep.group.size() if ep is not None else 1
     sharded = set(model.expert_sharded_parameters()) if ep is not None else set()
     logical_elements *= degree

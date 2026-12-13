@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Literal
 
 import torch
@@ -27,6 +28,30 @@ def _sm(device: torch.device | int) -> int:
 def training_gpu_family(device: torch.device | int) -> TrainingGPU | None:
     """Identify a supported device without requiring one for optional kernels."""
     return _TRAINING_GPUS.get(_sm(device))
+
+
+def peer_gpu_family(ep: int) -> TrainingGPU | None:
+    """Return the common GPU family if every local EP group has mutual P2P."""
+    if ep <= 1:
+        return None
+    visible = torch.cuda.device_count()
+    world = int(os.environ.get("WORLD_SIZE", ep))
+    local = int(os.environ.get("LOCAL_WORLD_SIZE", visible))
+    if world > min(visible, local) or world < ep or world % ep:
+        return None
+    family = training_gpu_family(0)
+    if family is None:
+        return None
+    for i in range(1, world):
+        if training_gpu_family(i) != family:
+            return None
+        for j in range(i // ep * ep, i):
+            if not (
+                torch.cuda.can_device_access_peer(i, j)
+                and torch.cuda.can_device_access_peer(j, i)
+            ):
+                return None
+    return family
 
 
 def require_training_gpu(device: torch.device) -> TrainingGPU:

@@ -27,9 +27,10 @@ from loom.cli import (
     default_microbatch_tokens,
     parallelism_from_args,
 )
-from loom.hardware import resolve_peak
+from loom.hardware import require_training_gpu, resolve_peak
 from loom.layers import LoRALinear
 from loom.models import MODEL_NAMES, CausalLM, build_model
+from loom.models.gpt_oss.packed import packed_expert_formats
 from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
 from loom.train import (
@@ -68,7 +69,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         attention="fa4",
         experts="fused"
         if args.expert_compute == DType.BF16 and args.ep_backend == "torch"
-        else "cute",
+        else "auto",
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
@@ -93,6 +94,9 @@ def _run_steps(
     training: PreparedTraining,
 ) -> None:
     rank = dist.get_rank() if dist.is_initialized() else 0
+    storage, compute = packed_expert_formats(
+        DType(args.expert_compute), require_training_gpu(device)
+    )
     runner, optimizer = training.model, training.optimizer
     head_chunk_size = training.head_chunk_size
     batches = sharegpt_batches(
@@ -146,9 +150,11 @@ def _run_steps(
                         head_backend=model.lm_head.loom_head_backend,
                         activation_checkpointing=args.activation_checkpointing,
                         ep_backend=training.ep_backend,
-                        expert_compute=args.expert_compute,
+                        expert_weights=storage,
+                        expert_compute=compute,
+                        requested_expert_compute=args.expert_compute,
                         expert_grad_rounding=args.expert_grad_rounding
-                        if args.expert_compute != DType.BF16
+                        if compute != DType.BF16
                         else None,
                         **metrics,
                     ),
@@ -222,7 +228,7 @@ def main() -> None:
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
         default="bf16",
-        help="GPT-OSS expert GEMM operand format; native block-scaled compute requires Blackwell",
+        help="GPT-OSS expert format. Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     add_checkpoint_arguments(parser)
     parser.add_argument(
@@ -230,11 +236,6 @@ def main() -> None:
         choices=("nearest", "stochastic"),
         default="stochastic",
         help="round BF16 activation gradients when casting them to MXFP8 in block-scaled experts",
-    )
-    parser.add_argument(
-        "--ep-backend",
-        choices=("torch", "peer"),
-        help="defaults to peer on local, peer-addressable Blackwell GPUs",
     )
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument(
@@ -326,9 +327,7 @@ def main() -> None:
                 *sys.argv[1:],
             ],
         )
-    with training_device(
-        blackwell_only=args.expert_compute != DType.BF16 or args.ep_backend == "peer"
-    ) as device:
+    with training_device() as device:
         train(args, layout, device)
 
 

@@ -381,3 +381,4 @@ class NativeNVFP4Weight(_NativeWeight):
 
 
 NativeFP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
+NativePeerWeight = NativeFP4Weight | NativeMXFP8Weight

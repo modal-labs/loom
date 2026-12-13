@@ -87,14 +87,17 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     assert bench.parse_args().head_chunk_size == 0
 
 
-def test_peer_default_requires_a_local_blackwell_fabric(
+@pytest.mark.parametrize(("major", "backend"), [(9, "auto"), (10, "cute")])
+def test_peer_default_requires_a_local_supported_fabric(
+    major: int,
+    backend: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (10, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (major, 0))
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
     argv = [
         "bench",
@@ -111,8 +114,20 @@ def test_peer_default_requires_a_local_blackwell_fabric(
     for dtype in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
         monkeypatch.setattr(sys, "argv", [*argv, dtype])
         args = bench.parse_args()
-        assert (args.ep_backend, args.experts) == ("peer", "cute")
+        assert (args.ep_backend, args.experts) == ("peer", backend)
         assert args.activation_checkpointing is ActivationCheckpointing.MOE_MXFP8
+        if major == 9:
+            assert args.expert_weights == "mxfp4"
+    monkeypatch.setattr(
+        sys, "argv", [*argv, "bf16", "--cp", "2", "--expert-weights", "bf16"]
+    )
+    args = bench.parse_args()
+    assert args.parallelism == Parallelism(num_gpus=2, ep=2, cp=2)
+    assert (args.ep_backend, args.experts, args.expert_weights) == (
+        "peer",
+        backend,
+        "bf16",
+    )
     monkeypatch.setattr(sys, "argv", [*argv, "bf16", "--ep-backend", "torch"])
     args = bench.parse_args()
     assert args.ep_backend == "torch"
@@ -122,6 +137,11 @@ def test_peer_default_requires_a_local_blackwell_fabric(
     assert bench.parse_args().ep_backend == "torch"
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: i > j)
+    assert bench.parse_args().ep_backend == "torch"
+    with pytest.raises(ValueError, match="mutual P2P access"):
+        args.parallelism.configure_experts(torch.nn.Module(), backend="peer")
+    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, 0))
     assert bench.parse_args().ep_backend == "torch"
 
 

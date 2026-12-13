@@ -1,4 +1,4 @@
-"""Run with pytest on two peer-addressable Blackwell GPUs."""
+"""Peer projections and their adjoints against all-to-all on two NVLink GPUs."""
 
 from __future__ import annotations
 
@@ -12,9 +12,7 @@ from torch import Tensor
 from loom.numerics import DType
 
 GateUpBackend = Literal["peer", "staged"]
-FP4 = Literal["mxfp4", "nvfp4"]
-
-pytestmark = pytest.mark.gpu(count=2, sm=(100, 103))
+NativeFormat = Literal["mxfp4", "nvfp4", "mxfp8"]
 
 
 class _ActivationOptions(TypedDict, total=False):
@@ -29,11 +27,15 @@ def _check_peer(
     align_experts: bool = False,
     fuse_gate_grad_cast: bool = False,
     mixed: bool = False,
-    biased: FP4 | None = None,
+    biased: NativeFormat | None = None,
 ) -> None:
-    from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeNVFP4Weight
-    from loom.kernels.moe.fp4_peer import fp4_peer_moe, prepare_fp4_peer_moe
+    from loom.kernels.moe.blockscaled import (
+        NativeMXFP4Weight,
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.native_peer import native_peer_moe, prepare_native_peer_moe
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
@@ -68,10 +70,10 @@ def _check_peer(
                 rounding_rng=seed_gen,
             ),
         )
-        plan = prepared._fp4
+        plan = prepared._peer
         assert plan is not None
     else:
-        plan = prepare_fp4_peer_moe(
+        plan = prepare_native_peer_moe(
             group,
             dev,
             tokens=t,
@@ -92,7 +94,9 @@ def _check_peer(
 
         def packed_weight(n: int, width: int) -> InklingPackedWeight:
             w = torch.randn(e, n, width, dtype=torch.bfloat16, device=dev) * width**-0.5
-            return InklingPackedWeight.quantize(w, "nvfp4")
+            return InklingPackedWeight.quantize(
+                w, "mxfp8" if biased == "mxfp8" else "nvfp4"
+            )
 
         def mx_bank(n: int, width: int) -> NativeMXFP4Weight:
             shape = (e, n, width // 32)
@@ -102,6 +106,9 @@ def _check_peer(
 
         if biased == "mxfp4":
             gu, down = mx_bank(2 * i, h), mx_bank(h, i)
+        elif biased == "mxfp8":
+            gu = NativeMXFP8Weight.prepare(packed_weight(2 * i, h))
+            down = NativeMXFP8Weight.prepare(packed_weight(h, i))
         else:
             packed_gu, packed_down = packed_weight(2 * i, h), packed_weight(h, i)
             gu = NativeNVFP4Weight.prepare(packed_gu, adjoint_mode="dynamic-rne")
@@ -171,7 +178,7 @@ def _check_peer(
                     )
                 elif peer and not biased:
                     ys.append(
-                        fp4_peer_moe(
+                        native_peer_moe(
                             x,
                             ids,
                             s,
@@ -324,6 +331,7 @@ def _worker(rank: int, store: str) -> None:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
         _check_peer(dev, backend="peer")
         _check_peer(dev, fuse_gate_grad_cast=True)
+        _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")
         _check_peer(dev, biased="nvfp4")
         _check_peer(dev, mixed=True, align_experts=True, fuse_gate_grad_cast=True)
@@ -331,5 +339,121 @@ def _worker(rank: int, store: str) -> None:
         dist.destroy_process_group()
 
 
-def test_fp4_peer_reuse_matches_native_all_to_all(peer_store: str) -> None:
+@pytest.mark.gpu(count=2, sm=(100, 103))
+def test_blockscaled_peer_reuse_matches_native_all_to_all(peer_store: str) -> None:
     torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)
+
+
+def _check_bf16(dev: torch.device) -> None:
+    from loom.kernels.moe.fp8_block import FP8BlockWeight
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.mxfp4_reference import decode_weight
+    from loom.kernels.moe.native_peer import PeerBank
+    from loom.kernels.moe.torch_mlp import ReloadableWeight
+    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+
+    group = dist.group.WORLD
+    assert group is not None
+    rank = dist.get_rank()
+    torch.manual_seed(324 + rank)
+    t, k, e, h, i, r = 131 - 17 * rank, 2, 3, 256, 128, 8
+    reference = build_moe_plan(dev, group=group, backend="torch")
+    prepared = build_moe_plan(
+        dev,
+        group=group,
+        peer=MoEWorkspace(
+            tokens_per_rank=131, topk=k, hidden=h, experts_per_rank=e, lora_rank=r
+        ),
+    )
+    assert prepared._peer is not None
+    prepared._peer.gate_chunk_rows = 73
+    row = torch.arange(t, device=dev)
+    ids = torch.stack(((row + rank) % e, torch.full_like(row, e + 1)), dim=-1).int()
+    x = torch.randn(t, h, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    scores = torch.rand(t, k, device=dev, requires_grad=True)
+    shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
+    factors = tuple(
+        (torch.randn(shape, device=dev) * shape[-1] ** -0.5).requires_grad_()
+        for shape in shapes
+    )
+    for idx in (0, 2, 5):
+        dist.broadcast(factors[idx].detach(), src=0, group=group)
+
+    def weight(fmt: DType, n: int, width: int) -> PeerBank:
+        w = torch.randn(e, width, n, device=dev, dtype=x.dtype).mT * width**-0.5
+        if fmt == DType.BF16:
+            return w.requires_grad_()
+        if fmt == DType.FP8_BLOCK:
+            scales = torch.full((e, n // 128, width // 128), 0.013, device=dev)
+            return FP8BlockWeight(
+                (w / 0.013).to(torch.float8_e4m3fn).contiguous(), scales
+            )
+        if fmt == DType.MXFP4:
+            blocks = torch.randint(
+                256, (e, n, width // 32, 16), dtype=torch.uint8, device=dev
+            )
+            exponents = torch.randint(
+                120, 124, blocks.shape[:-1], dtype=torch.uint8, device=dev
+            )
+            return ReloadableWeight(
+                w.shape, dev, lambda: decode_weight(blocks, exponents)
+            )
+        return InklingPackedWeight.quantize(w, fmt)
+
+    try:
+        for fmt in (DType.BF16, DType.FP8_BLOCK, DType.MXFP8, DType.NVFP4, DType.MXFP4):
+            w1, w2 = weight(fmt, 2 * i, h), weight(fmt, h, i)
+            train = fmt == DType.BF16
+            b1, b2 = (
+                torch.randn(e, n, device=dev, dtype=x.dtype, requires_grad=train)
+                for n in (2 * i, h)
+            )
+            lora = () if train else factors
+            params = (x, scores, *lora)
+            if isinstance(w1, Tensor) and isinstance(w2, Tensor):
+                params += (w1, w2, b1, b2)
+
+            def run(peer: bool) -> tuple[Tensor, ...]:
+                y = run_moe(
+                    prepared if peer else reference,
+                    x,
+                    ids,
+                    scores,
+                    w1,
+                    w2,
+                    # Use FP32 scatter-add for the reference bias gradients.
+                    gate_up_bias=b1 if peer else b1.float(),
+                    down_bias=b2 if peer else b2.float(),
+                    lora=lora or None,
+                )
+                return y.detach(), *torch.autograd.grad(y, params, dy)
+
+            ref, actual = run(False), run(True)
+            errors = torch.stack(
+                [
+                    (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)
+                    for a, b in zip(actual, ref, strict=True)
+                ]
+            )
+            dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+            assert errors[0] < 0.001 and errors.max() < 0.012, (fmt, errors.tolist())
+    finally:
+        prepared.close()
+
+
+def _bf16_worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    try:
+        _check_bf16(dev)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, sm=(90, 100, 103))
+def test_bf16_peer_matches_all_to_all(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_bf16_worker, args=(peer_store,), nprocs=2)

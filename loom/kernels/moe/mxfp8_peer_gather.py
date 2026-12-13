@@ -11,7 +11,7 @@ from torch import Tensor
 from ..quack import gemm
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from ..triton_utils import next_power_of_2
-from .blockscaled import NativeFP4Weight
+from .blockscaled import NativePeerWeight
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvlink import PeerPlan
 
@@ -20,7 +20,7 @@ from .nvlink import PeerPlan
 def gather_down_grad(
     source: Tensor,
     cu: Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     route: PeerPlan,
     topk: int,
     *,
@@ -75,7 +75,7 @@ def push_down_grad(
     source: Tensor,
     dest: Tensor,
     cu: Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     route: PeerPlan,
     topk: int,
     *,

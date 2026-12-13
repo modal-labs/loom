@@ -8,8 +8,9 @@ from quack.gemm_config import blockscaled_default_config
 from quack.gemm_tvm_ffi_utils import make_scheduler_args, make_varlen_args
 from torch import Tensor
 
+from ...numerics import DType
 from ..rounding_rng import RoundingReservation, SeedGenerator
-from .blockscaled import NativeFP4Weight
+from .blockscaled import NativePeerWeight
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvfp4_peer_scatter import _compile
 
@@ -18,7 +19,7 @@ from .nvfp4_peer_scatter import _compile
 def scatter_input_grad(
     grad: Tensor,
     cu: Tensor,
-    bank: NativeFP4Weight,
+    bank: NativePeerWeight,
     slots: Tensor,
     peer_tensor: Tensor,
     *,
@@ -79,7 +80,7 @@ def scatter_input_grad(
             tile_n,
             config.cluster_m,
             False,
-            adjoint=True,
+            fmt=DType.MXFP8,
         )
         q, scales = (
             cast_mxfp8_rows(grad, cu, rounding=rounding)

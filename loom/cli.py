@@ -20,6 +20,11 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
         "--ep", type=int, default=1, help="ranks distributing the model's experts"
     )
     parser.add_argument(
+        "--ep-backend",
+        choices=("torch", "peer"),
+        help="defaults to peer on local Hopper or Blackwell GPUs with mutual P2P access",
+    )
+    parser.add_argument(
         "--fsdp",
         type=int,
         default=1,

@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.hardware import TrainingGPU
 from loom.kernels.moe.mxfp4_reference import decode_weight, reference_projection
 from loom.numerics import DType
 
@@ -28,6 +29,15 @@ if TYPE_CHECKING:
     from loom.layers.expert_lora import ExpertLoRA
 
     from .experts import DenseExperts
+
+
+def packed_expert_formats(requested: DType, family: TrainingGPU) -> tuple[DType, DType]:
+    """Resolve resident storage and GEMM arithmetic for an MXFP4 checkpoint."""
+    if requested == DType.FP8_BLOCK:
+        raise ValueError("GPT-OSS checkpoints do not provide 128x128 scales")
+    if family == "hopper" and requested.is_block_scaled:
+        return requested, DType.BF16
+    return DType.MXFP4, requested
 
 
 def eager_activation(
@@ -180,14 +190,49 @@ class PackedExperts(BlockScaledModule):
 
     def _decode(self, name: str) -> Tensor:
         weight: BlockScaledTensor = getattr(self, name)
-        return decode_weight(*weight.parts)
+        if weight.format == DType.MXFP4:
+            return decode_weight(*weight.parts)
+        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+
+        return InklingPackedWeight(
+            weight.format, weight.blocks, weight.scales, weight.expert_scales
+        ).dequantize()
+
+    @property
+    def storage_dtype(self) -> DType:
+        weight = self.gate_up_proj
+        if isinstance(weight, DTensor):
+            weight = weight.to_local()
+        assert isinstance(weight, BlockScaledTensor)
+        return weight.format
+
+    def prepare_storage(self, storage: DType) -> None:
+        """Convert each frozen projection once before sharding, releasing its old bytes."""
+        if storage == self.storage_dtype:
+            return
+        if self._sharded or self.storage_dtype != DType.MXFP4:
+            raise ValueError(
+                "reload the MXFP4 checkpoint before changing expert storage"
+            )
+        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+
+        self.clear_native_operands()
+        for name in ("gate_up_proj", "down_proj"):
+            packed = InklingPackedWeight.quantize(self._decode(name), storage)
+            weight = BlockScaledTensor(
+                packed.values,
+                packed.block_scales,
+                packed.expert_scales,
+                format=storage,
+            )
+            setattr(self, name, nn.Parameter(weight, requires_grad=False))
 
     def native_projections(self) -> tuple[ExpertBank, ...]:
         """Cache prepared operands only when the owner retains its weights."""
         banks = {"gate_up_proj": self.gate_up_proj, "down_proj": self.down_proj}
         if self.forward_dtype == DType.BF16:
-            if not self._sharded:
-                return tuple(decode_weight(*weight.parts) for weight in banks.values())
+            # Decode a single projection on demand. Saving both decoded banks
+            # for dX would retain BF16 copies for every layer until backward.
             from loom.kernels.moe.torch_mlp import ReloadableWeight
 
             return tuple(
@@ -243,7 +288,12 @@ class PackedExperts(BlockScaledModule):
     @property
     def precision_metadata(self) -> dict[str, Any]:
         return {
-            "resident_format": "mxfp4_e2m1_e8m0",
+            "resident_format": {
+                DType.MXFP4: "mxfp4_e2m1_e8m0",
+                DType.MXFP8: "mxfp8_e4m3_e8m0",
+                DType.NVFP4: "nvfp4_e2m1_e4m3",
+            }[self.storage_dtype],
+            "resident_dtype": self.storage_dtype.value,
             "forward_arithmetic": self.forward_dtype.value,
             "input_gradient_arithmetic": self.backward_dtype.value,
             "projection_backend": self.projection_backend,

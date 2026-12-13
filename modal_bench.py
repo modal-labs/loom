@@ -13,8 +13,8 @@ import modal
 app = modal.App("loom-bench")
 gpu = os.environ.get("LOOM_GPU", "H200")
 platform = "linux/arm64" if gpu.split(":")[0] == "GB200" else None
-if modal.is_local() and gpu.split(":")[0] in ("B300", "GB200"):
-    # Grace hosts use runc. B300 peers exchange CUDA allocation FDs locally.
+if modal.is_local() and gpu.split(":")[0] in ("H100", "H200", "B200", "B300", "GB200"):
+    # Grace hosts use runc. NVLink peers exchange CUDA allocation FDs locally.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
 base_image = (
     modal.Image.from_registry(

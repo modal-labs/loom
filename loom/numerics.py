@@ -18,19 +18,21 @@ class DType(StrEnum):
     FP32 = "fp32"
     FP16 = "fp16"
     BF16 = "bf16"
+    FP8_BLOCK = "fp8_block"
     MXFP8 = "mxfp8"
     MXFP4 = "mxfp4"
     NVFP4 = "nvfp4"
 
     @property
     def is_block_scaled(self) -> bool:
-        return self in (DType.MXFP8, DType.MXFP4, DType.NVFP4)
+        """Whether the encoded values require separate per-block scales."""
+        return self in (DType.FP8_BLOCK, DType.MXFP8, DType.MXFP4, DType.NVFP4)
 
     def as_torch(self) -> torch.dtype:
         """Return a scalar tensor dtype. Block-scaled formats need values and scales."""
         import torch
 
-        if self.is_block_scaled:
+        if self not in _SCALAR_DTYPES:
             raise ValueError(
                 f"{self} is a block-scaled format with no single torch dtype"
             )

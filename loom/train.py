@@ -6,7 +6,7 @@ import os
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 import torch
@@ -91,6 +91,11 @@ def prepare_model(
     """
     layout = config.parallelism
     layout.validate_runtime(dist.get_world_size() if dist.is_initialized() else 1)
+    backend = config.ep_backend or default_ep_backend(layout.ep)
+    if config.ep_backend is None:
+        # Expert kernel selection needs the resolved transport, including when
+        # the host runtime supplies the EP group and defers workspace sizing.
+        config = replace(config, ep_backend=backend)
     if config.head_backend != "eager":
         head = getattr(model, "lm_head", None)
         if head is None or not config.head_chunk_size:
@@ -139,7 +144,6 @@ def prepare_model(
                 configure_cp(backend=config.attention)
 
     tokens = config.microbatch_tokens
-    backend = config.ep_backend or default_ep_backend(layout.ep)
     if backend != "torch" and tokens is None and expert_parallel is None:
         raise ValueError("peer training requires microbatch_tokens per context group")
     ep_backend = layout.configure_experts(
@@ -241,7 +245,9 @@ def training_device(*, blackwell_only: bool = False) -> Generator[torch.device]:
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     family = require_training_gpu(device)
     if blackwell_only and family != "blackwell":
-        raise ValueError("CuTe experts and peer EP require a Blackwell GPU")
+        raise ValueError(
+            "CuTe experts and native block-scaled compute require Blackwell"
+        )
     torch.cuda.set_device(device)
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         # Peer workspaces register symmetric memory before the first collective.

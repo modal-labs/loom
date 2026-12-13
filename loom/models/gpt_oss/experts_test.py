@@ -159,8 +159,8 @@ def test_cute_gpt_oss_model_forward_backward() -> None:
             assert diff["relative_l2"] < 0.06, (name, diff)
 
 
-def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
-    from loom.models.gpt_oss.experts import cute_forward
+def test_routed_rejects_expert_factor_override_before_kernel_launch() -> None:
+    from loom.models.gpt_oss.experts import routed_forward
 
     pytest.importorskip("transformers")
     model = build_test_gpt_oss(
@@ -171,7 +171,7 @@ def test_cute_rejects_expert_factor_override_before_kernel_launch() -> None:
     bank = model.backbone.layers[0].mlp.experts
     bank.moe_plan = build_moe_plan("cpu")
     with pytest.raises(ValueError, match="BF16 operand compute"):
-        cute_forward(
+        routed_forward(
             bank,
             torch.empty(1, 64),
             torch.empty(1, 2, dtype=torch.int64),
@@ -194,6 +194,9 @@ def test_growing_peer_workspace_preserves_activation_replay() -> None:
     assert [
         call.kwargs["save_preactivation"] for call in build_plan.call_args_list
     ] == [DType.MXFP8] * 2
+    for call in build_plan.call_args_list:
+        assert call.kwargs["backend"] == "auto"
+        assert call.kwargs["peer"].compute == DType.BF16
     first.close.assert_called_once()
     assert all(layer.mlp.experts.moe_plan is second for layer in model.backbone.layers)
     model.close_expert_parallel()
