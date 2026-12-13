@@ -1,11 +1,13 @@
-"""Qwen sparse attention mask for FlashAttention-4 varlen forward and backward."""
+"""Masked FlashAttention-4 for devices without cuDNN QSA support."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import cutlass
 import cutlass.cute as cute
 import torch
-from flash_attn.cute import flash_attn_varlen_func
+from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
@@ -13,7 +15,7 @@ from .fa4 import _offsets
 
 
 @cute.jit
-def _mask(
+def _scalar_mask(
     scores: cute.TensorSSA,
     b: cute.TensorSSA,
     h: cute.TensorSSA,
@@ -31,10 +33,6 @@ def _mask(
     keep = (word >> (group & 31)) & 1
     bias = -cutlass.Float32.inf if keep == 0 else cutlass.Float32(0.0)
     return scores + bias
-
-
-# Four adjacent keys in a score fragment use the same bit.
-_mask.__vec_size__ = 4
 
 
 @cute.jit
@@ -59,6 +57,16 @@ def attention(
     lengths: tuple[tuple[int, int], ...],
     flags: Tensor | None,
 ) -> Tensor:
+    options: dict[str, Any] = dict(
+        causal=True,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+        pack_gqa=False,
+        score_mod=_scalar_mask if flags is not None else None,
+        score_mod_bwd=_backward if flags is not None else None,
+        aux_tensors=[flags] if flags is not None else None,
+    )
+    if len(lengths) == 1:
+        return flash_attn_func(q[None], k[None], v[None], **options)[0][0]
     q_lengths, k_lengths = zip(*lengths, strict=True)
     return flash_attn_varlen_func(
         q,
@@ -68,10 +76,5 @@ def attention(
         cu_seqlens_k=_offsets(k_lengths, q.device),
         max_seqlen_q=max(q_lengths),
         max_seqlen_k=max(k_lengths),
-        causal=True,
-        deterministic=torch.are_deterministic_algorithms_enabled(),
-        pack_gqa=False,
-        score_mod=_mask if flags is not None else None,
-        score_mod_bwd=_backward if flags is not None else None,
-        aux_tensors=[flags] if flags is not None else None,
+        **options,
     )[0]

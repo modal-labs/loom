@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from loom.hardware import require_training_gpu
@@ -70,6 +71,9 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
                 setattr(owner, name, value)
     if tied:
         model.lm_head.weight = model.backbone.embed_tokens.weight
+    if pieces and dist.is_initialized():
+        # Only the host's writer loaded the split tensors into shared memory.
+        dist.barrier()
 
 
 def build_hybrid(

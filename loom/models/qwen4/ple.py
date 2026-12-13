@@ -101,7 +101,14 @@ class PLE(nn.Module):
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
         indices = _hash(self.ple_embedding, input_ids, positions, context_parallel)
-        features = self.ple_embedding.ngram_embedding(indices).flatten(-2)
+        table = self.ple_embedding.ngram_embedding
+        if indices.is_cuda:
+            from loom.kernels.host_embedding import host_embedding
+
+            features = host_embedding(table.weight, indices)
+        else:
+            features = table(indices)
+        features = features.flatten(-2)
         # A signed square root softens each stream's key/query score before gating.
         key = self.norm_key(self.key_proj(features))
         dot = (key * self.norm_query(hidden)).unflatten(-1, (-1, self.width)).sum(-1)

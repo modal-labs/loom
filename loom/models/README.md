@@ -28,11 +28,17 @@ Blackwell decodes each projection to BF16 for forward and backward. Hopper uses 
 
 These presets train LoRA adapters on the frozen BF16 text decoder. Vision and multi-token prediction weights are skipped. Use `--weights pretrained` with the benchmark. The SFT example loads the pinned checkpoint automatically.
 
-CP splits the microbatch into contiguous ranges and keeps each document's convolution and recurrent state separate. Gated DeltaNet exchanges recurrent state and a short convolution history across ranks. Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
+CP splits the microbatch into contiguous ranges. Gated DeltaNet exchanges recurrent state and convolution history across ranks while keeping documents separate. It uses FlashQLA for 128-wide BF16 heads on Blackwell and FLA otherwise. The first FlashQLA run compiles TileLang kernels with NVCC.
+
+Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
 
 On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
 
-Qwen4 adds parallel residual streams, a split n-gram embedding table and indexed attention. Short contexts use masked FA4. Long contexts gather the selected key groups directly. The table lists checkpoint limits. GPU memory and parallelism determine the practical training limit.
+Qwen4 uses parallel residual streams and indexed attention. Blackwell uses cuDNN indexed QSA and Hopper uses masked FA4. CP keeps queries local and gathers the visible keys and values.
+
+Qwen4-35B-A3B shares **38.15 GiB of pinned memory per host** for its frozen BF16 n-gram table. Each GPU reads only the selected rows. FSDP and DDP leave the table on the host.
+
+The table lists checkpoint limits. GPU memory and parallelism determine the practical training limit.
 
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
@@ -40,7 +46,7 @@ LOOM_GPU=B300 uv run modal run -m modal_train::main \
 
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
-    --context-length 8192 --microbatch-tokens 65536 --steps 2
+    --context-length 65536 --microbatch-tokens 65536 --steps 2
 
 LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
     --model qwen4-35b-a3b --cp 4 --ep 4 \

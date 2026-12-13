@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
+from loom.host_memory import host_writer, shared_pinned_like
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
@@ -43,13 +45,13 @@ class Layer(nn.Module):
         cp = inputs.cp
         if self.ple is not None:
             hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
-        x, gates = self.attn_hyper_connection(hidden)
+        x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
             update = self.self_attn(x, inputs.rotary, inputs.packed, cp)
         hidden = inject(hidden, update, gates)
-        x, gates = self.mlp_hyper_connection(hidden)
+        x, hidden, gates = self.mlp_hyper_connection(hidden)
         return inject(hidden, self.mlp(x), gates)
 
 
@@ -72,18 +74,34 @@ class Qwen4Decoder(Decoder):
 
 
 class Qwen4Moe(Qwen3_5Moe):
+    def __init__(self, decoder: Qwen4Decoder) -> None:
+        super().__init__(decoder)
+        self.host_parameter_names = tuple(
+            f"{name}.ple_embedding.ngram_embedding.weight"
+            for name, module in self.named_modules()
+            if isinstance(module, PLE)
+        )
+
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
-        # Stream the large n-gram table directly into row-major slices.
+        # Load all shards straight into the final host allocation. Each GPU
+        # only needs the rows of this frozen table selected by its own tokens.
         config = cast("Qwen4ExpTextConfig", self.backbone.config)
         parts = config.split_ngram_parts
         assert parts and config.ple_layer_ids
-        prefix = f"model.language_model.layers.{config.ple_layer_ids[0] - 1}.ple.ple_embedding.ngram_embedding"
+        (key,) = self.host_parameter_names
+        prefix = key.removesuffix(".weight")
         table = self.get_submodule(prefix)
         assert isinstance(table, nn.Embedding)
-        weight = torch.empty_like(table.weight, device=device)
+        weight = (
+            shared_pinned_like(table.weight, device)
+            if device.type == "cuda"
+            else torch.empty_like(table.weight, device="cpu")
+        )
         table.weight = nn.Parameter(weight, requires_grad=False)
+        if not host_writer(weight):
+            return {key: {}}
         return {
-            f"{prefix}.weight": {
+            key: {
                 f"{prefix}.shard_{i}.weight": part
                 for i, part in enumerate(weight.chunk(parts))
             }
@@ -91,6 +109,20 @@ class Qwen4Moe(Qwen3_5Moe):
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
+        # A caller using from_config or assigning a state dict can bypass the
+        # streaming loader. Restore the host placement before DDP/FSDP setup.
+        device = self.backbone.embed_tokens.weight.device
+        if device.type == "cuda":
+            for name in self.host_parameter_names:
+                table = self.get_submodule(name.removesuffix(".weight"))
+                assert isinstance(table, nn.Embedding)
+                if not table.weight.is_pinned():
+                    host = shared_pinned_like(table.weight, device)
+                    if host_writer(host):
+                        host.copy_(table.weight.detach())
+                    if dist.is_initialized():
+                        dist.barrier()
+                    table.weight = nn.Parameter(host, requires_grad=False)
         for module in self.modules():
             if isinstance(module, HyperConnection):
                 module.recompute_read = (

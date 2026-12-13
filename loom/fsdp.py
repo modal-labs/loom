@@ -30,7 +30,7 @@ def _expert_banks(model: nn.Module) -> tuple[nn.Module, ...]:
 
 
 def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]:
-    """Parameters whose gradients use Loom's active-mask reducer instead of FSDP."""
+    """Keep host tables and parameters managed by Loom's reducer outside FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
     # even if different adapters or individual experts were active on each rank.
     multi = (
@@ -40,6 +40,9 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
+    local.update(
+        model.get_parameter(name) for name in getattr(model, "host_parameter_names", ())
+    )
     banks = _expert_banks(model)
     if layout.ep > 1:
         if not hasattr(model, "expert_sharded_parameters"):

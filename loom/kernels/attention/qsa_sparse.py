@@ -1,218 +1,113 @@
-"""Gather selected Qwen attention groups directly for long contexts.
-
-A row owns eight query heads sharing one KV head. In backward the transposed
-routing gives each four-token group an exclusive owner, avoiding atomic adds.
-"""
+"""Packed cuDNN QSA. Each CP rank owns the trailing queries of its KV span."""
 
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
+from loom.hardware import training_gpu_family
+
 from ..autograd import Function, FunctionCtx
+from .fa4 import _offsets
 
 
-@triton.jit
-def _qsa_query(
-    q: tl.tensor,
-    k: tl.tensor,
-    v: tl.tensor,
-    ids: tl.tensor,
-    out: tl.tensor,
-    lse: tl.tensor,
-    dout: tl.tensor,
-    delta: tl.tensor,
-    dq: tl.tensor,
-    prefix: int,
-    KV_HEADS: tl.constexpr,
-    GROUPS: tl.constexpr,
-    D: tl.constexpr,
-    TILE: tl.constexpr,
-) -> None:
-    pid = tl.program_id(0)
-    row, kv_head = pid // KV_HEADS, pid % KV_HEADS
-    heads = tl.arange(0, 16)
-    d = tl.arange(0, D)
-    # Pad eight heads to the minimum tensor-core MMA extent.
-    h = pid * 8 + heads
-    qoff = h[:, None].to(tl.int64) * D + d[None, :]
-    query = tl.load(q + qoff, heads[:, None] < 8, 0.0)
-    acc = tl.full((16, D), 0.0, tl.float32)
-    if dout is None:
-        peak = tl.full((16,), -float("inf"), tl.float32)
-        denom = tl.full((16,), 0.0, tl.float32)
-    else:
-        dy = tl.load(dout + qoff, heads[:, None] < 8, 0.0)
-        y = tl.load(out + qoff, heads[:, None] < 8, 0.0)
-        correction = tl.sum(dy.to(tl.float32) * y.to(tl.float32), 1)
-        tl.store(delta + h, correction, heads < 8)
-        logsum = tl.load(lse + h, heads < 8, 0.0)
-    for start in range(0, GROUPS, TILE // 4):
-        col = start + tl.arange(0, TILE) // 4
-        group = tl.load(ids + row * GROUPS + col, col < GROUPS, -1)
-        token = group * 4 + tl.arange(0, TILE) % 4
-        valid = (token >= 0) & (token <= prefix + row)
-        kv = (token[:, None] * KV_HEADS + kv_head) * D + d[None, :]
-        key = tl.load(k + kv, valid[:, None], 0.0)
-        value = tl.load(v + kv, valid[:, None], 0.0)
-        dots = tl.dot(query, tl.trans(key)) * (1.4426950408889634 / 16)
-        scores = tl.where(valid[None, :], dots, -float("inf"))
-        if dout is None:
-            new = tl.maximum(peak, tl.max(scores, 1))
-            alpha = tl.exp2(peak - new)
-            p = tl.exp2(scores - new[:, None])
-            denom = denom * alpha + tl.sum(p, 1)
-            acc = tl.dot(p.to(tl.bfloat16), value, acc * alpha[:, None])
-            peak = new
-        else:
-            p = tl.exp2(scores - logsum[:, None])
-            dp = tl.dot(dy, tl.trans(value))
-            ds = (dp - correction[:, None]) * p * (1.0 / 16)
-            acc = tl.dot(ds.to(tl.bfloat16), key, acc)
-    if dout is None:
-        tl.store(out + qoff, acc / denom[:, None], heads[:, None] < 8)
-        tl.store(lse + h, peak + tl.log2(denom), heads < 8)
-    else:
-        tl.store(dq + qoff, acc, heads[:, None] < 8)
+def supports_sparse_attention(q: Tensor, k: Tensor, token_budget: int) -> bool:
+    # cuDNN addresses the query-shaped backward workspace with int32 offsets.
+    return (
+        token_budget == 2048
+        and q.size(-1) == 256
+        and (q.size(-2), k.size(-2)) in ((6, 1), (8, 1), (12, 1), (16, 2), (24, 2))
+        and k.size(1) * q.size(-2) * q.size(-1) < 2**31
+        and training_gpu_family(q.device) == "blackwell"
+    )
 
 
-@triton.jit
-def _qsa_kv_backward(
-    q: tl.tensor,
-    k: tl.tensor,
-    v: tl.tensor,
-    offsets: tl.tensor,
-    rows: tl.tensor,
-    lse: tl.tensor,
-    dout: tl.tensor,
-    delta: tl.tensor,
-    dk: tl.tensor,
-    dv: tl.tensor,
-    keys: int,
-    prefix: int,
-    KV_HEADS: tl.constexpr,
-    D: tl.constexpr,
-    TILE: tl.constexpr,
-) -> None:
-    pid = tl.program_id(0)
-    group, kv_head = pid // KV_HEADS, pid % KV_HEADS
-    lo, hi = tl.load(offsets + group), tl.load(offsets + group + 1)
-    d = tl.arange(0, D)
-    t = tl.arange(0, 16)
-    pos = group * 4 + t
-    valid = (pos < keys) & (t < 4)
-    kv = (pos[:, None] * KV_HEADS + kv_head) * D + d[None, :]
-    key = tl.load(k + kv, valid[:, None], 0.0)
-    value = tl.load(v + kv, valid[:, None], 0.0)
-    grad_k = tl.full((16, D), 0.0, tl.float32)
-    grad_v = tl.full((16, D), 0.0, tl.float32)
-    # Sum each visitor's eight heads in a fixed order. Rows inside the
-    # group's causal tail contribute only to their visible keys.
-    for start in range(lo, hi, TILE // 8):
-        j = start + tl.arange(0, TILE) // 8
-        row = tl.load(rows + j, j < hi, 0)
-        h = (row * KV_HEADS + kv_head) * 8 + tl.arange(0, TILE) % 8
-        qoff = h[:, None].to(tl.int64) * D + d[None, :]
-        query = tl.load(q + qoff)
-        dy = tl.load(dout + qoff)
-        correction = tl.load(delta + h)
-        logsum = tl.load(lse + h)
-        logits = tl.dot(key, tl.trans(query)) * (1.4426950408889634 / 16)
-        live = (j[None, :] < hi) & (pos[:, None] <= prefix + row[None, :])
-        p = tl.where(live, tl.exp2(logits - logsum[None, :]), 0.0)
-        dp = tl.dot(value, tl.trans(dy))
-        ds = (dp - correction[None, :]) * p * (1.0 / 16)
-        grad_k = tl.dot(ds.to(tl.bfloat16), query, grad_k)
-        grad_v = tl.dot(p.to(tl.bfloat16), dy, grad_v)
-    tl.store(dk + kv, grad_k, valid[:, None])
-    tl.store(dv + kv, grad_v, valid[:, None])
+@torch.compile(fullgraph=True, dynamic=True)
+def _token_ids(groups: Tensor, keys: int, cu: Tensor | None) -> Tensor:
+    """Expand document-local groups to absolute token IDs in causal_topk order."""
+    pos = torch.arange(
+        keys - groups.size(0), keys, device=groups.device, dtype=torch.int32
+    )
+    start = (
+        torch.zeros_like(pos)
+        if cu is None
+        else cu[torch.searchsorted(cu, pos, right=True) - 1]
+    )
+    complete = (pos - start + 1) // 4
+    col = torch.arange(512, device=groups.device, dtype=torch.int32)
+    # Before the budget fills, every complete group is visible. The last
+    # four entries are reserved for the incomplete group even on short rows.
+    selected = torch.where(complete[:, None] <= 512, col, groups)
+    selected = torch.where(col < complete[:, None], selected, -1)
+    blocks = torch.cat((selected, complete[:, None]), dim=1)
+    offsets = torch.arange(4, device=groups.device, dtype=torch.int32)
+    ids = (start[:, None] + 4 * blocks)[:, :, None] + offsets
+    return torch.where(
+        (blocks[:, :, None] >= 0) & (ids <= pos[:, None, None]), ids, -1
+    ).flatten(1)
 
 
-type _Context = FunctionCtx[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
+class _Context(
+    FunctionCtx[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]
+):
+    max_keys: int
 
 
 class _SparseAttention(Function):
     @staticmethod
-    def forward(ctx: _Context, q: Tensor, k: Tensor, v: Tensor, ids: Tensor) -> Tensor:
-        out = torch.empty_like(q)
-        lse = q.new_empty(q.shape[:2], dtype=torch.float32)
-        _qsa_query[(q.size(0) * k.size(1),)](
-            q,
-            k,
-            v,
-            ids,
-            out,
-            lse,
-            None,
-            None,
-            None,
-            k.size(0) - q.size(0),
-            k.size(1),
-            ids.size(1),
-            q.size(2),
-            64,
-            num_stages=2,
+    def forward(
+        ctx: _Context,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        groups: Tensor,
+        lengths: tuple[int, ...],
+    ) -> Tensor:
+        from cudnn.ops import qsa_indexed_forward
+
+        cu = _offsets(lengths, q.device) if len(lengths) > 1 else None
+        out, out_fp32, lse = qsa_indexed_forward(
+            q, k, v, _token_ids(groups, k.size(0), cu)
         )
-        ctx.save_for_backward(q, k, v, ids, out, lse)
+        # Backward needs the unrounded output. Re-expand group IDs there to
+        # avoid retaining 2,052 int32 token IDs per query across layers.
+        ctx.save_for_backward(q, k, v, groups, out_fp32, lse, cu)
+        ctx.max_keys = max(lengths)
         return out
 
     @staticmethod
-    def backward(ctx: _Context, dout: Tensor) -> tuple[Tensor, Tensor, Tensor, None]:
-        q, k, v, ids, out, lse = ctx.saved_tensors
-        dout = dout.contiguous()
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        delta = torch.empty_like(lse)
-        prefix = k.size(0) - q.size(0)
-        _qsa_query[(q.size(0) * k.size(1),)](
+    def backward(
+        ctx: _Context, dout: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, None, None]:
+        from cudnn.ops import qsa_indexed_backward
+
+        q, k, v, groups, out_fp32, lse, cu = ctx.saved_tensors
+        dq, dk, dv = qsa_indexed_backward(
+            dout.contiguous(),
             q,
             k,
             v,
-            ids,
-            out,
+            out_fp32,
             lse,
-            dout,
-            delta,
-            dq,
-            prefix,
-            k.size(1),
-            ids.size(1),
-            q.size(2),
-            64,
-            num_stages=2,
+            _token_ids(groups, k.size(0), cu),
+            selection_mode="causal_topk",
+            cu_seqlens=cu,
+            max_seq_len=ctx.max_keys,
+            deterministic=torch.are_deterministic_algorithms_enabled(),
         )
-        # Stable sorting transposes the selected groups into a CSR list of
-        # query rows per group. The first offset skips all unused (-1) entries.
-        groups = triton.cdiv(k.size(0), 4)
-        boundaries = torch.arange(groups + 1, device=q.device, dtype=torch.int32)
-        keys, permutation = torch.sort(ids.flatten(), stable=True)
-        rows = permutation.int() // ids.size(1)
-        offsets = torch.searchsorted(keys, boundaries, out_int32=True)
-        _qsa_kv_backward[(groups * k.size(1),)](
-            q,
-            k,
-            v,
-            offsets,
-            rows,
-            lse,
-            dout,
-            delta,
-            dk,
-            dv,
-            k.size(0),
-            prefix,
-            k.size(1),
-            q.size(2),
-            64,
-            num_stages=2,
-        )
-        return dq, dk, dv, None
+        return dq, dk, dv, None, None
 
 
-def sparse_attention(q: Tensor, k: Tensor, v: Tensor, ids: Tensor) -> Tensor:
-    """Indexed BF16 attention on one document, with queries a suffix of KV."""
-    assert q.dtype == k.dtype == v.dtype == torch.bfloat16
-    assert q.size(2) == k.size(2) == 256 and q.size(1) == 8 * k.size(1)
-    assert k.shape == v.shape and ids.shape[0] == q.size(0)
-    return _SparseAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), ids)
+def sparse_attention(
+    q: Tensor, k: Tensor, v: Tensor, groups: Tensor | None, lengths: tuple[int, ...]
+) -> Tensor:
+    """Run each packed batch row separately so each can have its own CP prefix."""
+    if groups is None:
+        groups = q.new_zeros((), dtype=torch.int32).expand(q.size(0) * q.size(1), 512)
+    outputs = [
+        _SparseAttention.apply(
+            qi.contiguous(), ki.contiguous(), vi.contiguous(), ids, lengths
+        )
+        for qi, ki, vi, ids in zip(q, k, v, groups.split(q.size(1)), strict=True)
+    ]
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
