@@ -273,8 +273,8 @@ def parse_args() -> argparse.Namespace:
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")
-        if configurable_experts and args.experts not in (None, "cute"):
-            parser.error("omit --experts to select the GPT-OSS peer kernels")
+        if preset is not None and args.experts not in (None, "cute"):
+            parser.error("omit --experts to select the peer kernels")
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
