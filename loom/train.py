@@ -269,7 +269,7 @@ def training_optimizer(
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Wrap the model for training, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters
-    from .optimizer import MasterAdamW
+    from .optimizer.adam import MasterAdamW
 
     runner = model
     configured = getattr(model, "loom_parallelism", None)

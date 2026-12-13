@@ -21,7 +21,7 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.optim import Adam, AdamW
 
 from .block_scaled_tensor import _checkpoint_parts
-from .optimizer import MasterAdamW, adam_state
+from .optimizer.adam import MasterAdamW, adam_state
 from .parallelism import expert_shards
 
 if TYPE_CHECKING:
