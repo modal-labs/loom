@@ -1,0 +1,30 @@
+Loom's original code is licensed under the MIT License (see LICENSE).
+The following upstream projects use the Apache License, Version 2.0
+(see licenses/Apache-2.0.txt).
+
+Checkpoint samples (repository tests only)
+-----------------------------------------
+loom/kernels/moe/inkling_quant_test.py includes 55 unmodified bytes from
+Thinking Machines' Inkling-2-Small checkpoint, layers 0 and 40.
+https://huggingface.co/thinkingmachines/Inkling-2-Small/tree/885d78bfca61a7e9a498e33cfa7ad35850533b8c
+
+Reference implementations
+-------------------------
+loom/engine.py and loom_miles/ implement the Miles step runner and actor
+interfaces with Loom's gradient accumulation, parallelism and checkpointing.
+https://github.com/radixark/miles/tree/43fc1b7e1ae493f3cb9c76a587b2394048ebd0f8
+
+Miles
+Copyright 2025-2026 RadixArk, Inc.
+This product includes software developed from Slime (https://github.com/THUDM/slime),
+Copyright 2025 Zhipu AI, licensed under the Apache License, Version 2.0.
+
+loom/models/gpt_oss/dense.py follows the Transformers GPT-OSS attention
+interface with fused QKV projections and rotary embeddings.
+https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py
+Copyright 2025 The HuggingFace Team. All rights reserved.
+
+loom/kernels/blockscaled_cast.py uses the two-lane rowwise MXFP8 design
+from NVIDIA Transformer Engine with Loom's routing and stochastic rounding.
+https://github.com/NVIDIA/TransformerEngine/blob/92daed247e6a2c721f64825e0fb3c9ba3cb28bda/transformer_engine/common/CuTeDSL/cast/mxfp8/quantize_mxfp8_g2r_rowwise_2lane.py
+Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.

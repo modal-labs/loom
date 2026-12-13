@@ -37,7 +37,7 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
 
 # First 32 K values of w13_weight[0, 0] in layers 0 and 40 of
 # thinkingmachines/Inkling-2-Small revision 885d78bfca61a7e9a498e33cfa7ad35850533b8c.
-# These are released sidecars, including the expert amax, not requantized fixtures.
+# The sidecars, including the expert amax, are unmodified (Apache-2.0, see NOTICE).
 def test_nvfp4_checkpoint_bytes() -> None:
     values = bytes_tensor("e464866e9fbb35b147d0c04ef2524556").reshape(1, 1, -1)
     scales = bytes_tensor("7171", torch.float8_e4m3fn).reshape(1, 1, 2)
