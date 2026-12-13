@@ -66,8 +66,11 @@ def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3
     )
     reference = deepcopy(model)
-    optim = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.2)
-    ref_optim = torch.optim.AdamW(reference.parameters(), lr=0.01, weight_decay=0.2)
+    # Keep first-step AdamW from amplifying FP32 reduction differences near zero.
+    optim = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0.2, eps=1e-4)
+    ref_optim = torch.optim.AdamW(
+        reference.parameters(), lr=0.01, weight_decay=0.2, eps=1e-4
+    )
     ids = torch.tensor([[1, 2, 4, 7], [9, 8, 6, 3]])
     # Slot 2 becomes inactive after it already has momentum and nonzero weights.
     for slots in (torch.tensor([2, 2]), torch.tensor([1, 0])):
@@ -80,6 +83,7 @@ def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None
             (F.cross_entropy(logits[0, :-1], row[0, 1:]) / len(slots)).backward()
         ref_optim.step()
         for p, q in zip(model.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, q.grad, rtol=1e-5, atol=1e-7)
             torch.testing.assert_close(p, q, rtol=1e-5, atol=2e-6)
     for layer in model.modules():
         if isinstance(layer, LoRALinear) and layer.num_adapters == 3:

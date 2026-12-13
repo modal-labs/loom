@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   cpu:
+    name: Ruff, ty, and CPU tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
