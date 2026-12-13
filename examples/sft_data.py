@@ -69,7 +69,10 @@ def _harmony_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
 
 def _qwen_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
     role = tokenizer.encode("<|im_start|>assistant", add_special_tokens=False)
-    empty_think = tokenizer.encode("<think>\n\n</think>\n\n", add_special_tokens=False)
+    empty_think = [
+        tokenizer.encode(text, add_special_tokens=False)
+        for text in ("<think>\n\n</think>\n\n", "<think></think>")
+    ]
     end = tokenizer.convert_tokens_to_ids("<|im_end|>")
     if not isinstance(end, int):
         raise ValueError("expected a single Qwen turn-end token")
@@ -89,8 +92,10 @@ def _qwen_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
                 continue
             # The role's newline can merge with leading whitespace in the reply.
             start = i + len(role) + 1
-            if ids[start : start + len(empty_think)] == empty_think:
-                start += len(empty_think)
+            for prefix in empty_think:
+                if ids[start : start + len(prefix)] == prefix:
+                    start += len(prefix)
+                    break
             stop = ids.index(end, start) + 1
             mask[start:stop] = [True] * (stop - start)
         return ids, mask

@@ -7,6 +7,7 @@ Optional shared-outer LoRA uses the same interleaved preactivation/dpreact.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -112,6 +113,7 @@ def _factor_gradients(
 class _ExpertProjectionCtx(FunctionCtx[Tensor | None, Tensor | None, Tensor]):
     packed: DecodableWeight | None
     config: GemmConfig | None
+    residual: bool
 
 
 class _ExpertProjection(Function):
@@ -125,15 +127,23 @@ class _ExpertProjection(Function):
         cu: Tensor,
         config: GemmConfig | None,
         waves: GateWaves | None = None,
+        residual: Tensor | None = None,
     ) -> Tensor:
         ctx.packed = None if isinstance(bank, torch.Tensor) else bank
         ctx.config = config
+        ctx.residual = residual is not None
         ctx.save_for_backward(
             rows if ctx.needs_input_grad[1] else None,
             bank if isinstance(bank, Tensor) else None,
             cu,
         )
         weights = _values(bank).mT
+        if residual is not None:
+            from ..quack import bf16_residual
+
+            return bf16_residual(
+                rows, weights, residual, cu_seqlens_m=cu, config=config, tuned=False
+            )["D"]
         if waves:
             from .peer_gate import gate_mm
             from .peer_pipeline import project_waves
@@ -163,7 +173,43 @@ class _ExpertProjection(Function):
             if rows is not None
             else None
         )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, grad if ctx.residual else None
+
+
+class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor]):
+    config: GemmConfig | None
+    top_k: int
+
+
+class _GatherGate(Function):
+    """Project local tokens directly, avoiding a top-k expansion of the input."""
+
+    @staticmethod
+    def forward(
+        ctx: _GatherGateCtx,
+        rows: Tensor,
+        bank: Tensor,
+        cu: Tensor,
+        routes: tuple[Tensor, Tensor, int],
+        config: GemmConfig | None,
+    ) -> Tensor:
+        from ..quack import gemm
+
+        order, inverse, ctx.top_k = routes
+        ctx.save_for_backward(bank, cu, inverse)
+        ctx.config = config
+        tokens = (order // ctx.top_k).int()
+        return gemm(rows, bank.mT, cu_seqlens_m=cu, A_idx=tokens, tuned=False)
+
+    @staticmethod
+    def backward(
+        ctx: _GatherGateCtx, grad: Tensor
+    ) -> tuple[Tensor, None, None, None, None]:
+        from .routed_gather import gather_sum
+
+        bank, cu, inverse = ctx.saved_tensors
+        dx = _project(grad.contiguous(), bank, cu, ctx.config)
+        return gather_sum(dx, inverse, ctx.top_k), None, None, None, None
 
 
 class _InterleaveFactors(Function):
@@ -419,6 +465,7 @@ def _pointwise_mlp(
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     save_preactivation: DType | None,
+    combine: Callable[[Tensor], Tensor] | None,
 ) -> Tensor:
     from .activation import gated_activation
 
@@ -454,6 +501,33 @@ def _pointwise_mlp(
     else:
         act = gated_activation(preactivation, *(deltas or ()), activation=activation)
         low = None
+    if combine is not None:
+        from torch.utils.checkpoint import checkpoint
+
+        assert low is not None and down_b is not None
+
+        def project_and_mix(x: Tensor, w: Tensor, reduced: Tensor, b: Tensor) -> Tensor:
+            values = _ExpertProjection.apply(
+                x, w, cu, config, None, F.linear(reduced, b)
+            )
+            return combine(values)
+
+        # Use the exact forward operand for dScores. Reconstructing it from
+        # the compressed gate/up save changes the router's gradients.
+        return checkpoint(
+            project_and_mix,
+            act,
+            down,
+            low,
+            down_b,
+            use_reentrant=False,
+            preserve_rng_state=False,
+        )
+    if low is not None and down_bias is None and isinstance(down, Tensor):
+        assert down_b is not None
+        return _ExpertProjection.apply(
+            act, down, cu, config, None, F.linear(low, down_b)
+        )
     out = project(act, down)
     if down_bias is not None:
         assert expert_ids is not None
@@ -473,6 +547,7 @@ def routed_mlp(
     down: ExpertBank,
     *,
     local_routes: tuple[Tensor, Tensor, int] | None = None,
+    combine: Callable[[Tensor], Tensor] | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
     gate_waves: GateWaves | None = None,
@@ -483,7 +558,7 @@ def routed_mlp(
     schedule: str = "base",
     projection_stream: torch.cuda.Stream | None = None,
     tile_m: int = 128,
-    tile_n: int = 128,
+    tile_n: int | None = None,
     cluster_m: int = 1,
     cluster_n: int = 1,
 ) -> Tensor:
@@ -495,7 +570,8 @@ def routed_mlp(
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. The caller owns routing and combine.
     With local_routes=(order, inverse, top_k), rows are unexpanded source
-    tokens. Frozen gates can gather after casting instead of before it.
+    tokens. Frozen gates can gather directly from the source tokens. Pass
+    combine to include a local reduction in the down projection checkpoint.
 
     activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
     or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
@@ -585,8 +661,9 @@ def routed_mlp(
             for v, s in zip(lora, expected, strict=True)
         ):
             raise ValueError("invalid shapes or devices for shared-outer LoRA factors")
+        routed_rows = rows.size(0) if local_routes is None else local_routes[0].numel()
         if shared_reduced is not None and (
-            shared_reduced.shape != (rows.size(0), 2 * rank)
+            shared_reduced.shape != (routed_rows, 2 * rank)
             or shared_reduced.device != rows.device
             or shared_reduced.dtype != rows.dtype
         ):
@@ -617,6 +694,16 @@ def routed_mlp(
         return out
 
     cu = F.pad(ends, (1, 0))
+    if tile_n is None:
+        tile_n = (
+            256
+            if save_preactivation and hidden % 256 == intermediate % 256 == 0
+            else 128
+        )
+    config = (
+        None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
+    )
+    delta = deltas = down_a = down_b = factor_bank = shared = preactivation = None
     if local_routes is not None:
         from .blockscaled import (
             LocalGateActivation,
@@ -626,12 +713,13 @@ def routed_mlp(
         from .routed_rows import DispatchRows
 
         order, inverse, top_k = local_routes
-        if lora is not None or gate_waves is not None:
+        if gate_waves is not None or (lora is not None and shared_reduced is None):
             raise ValueError(
-                "local gate dispatch requires frozen experts without waves"
+                "local gate dispatch requires routed LoRA features and no waves"
             )
         if (
-            isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
+            lora is None
+            and isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
             and is_native_weight(down)
             and save_preactivation is not None
             and gate_up_bias is None
@@ -642,11 +730,18 @@ def routed_mlp(
                 rows, order, inverse, cu, gate_up, top_k, activation, save_preactivation
             )
             return down.project(act, cu)
-        rows = DispatchRows.apply(rows, order // top_k, inverse, top_k)
-    config = (
-        None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
-    )
-    delta = deltas = down_a = down_b = factor_bank = shared = preactivation = None
+        if (
+            isinstance(gate_up, Tensor)
+            and not gate_up.requires_grad
+            and save_preactivation is not None
+            and gate_up_bias is None
+            and down_bias is None
+            and projection_stream is None
+            and schedule == "base"
+        ):
+            preactivation = _GatherGate.apply(rows, gate_up, cu, local_routes, config)
+        else:
+            rows = DispatchRows.apply(rows, order // top_k, inverse, top_k)
     if gate_waves:
         # The last wave also fences the gathered shared-A features for LoRA.
         preactivation = (
@@ -723,6 +818,7 @@ def routed_mlp(
             gate_up_bias,
             down_bias,
             save_preactivation,
+            combine,
         )
     # With a factor bank the wide projection's gradients flow through _ExpertProjection.
     return _RoutedMLP.apply(

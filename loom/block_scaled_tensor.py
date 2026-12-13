@@ -387,6 +387,7 @@ class BlockScaledTensor(Tensor):
 def prepare_block_scaled_ddp(module: nn.Module) -> None:
     """Synchronize packed parameters once before DDP flattens ordinary weights."""
     ignored: set[str] = set(getattr(module, "_ddp_params_and_buffers_to_ignore", ()))
+    ignored.update(getattr(module, "host_parameter_names", ()))
     for name, weight in module.named_parameters():
         if not isinstance(weight, BlockScaledTensor) or name in ignored:
             continue

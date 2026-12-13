@@ -85,6 +85,7 @@ def load_tokenizer(
     tokenizer = AutoTokenizer.from_pretrained(
         checkpoint,
         revision=revision,
+        subfolder=PRESETS[model].tokenizer_subfolder,
         local_files_only=local_files_only,
     )
     if tokenizer is None or not tokenizer.chat_template:

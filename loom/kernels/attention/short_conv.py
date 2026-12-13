@@ -232,3 +232,181 @@ def short_conv(
     return _ShortConv.apply(
         x.contiguous(), positions, weight.contiguous(), dynamic, shard
     )
+
+
+@triton.jit
+def _silu_qkv(
+    X: tl.tensor,
+    Halo: tl.tensor,
+    Pos: tl.tensor,
+    Weight: tl.tensor,
+    Q: tl.tensor,
+    K: tl.tensor,
+    V: tl.tensor,
+    Pre: tl.tensor,
+    tokens: tl.tensor,
+    WIDTH: tl.constexpr,
+    Q_WIDTH: tl.constexpr,
+    TAPS: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    ROWS: tl.constexpr,
+    DIM: tl.constexpr,
+) -> None:
+    # Each tile owns a strip of channels from one projection. Use the separate
+    # Q/K/V pointers in both directions to avoid splitting/copying the wide QKV.
+    batch = tl.program_id(1)
+    tile = tl.program_id(0)
+    base = tile % (WIDTH // DIM) * DIM
+    part = tl.minimum(base // Q_WIDTH, 2)
+    stride = tl.where(part == 2, WIDTH - 2 * Q_WIDTH, Q_WIDTH)
+    ptr = tl.where(part == 2, V, tl.where(part == 1, K, Q))
+    col = base + tl.arange(0, DIM)
+    local = col - part * Q_WIDTH
+    first = (tile // (WIDTH // DIM) * ROWS).to(tl.int64)
+    if not BACKWARD or Halo is not None:
+        first -= TAPS - 1
+
+    # Keep the overlapping windows in registers. In backward each source
+    # row contributes to TAPS later outputs, with one SiLU derivative per row.
+    weights = ()
+    for i in tl.static_range(TAPS):
+        weights += (tl.load(Weight + col * TAPS + i).to(tl.float32),)
+    samples = ()
+    positions = ()
+    for i in tl.static_range(ROWS + TAPS - 1):
+        row = first + i
+        idx = batch * tokens + row
+        valid = (row >= 0) & (row < tokens)
+        if BACKWARD:
+            dy = tl.load(ptr + idx * stride + local, valid, 0.0).to(tl.float32)
+            z = tl.load(Pre + idx * WIDTH + col, valid, 0.0).to(tl.float32)
+            gate = tl.sigmoid(z)
+            value = dy * gate * (1.0 + z * (1.0 - gate))
+        else:
+            value = tl.load(X + idx * WIDTH + col, valid, 0.0).to(tl.float32)
+            if Halo is not None:
+                offset = ((batch + 1) * (TAPS - 1) + row) * WIDTH + col
+                previous = tl.load(Halo + offset, row < 0, 0.0)
+                value = tl.where(row < 0, previous.to(tl.float32), value)
+        samples += (value,)
+        positions += (tl.load(Pos + idx, valid, -1),)
+        if i >= TAPS - 1:
+            acc = tl.full((DIM,), 0.0, tl.float32)
+            for j in tl.static_range(TAPS):
+                value = samples[i - (TAPS - 1) + j]
+                if BACKWARD:
+                    visible = positions[i - (TAPS - 1) + j] >= j
+                    term = value * weights[TAPS - 1 - j]
+                else:
+                    visible = positions[i] >= TAPS - 1 - j
+                    term = value * weights[j]
+                acc += tl.where(visible, term, 0.0)
+            if BACKWARD:
+                src = row - (TAPS - 1)
+                tl.store(
+                    X + (idx - (TAPS - 1)) * WIDTH + col,
+                    acc,
+                    (src >= 0) & (src < tokens),
+                )
+                if Halo is not None:
+                    tl.store(
+                        Halo + (batch * (TAPS - 1) + row) * WIDTH + col, acc, src < 0
+                    )
+            else:
+                if Pre is not None:
+                    tl.store(Pre + idx * WIDTH + col, acc, valid)
+                tl.store(ptr + idx * stride + local, acc * tl.sigmoid(acc), valid)
+
+
+def _run_qkv(
+    x: Tensor,
+    halo: Tensor | None,
+    positions: Tensor,
+    weight: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    pre: Tensor | None,
+    *,
+    backward: bool,
+) -> None:
+    batch, tokens, width = x.shape
+    taps = weight.size(-1)
+    rows = 8
+    dim = 256 if q.size(-1) % 256 == v.size(-1) % 256 == 0 else 128
+    extra = taps - 1 if backward and halo is not None else 0
+    grid = (triton.cdiv(tokens + extra, rows) * (width // dim), batch)
+    _silu_qkv[grid](
+        x,
+        halo,
+        positions,
+        weight,
+        q,
+        k,
+        v,
+        pre,
+        tokens,
+        width,
+        q.size(-1),
+        taps,
+        backward,
+        rows,
+        dim,
+        num_warps=dim // 128,
+    )
+
+
+class _QKVContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
+    shard: ContextShard | None
+
+
+class QKVConv(Function):
+    """Depthwise SiLU convolution with frozen taps and contiguous scan inputs."""
+
+    @staticmethod
+    def forward(
+        ctx: _QKVContext,
+        x: Tensor,
+        positions: Tensor,
+        weight: Tensor,
+        widths: tuple[int, int, int],
+        shard: ContextShard | None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        halo = left_halo(x, weight.size(-1) - 1, shard)
+        if halo is not None:
+            halo = halo.contiguous()
+        positions = positions.expand(x.shape[:2]).contiguous()
+        q, k, v = (x.new_empty(*x.shape[:2], width) for width in widths)
+        pre = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+        _run_qkv(x, halo, positions, weight, q, k, v, pre, backward=False)
+        ctx.shard = shard if halo is not None else None
+        ctx.save_for_backward(positions, weight, pre)
+        return q, k, v
+
+    @staticmethod
+    def backward(
+        ctx: _QKVContext, dq: Tensor, dk: Tensor, dv: Tensor
+    ) -> tuple[Tensor, None, None, None, None]:
+        positions, weight, pre = ctx.saved_tensors
+        assert pre is not None
+        dx = torch.empty_like(pre)
+        dh = (
+            dx.new_empty(dx.size(0), weight.size(-1) - 1, dx.size(2))
+            if ctx.shard is not None
+            else None
+        )
+        _run_qkv(
+            dx,
+            dh,
+            positions,
+            weight,
+            dq.contiguous(),
+            dk.contiguous(),
+            dv.contiguous(),
+            pre,
+            backward=True,
+        )
+        if ctx.shard is not None:
+            assert dh is not None
+            add_left_halo_grad(dx, dh, ctx.shard)
+        return dx, None, None, None, None

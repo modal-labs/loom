@@ -16,6 +16,8 @@ from loom.kernels.attention.cp_exchange import _exchange
 from loom.kernels.attention.cp_layout import aligned_document_lengths
 from loom.models.gpt_oss import GptOss
 from loom.models.inkling2 import Inkling2
+from loom.models.qwen3_5.model import Qwen3_5
+from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.parallelism import ContextShard
 
 
@@ -138,7 +140,7 @@ def miles_forward(
         if isinstance(model, nn.parallel.DistributedDataParallel)
         else model
     )
-    if isinstance(base, (GptOss, Inkling2)) and base.ep_backend == "peer":
+    if isinstance(base, (GptOss, Inkling2, Qwen3_5Moe)) and base.ep_backend == "peer":
         assert base.expert_parallel is not None
         group = base.expert_parallel.group
         count = tokens.numel()
@@ -150,7 +152,7 @@ def miles_forward(
             base.reserve_peer_workspace(1 << (count - 1).bit_length())
     if cp_group is not None:
         shard = _context_shard(batch, tokens, cp_group)
-        if isinstance(base, Inkling2):
+        if isinstance(base, (Inkling2, Qwen3_5)):
             with _contiguous_shard(base.lm_head, tokens, shard) as (ids, contiguous):
                 return model(ids, context_parallel=contiguous)
         return model(tokens, context_parallel=shard)

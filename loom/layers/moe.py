@@ -591,14 +591,50 @@ def _grouped_routes(
             else _Exchange.apply(tensor, routes.send, routes.receive, group, compressed)
         )
 
+    ordered = plan.ordered_bf16_sum
+
+    def combine(returned: Tensor) -> Tensor:
+        if ordered:
+            if returned.is_cuda:
+                from ..kernels.moe.expert_mix import MixExperts
+
+                return MixExperts.apply(
+                    returned.contiguous(),
+                    scores.contiguous(),
+                    routes.order,
+                    slot_inverse,
+                    None,
+                    expert_ids.contiguous(),
+                )
+            terms = returned.index_select(0, slot_inverse).view(*scores.shape, -1)
+            terms = (terms * scores.unsqueeze(-1)).to(torch.bfloat16)
+            out = terms[:, 0]
+            for term in terms.unbind(dim=1)[1:]:
+                out = out + term
+            return out
+        return CombineRows.apply(returned, routes.order, slot_inverse, scores)
+
     if lora is not None and projection_stream is None:
         reduced = project(lora)
-    if group is None and lora is None and plan._backend == "cute":
+    if group is None and schedule == "serial" and plan._backend == "cute":
         from ..kernels.moe.cute_mlp import routed_mlp
 
-        # The built-in local kernel can quantize one copy of each source row.
+        # Let the local kernel gather source rows inside the gate GEMM.
         if local_mlp is routed_mlp:
             options["local_routes"] = routes.order, slot_inverse, top_k
+            # The router gradient needs the unweighted expert outputs. For narrow
+            # frozen experts keep W2's input instead, just like the peer path.
+            if (
+                "save_preactivation" in options
+                and states.size(0)
+                and scores.requires_grad
+                and lora is not None
+                and isinstance(down, Tensor)
+                and not down.requires_grad
+                and "down_bias" not in options
+                and down.size(-1) < down.size(-2)
+            ):
+                options["combine"] = combine
             send_rows = states
         else:
             send_rows = dispatch(states)
@@ -663,31 +699,15 @@ def _grouped_routes(
         shared_reduced=local_a,
         **options,
     )
+    if "combine" in options:
+        return local_y
     returned = local_y
     if group is not None:
         peer_order = PermuteRows.apply(local_y, recv_inverse, routes.local_order)
         returned = _Exchange.apply(
             peer_order, routes.receive, routes.send, group, plan._fp8
         )
-    if plan.ordered_bf16_sum:
-        if returned.is_cuda:
-            from ..kernels.moe.expert_mix import MixExperts
-
-            return MixExperts.apply(
-                returned.contiguous(),
-                scores.contiguous(),
-                routes.order,
-                slot_inverse,
-                None,
-                expert_ids.contiguous(),
-            )
-        terms = returned.index_select(0, slot_inverse).view(*scores.shape, -1)
-        terms = (terms * scores.unsqueeze(-1)).to(torch.bfloat16)
-        out = terms[:, 0]
-        for term in terms.unbind(dim=1)[1:]:
-            out = out + term
-        return out
-    return CombineRows.apply(returned, routes.order, slot_inverse, scores)
+    return combine(returned)
 
 
 def reduce_shared_lora_grads(

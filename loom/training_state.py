@@ -22,6 +22,7 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.optim import Adam, AdamW
 
 from .block_scaled_tensor import _checkpoint_parts
+from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
 from .optimizer.adam import MasterAdamW, adam_state
@@ -188,6 +189,13 @@ class TrainingState:
                 }
         return weights, {**optimizer, "state": moments}
 
+    def _shared_readers(self) -> Iterator[tuple[str, torch.Tensor]]:
+        model = self._unwrapped
+        for name in getattr(model, "host_parameter_names", ()):
+            weight = model.get_parameter(name)
+            if not host_writer(weight):
+                yield name, weight.detach()
+
     def state_dict(self) -> dict:
         # Keep the same schema when DCP reshards between plain and FSDP models,
         # even before the first update or when a rank has unused parameters.
@@ -196,6 +204,9 @@ class TrainingState:
         model_state, optimizer_state = self._expert_views(
             model_state, optimizer_state, loading=False
         )
+        # Only the writer requests shared storage from DCP on load.
+        for name, _ in self._shared_readers():
+            del model_state[name]
         state = {"model": model_state, "optimizer": optimizer_state, "step": self.step}
         model = self._unwrapped
         if isinstance(model, Model) and model.max_lora_rank is not None:
@@ -233,6 +244,8 @@ class TrainingState:
         model_state, saved = self._expert_views(
             state_dict["model"], state_dict["optimizer"], loading=True
         )
+        # DCP finished the writer's reads before handing us the state dict.
+        model_state.update(self._shared_readers())
         set_model_state_dict(self.model, model_state)
         opt = self._adam_template(moments=False)
         # Drop dormant placeholders before Adam moves restored moments to

@@ -6,6 +6,9 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | --- | --- | ---: |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b` (default), `gpt-oss-120b` | 131,072 |
 | [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 
 ## Qwen3
@@ -20,6 +23,35 @@ LOOM_GPU=B300 uv run modal run -m modal_train::main \
 The FP8 presets require pretrained weights, BF16 activations and LoRA. Loom stores E4M3 weights with one scale per 128×128 block. FSDP shards must align to 128 rows.
 
 Blackwell decodes each projection to BF16 for forward and backward. Hopper uses PyTorch `scaled_mm` for FP8 forward and BF16 for input gradients.
+
+## Hybrid Qwen
+
+These presets train LoRA adapters on the frozen BF16 text decoder. Vision and multi-token prediction weights are skipped. Use `--weights pretrained` with the benchmark. The SFT example loads the pinned checkpoint automatically.
+
+CP splits the microbatch into contiguous ranges. Gated DeltaNet exchanges recurrent state and convolution history across ranks while keeping documents separate. It uses FlashQLA for 128-wide BF16 heads on Blackwell and FLA otherwise. The first FlashQLA run compiles TileLang kernels with NVCC.
+
+Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
+
+On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
+
+Qwen4 uses parallel residual streams and indexed attention. Blackwell and Hopper use masked FA4. CP balances the causal attention work by redistributing queries within the group and returning outputs to their original ranks.
+
+Qwen4-35B-A3B shares **38.15 GiB of pinned memory per host** for its frozen BF16 n-gram table. Each GPU reads only the selected rows. FSDP and DDP leave the table on the host.
+
+The table lists checkpoint limits. GPU memory and parallelism determine the practical training limit.
+
+```bash
+LOOM_GPU=B300 uv run modal run -m modal_train::main \
+    --model qwen3.5-4b --context-length 8192 --microbatch-tokens 32768 --steps 2
+
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
+    --context-length 65536 --microbatch-tokens 65536 --steps 2
+
+LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
+    --model qwen4-35b-a3b --cp 4 --ep 4 \
+    --context-length 8192 --microbatch-tokens 131072 --steps 2
+```
 
 ## Inkling 2
 

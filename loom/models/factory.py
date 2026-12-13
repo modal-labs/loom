@@ -20,13 +20,24 @@ from .base import Model, ModelPreset
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
 from .qwen3.checkpoint import PRESETS as _qwen3
+from .qwen3_5.checkpoint import PRESETS as _qwen3_5
+from .qwen4.checkpoint import PRESETS as _qwen4
 
 if TYPE_CHECKING:
     from .gpt_oss import GptOss
     from .inkling2 import Inkling2
     from .qwen3 import Qwen3
+    from .qwen3_5.model import Qwen3_5
+    from .qwen3_5.sparse import Qwen3_5Moe
+    from .qwen4.model import Qwen4Moe
 
-PRESETS: dict[str, ModelPreset] = {**_gpt_oss, **_qwen3, **_inkling2}
+PRESETS: dict[str, ModelPreset] = {
+    **_gpt_oss,
+    **_qwen3,
+    **_inkling2,
+    **_qwen3_5,
+    **_qwen4,
+}
 MODEL_NAMES = tuple(PRESETS)
 
 
@@ -86,6 +97,32 @@ def build_model(
 def build_model(
     name: Literal["inkling-2-mini", "inkling-2-small"], **kwargs: Unpack[_ModelOptions]
 ) -> Inkling2: ...
+@overload
+def build_model(
+    name: Literal[
+        "qwen3.5-0.8b",
+        "qwen3.5-2b",
+        "qwen3.5-4b",
+        "qwen3.5-9b",
+        "qwen3.5-9b-base",
+        "qwen3.5-27b",
+        "qwen3.6-27b",
+        "qwen3.8-27b",
+    ],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen3_5: ...
+@overload
+def build_model(
+    name: Literal[
+        "qwen3.5-35b-a3b", "qwen3.5-122b-a10b", "qwen3.5-397b-a17b", "qwen3.6-35b-a3b"
+    ],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen3_5Moe: ...
+@overload
+def build_model(
+    name: Literal["qwen4-35b-a3b"],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen4Moe: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 
@@ -187,6 +224,12 @@ def build_model(
         if any(c.train_mlp for c in configs):
             raise ValueError("Inkling 2 LoRA supports attention and unembed only")
         model = build_inkling2(name, device, dtype, weights, parallelism=parallelism)
+    elif hybrid := _qwen3_5.get(name) or _qwen4.get(name):
+        from .qwen3_5.loader import build_hybrid
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("Hybrid Qwen uses a frozen base and requires LoRA")
+        model = build_hybrid(hybrid, device, dtype, weights, parallelism=parallelism)
     elif name in _qwen3:
         from .qwen3 import build_qwen3
 

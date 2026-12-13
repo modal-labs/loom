@@ -158,6 +158,46 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
         assert err < 0.02, err.item()
 
 
+def test_local_bf16_lora_matches_expanded_rows() -> None:
+    from loom.layers.moe import build_moe_plan, run_moe
+
+    torch.manual_seed(35)
+    experts, hidden, width, rank = 4, 512, 256, 32
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.02
+
+    x = sample(149, hidden).requires_grad_()
+    dy = torch.randn_like(x)
+    gate, down = sample(experts, 2 * width, hidden), sample(experts, hidden, width)
+    ids = torch.rand(149, experts - 1, device=x.device).topk(2).indices
+    scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
+    shapes = ((rank, hidden), (experts, width, rank)) * 2 + (
+        (experts, rank, width),
+        (hidden, rank),
+    )
+    lora = tuple(sample(*s).float().requires_grad_() for s in shapes)
+    plan = build_moe_plan(x.device, ordered_bf16_sum=True)
+
+    def run(bias: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+        y = run_moe(plan, x, ids, scores, gate, down, lora=lora, down_bias=bias)
+        return y, *torch.autograd.grad(y, (x, scores, *lora), dy)
+
+    # A zero bias forces explicit dispatch and a separate down-LoRA addition.
+    reference = run(x.new_zeros(experts, hidden))
+
+    def check_saved(tensor: torch.Tensor) -> torch.Tensor:
+        # Neither the expanded input nor the unweighted output should survive
+        # forward. Replay keeps the narrower, exact down projection input.
+        if tensor.dtype == x.dtype:
+            assert tensor.shape != (ids.numel(), hidden)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda x: x):
+        actual = run(None)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight

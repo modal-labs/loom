@@ -30,6 +30,9 @@ def _pull(
     W: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    Low: tl.tensor = None,
+    low_offset: tl.int64 = 0,
+    LOW: tl.constexpr = 0,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -37,8 +40,16 @@ def _pull(
     valid = addr >= 0
     addr = tl.maximum(addr, 0)
     base = tl.load(Ptrs + (addr >> 32)).to(tl.pointer_type(tl.bfloat16))
+    if LOW:
+        # The fused path always starts at the aligned symmetric allocation.
+        base = tl.multiple_of(base, 16)
     peer_row = (addr & 0xFFFFFFFF) // K
     x = tl.load(base + peer_row * W + col, valid & (col < W), 0)
+    if LOW:
+        # Pull the shared LoRA projections with the same peer lookup as X.
+        j = tl.program_id(1) * BLOCK + tl.arange(0, min(BLOCK, next_power_of_2(LOW)))
+        y = tl.load(base + low_offset + peer_row * LOW + j, valid & (j < LOW), 0)
+        tl.store(Low + row * LOW + j, y, j < LOW)
     tl.store(Out + row * W + col, x, col < W)
 
 
@@ -252,24 +263,24 @@ def gather_rows(
     """Pull published BF16 rows, optionally overlapping each wave with W13."""
     out = x.new_empty(source.numel(), x.size(1))
     low = x.new_empty(source.numel(), shared.size(1) if shared is not None else 0)
-    low_ptrs = (
-        plan.pointers + 2 * plan.max_rows * x.size(1) if shared is not None else None
-    )
+    low_offset = plan.max_rows * x.size(1)
+    low_ptrs = plan.pointers + 2 * low_offset if shared is not None else None
+    width = max(out.size(1), low.size(1))
+    block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
 
     def gather(rows: slice, offsets: Tensor | None) -> None:
-        for result, ptrs in ((out[rows], plan.pointers), (low[rows], low_ptrs)):
-            if result.size(1):
-                width = result.size(1)
-                block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
-                _pull[(result.size(0), triton.cdiv(width, block))](
-                    ptrs,
-                    source[rows],
-                    result,
-                    width,
-                    topk,
-                    block,
-                    num_warps=4 if width >= 4096 else 8,
-                )
+        _pull[(out[rows].size(0), triton.cdiv(width, block))](
+            plan.pointers,
+            source[rows],
+            out[rows],
+            x.size(1),
+            topk,
+            block,
+            low[rows],
+            low_offset,
+            low.size(1),
+            num_warps=4 if block > 2048 else 2,
+        )
 
     waves = None
     if cu is not None:

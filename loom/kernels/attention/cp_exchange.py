@@ -1,9 +1,9 @@
-"""Context-parallel exchanges for causal convolutions and Ulysses attention."""
+"""Context-parallel exchanges for causal convolutions and attention."""
 
 from __future__ import annotations
 
 from functools import lru_cache
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -28,6 +28,48 @@ def _exchange(
         t, list(recv), list(send), group.group_name
     )
     return wait_tensor(out)
+
+
+@lru_cache(maxsize=256)
+def _overlaps(
+    source: tuple[int, ...], target: tuple[int, ...], rank: int
+) -> tuple[int, ...]:
+    start = sum(source[:rank])
+    end = start + source[rank]
+    return tuple(
+        max(0, min(end, hi) - max(start, lo))
+        for lo, hi in pairwise(accumulate(target, initial=0))
+    )
+
+
+class _RepartitionCtx(FunctionCtx):
+    group: dist.ProcessGroup
+    send: tuple[int, ...]
+    recv: tuple[int, ...]
+
+
+class Repartition(Function):
+    """Move boundaries between contiguous [batch, tokens, ...] shards."""
+
+    @staticmethod
+    def forward(
+        ctx: _RepartitionCtx,
+        x: Tensor,
+        source: tuple[int, ...],
+        target: tuple[int, ...],
+        group: dist.ProcessGroup,
+    ) -> Tensor:
+        ctx.group = group
+        ctx.send = _overlaps(source, target, group.rank())
+        ctx.recv = _overlaps(target, source, group.rank())
+        wire = x.transpose(0, 1).contiguous()
+        return _exchange(wire, ctx.recv, ctx.send, group).transpose(0, 1)
+
+    @staticmethod
+    def backward(ctx: _RepartitionCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
+        wire = grad.transpose(0, 1).contiguous()
+        dx = _exchange(wire, ctx.send, ctx.recv, ctx.group)
+        return dx.transpose(0, 1), None, None, None
 
 
 @lru_cache(maxsize=128)

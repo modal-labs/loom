@@ -66,7 +66,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                         name,
                         factors,
                         factor,
-                        module.down_proj_bias.dtype,
+                        module.down_proj.dtype,
                     )
         if isinstance(module, BlockScaledModule):
             for param in module.parameters(recurse=False):

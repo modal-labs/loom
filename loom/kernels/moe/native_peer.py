@@ -500,7 +500,7 @@ def _replay_down_grad(
     scores: Tensor,
     source: Tensor,
     cu: Tensor,
-    bank: NativePeerWeight,
+    bank: NativePeerWeight | Tensor,
     ordered: bool,
     activation: str,
     reduced: Tensor | None,
@@ -523,6 +523,9 @@ def _replay_down_grad(
         assert reduced is not None
         if down_b.ndim == 2:
             residual = F.linear(reduced, down_b)
+        elif torch.cuda.get_device_capability(grad.device)[0] != 10:
+            assert lora_cu is not None
+            residual = F.grouped_mm(reduced, down_b.mT, offs=lora_cu[1:])
         else:
             from ..quack import gemm
 
@@ -537,7 +540,19 @@ def _replay_down_grad(
     values = route.buffers[0][0][: route.max_rows * plan.hidden].view(-1, plan.hidden)
     if source.numel():
         # Replay stays in expert order. No destination indices or peer writes.
-        if scales is None:
+        if isinstance(bank, Tensor):
+            from ..quack import bf16_residual
+
+            assert bias is None
+            bf16_residual(
+                operand,
+                bank.mT,
+                residual,
+                cu_seqlens_m=cu,
+                out={"D": values[: source.numel()]},
+                tuned=False,
+            )
+        elif scales is None:
             act = gated_activation(operand, activation=activation)
             scatter_down(act, cu, bank, None, values, residual, bias=bias)
             del act
@@ -707,6 +722,7 @@ class _PeerDown(Function):
         replay = tensors[7:]
         with torch.profiler.record_function("Down projection backward"):
             plan = ctx.plan
+            residual_grad = ctx.needs_input_grad[1]
             bank = ctx.load_bank() if ctx.load_bank is not None else weight
             assert bank is not None
             grad = grad.contiguous()
@@ -716,7 +732,6 @@ class _PeerDown(Function):
                 else plan.reserve_activation_grad(source.numel() * plan.hidden)
             )
             if replay:
-                assert isinstance(bank, NativePeerWeight)
                 dy, ds = _replay_down_grad(
                     plan,
                     grad,
@@ -728,14 +743,7 @@ class _PeerDown(Function):
                     ctx.activation,
                     *cast(_DownReplay, replay),
                 )
-                da = _project(
-                    dy,
-                    cu,
-                    bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
-                    rounding=rounding,
-                )
-                return (da, dy if ctx.needs_input_grad[1] else None, ds) + (None,) * 11
-            if plan.push_dy:
+            elif plan.push_dy:
                 from .mxfp8_peer_gather import push_down_grad
 
                 assert dest is not None and isinstance(bank, NativePeerWeight)
@@ -752,34 +760,34 @@ class _PeerDown(Function):
                     rounding=rounding,
                     weight_rng=plan.rounding_rng,
                 )
-                return (da, dy if ctx.needs_input_grad[1] else None, ds) + (None,) * 11
-
-            plan.route.stage(grad, scores)
-            ds = None
-            if saved is not None:
-                ds = torch.empty_like(scores)
-                _dots[(scores.numel(),)](
-                    grad,
-                    saved,
-                    ds,
-                    plan.hidden,
-                    plan.topk,
-                    next_power_of_2(plan.hidden),
-                    ctx.ordered,
-                )
-            if plan.gather_dy and isinstance(bank, NativePeerWeight):
-                from .mxfp8_peer_gather import gather_down_grad
-
-                da, dy = gather_down_grad(
-                    source,
-                    cu,
-                    bank,
-                    plan.route,
-                    plan.topk,
-                    rounding=rounding,
-                    weight_rng=plan.rounding_rng,
-                )
+                return (da, dy if residual_grad else None, ds) + (None,) * 11
             else:
+                plan.route.stage(grad, scores)
+                ds = None
+                if saved is not None:
+                    ds = torch.empty_like(scores)
+                    _dots[(scores.numel(),)](
+                        grad,
+                        saved,
+                        ds,
+                        plan.hidden,
+                        plan.topk,
+                        next_power_of_2(plan.hidden),
+                        ctx.ordered,
+                    )
+                if plan.gather_dy and isinstance(bank, NativePeerWeight):
+                    from .mxfp8_peer_gather import gather_down_grad
+
+                    da, dy = gather_down_grad(
+                        source,
+                        cu,
+                        bank,
+                        plan.route,
+                        plan.topk,
+                        rounding=rounding,
+                        weight_rng=plan.rounding_rng,
+                    )
+                    return (da, dy if residual_grad else None, ds) + (None,) * 11
                 dy = grad.new_empty((source.numel(), plan.hidden))
                 tile = min(8192, next_power_of_2(plan.hidden))
                 _pull_weighted_dy[(source.numel(), triton.cdiv(plan.hidden, tile))](
@@ -791,36 +799,36 @@ class _PeerDown(Function):
                     plan.topk,
                     tile,
                 )
-                if isinstance(bank, Tensor):
-                    da = (
-                        F.grouped_mm(dy, bank, offs=cu[1:])
-                        if dy.size(0)
-                        else dy.new_empty((0, bank.size(-1)))
-                    )
-                    dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[10])
-                    return (
-                        da,
-                        dy if ctx.needs_input_grad[1] else None,
-                        ds,
-                        None,
-                        None,
-                        None,
-                        None,
-                        dw,
-                        None,
-                        None,
-                        db,
-                        None,
-                        None,
-                        None,
-                    )
-                da = _project(
-                    dy,
-                    cu,
-                    bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
-                    rounding=rounding,
+            if isinstance(bank, Tensor):
+                da = (
+                    F.grouped_mm(dy, bank, offs=cu[1:])
+                    if dy.size(0)
+                    else dy.new_empty((0, bank.size(-1)))
                 )
-            return (da, dy if ctx.needs_input_grad[1] else None, ds) + (None,) * 11
+                dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[10])
+                return (
+                    da,
+                    dy if residual_grad else None,
+                    ds,
+                    None,
+                    None,
+                    None,
+                    None,
+                    dw,
+                    None,
+                    None,
+                    db,
+                    None,
+                    None,
+                    None,
+                )
+            da = _project(
+                dy,
+                cu,
+                bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
+                rounding=rounding,
+            )
+            return (da, dy if residual_grad else None, ds) + (None,) * 11
 
 
 def native_peer_moe(
@@ -963,6 +971,16 @@ def native_peer_moe(
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
     gate_op = _PeerGateUp if native else BF16GateUp
+    # For narrow experts the exact W2 input is cheaper to keep than the
+    # per-route outputs needed for the gradient through the router.
+    replay_bf16 = (
+        plan.replay_down
+        and plan.save_preactivation is not None
+        and isinstance(down, Tensor)
+        and not down.requires_grad
+        and down_bias is None
+        and i < h
+    )
     use_cute = torch.cuda.get_device_capability(x.device)[0] == 10
     if lora is None:
         low = x.new_empty((plan.tokens, 0))
@@ -1034,7 +1052,7 @@ def native_peer_moe(
             down_bias,
             ordered_bf16_sum,
             MoEActivation(activation).value,
-            (),
+            (None, None, None, act) if replay_bf16 else (),
         )
 
     gate_b, up_b, down_a, down_b = (lora[idx] for idx in (1, 3, 4, 5))
@@ -1142,6 +1160,8 @@ def native_peer_moe(
             if adapter_slots is None
             else factor(reduced, down_b)
         )
+        if replay_bf16:
+            replay = (reduced, down_b, lora_cu, act)
         return _PeerDown.apply(
             act,
             residual,

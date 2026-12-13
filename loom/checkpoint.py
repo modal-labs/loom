@@ -1,4 +1,4 @@
-"""PEFT linear adapters and native GPT-OSS snapshots with shared expert factors."""
+"""PEFT linear adapters and Loom snapshots with shared expert factors."""
 
 from __future__ import annotations
 
@@ -178,10 +178,10 @@ def _adapter(
             for param in model.parameters()
         ):
             raise ValueError(
-                "The model has trainable parameters outside the broad GPT-OSS adapter"
+                "The model has trainable parameters outside the expert adapter snapshot"
             )
         config.update(
-            format=_EXPERT_FORMAT,
+            format=getattr(model, "expert_adapter_format", _EXPERT_FORMAT),
             expert_axis=_EXPERT_AXES,
             target_modules=targets + [f"experts.{p}" for p in _EXPERT_AXES],
         )
@@ -284,7 +284,7 @@ def save_adapter(
     revision: str | None = None,
     adapter_slot: int = 0,
 ) -> None:
-    """Save one unmerged adapter slot, using the native format for GPT-OSS expert factors.
+    """Save one unmerged adapter slot, using the native format for expert factors.
 
     Use a new/empty directory or an existing matching snapshot. The caller supplies
     the base identity for custom models. Pretrained presets provide their own.

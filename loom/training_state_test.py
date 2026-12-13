@@ -15,6 +15,59 @@ from loom.train import prepare_training, training_optimizer
 from loom.training_state import TrainingState
 
 
+def _shared_table(rank: int, root: Path) -> None:
+    import torch.distributed as dist
+
+    from loom.host_memory import host_writer, shared_pinned_like
+    from loom.kernels.host_embedding import host_embedding
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        "nccl",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        device_id=device,
+    )
+    try:
+        for fsdp in (1, 2):
+            model = torch.nn.Linear(4, 4, device=device)
+            table = shared_pinned_like(
+                torch.empty(16, 128, dtype=torch.bfloat16), device
+            )
+            model.register_parameter(
+                "table", torch.nn.Parameter(table, requires_grad=False)
+            )
+            setattr(model, "host_parameter_names", ("table",))
+            layout = Parallelism(num_gpus=2, fsdp=fsdp)
+            state = TrainingState(
+                *training_optimizer(model, device, 0.01, parallelism=layout)
+            )
+            assert host_writer(table) == (rank == 0)
+            assert ("table" in state.state_dict()["model"]) == (rank == 0)
+            if rank == 0:
+                table.fill_(42)
+            dist.barrier()
+            path = root / str(fsdp)
+            dcp.save({"train": state}, checkpoint_id=path)
+            if rank == 0:
+                table.zero_()
+            dist.barrier()
+            dcp.load({"train": state}, checkpoint_id=path)
+            rows = host_embedding(
+                model.get_parameter("table"), torch.arange(16, device=device)
+            )
+            assert (rows == 42).all()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, sm_min=90)
+def test_dcp_shared_table_single_writer(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_shared_table, args=(tmp_path,), nprocs=2)
+
+
 @pytest.mark.parametrize("optimizer", [torch.optim.Adam, torch.optim.AdamW])
 def test_snapshot_does_not_advance_fresh_optimizer(
     optimizer: type[torch.optim.Adam],

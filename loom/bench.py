@@ -39,6 +39,7 @@ from .kernels.attention.cp_layout import aligned_document_lengths
 from .models import MODEL_NAMES, PRESETS, Model, build_model
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
+from .models.qwen3_5.checkpoint import HybridPreset
 from .numerics import DType
 from .parallelism import default_ep_backend, expert_shards
 from .token_file import (
@@ -227,23 +228,35 @@ def parse_args() -> argparse.Namespace:
         ):
             parser.error("Inkling 2 uses relative attention")
         args.attention = AttentionBackend.RELATIVE
+    elif isinstance(preset, HybridPreset):
+        if args.weights != "pretrained" or args.lora_rank == 0:
+            parser.error("Hybrid Qwen requires --weights pretrained and LoRA")
+        if args.dtype not in ("auto", "bf16"):
+            parser.error("Hybrid Qwen requires BF16 activations")
+        if args.attention not in (None, AttentionBackend.AUTO, AttentionBackend.FA4):
+            parser.error("Hybrid Qwen requires FA4")
+        args.attention = AttentionBackend.FA4
     elif isinstance(preset, Qwen3Preset):
         if preset.fp8:
             if args.weights != "pretrained" or args.lora_rank == 0:
                 parser.error("FP8 Qwen3 requires --weights pretrained and LoRA")
             if args.dtype not in {"auto", "bf16"}:
                 parser.error("FP8 Qwen3 requires BF16 activations (--dtype bf16)")
-        if (
+        if args.attention == AttentionBackend.FLEX:
+            parser.error("Dense Qwen3 supports eager and FA4 attention")
+    if (
+        preset is not None
+        and not preset.has_experts
+        and (
             args.ep > 1
             or args.ep_backend
             or args.experts
             or args.routing
             or args.expert_compute
             or args.expert_grad_rounding
-        ):
-            parser.error("Dense Qwen3 has no routed experts")
-        if args.attention == AttentionBackend.FLEX:
-            parser.error("Dense Qwen3 supports eager and FA4 attention")
+        )
+    ):
+        parser.error(f"{args.model} has no routed experts")
     if args.model in PRESETS and args.activation_checkpointing is None:
         args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
     args.expert_compute = args.expert_compute or "bf16"
@@ -260,8 +273,8 @@ def parse_args() -> argparse.Namespace:
     if args.ep_backend != "torch":
         if args.ep == 1:
             parser.error("peer communication requires --ep > 1")
-        if configurable_experts and args.experts not in (None, "cute"):
-            parser.error("omit --experts to select the GPT-OSS peer kernels")
+        if preset is not None and args.experts not in (None, "cute"):
+            parser.error("omit --experts to select the peer kernels")
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
@@ -310,9 +323,13 @@ def parse_args() -> argparse.Namespace:
         args.expert_weights = (
             "bf16" if args.lora_rank == 0 or args.experts == "cute" else "mxfp4"
         )
+    if args.experts not in (None, "eager") and not configurable_experts:
+        parser.error("nondefault expert backends require a GPT-OSS preset")
     if args.experts is None:
         if args.expert_weights == "mxfp4":
             args.experts = "fused"
+        elif isinstance(preset, HybridPreset) and preset.has_experts:
+            args.experts = "auto"
         elif configurable_experts and args.dtype in ("auto", "bf16"):
             args.experts = "cute" if args.lora_rank == 0 else "grouped"
         else:
@@ -328,8 +345,6 @@ def parse_args() -> argparse.Namespace:
             parser.error(f"context-parallel attention requires {backend}")
         if preset is not None:
             args.attention = backend
-    if args.experts != "eager" and not configurable_experts:
-        parser.error("nondefault expert backends require a GPT-OSS preset")
     if (
         (args.attention != "eager" and args.cp == 1)
         or args.activation_checkpointing is not None
@@ -373,11 +388,11 @@ def parse_args() -> argparse.Namespace:
         preset is None or not preset.supports_fused_dense or args.lora_rank < 1
     ):
         parser.error("--fuse-dense requires a supported LoRA preset")
+    chunked_head = isinstance(preset, (Inkling2Preset, HybridPreset))
     if args.head_chunk_size is None:
         args.head_chunk_size = (
             Model.cp_head_chunk_size
-            if (args.cp > 1 and args.model in MODEL_NAMES)
-            or isinstance(preset, Inkling2Preset)
+            if (args.cp > 1 and args.model in MODEL_NAMES) or chunked_head
             else 0
         )
     adapts_head = (
@@ -386,7 +401,7 @@ def parse_args() -> argparse.Namespace:
         else args.model in MODEL_NAMES and args.lora_rank > 0
     )
     if args.head_backend is None:
-        if isinstance(preset, Inkling2Preset) and args.head_chunk_size:
+        if chunked_head and args.head_chunk_size:
             args.head_backend = "combined" if adapts_head else "fused"
         else:
             args.head_backend = "eager"

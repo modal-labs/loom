@@ -75,4 +75,22 @@ class LoomWeightIterator(HfWeightIteratorBase):
         for name, value in tensors.items():
             if ".experts." in name and value.ndim == 2:
                 tensors[name] = value.unsqueeze(0)
-        yield from self._units(tensors, materialize=materialize)
+        for unit in self._units(tensors, materialize=materialize):
+            ((name, value),) = unit
+            if ".linear_attn.in_proj_qkv." not in name:
+                yield unit
+                continue
+            # Miles serves GDN's three projections separately. Loom's packed
+            # update has a shared input factor and consecutive Q/K/V output rows.
+            config = self.model.backbone.config
+            qk = config.linear_num_key_heads * config.linear_key_head_dim
+            v = config.linear_num_value_heads * config.linear_value_head_dim
+            pieces = (
+                (value, value.clone(), value.clone())
+                if name.endswith(".lora_A.weight")
+                else value.split((qk, qk, v))
+            )
+            yield [
+                (name.replace("in_proj_qkv", f"in_proj_{part}"), piece)
+                for part, piece in zip("qkv", pieces, strict=True)
+            ]

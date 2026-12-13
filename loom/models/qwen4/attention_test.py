@@ -1,0 +1,243 @@
+"""Compare packed Qwen4 updates to independent Transformers documents."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import Tensor
+from torch.nn import functional as F
+from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+    Qwen4ExpTextAttention,
+    Qwen4ExpTextGatedResidual,
+    Qwen4ExpTextPLELayer,
+    Qwen4ExpTextRotaryEmbedding,
+    apply_rotary_pos_emb,
+)
+
+from loom._testing import run_cpu_workers
+from loom.engine import PackedDocuments
+from loom.kernels.attention.qsa_select import prepare_index
+from loom.parallelism import ContextShard
+
+from ..qwen3_5.attention import RMSNorm, rotary_tables
+from .attention import Attention
+from .checkpoint import PRESETS
+from .model import Qwen4Moe
+from .ple import PLE
+from .residual import HyperConnection, inject
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_ngram_checkpoint_stays_on_host() -> None:
+    from loom.block_scaled_tensor import prepare_block_scaled_ddp
+    from loom.fsdp import local_parameters
+    from loom.kernels.host_embedding import host_embedding
+    from loom.parallelism import Parallelism
+
+    config = PRESETS["qwen4-35b-a3b"].config()
+    config.num_hidden_layers = 2
+    config.ngram_vocab_size_base = 32
+    with torch.device("meta"):
+        model = Qwen4Moe.from_config(config).bfloat16()
+    (key,) = model.host_parameter_names
+    shards = model.checkpoint_parts(torch.device("cuda"))[key]
+    for i, part in enumerate(shards.values()):
+        part.fill_(i)
+    weight = model.get_parameter(key)
+    assert weight.is_pinned() and not weight.requires_grad
+    assert model.state_dict()[key].data_ptr() == weight.data_ptr()
+    assert weight in local_parameters(model, Parallelism(num_gpus=2, fsdp=2))
+    prepare_block_scaled_ddp(model)
+    assert key in getattr(model, "_ddp_params_and_buffers_to_ignore")
+    rows = torch.arange(0, len(weight), len(weight) // len(shards), device="cuda")
+    torch.testing.assert_close(
+        host_embedding(weight, rows)[:, 0].float().cpu(),
+        torch.arange(len(shards)).float(),
+    )
+
+
+def _norm(layer: RMSNorm, x: Tensor, rotary: tuple[Tensor, Tensor]) -> Tensor:
+    out = F.rms_norm(x, (x.size(-1),), layer.weight + 1, layer.eps)
+    return apply_rotary_pos_emb(out, cos=rotary[0], sin=rotary[1], unsqueeze_dim=2)
+
+
+def _prepare(
+    x: Tensor,
+    gain: Tensor,
+    eps: float,
+    rotary: tuple[Tensor, Tensor],
+    *,
+    pool_keys: bool = False,
+) -> Tensor:
+    if pool_keys:
+        x = x.unflatten(0, (-1, 4)).float().mean(1).to(x.dtype)
+    y = x.float()
+    y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
+    y = (y * (1 + gain.float())).to(x.dtype)
+    cos, sin = (t.view(-1, t.size(-1))[: x.size(0)] for t in rotary)
+    return apply_rotary_pos_emb(y, cos=cos, sin=sin)
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_index_preparation() -> None:
+    torch.manual_seed(55)
+    x = torch.randn(8195, 5, 128, dtype=torch.bfloat16, device="cuda")
+    gain = torch.randn(128, device=x.device)
+    rotary = rotary_tables(torch.arange(x.size(0), device=x.device), 64, 1e7, x.dtype)
+    for raw, pool in ((x[:, :4], False), (x[3:, 4:], True)):
+        actual = prepare_index(raw, gain, 1e-6, rotary, pool_keys=pool)
+        expected = _prepare(raw, gain, 1e-6, rotary, pool_keys=pool)
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_hyper_connection_replay() -> None:
+    torch.manual_seed(333)
+    config = PRESETS["qwen4-35b-a3b"].config()
+    layer = HyperConnection(config).cuda().bfloat16().requires_grad_(False)
+    layer.recompute_read = True
+    layer.hc_norm.weight.normal_(std=0.3)
+    ref = Qwen4ExpTextGatedResidual(config).cuda().bfloat16().requires_grad_(False)
+    ref.load_state_dict(layer.state_dict())
+    hidden = torch.randn(
+        1,
+        97,
+        config.hidden_size * config.hc_count,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    update = torch.randn_like(hidden[..., : config.hidden_size], requires_grad=True)
+    dm, dy = torch.randn_like(update), torch.randn_like(hidden)
+
+    def run(fast: bool) -> tuple[Tensor, ...]:
+        if fast:
+            mixed, residual, gates = layer(hidden)
+            out = inject(residual, update, gates)
+        else:
+            mixed, residual, gates = ref(hidden)
+            out = residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
+        grads = torch.autograd.grad((mixed, out), (hidden, update), (dm, dy))
+        return mixed, out, *grads
+
+    actual = run(True)
+    torch.testing.assert_close(actual, run(True), rtol=0, atol=0)
+    for value, expected in zip(actual, run(False), strict=True):
+        assert (
+            value.float() - expected.float()
+        ).norm() < 0.003 * expected.float().norm()
+
+
+def _select(q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int) -> None:
+    for i, row in enumerate(q):
+        n = (i + prefix + 1) // 4
+        if n > budget:
+            groups = (row @ keys[:n].T).relu().sum(0).topk(budget).indices
+            flags[i, 0] = (1 << groups).sum() | (1 << n)
+
+
+def _reference(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    lengths: tuple[tuple[int, int], ...],
+    flags: Tensor | None,
+) -> Tensor:
+    # Each fixture document fits in one mask word.
+    assert flags is not None and flags.size(1) == 1
+    mask = torch.zeros(q.size(0), k.size(0), dtype=torch.bool)
+    qs = ks = 0
+    for nq, nk in lengths:
+        bits = flags[qs : qs + nq] >> (torch.arange(nk) // 4)
+        mask[qs : qs + nq, ks : ks + nk] = (bits & 1).tril(nk - nq).bool()
+        qs += nq
+        ks += nk
+    return F.scaled_dot_product_attention(
+        q.transpose(0, 1),
+        k.transpose(0, 1),
+        v.transpose(0, 1),
+        attn_mask=mask,
+        enable_gqa=True,
+    ).transpose(0, 1)
+
+
+def _packed(rank: int, init: str) -> None:
+    torch.set_num_threads(1)
+    torch.manual_seed(333)
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=init)
+    try:
+        group = dist.group.WORLD
+        assert group is not None
+        cfg = PRESETS["qwen4-35b-a3b"].config()
+        cfg.vocab_size, cfg.eos_token_id = 256, 91
+        cfg.ngram_vocab_size_base = 32
+        cfg.ple_embed_dim = cfg.hidden_size = 32
+        cfg.head_dim, cfg.hc_lowrank = 16, 8
+        cfg.num_attention_heads, cfg.num_key_value_heads = 4, 2
+        cfg.indexer_head_dim = cfg.indexer_budget = 8
+        cfg._attn_implementation = "eager"
+
+        attn, ref_attn = Attention(cfg), Qwen4ExpTextAttention(cfg, 3)
+        hc, ref_hc = HyperConnection(cfg), Qwen4ExpTextGatedResidual(cfg)
+        hc.recompute_read = True
+        ple, ref_ple = PLE(cfg), Qwen4ExpTextPLELayer(cfg, 1, 0)
+        rope = Qwen4ExpTextRotaryEmbedding(cfg)
+        for ours, ref in ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn)):
+            ref.load_state_dict(ours.state_dict())
+
+        # Split in the middle of a group. EOS resets n-grams even inside a document.
+        docs = (13, 2, 6, 32, 4)
+        packed = PackedDocuments.from_lengths(docs, "cpu")
+        widths = (31, sum(docs) - 31)
+        start = sum(widths[:rank])
+        cols = slice(start, start + widths[rank])
+        pos = packed.position_ids[:, cols]
+        cp = ContextShard(group, pos, packed, start, sum(docs), widths)
+        x = torch.randn(
+            1, sum(docs), cfg.hc_count * cfg.hidden_size, requires_grad=True
+        )
+        ids = torch.randint(0, cfg.vocab_size, (1, sum(docs)))
+        ids[:, 3] = 91
+        dy = torch.randn_like(x)
+
+        outputs = []
+        for z, tokens in zip(x.split(docs, 1), ids.split(docs, 1), strict=True):
+            n = z.size(1)
+            hidden = z + ref_ple(z, tokens, None)
+            q, residual, gates = ref_hc(hidden)
+            # Transformers switched from additive causal masks to cumulative counts.
+            if hasattr(ref_attn.indexer, "block_topk"):
+                mask = torch.full((1, 1, n, n), -torch.inf).triu_(1)
+            else:
+                mask = torch.arange(n + 1)[None]
+            update = ref_attn(q, rope(q, torch.arange(n)[None]), mask)[0]
+            outputs.append(
+                residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
+            )
+        expected = torch.cat(outputs, dim=1)
+        expected_grad = torch.autograd.grad(expected, x, dy)[0]
+
+        local = x[:, cols].detach().requires_grad_()
+        h = local + ple(local, ids[:, cols], pos, cp)
+        q, h, gates = hc(h)
+        with (
+            patch.object(RMSNorm, "forward", _norm),
+            patch("loom.models.qwen4.attention.prepare_index", _prepare),
+            patch("loom.models.qwen4.attention.select_groups", _select),
+            patch("loom.kernels.attention.qsa_fa4.attention", _reference),
+        ):
+            delta = attn(q, rotary_tables(pos, 4, 1e7, q.dtype), None, cp)
+        actual = inject(h, delta, gates)
+        grad = torch.autograd.grad(actual, local, dy[:, cols])[0]
+        torch.testing.assert_close(actual, expected[:, cols])
+        torch.testing.assert_close(grad, expected_grad[:, cols])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_packed_qwen4_update(tmp_path: Path) -> None:
+    run_cpu_workers(_packed, (tmp_path / "store").as_uri())
