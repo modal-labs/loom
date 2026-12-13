@@ -328,6 +328,8 @@ def parse_args() -> argparse.Namespace:
     if args.experts is None:
         if args.expert_weights == "mxfp4":
             args.experts = "fused"
+        elif isinstance(preset, HybridPreset) and preset.has_experts:
+            args.experts = "auto"
         elif configurable_experts and args.dtype in ("auto", "bf16"):
             args.experts = "cute" if args.lora_rank == 0 else "grouped"
         else:

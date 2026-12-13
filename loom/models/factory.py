@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .inkling2 import Inkling2
     from .qwen3 import Qwen3
     from .qwen3_5.model import Qwen3_5
+    from .qwen3_5.sparse import Qwen3_5Moe
 
 PRESETS: dict[str, ModelPreset] = {
     **_gpt_oss,
@@ -107,6 +108,13 @@ def build_model(
     ],
     **kwargs: Unpack[_ModelOptions],
 ) -> Qwen3_5: ...
+@overload
+def build_model(
+    name: Literal[
+        "qwen3.5-35b-a3b", "qwen3.5-122b-a10b", "qwen3.5-397b-a17b", "qwen3.6-35b-a3b"
+    ],
+    **kwargs: Unpack[_ModelOptions],
+) -> Qwen3_5Moe: ...
 @overload
 def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
 

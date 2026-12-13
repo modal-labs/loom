@@ -7,6 +7,7 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b` (default), `gpt-oss-120b` | 131,072 |
 | [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 
 ## Qwen3
@@ -28,9 +29,15 @@ These presets train LoRA adapters on the frozen BF16 text decoder. Vision and mu
 
 CP splits the microbatch into contiguous ranges and keeps each document's convolution and recurrent state separate. Gated DeltaNet exchanges recurrent state and a short convolution history across ranks. Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
 
+On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
+
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --context-length 8192 --microbatch-tokens 32768 --steps 2
+
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
+    --context-length 8192 --microbatch-tokens 65536 --steps 2
 ```
 
 ## Inkling 2

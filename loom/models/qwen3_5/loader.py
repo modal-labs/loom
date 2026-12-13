@@ -13,6 +13,7 @@ from loom.hardware import require_training_gpu
 
 from .checkpoint import HybridPreset
 from .model import Qwen3_5
+from .moe import Experts
 
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
@@ -42,6 +43,9 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
             for key in keys:
                 prefix, name = key.rsplit(".", 1)
                 owner = model.get_submodule(prefix)
+                if isinstance(owner, Experts):
+                    owner.load_projection(name, reader.get_slice(key), device=device)
+                    continue
                 tensor = reader.get_tensor(key)
                 expected = tensors[key]
                 if (

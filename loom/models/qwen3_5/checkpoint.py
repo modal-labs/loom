@@ -1,4 +1,4 @@
-"""Released Qwen3.5 dense text layouts, including compatible revisions."""
+"""Released Qwen3.5 dense and sparse text layouts, including compatible revisions."""
 
 from __future__ import annotations
 
@@ -6,14 +6,17 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from loom.parallelism import owned_expert_range
+
 from ..base import ModelPreset
 
 if TYPE_CHECKING:
-    from transformers import Qwen3_5TextConfig
+    from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
     from loom.parallelism import Parallelism
 
     from .model import Qwen3_5
+    from .sparse import Qwen3_5Moe
 
 
 class HybridPreset(ModelPreset, ABC):
@@ -51,6 +54,49 @@ class Qwen3_5Preset(HybridPreset):
             num_key_value_heads=self.num_key_value_heads,
             linear_num_value_heads=self.linear_num_value_heads,
             tie_word_embeddings=self.tie_word_embeddings,
+            eos_token_id=248044,
+            max_position_embeddings=262144,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+            },
+            use_cache=False,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Qwen3_5MoePreset(HybridPreset):
+    has_experts = True
+    hidden_size: int = 2048
+    num_hidden_layers: int = 40
+    num_attention_heads: int = 16
+    linear_num_value_heads: int = 32
+    moe_intermediate_size: int = 512
+    num_experts: int = 256
+    num_experts_per_tok: int = 8
+
+    def build(self, parallelism: Parallelism | None) -> Qwen3_5Moe:
+        from .sparse import Qwen3_5Moe
+
+        config = self.config()
+        return Qwen3_5Moe.sparse(
+            config, owned_expert_range(config.num_experts, parallelism)
+        )
+
+    def config(self) -> Qwen3_5MoeTextConfig:
+        from transformers import Qwen3_5MoeTextConfig
+
+        return Qwen3_5MoeTextConfig(
+            hidden_size=self.hidden_size,
+            num_hidden_layers=self.num_hidden_layers,
+            num_attention_heads=self.num_attention_heads,
+            num_key_value_heads=2,
+            linear_num_value_heads=self.linear_num_value_heads,
+            moe_intermediate_size=self.moe_intermediate_size,
+            shared_expert_intermediate_size=self.moe_intermediate_size,
+            num_experts=self.num_experts,
+            num_experts_per_tok=self.num_experts_per_tok,
             eos_token_id=248044,
             max_position_embeddings=262144,
             rope_parameters={
@@ -133,5 +179,33 @@ PRESETS = {
         num_hidden_layers=64,
         num_attention_heads=24,
         linear_num_value_heads=48,
+    ),
+    "qwen3.5-35b-a3b": Qwen3_5MoePreset(
+        "Qwen/Qwen3.5-35B-A3B",
+        "2508b2437e382c605eb0fc52b83f5545960f6b4a",
+    ),
+    "qwen3.6-35b-a3b": Qwen3_5MoePreset(
+        "Qwen/Qwen3.6-35B-A3B",
+        "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
+    ),
+    "qwen3.5-122b-a10b": Qwen3_5MoePreset(
+        "Qwen/Qwen3.5-122B-A10B",
+        "dc4d348443bc740c68e2d77492492c11606384d5",
+        hidden_size=3072,
+        num_hidden_layers=48,
+        num_attention_heads=32,
+        linear_num_value_heads=64,
+        moe_intermediate_size=1024,
+    ),
+    "qwen3.5-397b-a17b": Qwen3_5MoePreset(
+        "Qwen/Qwen3.5-397B-A17B",
+        "8472618112abcbd45acbcdc58436aff4233c23f7",
+        hidden_size=4096,
+        num_hidden_layers=60,
+        num_attention_heads=32,
+        linear_num_value_heads=64,
+        moe_intermediate_size=1024,
+        num_experts=512,
+        num_experts_per_tok=10,
     ),
 }

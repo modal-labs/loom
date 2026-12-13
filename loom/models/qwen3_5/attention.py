@@ -14,7 +14,7 @@ from loom.layers.linear import Linear, project_lora_qkv
 from loom.layers.transformer import attention_flops
 
 if TYPE_CHECKING:
-    from transformers import Qwen3_5TextConfig
+    from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
     from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
@@ -51,7 +51,7 @@ def rotary_tables(
 
 
 class Attention(nn.Module):
-    def __init__(self, config: Qwen3_5TextConfig) -> None:
+    def __init__(self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig) -> None:
         super().__init__()
         h, d = config.hidden_size, config.head_dim
         q, kv = config.num_attention_heads * d, config.num_key_value_heads * d
@@ -95,7 +95,7 @@ class Attention(nn.Module):
 
 
 def gated_attention_flops(
-    c: Qwen3_5TextConfig,
+    c: Qwen3_5TextConfig | Qwen3_5MoeTextConfig,
     batch: FlopBatch,
     input_grad: bool,
     *,

@@ -23,14 +23,14 @@ from .attention import Attention, RMSNorm, gated_attention_flops, rotary_tables
 from .mlp import MLP, mlp_flops
 
 if TYPE_CHECKING:
-    from transformers import Qwen3_5TextConfig
+    from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
-    type Config = Qwen3_5TextConfig
+    type Config = Qwen3_5TextConfig | Qwen3_5MoeTextConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +45,7 @@ class SequenceInputs:
 class Layer(nn.Module):
     def __init__(
         self,
-        config: Qwen3_5TextConfig,
+        config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig,
         index: int,
         mlp: nn.Module,
     ) -> None:
@@ -115,7 +115,9 @@ class Decoder(nn.Module):
 
 
 class TextDecoder(Decoder):
-    def __init__(self, config: Qwen3_5TextConfig, layers: nn.ModuleList) -> None:
+    def __init__(
+        self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig, layers: nn.ModuleList
+    ) -> None:
         super().__init__(config, layers)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
@@ -228,7 +230,7 @@ class Qwen3_5(Model):
         return self.backbone(input_ids, positions, packed, context_parallel)
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
-        c = self.backbone.config
+        c = cast("Qwen3_5TextConfig", self.backbone.config)
         return mlp_flops(batch, c.hidden_size, c.intermediate_size, input_grad)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
