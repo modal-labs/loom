@@ -9,6 +9,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.kernels.moe.router import gather_scores, softmax_topk
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
@@ -46,7 +47,7 @@ class _Router(nn.Module):
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         logits = F.linear(x, self.weight)
-        scores, indices = logits.softmax(dim=-1, dtype=torch.float32).topk(self.top_k)
+        scores, indices = softmax_topk(logits, self.top_k)
         if self.normalize:
             scores = scores / scores.sum(dim=-1, keepdim=True)
         return logits, scores.to(logits.dtype), indices
@@ -141,7 +142,7 @@ class Experts(nn.Module):
         if plan.ordered_bf16_sum:
             # HF accumulates contributions in ascending expert order.
             indices, order = indices.sort(dim=1)
-            scores = scores.gather(1, order)
+            scores = gather_scores(scores, order)
         return run_moe(
             plan,
             x,
@@ -152,6 +153,18 @@ class Experts(nn.Module):
             lora=factors,
             adapter_slots=slots,
         )
+
+
+def _add_shared(routed: Tensor, shared: Tensor, gate: Tensor) -> Tensor:
+    if torch.compiler.is_compiling():
+        for x in (routed, shared, gate):
+            torch._dynamo.mark_static(x, -1)
+    return routed + shared * gate
+
+
+_compiled_add_shared = torch.compile(
+    _add_shared, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
+)
 
 
 class SparseMoE(nn.Module):
@@ -166,10 +179,14 @@ class SparseMoE(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         rows = x.reshape(-1, x.size(-1))
-        shared = self.shared_expert(rows) * self.shared_expert_gate(rows).sigmoid()
+        shared = self.shared_expert(rows)
+        # Keep sigmoid and the broadcast view outside the compiled multiply-add
+        # to preserve PyTorch's sigmoid backward and gate-gradient reduction order.
+        gate = self.shared_expert_gate(rows).sigmoid().expand_as(shared)
         _, scores, indices = self.gate(rows)
         routed = self.experts(rows, indices, scores)
-        return (routed + shared).reshape_as(x)
+        add_shared = _compiled_add_shared if x.is_cuda else _add_shared
+        return add_shared(routed, shared, gate).reshape_as(x)
 
 
 class SparseMoESupport(Model):

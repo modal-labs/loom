@@ -541,11 +541,17 @@ def _replay_down_grad(
     if source.numel():
         # Replay stays in expert order. No destination indices or peer writes.
         if isinstance(bank, Tensor):
-            # Use the same GEMM epilogue (including its BF16 rounding) as forward.
-            slots = torch.arange(
-                source.numel(), device=source.device, dtype=torch.int32
+            from ..quack import bf16_residual
+
+            assert bias is None
+            bf16_residual(
+                operand,
+                bank.mT,
+                residual,
+                cu_seqlens_m=cu,
+                out={"D": values[: source.numel()]},
+                tuned=False,
             )
-            scatter_bf16(operand, cu, bank, slots, values, residual, bias)
         elif scales is None:
             act = gated_activation(operand, activation=activation)
             scatter_down(act, cu, bank, None, values, residual, bias=bias)

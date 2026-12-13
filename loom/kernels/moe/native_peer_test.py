@@ -413,16 +413,22 @@ def _check_bf16(dev: torch.device) -> None:
             if isinstance(w1, Tensor) and isinstance(w2, Tensor):
                 params += (w1, w2, b1, b2)
                 # Frozen narrow W2 can replay from its input for exact dScores.
-                results = []
-                for replay in (False, True):
-                    prepared._peer.replay_down = replay
-                    out = run_moe(
-                        prepared, x, ids, scores, w1.detach(), w2.detach(), lora=factors
-                    )
-                    results.append(
-                        (out, *torch.autograd.grad(out, (x, scores, *factors), dy))
-                    )
-                torch.testing.assert_close(*results, atol=0, rtol=0)
+                for adapter in ((), factors):
+                    results = []
+                    for replay in (False, True):
+                        prepared._peer.replay_down = replay
+                        out = run_moe(
+                            prepared,
+                            x,
+                            ids,
+                            scores,
+                            w1.detach(),
+                            w2.detach(),
+                            lora=adapter or None,
+                        )
+                        grads = torch.autograd.grad(out, (x, scores, *adapter), dy)
+                        results.append((out, *grads))
+                    torch.testing.assert_close(*results, atol=0, rtol=0)
 
             def run(peer: bool) -> tuple[Tensor, ...]:
                 y = run_moe(

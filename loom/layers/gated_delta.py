@@ -10,12 +10,15 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp_exchange import left_halo
+from ..kernels.attention.gated_delta import gated_delta_rule, project_with_delta
+from ..kernels.attention.short_conv import QKVConv
 from .adapter_routing import checkpoint_adapter_context
-from .linear import Linear, linear_flops
+from .linear import Linear, linear_flops, project_lora_a, single_bf16_adapter
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -41,6 +44,23 @@ def _cpu_offsets(lengths: tuple[int, ...], _inference: bool) -> Tensor:
     # FLA caches chunk indices by tensor identity. Keep the same host copy
     # across layers and avoid pulling document boundaries back from CUDA.
     return torch.tensor(tuple(accumulate(lengths, initial=0)), device="cpu")
+
+
+@lru_cache(maxsize=8)
+def _conv_positions(
+    cu: Tensor | None,
+    tokens: int,
+    prefix: int,
+    stream: torch.cuda.Stream,
+    _inference: bool,
+) -> Tensor:
+    # RoPE IDs can be offset or clipped. Only physical document boundaries
+    # determine which taps are visible. The first local document may span ranks.
+    row = torch.arange(tokens, device=stream.device, dtype=torch.int32)
+    if cu is None:
+        return row
+    doc = torch.bucketize(row, cu[1:], right=True)
+    return row - torch.where(doc == 0, -prefix, cu[doc])
 
 
 @lru_cache(maxsize=8)
@@ -148,14 +168,16 @@ class GatedDeltaNet(nn.Module):
             or packed.cu_seqlens.device != hidden_states.device
         ):
             raise ValueError("Packed offsets must describe the complete sequence")
-        qkv = self.in_proj_qkv(hidden_states)
-        a, b = self.in_proj_a(hidden_states), self.in_proj_b(hidden_states)
+        qkv, a, b, z = self._inputs(hidden_states)
         if cp is not None and batch > 1:
             # FLA CP operates on one packed stream at a time.
             rows = zip(qkv.split(1), a.split(1), b.split(1), strict=True)
             out = torch.cat([self._scan(x, g, beta, None, cp) for x, g, beta in rows])
         else:
             out = self._scan(qkv, a, b, packed, cp)
+
+        if z is not None:
+            return self._project_output(out, z)
 
         # Rebuild the wide Z and gated LoRA input without replaying either
         # collective, the convolution, or the recurrent scan.
@@ -170,6 +192,31 @@ class GatedDeltaNet(nn.Module):
             )
         return self._gate(hidden_states, out)
 
+    def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+        if (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and not torch.is_autocast_enabled("cuda")
+        ):
+            qkv = single_bf16_adapter(self.in_proj_qkv)
+            z = single_bf16_adapter(self.in_proj_z)
+            a = single_bf16_adapter(self.in_proj_a)
+            b = single_bf16_adapter(self.in_proj_b)
+            if qkv is not None and z is not None and a is not None and b is not None:
+                # The four low-rank factors and two narrow gates read the same
+                # inputs. Stack just these rows so dX is also one GEMM.
+                factors = qkv[1], a[1], b[1], z[1], a[0], b[0]
+                uq, ua, ub, uz, decay, update = project_lora_a(
+                    x, torch.cat(factors)
+                ).split([w.size(0) for w in factors], -1)
+                return (
+                    project_with_delta(x, qkv[0], F.linear(uq, qkv[2])),
+                    decay + F.linear(ua, a[2]),
+                    update + F.linear(ub, b[2]),
+                    project_with_delta(x, z[0], F.linear(uz, z[2])),
+                )
+        return self.in_proj_qkv(x), self.in_proj_a(x), self.in_proj_b(x), None
+
     def _scan(
         self,
         qkv: Tensor,
@@ -178,13 +225,10 @@ class GatedDeltaNet(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
-        from fla.modules.causal_conv1d import causal_conv1d
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
         # FLA caches chunk indices by offset identity. Training cannot save
         # inference tensors for backward, even when the pack lengths match.
         inference = torch.is_inference_mode_enabled()
-        context = initial_state = None
+        context = None
         if cp is not None and cp.group.size() > 1:
             if torch.is_grad_enabled() and not qkv.requires_grad:
                 # Dummy ranks must participate in the reverse exchanges too.
@@ -197,6 +241,57 @@ class GatedDeltaNet(nn.Module):
                 inference,
             )
             cu, cpu = context.cu_seqlens, context.cu_seqlens_cpu
+        else:
+            cu = packed.cu_seqlens if packed is not None else None
+            cpu = (
+                _cpu_offsets(packed.physical_lengths, inference)
+                if packed is not None
+                else None
+            )
+
+        q, k, v = self._convolve(qkv, cp, context, cu, cpu)
+        return gated_delta_rule(
+            q.unflatten(-1, (-1, self.head_k_dim)),
+            k.unflatten(-1, (-1, self.head_k_dim)),
+            v.unflatten(-1, (-1, self.head_v_dim)),
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            cu,
+            cpu,
+            context,
+        )
+
+    def _convolve(
+        self,
+        qkv: Tensor,
+        cp: ContextShard | None,
+        context: FLACPContext | None,
+        cu: Tensor | None,
+        cpu: Tensor | None,
+    ) -> tuple[Tensor, ...]:
+        weight = self.conv1d.weight
+        if (
+            not weight.requires_grad
+            and all(w % 128 == 0 for w in self.widths)
+            and weight.size(-1) <= 8
+        ):
+            positions = _conv_positions(
+                cu,
+                qkv.size(1),
+                (context.pre_num_conv_tokens or 0) if context is not None else 0,
+                torch.cuda.current_stream(qkv.device),
+                torch.is_inference_mode_enabled(),
+            )
+            return QKVConv.apply(
+                qkv.contiguous(), positions, weight.contiguous(), self.widths, cp
+            )
+
+        from fla.modules.causal_conv1d import causal_conv1d
+
+        initial_state = None
+        if context is not None:
             # A short shard's convolution history can span multiple neighbors.
             # Only the first document can inherit taps from the preceding shard.
             taps = self.conv1d.kernel_size[0]
@@ -208,14 +303,6 @@ class GatedDeltaNet(nn.Module):
                     halo[:, taps - 1 - n :].transpose(1, 2),
                     (taps - n, 0, 0, 0, 0, len(cu) - 2),
                 )
-        else:
-            cu = packed.cu_seqlens if packed is not None else None
-            cpu = (
-                _cpu_offsets(packed.physical_lengths, inference)
-                if packed is not None
-                else None
-            )
-
         convolve = cast(Callable[..., tuple[Tensor, Tensor | None]], causal_conv1d)
         mixed, _ = convolve(
             qkv,
@@ -225,38 +312,43 @@ class GatedDeltaNet(nn.Module):
             cu_seqlens=cu,
             cu_seqlens_cpu=cpu,
         )
-        q, k, v = mixed.split(self.widths, -1)
-        out, _ = chunk_gated_delta_rule(
-            q.unflatten(-1, (-1, self.head_k_dim)),
-            k.unflatten(-1, (-1, self.head_k_dim)),
-            v.unflatten(-1, (-1, self.head_v_dim)),
-            g=a,
-            beta=b,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
-            cu_seqlens=cu,
-            cu_seqlens_cpu=cpu,
-            cp_context=context,
-        )
-        return out
+        return mixed.split(self.widths, -1)
+
+    def _project_output(self, out: Tensor, z: Tensor) -> Tensor:
+        # Keep the gate preactivation. Only the adapter A gradient needs the
+        # normalized, gated tensor, so stop replay before the wide projection.
+        if self.recompute_gate and torch.is_grad_enabled():
+            adapter = single_bf16_adapter(self.out_proj)
+            if adapter is not None:
+                weight, a, b = adapter
+
+                def prepare(out: Tensor, z: Tensor) -> tuple[Tensor, Tensor]:
+                    gated = self._normalize(out, z)
+                    return gated, F.linear(gated, a)
+
+                gated, low = checkpoint(
+                    prepare, out, z, use_reentrant=False, preserve_rng_state=False
+                )
+                return project_with_delta(gated, weight, F.linear(low, b))
+        return self.out_proj(self._normalize(out, z))
 
     def _gate(self, hidden_states: Tensor, out: Tensor) -> Tensor:
+        return self.out_proj(self._normalize(out, self.in_proj_z(hidden_states)))
+
+    def _normalize(self, out: Tensor, z: Tensor) -> Tensor:
         from fla.modules.norm.fused_norm_gate import rms_norm_gated
 
         # FLA supports bias-free RMSNorm despite its non-optional bias annotation.
         normalize = cast(Callable[..., Tensor], rms_norm_gated)
         gated = normalize(
             out,
-            self.in_proj_z(hidden_states).view_as(out),
+            z.view_as(out),
             weight=self.norm.weight,
             bias=None,
             activation=self.output_gate,
             eps=self.norm.eps,
         )
-        return self.out_proj(gated.flatten(-2))
+        return gated.flatten(-2)
 
 
 def gated_delta_flops(

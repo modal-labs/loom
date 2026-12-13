@@ -354,6 +354,32 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         return _add_adapter_updates(base, updates, self.fuse_lora_add)
 
 
+def single_bf16_adapter(layer: nn.Module) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Only bypass a plain, single-adapter forward with the default numerics."""
+    hooks = nn.modules.module
+    if (
+        type(layer) is not LoRALinear
+        or layer.num_adapters != 1
+        or not layer.rank
+        or layer.weight.requires_grad
+        or layer.weight.dtype != torch.bfloat16
+        or layer.bias is not None
+        or layer.compute_dtypes
+        or "forward" in vars(layer)
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
+        or layer._backward_hooks
+        or layer._backward_pre_hooks
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    ):
+        return None
+    a, b = layer.active_weights()
+    return layer.weight, a.bfloat16(), b.bfloat16()
+
+
 def _add_adapter_updates(base: Tensor, updates: list[Tensor], fused: bool) -> Tensor:
     if len(updates) == 1:
         return base + updates[0].reshape_as(base)

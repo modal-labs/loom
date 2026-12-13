@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import modal
 
@@ -41,6 +42,7 @@ def _kernel_cache_env(directory: Path) -> dict[str, str]:
         # Fetching each Triton IR file remotely costs more than recompiling.
         # Share these kernels across ranks and pytest workers on this host.
         "TRITON_CACHE_DIR": "/tmp/loom-triton",
+        "TILELANG_CACHE_DIR": "/tmp/loom-tilelang",
         "FLA_CACHE_RESULTS": "1",
         "TORCHINDUCTOR_CACHE_DIR": str(directory / "inductor"),
         "QUACK_CACHE_DIR": str(directory / "quack" / digest.hexdigest()[:16]),
@@ -72,6 +74,12 @@ def run_pytest(args: tuple[str, ...]) -> None:
     local = Path(env["TRITON_CACHE_DIR"])
     shared = directory / "triton-tuning"
     _copy_tuning(shared, local)
+    # TileLang treats a partially published kernel directory as a hard error.
+    # Share a complete snapshot across workers and compile on local disk.
+    tilelang = Path(env["TILELANG_CACHE_DIR"])
+    snapshot = directory / "tilelang.tar"
+    if snapshot.exists():
+        shutil.unpack_archive(snapshot, tilelang, filter="data")
     try:
         subprocess.run(
             [sys.executable, "-m", "pytest", *args],
@@ -79,6 +87,10 @@ def run_pytest(args: tuple[str, ...]) -> None:
             env={**os.environ, **env},
             check=True,
         )
+        if tilelang.is_dir():
+            with TemporaryDirectory(dir=directory) as temp:
+                archive = shutil.make_archive(f"{temp}/cache", "tar", tilelang)
+                os.replace(archive, snapshot)
     finally:
         _copy_tuning(local, shared)
         cache.commit()

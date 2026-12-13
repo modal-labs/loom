@@ -13,6 +13,7 @@ from loom.engine import PackedDocuments, _deterministic_training
 from loom.parallelism import ContextShard
 
 from .gated_delta import GatedDeltaNet
+from .linear import LoRALinear
 
 
 def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
@@ -76,6 +77,17 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         actual = layer(local, packed=packed, context_parallel=shard)
         actual.backward(dy[:, owned].to(device))
         torch.testing.assert_close(actual.detach(), prediction, rtol=0, atol=0)
+        # LoRA freezes the convolution. Check the saved SiLU preactivation
+        # path against FLA, including the halo adjoint across the CP split.
+        layer.conv1d.requires_grad_(False)
+        # Nonzero RoPE offsets must not expose the preceding document's taps.
+        if packed is not None:
+            packed.position_ids.add_(11)
+        frozen = layer(local, packed=packed, context_parallel=shard)
+        (dx,) = torch.autograd.grad(frozen, local, dy[:, owned].to(device))
+        layer.conv1d.requires_grad_(True)
+        torch.testing.assert_close(frozen, actual, rtol=0, atol=0)
+        torch.testing.assert_close(dx, local.grad, rtol=0.02, atol=0.001)
     assert local.grad is not None and x.grad is not None
     pairs = {
         "output": (actual, expected[:, owned]),
@@ -90,6 +102,25 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
     for name, (got, want) in pairs.items():
         err = (got.detach().float().cpu() - want).norm() / want.norm()
         assert err < 0.045, f"{name} relative L2 {err.item()}"
+
+    # A hook forces ordinary module calls for the reference. Exercise all
+    # ten adapter gradients with nonzero updates and gate checkpointing.
+    layer.requires_grad_(False)
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+        adapter = LoRALinear(getattr(layer, name), rank=32)
+        torch.nn.init.normal_(adapter.lora_B.weight, std=0.05)
+        setattr(layer, name, adapter)
+    inputs = (local, *(p for p in layer.parameters() if p.requires_grad))
+    with _deterministic_training():
+        layer.recompute_gate = False
+        with layer.in_proj_qkv.register_forward_hook(lambda *_: None):
+            ordinary = layer(local, packed=packed, context_parallel=shard)
+            grads = torch.autograd.grad(ordinary, inputs, dy[:, owned].to(device))
+        layer.recompute_gate = True
+        fast = layer(local, packed=packed, context_parallel=shard)
+        actual_grads = torch.autograd.grad(fast, inputs, dy[:, owned].to(device))
+    for got, want in zip((fast, *actual_grads), (ordinary, *grads), strict=True):
+        assert (got.float() - want.float()).norm() < 0.015 * want.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)
