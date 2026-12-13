@@ -171,11 +171,12 @@ def lora_config(args: Any, model: Qwen3_5) -> LoRAConfig:
         selected.update(paths)
     attention = selected - mlp
     if attention:
-        if attention not in (qkvo | gdn, qkvo | gdn | gates):
+        if attention not in (qkvo, qkvo | gdn, qkvo | gdn | gates):
             raise ValueError(
-                "Qwen attention LoRA requires Q/K/V/O and GDN, optionally both in_proj_a and in_proj_b"
+                "Qwen attention LoRA requires Q/K/V/O. Select all GDN projections together, optionally including both in_proj_a and in_proj_b"
             )
-        # Miles' canonical attention group leaves GDN decay and beta frozen.
+        # Explicit Q/K/V/O leaves do not opt in to the GDN projections.
+        # Miles' attention group includes GDN but leaves decay and beta frozen.
         model.lora_attention_targets = tuple(
             sorted(p.rsplit(".", 1)[-1] for p in attention)
         )

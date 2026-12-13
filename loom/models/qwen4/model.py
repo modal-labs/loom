@@ -151,16 +151,22 @@ class Qwen4Moe(Qwen3_5Moe):
         reads = 2 * c.num_hidden_layers + 1
         read = 4 * batch.tokens * width * c.hc_lowrank
         write = 2 * batch.tokens * width * c.hc_count
-        active = bool(
-            batch.lora
-            and (batch.lora.train_attn or batch.lora.train_mlp)
-            and not batch.forward_only
-        )
         work = reads * read + (reads - 1) * write
-        frozen = 1 if batch.lora and batch.lora.train_attn else 2
+        # With Q/K/V/O alone the first trainable update may be several
+        # layers into the decoder. Only later stream reads have an adjoint.
+        frozen = reads
+        if batch.lora and not batch.forward_only:
+            if batch.lora.train_mlp:
+                frozen = 2
+            if batch.lora.train_attn:
+                assert c.layer_types is not None
+                for i, kind in enumerate(c.layer_types):
+                    if kind != "linear_attention" or self._gdn_rank(batch):
+                        frozen = min(frozen, 2 * i + 1)
+                        break
         count += FlopCount(
             forward=work,
-            backward_activation=work - frozen * (read + write) if active else 0,
+            backward_activation=work - frozen * (read + write) if frozen < reads else 0,
         )
         if c.ple_layer_ids and c.ple_embed_dim:
             rows = batch.tokens * len(c.ple_layer_ids)
@@ -175,7 +181,7 @@ class Qwen4Moe(Qwen3_5Moe):
                 rows,
                 width,
                 c.ple_conv_kernel_size,
-                input_grad=active,
+                input_grad=2 * (c.ple_layer_ids[0] - 1) >= frozen,
                 weight_grad=False,
             )
         return count

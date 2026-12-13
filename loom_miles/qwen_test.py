@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from loom.flops import FlopBatch
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
 from loom.models.qwen3_5.model import Qwen3_5
@@ -77,6 +78,47 @@ def test_hybrid_official_and_local_policy(
     )
     with pytest.raises(ValueError, match="Qwen"):
         _load(tmp_path, torch.device("meta"), layout=layout)
+
+
+def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
+    model = _load(
+        PRESETS["qwen4-35b-a3b"].checkpoint,
+        torch.device("meta"),
+        layout=Parallelism(num_gpus=4, ep=4),
+    )
+    assert isinstance(model, Qwen3_5Moe)
+    args = Namespace(
+        lora_rank=32,
+        experts_shared_outer_loras=True,
+        hf_lora_targets=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "gate_up_proj",
+            "down_proj",
+            "lm_head",
+        ],
+    )
+    config = qwen.lora_config(args, model)
+    assert config == LoRAConfig(32)
+    model.attach_adapters((config,))
+    assert not any(".linear_attn." in name for name in model.lora_targets)
+
+    # With just attention enabled, each trainable matrix contributes one
+    # weight-gradient GEMM over all tokens, including the gate half of Q.
+    batch = FlopBatch(
+        lengths=(77, 43), lora=LoRAConfig(32, train_mlp=False, train_unembed=False)
+    )
+    weights = sum(
+        p.numel()
+        for name, p in model.named_parameters()
+        if p.requires_grad and ".self_attn." in name
+    )
+    assert weights > 0
+    assert model.flop_count(batch).backward_weight == 2 * batch.tokens * weights
 
 
 def test_miles_shared_expert_init_and_packed_gdn_export() -> None:

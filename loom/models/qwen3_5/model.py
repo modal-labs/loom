@@ -238,9 +238,14 @@ class Qwen3_5(Model):
         c = cast("Qwen3_5TextConfig", self.backbone.config)
         return mlp_flops(batch, c.hidden_size, c.intermediate_size, input_grad)
 
+    def _gdn_rank(self, batch: FlopBatch) -> int:
+        if "in_proj_qkv" not in self.lora_attention_targets:
+            return 0
+        return batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         c = self.backbone.config
-        rank = batch.lora.rank if batch.lora and batch.lora.train_attn else 0
+        gdn_rank = self._gdn_rank(batch)
         count = FlopCount()
         grad = batch.train_base
         assert c.layer_types is not None
@@ -250,7 +255,7 @@ class Qwen3_5(Model):
                     batch,
                     c,
                     grad,
-                    rank,
+                    gdn_rank,
                     adapt_gates="in_proj_a" in self.lora_attention_targets,
                 )
                 if kind == "linear_attention"
