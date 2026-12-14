@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -156,6 +156,128 @@ def _sft_step(rank: int, root: Path) -> None:
         assert head_weight.to_local().count_nonzero()
     finally:
         dist.destroy_process_group()
+
+
+@reference_attention()
+def _policy_scoring(rank: int, root: Path) -> None:
+    from miles.backends.training_utils.data.rollout import prepare_rollout_data
+    from miles.platforms import current_platform
+    from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
+    from miles.ray.specs.train import TrainerSpec
+    from miles.utils.args.runtime import TrainerConfig
+    from miles.utils.arguments import parse_args
+    from miles.utils.distributed_utils import init_gloo_group
+
+    from loom_miles.actor import LoomTrainRayActor
+
+    device = torch.device("cpu")
+    patch_miles()
+
+    def trainer_config(*flags: str) -> TrainerConfig:
+        sys.argv = [
+            "train.py",
+            "--train-backend=loom",
+            f"--hf-checkpoint={root}",
+            "--rollout-batch-size=2",
+            "--global-batch-size=2",
+            "--micro-batch-size=2",
+            "--num-rollout=1",
+            "--actor-num-gpus-per-node=2",
+            "--rollout-num-gpus=1",
+            "--context-parallel-size=2",
+            "--expert-model-parallel-size=2",
+            "--loss-type=policy_loss",
+            "--advantage-estimator=grpo",
+            "--lora-rank=4",
+            "--target-modules=attn,mlp,unembed",
+            "--experts-shared-outer-loras",
+            *flags,
+        ]
+        (trainer,) = TrainerSpec.slice_configs(parse_args())
+        return TrainerConfig.model_validate_json(trainer.model_dump_json())
+
+    skipped = trainer_config()
+    scored = trainer_config("--no-skip-actor-forward-only")
+    assert skipped.skip_actor_forward_only and not scored.skip_actor_forward_only
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "init").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        init_gloo_group()
+        experts = initialize_parallelism(parallelism(skipped.backend))
+        torch.manual_seed(35)
+        model = build_model(skipped, device).float()
+        assert experts is not None
+        model.configure_expert_parallel(experts, backend="torch")
+
+        def gradients(config: TrainerConfig) -> tuple[dict[str, torch.Tensor], int]:
+            runner = PolicyRunner(model, config, device)
+            actor = object.__new__(LoomTrainRayActor)
+            actor.args, actor.model, actor.runner = config, model, runner
+            actor.model_parts, actor.output_store = [model], None
+            actor.prof = Mock(
+                iterate_train_log_probs=lambda progress: progress,
+                iterate_train_actor=lambda progress: progress,
+            )
+            docs = [list(range(1, 12)), list(range(12, 19))]
+            shard = dict(
+                tokens=docs,
+                total_lengths=list(map(len, docs)),
+                response_lengths=[8, 3],
+                loss_masks=[[1, 1, 0, 1, 0, 1, 1, 1], [0, 1, 1]],
+                rollout_log_probs=[[-1.0] * 8, [-1.0] * 3],
+                rewards=[1.0, -0.5],
+                raw_reward=[1.0, -0.5],
+                truncated=[0, 0],
+                sample_indices=[0, 1],
+                rollout_ids=[0, 1],
+                partition=[0, 1],
+            )
+            grads: dict[str, torch.Tensor] = {}
+
+            def record(step: int, reduced: list) -> None:
+                # Miles frees the gradients once its last step finishes.
+                for name, p in model.named_parameters():
+                    grad = p.grad
+                    if grad is not None:
+                        full = grad.full_tensor() if isinstance(grad, DTensor) else grad
+                        grads[name] = full.clone()
+
+            with (
+                patch.object(current_platform, "current_device", return_value=device),
+                patch.object(
+                    runner, "forward_only_step", wraps=runner.forward_only_step
+                ) as scoring,
+            ):
+                data = prepare_rollout_data(
+                    config, process_rollout_data_shard(config, shard)
+                )
+                iterator, schedule = actor._score_rollout(runner, data)
+                actor._forward_backward_steps(
+                    runner, iterator, schedule, finish_step=record
+                )
+            return grads, scoring.call_count
+
+        without, passes = gradients(skipped)
+        assert passes == 0
+        expected, passes = gradients(scored)
+        assert passes == 1 and expected
+        for name, grad in expected.items():
+            torch.testing.assert_close(
+                without[name], grad, rtol=1e-4, atol=1e-7, msg=name
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_miles_policy_loss_skips_actor_scoring(tmp_path: Path) -> None:
+    pytest.importorskip("miles")
+    torch.manual_seed(27)
+    base = random_hf_model(small_gpt_oss_config(), "cpu", torch.bfloat16)
+    base.save_pretrained(tmp_path)
+    run_cpu_workers(_policy_scoring, tmp_path)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")

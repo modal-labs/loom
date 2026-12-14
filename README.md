@@ -110,6 +110,8 @@ python -m loom_miles.train \
     --lr 1e-4 --clip-grad 1.0
 ```
 
+Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
+
 ## Run ShareGPT SFT
 
 The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).

@@ -146,6 +146,28 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         # The two runners expose identical StepMetrics fields via separate dataclasses.
         return cast(MilesStepRunner, self.runner)
 
+    def _log_probs(
+        self,
+        runner: MilesStepRunner,
+        data_iterator: DataIterator,
+        num_microbatches: list[int],
+        store_prefix: str = "",
+    ) -> dict[str, list[torch.Tensor]]:
+        # The training forward scores the same weights. Miles reuses its log-probs.
+        if store_prefix or not self.args.skip_actor_forward_only:
+            return super()._log_probs(
+                runner, data_iterator, num_microbatches, store_prefix
+            )
+        if (
+            len(num_microbatches) != 1
+            or data_iterator.rollout_data.get("log_probs") is not None
+        ):
+            raise ValueError(
+                "--skip-actor-forward-only requires one optimizer step per rollout "
+                "and rollout data without actor log-probs"
+            )
+        return {}
+
     def _optimizer_steps(
         self,
         runner: MilesStepRunner,
