@@ -50,7 +50,7 @@ MoE/MLP intermediates just before the activation function.
 | [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.5 | 44.14% | 19,801 |
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 215.9 | 45.26% | 20,302 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 107.8 | 35.93% | 30,950 |
-| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | — | Pending | — |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 164.6 | 25.96% | 24,917 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | — | Pending | — |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | — | Pending | — |
@@ -62,9 +62,9 @@ contexts.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | — | Pending | — |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.89% | 5,224 |
 | [Kimi K3](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | — | Pending | — |
-| [Kimi K3.1 Pro](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | — | Pending | — |
+| [Kimi K3.1 Pro](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 146.1 | 21.28% | 1,180 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | — | Pending | — |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | — | Pending | — |
 
@@ -78,7 +78,7 @@ uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
     --context-length 32768 --cp 8 --output deepseek.npz
 ```
 
-## GPT-OSS (#1)
+## GPT-OSS ([#1](https://github.com/modal-labs/loom/pull/1))
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -90,7 +90,7 @@ Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
 tokenizer and alternate sliding-window and full attention. On Blackwell,
 the runs above used MXFP4 experts and MXFP8 input gradients.
 
-## Qwen3 (#3)
+## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
@@ -106,7 +106,7 @@ stores E4M3 weights with one scale per 128×128 block. FSDP shards must align
 to 128 rows. Blackwell decodes each projection to BF16. Hopper uses PyTorch
 `scaled_mm` for FP8 forward and BF16 for input gradients.
 
-## Qwen3.5 (#5)
+## Qwen3.5 ([#5](https://github.com/modal-labs/loom/pull/5))
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -127,7 +127,7 @@ during backward.
 On MoE models, LoRA covers shared and routed experts. The shared expert
 stays local and routers stay frozen.
 
-## Qwen4 (#5)
+## Qwen4 ([#5](https://github.com/modal-labs/loom/pull/5))
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -139,7 +139,7 @@ Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
 FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
 of pinned memory per host**. GPUs read only the selected rows.
 
-## Inkling 2 (#4)
+## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
 
 ```bash
 LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
@@ -160,7 +160,7 @@ Both models apply learned relative bias to the most recent 1,024 tokens.
 Blackwell uses FA4 for this window and Hopper uses Triton. Global layers
 use FA4 for older keys and merge the two ranges using their log normalizers.
 
-## DeepSeek V4.1 Flash (#8)
+## DeepSeek V4.1 Flash ([#8](https://github.com/modal-labs/loom/pull/8))
 
 ```bash
 export LOOM_HF_VOLUME=your-hf-cache
@@ -181,7 +181,7 @@ Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
 use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
 of pinned memory** for the MXFP8 Engram tables.
 
-## Kimi K3 and K3.1 Pro (#11)
+## Kimi K3 and K3.1 Pro ([#11](https://github.com/modal-labs/loom/pull/11))
 
 ```bash
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
@@ -200,7 +200,7 @@ When layer inputs exceed 8 GiB per GPU, Loom keeps residual block boundaries
 on the GPU and offloads other layer inputs. At 256K, allow at least
 **19 GiB of pinned host memory per GPU** for K3.1 Pro, plus allocator overhead.
 
-## GLM-5.3 and GLM-5.3-Flash (#11)
+## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
