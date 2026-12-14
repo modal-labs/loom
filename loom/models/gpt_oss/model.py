@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
@@ -243,6 +244,7 @@ class GptOss(TransformersDecoder):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         if (
             self.expert_parallel is None
@@ -264,7 +266,10 @@ class GptOss(TransformersDecoder):
         )
         with replay_lora_inputs() if replay else nullcontext():
             return super().forward_hidden(
-                input_ids, packed=packed, context_parallel=context_parallel
+                input_ids,
+                packed=packed,
+                context_parallel=context_parallel,
+                images=images,
             )
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:

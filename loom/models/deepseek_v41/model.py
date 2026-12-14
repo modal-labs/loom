@@ -1,4 +1,4 @@
-"""Text decoder for DeepSeek V4.1 Flash LoRA training."""
+"""DeepSeek V4.1 Flash decoder with optional frozen image features."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
@@ -82,13 +83,13 @@ class Layer(nn.Module):
         routing: LayerRouting | None = None,
     ) -> tuple[Tensor, Tensor, Memory | None]:
         if self.engram is not None:
-            x = self.engram(x, seq.ids, seq.positions, seq.cp)
+            x = self.engram(x, seq.ids, seq.positions, seq.cp, seq.image_mask)
         # The pre-mix predicted at each sublayer is consumed by the next one.
         hidden, residual, pre, post, mix = self._read(x, pre, "attn")
         update, memory = self.attn(self.attn_norm(hidden), seq, memory, routing)
         x = hc_post(update, residual, post, mix)
         hidden, residual, pre, post, mix = self._read(x, pre, "ffn")
-        update = self.ffn(self.ffn_norm(hidden), routing)
+        update = self.ffn(self.ffn_norm(hidden), routing, seq.image_mask)
         return hc_post(update, residual, post, mix), pre, memory
 
 
@@ -103,6 +104,8 @@ class DeepseekV41(FP4Model):
         super().__init__()
         self.config = c
         self.vocab_size = c.vocab_size
+        self.image_feature_width = c.hidden_size
+        self.image_token_id = c.image_token_id
         self.pad_token_id = c.engram_pad_token_id
         self.max_seq_len = c.max_position_embeddings
         self.embed = nn.Embedding(c.vocab_size, c.hidden_size)
@@ -154,18 +157,25 @@ class DeepseekV41(FP4Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
         with contiguous_context(context_parallel) as layout:
             seq = Sequence.prepare(
-                layout.to_contiguous(input_ids), packed, layout.shard, self.config
+                layout.to_contiguous(input_ids),
+                packed,
+                layout.shard,
+                self.config,
+                has_images=images is not None,
             )
-            return layout.restore(self._decode(seq))
+            return layout.restore(self._decode(seq, images))
 
-    def _decode(self, seq: Sequence) -> Tensor:
+    def _decode(self, seq: Sequence, images: ImageBatch | None = None) -> Tensor:
         input_ids = seq.ids
         streams = self.config.hc_mult
         x = self.embed(input_ids)
+        if images is not None:
+            x = images.inject(x)
         # A shard with only head adapters must still return gradients through
         # the window and compressed KV exchanges to its CP peers.
         if seq.cp is not None and self.num_adapters > 1 and torch.is_grad_enabled():

@@ -17,6 +17,7 @@ from .moe import MoE
 
 if TYPE_CHECKING:
     from loom.layers.linear import LoRALinear
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing
 
@@ -292,9 +293,13 @@ class Decoder(nn.Module):
         positions: Tensor,
         context_parallel: ContextShard | None = None,
         documents: tuple[int, ...] | None = None,
+        *,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         sequence = _Sequence(positions, context_parallel, documents)
-        blocks = (self.embed_norm(self.embed(ids)),)
+        # Image features already live in decoder space. Only text gets embed_norm.
+        hidden = self.embed_norm(self.embed(ids))
+        blocks = (images.inject(hidden) if images is not None else hidden,)
         start = 0
         if (loop := self.config.loop_config) is not None:
             prefix = self._layers(range(loop.core_start), blocks, sequence)

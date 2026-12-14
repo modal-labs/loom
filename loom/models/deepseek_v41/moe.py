@@ -28,11 +28,15 @@ class Router(nn.Module):
         self.bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
         )
+        self.bias_vl = nn.Parameter(torch.empty_like(self.bias))
         self.top_k = config.num_experts_per_tok
         self.scale = config.routed_scaling_factor
 
     def forward(
-        self, x: Tensor, routing: LayerRouting | None = None
+        self,
+        x: Tensor,
+        routing: LayerRouting | None = None,
+        image_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         scores = F.softplus(F.linear(x.float(), self.weight.float())).sqrt()
         # A near tie must never change EP ownership during checkpoint replay.
@@ -41,7 +45,10 @@ class Router(nn.Module):
             indices = routing.experts
         else:
             with torch.no_grad():
-                indices = (scores + self.bias).topk(self.top_k, dim=-1).indices
+                bias = self.bias
+                if image_mask is not None:
+                    bias = torch.where(image_mask.reshape(-1, 1), self.bias_vl, bias)
+                indices = (scores + bias).topk(self.top_k, dim=-1).indices
             if routing is not None:
                 routing.experts = indices
         chosen = scores.gather(1, indices)
@@ -83,8 +90,13 @@ class MoE(nn.Module):
             activation=MoEActivation.CLAMPED_SWIGLU,
         )
 
-    def forward(self, x: Tensor, routing: LayerRouting | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        routing: LayerRouting | None = None,
+        image_mask: Tensor | None = None,
+    ) -> Tensor:
         rows = x.flatten(0, 1)
-        weights, indices = self.gate(rows, routing)
+        weights, indices = self.gate(rows, routing, image_mask)
         shared = self.shared_experts(rows)
         return (self.experts(rows, indices, weights) + shared).view_as(x)

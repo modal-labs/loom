@@ -66,6 +66,14 @@ def _check_rows(rank: int, directory: Path) -> None:
         cp = ContiguousShard(group, pos, packed, start, ids.size(1), widths)
         rows = layer.hash_ids(ids[:, cols], pos, cp)
         torch.testing.assert_close(rows[0], expected[cols])
+        # An image ending exactly at a rank boundary resets the next rank's
+        # n-gram history just as a fresh document would.
+        mask = torch.arange(ids.size(1))[None] == widths[0] - 1
+        rows = layer.hash_ids(ids[:, cols], pos, cp, mask[:, cols])
+        if rank == 1:
+            tail = layer.hash_ids(ids[:, 5:7], torch.arange(2)[None])
+            torch.testing.assert_close(rows[:, :2], tail)
+            torch.testing.assert_close(rows[0, 2:], expected[7:])
     finally:
         dist.destroy_process_group()
 

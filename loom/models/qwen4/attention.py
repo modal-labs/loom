@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import lru_cache
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
@@ -83,6 +84,7 @@ def _select(
     rotary_dim: int,
     theta: float,
     lengths: Lengths,
+    group_positions: tuple[Tensor, ...] | None = None,
 ) -> Tensor | None:
     """Selection bits shared by all query heads.
 
@@ -98,13 +100,17 @@ def _select(
         return None
     words = (longest + 127) // 128
     flags = q.new_full((q.size(0), words), -1, dtype=torch.int32)
-    rotary = _group_rotary(longest // 4, rotary_dim, theta, k.dtype, k.device)
     norm = indexer.k_layernorm
     q_start = k_start = 0
-    for nq, nk in lengths:
+    for i, (nq, nk) in enumerate(lengths):
         groups = nk // 4
         if groups > budget:
             raw = k[k_start : k_start + 4 * groups, None]
+            rotary = (
+                _group_rotary(longest // 4, rotary_dim, theta, k.dtype, k.device)
+                if group_positions is None
+                else rotary_tables(group_positions[i], rotary_dim, theta, k.dtype)
+            )
             keys = prepare_index(raw, norm.weight, norm.eps, rotary, pool_keys=True)
             select_groups(
                 q[q_start : q_start + nq],
@@ -134,6 +140,7 @@ class Attention(GatedAttention):
         rotary: tuple[Tensor, Tensor],
         packed: PackedDocuments | None,
         cp: ContextShard | None,
+        image_positions: Tensor | None = None,
     ) -> Tensor:
         from loom.kernels.attention.qsa.qsa_fa4 import attention
 
@@ -162,6 +169,7 @@ class Attention(GatedAttention):
                     rotary,
                 )
         pairs = tuple((n, n) for n in lengths)
+        regions = None
         sparse = index_q is not None and _use_sparse(q, k, longest)
         if cp is not None and cp.group.size() > 1:
             regions = query_regions(
@@ -197,6 +205,24 @@ class Attention(GatedAttention):
                 )
                 index_k = index_k.flatten(-2)
 
+        positions = None
+        if image_positions is not None and index_k is not None:
+            # Pooled keys use each complete group's first token. A CP rank
+            # sees two prefixes of each document, both with the same origin.
+            if image_positions.size(-1) < width:
+                image_positions = torch.nn.functional.pad(
+                    image_positions, (0, width - image_positions.size(-1))
+                )
+            starts = (
+                tuple(lo for (lo, _), _ in regions)
+                if regions is not None
+                else tuple(accumulate(lengths, initial=0))[:-1]
+            )
+            positions = tuple(
+                image_positions[:, b : b + 1, start : start + nk // 4 * 4 : 4]
+                for b in range(x.size(0))
+                for start, (_, nk) in zip(starts, pairs, strict=True)
+            )
         pairs *= x.size(0)
         q, k, v = q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1)
         if index_q is None or index_k is None:
@@ -205,6 +231,7 @@ class Attention(GatedAttention):
             runs = tuple(_runs(pairs, sparse=sparse))
             nq = [sum(n for n, _ in sizes) for sizes in runs]
             nk = [sum(n for _, n in sizes) for sizes in runs]
+            offset = 0
             outputs = []
             for sizes, qr, kr, vr, iq, ik in zip(
                 runs,
@@ -216,8 +243,17 @@ class Attention(GatedAttention):
                 strict=True,
             ):
                 groups = _select(
-                    self.indexer, iq, ik, rotary[0].size(-1), self.theta, sizes
+                    self.indexer,
+                    iq,
+                    ik,
+                    rotary[0].size(-1),
+                    self.theta,
+                    sizes,
+                    positions[offset : offset + len(sizes)]
+                    if positions is not None
+                    else None,
                 )
+                offset += len(sizes)
                 if (
                     sparse
                     and groups is not None

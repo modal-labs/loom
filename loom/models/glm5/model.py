@@ -24,6 +24,7 @@ from .checkpoint import Glm5Config
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
@@ -167,6 +168,8 @@ class Glm5(RoutedModel):
         if c.linear_attn_config:
             self.model = nn.Module()
             self.model.language_model = decoder
+            self.image_token_id = 154854
+            self.image_feature_width = c.hidden_size
         else:
             self.model = decoder
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
@@ -226,17 +229,26 @@ class Glm5(RoutedModel):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         if not self.config.linear_attn_config:
+            if images is not None:
+                raise ValueError("Only GLM-5.3-Flash has a vision tower")
             return self._decode(input_ids, packed, DecoderContext(context_parallel))
         with contiguous_context(context_parallel) as layout:
-            out = self._decode(layout.to_contiguous(input_ids), packed, layout)
+            out = self._decode(layout.to_contiguous(input_ids), packed, layout, images)
             return layout.restore(out)
 
     def _decode(
-        self, input_ids: Tensor, packed: PackedDocuments | None, layout: DecoderContext
+        self,
+        input_ids: Tensor,
+        packed: PackedDocuments | None,
+        layout: DecoderContext,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         x = self.backbone.embed_tokens(input_ids)
+        if images is not None:
+            x = images.inject(x)
         streams = self.config.hc_mult
         if streams > 1:
             x = x.unsqueeze(2).expand(-1, -1, streams, -1).contiguous()

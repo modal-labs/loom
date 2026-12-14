@@ -3,7 +3,8 @@ from pathlib import Path
 import puhu
 import torch
 
-from examples.image_sft import image_patches
+from examples.image_sft import _pixels
+from loom.models.qwen3_5.vision import image_patches
 
 
 def test_image_patches_group_neighbors_before_merging(tmp_path: Path) -> None:
@@ -13,7 +14,7 @@ def test_image_patches_group_neighbors_before_merging(tmp_path: Path) -> None:
     path = tmp_path / "groups.png"
     image.save(path)
     patches, grid = image_patches(
-        path,
+        _pixels(path),
         {
             "patch_size": 2,
             "merge_size": 2,

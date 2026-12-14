@@ -47,13 +47,21 @@ def test_image_follows_document_across_sort_padding_and_cp() -> None:
         data = local["images"]
         # Each rank embeds half the image, but full attention on rank 0 sees
         # the first and last three positions of the padded 12-token document.
+        embeddings = torch.zeros(1, 8, 2)
+        expected_rows = torch.zeros(1, 16, 2)
+        expected_rows[0, 5:11] = image.features
         torch.testing.assert_close(
-            data.indices, torch.arange(5, 8) if rank == 0 else torch.arange(3)
+            data.inject(embeddings.clone()), expected_rows.chunk(2, 1)[rank]
         )
-        torch.testing.assert_close(data.features, image.features.chunk(2)[rank])
+        columns = torch.tensor(
+            [0, 3, 4, 5, 6, 13, 14, 15] if rank == 0 else [1, 2, 7, 8, 9, 10, 11, 12]
+        )
+        torch.testing.assert_close(
+            data.inject(embeddings, zigzag=True), expected_rows[:, columns]
+        )
         expected = torch.nn.functional.pad(image.position_ids, (0, 3)).chunk(4, dim=-1)
         torch.testing.assert_close(
-            data.position_ids[:, 0, 2:],
+            data.rotary_positions()[:, 0, 2:],
             torch.cat((expected[rank], expected[3 - rank]), dim=-1),
         )
         counts.append(int(local["target_mask"].sum()))

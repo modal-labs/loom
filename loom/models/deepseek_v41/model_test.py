@@ -19,6 +19,7 @@ from loom.flops import FlopBatch
 from loom.kernels.attention.cp_exchange import WindowKV
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
+from loom.multimodal import ImageBatch
 from loom.numerics import DType
 from loom.parallelism import ContextShard, ContiguousShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
@@ -70,6 +71,7 @@ def _layer_config() -> DeepseekV41Config:
         hidden_size=64,
         moe_intermediate_size=32,
         vocab_size=64,
+        image_token_id=63,
         num_hidden_layers=1,
         num_attention_heads=2,
         head_dim=32,
@@ -104,6 +106,14 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
             x: Tensor, pre: Tensor, seq: Sequence, *_: object
         ) -> tuple[Tensor, Tensor, None]:
             assert seq.cp is not None
+            assert seq.image_mask is not None
+            assert seq.image_mask.tolist() == [[False, False, rank == 0, rank == 0]]
+            if rank == 0:
+                # The image was split across zigzag ranks. Both rows must
+                # reach the correct contiguous owner before stream expansion.
+                torch.testing.assert_close(
+                    x[0, 2:], features[:, None].expand_as(x[0, 2:])
+                )
             window = layer.attn.wkv(x[..., 0, :])
             assert window.requires_grad
             k, v = WindowKV.apply(*window.chunk(2, dim=-1), 1, seq.cp)
@@ -115,8 +125,16 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
         cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), packed, rank, 8)
         # Restoring contiguous order leaves rank 1 with just the head adapter.
         slots = torch.tensor([[0, 0, 1, 1]])
+        columns = torch.tensor([rank, 3 - rank, rank + 4, 7 - rank])
+        features = torch.arange(128).float().reshape(2, 64)
+        images = ImageBatch(
+            features, torch.tensor([2, 3]), packed.position_ids.expand(3, 1, 8)
+        ).shard(rank, columns)
+        ids = torch.tensor([[0, 0, 63, 63, 1, 1, 1, 1]])[:, columns]
         with patch.object(layer, "forward", project):
-            model(slots, context_parallel=cp, adapter_slots=slots).sum().backward()
+            model(
+                ids, context_parallel=cp, adapter_slots=slots, images=images
+            ).sum().backward()
         assert model.embed.weight.grad is None
     finally:
         dist.destroy_process_group()
@@ -164,8 +182,9 @@ def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
     gate = layer.ffn.gate
     with torch.no_grad():
         gate.bias.copy_(torch.tensor([0.0, 10.0, 0.0, 5.0]))
-    weights, ids = gate(torch.ones(1, 64))
-    assert ids.tolist() == [[1, 3]]
+        gate.bias_vl.copy_(torch.tensor([5.0, 0.0, 10.0, 0.0]))
+    weights, ids = gate(torch.ones(2, 64), image_mask=torch.tensor([[False, True]]))
+    assert ids.tolist() == [[1, 3], [2, 0]]
     torch.testing.assert_close(weights, torch.full_like(weights, 0.75))
 
 

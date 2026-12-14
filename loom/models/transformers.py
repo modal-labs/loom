@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from loom.engine import PackedDocuments
     from loom.layers.linear import LoRALinear
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
 
 
@@ -102,7 +103,10 @@ class TransformersDecoder(Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
+        if images is not None:
+            raise ValueError(f"{type(self).__name__} does not support image features")
         kwargs: dict[str, Any] = {}
         if context_parallel is not None:
             kwargs["loom_context_parallel"] = context_parallel

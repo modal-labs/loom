@@ -208,6 +208,15 @@ def _packed(rank: int, init: str) -> None:
         spans = document_zigzag_spans(docs, 2, rank)
         cols = torch.cat([torch.arange(lo, hi) for lo, hi in spans])
         pos = packed.position_ids[:, cols]
+        # Give the longest document a 4x6 image span. QSA pools keys
+        # across the image, including groups split between CP ranks.
+        coords = packed.position_ids.expand(3, -1, -1).clone()
+        start = sum(docs[:3]) + 2
+        grid = torch.arange(24)
+        coords[:, 0, start : start + 24] = 2 + torch.stack(
+            (torch.zeros_like(grid), grid // 6, grid % 6)
+        )
+        coords[:, 0, start + 24 : start + 30] -= 18
         cp = ContextShard(
             group,
             pos,
@@ -224,7 +233,9 @@ def _packed(rank: int, init: str) -> None:
         dy = torch.randn_like(x)
 
         outputs = []
-        for z, tokens in zip(x.split(docs, 1), ids.split(docs, 1), strict=True):
+        for z, tokens, positions in zip(
+            x.split(docs, 1), ids.split(docs, 1), coords.split(docs, -1), strict=True
+        ):
             n = z.size(1)
             hidden = z + ref_ple(z, tokens, None)
             q, residual, gates = ref_hc(hidden)
@@ -233,7 +244,7 @@ def _packed(rank: int, init: str) -> None:
                 mask = torch.full((1, 1, n, n), -torch.inf).triu_(1)
             else:
                 mask = torch.arange(n + 1)[None]
-            update = ref_attn(q, rope(q, torch.arange(n)[None]), mask)[0]
+            update = ref_attn(q, rope(q, positions), mask)[0]
             outputs.append(
                 residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
             )
@@ -249,7 +260,9 @@ def _packed(rank: int, init: str) -> None:
             patch("loom.models.qwen4.attention.select_groups", _select),
             patch("loom.kernels.attention.qsa.qsa_fa4.attention", _reference),
         ):
-            delta = attn(q, rotary_tables(pos, 4, 1e7, q.dtype), None, cp)
+            delta = attn(
+                q, rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype), None, cp, coords
+            )
         actual = inject(h, delta, gates)
         grad = torch.autograd.grad(actual, local, dy[:, cols])[0]
         torch.testing.assert_close(actual, expected[:, cols])

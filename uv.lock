@@ -940,7 +940,6 @@ test = [
 
 [package.dev-dependencies]
 examples = [
-    { name = "einops" },
     { name = "ijson" },
     { name = "puhu" },
     { name = "tiktoken" },
@@ -975,7 +974,6 @@ provides-extras = ["test", "dev"]
 
 [package.metadata.requires-dev]
 examples = [
-    { name = "einops", specifier = ">=0.8,<1" },
     { name = "ijson", specifier = ">=3.3,<4" },
     { name = "puhu", specifier = ">=0.4.1,<0.5" },
     { name = "tiktoken", specifier = ">=0.14,<1" },

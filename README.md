@@ -72,15 +72,26 @@ The host controls tenant access and must drain or invalidate queued requests bef
 
 ### Image training
 
-The [image example](examples/image_sft.py) uses Puhu to decode the image and trains a rank-32 adapter on the answer and its end token. The vision encoder and patch merger stay frozen.
+The [image example](examples/image_sft.py) decodes one still image with Puhu and trains a rank-32 adapter on the answer and turn ending. The vision encoder and projector stay frozen.
 
 ```bash
-uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu"
+uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu" --model inkling-2-mini
 ```
 
-Use `--model` to select a [Qwen3.5, 3.6 or 3.8 preset](loom/models/README.md). The default is `qwen3.5-9b`. Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
+Choose a [vision preset](loom/models/README.md) with `--model` (default `qwen3.5-9b`). Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
 
-Pass one [`ImageFeatures`](loom/multimodal.py) per document in `Microbatch(images=...)`, using `None` for text-only documents. [`QwenVision.encode`](loom/models/qwen3_5/vision.py) takes expanded token IDs, normalized patches and the image grid. Loom masks image targets and keeps features and rotary positions aligned through packing, adapter sorting and CP.
+You can reuse a [`VisionEncoder`](loom/models/vision.py) to prepare documents ahead of training. Supply a 1-D prompt with one image placeholder and CPU uint8 pixels in RGB or RGBA order `[C, H, W]`.
+
+```python
+from loom import Microbatch
+from loom.models.vision import VisionEncoder
+
+encoder = VisionEncoder("inkling-2-mini", device="cuda")
+ids, image = encoder.encode(prompt_ids, pixels)
+batch = Microbatch(ids[None], images=(image,))
+```
+
+Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents. Loom masks image targets and keeps features and positions aligned through packing, adapter sorting and CP.
 
 ### Custom losses and inputs
 

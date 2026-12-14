@@ -138,18 +138,9 @@ class Model(nn.Module, ABC):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         """Return the hidden states consumed by the output head."""
-
-    def forward_hidden_with_images(
-        self,
-        input_ids: Tensor,
-        images: ImageBatch,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        raise ValueError(f"{type(self).__name__} does not support image features")
 
     def forward(
         self,
@@ -200,14 +191,12 @@ class Model(nn.Module, ABC):
                     same_pack=same_pack,
                 )
                 stack.enter_context(use_expert_batch(batch))
-            if images is None:
-                hidden = self.forward_hidden(
-                    input_ids, packed=packed, context_parallel=context_parallel
-                )
-            else:
-                hidden = self.forward_hidden_with_images(
-                    input_ids, images, packed=packed, context_parallel=context_parallel
-                )
+            hidden = self.forward_hidden(
+                input_ids,
+                packed=packed,
+                context_parallel=context_parallel,
+                images=images,
+            )
             if head_chunk_size:
                 return chunked_target_logprobs(
                     hidden,

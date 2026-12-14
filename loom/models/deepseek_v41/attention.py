@@ -55,6 +55,7 @@ class Sequence:
     rotary: Tensor
     indexed_rotary: Tensor
     global_positions: Tensor
+    image_mask: Tensor | None = None
 
     @classmethod
     def prepare(
@@ -63,6 +64,8 @@ class Sequence:
         packed: PackedDocuments | None,
         cp: ContextShard | None,
         c: DeepseekV41Config,
+        *,
+        has_images: bool = False,
     ) -> Sequence:
         batch, length = ids.shape
         if cp is not None:
@@ -109,6 +112,7 @@ class Sequence:
             _table(local, c, compressed=False),
             _table(local, c, compressed=True),
             pos,
+            ids == c.image_token_id if has_images else None,
         )
 
 

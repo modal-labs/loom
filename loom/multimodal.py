@@ -21,12 +21,27 @@ class ImageFeatures:
     indices: Tensor  # [patches], relative to the start of this document
     position_ids: Tensor  # [3, real_tokens]
 
+    @classmethod
+    def from_tokens(
+        cls, input_ids: Tensor, features: Tensor, image_token_id: int
+    ) -> ImageFeatures:
+        """Bind frozen features to one document using ordinary text positions."""
+        if input_ids.ndim != 1 or features.ndim != 2:
+            raise ValueError("Expected token IDs [T] and image features [N, H]")
+        indices = (input_ids == image_token_id).nonzero().flatten()
+        if not len(indices) or len(indices) != len(features):
+            raise ValueError("Image token count does not match the feature count")
+        pos = torch.arange(len(input_ids), device=input_ids.device)
+        return cls(features, indices, pos.expand(3, -1))
+
 
 @dataclass(frozen=True, slots=True)
 class ImageBatch:
     features: Tensor
-    indices: Tensor  # flattened indices in the decoder's embedding stream
-    position_ids: Tensor  # [3, batch, sequence] in the attention stream
+    indices: Tensor  # flattened global offsets in original document order
+    position_ids: Tensor  # [3, batch, sequence] before CP
+    rank: int = 0
+    columns: Tensor | None = None
 
     @classmethod
     def pack(
@@ -92,14 +107,33 @@ class ImageBatch:
         )
 
     def shard(self, rank: int, columns: Tensor) -> ImageBatch:
-        """Recurrent layers embed contiguous chunks. Attention uses per-document zigzag."""
-        width = columns.numel()
-        length = self.position_ids.size(-1)
-        row = self.indices // length
-        col = self.indices % length - rank * width
-        keep = ((col >= 0) & (col < width)).nonzero().flatten()
-        return ImageBatch(
-            self.features.index_select(0, keep),
-            (row * width + col).index_select(0, keep),
-            self.position_ids.index_select(-1, columns),
+        return ImageBatch(self.features, self.indices, self.position_ids, rank, columns)
+
+    def rotary_positions(self) -> Tensor:
+        if self.columns is None:
+            return self.position_ids
+        return self.position_ids.index_select(
+            -1, self.columns.clamp_max(self.position_ids.size(-1) - 1)
         )
+
+    def inject(self, hidden: Tensor, *, zigzag: bool = False) -> Tensor:
+        """Insert before residual expansion, using the ownership at the embedding layer."""
+        features, indices = self.features, self.indices
+        if self.columns is not None:
+            length = self.position_ids.size(-1)
+            width = self.columns.numel()
+            row, col = indices // length, indices % length
+            if zigzag:
+                # Each rank's document spans are ordered and disjoint.
+                local = torch.searchsorted(self.columns, col).clamp_max(width - 1)
+                owned = self.columns[local] == col
+            else:
+                local = col - self.rank * width
+                owned = (local >= 0) & (local < width)
+            keep = owned.nonzero().flatten()
+            indices = (row * width + local).index_select(0, keep)
+            features = features.index_select(0, keep)
+        hidden.view(-1, hidden.size(-1)).index_copy_(
+            0, indices, features.to(hidden.dtype)
+        )
+        return hidden
