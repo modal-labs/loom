@@ -31,13 +31,14 @@ from .model import DeepseekV41, LayerRouting
 from .moe import Router
 
 
-def test_flash_targets_and_logical_work() -> None:
+@pytest.mark.parametrize("release", ["1017", "1214"])
+def test_flash_targets_and_logical_work(release: str) -> None:
     adapter = LoRAConfig(rank=17)
     model = build_model(
-        "deepseek-v4.1-flash-1017", device="meta", lora_adapters=[adapter]
+        f"deepseek-v4.1-flash-{release}", device="meta", lora_adapters=[adapter]
     )
     assert isinstance(model, DeepseekV41)
-    assert model.base_model_name_or_path == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    assert model.base_model_name_or_path == f"deepseek-ai/DeepSeek-V4.1-Flash-{release}"
     with pytest.raises(ValueError, match="native MXFP4"):
         model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
     with pytest.raises(ValueError, match="rounding"):
