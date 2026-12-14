@@ -96,7 +96,9 @@ def test_phase_trace_cli_passes_real_lengths(
         ],
     )
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
-    trace = json.loads(report.read_text())["ranks"][0]["trace"]
+    rank = json.loads(report.read_text())["ranks"][0]
+    assert rank["host"]["usable_cpus"] >= 1
+    trace = rank["trace"]
     assert trace["mode"] == "phases" and trace["activities"] == ["cpu"]
     with gzip.open(tmp_path / trace["file"], "rt") as stream:
         events = json.load(stream)["traceEvents"]
