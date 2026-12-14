@@ -36,6 +36,27 @@ python -m loom_miles.train \
     --lr 1e-4 --clip-grad 1.0
 ```
 
+With `--use-dynamic-batch-size`, Miles packs each microbatch up to `--max-tokens-per-gpu` tokens per GPU. Budgets tuned for other trainers are often 8,192 or less, which leaves the GPUs waiting on kernel launches, so Loom warns below 16,384. Use the largest budget that fits in memory.
+
+The [fixed-batch benchmark](#benchmark-a-fixed-batch) below replays the same 131,072 tokens of 8,192-token documents per step through pretrained GPT-OSS-20B with rank-32 LoRA on two B300s (CP2 EP2, MXFP4 experts). Only the microbatch size changes.
+
+| Tokens per GPU per microbatch | Peak GiB/GPU | MFU | Tokens/s/GPU |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 23.2 | 8.90% | 11,606 |
+| 8,192 | 29.9 | 17.60% | 22,940 |
+| 16,384 | 43.1 | 29.74% | 38,761 |
+| 32,768 | 69.6 | 35.29% | 46,002 |
+| 65,536 | 122.6 | 37.85% | 49,327 |
+
+```bash
+LOOM_GPU=B300:2 uv run modal run modal_bench.py \
+    --model gpt-oss-20b --weights pretrained --cp 2 --ep 2 --expert-compute mxfp4 \
+    --fuse-dense --head-backend combined --head-chunk-size 4096 \
+    --seq-len 8192 --microbatch-size 4 --microbatches 4 --warmup 1 --steps 3
+```
+
+Each CP2 microbatch holds `--microbatch-size` documents split across both GPUs. Keep the product with `--microbatches` at 16 to hold the step size fixed. Small microbatches are bound by kernel launches, so their throughput also varies with the host CPU.
+
 ## Run ShareGPT SFT
 
 The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
