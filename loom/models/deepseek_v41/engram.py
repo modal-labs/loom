@@ -50,7 +50,12 @@ def _compressed_tokens(path: Path) -> tuple[Tensor, int]:
 
 
 def _inject(
-    x: Tensor, kv: Tensor, q_weight: Tensor, k_weight: Tensor, eps: float
+    x: Tensor,
+    kv: Tensor,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    eps: float,
+    image_mask: Tensor | None = None,
 ) -> Tensor:
     """Each residual stream has a separate key and shares the value."""
     dim = x.size(-1)
@@ -63,6 +68,8 @@ def _inject(
     )
     score = (h * weights * key).sum(-1) * inv * dim**-0.5
     gate = torch.copysign(score.abs().clamp_min(1e-6).sqrt(), score).sigmoid()
+    if image_mask is not None:
+        gate = gate.masked_fill(image_mask.unsqueeze(-1), 0)
     return (h + gate.unsqueeze(-1) * value.unsqueeze(-2)).to(x.dtype)
 
 
@@ -140,20 +147,30 @@ class Engram(nn.Module):
         ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
+        image_mask: Tensor | None = None,
     ) -> Tensor:
         tokens = self.token_map[ids]
+        # Carry the image boundary through the halo, including when an image
+        # ends exactly at the start of another context rank's text.
+        if image_mask is not None:
+            tokens = tokens.masked_fill(image_mask, -1)
         n = self.config.engram_max_ngram_size - 1
         prefix = left_halo(tokens, n, context_parallel)
         if prefix is None:
             prefix = tokens.new_full((tokens.size(0), n), self.pad)
         history = torch.cat((prefix, tokens), 1)
-        rolling = tokens * self.multipliers[0]
+        blocked = image_mask
+        current = tokens if blocked is None else tokens.masked_fill(blocked, self.pad)
+        rolling = current * self.multipliers[0]
         hashes = []
         for delay in range(1, n + 1):
             # Discard halo tokens across document boundaries.
-            previous = history[:, n - delay : -delay].masked_fill(
-                positions < delay, self.pad
-            )
+            previous = history[:, n - delay : -delay]
+            discard = positions < delay
+            if blocked is not None:
+                blocked = blocked | (previous == -1)
+                discard = discard | blocked
+            previous = previous.masked_fill(discard, self.pad)
             rolling = rolling ^ (previous * self.multipliers[delay])
             hashes.append(rolling)
         rows = torch.stack(hashes, -1).unsqueeze(-1) % self.primes
@@ -165,9 +182,10 @@ class Engram(nn.Module):
         input_ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
+        image_mask: Tensor | None = None,
     ) -> Tensor:
-        rows = self.hash_ids(input_ids, positions, context_parallel)
+        rows = self.hash_ids(input_ids, positions, context_parallel, image_mask)
         kv = self.wkv(self.embed(rows).flatten(-2))
         return _compiled_inject(
-            x, kv, self.q_weight, self.k_weight, self.config.rms_norm_eps
+            x, kv, self.q_weight, self.k_weight, self.config.rms_norm_eps, image_mask
         )

@@ -21,6 +21,7 @@ from .checkpoint import KimiK2Config
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
 
 
@@ -98,6 +99,8 @@ class KimiK2(FP4Model):
         super().__init__()
         self.config = c
         self.vocab_size = c.vocab_size
+        self.image_token_id = 163605
+        self.image_feature_width = c.hidden_size
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
@@ -138,8 +141,11 @@ class KimiK2(FP4Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         x = self.model.embed_tokens(input_ids)
+        if images is not None:
+            x = images.inject(x, zigzag=True)
         for layer in self.decoder_layers():
             x = run_layer(
                 self.checkpointing, layer, x, packed, context_parallel, LayerRouting()

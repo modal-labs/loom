@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
@@ -157,6 +158,8 @@ class KimiK3(FP4Model):
         super().__init__()
         self.config = c
         self.vocab_size = c.vocab_size
+        self.image_token_id = 163605
+        self.image_feature_width = c.hidden_size
         self.pad_token_id = c.pad_token_id
         self.max_seq_len = c.max_position_embeddings
         self._top_k = c.num_experts_per_token
@@ -221,15 +224,18 @@ class KimiK3(FP4Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         with contiguous_context(context_parallel) as layout:
-            out = self._decode(layout.to_contiguous(input_ids), packed, layout)
+            x = self.embed_tokens(layout.to_contiguous(input_ids))
+            if images is not None:
+                x = images.inject(x)
+            out = self._decode(x, packed, layout)
             return layout.restore(out)
 
     def _decode(
-        self, input_ids: Tensor, packed: PackedDocuments | None, layout: DecoderContext
+        self, x: Tensor, packed: PackedDocuments | None, layout: DecoderContext
     ) -> Tensor:
-        x = self.embed_tokens(input_ids)
         blocks = ()
         for layer in self.decoder_layers():
             # Later residual reads reuse each completed block on the GPU.

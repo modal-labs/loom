@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from collections import defaultdict
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
 
@@ -13,7 +12,8 @@ from torch.nn import functional as F
 
 from loom.multimodal import ImageFeatures
 
-from .checkpoint import IMAGE_TOKEN_ID, PRESETS
+from ..vision import VisionCheckpoint, merged_patches
+from .checkpoint import IMAGE_TOKEN_ID, HybridPreset
 
 if TYPE_CHECKING:
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
@@ -41,48 +41,11 @@ class QwenVision:
         directory: str | Path | None = None,
     ) -> Self:
         """Read only model.visual.* from the same pinned checkpoint as the decoder."""
-        from accelerate import init_empty_weights
-        from huggingface_hub import hf_hub_download
-        from safetensors import safe_open
-        from transformers import AutoConfig, AutoModel
-
-        preset = PRESETS.get(name)
-        if preset is None:
-            raise ValueError(f"Unknown Qwen3.5-family preset {name!r}")
-
-        def asset(filename: str) -> Path:
-            if not filename or Path(filename).name != filename:
-                raise ValueError(f"Invalid Qwen checkpoint file {filename!r}")
-            if directory is not None:
-                return Path(directory) / filename
-            return Path(
-                hf_hub_download(preset.checkpoint, filename, revision=preset.revision)
-            )
-
-        config = AutoConfig.from_pretrained(
-            str(asset("config.json")), local_files_only=True
-        )
-        # Preserve the vision tower's non-persistent FP32 rotary buffers.
-        with init_empty_weights(include_buffers=False):
-            tower = cast("VisionTower", AutoModel.from_config(config.vision_config))
-        index = json.loads(asset("model.safetensors.index.json").read_text())[
-            "weight_map"
-        ]
-        shards: dict[str, list[str]] = defaultdict(list)
-        for key in tower.state_dict():
-            filename = index.get("model.visual." + key)
-            if not filename:
-                raise ValueError(f"Missing Qwen vision tensor model.visual.{key}")
-            shards[filename].append(key)
-        state = {}
-        for shard, keys in shards.items():
-            with safe_open(asset(shard), framework="pt", device="cpu") as reader:
-                for key in keys:
-                    state[key] = reader.get_tensor("model.visual." + key).to(
-                        device=device, dtype=torch.bfloat16
-                    )
-        tower.load_state_dict(state, assign=True)
-        return cls(tower.to(device), config.image_token_id)
+        checkpoint = VisionCheckpoint(name, directory)
+        if not isinstance(checkpoint.preset, HybridPreset):
+            raise ValueError(f"Expected a multimodal Qwen preset, got {name!r}")
+        tower = cast("VisionTower", checkpoint.visual(device))
+        return cls(tower, checkpoint.config["image_token_id"])
 
     @torch.no_grad()
     def encode(
@@ -158,3 +121,30 @@ def _image_positions(mask: Tensor, grid: Tensor, merge: int) -> tuple[Tensor, Te
         cursor = end
     positions[:, cursor:] -= delta
     return mask.nonzero().flatten(), positions
+
+
+def image_patches(rgb: Tensor, config: dict) -> tuple[Tensor, Tensor]:
+    """Pack a still image in Qwen merger order."""
+    _, h, w = rgb.shape
+    if max(h, w) > 200 * min(h, w):
+        raise ValueError("Qwen images must have an aspect ratio of at most 200:1")
+    patch, merge = config["patch_size"], config["merge_size"]
+    # Round to complete groups of patches within the checkpoint's pixel budget.
+    stride = patch * merge
+    minimum, maximum = config["size"]["shortest_edge"], config["size"]["longest_edge"]
+    rows, cols = round(h / stride), round(w / stride)
+    pixels = rows * cols * stride**2
+    if pixels < minimum or pixels > maximum:
+        budget, quantize = (
+            (minimum, math.ceil) if pixels < minimum else (maximum, math.floor)
+        )
+        scale = math.sqrt(budget / (w * h)) / stride
+        rows, cols = max(1, quantize(h * scale)), max(1, quantize(w * scale))
+
+    resized = F.interpolate(
+        rgb[None, :3],
+        size=(rows * stride, cols * stride),
+        mode="bicubic",
+        antialias=True,
+    )[0]
+    return merged_patches(resized, config)

@@ -78,11 +78,14 @@ class ChatTokenizer(Protocol):
 def load_tokenizer(
     model: str, *, local_files_only: bool = False
 ) -> PreTrainedTokenizerBase:
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, TokenizersBackend
 
     preset = PRESETS[model]
     checkpoint, revision = preset.tokenizer_source
-    tokenizer = AutoTokenizer.from_pretrained(
+    # A standalone tokenizer directory has no model config for AutoTokenizer
+    # to inspect, especially when running from an offline checkpoint cache.
+    loader = TokenizersBackend if preset.tokenizer_subfolder else AutoTokenizer
+    tokenizer = loader.from_pretrained(
         checkpoint,
         revision=revision,
         subfolder=preset.tokenizer_subfolder,

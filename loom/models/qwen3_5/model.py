@@ -41,6 +41,7 @@ class SequenceInputs:
     packed: PackedDocuments | None
     layout: DecoderContext
     rotary: tuple[Tensor, Tensor]
+    image_positions: Tensor | None = None
 
     def attend(self, attention: Attention, x: Tensor) -> Tensor:
         with self.layout.attention_input(x) as (rows, cp):
@@ -90,8 +91,9 @@ class Decoder(nn.Module):
         self.rotary_dim = int(config.head_dim * rope["partial_rotary_factor"])
         self.theta = rope["rope_theta"]
 
-    def embed(self, ids: Tensor) -> Tensor:
-        return self.embed_tokens(ids)
+    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
+        x = self.embed_tokens(ids)
+        return x if images is None else images.inject(x)
 
     def finish(self, hidden: Tensor) -> Tensor:
         raise NotImplementedError
@@ -108,21 +110,22 @@ class Decoder(nn.Module):
         # uses the original zigzag positions and token ownership.
         with contiguous_context(cp) as layout:
             ids = layout.to_contiguous(ids)
-            hidden = self.embed(ids)
-            # Image rows follow the contiguous recurrent stream. Rotary
-            # positions follow the zigzag stream restored by attend().
-            if images is not None:
-                hidden.view(-1, hidden.size(-1)).index_copy_(
-                    0, images.indices, images.features.to(hidden.dtype)
-                )
+            hidden = self.embed(ids, images)
             rotary = rotary_tables(
-                images.position_ids if images is not None else positions,
+                images.rotary_positions() if images is not None else positions,
                 self.rotary_dim,
                 self.theta,
                 hidden.dtype,
             )
             local = layout.shard.position_ids if layout.shard is not None else positions
-            inputs = SequenceInputs(ids, local, packed, layout, rotary)
+            inputs = SequenceInputs(
+                ids,
+                local,
+                packed,
+                layout,
+                rotary,
+                images.position_ids if images is not None else None,
+            )
             for layer in self.layers:
                 hidden = run_layer(self.checkpointing, layer, hidden, inputs)
             return layout.restore(self.finish(hidden))
@@ -160,12 +163,8 @@ class Qwen3_5(Model):
         c = decoder.config
         self.model = nn.Module()
         self.model.add_module("language_model", decoder)
-        self.image_feature_width = (
-            c.hidden_size if isinstance(decoder, TextDecoder) else None
-        )
-        self.image_token_id = (
-            IMAGE_TOKEN_ID if isinstance(decoder, TextDecoder) else None
-        )
+        self.image_feature_width = c.hidden_size
+        self.image_token_id = IMAGE_TOKEN_ID
         self.vocab_size = c.vocab_size
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id if c.pad_token_id is not None else 248044
@@ -222,21 +221,8 @@ class Qwen3_5(Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
-        return self.forward_hidden_with_images(
-            input_ids, None, packed=packed, context_parallel=context_parallel
-        )
-
-    def forward_hidden_with_images(
-        self,
-        input_ids: Tensor,
-        images: ImageBatch | None,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        if images is not None and self.image_feature_width is None:
-            raise ValueError("This decoder does not support image features")
         if context_parallel is not None:
             positions = context_parallel.position_ids
         elif packed is not None:

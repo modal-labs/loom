@@ -8,6 +8,8 @@ from loom.numerics import DType
 
 from ..base import ModelPreset
 
+IMAGE_TOKEN_ID = 200054  # <|unused_200054|> in the checkpoint's chat template
+
 
 @dataclass(frozen=True, kw_only=True)
 class LoopConfig:

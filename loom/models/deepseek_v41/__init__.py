@@ -1,1 +1,1 @@
-"""DeepSeek V4.1 Flash text training."""
+"""DeepSeek V4.1 Flash training."""

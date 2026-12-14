@@ -39,7 +39,6 @@ dev = [
 
 [dependency-groups]
 examples = [
-    "einops>=0.8,<1",
     "ijson>=3.3,<4",
     "puhu>=0.4.1,<0.5",
     "tiktoken>=0.14,<1",

@@ -488,7 +488,7 @@ def prepare_microbatch(
         local_ids.masked_fill_(columns >= length, pad_token_id)
     return {
         "input_ids": local_ids,
-        "images": batch._images.shard(rank, local_columns) if batch._images else None,
+        "images": batch._images.shard(rank, columns) if batch._images else None,
         "target_ids": ids.index_select(1, next_columns),
         "score_mask": score_mask,
         "target_mask": valid,

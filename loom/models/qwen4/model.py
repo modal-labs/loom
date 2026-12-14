@@ -23,6 +23,7 @@ from .residual import HyperConnection, inject
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+    from loom.multimodal import ImageBatch
     from loom.train import TrainingConfig
 
 
@@ -49,7 +50,11 @@ class Layer(nn.Module):
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
-            update = inputs.attend(self.self_attn, x)
+            with inputs.layout.attention_input(x) as (rows, shard):
+                update = self.self_attn(
+                    rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
+                )
+            update = inputs.layout.to_contiguous(update)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
         return inject(hidden, self.mlp(x), gates)
@@ -66,8 +71,8 @@ class Qwen4Decoder(Decoder):
         self.streams = c.hc_count
         self.hyper_connection_mixer = HyperConnection(c, use_combine=False)
 
-    def embed(self, ids: Tensor) -> Tensor:
-        return self.embed_tokens(ids).repeat(1, 1, self.streams)
+    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
+        return super().embed(ids, images).repeat(1, 1, self.streams)
 
     def finish(self, hidden: Tensor) -> Tensor:
         return self.hyper_connection_mixer(hidden)[0]

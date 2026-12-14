@@ -29,6 +29,7 @@ PRESETS = {
 @dataclass(frozen=True, kw_only=True)
 class DeepseekV41Config:
     vocab_size: int = 129280
+    image_token_id: int = 129264
     hidden_size: int = 5120
     num_hidden_layers: int = 40
     max_position_embeddings: int = 1048576

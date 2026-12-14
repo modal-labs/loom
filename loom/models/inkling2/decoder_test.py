@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from loom.kernels.attention.relative.relative_test import reference_attention
+from loom.multimodal import ImageBatch
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig
@@ -89,6 +90,17 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     )
     with reference_attention():
         expected = decoder(ids, positions)
+        # Features replace normalized text rows unchanged, including their scale.
+        features = torch.full((2, config.hidden_size), 0.25)
+        indices = torch.tensor([1, 4])
+        images = ImageBatch(features, indices, positions.expand(3, -1, -1))
+        first_layer = Mock(return_value=None)
+        with decoder.layers[0].register_forward_pre_hook(first_layer):
+            decoder(ids, positions, images=images)
+        inputs = decoder.embed_norm(decoder.embed(ids))
+        inputs[0, indices] = features
+        torch.testing.assert_close(first_layer.call_args.args[1][0], inputs)
+
         dy = torch.randn_like(expected)
         gradients = torch.autograd.grad(expected, queries, dy)
         assert all((g.norm(dim=-1) > 0).all() for g in gradients)

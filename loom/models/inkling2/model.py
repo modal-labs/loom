@@ -1,4 +1,4 @@
-"""Inkling 2 text training on the released mixed-precision MoE checkpoints."""
+"""Inkling 2 training on the released mixed-precision MoE checkpoints."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..base import Model, _count_expert_rows
-from .checkpoint import PRESETS, Inkling2Config
+from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
 from .decoder import Decoder, _Layer
 from .moe import MoE
 
@@ -31,12 +31,14 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
 
 class Inkling2(Model):
     cp_attention_strategy = "all-gather"
+    image_token_id = IMAGE_TOKEN_ID
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
     expert_parallel: ExpertParallel | None = None
@@ -50,6 +52,7 @@ class Inkling2(Model):
         self, config: Inkling2Config, *, expert_range: tuple[int, int] | None = None
     ) -> None:
         super().__init__()
+        self.image_feature_width = config.hidden_size
         self.vocab_size = config.unpadded_vocab_size
         self.pad_token_id = 199999
         self.max_seq_len = config.model_max_length
@@ -175,6 +178,7 @@ class Inkling2(Model):
         *,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
@@ -184,7 +188,7 @@ class Inkling2(Model):
                 cp = layout.shard
                 assert cp is not None
                 hidden = self.backbone(
-                    layout.to_contiguous(input_ids), cp.position_ids, cp
+                    layout.to_contiguous(input_ids), cp.position_ids, cp, images=images
                 )
                 return layout.restore(hidden)
         if packed is not None:
@@ -196,7 +200,9 @@ class Inkling2(Model):
         documents = (
             packed.physical_lengths if packed is not None else (input_ids.size(1),)
         )
-        return self.backbone(input_ids, positions, context_parallel, documents)
+        return self.backbone(
+            input_ids, positions, context_parallel, documents, images=images
+        )
 
     def expert_row_counts(
         self,
