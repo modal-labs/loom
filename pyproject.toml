@@ -38,9 +38,10 @@ dev = [
 ]
 
 [dependency-groups]
-vision = ["pillow>=12", "torchvision>=0.29,<0.30"]
 examples = [
+    "einops>=0.8,<1",
     "ijson>=3.3,<4",
+    "puhu>=0.4.1,<0.5",
     "tiktoken>=0.14,<1",
 ]
 
@@ -53,7 +54,6 @@ url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv.sources]
-torchvision = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
 torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
 
 [tool.ruff]

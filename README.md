@@ -72,15 +72,15 @@ The host controls tenant access and must drain or invalidate queued requests bef
 
 ### Image training
 
-The [Qwen image example](examples/image_sft.py) trains a rank-32 adapter on the answer and its end token. The vision encoder and patch merger stay frozen.
+The [image example](examples/image_sft.py) uses Puhu to decode the image and trains a rank-32 adapter on the answer and its end token. The vision encoder and patch merger stay frozen.
 
 ```bash
-uv run --group vision python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu"
+uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu"
 ```
 
-Use `--model qwen3.8-27b` for the larger model. With `torchrun --nproc-per-node=2 -m examples.image_sft ...`, the example uses CP2 and FSDP2.
+Use `--model` to select a [Qwen3.5, 3.6 or 3.8 preset](loom/models/README.md). The default is `qwen3.5-9b`. Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
 
-Pass one [`ImageFeatures`](loom/multimodal.py) per document in `Microbatch(images=...)`, using `None` for text-only documents. [`QwenVision.encode`](loom/models/qwen3_5/vision.py) takes the expanded document token IDs, pixel values and image grid from the processor. Loom masks image targets and keeps features and rotary positions aligned through packing, adapter sorting and CP.
+Pass one [`ImageFeatures`](loom/multimodal.py) per document in `Microbatch(images=...)`, using `None` for text-only documents. [`QwenVision.encode`](loom/models/qwen3_5/vision.py) takes expanded token IDs, normalized patches and the image grid. Loom masks image targets and keeps features and rotary positions aligned through packing, adapter sorting and CP.
 
 ### Custom losses and inputs
 
