@@ -51,7 +51,7 @@ MoE/MLP intermediates just before the activation function.
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 215.9 | 45.26% | 20,302 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 107.8 | 35.93% | 30,950 |
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 164.6 | 25.96% | 24,917 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | — | Pending | — |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 211.4 | 16.91% | 25,404 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | — | Pending | — |
 
@@ -63,10 +63,10 @@ contexts.
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.89% | 5,224 |
-| [Kimi K3](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | — | Pending | — |
+| [Kimi K3](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 167.0 | 20.06% | 615 |
 | [Kimi K3.1 Pro](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 146.1 | 21.28% | 1,180 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | — | Pending | — |
-| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | — | Pending | — |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.28% | 1,852 |
+| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 17.47% | 5,241 |
 
 The whole-layer examples below use `modal_bench` on Blackwell. Set
 `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
@@ -196,9 +196,10 @@ queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
 MXFP8 input gradients. Data preparation runs custom tokenizer code from
 each [pinned revision](kimi_k3/checkpoint.py).
 
-When layer inputs exceed 8 GiB per GPU, Loom keeps residual block boundaries
-on the GPU and offloads other layer inputs. At 256K, allow at least
-**19 GiB of pinned host memory per GPU** for K3.1 Pro, plus allocator overhead.
+With whole-layer checkpointing, both Kimi models offload layer inputs when
+their estimated total exceeds 8 GiB per GPU. Residual block boundaries stay
+on the GPU. At 256K with CP16, budget **19 GiB of pinned host memory per GPU**
+plus allocator overhead. K3 completed this run with GPU allocator retries.
 
 ## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 
