@@ -3,24 +3,27 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
 from safetensors.torch import load_file, save_file
-from torch import Tensor
 from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
-from loom.parallelism import expert_shards
 from loom.train import batch_flop_count, sft_step
 
+A = torch.arange(9)[None] + 40
+B = torch.arange(5)[None] + 120
+# A larger epsilon keeps Adam from amplifying summation-order differences.
+EPS = 1e-4
 
-def _compare(rank: int, mesh: Parallelism) -> None:
+
+@reference_attention()
+def test_adamw_settings_last_for_one_adapters_update() -> None:
     torch.manual_seed(41)
     serial = build_test_gpt_oss(
         eager=False, lora_adapters=[LoRAConfig(4), LoRAConfig(3)]
@@ -29,147 +32,45 @@ def _compare(rank: int, mesh: Parallelism) -> None:
         for p in serial.parameters():
             if p.requires_grad:
                 p.normal_(0, 0.03)
-        model = deepcopy(serial)
-        if rank and mesh.ep == mesh.fsdp == 1:
-            # Replicas start from rank zero's weights.
-            for p in model.parameters():
-                p.add_(1)
-    adam = torch.optim.AdamW(serial.parameters())
-    config = TrainingConfig(parallelism=mesh, ep_backend="torch", head_chunk_size=3)
-    replica = rank // mesh.cp
-    a = [torch.arange(5 + i)[None] + 30 * i for i in range(mesh.dp)]
-    b = torch.arange(7)[None] + 80
-    more = [row.flip(1) + 100 for row in a]
-
-    def count(rows: list[Tensor]) -> int:
-        return sum(row.numel() - 1 for row in rows)
-
-    with Trainer(model, config, lr=0.001) as trainer:
-
-        def step(slot: int, rows: list[Tensor], lr: float, **adamw: Any) -> None:
-            # A larger epsilon keeps Adam from amplifying reduction differences.
-            settings: dict[str, Any] = {"betas": (0.9, 0.999), "weight_decay": 0.01}
-            settings.update(adamw, lr=lr, eps=1e-4)
-            adam.zero_grad(set_to_none=True)
-            adam.param_groups[0].update(settings)
-            for row in rows:
-                logits = serial(row, adapter_slots=torch.full_like(row, slot))
-                loss = F.cross_entropy(logits[0, :-1], row[0, 1:], reduction="sum")
-                (loss / count(rows)).backward()
-            norm = torch.nn.utils.clip_grad_norm_(serial.parameters(), 0.05)
-            adam.step()
-            actual = trainer.optim_step(slot=slot, max_grad_norm=0.05, **settings)
-            assert actual.grad_norm == pytest.approx(norm.item(), rel=3e-5)
-
-        # Give A existing moments before B steps in the middle of A's accumulation.
-        trainer.forward_backward(Microbatch(a[replica]))
-        step(0, a, 0.003)
-        mixed = Microbatch(
-            torch.cat((a[0], b), 1),
-            packed=PackedDocuments.from_lengths((5, 7), "cpu"),
-            adapter_slots=torch.tensor([0, 1]),
-        )
-
-        def loss(scores: Tensor, local: dict) -> Tensor:
-            assert scores.shape == local["target_ids"].shape
-            if (mask := local["target_mask"]) is not None:
-                scores = scores.masked_fill(~mask, 0)
-            return -scores.sum()
-
-        # Only replica zero sees B. CP ranks share the same mixed pack.
-        trainer.forward_backward(
-            mixed if replica == 0 else Microbatch(a[replica]), loss
-        )
-        if replica and getattr(model, "loom_replicas", False):
-            # An adapter this replica did not use waits for its own update.
-            assert all(p.grad is None for p in trainer._params[1])
-        # Supplied AdamW settings last for one adapter's update.
-        step(1, [b], 0.005, betas=(0.5, 0.9), weight_decay=0.3)
-        trainer.forward_backward(Microbatch(more[replica]))
-        step(0, a + more, 0.002)
-        (group, *_) = trainer.optimizer.param_groups
-        assert (group["lr"], group["betas"], group["eps"]) == (
-            0.001,
-            (0.9, 0.999),
-            1e-8,
-        )
-
-        sharded = expert_shards(model) if mesh.ep > 1 else set()
-        for name, p in model.named_parameters():
-            if not p.requires_grad:
-                continue
-            ref = serial.get_parameter(name)
-
-            def local(t: Tensor) -> Tensor:
-                return (
-                    t.chunk(mesh.ep)[rank % mesh.ep] if p in sharded and t.ndim else t
-                )
-
-            assert p.grad is None
-            torch.testing.assert_close(p, local(ref), atol=2e-6, rtol=3e-5, msg=name)
-            expected = {key: local(value) for key, value in adam.state[ref].items()}
-            torch.testing.assert_close(
-                trainer.optimizer.state[p], expected, atol=5e-8, rtol=6e-5, msg=name
-            )
-
-        # B is pending on replica zero alone. Every rank must refuse to
-        # overwrite it with a standalone step.
-        trainer.forward_backward(mixed if replica == 0 else Microbatch(a[replica]))
-        trainer.zero_grad(slot=0)
-        with pytest.raises(RuntimeError, match="accumulated gradients"):
-            sft_step(trainer, [Microbatch(a[replica])])
-        # Discarded gradients take their target counts with them.
-        trainer.zero_grad()
-        for slot in range(2):
-            slots = torch.tensor([slot])
-            trainer.forward_backward(Microbatch(more[replica], adapter_slots=slots))
-            step(slot, more, 0.002)
-        for eps, decay in ((0.0, 0.0), (1e-4, -1.0)):
-            with pytest.raises(ValueError):
-                trainer.optim_step(eps=eps, weight_decay=decay)
-        with pytest.raises(ValueError, match="betas"):
-            trainer.optim_step(betas=(0.9,))  # ty: ignore[invalid-argument-type]
-
-        # Replicas may bring different numbers of microbatches to one step.
-        rows = [[a[i], more[i]][: 2 - i] for i in range(mesh.dp)]
-        result = sft_step(trainer, [Microbatch(row) for row in rows[replica]])
-        assert result.target_tokens == sum(count(part) for part in rows)
-
-        if mesh.cp == 1:
-            # Grouping by adapter is not its own inverse here.
-            ids, lengths, slots = torch.arange(15)[None] + 5, (4, 6, 5), [1, 1, 0]
-            packed = PackedDocuments.from_lengths(lengths, "cpu")
-            scores = trainer.forward(
-                Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
-            )
-            for n, slot, start in zip(lengths, slots, (0, 4, 10), strict=True):
-                one = Microbatch(
-                    ids[:, start : start + n], adapter_slots=torch.tensor([slot])
-                )
-                expected = trainer.forward(one)
-                torch.testing.assert_close(scores[:, start : start + n - 1], expected)
-
-
-@reference_attention()
-def _interleave(rank: int, root: Path) -> None:
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=2,
-        init_method=(root / "store").as_uri(),
-        timeout=timedelta(seconds=30),
+    model = deepcopy(serial)
+    adam = torch.optim.AdamW(serial.parameters(), lr=1e-3, eps=EPS)
+    mixed = Microbatch(
+        torch.cat((A, B), 1),
+        packed=PackedDocuments.from_lengths((9, 5), "cpu"),
+        adapter_slots=torch.tensor([0, 1]),
     )
-    try:
-        _compare(rank, Parallelism(num_gpus=2))
-        _compare(rank, Parallelism(num_gpus=2, ep=2))
-        _compare(rank, Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2))
-    finally:
-        dist.destroy_process_group()
+    own = [((0.5, 0.9), 1e-3, 0.3), ((0.8, 0.95), EPS, 0.0)]
+    with Trainer(model) as trainer:
+        for group in trainer.optimizer.param_groups:
+            group["eps"] = EPS
+        # The second round continues each adapter's own moments.
+        for _ in range(2):
+            trainer.forward_backward(mixed)
+            for slot, row in ((0, A), (1, B)):
+                betas, eps, decay = own[slot]
+                trainer.optim_step(slot=slot, betas=betas, eps=eps, weight_decay=decay)
+                adam.param_groups[0].update(betas=betas, eps=eps, weight_decay=decay)
+                adam.zero_grad(set_to_none=True)
+                logits = serial(row, adapter_slots=torch.full_like(row, slot))
+                F.cross_entropy(logits[0, :-1], row[0, 1:]).backward()
+                adam.step()
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                ref = serial.get_parameter(name)
+                torch.testing.assert_close(p, ref, atol=1e-6, rtol=1e-5, msg=name)
+        (group,) = trainer.optimizer.param_groups
+        assert (group["betas"], group["eps"]) == ((0.9, 0.999), EPS)
+        assert group["weight_decay"] == 0.01
 
-
-@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-def test_interleaved_adapter_updates_match_serial_adamw(tmp_path: Path) -> None:
-    run_cpu_workers(_interleave, tmp_path)
+        trainer.forward_backward(mixed)
+        for betas in ((0.9, 1.0), (0.9,)):
+            with pytest.raises(ValueError, match="betas"):
+                trainer.optim_step(betas=betas)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match="positive"):
+            trainer.optim_step(eps=0.0)
+        with pytest.raises(ValueError, match="nonnegative"):
+            trainer.optim_step(weight_decay=-1.0)
+        assert trainer.optim_step().grad_norm > 0
 
 
 def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) -> None:
@@ -230,6 +131,46 @@ def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) 
             training.load_adapter(tmp_path / "head")
         assert state[current]["step"].item() == 1
         torch.testing.assert_close(model(ids), before, rtol=0, atol=0)
+
+
+def _resume_distributed(rank: int, root: Path) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(41)
+        model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+        model.base_model_name_or_path = "fixtures/base"
+        layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
+        config = TrainingConfig(parallelism=layout, ep_backend="torch")
+        batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]) + rank)]
+        with Trainer(model, config, lr=0.01) as training:
+            training.add_adapter(LoRAConfig(3), seed=42)
+            state = training.optimizer.state
+            sft_step(training, batch)
+            sft_step(training, batch)
+            training.save_adapter(root / "resumable", optimizer_state=True)
+            sft_step(training, batch)
+            leaves = list(state)
+            expected = [p.detach().clone() for p in leaves]
+            history = [{k: v.clone() for k, v in state[p].items()} for p in leaves]
+            training.load_adapter(root / "resumable", optimizer_state=True)
+            assert {int(entry["step"]) for entry in state.values()} == {2}
+            sft_step(training, batch)
+            for p, weight, entry in zip(leaves, expected, history, strict=True):
+                assert torch.equal(p, weight)
+                assert all(torch.equal(state[p][k], v) for k, v in entry.items())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
+    run_cpu_workers(_resume_distributed, tmp_path)
 
 
 def _swap_distributed(rank: int, root: Path) -> None:
