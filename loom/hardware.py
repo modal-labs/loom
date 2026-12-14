@@ -187,6 +187,26 @@ class HostFingerprint(TypedDict):
     memory_copy_gb_per_sec: float
 
 
+def _cpu_model(cpuinfo: str) -> str | None:
+    """Name the first processor in /proc/cpuinfo.
+
+    gVisor reports the model name as unknown. Vendor, family and model number
+    still tell hosts apart, such as AuthenticAMD family 25 model 17.
+    """
+    fields = {}
+    for line in cpuinfo.splitlines():
+        key, separator, value = line.partition(":")
+        if not separator:
+            break
+        fields.setdefault(key.strip(), value.strip())
+    name = fields.get("model name")
+    if name and name != "unknown":
+        return name
+    if {"vendor_id", "cpu family", "model"} <= fields.keys():
+        return f"{fields['vendor_id']} family {fields['cpu family']} model {fields['model']}"
+    return None
+
+
 def host_fingerprint() -> HostFingerprint:
     """Describe the CPU side of this rank for comparing runs across hosts.
 
@@ -194,25 +214,20 @@ def host_fingerprint() -> HostFingerprint:
     The same GPU can step at different rates on different hosts, and the copy
     rate drops when ranks on one host contend for memory bandwidth.
     """
-    model = platform.processor() or platform.machine()
     cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.is_file():
-        for line in cpuinfo.read_text().splitlines():
-            key, _, value = line.partition(":")
-            if key.strip() == "model name":
-                model = value.strip()
-                break
-    # Exceed the last-level cache. Write both buffers before timing page faults.
-    size = 128 << 20
-    source = torch.ones(size, dtype=torch.uint8)
-    target = torch.zeros(size, dtype=torch.uint8)
+    model = _cpu_model(cpuinfo.read_text()) if cpuinfo.is_file() else None
+    # One thread copies more than a last-level cache. Write the source first:
+    # untouched pages all map to one zero page and would read from cache.
+    size = 256 << 20
+    source = bytearray(b"\x01") * size
+    target = memoryview(bytearray(size))
     seconds = math.inf
     for _ in range(3):
         start = perf_counter()
-        target.copy_(source)
+        target[:] = source
         seconds = min(seconds, perf_counter() - start)
     return {
-        "cpu": model,
+        "cpu": model or platform.processor() or platform.machine(),
         "machine": platform.machine(),
         "usable_cpus": os.process_cpu_count() or 1,
         "memory_copy_gb_per_sec": size / seconds / 1e9,
