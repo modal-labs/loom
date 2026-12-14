@@ -164,6 +164,17 @@ def _resume_distributed(rank: int, root: Path) -> None:
             for p, weight, entry in zip(leaves, expected, history, strict=True):
                 assert torch.equal(p, weight)
                 assert all(torch.equal(state[p][k], v) for k, v in entry.items())
+
+            # Ranks judge every saved row, so they refuse a bad file together.
+            training.save_adapter(root / "bad", optimizer_state=True)
+            file = root / "bad" / "loom_optimizer.safetensors"
+            if rank == 0:
+                saved = load_file(file)
+                key = next(k for k, v in saved.items() if v.shape == (4,))
+                save_file({**saved, key: torch.tensor([4.0, 4.0, 3.0, 3.0])}, file)
+            dist.barrier()
+            with pytest.raises(ValueError, match="whole step count"):
+                training.load_adapter(root / "bad", optimizer_state=True)
     finally:
         dist.destroy_process_group()
 
@@ -171,6 +182,30 @@ def _resume_distributed(rank: int, root: Path) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
     run_cpu_workers(_resume_distributed, tmp_path)
+    # A single process continues the same snapshot and writes the same file.
+    model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+    model.base_model_name_or_path = "fixtures/base"
+    file = "loom_optimizer.safetensors"
+    with Trainer(model) as training:
+        training.load_adapter(tmp_path / "resumable", optimizer_state=True)
+        steps = {int(entry["step"]) for entry in training.optimizer.state.values()}
+        assert steps == {2}
+        training.save_adapter(tmp_path / "serial", optimizer_state=True)
+        saved = load_file(tmp_path / "resumable" / file)
+        again = load_file(tmp_path / "serial" / file)
+        assert saved.keys() == again.keys()
+        assert all(torch.equal(saved[key], again[key]) for key in saved)
+
+        # Every expert row must hold the same nonnegative whole step.
+        key = next(k for k, v in saved.items() if k.endswith(".step") and len(v) > 1)
+        for bad in ([3, 2, 2, 2], [-1] * 4, [0.5] * 4):
+            save_file(
+                {**saved, key: torch.tensor(bad).float()}, tmp_path / "serial" / file
+            )
+            with pytest.raises(ValueError, match="whole step count"):
+                training.load_adapter(tmp_path / "serial", optimizer_state=True)
+            state = training.optimizer.state.values()
+            assert {int(entry["step"]) for entry in state} == {2}
 
 
 def _swap_distributed(rank: int, root: Path) -> None:

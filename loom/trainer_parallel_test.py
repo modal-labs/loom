@@ -20,12 +20,13 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
 
 import loom.engine
 import loom.train
 from loom import LoRAConfig, Parallelism
 from loom._testing import build_test_gpt_oss, run_cpu_workers
-from loom.engine import Microbatch, PackedDocuments
+from loom.engine import Microbatch, PackedDocuments, train_step
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
 from loom.train import Trainer, TrainingConfig, sft_step
@@ -253,6 +254,10 @@ def _rejections(rank: int) -> None:
         with pytest.raises(ValueError, match="invalid or unloaded"):
             trainer.forward(stray if rank == 0 else Microbatch(row))
         refuse(trainer, {"invalid or unloaded": stray})
+        wrapped = DistributedDataParallel(model)
+        with pytest.raises(TypeError, match="not a DistributedDataParallel"):
+            train_step(wrapped, trainer.optimizer, [Microbatch(row)])
+        assert {int(s["step"]) for s in trainer.optimizer.state.values()} == {1}
 
 
 @reference_attention()

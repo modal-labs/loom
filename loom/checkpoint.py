@@ -231,10 +231,18 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
     return spec
 
 
-def _logical_view(key: str, param: Tensor, rank: int) -> Tensor:
+def _expert_leaves(model: nn.Module) -> set[nn.Parameter]:
+    # Expert leaves keep one row per expert, with or without expert parallelism.
+    return (
+        expert_shards(model) if hasattr(model, "expert_sharded_parameters") else set()
+    )
+
+
+def _logical_view(key: str, param: Tensor, rank: int, rows: int) -> Tensor:
     if not param.ndim:
-        # Adam's step counter travels as one element per expert owner.
-        return param.reshape(1)
+        # Adam's step counter travels once per expert row, like its moments,
+        # so a snapshot does not depend on the EP degree that saved it.
+        return param.expand(rows)
     axis = -2 if key.endswith(".lora_A.weight") else -1
     return param if param.size(axis) == rank else param.narrow(axis, 0, rank)
 
@@ -340,16 +348,17 @@ def save_adapter(
         model, base_model_name_or_path, revision, adapter_slot
     )
     ep = getattr(model, "expert_parallel", None)
-    owners = expert_shards(model) if ep is not None else set()
+    experts = _expert_leaves(model)
     writer = ep is None or dist.get_rank() == 0
     states = {} if optimizer is None else _adam_states(optimizer, params, empty=False)
     tensors, moments = {}, {}
     for key, param in params.items():
         entries = {key: param.detach()}
         entries.update((f"{key}.{n}", v) for n, v in states.get(key, {}).items())
+        rows = len(param) if param in experts else 1
         for name, value in entries.items():
-            value = _logical_view(key, value, config["r"])
-            if ep is not None and param in owners:
+            value = _logical_view(key, value, config["r"], rows)
+            if ep is not None and param in experts:
                 # Gather a single logical factor at a time in global expert order.
                 value = value.to(param.device).contiguous()
                 full = value.new_empty((ep.group.size() * len(value), *value.shape[1:]))
@@ -450,15 +459,26 @@ def load_adapter(
                 f"Optimizer state keys differ: {sorted(saved.keys() ^ expected)}"
             )
     ep = getattr(model, "expert_parallel", None)
-    owners = expert_shards(model) if ep is not None else set()
+    experts = _expert_leaves(model)
     copies = []
     for key, param in params.items():
         entries = {key: param}
         entries.update((f"{key}.{n}", v) for n, v in states.get(key, {}).items())
+        owner = ep if param in experts else None
+        rows = len(param) if param in experts else 1
         for name, target in entries.items():
-            target = _logical_view(key, target, config["r"])
-            owner = ep if param in owners else None
-            copies.append((target, _owned_rows(name, state[name], target, owner)))
+            view = _logical_view(key, target, config["r"], rows)
+            value = _owned_rows(name, state[name], view, owner)
+            if not target.ndim:
+                # Judge every saved row, so all ranks accept or all refuse.
+                saved, step = state[name], value[0]
+                if not ((saved == step).all() and step >= 0 and step % 1 == 0):
+                    raise ValueError(
+                        f"Incompatible adapter tensor {name}: expected one "
+                        "nonnegative whole step count"
+                    )
+                view, value = target, step
+            copies.append((view, value))
     if slot is not None:
         slot.reset(requested, optimizer)
     else:
