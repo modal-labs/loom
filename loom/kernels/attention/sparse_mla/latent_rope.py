@@ -7,8 +7,9 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from ...numerics import DType
-from ..autograd import Function, FunctionCtx
+from loom.numerics import DType
+
+from ...autograd import Function, FunctionCtx
 
 
 @triton.jit

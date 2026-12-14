@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     from torch import Tensor, nn
 
     from .engine import PackedDocuments
-    from .kernels.attention import AttentionBackend
 
 
 def expert_shards(model: nn.Module) -> set[nn.Parameter]:
@@ -56,11 +55,9 @@ class ContextLayout(StrEnum):
 
 @runtime_checkable
 class SupportsContextParallel(Protocol):
-    """CP models receive per-document zigzags and choose their attention backend."""
+    """Custom modules can opt in to receiving per-document zigzag shards."""
 
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = ...
-    ) -> None: ...
+    def configure_context_parallel(self) -> None: ...
 
 
 @dataclass(frozen=True)

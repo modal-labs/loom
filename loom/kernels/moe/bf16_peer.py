@@ -60,9 +60,10 @@ class BF16GateUp(Function):
         from .peer_gate import gate_mm
 
         route = plan.route
-        main = torch.cuda.current_stream(x.device)
-        main.wait_stream(plan.projection_stream)
-        low.record_stream(main)
+        if low.size(1):
+            main = torch.cuda.current_stream(x.device)
+            main.wait_stream(plan.projection_stream)
+            low.record_stream(main)
         route.stage(x, extra=low)
         if events is not None:
             events["gate_up_start"] = torch.cuda.Event(enable_timing=True)

@@ -152,9 +152,7 @@ def fp8_model(
         raise ValueError("Qwen3 FP8 requires dynamic E4M3 with 128x128 weight blocks")
     # Keep rotary frequencies materialized. Every parameter starts on meta.
     with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(
-            config, dtype=torch.bfloat16, attn_implementation="eager"
-        )
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     for name, layer in tuple(model.named_modules()):
         if not isinstance(layer, nn.Linear) or name == "lm_head":
             continue

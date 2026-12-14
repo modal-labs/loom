@@ -24,7 +24,6 @@ from loom.cli import (
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
     aligned_document_width,
-    default_microbatch_tokens,
     parallelism_from_args,
 )
 from loom.hardware import resolve_peak
@@ -200,17 +199,6 @@ def _run_steps(
         print(f"Saved Perfetto trace to {path}", file=sys.stderr, flush=True)
 
 
-def _training_defaults(args: argparse.Namespace, cp: int) -> None:
-    """Fit a whole document without overriding explicit microbatch budgets."""
-    if args.pack_tokens is None:
-        args.pack_tokens = default_microbatch_tokens(
-            args.context_length,
-            args.batch_tokens,
-            cp,
-            activation_checkpointing=args.activation_checkpointing,
-        )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODEL_NAMES, default="gpt-oss-20b")
@@ -328,7 +316,7 @@ def main() -> None:
     if args.context_length is None:
         args.context_length = min(
             args.batch_tokens,
-            args.pack_tokens or args.batch_tokens,
+            args.pack_tokens,
             32768,
         )
         if layout.cp > 1:
@@ -336,11 +324,14 @@ def main() -> None:
     if args.context_length < 512:
         parser.error("--context-length must be at least 512 tokens")
     document_width = aligned_document_width(args.context_length, layout.cp)
-    _training_defaults(args, layout.cp)
-    if not document_width <= args.pack_tokens <= args.batch_tokens:
+    if document_width > args.pack_tokens:
         parser.error(
-            "require 512 <= --context-length <= --microbatch-tokens <= --batch-tokens "
-            f"with room for CP alignment ({document_width} tokens for the longest document)"
+            f"aligned context needs {document_width} tokens, "
+            f"set --microbatch-tokens {document_width} or higher"
+        )
+    if document_width > args.batch_tokens:
+        parser.error(
+            f"--batch-tokens must fit the aligned context ({document_width} tokens)"
         )
     if world > 1 and not launched:
         os.execv(

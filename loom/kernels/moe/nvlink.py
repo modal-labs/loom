@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
 
     from .cute_mlp import ExpertBank
+    from .placement import Placement
 
 
 @triton.jit
@@ -147,32 +148,20 @@ class PeerPlan:
     buffers: tuple[
         tuple[Tensor, _SymmetricMemory],
         tuple[Tensor, _SymmetricMemory],
-        tuple[Tensor, _SymmetricMemory] | None,
+        tuple[Tensor, _SymmetricMemory],
     ]
     pointers: torch.Tensor
     weight_pointers: torch.Tensor
     max_rows: int
     max_width: int
     max_slots: int
-    route_pointers: torch.Tensor | None
+    route_pointers: torch.Tensor
     barrier_flag: torch.Tensor
-    trim_rows: bool = False
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
     gather_stream: torch.cuda.Stream | None = None
-    source_precedes: Tensor | None = field(init=False, default=None, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.route_pointers is not None:
-            world, rank = dist.get_world_size(self.group), dist.get_rank(self.group)
-            peers = torch.arange(world, device=self.route_pointers.device)
-            owner = peers[:, None]
-            # Each receiver starts with its own rows, then visits senders cyclically.
-            self.source_precedes = (peers - owner) % world < (rank - owner) % world
 
     @property
     def route_buffer(self) -> Tensor:
-        if self.buffers[2] is None:
-            raise ValueError("device routing requires a graphable peer plan")
         return self.buffers[2][0]
 
     def synchronize(self) -> None:
@@ -201,7 +190,6 @@ def prepare_peer_plan(
     max_width: int,
     max_slots: int,
     max_routes: int | None = None,
-    graphable: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
 ) -> PeerPlan:
     """Collectively allocate one reusable scratch area per EP rank on NVLink."""
@@ -233,7 +221,7 @@ def prepare_peer_plan(
 
     wide, ptrs = allocate(max_rows * max_width, torch.bfloat16)
     scores, wptrs = allocate(max_slots, torch.float32)
-    routes, rptrs = allocate(max_routes, torch.int64) if graphable else (None, None)
+    routes, rptrs = allocate(max_routes, torch.int64)
     return PeerPlan(
         group,
         (wide, scores, routes),
@@ -426,173 +414,36 @@ class _Combine(Function):
 
 
 @triton.jit
-def _route_offsets(
-    Counts: tl.tensor,
-    Starts: tl.tensor,
-    Before: tl.tensor,
-    Base: tl.tensor,
-    LocalEnds: tl.tensor,
-    Fits: tl.tensor,
-    WORLD: tl.constexpr,
-    EXPERTS: tl.constexpr,
-    RANK: tl.constexpr,
-    CAP: tl.constexpr,
-    ALIGN: tl.constexpr,
-    N: tl.tensor,
-    S_TILE: tl.constexpr,
-    E_TILE: tl.constexpr,
-    GroupPad: tl.tensor = None,
-    SUBGROUPS: tl.constexpr = 1,
-    TRIM: tl.constexpr = False,
-) -> None:
-    owner = tl.program_id(0)
-    running_end = tl.full((), 0, tl.int64)
-    for e_block in range(tl.cdiv(EXPERTS, E_TILE)):
-        expert = e_block * E_TILE + tl.arange(0, E_TILE)
-        key = owner * EXPERTS + expert
-        total = tl.full((E_TILE,), 0, tl.int64)
-        prefix = tl.full((E_TILE,), 0, tl.int64)
-        for s_block in range(tl.cdiv(WORLD, S_TILE)):
-            src = s_block * S_TILE + tl.arange(0, S_TILE)
-            counts = tl.load(
-                Counts + src[:, None] * (WORLD * EXPERTS) + key[None, :],
-                (src[:, None] < WORLD) & (expert[None, :] < EXPERTS),
-                0,
-            )
-            before = tl.load(Before + owner * WORLD + src, src < WORLD, 0)
-            total += tl.sum(counts, 0)
-            prefix += tl.sum(tl.where(before[:, None], counts, 0), 0)
-        # Pad between experts. Senders within an expert always stay contiguous.
-        if GroupPad is None:
-            span = tl.cdiv(total, ALIGN) * ALIGN
-        else:
-            # Keep the base expert aligned. Only its final adapter subgroup
-            # owns the padding, so adding adapters doesn't grow the row budget.
-            last = (expert % SUBGROUPS == SUBGROUPS - 1) & (expert < EXPERTS)
-            span = total + tl.load(GroupPad + key // SUBGROUPS, last, 0)
-        end = running_end + tl.cumsum(span, 0)
-        start = tl.load(Starts + key, expert < EXPERTS, 0)
-        # Adding the index in the sender's sorted keys gives its destination row.
-        tl.store(Base + key, end - span + prefix - start, expert < EXPERTS)
-        if owner == RANK:
-            # An empty owner still participates with one masked row (or
-            # one alignment tile). Fixed-size graphs keep the full tail.
-            local_end = tl.minimum(end, CAP)
-            tail = tl.maximum(local_end, ALIGN) if TRIM else CAP
-            local_end = tl.where(expert == EXPERTS - 1, tail, local_end)
-            tl.store(LocalEnds + expert, local_end, expert < EXPERTS)
-        running_end += tl.sum(span, 0)
-    valid_keys = (tl.load(Starts) == 0) & (tl.load(Starts + WORLD * EXPERTS) == N)
-    tl.store(Fits + owner, (running_end <= CAP) & valid_keys)
-
-
-@triton.jit
-def _route_slots(
-    Keys: tl.tensor,
-    Order: tl.tensor,
-    Base: tl.tensor,
+def _write_source(
     Dest: tl.tensor,
-    SlotPtrs: tl.tensor,
-    RANK: tl.constexpr,
+    Ptrs: tl.tensor,
     N: tl.tensor,
-    EXPERTS: tl.constexpr,
-    WORLD: tl.constexpr,
-    CAP: tl.constexpr,
+    RANK: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    key = tl.load(Keys + i, i < N, 0).to(tl.int64)
-    slot = tl.load(Order + i, i < N, 0)
-    valid = (i < N) & (key >= 0) & (key < WORLD * EXPERTS)
-    row = tl.load(Base + key, valid, 0) + i
-    owner = key // EXPERTS
-    # Keep remote writes in bounds while the async capacity check is pending.
-    row = tl.minimum(tl.maximum(row, 0), CAP - 1)
-    addr = (owner << 32) + row
-    tl.store(Dest + slot, tl.where(valid, addr, 0), i < N)
-    ptr = tl.load(SlotPtrs + owner, valid, 0).to(tl.pointer_type(tl.int64))
-    tl.store(ptr + row, (RANK * 4294967296) + slot, valid)
+    slot = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    d = tl.load(Dest + slot, slot < N, 0)
+    ptr = tl.load(Ptrs + (d >> 32)).to(tl.pointer_type(tl.int64))
+    tl.store(ptr + (d & 0xFFFFFFFF), slot.to(tl.int64) + (RANK * 4294967296), slot < N)
 
 
-def _device_routes(
-    ids: Tensor,
-    experts: int,
-    plan: PeerPlan,
-    *,
-    row_alignment: int = 1,
-    subgroups: int = 1,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Map top-k slots to owner rows, aligning groups of consecutive adapter subgroups."""
-    # Scattered returns need metadata for every possible incoming route,
-    # even when only the source tokens have a wide staging allocation.
-    buffer = plan.route_buffer
-    capacity = buffer.numel()
-    if row_alignment < 1 or capacity % row_alignment:
-        raise ValueError("peer route capacity must be divisible by its row alignment")
-    if subgroups < 1 or experts % subgroups:
-        raise ValueError("expected a whole number of adapter subgroups per expert")
-    if ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("peer routes require int32 or int64 expert IDs")
-    # Only histograms and source slot IDs cross the fabric in the route planner.
-    world, rank = dist.get_world_size(plan.group), dist.get_rank(plan.group)
-    keys, order = ids.flatten().sort(stable=True)
-    boundary = torch.arange(world * experts + 1, device=ids.device)
-    starts = torch.searchsorted(keys, boundary)
-    counts = starts.diff()
-    gathered = counts.new_empty(world, world * experts)
-    dist.all_gather_single(gathered.flatten(), counts, group=plan.group)
-    group_pad = None
-    if subgroups > 1 and row_alignment > 1:
-        totals = gathered.view(world, -1, subgroups).sum((0, 2))
-        group_pad = (-totals) % row_alignment
-    base = torch.empty_like(counts)
-    ends = counts.new_empty(experts, dtype=torch.int32)
-    fits = counts.new_empty(world, dtype=torch.bool)
-    trim = plan.trim_rows and not torch.cuda.is_current_stream_capturing()
-    _route_offsets[(world,)](
-        gathered,
-        starts,
-        plan.source_precedes,
-        base,
-        ends,
-        fits,
-        world,
-        experts,
-        rank,
-        capacity,
-        row_alignment,
-        ids.numel(),
-        min(32, next_power_of_2(world)),
-        min(128, next_power_of_2(experts)),
-        group_pad,
-        subgroups,
-        trim,
-    )
-    torch._assert_async(fits.all(), "invalid expert ID or peer route capacity exceeded")
-    dest = torch.empty_like(order).view_as(ids)
+def peer_routes(
+    placement: Placement, plan: PeerPlan, ids: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Invert the unique destination map by writing into each executor's route table."""
+    if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
+        raise ValueError("input exceeds the prepared EP microbatch size")
     plan.synchronize()
-    buffer.fill_(-1)
+    source = plan.route_buffer[: placement.rows]
+    source.fill_(-1)
     plan.synchronize()
     if ids.numel():
-        _route_slots[(triton.cdiv(ids.numel(), 256),)](
-            keys,
-            order,
-            base,
-            dest,
-            plan.route_pointers,
-            rank,
-            ids.numel(),
-            experts,
-            world,
-            capacity,
-            256,
+        _write_source[(triton.cdiv(ids.numel(), 256),)](
+            placement.dest, plan.route_pointers, ids.numel(), plan.group.rank(), 256
         )
     plan.synchronize()
-    if trim:
-        # Read one scalar per layer to avoid computing the worst-case skew
-        # on every owner. Keep the saved routing table private to this call.
-        buffer = buffer[: int(ends[-1])]
-    return buffer.clone(), dest, ends
+    # The shared table is overwritten by the next layer. Autograd owns a snapshot.
+    return source.clone(), placement.dest.view_as(ids)
 
 
 def peer_moe(
@@ -603,79 +454,27 @@ def peer_moe(
     down: ExpertBank,
     *,
     plan: PeerPlan,
+    placement: Placement,
     lora: tuple[Tensor, ...] | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, object],
     ordered_bf16_sum: bool = False,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
-    from loom.layers.moe import _invert, _plan, _project_source
+    from loom.layers.moe import _project_source
 
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
-    if plan.route_pointers is not None:
-        if plan.max_rows < plan.route_buffer.numel():
-            raise ValueError("generic peer routing requires full expert staging")
-        width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
-        if (
-            ids.numel() > plan.max_slots
-            or x.size(0) > plan.max_rows
-            or width > plan.max_width
-        ):
-            raise ValueError("invalid local geometry for fixed-capacity peer routing")
-        if adapter_slots is None:
-            source, dest, ends = _device_routes(ids, gate_up.shape[0], plan)
-        else:
-            assert lora is not None
-            slots = lora[0].size(0)
-            keys = ids.long() * slots + adapter_slots[:, None]
-            source, dest, combined = _device_routes(
-                keys, gate_up.shape[0] * slots, plan, subgroups=slots
-            )
-            options["adapter_ends"] = combined
-            ends = combined[slots - 1 :: slots].contiguous()
-    else:
-        if adapter_slots is not None:
-            raise ValueError("mixed peer LoRA requires graphable device routes")
-        routes = _plan(
-            ids,
-            gate_up.shape[0],
-            plan.group,
-            source_start_rank=dist.get_rank(plan.group),
-        )
-        assert routes.local_order is not None
-        nlocal = routes.local_order.numel()
-        width = x.size(1) + (2 * lora[0].size(0) if lora is not None else 0)
-        # Capacity agreement is collective so a skew on one rank cannot strand peers.
-        overflow = torch.tensor(
-            int(
-                max(nlocal, x.size(0)) > plan.max_rows
-                or width > plan.max_width
-                or ids.numel() > plan.max_slots
-            ),
-            device=x.device,
-        )
-        dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=plan.group)
-        if overflow.item():
-            raise ValueError("routing exceeds the prepared peer buffer capacities")
-        rank = dist.get_rank(plan.group)
-
-        def exchange(v: Tensor, send: list[int], recv: list[int]) -> Tensor:
-            out = v.new_empty(sum(recv))
-            dist.all_to_all_single(out, v, recv, send, plan.group)
-            return out
-
-        source = exchange(
-            routes.order + (rank << 32), routes.send, routes.receive
-        ).index_select(0, routes.local_order)
-        dest = (
-            exchange(
-                _invert(routes.local_order) + (rank << 32), routes.receive, routes.send
-            )
-            .index_select(0, _invert(routes.order))
-            .view_as(ids)
-        )
-        ends = routes.ends
+    width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
+    if max(placement.rows, x.size(0)) > plan.max_rows or width > plan.max_width:
+        raise ValueError("invalid local geometry for peer routing")
+    source, dest = peer_routes(placement, plan, ids)
+    ends = placement.ends
+    if adapter_slots is not None:
+        assert lora is not None
+        slots = lora[0].size(0)
+        options["adapter_ends"] = ends
+        ends = ends[slots - 1 :: slots].contiguous()
     projected = _project_source(x, lora, adapter_slots) if lora is not None else None
     from ...layers.mixed_lora import mixed_mlp
     from .blockscaled import NativeFP4Weight

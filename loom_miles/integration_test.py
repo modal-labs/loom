@@ -78,7 +78,10 @@ def _sft_step(rank: int, root: Path) -> None:
         torch.manual_seed(35)
         ref = build_model(serial, device).float()
         torch.manual_seed(35)
-        model = build_model(config, device, expert_parallel=experts).float()
+        model = build_model(config, device).float()
+        # The expert plan selects its accumulation dtype from the weights.
+        assert experts is not None
+        model.configure_expert_parallel(experts, backend="torch")
         runner = PolicyRunner(model, config, device)
 
         # Unequal responses, masked tokens and an independent alignment tail.

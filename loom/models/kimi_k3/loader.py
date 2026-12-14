@@ -12,10 +12,9 @@ from torch import nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
-from loom.kernels.attention import AttentionBackend
 from loom.parallelism import owned_expert_range
 
-from .checkpoint import KimiConfig, KimiPreset
+from .checkpoint import KimiPreset
 
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
@@ -106,12 +105,7 @@ def build_kimi(
             raise ValueError(
                 "Kimi K3 models require Blackwell for native MXFP4 experts"
             )
-    # K3's published MLA uses 1e-6 for the two latent RMSNorms.
-    c = (
-        KimiConfig(index_topk=0, mla_norm_eps=1e-6)
-        if preset.packed_attention == AttentionBackend.FA4
-        else KimiConfig()
-    )
+    c = preset.config
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)

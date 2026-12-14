@@ -11,9 +11,9 @@ from torch.nn import functional as F
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp_attention import context_parallel_attention
 from ..kernels.attention.cp_gather import GatherKV, query_regions
-from ..kernels.attention.latent_rope import latent_rope
-from ..kernels.attention.mla_indexer import select_indices
-from ..kernels.attention.sparse_mla import project_heads, sparse_mla
+from ..kernels.attention.sparse_mla.latent_rope import latent_rope
+from ..kernels.attention.sparse_mla.mla_indexer import select_indices
+from ..kernels.attention.sparse_mla.sparse_mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout, context_documents
 from .linear import Linear, linear_flops
 

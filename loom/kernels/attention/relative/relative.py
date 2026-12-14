@@ -18,9 +18,9 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.parallelism import ContextShard
 
-from .cp_exchange import WindowKV
-from .cp_gather import GatherKV, query_regions
-from .fa4 import _offsets
+from ..cp_exchange import WindowKV
+from ..cp_gather import GatherKV, query_regions
+from ..fa4 import _offsets
 
 
 def _block_mask(positions: Tensor, window: int | None, prefix: int = 0) -> BlockMask:

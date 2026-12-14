@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
@@ -121,16 +120,6 @@ def _shard_experts(
     )
     mesh = grid["efsdp"] if layout.expert_replicas == 1 else grid["replicate", "efsdp"]
 
-    def empty_forward(bank: nn.Module, rows: torch.Tensor) -> torch.Tensor:
-        # A peer may still receive tokens. Participate in its all-gather and
-        # produce zero gradients for the same reduce-scatter, without running
-        # any expert GEMMs or activating dormant adapters.
-        out = rows.clone()
-        for param in bank.parameters():
-            if param.requires_grad and param not in ignored:
-                out = out + param[:0].sum().to(rows.dtype)
-        return out
-
     for bank in banks:
         _shard_unit(bank, mesh, ignored, expert_bank=True)
         assert isinstance(bank, FSDPModule)
@@ -139,8 +128,6 @@ def _shard_experts(
         bank.set_gradient_divide_factor(float(layout.num_gpus))
         if device == "cpu":
             bank.set_force_sum_reduction_for_comms(True)
-        setattr(bank, "empty_forward", MethodType(empty_forward, bank))
-        register_fsdp_forward_method(bank, "empty_forward")
 
 
 def shard_model(model: nn.Module, layout: Parallelism) -> None:

@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,7 +72,6 @@ class ChatTokenizer(Protocol):
         tokenize: bool,
         return_dict: bool,
         add_generation_prompt: bool,
-        strftime_now: Callable[[str], str],
     ) -> object: ...
 
 
@@ -93,6 +92,12 @@ def load_tokenizer(
     )
     if tokenizer is None or not (preset.custom_tokenizer or tokenizer.chat_template):
         raise ValueError(f"No chat template found for {checkpoint}")
+    # Template arguments may be coerced to strings. Freeze the Harmony date
+    # in the template itself instead of passing a Python callable to Jinja.
+    if isinstance(tokenizer.chat_template, str):
+        tokenizer.chat_template = tokenizer.chat_template.replace(
+            'strftime_now("%Y-%m-%d")', json.dumps(TEMPLATE_DATE.isoformat())
+        )
     # Some releases include the vocabulary entries without assigning aliases.
     markers = tokenizer.get_added_vocab()
     if tokenizer.pad_token is None and "<|endoftext|>" in markers:
@@ -109,7 +114,6 @@ def encode_chat(tokenizer: ChatTokenizer, messages: list[dict[str, str]]) -> lis
         tokenize=True,
         return_dict=False,
         add_generation_prompt=False,
-        strftime_now=TEMPLATE_DATE.strftime,
     )
     return cast(list[int], ids)
 

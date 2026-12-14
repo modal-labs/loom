@@ -262,7 +262,6 @@ class RoutedModel(Model):
             ordered_bf16_sum=self._ordered_sum,
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
-            schedule="packed" if group is not None and peer is None else "serial",
             peer=peer,
         )
         if (

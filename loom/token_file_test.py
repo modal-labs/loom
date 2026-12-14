@@ -18,6 +18,7 @@ from loom.token_file import (
     plan_file_batches,
     plan_ragged_batches,
 )
+from loom.train import ActivationCheckpointing
 
 np = pytest.importorskip("numpy")
 
@@ -25,6 +26,35 @@ np = pytest.importorskip("numpy")
 def _ragged_rows(lengths: Sequence[int]) -> RaggedRows:
     offsets = np.cumsum([0, *lengths], dtype=np.int64)
     return RaggedRows(np.arange(offsets[-1], dtype=np.int32), offsets)
+
+
+def test_packed_default_is_64k_per_cp_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "batch.npz"
+    rows = _ragged_rows([65537])
+    np.savez(path, tokens=rows.tokens, offsets=rows.offsets)
+    path.with_suffix(".json").write_text(
+        json.dumps({"sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    )
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    argv = [
+        "loom.bench",
+        "--model",
+        "qwen3-4b",
+        "--cp",
+        "2",
+        "--token-file",
+        str(path),
+    ]
+    for policy in ActivationCheckpointing:
+        monkeypatch.setattr(
+            sys, "argv", [*argv, "--activation-checkpointing", policy.value]
+        )
+        args = bench.parse_args()
+        with pytest.raises(ValueError, match="--microbatch-tokens 65540"):
+            bench.benchmark(args, torch.device("cpu"), 0, 2)
+        assert args.pack_tokens == 65536
 
 
 def test_ordered_file_packing_keeps_source_tokens_and_labels_across_dp() -> None:

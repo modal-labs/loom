@@ -125,9 +125,6 @@ class GptOss(TransformersDecoder):
 
         weight = self.backbone.embed_tokens.weight
         accelerated = weight.is_cuda and weight.dtype == torch.bfloat16
-        attention = config.attention
-        if attention == "auto":
-            attention = "fa4" if accelerated or config.parallelism.cp > 1 else "eager"
         experts = config.experts
         # Peer routing selects the family-specific expert kernel in the MoE plan.
         if (
@@ -145,7 +142,6 @@ class GptOss(TransformersDecoder):
                 experts = "grouped"
         configure_gpt_oss_training(
             self,
-            attention=attention,
             experts=experts,
             expert_compute=config.expert_compute,
             expert_grad_rounding=config.expert_grad_rounding,
@@ -336,7 +332,6 @@ class GptOss(TransformersDecoder):
 def configure_gpt_oss_training(
     model: nn.Module,
     *,
-    attention: str,
     activation_checkpointing: ActivationCheckpointing
     | None = ActivationCheckpointing.PREACT_MXFP8,
     experts: str = "eager",
@@ -344,22 +339,9 @@ def configure_gpt_oss_training(
     expert_grad_rounding: str = "stochastic",
     fuse_dense: bool = False,
 ) -> None:
-    """Select GPT-OSS attention, expert execution and decoder recomputation."""
+    """Configure GPT-OSS expert execution and decoder recomputation."""
     if not isinstance(model, GptOss) or model.backbone.config.model_type != "gpt_oss":
-        raise ValueError(
-            "attention and decoder checkpoint options require a GPT-OSS model"
-        )
-    if attention not in ("eager", "flex", "fa4"):
-        raise ValueError("GPT-OSS attention must be eager, flex or fa4")
-    if model.cp_attention_backend is not None and attention != "fa4":
-        raise ValueError("GPT-OSS context parallelism requires FA4")
-    if (
-        attention != "eager"
-        and model.backbone.embed_tokens.weight.device.type != "cuda"
-    ):
-        raise ValueError(
-            f"GPT-OSS {attention} attention requires CUDA for attention sinks"
-        )
+        raise ValueError("expected a GPT-OSS model")
     from .experts import configure_experts
 
     if expert_grad_rounding not in {"nearest", "stochastic"}:
@@ -388,13 +370,6 @@ def configure_gpt_oss_training(
             model.rounding_rng = rng
     for layer in model.backbone.layers:
         layer.mlp.experts.grad_rng = rng
-    if model.cp_attention_backend is None:
-        implementation = "flex_attention" if attention == "flex" else attention
-        if attention == "fa4":
-            from loom.kernels.attention.fa4 import register_fa4
-
-            implementation = register_fa4()
-        model.backbone.set_attn_implementation(implementation)
     if fuse_dense or getattr(model, "loom_fuse_dense", False):
         from .dense import configure_dense
 
