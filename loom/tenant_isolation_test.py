@@ -40,9 +40,12 @@ def _scores(t: Trainer, rank: int, cp: int) -> None:
     # A's last output used to score B's first token despite the SFT mask.
     a, b = t.forward(_mixed()), t.forward(_mixed(80))
     w = 4 // cp
-    torch.testing.assert_close(a[0, :w], b[0, :w], atol=0, rtol=0)
     if cp == 1 or rank == 0:
-        assert a[0, w - 1].item() == 0
+        assert a[0, w - 1].item() == b[0, w - 1].item() == 0
+    # B changes the row counts of the CPU expert GEMMs. AVX2 rounds some
+    # valid FP32 scores one ULP differently across those shapes.
+    torch.testing.assert_close(a[0, :w], b[0, :w], atol=1e-6, rtol=0)
+    torch.testing.assert_close(t.forward(_mixed()), a, atol=0, rtol=0)
 
     # A prompt mask should preserve scores. Exercise the inverse permutation
     # and CP-inserted padding by comparing with independently scored rows.
