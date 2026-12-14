@@ -480,6 +480,33 @@ def _check_bf16(dev: torch.device) -> None:
         prepared.close()
 
 
+def _check_transposed_replicas(dev: torch.device) -> None:
+    from .replicas import ReplicaPool, replicate_experts
+    from .torch_mlp import ReloadableWeight
+
+    group = dist.group.WORLD
+    assert group is not None
+    rank = group.rank()
+    generator = torch.Generator().manual_seed(613)
+    stored = torch.randn(2, 2, 48, 96, generator=generator).to(dev, torch.bfloat16)
+    # Each rank borrows the other's second expert.
+    ids = torch.tensor([[-1, 3], [-1, 1]], device=dev)
+    expected = torch.cat((stored[rank], stored[1 - rank])).mT.clone()
+    expected[2] = 0
+    bank = stored[rank].mT
+    pool = ReplicaPool(group)
+    try:
+        gate, *_ = replicate_experts(
+            ids, group, bank, bank, None, None, None, pool=pool
+        )
+        assert isinstance(gate, ReloadableWeight)
+        staged = gate.dequantize()
+        assert staged.mT.is_contiguous()
+        assert torch.equal(staged, expected)
+    finally:
+        pool.close()
+
+
 def _bf16_worker(rank: int, store: str) -> None:
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -487,6 +514,7 @@ def _bf16_worker(rank: int, store: str) -> None:
         "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
     )
     try:
+        _check_transposed_replicas(dev)
         _check_bf16(dev)
     finally:
         dist.destroy_process_group()
