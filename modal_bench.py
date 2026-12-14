@@ -62,8 +62,7 @@ train_image = examples_image.add_local_python_source(
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)
 
-# Tests, benchmarks and training runs share compiled kernels for each GPU
-# architecture. Function.with_options replaces volumes, so pass these again.
+# Function.with_options replaces volumes, so callers pass these again.
 kernels = modal.Volume.from_name("loom-test-kernels", version=2, create_if_missing=True)
 kernel_volumes: dict[str | PurePosixPath, modal.Volume | modal.CloudBucketMount] = {
     "/cache": kernels
@@ -74,7 +73,7 @@ def _kernel_cache_env(directory: Path) -> dict[str, str]:
     driver_cache = directory / "cuda"
     driver_cache.mkdir(parents=True, exist_ok=True)
     # QuACK's own source hash doesn't cover Loom's custom epilogue classes.
-    # Hash only the files every image ships, so they all share one directory.
+    # Images differ in test files, so hash only what they all ship.
     root = Path(__file__).parent
     digest = hashlib.sha256()
     for path in sorted((root / "loom/kernels").rglob("*.py")):
@@ -109,11 +108,7 @@ def _copy_tuning(source: Path, destination: Path) -> None:
 
 @contextmanager
 def kernel_cache() -> Generator[dict[str, str]]:
-    """Yield the environment that lets a child process reuse compiled kernels.
-
-    Kernels compiled by the child are published when the block exits. Steady
-    state timings do not change. Only compilation in the first steps does.
-    """
+    """Reuse compiled kernels in a child process and publish its new ones."""
     # Compiled objects contain both host code and GPU code.
     capability = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
@@ -233,7 +228,6 @@ def benchmark(
             if manifest is not None:
                 path.with_suffix(".json").write_bytes(manifest)
             args = (*args, "--token-file", str(path))
-        # Every host of a cluster compiles and publishes for the same architecture.
         with kernel_cache() as cache:
             subprocess.run(
                 [
