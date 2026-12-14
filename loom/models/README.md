@@ -53,7 +53,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 215.9 | 45.26% | 20,302 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 107.8 | 35.93% | 30,950 |
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 164.6 | 25.96% | 24,917 |
-| [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 32K / 8K | 181.2 | 35.02% | 7,318 |
+| [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 181.0 | 39.21% | 6,758 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 211.4 | 16.91% | 25,404 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 196.5 | 27.94% | 7,694 |
@@ -66,6 +66,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 65.9 | 31.59% | 5,445 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.89% | 5,224 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.3 | 17.81% | 1,901 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 115.7 | 29.19% | 1,428 |
