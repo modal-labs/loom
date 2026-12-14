@@ -79,9 +79,9 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterEr
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
     grouped = deepcopy(base)
-    configure_gpt_oss_training(grouped, attention="eager", experts=backend)
+    configure_gpt_oss_training(grouped, experts=backend)
     configure_gpt_oss_training(
-        base, attention="eager", activation_checkpointing=ActivationCheckpointing.LAYER
+        base, activation_checkpointing=ActivationCheckpointing.LAYER
     )
     assert all(
         bank.save_preactivation == DType.MXFP8 for bank in grouped.expert_banks()

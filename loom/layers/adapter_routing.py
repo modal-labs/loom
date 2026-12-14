@@ -8,6 +8,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 
@@ -88,18 +89,71 @@ class AdapterRouting:
             yield slot, slice(lo, hi), rows, prefix.index_select(0, ends.long())
 
 
-_routing: ContextVar[AdapterRouting | None] = ContextVar(
-    "loom_adapter_routing", default=None
-)
+@dataclass(frozen=True, slots=True)
+class ExpertBatch:
+    """EP input geometry, determined before any model-dependent routing."""
+
+    group: dist.ProcessGroup
+    max_tokens: int
+    adapters: tuple[int, ...]
+    slot_map: Tensor | None = None
+
+    @classmethod
+    def prepare(
+        cls,
+        group: dist.ProcessGroup,
+        rows: Tensor,
+        tokens: int,
+        *,
+        num_adapters: int = 1,
+        same_pack: bool = False,
+    ) -> ExpertBatch:
+        # CP shards of the same pack have equal physical lengths. For EP
+        # spanning packs, negotiate the maximum once, before the first layer.
+        if same_pack and num_adapters <= 1:
+            return cls(group, tokens, (0,))
+        routing = current_adapter_routing()
+        slots = {slot for slot, _, _ in routing.spans} if routing is not None else {0}
+        mask = (
+            [int(slot in slots) for slot in range(num_adapters)]
+            if num_adapters > 1
+            else []
+        )
+        sizes = rows.new_tensor([tokens, *mask], dtype=torch.int32)
+        dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
+        maximum, *mask = sizes.tolist()
+        active = tuple(i for i, used in enumerate(mask) if used) or (0,)
+        # Reuse the device mask. No per-layer host copy of the active IDs.
+        slot_map = sizes[1:].cumsum(0) - 1 if len(active) > 1 else None
+        return cls(group, maximum, active, slot_map)
+
+
+type _Layout = tuple[AdapterRouting | None, ExpertBatch | None]
+
+_routing: ContextVar[_Layout] = ContextVar("loom_adapter_routing", default=(None, None))
 
 
 def current_adapter_routing() -> AdapterRouting | None:
-    return _routing.get()
+    return _routing.get()[0]
+
+
+def expert_batch(group: dist.ProcessGroup) -> ExpertBatch | None:
+    batch = _routing.get()[1]
+    return batch if batch is not None and batch.group is group else None
+
+
+@contextmanager
+def use_expert_batch(batch: ExpertBatch) -> Generator[None]:
+    token = _routing.set((current_adapter_routing(), batch))
+    try:
+        yield
+    finally:
+        _routing.reset(token)
 
 
 @contextmanager
 def use_adapter_routing(routing: AdapterRouting | None) -> Generator[None]:
-    token = _routing.set(routing)
+    token = _routing.set((routing, _routing.get()[1]))
     try:
         yield
     finally:
@@ -143,7 +197,7 @@ _recompute_tokens: ContextVar[tuple[Token, ...]] = ContextVar(
 class _ReplayRouting(AbstractContextManager[None]):
     """A retained autograd graph can enter its recomputation context repeatedly."""
 
-    routing: AdapterRouting | None
+    routing: _Layout
 
     def __enter__(self) -> None:
         _recompute_tokens.set((*_recompute_tokens.get(), _routing.set(self.routing)))
@@ -158,4 +212,4 @@ def checkpoint_adapter_context() -> tuple[
     AbstractContextManager, AbstractContextManager
 ]:
     """Capture the current forward's slots for non-reentrant decoder recomputation."""
-    return nullcontext(), _ReplayRouting(current_adapter_routing())
+    return nullcontext(), _ReplayRouting(_routing.get())

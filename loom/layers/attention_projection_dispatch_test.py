@@ -21,13 +21,13 @@ from loom.parallelism import ContextShard
 def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
     torch.manual_seed(381)
     model = build_test_gpt_oss(
+        eager=False,
         device="cuda",
         dtype=torch.bfloat16,
         lora_rank=8,
         num_adapters=2,
     )
-    configure_gpt_oss_training(model, attention="eager", fuse_dense=True)
-    model.configure_context_parallel()
+    configure_gpt_oss_training(model, fuse_dense=True)
     attention = model.backbone.layers[0].self_attn
     with torch.no_grad():
         for key, value in attention.named_parameters():

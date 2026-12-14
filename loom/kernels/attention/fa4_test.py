@@ -45,12 +45,13 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(71)
-    model = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16)
+    model = build_test_gpt_oss(eager=False, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         for layer in model.backbone.layers:
             layer.self_attn.sinks.copy_(torch.linspace(-2, 3, 4, device="cuda"))
     reference = deepcopy(model)
-    configure_gpt_oss_training(model, attention="fa4", activation_checkpointing=None)
+    reference.backbone.set_attn_implementation("eager")
+    configure_gpt_oss_training(model, activation_checkpointing=None)
     assert model.backbone.config._attn_implementation == "loom_fa4"
     ids = torch.randint(model.vocab_size, (1, 181), device="cuda")
     expected, output = reference(ids), model(ids)
@@ -78,6 +79,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
     model = build_test_gpt_oss(
+        eager=False,
         device="cuda",
         dtype=torch.bfloat16,
         lora_adapters=[LoRAConfig(2, train_unembed=False)],
@@ -87,7 +89,7 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
             if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
                 p.normal_(std=0.01)
     configure_gpt_oss_training(
-        model, attention="fa4", activation_checkpointing=ActivationCheckpointing.LAYER
+        model, activation_checkpointing=ActivationCheckpointing.LAYER
     )
     setattr(model.lm_head, "loom_head_backend", "fused")
     separate = deepcopy(model)

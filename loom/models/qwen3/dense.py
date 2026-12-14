@@ -10,15 +10,15 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor, nn
 from transformers.models.qwen3.modeling_qwen3 import (
-    ALL_ATTENTION_FUNCTIONS,
     Qwen3Attention,
     Qwen3MLP,
     Qwen3RMSNorm,
-    eager_attention_forward,
 )
 
 from loom.layers.linear import project_lora_qkv
 from loom.numerics import DType
+
+from ..transformers import transformers_attention
 
 if TYPE_CHECKING:
     from .model import Backbone
@@ -57,10 +57,7 @@ def _attention(
         self.k_norm.variance_epsilon,
         rotary=position_embeddings,
     )
-    attend = ALL_ATTENTION_FUNCTIONS.get_interface(
-        self.config._attn_implementation, eager_attention_forward
-    )
-    out, weights = attend(
+    out, weights = transformers_attention(
         self,
         q.transpose(1, 2),
         k.transpose(1, 2),

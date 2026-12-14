@@ -144,8 +144,6 @@ def test_microbatch_token_limit_without_global_budget(
             "loom.bench",
             "--model",
             "gpt-oss-20b",
-            "--attention",
-            "fa4",
             "--token-file",
             "rows.npz",
             flag,

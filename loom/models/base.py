@@ -11,8 +11,12 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from torch import Tensor, nn
 
-from ..kernels.attention import AttentionBackend
-from ..layers.adapter_routing import AdapterRouting, use_adapter_routing
+from ..layers.adapter_routing import (
+    AdapterRouting,
+    ExpertBatch,
+    use_adapter_routing,
+    use_expert_batch,
+)
 from ..layers.head import chunked_target_logprobs, finalize_logits
 from ..numerics import DType
 
@@ -21,7 +25,7 @@ if TYPE_CHECKING:
     from loom.flops import FlopBatch, FlopCount
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
-    from loom.parallelism import ContextShard
+    from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
 
 
@@ -33,7 +37,6 @@ class ModelPreset:
     revision: str
     tokenizer_subfolder: ClassVar[str] = ""
     custom_tokenizer: ClassVar[bool] = False
-    packed_attention: ClassVar[AttentionBackend] = AttentionBackend.FA4
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
     supports_fused_dense: ClassVar[bool] = False
@@ -52,6 +55,7 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
+    expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
     base_model_name_or_path: str
     base_model_revision: str
@@ -135,7 +139,21 @@ class Model(nn.Module, ABC):
             context = use_adapter_routing(routing)
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
-        with context:
+        with context, ExitStack() as stack:
+            if self.expert_parallel is not None:
+                group = self.expert_parallel.group
+                same_pack = (
+                    context_parallel is not None
+                    and context_parallel.group.size() % group.size() == 0
+                )
+                batch = ExpertBatch.prepare(
+                    group,
+                    input_ids,
+                    input_ids.numel(),
+                    num_adapters=self.num_adapters,
+                    same_pack=same_pack,
+                )
+                stack.enter_context(use_expert_batch(batch))
             hidden = self.forward_hidden(
                 input_ids, packed=packed, context_parallel=context_parallel
             )

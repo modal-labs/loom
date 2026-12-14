@@ -19,34 +19,6 @@ if TYPE_CHECKING:
     from ...engine import PackedDocuments
 
 
-def fa4_attention_forward(
-    module: torch.nn.Module,
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    attention_mask: Tensor | None,
-    *,
-    scaling: float,
-    s_aux: Tensor | None = None,
-    sliding_window: int | None = None,
-    dropout: float = 0.0,
-    loom_packed_documents: PackedDocuments | None = None,
-    **kwargs: object,
-) -> tuple[Tensor, None]:
-    if attention_mask is not None or dropout:
-        raise ValueError(
-            "Loom FA4 requires independent causal rows with zero attention dropout"
-        )
-    if not module.is_causal or query.size(-2) != key.size(-2):
-        raise ValueError(
-            "Loom FA4 expects equally long, causal training queries and keys"
-        )
-    q, k, v = (t.transpose(1, 2) for t in (query, key, value))
-    return fa4_attention(
-        q, k, v, scaling, sliding_window, s_aux, loom_packed_documents
-    ), None
-
-
 # Packed backward saves these offsets even if scoring populated the cache.
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
@@ -243,19 +215,3 @@ def fa4_attention(
         **options,
     )
     return out.unsqueeze(0)
-
-
-def register_fa4() -> str:
-    try:
-        from flash_attn.cute import flash_attn_func  # noqa: F401
-    except ImportError as error:
-        raise ImportError(
-            "Install flash-attn-4 for the CUDA version used by PyTorch to select --attention fa4"
-        ) from error
-    from transformers import AttentionInterface
-    from transformers.masking_utils import AttentionMaskInterface, flash_attention_mask
-
-    name = "loom_fa4"
-    AttentionInterface.register(name, fa4_attention_forward)
-    AttentionMaskInterface.register(name, flash_attention_mask)
-    return name

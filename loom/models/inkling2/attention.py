@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 from loom.kernels.attention.cp_exchange import left_halo
 from loom.kernels.attention.gated import gated_attention
-from loom.kernels.attention.relative import relative_attention
+from loom.kernels.attention.relative.relative import relative_attention
 from loom.kernels.attention.short_conv import short_conv
 
 if TYPE_CHECKING:

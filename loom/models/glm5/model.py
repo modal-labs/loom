@@ -10,7 +10,6 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.attention import AttentionBackend
 from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA, kda_flops
@@ -145,7 +144,6 @@ class Decoder(nn.Module):
 
 class Glm5(RoutedModel):
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
     lora_attention_targets = (
         "self_attn.q_a_proj",
         "self_attn.q_b_proj",
@@ -188,16 +186,7 @@ class Glm5(RoutedModel):
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
 
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = AttentionBackend.SPARSE_MLA
-    ) -> None:
-        if backend != AttentionBackend.SPARSE_MLA:
-            raise ValueError("GLM-5.3 uses sparse MLA")
-        self.cp_attention_backend = backend
-
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.attention not in (AttentionBackend.AUTO, AttentionBackend.SPARSE_MLA):
-            raise ValueError("GLM-5.3 uses sparse MLA")
         if config.expert_compute != DType.BF16:
             raise ValueError("GLM-5.3 uses BF16 experts")
         if config.experts not in ("auto", "torch", "cute"):

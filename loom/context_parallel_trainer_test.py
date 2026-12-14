@@ -135,11 +135,10 @@ def _compare_updates(rank: int, directory: Path) -> None:
         _check_recurrent_exchange(cp_group, torch.device("cpu"))
 
         def new_model() -> GptOss:
-            model = build_test_gpt_oss(
+            return build_test_gpt_oss(
+                eager=False,
                 lora_adapters=[*_ADAPTERS, LoRAConfig(rank=4)],
             )
-            model.configure_context_parallel()
-            return model
 
         def training_state(model: torch.nn.Module) -> TrainingState:
             optimizer = torch.optim.AdamW(
@@ -402,11 +401,11 @@ def _cuda_update_parity(rank: int, init: str) -> None:
     try:
         torch.manual_seed(7295)
         serial = build_test_gpt_oss(
+            eager=False,
             dtype=torch.bfloat16,
             device=device,
             lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],
         )
-        serial.configure_context_parallel()
         # Keep the BF16 parity comparison continuous. Tiny FA4 roundoff near
         # a top-k tie can otherwise change which experts receive gradients.
         for layer in serial.decoder_layers():

@@ -9,7 +9,7 @@ import torch
 
 from loom.adapters import AdapterSlot
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.engine import PackedDocuments
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
@@ -124,6 +124,7 @@ def test_qwen3_presets(name: str, parameters: int, tied: bool) -> None:
     assert model.flop_count(batch).total == 3 * (dense + attention)
 
 
+@reference_attention()
 def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -170,28 +171,26 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
         name: p.grad for name, p in model.named_parameters() if p.requires_grad
     }
     model.zero_grad(set_to_none=True)
-    model.configure_context_parallel()
     model.configure_training(
         TrainingConfig(activation_checkpointing=ActivationCheckpointing.LAYER)
     )
     assert model.backbone.is_gradient_checkpointing
-    with reference_attention():
-        actual = model(
-            ids,
-            adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1, 1]]),
-            packed=PackedDocuments.from_lengths((3, 4), "cpu"),
-        )
-        actual.square().sum().backward()
+    actual = model(
+        ids,
+        adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1, 1]]),
+        packed=PackedDocuments.from_lengths((3, 4), "cpu"),
+    )
+    actual.square().sum().backward()
     torch.testing.assert_close(actual, expected)
     for name, grad in gradients.items():
         torch.testing.assert_close(model.get_parameter(name).grad, grad)
 
 
 @pytest.mark.gpu(sm_min=90)
+@_deterministic_training()
 def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
     from transformers import Qwen3Config
 
-    from loom.kernels.attention import AttentionBackend
     from loom.models.transformers import random_hf_model
 
     torch.manual_seed(43)
@@ -229,7 +228,6 @@ def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
     def evaluate(fused: bool) -> tuple[torch.Tensor, ...]:
         model.configure_training(
             TrainingConfig(
-                attention=AttentionBackend.EAGER,
                 fuse_dense=fused,
                 activation_checkpointing=None,
             )

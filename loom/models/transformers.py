@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor, nn
 
-from ..kernels.attention import AttentionBackend
 from .base import Model
 
 if TYPE_CHECKING:
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard
 
 
-def _cp_attention(
+def transformers_attention(
     module: nn.Module,
     query: Tensor,
     key: Tensor,
@@ -39,7 +38,7 @@ def _cp_attention(
     from ..kernels.attention.cp_attention import context_parallel_attention
 
     if attention_mask is not None or dropout or not module.is_causal:
-        raise ValueError("Loom CP attention requires causal training with zero dropout")
+        raise ValueError("Loom attention requires causal training with zero dropout")
     out = context_parallel_attention(
         query.transpose(1, 2),
         key.transpose(1, 2),
@@ -55,16 +54,6 @@ def _cp_attention(
     return out, None
 
 
-def register_cp_attention() -> str:
-    from transformers import AttentionInterface
-
-    # The kernel handles padding, document boundaries and causal windows.
-    # No Transformers mask function is needed for this backend.
-    name = "loom_cp"
-    AttentionInterface.register(name, _cp_attention)
-    return name
-
-
 def random_hf_model(
     config: PretrainedConfig, device: torch.device | str, dtype: torch.dtype
 ) -> PreTrainedModel:
@@ -72,9 +61,7 @@ def random_hf_model(
 
     # Initialize weights directly on the target device in the requested dtype.
     with torch.device(device):
-        return AutoModelForCausalLM.from_config(
-            config, dtype=dtype, attn_implementation="eager"
-        )
+        return AutoModelForCausalLM.from_config(config, dtype=dtype)
 
 
 class TransformersDecoder(Model):
@@ -82,14 +69,19 @@ class TransformersDecoder(Model):
 
     lm_head: nn.Linear | LoRALinear
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
 
     def __init__(self, hf_model: nn.Module) -> None:
+        from transformers import AttentionInterface
+
         super().__init__()
         self.transformers_version = version("transformers")
         # Register both children under their original checkpoint names.
         self.model = getattr(hf_model, "model")
         self.lm_head = getattr(hf_model, "lm_head")
+        # FA4 handles causal windows and document boundaries. Leave HF's
+        # mask registry empty for this implementation.
+        AttentionInterface.register("loom_fa4", transformers_attention)
+        self.backbone.set_attn_implementation("loom_fa4")
         config = self.model.config
         self.pad_token_id = config.pad_token_id or 0
         self.vocab_size = config.vocab_size
@@ -102,14 +94,6 @@ class TransformersDecoder(Model):
     def decoder_layers(self) -> Sequence[nn.Module]:
         return getattr(self.backbone, "layers")
 
-    def configure_context_parallel(
-        self, backend: AttentionBackend = AttentionBackend.FA4
-    ) -> None:
-        if backend != AttentionBackend.FA4:
-            raise ValueError("Loom context parallelism requires FA4")
-        self.backbone.set_attn_implementation(register_cp_attention())
-        self.cp_attention_backend = AttentionBackend.FA4
-
     def forward_hidden(
         self,
         input_ids: Tensor,
@@ -119,23 +103,11 @@ class TransformersDecoder(Model):
     ) -> Tensor:
         kwargs: dict[str, Any] = {}
         if context_parallel is not None:
-            if self.cp_attention_backend is None:
-                raise ValueError(
-                    "configure_context_parallel() before passing a context shard"
-                )
             kwargs["loom_context_parallel"] = context_parallel
             kwargs["position_ids"] = context_parallel.position_ids
         elif packed is not None:
             kwargs["position_ids"] = packed.position_ids
             kwargs["loom_packed_documents"] = packed
-            if self.cp_attention_backend is None:
-                if self.backbone.config._attn_implementation != "loom_fa4":
-                    raise ValueError("packed documents require varlen FA4 attention")
-                # FA4 derives the document and window masks from the varlen offsets.
-                kwargs["attention_mask"] = {
-                    "full_attention": None,
-                    "sliding_attention": None,
-                }
         return self.backbone(
             input_ids=input_ids, use_cache=False, **kwargs
         ).last_hidden_state
@@ -146,11 +118,12 @@ class TransformersDecoder(Model):
                 self.backbone.gradient_checkpointing_disable()
             return
         # Non-reentrant checkpointing supports frozen inputs and trainable adapters.
-        kwargs: dict[str, object] = {"use_reentrant": False}
-        if self.num_adapters > 1:
-            from loom.layers.adapter_routing import checkpoint_adapter_context
+        from loom.layers.adapter_routing import checkpoint_adapter_context
 
-            kwargs["context_fn"] = checkpoint_adapter_context
+        kwargs: dict[str, object] = {
+            "use_reentrant": False,
+            "context_fn": checkpoint_adapter_context,
+        }
         self.backbone.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs=kwargs
         )

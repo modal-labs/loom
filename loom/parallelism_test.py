@@ -75,7 +75,6 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", [*sharded, "--cp", "2"])
     cp_args = bench.parse_args()
     assert cp_args.parallelism == Parallelism(num_gpus=2, cp=2, fsdp=2)
-    assert cp_args.attention == "fa4"
     assert cp_args.parallelism.dp == 1
     assert cp_args.head_chunk_size == 4096
     monkeypatch.setattr(

@@ -144,6 +144,9 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     ids = torch.tensor([[1, 2, 3, 4]])
     reference = _load_policy(args, device, reference=True)
+    assert isinstance(reference, Qwen3)
+    model.backbone.set_attn_implementation("eager")
+    reference.backbone.set_attn_implementation("eager")
     torch.testing.assert_close(model(ids), reference(ids), rtol=0, atol=0)
     args.hf_lora_targets = targets[:-1]
     with pytest.raises(ValueError, match="gate, up and down"):

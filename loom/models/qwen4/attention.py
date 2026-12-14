@@ -12,7 +12,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAInde
 
 from loom.hardware import training_gpu_family
 from loom.kernels.attention.cp_gather import GatherKV, query_regions
-from loom.kernels.attention.qsa_select import prepare_index, select_groups
+from loom.kernels.attention.qsa.qsa_select import prepare_index, select_groups
 
 from ..qwen3_5.attention import Attention as GatedAttention
 from ..qwen3_5.attention import rotary_tables
@@ -40,7 +40,7 @@ def _use_sparse(q: Tensor, k: Tensor, longest: int) -> bool:
         or training_gpu_family(q.device) != "blackwell"
     ):
         return False
-    from loom.kernels.attention.qsa_sparse import sparse_offsets_fit
+    from loom.kernels.attention.qsa.qsa_sparse import sparse_offsets_fit
 
     return sparse_offsets_fit(longest, q.size(-2))
 
@@ -135,7 +135,7 @@ class Attention(GatedAttention):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
-        from loom.kernels.attention.qsa_fa4 import attention
+        from loom.kernels.attention.qsa.qsa_fa4 import attention
 
         if cp is not None:
             packed = cp.packed
@@ -224,7 +224,7 @@ class Attention(GatedAttention):
                     and len(sizes) == 1
                     and kr.size(0) >= _SPARSE_MIN_KEYS
                 ):
-                    from loom.kernels.attention.qsa_sparse import sparse_attention
+                    from loom.kernels.attention.qsa.qsa_sparse import sparse_attention
 
                     outputs.append(sparse_attention(qr, kr, vr, groups))
                 else:

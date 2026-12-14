@@ -13,7 +13,7 @@ from torch import Tensor
 
 from loom.hardware import training_gpu_family
 
-from .fa4 import _offsets
+from ..fa4 import _offsets
 
 
 @cute.jit

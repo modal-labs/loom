@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from loom.kernels.attention.relative_test import reference_attention
+from loom.kernels.attention.relative.relative_test import reference_attention
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig

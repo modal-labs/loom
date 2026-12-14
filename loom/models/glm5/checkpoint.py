@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from loom.kernels.attention import AttentionBackend
 from loom.layers.moe_config import MoEActivation
 
 from ..base import ModelPreset
@@ -56,7 +55,6 @@ class Glm5Config:
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
     has_experts = True
-    packed_attention = AttentionBackend.SPARSE_MLA
     flash: bool = False
 
     def config(self) -> Glm5Config:

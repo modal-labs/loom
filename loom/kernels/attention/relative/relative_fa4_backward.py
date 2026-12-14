@@ -20,7 +20,7 @@ from flash_attn.cute.interface import _flash_attn_bwd
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
-from .fa4 import _offsets
+from ..fa4 import _offsets
 
 
 def _groups(tokens: int, count: int) -> int:

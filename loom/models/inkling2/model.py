@@ -14,7 +14,6 @@ from torch import Tensor, nn
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.kernels.attention import AttentionBackend
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.context import contiguous_context
 from loom.layers.linear import attach_configured_lora, linear_flops
@@ -39,7 +38,6 @@ if TYPE_CHECKING:
 
 class Inkling2(Model):
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
     expert_parallel: ExpertParallel | None = None
@@ -80,18 +78,9 @@ class Inkling2(Model):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
 
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = AttentionBackend.RELATIVE
-    ) -> None:
-        if backend != AttentionBackend.RELATIVE:
-            raise ValueError("Inkling 2 requires relative attention")
-        self.cp_attention_backend = backend
-
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
             raise ValueError("Inkling 2 requires unsharded local expert banks")
-        if config.attention not in {AttentionBackend.AUTO, AttentionBackend.RELATIVE}:
-            raise ValueError("Inkling 2 requires relative attention")
         if (
             config.experts not in ("auto", "eager")
             or config.fuse_dense
