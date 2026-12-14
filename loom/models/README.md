@@ -244,7 +244,7 @@ For Flash, use `--model glm-5.3-flash` with its own token file and omit
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
-## Nemotron 3
+## Nemotron 3 ([#23](https://github.com/modal-labs/loom/pull/23))
 
 The [benchmark report](nemotron3/README.md) includes the packed 64K and
 single-document 256K runs, peak memory, training revenue estimates and

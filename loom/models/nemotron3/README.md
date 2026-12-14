@@ -42,10 +42,20 @@ LOOM_GPU=B300:2 LOOM_HF_VOLUME=loom-pretrained-hf uv run modal run -m modal_benc
 
 ## One 262,144-token document
 
-Nano 4B trained on one contiguous window covering the full 262,144-token context. The input comprised the first 262,144 tokens of *War and Peace* after the Gutenberg header. The native Nano 4B tokenizer at revision `dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f` encoded the text with special tokens disabled. Every update used one microbatch, zero padding and 262,143 next-token targets. [Source text](https://www.gutenberg.org/ebooks/2600)
+Each run trained on the first 262,144 tokens of *War and Peace* after the Gutenberg header. The native checkpoint tokenizers produced identical token IDs with special tokens disabled. Each update used one full-length microbatch, zero padding and 262,143 next-token targets. The BF16 weights, rank-32 LoRA targets, output-head chunk size and optimizer settings match the packed runs. [Source text](https://www.gutenberg.org/ebooks/2600)
 
 | Model | B300s | CP / EP / FSDP | Checkpointing | Tokens/microbatch | Peak GiB/GPU | Step MFU | Input tokens/s/GPU | $/M training tokens | Gross $/GPU-hr | Rank 0 trace |
 |---|---:|:---:|---|---:|---:|---:|---:|---:|---:|---|
 | Nano 4B | 4 | 4 / 1 / 4 | `layer` | 262,144 | 41.9 | 31.11% | 14,933 | $1.34 (proxy) | $72.04 (proxy) | [Perfetto](https://frontier.tail5292b.ts.net/traces/tr-A_mPNTebCeWR) |
+| Nano 30B-A3B | 4 | 4 / 4 / 4 | `layer` | 262,144 | 47.3 | 28.88% | 12,490 | $0.80 (proxy) | $35.97 (proxy) | [Perfetto](https://frontier.tail5292b.ts.net/traces/tr-buo2rfj2nIIq) |
+| Super 120B-A12B | 4 | 4 / 4 / 4 | `layer` | 262,144 | 152.5 | 23.73% | 5,211 | $2.32 | $43.52 | [Perfetto](https://frontier.tail5292b.ts.net/traces/tr-JmPKxtBqHrxz) |
 
-The BF16 checkpoint, rank-32 LoRA targets, output-head chunk size and optimizer settings match the packed runs. Loss fell from 6.9310 to 6.2893 over the two timed updates after warmup. FlashAttention backward accounted for 32.0% of rank-zero kernel time and FlashAttention forward for 19.4%. The revenue estimate uses Tinker's 256K Qwen3.5-4B rate. [Tinker pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
+The 256K prices use Tinker's discounted Nemotron 3 Super training rate and two proxies at the same context length. Nano 4B uses Qwen3.5-4B, and Nano 30B uses the discounted Nemotron 3.5 Lightning 30B-A3B rate. [Tinker pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
+
+| Model | Loss on timed updates 1 → 2 | FlashAttention forward, % of kernel time | FlashAttention backward, % of kernel time |
+|---|---:|---:|---:|
+| Nano 4B | 6.9310 → 6.2893 | 19.4% | 32.0% |
+| Nano 30B-A3B | 2.3076 → 2.2778 | 20.3% | 34.2% |
+| Super 120B-A12B | 1.9923 → 1.7973 | 11.3% | 18.8% |
+
+FlashAttention accounted for over half of rank-zero kernel time on both Nano models at full context. On Super, the two largest grouped expert GEMMs took another 11.6%.
