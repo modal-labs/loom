@@ -43,8 +43,9 @@ def _batches(step: int, replica: int) -> list[Microbatch]:
 
 def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
     torch.manual_seed(seed)
-    model = build_test_gpt_oss(lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}])
-    model.configure_context_parallel()
+    model = build_test_gpt_oss(
+        eager=False, lora_adapters=[{"rank": 2}, {"rank": 3}, {"rank": 2}]
+    )
     with torch.no_grad():
         # HF initializes these to zero. Exercise GPT-OSS's expert-specific
         # biases, including gate/up channels that hit the activation clamp.

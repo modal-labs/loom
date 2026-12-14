@@ -11,7 +11,6 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.attention import AttentionBackend
 from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
@@ -141,7 +140,6 @@ class TextDecoder(Decoder):
 class Qwen3_5(Model):
     lm_head: nn.Linear | LoRALinear
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
     lora_attention_targets: tuple[str, ...] = (
         "q_proj",
         "k_proj",
@@ -189,16 +187,7 @@ class Qwen3_5(Model):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
 
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = AttentionBackend.FA4
-    ) -> None:
-        if backend != AttentionBackend.FA4:
-            raise ValueError("Qwen hybrid attention requires FA4")
-        self.cp_attention_backend = backend
-
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.attention not in (AttentionBackend.FA4, AttentionBackend.AUTO):
-            raise ValueError("Qwen hybrid attention requires FA4")
         self.backbone.checkpointing = (
             config.activation_checkpointing is ActivationCheckpointing.LAYER
         )

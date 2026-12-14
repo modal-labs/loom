@@ -4,14 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from loom.kernels.attention import AttentionBackend
-
 from ..base import ModelPreset
 
 
 class DeepseekV41Preset(ModelPreset):
     has_experts = True
-    packed_attention = AttentionBackend.SPARSE_MLA
 
 
 PRESETS = {

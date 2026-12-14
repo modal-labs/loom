@@ -68,9 +68,7 @@ def load_packed_snapshot(
     config = AutoConfig.from_pretrained(directory, local_files_only=True)
     config.use_cache = False
     with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(
-            config, dtype=torch.bfloat16, attn_implementation="eager"
-        )
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     for layer in model.model.layers:
         layer.mlp.experts = PackedExperts(
             config, device="meta", expert_range=expert_range
@@ -153,6 +151,5 @@ def load_pretrained(
         quantization_config=Mxfp4Config(dequantize=True),
         dtype=dtype,
         device_map={"": str(device)},
-        attn_implementation="eager",
         use_cache=False,
     )

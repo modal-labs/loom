@@ -10,8 +10,8 @@ from flash_attn.cute import flash_attn_varlen_func
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
-from ..triton_utils import next_power_of_2
-from .fa4 import _offsets
+from ...triton_utils import next_power_of_2
+from ..fa4 import _offsets
 
 
 @triton.jit

@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from loom.kernels.attention.relative_test import reference_attention
+from loom.kernels.attention.relative.relative_test import reference_attention
 
 from .attention import Attention
 from .checkpoint import Inkling2Config

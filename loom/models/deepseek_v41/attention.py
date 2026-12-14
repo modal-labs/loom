@@ -12,9 +12,9 @@ from torch.nn import functional as F
 
 from loom.kernels.attention.cp_exchange import WindowKV
 from loom.kernels.attention.cp_gather import GatherKV
-from loom.kernels.attention.latent_rope import latent_rope
-from loom.kernels.attention.mla_indexer import select_indices
-from loom.kernels.attention.sparse_mla import sparse_mla
+from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
+from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
+from loom.kernels.attention.sparse_mla.sparse_mla import sparse_mla
 from loom.numerics import DType
 
 from .checkpoint import DeepseekV41Config

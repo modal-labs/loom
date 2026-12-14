@@ -118,7 +118,6 @@ def _load(
             use_safetensors=True,
             dtype=torch.bfloat16,
             device_map={"": str(device)},
-            attn_implementation="eager",
             output_loading_info=True,
         )
         if not isinstance(loaded, tuple):

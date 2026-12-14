@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor
 from transformers.models.gpt_oss.modeling_gpt_oss import (
-    ALL_ATTENTION_FUNCTIONS,
     GptOssAttention,
     GptOssRMSNorm,
     apply_rotary_pos_emb,
-    eager_attention_forward,
 )
 
 from loom.layers.linear import normalized_input, project_attention_qkv
+
+from ..transformers import transformers_attention
 
 if TYPE_CHECKING:
     from transformers import Cache
@@ -54,12 +54,8 @@ def _attention(
     # Rotate contiguous [batch, sequence, heads, head_dim] projection outputs.
     # The HF backend expects views in [batch, heads, sequence, head_dim] order.
     shape = (*hidden_states.shape[:-1], -1, self.head_dim)
-    name = self.config._attn_implementation
-    projections = (self.q_proj, self.k_proj, self.v_proj)
-    projected = (
-        project_attention_qkv(hidden_states, projections)
-        if name == "loom_cp"
-        else (projection(hidden_states) for projection in projections)
+    projected = project_attention_qkv(
+        hidden_states, (self.q_proj, self.k_proj, self.v_proj)
     )
     q, k, v = (tensor.view(shape) for tensor in projected)
     cos, sin = position_embeddings
@@ -75,8 +71,7 @@ def _attention(
         q, k = rotary(q, k, cos, sin)
     else:
         q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
-    attend = ALL_ATTENTION_FUNCTIONS.get_interface(name, eager_attention_forward)
-    out, weights = attend(
+    out, weights = transformers_attention(
         self,
         q.transpose(1, 2),
         k.transpose(1, 2),

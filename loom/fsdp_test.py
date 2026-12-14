@@ -106,8 +106,7 @@ def _check_expert_resume(
     for layout in (replace(mesh, fsdp=1), mesh):
         path = root / f"restore-fsdp-{layout.fsdp}"
         dcp.save({"train": source}, checkpoint_id=path)
-        target = build_test_gpt_oss(lora_rank=4)
-        target.configure_context_parallel()
+        target = build_test_gpt_oss(eager=False, lora_rank=4)
         layout.configure_experts(target)
         restored = TrainingState(
             *training_optimizer(target, torch.device("cpu"), 0.001, parallelism=layout)
@@ -170,9 +169,9 @@ def _compare(rank: int, root: Path) -> None:
     try:
         cp = mesh.create_context_group()
         torch.manual_seed(71)
-        model = build_test_gpt_oss(lora_rank=4)
+        model = build_test_gpt_oss(eager=False, lora_rank=4)
         torch.manual_seed(71)
-        reference = build_test_gpt_oss(lora_rank=4)
+        reference = build_test_gpt_oss(eager=False, lora_rank=4)
         # Make one EP owner empty in the first group while its E-FSDP peer
         # receives tokens, forcing a matching zero-gradient reduction.
         with torch.no_grad():
@@ -184,8 +183,6 @@ def _compare(rank: int, root: Path) -> None:
                 layer.mlp.router.weight.zero_()
                 layer.mlp.router.weight[:2, 0] = 1
                 layer.mlp.router.weight[2:, 0] = -1
-        reference.configure_context_parallel()
-        model.configure_context_parallel()
         mesh.configure_experts(model)
         assert model.expert_parallel is not None
         undeclared = _CustomModel(model.expert_parallel)
