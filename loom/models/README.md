@@ -9,10 +9,8 @@ LoRA adapts attention, the MLP and the output head by default.
 | --- | --- | ---: | --- |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text |
 | [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text |
-| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}` | 262,144 | Text, Images |
-| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}` | 262,144 | Text, Images |
-| [Qwen3.6](qwen3_5/) | `qwen3.6-27b`, `qwen3.6-35b-a3b` | 262,144 | Text, Images |
-| [Qwen3.8](qwen3_5/) | `qwen3.8-27b` | 262,144 | Text, Images |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Images |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Images |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Images |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Images |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Images |
