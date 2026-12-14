@@ -10,8 +10,13 @@ from torch import nn
 
 from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
+from loom.layers.linear import attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
+from loom.models.deepseek_v41.checkpoint import DeepseekV41Preset
+from loom.models.deepseek_v41.model import DeepseekV41
+from loom.models.glm5.checkpoint import Glm5Preset
+from loom.models.glm5.model import Glm5
 from loom.models.gpt_oss import GptOss, build_gpt_oss
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
@@ -31,10 +36,10 @@ from loom.train import (
     prepare_model,
 )
 
-from . import inkling2, qwen
+from . import inkling2, qwen, routed
 from .parallel import parallelism
 
-type Policy = GptOss | Qwen3 | Inkling2 | Qwen3_5
+type Policy = GptOss | Qwen3 | Inkling2 | Qwen3_5 | Glm5 | DeepseekV41
 
 
 def _load(
@@ -51,6 +56,8 @@ def _load(
             return build_inkling2(
                 name, device, torch.bfloat16, "pretrained", parallelism=layout
             )
+        if isinstance(preset, (Glm5Preset, DeepseekV41Preset)):
+            return routed.build(preset, device, layout)
         if isinstance(PRESETS[name], Qwen3Preset):
             if layout.ep != 1:
                 raise ValueError("Dense Qwen3 requires EP1")
@@ -69,6 +76,8 @@ def _load(
         raise ValueError(
             f"Expected a local model checkpoint or one of {', '.join(official)}"
         )
+    if preset := routed.local_preset(Path(checkpoint)):
+        return routed.build(preset, device, layout, Path(checkpoint))
 
     from transformers import AutoConfig, GptOssForCausalLM
 
@@ -138,6 +147,8 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
 
     if isinstance(model, Qwen3_5):
         return qwen.lora_config(args, model)
+    if isinstance(model, (Glm5, DeepseekV41)):
+        return routed.lora_config(args, model)
     if isinstance(model, Inkling2):
         targets: set[str] = set(args.hf_lora_targets or ())
         inkling2.validate_targets(targets)
@@ -228,7 +239,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
     if isinstance(model, Qwen3_5) and not (reference or adapter):
         raise ValueError("Hybrid Qwen training requires --lora-rank")
     quantized = (
-        isinstance(model, Inkling2)
+        isinstance(model, (Inkling2, Glm5, DeepseekV41))
         or (isinstance(model, Qwen3) and model.fp8)
         or (
             isinstance(model, GptOss)
@@ -240,7 +251,11 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
     if reference:
         model.requires_grad_(False)
     elif adapter:
-        model.attach_adapters((adapter,))
+        if isinstance(model, (Glm5, DeepseekV41)):
+            # Neither Megatron nor SGLang adapts these routed expert banks.
+            attach_configured_lora(model, (adapter,))
+        else:
+            model.attach_adapters((adapter,))
         _initialize_lora(model, args.lora_A_init_method)
     return model.train(not reference)
 
@@ -264,7 +279,10 @@ def build_model(
         and not (args.lora_rank or reference)
     ):
         raise ValueError("Full expert training requires Blackwell. Use LoRA on Hopper.")
-    if not isinstance(model, Inkling2) and model.backbone.config.attention_dropout:
+    if (
+        isinstance(model, (GptOss, Qwen3, Qwen3_5))
+        and model.backbone.config.attention_dropout
+    ):
         raise ValueError("Loom FA4 requires zero attention dropout")
     packed = isinstance(model, GptOss) and isinstance(
         model.expert_banks()[0], PackedExperts

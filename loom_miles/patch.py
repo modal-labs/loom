@@ -19,7 +19,7 @@ def _validate_lora(args: argparse.Namespace) -> None:
     from miles.utils.lora.arguments import _resolve_lora_targets, load_hf_config
     from miles.utils.lora.utils import targets_expert_leaves
 
-    from . import inkling2, qwen
+    from . import inkling2, qwen, routed
 
     if args.multi_lora_n_adapters:
         raise ValueError(
@@ -55,6 +55,8 @@ def _validate_lora(args: argparse.Namespace) -> None:
         )
     elif config.model_type in qwen.FAMILIES:
         args.hf_lora_targets = qwen.resolve_targets(args, config)
+    elif config.model_type in routed.PRESET_BY_TYPE:
+        args.hf_lora_targets = routed.resolve_targets(args, config)
     else:
         args.hf_lora_targets = _resolve_lora_targets(args, config)
     if config.model_type in qwen.FAMILIES:

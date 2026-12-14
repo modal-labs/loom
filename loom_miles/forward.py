@@ -12,7 +12,7 @@ from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import aligned_document_lengths
 from loom.models.gpt_oss import GptOss
 from loom.models.inkling2 import Inkling2
-from loom.models.qwen3_5.sparse import Qwen3_5Moe
+from loom.models.moe import RoutedModel
 from loom.parallelism import ContextShard
 
 
@@ -85,7 +85,10 @@ def miles_forward(
     tokens = tokens.to(next(model.parameters()).device)
     # Peer workspaces are shared by all layers. Every CP peer has the same
     # padded count. Only EP groups spanning data ranks need a collective max.
-    if isinstance(model, (GptOss, Inkling2, Qwen3_5Moe)) and model.ep_backend == "peer":
+    if (
+        isinstance(model, (GptOss, Inkling2, RoutedModel))
+        and model.ep_backend == "peer"
+    ):
         assert model.expert_parallel is not None
         group = model.expert_parallel.group
         count = tokens.numel()

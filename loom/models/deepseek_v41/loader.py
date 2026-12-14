@@ -119,6 +119,7 @@ def build_deepseek(
     dtype: torch.dtype,
     weights: str,
     parallelism: Parallelism | None,
+    directory: Path | None = None,
 ) -> DeepseekV41:
     from .model import DeepseekV41
 
@@ -139,21 +140,23 @@ def build_deepseek(
             model = DeepseekV41(c, owned_expert_range(c.n_routed_experts, parallelism))
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = preset.checkpoint
-    model.base_model_revision = preset.revision
+    model.base_model_name_or_path = str(directory) if directory else preset.checkpoint
+    if directory is None:
+        model.base_model_revision = preset.revision
     if device.type != "meta":
-        from huggingface_hub import snapshot_download
+        if directory is None:
+            from huggingface_hub import snapshot_download
 
-        directory = Path(
-            snapshot_download(
-                preset.checkpoint,
-                revision=preset.revision,
-                allow_patterns=[
-                    "model*.safetensors",
-                    "model.safetensors.index.json",
-                    "tokenizer.json",
-                ],
+            directory = Path(
+                snapshot_download(
+                    preset.checkpoint,
+                    revision=preset.revision,
+                    allow_patterns=[
+                        "model*.safetensors",
+                        "model.safetensors.index.json",
+                        "tokenizer.json",
+                    ],
+                )
             )
-        )
         load_weights(model, directory, device)
     return model.requires_grad_(False)
