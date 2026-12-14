@@ -45,7 +45,7 @@ def test_sparse_cp_runs() -> None:
 
 @pytest.mark.gpu(sm_min=90)
 def test_ngram_checkpoint_stays_on_host() -> None:
-    from loom.block_scaled_tensor import prepare_block_scaled_ddp
+    from loom.block_scaled_tensor import broadcast_block_scaled
     from loom.fsdp import local_parameters
     from loom.kernels.host_embedding import host_embedding
     from loom.parallelism import Parallelism
@@ -63,8 +63,7 @@ def test_ngram_checkpoint_stays_on_host() -> None:
     assert weight.is_pinned() and not weight.requires_grad
     assert model.state_dict()[key].data_ptr() == weight.data_ptr()
     assert weight in local_parameters(model, Parallelism(num_gpus=2, fsdp=2))
-    prepare_block_scaled_ddp(model)
-    assert key in getattr(model, "_ddp_params_and_buffers_to_ignore")
+    assert key in broadcast_block_scaled(model)
     rows = torch.arange(0, len(weight), len(weight) // len(shards), device="cuda")
     torch.testing.assert_close(
         host_embedding(weight, rows)[:, 0].float().cpu(),

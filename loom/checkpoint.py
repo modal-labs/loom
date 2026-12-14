@@ -13,16 +13,18 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
-from torch.nn.parallel import DistributedDataParallel
+from torch.optim import Adam, AdamW
 
 from .adapters import AdapterSlot
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .parallelism import expert_shards
+from .optimizer.adam import MasterAdamW, adam_state
+from .parallelism import ExpertParallel, expert_shards
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
 _EXPERT_FILES = ("loom_adapter_config.json", "loom_adapter.safetensors")
+_OPTIMIZER_FILE = "loom_optimizer.safetensors"
 _EXPERT_FORMAT = "loom.gpt_oss_lora.v1"
 _EXPERT_AXES = {
     "gate_proj": {"lora_A": None, "lora_B": 0},
@@ -61,8 +63,6 @@ def _adapter(
     slot: int,
     requested: LoRAConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Tensor], tuple[str, str]]:
-    if isinstance(model, DistributedDataParallel):
-        model = model.module
     dynamic = getattr(model, "max_lora_rank", None) is not None
     if not dynamic and (
         isinstance(model, FSDPModule)
@@ -232,8 +232,51 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
 
 
 def _logical_view(key: str, param: Tensor, rank: int) -> Tensor:
+    if not param.ndim:
+        # Adam's step counter travels as one element per expert owner.
+        return param.reshape(1)
     axis = -2 if key.endswith(".lora_A.weight") else -1
     return param if param.size(axis) == rank else param.narrow(axis, 0, rank)
+
+
+def _adam_states(
+    optimizer: torch.optim.Optimizer, params: Mapping[str, Tensor], *, empty: bool
+) -> dict[str, dict[str, Tensor]]:
+    """Each leaf's AdamW state. A leaf that never stepped has zero moments at step 0."""
+    if type(optimizer) not in (Adam, AdamW, MasterAdamW):
+        raise TypeError(
+            "Adapter optimizer state supports torch.optim.Adam, AdamW and Loom "
+            f"MasterAdamW only, got {type(optimizer).__qualname__}"
+        )
+    groups = {p: group for group in optimizer.param_groups for p in group["params"]}
+    master = isinstance(optimizer, MasterAdamW)
+    states = {}
+    for key, param in params.items():
+        if param not in groups:
+            raise ValueError(f"The optimizer does not train {key}")
+        state = None if empty else optimizer.state.get(param)
+        states[key] = state or adam_state(
+            param, groups[param], master=master, staging=param.device if empty else None
+        )
+    return states
+
+
+def _owned_rows(
+    key: str, value: Tensor, target: Tensor, ep: ExpertParallel | None
+) -> Tensor:
+    """Validate a saved tensor, selecting this rank's experts from global order."""
+    if ep is not None:
+        experts = ep.group.size() * target.size(0)
+        if value.ndim != target.ndim or value.size(0) != experts:
+            raise ValueError(
+                f"Incompatible adapter tensor {key}: expected global expert order"
+            )
+        value = value.narrow(0, ep.group.rank() * target.size(0), target.size(0))
+    if value.shape != target.shape or not value.is_floating_point():
+        raise ValueError(
+            f"Incompatible adapter tensor {key}: {value.shape}, {value.dtype}"
+        )
+    return value
 
 
 def _check_config(actual: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -283,32 +326,45 @@ def save_adapter(
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
     adapter_slot: int = 0,
+    optimizer: torch.optim.Optimizer | None = None,
 ) -> None:
     """Save one unmerged adapter slot, using the native format for expert factors.
 
     Use a new/empty directory or an existing matching snapshot. The caller supplies
     the base identity for custom models. Pretrained presets provide their own.
     With dynamic EP all ranks participate and rank zero writes the snapshot.
+    Pass the optimizer to also save the slot's AdamW state. Pending gradients
+    are not saved.
     """
-    if isinstance(model, DistributedDataParallel):
-        model = model.module
     config, params, names = _adapter(
         model, base_model_name_or_path, revision, adapter_slot
     )
     ep = getattr(model, "expert_parallel", None)
     owners = expert_shards(model) if ep is not None else set()
-    tensors = {}
+    writer = ep is None or dist.get_rank() == 0
+    states = {} if optimizer is None else _adam_states(optimizer, params, empty=False)
+    tensors, moments = {}, {}
     for key, param in params.items():
-        value = _logical_view(key, param.detach(), config["r"])
-        if ep is not None and param in owners:
-            # Gather a single logical factor at a time in global expert order.
-            full = value.new_empty((ep.group.size() * len(value), *value.shape[1:]))
-            dist.all_gather_into_tensor(full, value.contiguous(), group=ep.group)
-            value = full
-        if ep is None or dist.get_rank() == 0:
-            tensors[key] = value.cpu().contiguous()
-    if ep is None or dist.get_rank() == 0:
-        _write_snapshot(Path(directory), config, names, tensors)
+        entries = {key: param.detach()}
+        entries.update((f"{key}.{n}", v) for n, v in states.get(key, {}).items())
+        for name, value in entries.items():
+            value = _logical_view(key, value, config["r"])
+            if ep is not None and param in owners:
+                # Gather a single logical factor at a time in global expert order.
+                value = value.to(param.device).contiguous()
+                full = value.new_empty((ep.group.size() * len(value), *value.shape[1:]))
+                dist.all_gather_into_tensor(full, value, group=ep.group)
+                value = full
+            if writer:
+                (tensors if name == key else moments)[name] = value.cpu().contiguous()
+    if writer:
+        _write_snapshot(
+            Path(directory),
+            config,
+            names,
+            tensors,
+            None if optimizer is None else moments,
+        )
 
 
 def _write_snapshot(
@@ -316,6 +372,7 @@ def _write_snapshot(
     config: dict[str, Any],
     names: tuple[str, str],
     tensors: dict[str, Tensor],
+    moments: dict[str, Tensor] | None,
 ) -> None:
     from safetensors.torch import save_file
 
@@ -325,6 +382,8 @@ def _write_snapshot(
         staging = Path(tmp)
         (staging / config_name).write_text(json.dumps(config, indent=2) + "\n")
         save_file(tensors, staging / weights_name, metadata={"format": "pt"})
+        if moments is not None:
+            save_file(moments, staging / _OPTIMIZER_FILE, metadata={"format": "pt"})
         try:
             staging.rename(directory)
         except OSError as error:
@@ -333,7 +392,11 @@ def _write_snapshot(
             # Readers of an existing snapshot see either complete set of weights.
             current = json.loads((directory / config_name).read_text())
             _check_config(current, config)
+            # An interrupted save never leaves moments beside other weights.
+            (directory / _OPTIMIZER_FILE).unlink(missing_ok=True)
             (staging / weights_name).replace(directory / weights_name)
+            if moments is not None:
+                (staging / _OPTIMIZER_FILE).replace(directory / _OPTIMIZER_FILE)
 
 
 @torch.no_grad()
@@ -345,12 +408,15 @@ def load_adapter(
     revision: str | None = None,
     adapter_slot: int = 0,
     optimizer: torch.optim.Optimizer | None = None,
+    optimizer_state: bool = False,
 ) -> None:
-    """Restore one adapter slot in place after validating the snapshot and base identity."""
+    """Restore one adapter slot in place after validating the snapshot and base identity.
+
+    The slot's AdamW state starts fresh unless optimizer_state restores the
+    state saved beside the weights.
+    """
     from safetensors.torch import load_file
 
-    if isinstance(model, DistributedDataParallel):
-        model = model.module
     directory = Path(directory)
     slot = None
     requested = None
@@ -370,24 +436,29 @@ def load_adapter(
         raise ValueError(
             f"Adapter tensor keys differ: {sorted(state.keys() ^ params.keys())}"
         )
+    states: dict[str, dict[str, Tensor]] = {}
+    if optimizer_state:
+        if optimizer is None:
+            raise ValueError("Restoring optimizer state requires the optimizer")
+        if not (directory / _OPTIMIZER_FILE).is_file():
+            raise ValueError("Snapshot was saved without optimizer state")
+        states = _adam_states(optimizer, params, empty=True)
+        expected = {f"{key}.{n}" for key, entry in states.items() for n in entry}
+        state.update(saved := load_file(directory / _OPTIMIZER_FILE))
+        if saved.keys() != expected:
+            raise ValueError(
+                f"Optimizer state keys differ: {sorted(saved.keys() ^ expected)}"
+            )
     ep = getattr(model, "expert_parallel", None)
     owners = expert_shards(model) if ep is not None else set()
     copies = []
     for key, param in params.items():
-        value = state[key]
-        target = _logical_view(key, param, config["r"])
-        if ep is not None and param in owners:
-            experts = ep.group.size() * target.size(0)
-            if value.ndim != target.ndim or value.size(0) != experts:
-                raise ValueError(
-                    f"Incompatible adapter tensor {key}: expected global expert order"
-                )
-            value = value.narrow(0, ep.group.rank() * target.size(0), target.size(0))
-        if value.shape != target.shape or not value.is_floating_point():
-            raise ValueError(
-                f"Incompatible adapter tensor {key}: {value.shape}, {value.dtype}"
-            )
-        copies.append((target, value))
+        entries = {key: param}
+        entries.update((f"{key}.{n}", v) for n, v in states.get(key, {}).items())
+        for name, target in entries.items():
+            target = _logical_view(key, target, config["r"])
+            owner = ep if param in owners else None
+            copies.append((target, _owned_rows(name, state[name], target, owner)))
     if slot is not None:
         slot.reset(requested, optimizer)
     else:
@@ -397,3 +468,8 @@ def load_adapter(
                 optimizer.state.pop(param, None)
     for target, value in copies:
         target.copy_(value)
+    for key, entry in states.items():
+        # A leaf that never stepped keeps no state, as after a fresh load.
+        if entry["step"].item():
+            assert optimizer is not None
+            optimizer.state[params[key]] = entry

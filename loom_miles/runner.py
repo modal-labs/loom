@@ -9,8 +9,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from loom.engine import StepMetrics, StepRunner
-from loom.train import training_optimizer
+from loom.engine import StepMetrics, _deterministic_training
+from loom.train import Trainer, training_optimizer
 
 from .forward import miles_forward
 from .parallel import parallelism
@@ -50,8 +50,8 @@ def enable_loom_scoring() -> None:
     setattr(_SelectedLogProbs, "apply", staticmethod(apply))
 
 
-class PolicyRunner(StepRunner):
-    """Miles controls step boundaries and which tokens contribute to the loss."""
+class PolicyRunner:
+    """Adapt Miles' step iterator and scheduler to Loom's single-microbatch API."""
 
     def __init__(self, model: nn.Module, args: Any, device: torch.device) -> None:
         from miles.backends.fsdp_utils.lr_scheduler import get_lr_scheduler
@@ -74,12 +74,28 @@ class PolicyRunner(StepRunner):
                 weight_decay=backend.weight_decay,
             )
         cp_group = get_parallel_state().cp.group if self.cp > 1 else None
-        super().__init__(
-            runner, optimizer, forward_fn=partial(miles_forward, cp_group=cp_group)
+        self.forward_fn = partial(miles_forward, cp_group=cp_group)
+        self.trainer = Trainer[dict]._from_prepared(
+            runner, optimizer, forward_fn=self.forward_fn
         )
+        self.optimizer = optimizer
         self.clip_grad = backend.clip_grad
         self.lr_scheduler = get_lr_scheduler(args, optimizer)
 
+    # Miles' batch fetches and callbacks also run in deterministic mode.
+    @torch.no_grad()
+    @_deterministic_training()
+    def forward_only_step(
+        self,
+        batches: Iterable[dict],
+        compute: Callable[[torch.Tensor, dict], dict],
+    ) -> list[dict]:
+        return [compute(self.trainer.forward(batch), batch) for batch in batches]
+
+    def zero_grad(self) -> None:
+        self.trainer.zero_grad()
+
+    @_deterministic_training()
     def forward_backward_step(
         self,
         batches: Iterable[dict],
@@ -91,16 +107,14 @@ class PolicyRunner(StepRunner):
             loss, log = loss_closure(logits, batch)
             return loss * self.cp, log
 
-        return super().forward_backward_step(
-            batches, scaled if self.cp > 1 else loss_closure
-        )
+        loss_fn = scaled if self.cp > 1 else loss_closure
+        return [self.trainer.forward_backward(batch, loss_fn) for batch in batches]
 
     def apply_step(self, *, max_grad_norm: float | None = None) -> StepMetrics:
-        metrics = super().apply_step(
+        metrics = self.trainer.optim_step(
             max_grad_norm=self.clip_grad if max_grad_norm is None else max_grad_norm
         )
         self.lr_scheduler.step()
-        assert self.optimizer is not None
         return StepMetrics(
             metrics.grad_norm,
             {

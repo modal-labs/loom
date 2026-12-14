@@ -59,7 +59,7 @@ def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
 def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
     from loom.checkpoint import save_adapter
     from loom.engine import Microbatch
-    from loom.train import TrainingConfig, prepare_training
+    from loom.train import Trainer, TrainingConfig, sft_step
 
     adapters = [LoRAConfig(4, train_mlp=False, train_unembed=False), LoRAConfig(8)]
     torch.manual_seed(17)
@@ -82,17 +82,17 @@ def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
     ids = torch.randint(exact.vocab_size, (2, 49), device="cuda")
     mixed = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device="cuda"))
     with (
-        prepare_training(exact, config, lr=0.001) as ref,
-        prepare_training(pooled, config, lr=0.001) as training,
+        Trainer(exact, config, lr=0.001) as ref,
+        Trainer(pooled, config, lr=0.001) as training,
     ):
         # Reuse a trained slot for a narrower, attention-only adapter.
-        training.add_adapter(LoRAConfig(8), adapter_slot=0, seed=42)
-        training.step([Microbatch(ids[:1])])
-        training.remove_adapter(adapter_slot=0)
+        training.add_adapter(LoRAConfig(8), slot=0, seed=42)
+        sft_step(training, [Microbatch(ids[:1])])
+        training.remove_adapter(slot=0)
         for slot in range(2):
             save_adapter(exact, tmp_path / str(slot), adapter_slot=slot)
-            training.load_adapter(tmp_path / str(slot), adapter_slot=slot)
-        expected, actual = ref.step([mixed]), training.step([mixed])
+            training.load_adapter(tmp_path / str(slot), slot=slot)
+        expected, actual = sft_step(ref, [mixed]), sft_step(training, [mixed])
         assert actual.loss == pytest.approx(expected.loss)
         assert actual.grad_norm == pytest.approx(expected.grad_norm)
         for name, param in exact.named_parameters():

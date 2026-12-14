@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import warnings
 from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
@@ -33,6 +35,12 @@ def owned_expert_range(
             f"{total} experts cannot be evenly sharded over EP{parallelism.ep}"
         )
     if not dist.is_initialized():
+        if int(os.environ.get("WORLD_SIZE", 1)) > 1:
+            warnings.warn(
+                "Building every expert on this rank because no process group "
+                "exists yet. Build the model inside training_device()",
+                stacklevel=2,
+            )
         return None
     parallelism.validate_runtime(dist.get_world_size())
     start = (dist.get_rank() % parallelism.ep) * local

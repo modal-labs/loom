@@ -1,9 +1,9 @@
-"""A PP=1 step runner and its token-normalized causal LM benchmark objective."""
+"""Packed microbatches, gradient reduction and standalone SFT timing."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable, Sequence, Sized
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import accumulate, repeat
@@ -16,7 +16,6 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
-from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
 from .parallelism import (
@@ -27,13 +26,12 @@ from .parallelism import (
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
-    if isinstance(model, DistributedDataParallel):
-        if getattr(model.module, "expert_parallel", None) is not None:
-            raise ValueError("expert-parallel models must be optimized without DDP")
-        return model.process_group
+    # training_optimizer marks a model whose ranks hold full replicas. The
+    # world is None outside a process group, so the same model then trains alone.
     if (
         isinstance(model, FSDPModule)
         or getattr(model, "expert_parallel", None) is not None
+        or getattr(model, "loom_replicas", False)
     ):
         return dist.group.WORLD
     return None
@@ -43,15 +41,16 @@ def _synchronize_local_gradients(
     parameters: list[nn.Parameter],
     sharded: set[nn.Parameter],
     ep: ExpertParallel | None,
+    group: dist.ProcessGroup | None,
 ) -> None:
-    """Match DDP's world average while summing each expert shard only with its copies."""
+    """Average over the group while summing each expert shard only with its copies."""
     if not parameters:
         return
     device = parameters[0].device
     active = torch.tensor(
         [p.grad is not None for p in parameters], dtype=torch.int32, device=device
     )
-    dist.all_reduce(active, op=dist.ReduceOp.MAX)
+    dist.all_reduce(active, op=dist.ReduceOp.MAX, group=group)
     replicated_grads, shard_grads = [], []
     for parameter, used in zip(parameters, active.tolist(), strict=True):
         # AdamW must skip a completely inactive adapter. If any rank used this
@@ -64,24 +63,28 @@ def _synchronize_local_gradients(
             parameter.grad
         )
 
-    world_size = dist.get_world_size()
-    for grads, group in (
-        (replicated_grads, dist.group.WORLD),
+    world_size = dist.get_world_size(group)
+    for grads, copies in (
+        (replicated_grads, group),
         (shard_grads, ep.replica_group if ep else None),
     ):
         if not grads:
             continue
-        if group is None:
+        if copies is None:
             # Routed backward already accumulated every source in this EP group.
             torch._foreach_div_(grads, world_size)
             continue
         for bucket in torch._utils._take_tensors(grads, 25 * 1024 * 1024):
             flat = torch._utils._flatten_dense_tensors(bucket)
-            dist.all_reduce(flat, group=group)
+            dist.all_reduce(flat, group=copies)
             flat.div_(world_size)
-            torch._foreach_copy_(
-                bucket, torch._utils._unflatten_dense_tensors(flat, bucket)
-            )
+            # A large gradient has its own bucket and is reduced in place.
+            if len(bucket) > 1 or not bucket[0].is_contiguous():
+                torch._foreach_copy_(
+                    bucket, torch._utils._unflatten_dense_tensors(flat, bucket)
+                )
+            # Free a packed copy before the next bucket allocates its own.
+            del flat
 
 
 @dataclass
@@ -115,10 +118,7 @@ def _deterministic_training() -> Generator[None]:
 @contextmanager
 def _accumulate_gradients(model: nn.Module) -> Generator[None]:
     """Accumulate LoRA locally in microbatch order before the final reduction."""
-    if isinstance(model, DistributedDataParallel):
-        with model.no_sync():
-            yield
-    elif isinstance(model, FSDPModule) and getattr(model, "num_adapters", 0):
+    if isinstance(model, FSDPModule) and getattr(model, "num_adapters", 0):
         # Deferred reduction keeps the unsharded gradients alive. For full
         # training, reduce-scatter every backward to bound that memory instead.
         model.set_requires_gradient_sync(False)
@@ -130,121 +130,66 @@ def _accumulate_gradients(model: nn.Module) -> Generator[None]:
         yield
 
 
-class StepRunner:
-    """Miles-compatible runner. The caller owns the objective and its normalization."""
+def _reduce_and_clip(
+    model: nn.Module,
+    parameters: list[nn.Parameter],
+    *,
+    scale: float = 1.0,
+    max_grad_norm: float = 0.0,
+) -> Tensor | None:
+    """Synchronize just these leaves, then normalize and clip their logical gradient."""
+    ep = getattr(model, "expert_parallel", None)
+    fsdp = isinstance(model, FSDPModule)
+    sharded = expert_shards(model) if ep else set()
+    replicas = _training_group(model)
+    if replicas is not None:
+        # FSDP has already reduced its DTensor gradients in backward.
+        local = [p for p in parameters if not isinstance(p, DTensor)]
+        _synchronize_local_gradients(local, sharded, ep, replicas)
 
-    def __init__(
-        self,
-        model: nn.Module,
-        optimizer: torch.optim.Optimizer | None,
-        *,
-        forward_fn: Callable[[nn.Module, dict], Tensor],
-        measure_phase: Callable[[str], AbstractContextManager] = nullcontext,
-    ) -> None:
-        self.model = model
-        _training_group(model)  # Reject DDP around an already-sharded model.
-        self.optimizer = optimizer
-        self.forward_fn = forward_fn
-        self._measure = measure_phase
+    grads = [
+        p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+        for p in parameters
+        if p.grad is not None
+    ]
+    if grads and scale != 1.0:
+        torch._foreach_mul_(grads, scale)
 
-    @torch.no_grad()
-    @_deterministic_training()
-    def forward_only_step(
-        self, batches: Iterable[dict], compute: Callable[[Tensor, dict], dict]
-    ) -> list:
-        return [compute(self.forward_fn(self.model, batch), batch) for batch in batches]
-
-    @_deterministic_training()
-    def forward_backward_step(
-        self,
-        batches: Iterable[dict],
-        loss_closure: Callable[[Tensor, dict], tuple[Tensor, dict]],
-    ) -> list[dict]:
-        # A Miles actor may yield a batch from inside a profiler/replay scope.
-        # Only defer synchronization when the last batch is known without lookahead.
-        size = len(batches) if isinstance(batches, Sized) else 0
-        logs = []
-        for i, batch in enumerate(batches):
-            with _accumulate_gradients(self.model) if i + 1 < size else nullcontext():
-                with self._measure("forward"):
-                    loss, log = loss_closure(self.forward_fn(self.model, batch), batch)
-                with self._measure("backward"):
-                    loss.backward()
-            logs.append(log)
-        return logs
-
-    def zero_grad(self) -> None:
-        if self.optimizer is None:
-            raise RuntimeError("zero_grad requires an optimizer")
-        self.optimizer.zero_grad(set_to_none=True)
-
-    @_deterministic_training()
-    def apply_step(self, *, max_grad_norm: float = 0.0) -> StepMetrics:
-        """Reduce accumulated EP gradients, measure the logical norm and update weights."""
-        if self.optimizer is None:
-            raise RuntimeError("apply_step requires an optimizer")
-        with self._measure("optimizer"):
-            parameters = [
-                p
-                for group in self.optimizer.param_groups
-                for p in group["params"]
-                if p.requires_grad or p.grad is not None
-            ]
-            ep = getattr(self.model, "expert_parallel", None)
-            fsdp = isinstance(self.model, FSDPModule)
-            sharded = expert_shards(self.model) if ep else set()
-            if ep or fsdp:
-                # FSDP has already reduced its DTensor gradients in backward.
-                local = [p for p in parameters if not isinstance(p, DTensor)]
-                _synchronize_local_gradients(local, sharded, ep)
-
-            # Count one copy of every shard. EP groups and FSDP groups may
-            # intersect, so use a world reduction when both are present.
-            group = dist.group.WORLD if fsdp else ep.group if ep else None
-            rank = dist.get_rank(group) if group is not None else 0
-            ep_size = ep.group.size() if ep else 1
-            norms = []
-            for p in parameters:
-                grad = p.grad
-                if grad is None:
-                    continue
-                if isinstance(grad, DTensor):
-                    mesh = grad.device_mesh
-                    if mesh.ndim == 2 and mesh.get_local_rank(0) != 0:
-                        continue
-                    grad = grad.to_local()
-                elif rank >= (ep_size if p in sharded else 1):
-                    continue
-                if grad.is_sparse:
-                    grad = grad.coalesce().values()
-                dtype = torch.promote_types(grad.dtype, torch.float32)
-                norm = torch.linalg.vector_norm(grad, dtype=dtype)
-                norms.append(norm.to(parameters[0].device))
-            total_norm = torch.linalg.vector_norm(torch.stack(norms)) if norms else None
-            if group is not None and parameters:
-                square = (
-                    total_norm.double().square()
-                    if total_norm is not None
-                    else torch.zeros(
-                        (), dtype=torch.float64, device=parameters[0].device
-                    )
-                )
-                dist.all_reduce(square, group=group)
-                total_norm = square.sqrt()
-            if max_grad_norm > 0 and total_norm is not None:
-                # The norm includes each logical parameter once. Apply the
-                # same scale to all local replicas, EP shards and DTensors.
-                grads = [
-                    p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
-                    for p in parameters
-                    if p.grad is not None
-                ]
-                if grads:
-                    scale = (max_grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
-                    torch._foreach_mul_(grads, scale)
-            self.optimizer.step()
-            grad_norm = total_norm.item() if total_norm is not None else 0.0
-        return StepMetrics(grad_norm)
+    # Count one copy of every shard. EP groups and FSDP groups may
+    # intersect, so use a world reduction when both are present.
+    group = dist.group.WORLD if fsdp else ep.group if ep else None
+    rank = dist.get_rank(group) if group is not None else 0
+    ep_size = ep.group.size() if ep else 1
+    norms = []
+    for p in parameters:
+        grad = p.grad
+        if grad is None:
+            continue
+        if isinstance(grad, DTensor):
+            mesh = grad.device_mesh
+            if mesh.ndim == 2 and mesh.get_local_rank(0) != 0:
+                continue
+            grad = grad.to_local()
+        elif rank >= (ep_size if p in sharded else 1):
+            continue
+        if grad.is_sparse:
+            grad = grad.coalesce().values()
+        dtype = torch.promote_types(grad.dtype, torch.float32)
+        norm = torch.linalg.vector_norm(grad, dtype=dtype)
+        norms.append(norm.to(parameters[0].device))
+    total_norm = torch.linalg.vector_norm(torch.stack(norms)) if norms else None
+    if group is not None and parameters:
+        square = (
+            total_norm.double().square()
+            if total_norm is not None
+            else torch.zeros((), dtype=torch.float64, device=parameters[0].device)
+        )
+        dist.all_reduce(square, group=group)
+        total_norm = square.sqrt()
+    if max_grad_norm > 0 and total_norm is not None and grads:
+        factor = (max_grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
+        torch._foreach_mul_(grads, factor)
+    return total_norm
 
 
 @dataclass(frozen=True)
@@ -306,17 +251,15 @@ class PackedDocuments:
 
 @dataclass(frozen=True)
 class Microbatch:
-    """Independent rows or one packed row, with optional per-document or per-token adapter slots."""
+    """Independent rows or one packed row, with an optional adapter slot per document."""
 
     input_ids: Tensor
     loss_mask: Tensor | None = None
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
-    _slot_bounds: tuple[tuple[int, int], ...] = field(
-        default=(), init=False, repr=False, compare=False
-    )
-    _decreasing_slots: bool = field(
-        default=False, init=False, repr=False, compare=False
+    _slots: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _token_slots: Tensor | None = field(
+        default=None, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -361,48 +304,21 @@ class Microbatch:
                 raise ValueError(
                     "adapter_slots must contain integer IDs on the token device"
                 )
-            document_ids = slots if slots.ndim == 1 else None
-            if slots.ndim == 1:
-                if self.packed is None and slots.numel() == ids.size(0):
-                    slots = slots[:, None].expand_as(ids)
-                elif self.packed is not None and slots.numel() == len(
-                    self.packed.physical_lengths
-                ):
-                    lengths = slots.new_tensor(
-                        self.packed.physical_lengths, dtype=torch.long
-                    )
-                    slots = slots.repeat_interleave(
-                        lengths, output_size=ids.numel()
-                    ).view_as(ids)
-            if slots.shape != ids.shape:
-                raise ValueError(
-                    "expected one adapter slot per document or per input token"
-                )
-            if document_ids is not None:
-                values = document_ids.tolist()
-                bounds = tuple((slot, slot) for slot in values)
-            else:
-                widths = (
-                    self.packed.physical_lengths
-                    if self.packed
-                    else (ids.size(1),) * ids.size(0)
-                )
-                ends = torch.tensor(list(accumulate(widths)), device=ids.device)
-                starts = ends - ends.new_tensor(widths)
-                flat = slots.reshape(-1)
-                decreases = flat[1:] < flat[:-1]
-                # Across document boundaries, the sampler can present any order.
-                decreases[starts[1:] - 1] = False
-                values = torch.cat(
-                    (flat[starts], flat[ends - 1], decreases.any().view(1))
-                ).tolist()
-                object.__setattr__(self, "_decreasing_slots", bool(values[-1]))
-                n = len(widths)
-                bounds = tuple(zip(values[:n], values[n:-1], strict=True))
-            if any(start < 0 for start, _ in bounds):
+            widths = self.packed.physical_lengths if self.packed else None
+            if slots.ndim != 1 or slots.numel() != len(widths or ids):
+                raise ValueError("expected one adapter slot per document")
+            values = tuple(slots.tolist())
+            if any(slot < 0 for slot in values):
                 raise ValueError("adapter slots must be nonnegative")
-            object.__setattr__(self, "_slot_bounds", bounds)
-            object.__setattr__(self, "adapter_slots", slots)
+            object.__setattr__(self, "_slots", values)
+            # Kernels route each token. Documents share a row when packed.
+            if widths is None:
+                slots = slots[:, None].expand_as(ids)
+            else:
+                slots = slots.repeat_interleave(
+                    slots.new_tensor(widths, dtype=torch.long), output_size=ids.numel()
+                ).view_as(ids)
+            object.__setattr__(self, "_token_slots", slots)
 
 
 def _align_packed_batch(
@@ -420,8 +336,8 @@ def _align_packed_batch(
     device = batch.input_ids.device
     sizes = torch.tensor(aligned, device=device)
     source_sizes = sizes.new_tensor(lengths)
-    # Map every padded column to a source token. A new pad inherits its
-    # document's last adapter slot and a valid (possibly already clipped) position.
+    # Map every padded column to a source token. A new pad keeps a valid
+    # (possibly already clipped) position.
     per_column = torch.repeat_interleave(
         torch.arange(len(lengths), device=device), sizes, output_size=sum(aligned)
     )
@@ -440,9 +356,7 @@ def _align_packed_batch(
             F.pad(sizes.cumsum(0, dtype=torch.int32), (1, 0)),
             packed.real_lengths,
         ),
-        batch.adapter_slots.index_select(1, columns)
-        if batch.adapter_slots is not None
-        else None,
+        batch.adapter_slots,
     )
 
 
@@ -476,7 +390,7 @@ def prepare_microbatch(
             if batch.loss_mask is not None
             else None,
             "packed": batch.packed,
-            "adapter_slots": batch.adapter_slots,
+            "adapter_slots": batch._token_slots,
             "context_parallel": None,
         }
     cp = dist.get_world_size(context_group)
@@ -510,8 +424,8 @@ def prepare_microbatch(
         "input_ids": local_ids,
         "target_ids": ids.index_select(1, next_columns),
         "target_mask": valid,
-        "adapter_slots": batch.adapter_slots.index_select(1, local_columns)
-        if batch.adapter_slots is not None
+        "adapter_slots": batch._token_slots.index_select(1, local_columns)
+        if batch._token_slots is not None
         else None,
         "context_parallel": ContextShard(
             context_group,
@@ -639,8 +553,7 @@ def _order_step_documents(
     context_group: dist.ProcessGroup | None,
 ) -> tuple[Sequence[Microbatch], list[tuple[int, ...]] | None]:
     group = _training_group(model)
-    module = model.module if isinstance(model, DistributedDataParallel) else model
-    adapter_count = getattr(module, "num_adapters", None)
+    adapter_count = getattr(model, "num_adapters", None)
     # Replicas of a multi-adapter model may see only the implicit default
     # slot on one rank. All such replicas must agree on the backward count.
     if (adapter_count is not None and adapter_count > 1) or (
@@ -663,23 +576,58 @@ def _order_step_documents(
 
 def _invalid_adapter_slots(
     batches: Sequence[Microbatch], adapters: Sequence[object]
-) -> bool | Tensor:
-    """Check known document endpoints on the host and ambiguous gaps on device."""
-    invalid: bool | Tensor = False
-    for batch in batches:
-        for first, last in batch._slot_bounds or ((0, 0),):
-            if first >= len(adapters) or last >= len(adapters):
-                return True
-            if adapters[first] is None or adapters[last] is None:
-                return True
-            # Sorted token IDs can skip a vacant slot inside a document.
-            for slot in range(first + 1, last):
-                if adapters[slot] is None:
-                    assert batch.adapter_slots is not None
-                    invalid = batch.adapter_slots.eq(slot).any() | invalid
-    return invalid
+) -> bool:
+    """Whether a document names a missing or unloaded adapter."""
+    return any(
+        slot >= len(adapters) or adapters[slot] is None
+        for batch in batches
+        for slot in batch._slots or (0,)
+    )
 
 
+def _forward_batch(
+    model: nn.Module,
+    batch: dict[str, Any],
+    head_chunk_size: int,
+    *,
+    loss_scale: float | None = None,
+) -> Tensor:
+    """Score local targets, optionally folding the SFT loss into each head chunk."""
+    kwargs: dict[str, Any] = (
+        {"head_chunk_size": head_chunk_size} if head_chunk_size else {}
+    )
+    if loss_scale is not None:
+        kwargs.update(loss_scale=loss_scale, target_mask=batch["target_mask"])
+    if batch["context_parallel"] is not None:
+        kwargs["context_parallel"] = batch["context_parallel"]
+        if head_chunk_size:
+            kwargs["target_ids"] = batch["target_ids"]
+    if batch["packed"] is not None:
+        kwargs["packed"] = batch["packed"]
+    if batch["adapter_slots"] is not None:
+        kwargs["adapter_slots"] = batch["adapter_slots"]
+    return model(batch["input_ids"], **kwargs)
+
+
+def _sft_objective(
+    model: nn.Module, batch: dict[str, Any], head_chunk_size: int, scale: float
+) -> tuple[Tensor, Tensor]:
+    chunked_sft = (
+        head_chunk_size > 0
+        and getattr(model, "supports_chunked_sft", False)
+        and getattr(model.lm_head, "loom_head_backend", "eager") != "fused"
+    )
+
+    output = _forward_batch(
+        model, batch, head_chunk_size, loss_scale=scale if chunked_sft else None
+    )
+    if chunked_sft:
+        return output, output.detach() / scale
+    loss_sum = _loss_sum(output, batch, head_chunk_size)
+    return loss_sum * scale, loss_sum.detach()
+
+
+@_deterministic_training()
 def train_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -697,7 +645,7 @@ def train_step(
     selected targets on some ranks. Inputs must already be on the model device.
     CP presets chunk the vocabulary projection by default. Zero selects full logits.
     CP ranks receive identical logical microbatches within each context group.
-    Configure EP and FSDP before constructing the optimizer, or use DDP for replicas.
+    Configure EP and FSDP before training_optimizer, which also registers replicas.
     """
     if len(microbatches) == 0:
         raise ValueError("a step requires at least one microbatch")
@@ -705,10 +653,9 @@ def train_step(
     if any(batch.input_ids.device != device for batch in microbatches):
         raise ValueError("all microbatches must be on the same device")
     group = _training_group(model)
-    module = model.module if isinstance(model, DistributedDataParallel) else model
     if head_chunk_size is None:
         head_chunk_size = (
-            getattr(module, "cp_head_chunk_size", 0) if context_group is not None else 0
+            getattr(model, "cp_head_chunk_size", 0) if context_group is not None else 0
         )
     if head_chunk_size < 0:
         raise ValueError("head_chunk_size must be nonnegative")
@@ -725,7 +672,7 @@ def train_step(
         prepare_microbatch(
             batch,
             context_group,
-            pad_token_id=getattr(module, "pad_token_id", 0),
+            pad_token_id=getattr(model, "pad_token_id", 0),
         )
         for batch in microbatches
     ]
@@ -738,10 +685,10 @@ def train_step(
         else batch["target_ids"].numel()
         for batch in batches
     )
-    if group is not None and getattr(module, "max_lora_rank", None) is not None:
+    if group is not None and getattr(model, "max_lora_rank", None) is not None:
         # Reject a missing adapter on every rank before any model collectives.
         # Use the existing token-count reduction and its single host read.
-        invalid = _invalid_adapter_slots(microbatches, getattr(module, "lora_adapters"))
+        invalid = _invalid_adapter_slots(microbatches, getattr(model, "lora_adapters"))
         totals = torch.empty(2, dtype=torch.int64, device=device)
         totals[0] = count
         totals[1] = invalid
@@ -761,36 +708,8 @@ def train_step(
             "an optimizer step needs at least one selected next-token target"
         )
 
-    # DDP, FSDP and the EP reducer all average over the full training group.
+    # FSDP and the local reducer both average over the full training group.
     scale = world_size / target_tokens
-    chunked_sft = (
-        head_chunk_size > 0
-        and getattr(module, "supports_chunked_sft", False)
-        and getattr(module.lm_head, "loom_head_backend", "eager") != "fused"
-    )
-
-    def forward(module: nn.Module, batch: dict[str, Any]) -> Tensor:
-        kwargs = {"head_chunk_size": head_chunk_size} if head_chunk_size else {}
-        if chunked_sft:
-            kwargs.update(loss_scale=scale, target_mask=batch["target_mask"])
-        if batch["context_parallel"] is not None:
-            kwargs["context_parallel"] = batch["context_parallel"]
-            if head_chunk_size:
-                kwargs["target_ids"] = batch["target_ids"]
-        if batch["packed"] is not None:
-            kwargs["packed"] = batch["packed"]
-        if batch["adapter_slots"] is not None:
-            kwargs["adapter_slots"] = batch["adapter_slots"]
-        return module(batch["input_ids"], **kwargs)
-
-    def loss_closure(
-        output: Tensor, batch: dict[str, Any]
-    ) -> tuple[Tensor, dict[str, Tensor]]:
-        if chunked_sft:
-            return output, {"loss_sum": output.detach() / scale}
-        loss_sum = _loss_sum(output, batch, head_chunk_size)
-        return loss_sum * scale, {"loss_sum": loss_sum.detach()}
-
     timer = clock.trace if trace_phases else clock.measure
     if phase_observer is not None:
 
@@ -801,24 +720,35 @@ def train_step(
     else:
         measure = timer
 
-    runner = StepRunner(
-        model,
-        optimizer,
-        forward_fn=forward,
-        measure_phase=measure,
-    )
-    runner.zero_grad()
-    logs = runner.forward_backward_step(batches, loss_closure)
-    metrics = runner.apply_step()
+    optimizer.zero_grad(set_to_none=True)
+    losses = []
+    for i, batch in enumerate(batches):
+        last = i + 1 == len(batches)
+        with nullcontext() if last else _accumulate_gradients(model):
+            with measure("forward"):
+                loss, value = _sft_objective(model, batch, head_chunk_size, scale)
+            with measure("backward"):
+                loss.backward()
+        losses.append(value)
+    with measure("optimizer"):
+        parameters = [
+            p
+            for g in optimizer.param_groups
+            for p in g["params"]
+            if p.requires_grad or p.grad is not None
+        ]
+        norm = _reduce_and_clip(model, parameters)
+        optimizer.step()
+        grad_norm = norm.item() if norm is not None else 0.0
     clock.sync()
     total_ms = (perf_counter() - start) * 1000
     # Metric-only collectives and host logging belong outside the step timing.
-    loss_total = torch.stack([log["loss_sum"] for log in logs]).sum()
+    loss_total = torch.stack(losses).sum()
     if group is not None:
         dist.all_reduce(loss_total, group=group)
     return StepResult(
         loss=loss_total.item() / target_tokens,
-        grad_norm=metrics.grad_norm,
+        grad_norm=grad_norm,
         target_tokens=target_tokens,
         forward_ms=clock.elapsed_ms("forward"),
         backward_ms=clock.elapsed_ms("backward"),

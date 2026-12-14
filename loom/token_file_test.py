@@ -299,7 +299,9 @@ def test_partial_packs_balance_concurrent_calls_across_dp() -> None:
 
 
 @pytest.mark.parametrize("world", [1, 2, 3])
-def test_pack_rows_preserves_padding_boundaries_and_equal_ddp_calls(world: int) -> None:
+def test_pack_rows_preserves_padding_boundaries_and_equal_replica_calls(
+    world: int,
+) -> None:
     lengths = [2, 3, 2, 3, 3, 6, 5, 6, 2]
     widths = [3, 3, 3, 3, 3, 6, 5, 6, 2]
     rows = _ragged_rows(lengths)

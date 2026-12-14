@@ -55,17 +55,11 @@ class TrainingState:
                 "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
                 f"only, got {type(self.optimizer).__qualname__}"
             )
-        model = self._unwrapped
+        model = self.model
         if self.rounding_rng is None:
             self.rounding_rng = getattr(model, "rounding_rng", None)
         if self.fsdp_rounding_rng is None:
             self.fsdp_rounding_rng = getattr(model, "fsdp_rounding_rng", None)
-
-    @property
-    def _unwrapped(self) -> nn.Module:
-        if isinstance(self.model, nn.parallel.DistributedDataParallel):
-            return self.model.module
-        return self.model
 
     def _rounding_generators(self) -> Iterator[tuple[str, SeedGenerator]]:
         if self.rounding_rng is not None:
@@ -190,7 +184,7 @@ class TrainingState:
         return weights, {**optimizer, "state": moments}
 
     def _shared_readers(self) -> Iterator[tuple[str, torch.Tensor]]:
-        model = self._unwrapped
+        model = self.model
         for name in getattr(model, "host_parameter_names", ()):
             weight = model.get_parameter(name)
             if not host_writer(weight):
@@ -208,7 +202,7 @@ class TrainingState:
         for name, _ in self._shared_readers():
             del model_state[name]
         state = {"model": model_state, "optimizer": optimizer_state, "step": self.step}
-        model = self._unwrapped
+        model = self.model
         if isinstance(model, Model) and model.max_lora_rank is not None:
             # One DCP leaf keeps the schema independent of which slots are vacant.
             state["adapter_layout"] = json.dumps(
@@ -224,7 +218,7 @@ class TrainingState:
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        model = self._unwrapped
+        model = self.model
         if isinstance(model, Model) and model.max_lora_rank is not None:
             from .adapters import set_adapter_layout
 

@@ -85,21 +85,16 @@ def miles_forward(
     tokens = tokens.to(next(model.parameters()).device)
     # Peer workspaces are shared by all layers. Every CP peer has the same
     # padded count. Only EP groups spanning data ranks need a collective max.
-    base = (
-        model.module
-        if isinstance(model, nn.parallel.DistributedDataParallel)
-        else model
-    )
-    if isinstance(base, (GptOss, Inkling2, Qwen3_5Moe)) and base.ep_backend == "peer":
-        assert base.expert_parallel is not None
-        group = base.expert_parallel.group
+    if isinstance(model, (GptOss, Inkling2, Qwen3_5Moe)) and model.ep_backend == "peer":
+        assert model.expert_parallel is not None
+        group = model.expert_parallel.group
         count = tokens.numel()
         if cp_group is None or cp_group.size() % group.size():
             bound = tokens.new_tensor(count, dtype=torch.int64)
             dist.all_reduce(bound, op=dist.ReduceOp.MAX, group=group)
             count = int(bound.item())
-        if count > base.peer_tokens_per_rank:
-            base.reserve_peer_workspace(1 << (count - 1).bit_length())
+        if count > model.peer_tokens_per_rank:
+            model.reserve_peer_workspace(1 << (count - 1).bit_length())
     if cp_group is not None:
         shard = _context_shard(batch, tokens, cp_group)
         return model(tokens, context_parallel=shard)
