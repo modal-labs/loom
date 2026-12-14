@@ -67,7 +67,6 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.89% | 5,224 |
-| [DeepSeek V4.1 Flash 1214](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.90% | 5,228 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.3 | 17.81% | 1,901 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 115.7 | 29.19% | 1,428 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 167.0 | 20.06% | 615 |
