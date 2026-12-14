@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -30,6 +30,7 @@ from .engine import (
     _reduce_and_clip,
     _sft_objective,
     _training_group,
+    _validate_inputs,
     prepare_microbatch,
     train_step,
 )
@@ -45,6 +46,9 @@ from .parallelism import (
     default_ep_backend,
     expert_shards,
 )
+
+if TYPE_CHECKING:
+    from .async_checkpoint import AdapterSave, AdapterWriter
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
 
@@ -184,7 +188,7 @@ def prepare_model(
 class Trainer[Batch = dict]:
     """Execute one microbatch at a time and independently update LoRA adapters.
 
-    Native text losses are sums over valid targets. Each slot is normalized by
+    Native losses are sums over valid targets. Each slot is normalized by
     its own global target count at optim_step. A custom forward_fn can accept
     any batch type and pairs with a loss_fn that owns its own normalization.
 
@@ -214,7 +218,9 @@ class Trainer[Batch = dict]:
         self._lr = lr
         self._broadcast_buffers = broadcast_buffers
         self._active = False
+        self._group: dist.ProcessGroup | None = None
         self._optimizer: torch.optim.AdamW | None = None
+        self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
         self.ep_backend: str | None = None
         self.policies: dict[str, ParameterNumerics] | None = None
@@ -277,6 +283,14 @@ class Trainer[Batch = dict]:
 
     def _close(self, *, failed: bool) -> None:
         self._active = False
+        writer, self._writer = self._writer, None
+        try:
+            if writer is not None:
+                writer.close(failed=failed)
+        finally:
+            self._close_peers(failed)
+
+    def _close_peers(self, failed: bool) -> None:
         # Closing peer mappings requires a barrier. On a worker failure let
         # torchrun stop peers instead of entering another collective, here or
         # while flushing the process group at exit.
@@ -332,7 +346,7 @@ class Trainer[Batch = dict]:
             else 0
         )
 
-    def _text_batch(self, microbatch: object) -> tuple[dict, tuple[int, ...] | None]:
+    def _prepare_batch(self, microbatch: object) -> tuple[dict, tuple[int, ...] | None]:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Supply forward_fn for a custom batch type")
         (batch,), order = _order_step_documents(
@@ -342,28 +356,13 @@ class Trainer[Batch = dict]:
         prepared = prepare_microbatch(
             batch, self.context_group, pad_token_id=getattr(module, "pad_token_id", 0)
         )
-        cap = self.config.microbatch_tokens
-        length = prepared["input_ids"].numel() * self.config.parallelism.cp
-        adapters = getattr(module, "lora_adapters", ())
-        invalid = (
-            _invalid_adapter_slots([batch], adapters)
-            if adapters
-            else batch.adapter_slots is not None
+        _validate_inputs(
+            module,
+            [batch],
+            self._group,
+            length=prepared["input_ids"].numel() * self.config.parallelism.cp,
+            cap=self.config.microbatch_tokens,
         )
-        over = cap is not None and length > cap
-        if self._group is not None:
-            # Reject a bad request on all ranks before entering model collectives.
-            status = self._counts.new_tensor([invalid, over])
-            dist.all_reduce(status, group=self._group)
-            invalid, over = status.tolist()
-        if invalid:
-            raise ValueError(
-                "A microbatch references an invalid or unloaded LoRA adapter slot"
-            )
-        if over:
-            raise ValueError(
-                f"Microbatch exceeds microbatch_tokens={cap} per CP group after padding"
-            )
         return prepared, order[0] if order and batch is not microbatch else None
 
     @torch.no_grad()
@@ -374,7 +373,7 @@ class Trainer[Batch = dict]:
             raise RuntimeError("Enter the Trainer context before scoring")
         if self.forward_fn is not None:
             return self.forward_fn(self.model, cast(Batch, microbatch))
-        batch, order = self._text_batch(microbatch)
+        batch, order = self._prepare_batch(microbatch)
         output = _forward_batch(self.model, batch, self.head_chunk_size)
         if order is None:
             return output
@@ -389,7 +388,7 @@ class Trainer[Batch = dict]:
     ) -> dict:
         """Accumulate one backward pass and return local, detached loss metrics.
 
-        The default objective is next-token cross entropy. A text loss_fn receives
+        The default objective is next-token cross entropy. A native loss_fn receives
         (output, local_batch) and returns a sum over the valid local targets.
         A custom forward_fn owns layout and scaling. Its loss_fn gets the original
         input. Either loss can return a log dictionary alongside its scalar.
@@ -406,7 +405,7 @@ class Trainer[Batch = dict]:
             inputs = cast(Batch, microbatch)
             result = loss_fn(self.forward_fn(self.model, inputs), inputs)
         else:
-            batch, _ = self._text_batch(microbatch)
+            batch, _ = self._prepare_batch(microbatch)
             counts = _count_targets(batch, len(self._params))
             if loss_fn is None:
                 loss, value = _sft_objective(
@@ -446,6 +445,26 @@ class Trainer[Batch = dict]:
                 p.grad = None
             self._counts[i] = 0
 
+    def _step_scales(self, selected: tuple[int, ...]) -> dict[int, float]:
+        """Agree on the slot set and visit it in the same order on every rank."""
+        world = 1
+        if self._group is not None:
+            world = dist.get_world_size(self._group)
+            # A fixed shape prevents a collective mismatch even when another
+            # rank requested different slots or rejected its arguments.
+            chosen = set(selected)
+            mask = [int(i in chosen) for i in range(len(self._params))]
+            counts = torch.stack((self._counts, self._counts.new_tensor(mask)))
+            dist.all_reduce(counts, group=self._group)
+            targets, votes = counts.tolist()
+            if selected and any(v not in (0, world) for v in votes):
+                raise ValueError("Inconsistent adapter selections across ranks")
+        elif self.forward_fn is None:
+            targets = self._counts.tolist()
+        if self.forward_fn is not None:
+            return dict.fromkeys(sorted(selected), 1.0)
+        return {i: world / targets[i] for i in sorted(selected) if targets[i]}
+
     @_deterministic_training()
     def optim_step(
         self,
@@ -459,41 +478,41 @@ class Trainer[Batch = dict]:
     ) -> StepMetrics:
         """Normalize and clip each selected slot independently, then clear only those gradients.
 
-        Supplied AdamW settings apply to this update only. The reported norm
-        is the joint norm before clipping. Omitting slot selects all adapters.
-        An update that fails after accepting its arguments also discards the
-        selected gradients. Rejected arguments leave them pending.
+        Supplied AdamW settings apply to this update only. Omitting slot selects
+        all adapters. The reported norm combines finite updates before clipping.
+        Nonfinite slots are skipped and listed in the result. If every computed
+        norm is nonfinite, raise FloatingPointError without taking an Adam step.
+        Rejected arguments leave gradients pending. Otherwise selected gradients
+        are cleared even on failure.
         """
         optimizer = self.optimizer
-        selected = self._select(slot)
-        if lr is not None and (not math.isfinite(lr) or lr < 0):
-            raise ValueError("Learning rate must be finite and nonnegative")
-        if betas is not None and (
-            len(betas) != 2 or not all(0 <= beta < 1 for beta in betas)
-        ):
-            raise ValueError("Adam betas must be two values in [0, 1)")
-        # A reserved row has no gradient, and Adam divides zero by epsilon there.
-        if eps is not None and not (math.isfinite(eps) and eps > 0):
-            raise ValueError("Epsilon must be finite and positive")
-        if weight_decay is not None and (
-            not math.isfinite(weight_decay) or weight_decay < 0
-        ):
-            raise ValueError("Weight decay must be finite and nonnegative")
+        selected: tuple[int, ...] = ()
+        try:
+            if lr is not None and (not math.isfinite(lr) or lr < 0):
+                raise ValueError("Learning rate must be finite and nonnegative")
+            if betas is not None and (
+                len(betas) != 2 or not all(0 <= beta < 1 for beta in betas)
+            ):
+                raise ValueError("Adam betas must be two values in [0, 1)")
+            # A reserved row has no gradient, and Adam divides zero by epsilon there.
+            if eps is not None and not (math.isfinite(eps) and eps > 0):
+                raise ValueError("Epsilon must be finite and positive")
+            if weight_decay is not None and (
+                not math.isfinite(weight_decay) or weight_decay < 0
+            ):
+                raise ValueError("Weight decay must be finite and nonnegative")
+            if not math.isfinite(max_grad_norm) or max_grad_norm < 0:
+                raise ValueError("max_grad_norm must be finite and nonnegative")
+            selected = self._select(slot)
+        finally:
+            # A rejected request votes for no slots in the same collective.
+            active = self._step_scales(selected)
+        if self._writer is not None:
+            self._writer.fence(selected)
+
         settings = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
         settings = {k: v for k, v in settings.items() if v is not None}
-        active = dict.fromkeys(selected, 1.0)
-        if self.forward_fn is None:
-            counts = self._counts[list(selected)]
-            if self._group is not None:
-                dist.all_reduce(counts, group=self._group)
-            world = dist.get_world_size(self._group) if self._group is not None else 1
-            active = {
-                i: world / n
-                for i, n in zip(selected, counts.tolist(), strict=True)
-                if n
-            }
-
-        norms = []
+        norms: dict[int, Tensor] = {}
         held: list[tuple[nn.Parameter, Tensor]] = []
         saved = [{k: g[k] for k in settings} for g in optimizer.param_groups]
         try:
@@ -505,7 +524,11 @@ class Trainer[Batch = dict]:
                     max_grad_norm=max_grad_norm,
                 )
                 if norm is not None:
-                    norms.append(norm)
+                    norms[i] = norm
+
+            metrics = StepMetrics.from_slot_norms(norms)
+            for i in metrics.skipped_slots:
+                del active[i]
 
             # AdamW skips leaves with grad=None, including weight decay and the
             # step counter. Keep the same optimizer groups for schedulers and DCP.
@@ -530,24 +553,30 @@ class Trainer[Batch = dict]:
             # Normalization and clipping are in place. After a failure the
             # caller must accumulate these adapters again.
             self.zero_grad(slot=slot)
-        return StepMetrics(
-            torch.linalg.vector_norm(torch.stack(norms)).item() if norms else 0.0
-        )
+        return metrics
 
     def add_adapter(self, config: LoRAConfig, *, slot: int = 0, seed: int = 0) -> None:
         """Initialize a vacant index on every rank between steps."""
-        from .adapters import AdapterSlot
+        from .adapters import AdapterSlot, agree_on_adapter
 
+        if self._group is not None:
+            agree_on_adapter(self._counts.device, (slot, config, seed), "add")
+        if self._writer is not None:
+            self._writer.fence((slot,))
         AdapterSlot(self.model, slot).initialize(config, self.optimizer, seed=seed)
         self._counts[slot] = 0
 
     def remove_adapter(self, *, slot: int = 0) -> None:
         """Clear one adapter and its optimizer state, retaining the reserved capacity."""
-        from .adapters import AdapterSlot
+        from .adapters import AdapterSlot, agree_on_adapter
 
+        if self._group is not None:
+            agree_on_adapter(self._counts.device, (slot,), "remove")
         adapter = AdapterSlot(self.model, slot)
         if adapter.config is None:
             raise ValueError(f"Adapter slot {slot} is already unloaded")
+        if self._writer is not None:
+            self._writer.fence((slot,))
         adapter.reset(None, self.optimizer)
         self._counts[slot] = 0
 
@@ -555,16 +584,46 @@ class Trainer[Batch = dict]:
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
     ) -> None:
         """Load a snapshot into one index. AdamW state starts fresh unless restored."""
-        from .checkpoint import load_adapter
+        from .adapters import agree_on_adapter
+        from .checkpoint import _stage_adapter
 
-        load_adapter(
-            self.model,
-            directory,
-            adapter_slot=slot,
-            optimizer=self.optimizer,
-            optimizer_state=optimizer_state,
-        )
+        if self._writer is not None:
+            self._writer.flush()
+        request = None
+        try:
+            commit = _stage_adapter(
+                self.model,
+                directory,
+                adapter_slot=slot,
+                optimizer=self.optimizer,
+                optimizer_state=optimizer_state,
+            )
+            request = (slot, optimizer_state, str(directory))
+        finally:
+            # A local read error must leave every rank's live state intact.
+            if self._group is not None:
+                agree_on_adapter(self._counts.device, request, "load")
+        commit()
         self._counts[slot] = 0
+
+    def save_adapter_async(
+        self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
+    ) -> AdapterSave:
+        """Snapshot one adapter while training continues. All ranks call in order.
+
+        Call wait() on every rank before consuming the files. A subsequent save,
+        load or normal context exit also waits and surfaces any writer error.
+        As with save_adapter(), pending gradients are excluded.
+        """
+        from .async_checkpoint import AdapterWriter
+
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before saving")
+        if self._writer is None:
+            self._writer = AdapterWriter(self.model)
+        return self._writer.save(
+            directory, slot=slot, optimizer=self.optimizer if optimizer_state else None
+        )
 
     def save_adapter(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
@@ -574,26 +633,20 @@ class Trainer[Batch = dict]:
         With optimizer_state, the snapshot also holds the adapter's AdamW
         moments and step counts. Pending gradients are not saved.
         """
-        from .checkpoint import save_adapter
+        from .checkpoint import _finish_snapshot, _stage_snapshot
 
-        optimizer = self.optimizer if optimizer_state else None
-        if not dist.is_initialized():
-            save_adapter(self.model, directory, adapter_slot=slot, optimizer=optimizer)
-            return
-        # EP owners gather expert factors. Replicas already hold identical weights.
-        success = torch.zeros(
-            (), dtype=torch.int32, device=next(self.model.parameters()).device
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before saving")
+        if self._writer is not None:
+            self._writer.flush()
+        write = _stage_snapshot(
+            self.model,
+            directory,
+            slot,
+            self.optimizer if optimizer_state else None,
+            collective=dist.is_initialized(),
         )
-        try:
-            if dist.get_rank() == 0 or getattr(self.model, "expert_parallel", None):
-                save_adapter(
-                    self.model, directory, adapter_slot=slot, optimizer=optimizer
-                )
-            success.fill_(1)
-        finally:
-            dist.broadcast(success, src=0)
-        if not success.item():
-            raise RuntimeError("Rank zero failed to export the adapter")
+        _finish_snapshot(self._counts.device, write)
 
 
 def _destroy_process_group() -> None:
@@ -666,6 +719,8 @@ def warmup(trainer: Trainer, microbatches: Sequence[Microbatch]) -> None:
 
 
 def _require_idle(trainer: Trainer) -> None:
+    if trainer._writer is not None:
+        trainer._writer.fence(range(len(trainer._params)))
     pending = any(
         p.grad is not None
         for group in trainer.optimizer.param_groups

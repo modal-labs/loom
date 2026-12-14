@@ -940,7 +940,9 @@ test = [
 
 [package.dev-dependencies]
 examples = [
+    { name = "einops" },
     { name = "ijson" },
+    { name = "puhu" },
     { name = "tiktoken" },
 ]
 
@@ -973,7 +975,9 @@ provides-extras = ["test", "dev"]
 
 [package.metadata.requires-dev]
 examples = [
+    { name = "einops", specifier = ">=0.8,<1" },
     { name = "ijson", specifier = ">=3.3,<4" },
+    { name = "puhu", specifier = ">=0.4.1,<0.5" },
     { name = "tiktoken", specifier = ">=0.14,<1" },
 ]
 
@@ -1800,6 +1804,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
     { url = "https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
     { url = "https://files.pythonhosted.org/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
+]
+
+[[package]]
+name = "puhu"
+version = "0.4.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/67/b8efc91d522ede658e961afbd71f54510acc5e18f79ba12085208cc2e480/puhu-0.4.1.tar.gz", hash = "sha256:353003a2fc2c9d08b13f28a7d05be5bf05404ffb88214662fc527c9de4f775bb", size = 51283, upload-time = "2026-05-25T18:11:13.282Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ca/44/5aa2d570aa3de9186f638298f243db43dfaf8e3708d9eb8ced40bb420f15/puhu-0.4.1-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:83045041f747f8e285fab69cc9ac731c38b41b0d6e2050dd6efd1a5cd4243242", size = 940297, upload-time = "2026-05-25T18:11:03.491Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/cb/c66d428afa4d3be942afab9bd4ebddbb64cb8ef44b31bd984dde4af66397/puhu-0.4.1-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:c9a1fb38e354320365dfb29bc44a0dd028b215675cbf52f31c0ed5ea592f9719", size = 880362, upload-time = "2026-05-25T18:11:05.591Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/df/dafd821813ed0f7b92f6817e1281fc396d981979ea2e99970333da7f262c/puhu-0.4.1-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:8dad6ac0e76998dc458fc49e489425a72449cac1ed64284159476d6e1dd12c7c", size = 958898, upload-time = "2026-05-25T18:11:07.55Z" },
+    { url = "https://files.pythonhosted.org/packages/14/e0/fd76cc93b5a452f2f35e0da5d7225d72959271965e55a650a957dd04ddb3/puhu-0.4.1-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a484c17b4e19ced9442726aade6e2dc627a02d84a3e380b808207f49f9f052a2", size = 984081, upload-time = "2026-05-25T18:11:09.985Z" },
+    { url = "https://files.pythonhosted.org/packages/38/63/b81d1b217b99cdecd56dcb747586df11da5b718ea5c0009b881585c687ed/puhu-0.4.1-cp38-abi3-win_amd64.whl", hash = "sha256:c51bb8e4683952236b823facf9419242481d0d425bbba981704bb2f92d94ebdd", size = 805166, upload-time = "2026-05-25T18:11:11.61Z" },
 ]
 
 [[package]]

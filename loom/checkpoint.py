@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import errno
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -15,7 +16,7 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.optim import Adam, AdamW
 
-from .adapters import AdapterSlot
+from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
@@ -262,10 +263,20 @@ def _adam_states(
     for key, param in params.items():
         if param not in groups:
             raise ValueError(f"The optimizer does not train {key}")
-        state = None if empty else optimizer.state.get(param)
-        states[key] = state or adam_state(
-            param, groups[param], master=master, staging=param.device if empty else None
-        )
+        if empty:
+            state = adam_state(
+                param, groups[param], master=master, staging=param.device
+            )
+        elif not (state := optimizer.state.get(param)):
+            # Saving a fresh slot must not allocate a whole optimizer on the GPU.
+            # Broadcast zeros from a scalar. Preserve the initial FP32 master.
+            state = adam_state(param.new_empty(()), groups[param], master=master)
+            for name, value in state.items():
+                if name == "master":
+                    state[name] = param.detach().float()
+                elif name != "step":
+                    state[name] = value.expand_as(param)
+        states[key] = state
     return states
 
 
@@ -284,6 +295,15 @@ def _owned_rows(
         raise ValueError(
             f"Incompatible adapter tensor {key}: {value.shape}, {value.dtype}"
         )
+    # Check the destination precision before replacing a live slot. A bad
+    # moment can poison a healthy adapter on its very next update.
+    if value.numel():
+        lo, hi = torch.aminmax(value)
+        bound = torch.finfo(target.dtype).max
+        if not (-bound <= lo.item() and hi.item() <= bound):
+            raise ValueError(f"Nonfinite or out-of-range adapter tensor {key}")
+        if key.endswith((".exp_avg_sq", ".max_exp_avg_sq")) and lo.item() < 0:
+            raise ValueError(f"Negative Adam second moment in {key}")
     return value
 
 
@@ -327,6 +347,22 @@ def _check_config(actual: dict[str, Any], expected: dict[str, Any]) -> None:
         raise ValueError("Unsupported adapter init_lora_weights for an unchanged base")
 
 
+def _finish_snapshot(device: torch.device, write: Callable[[], None] | None) -> None:
+    """Publish or join the writer, propagating failure to the other ranks."""
+    success = False
+    try:
+        if write is not None:
+            write()
+        success = True
+    finally:
+        if dist.is_initialized():
+            status = torch.tensor(int(success), device=device)
+            dist.all_reduce(status, op=dist.ReduceOp.MIN)
+            success = bool(status.item())
+    if not success:
+        raise RuntimeError("Another rank failed to export the adapter")
+
+
 def save_adapter(
     model: nn.Module,
     directory: str | Path,
@@ -344,36 +380,108 @@ def save_adapter(
     Pass the optimizer to also save the slot's AdamW state. Pending gradients
     are not saved.
     """
-    config, params, names = _adapter(
-        model, base_model_name_or_path, revision, adapter_slot
+    write = _stage_snapshot(
+        model,
+        directory,
+        adapter_slot,
+        optimizer,
+        base_model_name_or_path=base_model_name_or_path,
+        revision=revision,
+        collective=getattr(model, "expert_parallel", None) is not None,
     )
+    if getattr(model, "expert_parallel", None) is not None:
+        _finish_snapshot(next(model.parameters()).device, write)
+    elif write is not None:
+        write()
+
+
+@torch.no_grad()
+def _stage_snapshot(
+    model: nn.Module,
+    directory: str | Path,
+    slot: int,
+    optimizer: torch.optim.Optimizer | None,
+    *,
+    collective: bool,
+    stream: torch.cuda.Stream | None = None,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+) -> Callable[[], None] | None:
+    """Schedule copies in collective order. Only the writer keeps host tensors."""
     ep = getattr(model, "expert_parallel", None)
-    experts = _expert_leaves(model)
-    writer = ep is None or dist.get_rank() == 0
-    states = {} if optimizer is None else _adam_states(optimizer, params, empty=False)
-    tensors, moments = {}, {}
-    for key, param in params.items():
-        entries = {key: param.detach()}
-        entries.update((f"{key}.{n}", v) for n, v in states.get(key, {}).items())
-        rows = len(param) if param in experts else 1
-        for name, value in entries.items():
-            value = _logical_view(key, value, config["r"], rows)
-            if ep is not None and param in experts:
-                # Gather a single logical factor at a time in global expert order.
-                value = value.to(param.device).contiguous()
+    device = next(model.parameters()).device
+    writer = not collective or dist.get_rank() == 0
+    tensors: dict[str, Tensor] = {}
+    moments: dict[str, Tensor] = {}
+    copies: list[tuple[Tensor, Tensor | None, bool]] = []
+    # Keep at most one snapshot's worth of pinned memory, capped even when
+    # exporting large expert banks with moments. The rest uses pageable RAM.
+    pin_budget = 4 << 30 if stream is not None else 0
+    request = None
+    try:
+        config, params, names = _adapter(model, base_model_name_or_path, revision, slot)
+        experts = _expert_leaves(model)
+        states = (
+            {} if optimizer is None else _adam_states(optimizer, params, empty=False)
+        )
+        layout = []
+        for key, param in params.items():
+            entries = {key: param}
+            entries.update(
+                (f"{key}.{n}", v) for n, v in sorted(states.get(key, {}).items())
+            )
+            rows = len(param) if param in experts else 1
+            gather = ep is not None and param in experts
+            for name, value in entries.items():
+                value = _logical_view(key, value.detach(), config["r"], rows)
+                shape = value.shape
+                if gather:
+                    shape = torch.Size((ep.group.size() * len(value), *shape[1:]))
+                    layout.append((name, shape, value.dtype))
+                dst = None
+                if writer:
+                    size = shape.numel() * value.element_size()
+                    pin = value.is_cuda and size <= pin_budget
+                    dst = torch.empty(
+                        shape, dtype=value.dtype, device="cpu", pin_memory=pin
+                    )
+                    if pin:
+                        pin_budget -= size
+                    (tensors if name == key else moments)[name] = dst
+                if writer or gather:
+                    copies.append((value, dst, gather))
+        request = (slot, config, optimizer is not None, str(directory), layout)
+    finally:
+        if collective:
+            # Every rank must finish validation and host allocation before the
+            # first EP gather. A local exception otherwise strands its peers.
+            agree_on_adapter(device, request, "save")
+
+    if stream is not None:
+        stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for value, dst, gather in copies:
+            if stream is not None and value.is_cuda:
+                value.record_stream(stream)
+            if gather:
+                # Use one factor of scratch, released on the same stream as its copy.
+                assert ep is not None
+                value = value.to(device).contiguous()
                 full = value.new_empty((ep.group.size() * len(value), *value.shape[1:]))
                 dist.all_gather_into_tensor(full, value, group=ep.group)
                 value = full
-            if writer:
-                (tensors if name == key else moments)[name] = value.cpu().contiguous()
-    if writer:
-        _write_snapshot(
-            Path(directory),
-            config,
-            names,
-            tensors,
-            None if optimizer is None else moments,
-        )
+            if dst is not None:
+                dst.copy_(value, non_blocking=stream is not None)
+    if not writer:
+        return None
+    return partial(
+        _write_snapshot,
+        Path(directory),
+        config,
+        names,
+        tensors,
+        None if optimizer is None else moments,
+    )
 
 
 def _write_snapshot(
@@ -424,6 +532,29 @@ def load_adapter(
     The slot's AdamW state starts fresh unless optimizer_state restores the
     state saved beside the weights.
     """
+    _stage_adapter(
+        model,
+        directory,
+        base_model_name_or_path=base_model_name_or_path,
+        revision=revision,
+        adapter_slot=adapter_slot,
+        optimizer=optimizer,
+        optimizer_state=optimizer_state,
+    )()
+
+
+@torch.no_grad()
+def _stage_adapter(
+    model: nn.Module,
+    directory: str | Path,
+    *,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+    adapter_slot: int = 0,
+    optimizer: torch.optim.Optimizer | None = None,
+    optimizer_state: bool = False,
+) -> Callable[[], None]:
+    """Read and validate a snapshot before replacing any live state."""
     from safetensors.torch import load_file
 
     directory = Path(directory)
@@ -479,17 +610,22 @@ def load_adapter(
                     )
                 view, value = target, step
             copies.append((view, value))
-    if slot is not None:
-        slot.reset(requested, optimizer)
-    else:
-        for param in params.values():
-            param.grad = None
-            if optimizer is not None:
-                optimizer.state.pop(param, None)
-    for target, value in copies:
-        target.copy_(value)
-    for key, entry in states.items():
-        # A leaf that never stepped keeps no state, as after a fresh load.
-        if entry["step"].item():
-            assert optimizer is not None
-            optimizer.state[params[key]] = entry
+
+    @torch.no_grad()
+    def commit() -> None:
+        if slot is not None:
+            slot.reset(requested, optimizer)
+        else:
+            for param in params.values():
+                param.grad = None
+                if optimizer is not None:
+                    optimizer.state.pop(param, None)
+        for target, value in copies:
+            target.copy_(value)
+        for key, entry in states.items():
+            # A leaf that never stepped keeps no state, as after a fresh load.
+            if entry["step"].item():
+                assert optimizer is not None
+                optimizer.state[params[key]] = entry
+
+    return commit

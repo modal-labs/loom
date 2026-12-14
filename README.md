@@ -66,7 +66,21 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 
 The trainer allocates FP32 parameters and optimizer state for each LoRA slot. For fixed adapters, setting `lora_adapters` to a list of `LoRAConfig` allocates exact sizes.
 
-To keep optimizer state in addition to weights, pass `optimizer_state=True` to `save_adapter()` and `load_adapter()`.
+Packed scores are zero at document boundaries and padding. Prompt scores remain available even when excluded from the loss. If a slot has nonfinite gradients, `optim_step()` discards its gradients and reports it in `skipped_slots`. Healthy slots still step. If every computed norm is nonfinite, the call raises `FloatingPointError`.
+
+The host controls tenant access and must drain or invalidate queued requests before reusing a slot. Keep callbacks trusted because they see the entire local batch. All ranks must issue matching adapter operations.
+
+### Image training
+
+The [image example](examples/image_sft.py) uses Puhu to decode the image and trains a rank-32 adapter on the answer and its end token. The vision encoder and patch merger stay frozen.
+
+```bash
+uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu"
+```
+
+Use `--model` to select a [Qwen3.5, 3.6 or 3.8 preset](loom/models/README.md). The default is `qwen3.5-9b`. Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
+
+Pass one [`ImageFeatures`](loom/multimodal.py) per document in `Microbatch(images=...)`, using `None` for text-only documents. [`QwenVision.encode`](loom/models/qwen3_5/vision.py) takes expanded token IDs, normalized patches and the image grid. Loom masks image targets and keeps features and rotary positions aligned through packing, adapter sorting and CP.
 
 ### Custom losses and inputs
 
@@ -77,6 +91,19 @@ For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `f
 The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Use `combined` for BF16 LoRA with FP32 logits or `fused` for a frozen head with one target per row.
 
 ### Checkpoints
+
+`save_adapter_async()` snapshots a single slot. Each rank calls save and wait in the same order. Pass `optimizer_state=True` on save and load to resume AdamW. Pending gradients are excluded.
+
+```python
+save = trainer.save_adapter_async("step-100", slot=0, optimizer_state=True)
+trainer.forward_backward(next_batch)
+trainer.optim_step(slot=0)
+save.wait()  # Files are ready. Writer errors propagate to every rank.
+```
+
+One save can be outstanding. The next save, load or normal context exit waits for it. Trainer updates wait only for the relevant GPU reads. Rank zero stages the full export in host RAM, with up to 4 GiB of pinned tensor data. Prefer a fresh directory per checkpoint.
+
+For adapter files with EP or FSDP, reserve slots with `max_lora_rank` and initialize them with `add_adapter()` or `load_adapter()`.
 
 Base tensors keep Hugging Face paths such as `model.layers.0.self_attn.q_proj.weight`. [BlockScaledTensor](loom/block_scaled_tensor.py) preserves `*_blocks` and `*_scales` keys.
 

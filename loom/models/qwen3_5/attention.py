@@ -38,7 +38,6 @@ class RMSNorm(nn.Module):
 def rotary_tables(
     positions: Tensor, width: int, theta: float, dtype: torch.dtype
 ) -> tuple[Tensor, Tensor]:
-    # The three M-RoPE axes have identical positions for text.
     freqs = 1.0 / (
         theta
         ** (
@@ -46,7 +45,13 @@ def rotary_tables(
             / width
         )
     )
-    phase = positions.unsqueeze(-1).float() * freqs
+    if positions.ndim == 3:
+        # Qwen3.5 interleaves time, height and width over the 32 frequencies
+        # (11, 11, 10). Text positions are identical on all three axes.
+        axes = torch.arange(width // 2, device=positions.device) % 3
+        phase = positions.movedim(0, -1).float().index_select(-1, axes) * freqs
+    else:
+        phase = positions.unsqueeze(-1).float() * freqs
     phase = torch.cat((phase, phase), dim=-1)
     return phase.cos().to(dtype), phase.sin().to(dtype)
 

@@ -1,4 +1,4 @@
-"""Qwen hybrid text training. Keep the multimodal checkpoint's text prefix."""
+"""Qwen hybrid training with optional frozen image features."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from loom.numerics import DType
 
 from ..base import Model, run_layer
 from .attention import Attention, RMSNorm, gated_attention_flops, rotary_tables
+from .checkpoint import IMAGE_TOKEN_ID
 from .mlp import MLP, mlp_flops
 
 if TYPE_CHECKING:
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.context import DecoderContext
     from loom.layers.lora_config import LoRAConfig
+    from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing, TrainingConfig
 
@@ -100,13 +102,25 @@ class Decoder(nn.Module):
         positions: Tensor,
         packed: PackedDocuments | None,
         cp: ContextShard | None,
+        images: ImageBatch | None = None,
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
         with contiguous_context(cp) as layout:
             ids = layout.to_contiguous(ids)
             hidden = self.embed(ids)
-            rotary = rotary_tables(positions, self.rotary_dim, self.theta, hidden.dtype)
+            # Image rows follow the contiguous recurrent stream. Rotary
+            # positions follow the zigzag stream restored by attend().
+            if images is not None:
+                hidden.view(-1, hidden.size(-1)).index_copy_(
+                    0, images.indices, images.features.to(hidden.dtype)
+                )
+            rotary = rotary_tables(
+                images.position_ids if images is not None else positions,
+                self.rotary_dim,
+                self.theta,
+                hidden.dtype,
+            )
             local = layout.shard.position_ids if layout.shard is not None else positions
             inputs = SequenceInputs(ids, local, packed, layout, rotary)
             for layer in self.layers:
@@ -146,6 +160,12 @@ class Qwen3_5(Model):
         c = decoder.config
         self.model = nn.Module()
         self.model.add_module("language_model", decoder)
+        self.image_feature_width = (
+            c.hidden_size if isinstance(decoder, TextDecoder) else None
+        )
+        self.image_token_id = (
+            IMAGE_TOKEN_ID if isinstance(decoder, TextDecoder) else None
+        )
         self.vocab_size = c.vocab_size
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id if c.pad_token_id is not None else 248044
@@ -203,6 +223,20 @@ class Qwen3_5(Model):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
+        return self.forward_hidden_with_images(
+            input_ids, None, packed=packed, context_parallel=context_parallel
+        )
+
+    def forward_hidden_with_images(
+        self,
+        input_ids: Tensor,
+        images: ImageBatch | None,
+        *,
+        packed: PackedDocuments | None = None,
+        context_parallel: ContextShard | None = None,
+    ) -> Tensor:
+        if images is not None and self.image_feature_width is None:
+            raise ValueError("This decoder does not support image features")
         if context_parallel is not None:
             positions = context_parallel.position_ids
         elif packed is not None:
@@ -213,7 +247,7 @@ class Qwen3_5(Model):
             positions = torch.arange(
                 input_ids.size(1), device=input_ids.device
             ).expand_as(input_ids)
-        return self.backbone(input_ids, positions, packed, context_parallel)
+        return self.backbone(input_ids, positions, packed, context_parallel, images)
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5TextConfig", self.backbone.config)

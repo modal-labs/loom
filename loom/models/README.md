@@ -18,6 +18,9 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
 | [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
 
+[Image training](../../examples/image_sft.py) supports all Qwen3.5, 3.6 and 3.8
+presets, including MoE. The other presets currently accept text only in Loom.
+
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
 pads to a multiple of twice the CP degree and gives each rank an early and a
 late chunk (zigzag).

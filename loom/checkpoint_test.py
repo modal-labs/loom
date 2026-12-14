@@ -112,6 +112,10 @@ def test_strict_restore_checks_all_tensors_before_copy(tmp_path: Path) -> None:
     safetensors.save_file(broken, weights_file)
     with pytest.raises(ValueError, match="tensor"):
         load_adapter(model, path, **BASE)
+    broken[key] = torch.full_like(state[key], float("nan"))
+    safetensors.save_file(broken, weights_file)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        load_adapter(model, path, **BASE)
     for path, param in model.named_parameters():
         if ".lora_" in path:
             torch.testing.assert_close(param, state[f"base_model.model.{path}"])
