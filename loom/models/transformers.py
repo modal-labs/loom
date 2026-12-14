@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor, nn
 
+from loom.train import ActivationCheckpointing
+
 from .base import Model
 
 if TYPE_CHECKING:
@@ -112,8 +114,8 @@ class TransformersDecoder(Model):
             input_ids=input_ids, use_cache=False, **kwargs
         ).last_hidden_state
 
-    def set_layer_checkpointing(self, enabled: bool) -> None:
-        if not enabled:
+    def set_layer_checkpointing(self, policy: ActivationCheckpointing | None) -> None:
+        if policy is None or not policy.whole_layer:
             if self.backbone.is_gradient_checkpointing:
                 self.backbone.gradient_checkpointing_disable()
             return
@@ -125,5 +127,6 @@ class TransformersDecoder(Model):
             "context_fn": checkpoint_adapter_context,
         }
         self.backbone.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs=kwargs
+            gradient_checkpointing_kwargs=kwargs,
+            offload=policy is ActivationCheckpointing.LAYER_OFFLOAD,
         )

@@ -3,22 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
-import torch
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
 from loom.kernels.attention.residual import residual_attention
-from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
 
-from ..base import _count_expert_rows
+from ..base import _count_expert_rows, run_layer
 from ..moe import GatedMLP, LayerRouting, SigmoidRouter
 from ..mxfp4 import MXFP4ExpertBank, MXFP4Model
 from .checkpoint import KimiConfig
@@ -175,7 +171,6 @@ class KimiK3(MXFP4Model):
         self.output_attn_res_proj = nn.Linear(c.hidden_size, 1, bias=False)
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
-        self.checkpointing = False
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)
@@ -242,28 +237,18 @@ class KimiK3(MXFP4Model):
     ) -> Tensor:
         x = self.embed_tokens(input_ids)
         blocks = ()
-        # Keep residual block boundaries resident since every subsequent
-        # attention residual reads them. Other inputs are needed just once
-        # for replay. Spill these only for large checkpoint stacks.
-        offload = x.is_cuda and x.nbytes * len(self.layers) > 8 * 2**30
         for layer in self.decoder_layers():
-            args = (x, blocks, packed, layout, LayerRouting())
-            if self.checkpointing and self.training and torch.is_grad_enabled():
-                # Non-reentrant checkpoint installs its own inner save hook.
-                # The outer hook sees only the top-level tensor input x.
-                with (
-                    torch.autograd.graph.save_on_cpu(pin_memory=True)
-                    if offload and not layer.new_block
-                    else nullcontext()
-                ):
-                    update = checkpoint(
-                        layer,
-                        *args,
-                        use_reentrant=False,
-                        context_fn=checkpoint_adapter_context,
-                    )
-            else:
-                update = layer(*args)
+            # Later residual reads reuse each completed block on the GPU.
+            update = run_layer(
+                self.checkpointing,
+                layer,
+                x,
+                blocks,
+                packed,
+                layout,
+                LayerRouting(),
+                keep_input=layer.new_block,
+            )
             if layer.new_block:
                 blocks = (*blocks, x)
             x = update

@@ -12,7 +12,6 @@ from torch import nn
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
-from loom.train import ActivationCheckpointing
 
 from .moe import ExpertBank, RoutedModel
 
@@ -126,7 +125,7 @@ class MXFP4Model(RoutedModel):
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         policy = config.activation_checkpointing
-        self.checkpointing = policy == ActivationCheckpointing.LAYER
+        self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
         self._expert_backend = "cute"
         if config.expert_grad_rounding == "stochastic":
@@ -143,7 +142,7 @@ class MXFP4Model(RoutedModel):
             bank.grad_rng = self.rounding_rng
             # Layer checkpointing also releases the duplicate, interleaved
             # scales between layers. The E2M1 data always aliases the weights.
-            if self.checkpointing:
+            if policy and policy.whole_layer:
                 bank.release_operands()
         if config.parallelism.ep == 1:
             self._prepare_experts()

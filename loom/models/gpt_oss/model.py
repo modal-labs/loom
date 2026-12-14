@@ -375,9 +375,7 @@ def configure_gpt_oss_training(
 
         configure_dense(model.backbone, fuse_dense)
         model.loom_fuse_dense = fuse_dense
-    model.set_layer_checkpointing(
-        activation_checkpointing is ActivationCheckpointing.LAYER
-    )
+    model.set_layer_checkpointing(activation_checkpointing)
 
 
 def build_gpt_oss(

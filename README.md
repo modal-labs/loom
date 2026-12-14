@@ -71,10 +71,11 @@ The [packer](loom/token_file.py) keeps documents whole, resets positions and mas
 | `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates |
 | `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values |
 | `layer` | Entire layer, including attention, CP communication and MoE |
+| `layer_offload` | Same replay as `layer`, with inputs saved in pinned host memory |
+
+`layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
-
-Every policy uses the same 65,536-token default per CP group. With CP2, each GPU gets up to 32,768 tokens. For longer documents, set `--microbatch-tokens` high enough to fit the longest document including CP padding.
 
 ## Benchmark a fixed batch
 
@@ -94,7 +95,7 @@ Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. Fo
 
 The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
-LoRA targets depend on the preset. GPT-OSS defaults to Q/K/V/O, MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 weights.
+Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head.
 
 ### Metrics and traces
 

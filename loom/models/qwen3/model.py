@@ -52,8 +52,6 @@ class Qwen3(TransformersDecoder):
         attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        from loom.train import ActivationCheckpointing
-
         from .dense import configure_dense
 
         if (
@@ -68,7 +66,7 @@ class Qwen3(TransformersDecoder):
             enabled=config.fuse_dense,
             save_preactivation=policy.preactivation if policy else None,
         )
-        self.set_layer_checkpointing(policy is ActivationCheckpointing.LAYER)
+        self.set_layer_checkpointing(policy)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         config = self.backbone.config
