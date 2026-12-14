@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import call, patch
 
 import pytest
 import torch
@@ -191,9 +192,22 @@ def _compare(rank: int, root: Path) -> None:
         with pytest.raises(ValueError, match="expert_banks"):
             mesh.configure_fsdp(undeclared)
         assert not any(isinstance(m, FSDPModule) for m in undeclared.modules())
-        runner, optimizer = training_optimizer(
-            model, torch.device("cpu"), 0.001, parallelism=mesh
-        )
+        with patch.object(
+            FSDPModule,
+            "set_modules_to_forward_prefetch",
+            autospec=True,
+            side_effect=FSDPModule.set_modules_to_forward_prefetch,
+        ) as prefetch:
+            runner, optimizer = training_optimizer(
+                model, torch.device("cpu"), 0.001, parallelism=mesh
+            )
+        first, second = model.decoder_layers()
+        bank0, bank1 = model.expert_banks()
+        assert prefetch.call_args_list == [
+            call(first, [bank0]),
+            call(bank0, [second]),
+            call(second, [bank1]),
+        ]
         assert isinstance(model.lm_head, LoRALinear)
         dense = model.lm_head.lora_B.weight
         assert isinstance(dense, DTensor)
