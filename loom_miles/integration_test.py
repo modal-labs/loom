@@ -187,7 +187,9 @@ def _policy_scoring(rank: int, root: Path) -> None:
         init_gloo_group()
         experts = initialize_parallelism(parallelism(skipped.backend))
         torch.manual_seed(35)
-        model = build_model(skipped, device, expert_parallel=experts).float()
+        model = build_model(skipped, device).float()
+        assert experts is not None
+        model.configure_expert_parallel(experts, backend="torch")
 
         def gradients(config: TrainerConfig) -> tuple[dict, int, list, dict]:
             runner = PolicyRunner(model, config, device)
