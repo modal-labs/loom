@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-from ..base import ModelPreset
+from ..base import VisionLoader, VisionPreset
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -47,10 +47,16 @@ class KimiConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class KimiPreset(ModelPreset):
+class KimiPreset(VisionPreset):
     has_experts = True
     custom_tokenizer = True
     config: KimiConfig
+
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from .vision import build_vision
+
+        return build_vision
 
 
 PRESETS = {

@@ -16,6 +16,7 @@ from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
+from loom.models.vision import VisionEncoder
 
 from .model import Qwen3_5
 from .vision import QwenVision
@@ -98,6 +99,25 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
         {k: v.bfloat16() for k, v in hf.model.visual.state_dict().items()}, assign=True
     )
     torch.testing.assert_close(encoder.tower.state_dict(), hf.model.visual.state_dict())
+    # The public pixel API expands a single placeholder and retains Qwen's
+    # three-axis rotary positions, even when no chat template is involved.
+    processor = dict(
+        patch_size=4,
+        merge_size=2,
+        temporal_patch_size=2,
+        image_mean=[0.5] * 3,
+        image_std=[0.5] * 3,
+        size={"shortest_edge": 384, "longest_edge": 384},
+    )
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+    ids, image = VisionEncoder("qwen3.5-9b", "cpu", tmp_path).encode(
+        torch.tensor([122, 120, 123]), torch.full((3, 16, 24), 255, dtype=torch.uint8)
+    )
+    assert ids.tolist() == [122, *([120] * 6), 123]
+    reference = encoder.encode(ids, torch.ones(24, 96), torch.tensor([[1, 4, 6]]))
+    torch.testing.assert_close(image.features, reference.features)
+    torch.testing.assert_close(image.position_ids, reference.position_ids)
+
     assert isinstance(config.text_config, Qwen3_5TextConfig)
     model = Qwen3_5.dense(config.text_config)
     model.image_token_id = config.image_token_id

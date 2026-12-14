@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from loom.flops import FlopBatch, FlopCount
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
@@ -81,6 +82,17 @@ class ModelPreset:
     @property
     def tokenizer_source(self) -> tuple[str, str]:
         return self.checkpoint, self.revision
+
+
+type VisionLoader = Callable[[VisionCheckpoint, torch.device], ImageTower]
+
+
+class VisionPreset(ModelPreset, ABC):
+    """Load a frozen image tower independently of the decoder."""
+
+    @property
+    @abstractmethod
+    def vision_loader(self) -> VisionLoader: ...
 
 
 class Model(nn.Module, ABC):

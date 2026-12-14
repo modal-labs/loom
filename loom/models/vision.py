@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from functools import cached_property, partial
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from safetensors import safe_open
@@ -14,31 +16,51 @@ from torch import Tensor, nn
 
 from loom.multimodal import ImageFeatures
 
-from .deepseek_v41.checkpoint import DeepseekV41Preset
+from .base import VisionPreset
 from .factory import PRESETS
-from .glm5.checkpoint import Glm5Preset
-from .inkling2.checkpoint import Inkling2Preset
-from .kimi_k2.checkpoint import KimiK2Preset
-from .kimi_k3.checkpoint import KimiPreset
-from .qwen3_5.checkpoint import HybridPreset
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 VISION_MODELS = tuple(
-    name
-    for name, p in PRESETS.items()
-    if isinstance(
-        p, (HybridPreset, DeepseekV41Preset, KimiK2Preset, KimiPreset, Inkling2Preset)
-    )
-    or (isinstance(p, Glm5Preset) and p.flash)
+    name for name, preset in PRESETS.items() if isinstance(preset, VisionPreset)
 )
+
+
+type ExpandPlaceholder = Callable[[int], Tensor]
+
+
+@dataclass(frozen=True)
+class ImageTower:
+    """A frozen encoder and its decoder's placeholder token."""
+
+    image_token_id: int
+    encode: Callable[[Tensor, ExpandPlaceholder], tuple[Tensor, ImageFeatures]]
+
+    @classmethod
+    def from_features(
+        cls, image_token_id: int, project: Callable[[Tensor], Tensor]
+    ) -> ImageTower:
+        """Use ordinary token positions for projected rows."""
+
+        def encode(
+            rgb: Tensor, expand: ExpandPlaceholder
+        ) -> tuple[Tensor, ImageFeatures]:
+            features = project(rgb)
+            ids = expand(len(features))
+            return ids, ImageFeatures.from_tokens(ids, features, image_token_id)
+
+        return cls(image_token_id, encode)
 
 
 class VisionCheckpoint:
     """View the vision weights in a pinned preset or a local training snapshot."""
 
     def __init__(self, name: str, directory: str | Path | None = None) -> None:
-        if name not in VISION_MODELS:
+        preset = PRESETS.get(name)
+        if not isinstance(preset, VisionPreset):
             raise ValueError(f"{name} does not support images")
-        self.preset = PRESETS[name]
+        self.preset = preset
         self.directory = Path(directory) if directory is not None else None
 
     def path(self, filename: str) -> Path:
@@ -82,17 +104,14 @@ class VisionCheckpoint:
                     state[key] = reader.get_tensor(key).to(device=device, dtype=dtype)
         return state
 
-    def visual(self, device: torch.device | str) -> nn.Module:
+    def visual(
+        self, device: torch.device | str, config: PretrainedConfig | None = None
+    ) -> nn.Module:
         """Load the Hugging Face model.visual tower without constructing the decoder."""
         from accelerate import init_empty_weights
         from transformers import AutoConfig, AutoModel
 
-        if self.config["model_type"] == "qwen4_moe":
-            # The released Qwen4 tower shares the Qwen3.5 MoE layout.
-            from transformers import Qwen3_5MoeVisionConfig
-
-            config = Qwen3_5MoeVisionConfig.from_dict(self.config["vision_config"])
-        else:
+        if config is None:
             config = AutoConfig.from_pretrained(
                 str(self.path("config.json")), local_files_only=True
             ).vision_config
@@ -130,54 +149,10 @@ class VisionEncoder:
     def __init__(
         self, name: str, device: str | torch.device, directory: str | Path | None = None
     ) -> None:
-        from .qwen3_5.vision import QwenVision
-
         checkpoint = VisionCheckpoint(name, directory)
-        preset = checkpoint.preset
         self.device = torch.device(device)
-        self._qwen: QwenVision | None = None
-        self._features: Callable[[Tensor], Tensor]
-        if isinstance(preset, HybridPreset):
-            self._qwen = QwenVision.from_pretrained(name, device, directory)
-            self._processor = json.loads(
-                checkpoint.path("preprocessor_config.json").read_text()
-            )
-            self.image_token_id = self._qwen.image_token_id
-        elif isinstance(preset, (KimiK2Preset, KimiPreset)):
-            from .kimi_k3.vision import MoonViT
-
-            self._features = MoonViT(checkpoint, self.device)
-            self.image_token_id = checkpoint.config["media_placeholder_token_id"]
-        elif isinstance(preset, Glm5Preset):
-            from .glm5.vision import encode_image
-
-            config = json.loads(checkpoint.path("processor_config.json").read_text())[
-                "image_processor"
-            ]
-            self._features = partial(
-                encode_image, checkpoint.visual(device), config, device=self.device
-            )
-            self.image_token_id = checkpoint.config["image_token_id"]
-        else:
-            if isinstance(preset, Inkling2Preset):
-                from .inkling2.checkpoint import IMAGE_TOKEN_ID
-                from .inkling2.vision import encode_image
-
-                prefixes = ("model.visual.",)
-                self.image_token_id = IMAGE_TOKEN_ID
-            else:
-                from .deepseek_v41.vision import encode_image
-
-                prefixes = ("vision.", "aligner.", "image_")
-                self.image_token_id = checkpoint.config["image_token_id"]
-            keys = (key for key in checkpoint.weight_map if key.startswith(prefixes))
-            weights = checkpoint.load(keys, device)
-            self._features = partial(
-                encode_image,
-                checkpoint.config["vision_config"],
-                weights,
-                device=self.device,
-            )
+        self._tower = checkpoint.preset.vision_loader(checkpoint, self.device)
+        self.image_token_id = self._tower.image_token_id
 
     @torch.no_grad()
     def encode(self, input_ids: Tensor, rgb: Tensor) -> tuple[Tensor, ImageFeatures]:
@@ -208,12 +183,4 @@ class VisionEncoder:
                 (input_ids[:i], input_ids[i : i + 1].expand(count), input_ids[i + 1 :])
             ).to(self.device)
 
-        if self._qwen is not None:
-            from .qwen3_5.vision import image_patches
-
-            patches, grid = image_patches(rgb, self._processor)
-            ids = expand(len(patches) // self._processor["merge_size"] ** 2)
-            return ids, self._qwen.encode(ids, patches, grid)
-        features = self._features(rgb)
-        ids = expand(len(features))
-        return ids, ImageFeatures.from_tokens(ids, features, self.image_token_id)
+        return self._tower.encode(rgb, expand)

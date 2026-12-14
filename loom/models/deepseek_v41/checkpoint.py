@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..base import ModelPreset
+from ..base import VisionLoader, VisionPreset
 
 
-class DeepseekV41Preset(ModelPreset):
+class DeepseekV41Preset(VisionPreset):
     has_experts = True
+
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from .vision import build_vision
+
+        return build_vision
 
 
 PRESETS = {

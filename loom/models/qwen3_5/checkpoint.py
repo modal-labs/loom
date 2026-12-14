@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from loom.parallelism import owned_expert_range
 
-from ..base import ModelPreset
+from ..base import VisionLoader, VisionPreset
 
 IMAGE_TOKEN_ID = 248056
 
@@ -21,8 +21,14 @@ if TYPE_CHECKING:
     from .sparse import Qwen3_5Moe
 
 
-class HybridPreset(ModelPreset, ABC):
+class HybridPreset(VisionPreset):
     """Frozen BF16 text models with interleaved attention and Gated DeltaNet."""
+
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from .vision import build_vision
+
+        return build_vision
 
     @abstractmethod
     def build(self, parallelism: Parallelism | None) -> Qwen3_5: ...

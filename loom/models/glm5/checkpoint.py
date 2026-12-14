@@ -7,7 +7,7 @@ from functools import cached_property
 
 from loom.layers.moe_config import MoEActivation
 
-from ..base import ModelPreset
+from ..base import ModelPreset, VisionLoader, VisionPreset
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -55,11 +55,19 @@ class Glm5Config:
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
     has_experts = True
-    flash: bool = False
 
     def config(self) -> Glm5Config:
-        if not self.flash:
-            return Glm5Config()
+        return Glm5Config()
+
+
+class Glm5FlashPreset(Glm5Preset, VisionPreset):
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from .vision import build_vision
+
+        return build_vision
+
+    def config(self) -> Glm5Config:
         return Glm5Config(
             hidden_size=4096,
             mla_norm_eps=1e-5,
@@ -86,7 +94,7 @@ PRESETS = {
     "glm-5.3": Glm5Preset(
         "zai-org/GLM-5.3", "ba32f8c19c8738e2c57c71798c601d477a7bf844"
     ),
-    "glm-5.3-flash": Glm5Preset(
-        "zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c", flash=True
+    "glm-5.3-flash": Glm5FlashPreset(
+        "zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
     ),
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
@@ -12,7 +13,7 @@ from torch.nn import functional as F
 
 from loom.multimodal import ImageFeatures
 
-from ..vision import VisionCheckpoint, merged_patches
+from ..vision import ExpandPlaceholder, ImageTower, VisionCheckpoint, merged_patches
 from .checkpoint import IMAGE_TOKEN_ID, HybridPreset
 
 if TYPE_CHECKING:
@@ -22,6 +23,18 @@ if TYPE_CHECKING:
     )
 
     type VisionTower = Qwen3_5VisionModel | Qwen3_5MoeVisionModel
+
+
+def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
+    encoder = QwenVision.from_checkpoint(checkpoint, device)
+    processor = json.loads(checkpoint.path("preprocessor_config.json").read_text())
+
+    def encode(rgb: Tensor, expand: ExpandPlaceholder) -> tuple[Tensor, ImageFeatures]:
+        patches, grid = image_patches(rgb, processor)
+        ids = expand(len(patches) // processor["merge_size"] ** 2)
+        return ids, encoder.encode(ids, patches, grid)
+
+    return ImageTower(encoder.image_token_id, encode)
 
 
 class QwenVision:
@@ -41,10 +54,23 @@ class QwenVision:
         directory: str | Path | None = None,
     ) -> Self:
         """Read only model.visual.* from the same pinned checkpoint as the decoder."""
-        checkpoint = VisionCheckpoint(name, directory)
+        return cls.from_checkpoint(VisionCheckpoint(name, directory), device)
+
+    @classmethod
+    def from_checkpoint(
+        cls, checkpoint: VisionCheckpoint, device: torch.device | str
+    ) -> Self:
         if not isinstance(checkpoint.preset, HybridPreset):
-            raise ValueError(f"Expected a multimodal Qwen preset, got {name!r}")
-        tower = cast("VisionTower", checkpoint.visual(device))
+            raise ValueError("Expected a multimodal Qwen preset")
+        config = None
+        if checkpoint.config["model_type"] == "qwen4_moe":
+            # The released Qwen4 tower shares the Qwen3.5 MoE layout.
+            from transformers import Qwen3_5MoeVisionConfig
+
+            config = Qwen3_5MoeVisionConfig.from_dict(
+                checkpoint.config["vision_config"]
+            )
+        tower = cast("VisionTower", checkpoint.visual(device, config))
         return cls(tower, checkpoint.config["image_token_id"])
 
     @torch.no_grad()

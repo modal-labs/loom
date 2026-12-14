@@ -51,6 +51,8 @@ def test_glm_padded_image_and_target_mask(tmp_path: Path) -> None:
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(weights, "vision.safetensors")})
     )
+    with pytest.raises(ValueError, match="does not support images"):
+        VisionEncoder("glm-5.3", "cpu", tmp_path)
     encoder = VisionEncoder("glm-5.3-flash", "cpu", tmp_path)
     # A white 4x5 image becomes two adjacent 4x4 tiles, with black padding.
     pixels = torch.full((3, 4, 5), 255, dtype=torch.uint8)

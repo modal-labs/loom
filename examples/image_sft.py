@@ -1,4 +1,4 @@
-"""One image SFT update on a frozen vision tower and decoder with LoRA."""
+"""One Qwen image SFT update with a frozen vision tower and a rank-32 adapter."""
 
 from __future__ import annotations
 
@@ -13,15 +13,15 @@ from torch import Tensor
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom.models import PRESETS, build_model
-from loom.models.glm5.checkpoint import Glm5Preset
-from loom.models.inkling2.checkpoint import Inkling2Preset
-from loom.models.kimi_k2.checkpoint import KimiK2Preset
-from loom.models.kimi_k3.checkpoint import KimiPreset
 from loom.models.qwen3_5.checkpoint import HybridPreset
-from loom.models.vision import VISION_MODELS, VisionEncoder
+from loom.models.vision import VisionEncoder
 from loom.train import training_device
 
 from .prepare_data import load_tokenizer
+
+QWEN_MODELS = tuple(
+    name for name, preset in PRESETS.items() if isinstance(preset, HybridPreset)
+)
 
 
 def _pixels(path: Path) -> Tensor:
@@ -29,52 +29,6 @@ def _pixels(path: Path) -> Tensor:
     image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
     data = torch.frombuffer(bytearray(image.to_bytes()), dtype=torch.uint8)
     return data.view(image.height, image.width, -1).permute(2, 0, 1)
-
-
-def _conversation(
-    model: str, question: str, answer: str, height: int, width: int
-) -> tuple[list[int], list[int]]:
-    """Render one image placeholder. Keep the model-specific assistant delimiters."""
-    preset = PRESETS[model]
-    tokenizer = load_tokenizer(model)
-    content = [{"type": "image"}, {"type": "text", "text": question}]
-    messages: list[dict] = [{"role": "user", "content": content}]
-    options: dict = dict(tokenize=True, return_dict=False)
-    if isinstance(preset, (KimiK2Preset, KimiPreset)):
-        options["thinking"] = False
-        if isinstance(preset, KimiPreset):
-            options["image_prompts"] = [
-                f"<|media_begin|>image {width}x{height}<|media_content|><|media_pad|><|media_end|>"
-            ]
-    else:
-        options["enable_thinking"] = False
-        if isinstance(preset, Inkling2Preset):
-            options["reasoning_effort"] = "none"
-    prefix = tokenizer.apply_chat_template(
-        messages, add_generation_prompt=True, **options
-    )
-    prefix = cast(list[int], prefix)
-    if isinstance(preset, HybridPreset):
-        return prefix, tokenizer.encode(
-            answer + tokenizer.eos_token, add_special_tokens=False
-        )
-    messages.append({"role": "assistant", "content": answer})
-    full = tokenizer.apply_chat_template(
-        messages, add_generation_prompt=False, **options
-    )
-    full = cast(list[int], full)
-    if isinstance(preset, Inkling2Preset):
-        # Inkling omits the assistant header from its generation prompt.
-        prefix += tokenizer.encode(
-            "<|message_model|><|content_text|>", add_special_tokens=False
-        )
-    elif isinstance(preset, Glm5Preset):
-        # GLM opens a thinking block and omits the final stop marker.
-        prefix += tokenizer.encode("</think>", add_special_tokens=False)
-        full.append(tokenizer.eos_token_id)
-    if full[: len(prefix)] != prefix:
-        raise ValueError("The assistant turn must extend the image prompt")
-    return prefix, full[len(prefix) :]
 
 
 @torch.no_grad()
@@ -87,12 +41,23 @@ def image_batch(
     *,
     directory: Path | None = None,
 ) -> Microbatch:
-    rgb = _pixels(image)
-    prefix, reply = _conversation(model, question, answer, rgb.size(1), rgb.size(2))
-    if not reply:
-        raise ValueError("Expected a nonempty assistant reply")
+    if model not in QWEN_MODELS:
+        raise ValueError("This example uses Qwen's image chat template")
+    tokenizer = load_tokenizer(model)
+    content = [{"type": "image"}, {"type": "text", "text": question}]
+    messages: list[dict] = [{"role": "user", "content": content}]
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        tokenize=True,
+        return_dict=False,
+    )
+    reply = tokenizer.encode(answer + tokenizer.eos_token, add_special_tokens=False)
+    ids = torch.tensor(cast(list[int], prompt) + reply)
+
     encoder = VisionEncoder(model, device, directory)
-    tokens, features = encoder.encode(torch.tensor(prefix + reply), rgb)
+    tokens, features = encoder.encode(ids, _pixels(image))
     mask = torch.zeros_like(tokens, dtype=torch.bool)
     mask[-len(reply) :] = True
     return Microbatch(tokens[None], loss_mask=mask[None], images=(features,))
@@ -103,7 +68,7 @@ def main() -> None:
     parser.add_argument("image", type=Path)
     parser.add_argument("question")
     parser.add_argument("answer")
-    parser.add_argument("--model", choices=VISION_MODELS, default="qwen3.5-9b")
+    parser.add_argument("--model", choices=QWEN_MODELS, default="qwen3.5-9b")
     parser.add_argument("--output", type=Path, default=Path("image-adapter"))
     args = parser.parse_args()
     with training_device() as device:
@@ -122,9 +87,7 @@ def main() -> None:
             parallelism=layout, head_chunk_size=4096, head_backend="combined"
         )
         with Trainer(model, config, lr=1e-5) as trainer:
-            trainer.add_adapter(
-                LoRAConfig(rank=32, train_mlp=PRESETS[args.model].supports_mlp_lora)
-            )
+            trainer.add_adapter(LoRAConfig(rank=32))
             metrics = trainer.forward_backward(batch)
             trainer.optim_step()
             trainer.save_adapter(args.output)

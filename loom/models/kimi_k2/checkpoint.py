@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-from ..base import ModelPreset
+from ..base import VisionLoader, VisionPreset
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -44,9 +44,15 @@ class KimiK2Config:
     routed_scaling_factor: float = 2.827
 
 
-class KimiK2Preset(ModelPreset):
+class KimiK2Preset(VisionPreset):
     has_experts = True
     custom_tokenizer = True
+
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from ..kimi_k3.vision import build_vision
+
+        return build_vision
 
 
 PRESETS = {

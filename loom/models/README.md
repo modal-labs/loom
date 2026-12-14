@@ -5,22 +5,19 @@ defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, the MLP and the output head by default.
 
-| Architecture | Presets | Context |
-| --- | --- | ---: |
-| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 |
-| [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 |
-| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 |
-| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
-| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
-| [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214` | 1,048,576 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 |
-| [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
-| [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
-
-[Image training](../../examples/image_sft.py) supports Qwen3.5, 3.6, 3.8 and 4,
-Inkling 2, DeepSeek V4.1 Flash, all Kimi presets and GLM-5.3-Flash.
-GPT-OSS, Qwen3 and GLM-5.3 are text-only.
+| Architecture | Presets | Context | [Images](../../README.md#image-training) |
+| --- | --- | ---: | :---: |
+| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | No |
+| [Qwen3](qwen3/) | `qwen3-4b`, `qwen3-8b`, `qwen3-4b-fp8`, `qwen3-8b-fp8` | 40,960 | No |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`, `qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Yes |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 | Yes |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Yes |
+| [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Yes |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214` | 1,048,576 | Yes |
+| [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Yes |
+| [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Yes |
+| [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | No |
+| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Yes |
 
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
 pads to a multiple of twice the CP degree and gives each rank an early and a

@@ -72,15 +72,15 @@ The host controls tenant access and must drain or invalidate queued requests bef
 
 ### Image training
 
-The [image example](examples/image_sft.py) decodes one still image with Puhu and trains a rank-32 adapter on the answer and turn ending. The vision encoder and projector stay frozen.
+The [Qwen example](examples/image_sft.py) decodes one still image with Puhu and trains a rank-32 adapter on the answer and turn ending. The vision encoder and projector stay frozen.
 
 ```bash
-uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu" --model inkling-2-mini
+uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu" --model qwen3.5-9b
 ```
 
-Choose a [vision preset](loom/models/README.md) with `--model` (default `qwen3.5-9b`). Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
+The example accepts Qwen3.5, 3.6, 3.8 and 4 presets. Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
 
-You can reuse a [`VisionEncoder`](loom/models/vision.py) to prepare documents ahead of training. Supply a 1-D prompt with one image placeholder and CPU uint8 pixels in RGB or RGBA order `[C, H, W]`.
+For any [preset with image support](loom/models/README.md), format the prompt in your application and pass 1-D token IDs with one `encoder.image_token_id` placeholder to [`VisionEncoder`](loom/models/vision.py). Supply CPU uint8 pixels in RGB or RGBA order `[C, H, W]`.
 
 ```python
 from loom import Microbatch

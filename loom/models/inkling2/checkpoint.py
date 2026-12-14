@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from loom.numerics import DType
 
-from ..base import ModelPreset
+from ..base import VisionLoader, VisionPreset
 
 IMAGE_TOKEN_ID = 200054  # <|unused_200054|> in the checkpoint's chat template
 
@@ -71,11 +71,17 @@ class Inkling2Config:
 
 
 @dataclass(frozen=True)
-class Inkling2Preset(ModelPreset):
+class Inkling2Preset(VisionPreset):
     config: Inkling2Config
 
     has_experts = True
     supports_mlp_lora = False
+
+    @property
+    def vision_loader(self) -> VisionLoader:
+        from .vision import build_vision
+
+        return build_vision
 
 
 PRESETS = {
