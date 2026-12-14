@@ -247,7 +247,7 @@ uv run ty check
 
 Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
 
-The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache. Omit `-n` and `--maxschedchunk` for serial runs. Builds exclude tests and the two-layer GPT-OSS fixture.
+The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Omit `-n` and `--maxschedchunk` for serial runs. Builds exclude tests and the two-layer GPT-OSS fixture.
 
 ## License
 

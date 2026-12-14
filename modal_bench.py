@@ -1,11 +1,16 @@
 """Run Loom on Modal. LOOM_GPU=GB200:16 uses four hosts on one NVLink fabric."""
 
 import argparse
+import hashlib
 import os
+import platform as host_platform
+import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 import modal
@@ -57,12 +62,91 @@ train_image = examples_image.add_local_python_source(
 if source_package := os.environ.get("LOOM_MODEL_PACKAGE"):
     image = image.add_local_python_source(source_package)
 
+# Function.with_options replaces volumes, so callers pass these again.
+kernels = modal.Volume.from_name("loom-test-kernels", version=2, create_if_missing=True)
+kernel_volumes: dict[str | PurePosixPath, modal.Volume | modal.CloudBucketMount] = {
+    "/cache": kernels
+}
 
-@app.function(image=train_image, gpu=worker_gpu, cpu=8, timeout=3600)
+
+def _kernel_cache_env(directory: Path) -> dict[str, str]:
+    driver_cache = directory / "cuda"
+    driver_cache.mkdir(parents=True, exist_ok=True)
+    # QuACK's own source hash doesn't cover Loom's custom epilogue classes.
+    # Images differ in test files, so hash only what they all ship.
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    for path in sorted((root / "loom/kernels").rglob("*.py")):
+        if not path.name.endswith(("_test.py", "_testing.py")):
+            digest.update(path.relative_to(root).as_posix().encode())
+            digest.update(path.read_bytes())
+    return {
+        "CUDA_CACHE_PATH": str(driver_cache),
+        # Fetching each Triton IR file remotely costs more than recompiling.
+        # Share these kernels across ranks and pytest workers on this host.
+        "TRITON_CACHE_DIR": "/tmp/loom-triton",
+        "TILELANG_CACHE_DIR": "/tmp/loom-tilelang",
+        "FLA_CACHE_RESULTS": "1",
+        "TORCHINDUCTOR_CACHE_DIR": str(directory / "inductor"),
+        "QUACK_CACHE_DIR": str(directory / "quack" / digest.hexdigest()[:16]),
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": str(directory / "fa4"),
+        "CUTE_DSL_CACHE_DIR": str(directory / "cute"),
+        "MOK_CUTEDSL_CACHE_DIR": str(directory / "mok"),
+    }
+
+
+def _copy_tuning(source: Path, destination: Path) -> None:
+    # Triton keys these timings by backend, kernel, input signature and configs.
+    # Reusing them compiles just the winning FLA kernels on a fresh worker.
+    for result in source.glob("*/*.autotune.json"):
+        target = destination / result.relative_to(source)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(result, target)
+
+
+@contextmanager
+def kernel_cache() -> Generator[dict[str, str]]:
+    """Reuse compiled kernels in a child process and publish its new ones."""
+    # Compiled objects contain both host code and GPU code.
+    capability = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
+    ).splitlines()[0]
+    machine = host_platform.machine()
+    directory = Path("/cache") / f"{machine}-sm{capability.replace('.', '')}"
+    env = _kernel_cache_env(directory)
+    local = Path(env["TRITON_CACHE_DIR"])
+    shared = directory / "triton-tuning"
+    _copy_tuning(shared, local)
+    # TileLang treats a partially published kernel directory as a hard error.
+    # Share a complete snapshot across workers and compile on local disk.
+    tilelang = Path(env["TILELANG_CACHE_DIR"])
+    snapshot = directory / "tilelang.tar"
+    if snapshot.exists():
+        shutil.unpack_archive(snapshot, tilelang, filter="data")
+    try:
+        yield env
+        if tilelang.is_dir():
+            with TemporaryDirectory(dir=directory) as temp:
+                archive = shutil.make_archive(f"{temp}/cache", "tar", tilelang)
+                os.replace(archive, snapshot)
+    finally:
+        _copy_tuning(local, shared)
+        kernels.commit()
+
+
+@app.function(
+    image=train_image, gpu=worker_gpu, cpu=8, timeout=3600, volumes=kernel_volumes
+)
 def train_on_gpu(args: list[str], files: modal.Volume) -> dict[str, list[str]]:
-    subprocess.run(
-        [sys.executable, "-m", "examples.train", *args], cwd="/root", check=True
-    )
+    with kernel_cache() as cache:
+        subprocess.run(
+            [sys.executable, "-m", "examples.train", *args],
+            cwd="/root",
+            env={**os.environ, **cache},
+            check=True,
+        )
     artifacts = {}
     for name in ("output", "traces"):
         directory = Path("/loom-run") / name
@@ -106,6 +190,7 @@ def _gather_traces(master: str, rank: int, directory: Path) -> None:
     gpu=worker_gpu,
     cpu=8,
     timeout=3600,
+    volumes=kernel_volumes,
     experimental_options={"fabric_size": hosts} if hosts > 1 else None,
 )
 @(modal.clustered(size=hosts, rdma=True) if hosts > 1 else _single_node)
@@ -143,24 +228,25 @@ def benchmark(
             if manifest is not None:
                 path.with_suffix(".json").write_bytes(manifest)
             args = (*args, "--token-file", str(path))
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "torch.distributed.run",
-                *rendezvous,
-                "--nproc-per-node=gpu",
-                "--module",
-                "loom.bench",
-                *args,
-                *(["--trace-dir", str(traces)] if collect_traces else []),
-                "--output",
-                str(report),
-            ],
-            cwd="/root",
-            env=env,
-            check=True,
-        )
+        with kernel_cache() as cache:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    *rendezvous,
+                    "--nproc-per-node=gpu",
+                    "--module",
+                    "loom.bench",
+                    *args,
+                    *(["--trace-dir", str(traces)] if collect_traces else []),
+                    "--output",
+                    str(report),
+                ],
+                cwd="/root",
+                env={**env, **cache},
+                check=True,
+            )
         if collect_traces and hosts > 1:
             _gather_traces(master, rank, traces)
         if rank:
@@ -193,7 +279,10 @@ def main(*args: str) -> str:
         # Large frozen embedding tables share one pinned allocation per host.
         full_node = worker_gpu in ("GB200:4", "B300:8")
         remote = benchmark.with_options(
-            volumes={"/models": modal.Volume.from_name(volume).read_only()},
+            volumes={
+                **kernel_volumes,
+                "/models": modal.Volume.from_name(volume).read_only(),
+            },
             env={"HF_HUB_CACHE": "/models", "HF_HUB_OFFLINE": "1"},
             memory=320 * 1024 if full_node else None,
             cpu=24 if full_node else None,
