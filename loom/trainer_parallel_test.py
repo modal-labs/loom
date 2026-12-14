@@ -255,8 +255,9 @@ def _rejections(rank: int) -> None:
             trainer.forward(stray if rank == 0 else Microbatch(row))
         refuse(trainer, {"invalid or unloaded": stray})
         wrapped = DistributedDataParallel(model)
-        with pytest.raises(TypeError, match="unwrapped"):
+        with pytest.raises(TypeError, match="not a DistributedDataParallel"):
             train_step(wrapped, trainer.optimizer, [Microbatch(row)])
+        assert {int(s["step"]) for s in trainer.optimizer.state.values()} == {1}
 
 
 @reference_attention()

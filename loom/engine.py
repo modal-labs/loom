@@ -653,8 +653,8 @@ def train_step(
     if isinstance(model, DistributedDataParallel):
         # Its token counts would stay local while the wrapper averages gradients.
         raise TypeError(
-            "Loom reduces replica gradients itself. Pass the unwrapped model "
-            "returned by training_optimizer"
+            "Loom reduces replica gradients itself. Give training_optimizer "
+            "and train_step the model, not a DistributedDataParallel wrapper"
         )
     device = microbatches[0].input_ids.device
     if any(batch.input_ids.device != device for batch in microbatches):

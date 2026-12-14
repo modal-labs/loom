@@ -193,9 +193,10 @@ class Trainer[Batch = dict]:
     loaders read only the local shard when the group exists before
     build_model, as it does inside training_device().
 
-    Replicas start from rank 0's weights. broadcast_buffers also copies rank
-    0's buffers, once, when the context starts. A model whose forward updates
-    a buffer keeps it synchronized itself.
+    Without EP or FSDP, replicas start from rank 0's weights, and
+    broadcast_buffers also copies rank 0's buffers, once, when the context
+    starts. A model whose forward updates a buffer keeps it synchronized
+    itself. EP and FSDP ranks keep the weights and buffers they were built with.
     """
 
     def __init__(

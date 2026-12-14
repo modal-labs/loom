@@ -470,11 +470,12 @@ def load_adapter(
             view = _logical_view(key, target, config["r"], rows)
             value = _owned_rows(name, state[name], view, owner)
             if not target.ndim:
-                step = value[0]
-                if not ((value == step).all() and step >= 0 and step % 1 == 0):
+                # Judge every saved row, so all ranks accept or all refuse.
+                saved, step = state[name], value[0]
+                if not ((saved == step).all() and step >= 0 and step % 1 == 0):
                     raise ValueError(
-                        f"Incompatible adapter tensor {name}: expected one whole "
-                        "step count for this rank's experts"
+                        f"Incompatible adapter tensor {name}: expected one "
+                        "nonnegative whole step count"
                     )
                 view, value = target, step
             copies.append((view, value))

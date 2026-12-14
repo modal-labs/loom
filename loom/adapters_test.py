@@ -164,6 +164,17 @@ def _resume_distributed(rank: int, root: Path) -> None:
             for p, weight, entry in zip(leaves, expected, history, strict=True):
                 assert torch.equal(p, weight)
                 assert all(torch.equal(state[p][k], v) for k, v in entry.items())
+
+            # Ranks judge every saved row, so they refuse a bad file together.
+            training.save_adapter(root / "bad", optimizer_state=True)
+            file = root / "bad" / "loom_optimizer.safetensors"
+            if rank == 0:
+                saved = load_file(file)
+                key = next(k for k, v in saved.items() if v.shape == (4,))
+                save_file({**saved, key: torch.tensor([4.0, 4.0, 3.0, 3.0])}, file)
+            dist.barrier()
+            with pytest.raises(ValueError, match="whole step count"):
+                training.load_adapter(root / "bad", optimizer_state=True)
     finally:
         dist.destroy_process_group()
 
@@ -185,12 +196,16 @@ def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
         assert saved.keys() == again.keys()
         assert all(torch.equal(saved[key], again[key]) for key in saved)
 
-        # Expert rows that one rank would own must agree on their step.
+        # Every expert row must hold the same nonnegative whole step.
         key = next(k for k, v in saved.items() if k.endswith(".step") and len(v) > 1)
-        saved[key][0] += 1
-        save_file(saved, tmp_path / "serial" / file)
-        with pytest.raises(ValueError, match="one whole step count"):
-            training.load_adapter(tmp_path / "serial", optimizer_state=True)
+        for bad in ([3, 2, 2, 2], [-1] * 4, [0.5] * 4):
+            save_file(
+                {**saved, key: torch.tensor(bad).float()}, tmp_path / "serial" / file
+            )
+            with pytest.raises(ValueError, match="whole step count"):
+                training.load_adapter(tmp_path / "serial", optimizer_state=True)
+            state = training.optimizer.state.values()
+            assert {int(entry["step"]) for entry in state} == {2}
 
 
 def _swap_distributed(rank: int, root: Path) -> None:
