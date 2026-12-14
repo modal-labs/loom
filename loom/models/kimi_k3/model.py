@@ -15,8 +15,8 @@ from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
 
 from ..base import _count_expert_rows, run_layer
+from ..fp4 import FP4Model, MXFP4ExpertBank
 from ..moe import GatedMLP, LayerRouting, SigmoidRouter
-from ..mxfp4 import MXFP4ExpertBank, MXFP4Model
 from .checkpoint import KimiConfig
 
 if TYPE_CHECKING:
@@ -131,7 +131,7 @@ class Layer(nn.Module):
         return x + self.block_sparse_moe(hidden, routes)
 
 
-class KimiK3(MXFP4Model):
+class KimiK3(FP4Model):
     lora_attention_targets = tuple(
         f"self_attn.{name}"
         for name in (
@@ -193,12 +193,6 @@ class KimiK3(MXFP4Model):
         for layer in self.decoder_layers():
             if isinstance(layer.self_attn, KDA):
                 layer.self_attn.recompute_gate = self._save_preactivation is not None
-            if layer.mlp is not None:
-                layer.mlp.save_preactivation = self._save_preactivation
-            if layer.block_sparse_moe is not None:
-                layer.block_sparse_moe.shared_experts.save_preactivation = (
-                    self._save_preactivation
-                )
 
     def expert_row_counts(
         self,
