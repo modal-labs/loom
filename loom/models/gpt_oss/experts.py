@@ -12,11 +12,6 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.hardware import require_training_gpu
-from loom.layers.adapter_routing import (
-    AdapterRouting,
-    current_adapter_routing,
-    use_adapter_routing,
-)
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
@@ -96,82 +91,6 @@ def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
     return mlp.experts(rows, indices, scores).reshape_as(hidden_states), scores
 
 
-def _distributed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
-    """Route token copies to their owners and mix them in HF's global expert order."""
-    from loom.kernels.moe.routed_rows import DispatchRows, PermuteRows
-    from loom.layers.moe import _Exchange, _invert, _plan
-
-    bank, group = mlp.experts, mlp.experts.expert_group
-    rows = hidden_states.reshape(-1, bank.hidden_size)
-    _, scores, indices = mlp.router(rows)
-    indices, choices = indices.sort(dim=1)
-    if torch.is_grad_enabled() and not rows.requires_grad:
-        # All owners enter the return and dispatch adjoints, even if one
-        # source has only frozen projections or its local experts get no rows.
-        rows = rows.detach().requires_grad_()
-    adapters = getattr(bank, "expert_lora", None)
-    nslots = adapters.num_adapters if adapters is not None else 1
-    local = bank.num_experts
-    routing = current_adapter_routing()
-    keys = indices
-    if nslots > 1:
-        slots = routing.slots[:, None] if routing is not None else 0
-        # For each destination, group by adapter then local expert. This lets
-        # the ordinary owner-side bank use its existing per-token adapter API.
-        keys = (indices // local * nslots + slots) * local + indices % local
-    routes = _plan(keys, nslots * local, group)
-    inverse = _invert(routes.order)
-    top_k = indices.size(1)
-    payload = (
-        torch.cat((rows, adapters.source_gate_up(rows)), dim=1)
-        if adapters is not None
-        else rows
-    )
-    send = DispatchRows.apply(payload, routes.order // top_k, inverse, top_k)
-    incoming = _Exchange.apply(send, routes.send, routes.receive, group, False)
-    local_y = incoming[:, : bank.hidden_size].to(rows.dtype)
-    if incoming.size(0):
-        assert routes.local_order is not None
-        recv_inverse = _invert(routes.local_order)
-        received = PermuteRows.apply(incoming, routes.local_order, recv_inverse)
-        x = received[:, : bank.hidden_size].to(rows.dtype).contiguous()
-        lora_kwargs = (
-            {"source_lora": received[:, bank.hidden_size :]}
-            if adapters is not None
-            else {}
-        )
-        ids = torch.arange(nslots * local, device=x.device).repeat_interleave(
-            torch.diff(routes.ends, prepend=routes.ends.new_zeros(1)),
-            output_size=x.size(0),
-        )
-        owner_routing = (
-            AdapterRouting.from_tokens(ids // local, ids, nslots)
-            if nslots > 1
-            else None
-        )
-        # Each row has already been dispatched to a single expert. Apply actual
-        # router weights at the source, where their gradient reaches the router.
-        expert_ids = (ids % local)[:, None]
-        unit_weights = x.new_ones(expert_ids.shape)
-        with use_adapter_routing(owner_routing):
-            y = bank(
-                x,
-                router_indices=expert_ids,
-                routing_weights=unit_weights,
-                **lora_kwargs,
-            )
-        local_y = PermuteRows.apply(y.reshape_as(x), recv_inverse, routes.local_order)
-    elif hasattr(bank, "empty_forward"):
-        local_y = bank.empty_forward(local_y)
-    returned = _Exchange.apply(local_y, routes.receive, routes.send, group, False)
-    values = returned.index_select(0, inverse).reshape(*indices.shape, rows.size(1))
-    weighted = (values * scores.gather(1, choices).unsqueeze(-1)).to(rows.dtype)
-    result = weighted[:, 0]
-    for slot in range(1, top_k):
-        result = result + weighted[:, slot]
-    return result.reshape_as(hidden_states), scores
-
-
 @torch.no_grad()
 def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
     world, rank = dist.get_world_size(group), dist.get_rank(group)
@@ -218,9 +137,8 @@ def prepare_expert_plan(
         group=group,
         backend="auto",
         activation="clipped_swiglu",
-        ordered_bf16_sum=True,
+        ordered_bf16_sum=bank.down_proj_bias.dtype == torch.bfloat16,
         save_preactivation=getattr(bank, "save_preactivation", None),
-        schedule="packed" if group is not None and peer is None else "serial",
         peer=peer,
     )
     for layer in backbone.layers:
@@ -232,15 +150,16 @@ def _configure_routing(backbone: Backbone) -> None:
     """Resolve dispatch when either the expert backend or the EP mesh changes."""
     bank = backbone.layers[0].mlp.experts
     group = getattr(bank, "expert_group", None)
-    routed = getattr(bank.forward, "__func__", None) is routed_forward
-    if routed:
+    # Distributed banks always enter the common planner inside the FSDP unit.
+    if group is not None:
+        for layer in backbone.layers:
+            layer.mlp.forward = MethodType(_routed_mlp, layer.mlp)
+            layer.mlp.experts.forward = MethodType(routed_forward, layer.mlp.experts)
+    if group is not None or getattr(bank.forward, "__func__", None) is routed_forward:
         prepare_expert_plan(backbone, group)
-    for layer in backbone.layers:
-        if not routed:
+    else:
+        for layer in backbone.layers:
             layer.mlp.experts.__dict__.pop("moe_plan", None)
-        if group is not None:
-            dispatch = _routed_mlp if routed else _distributed_mlp
-            layer.mlp.forward = MethodType(dispatch, layer.mlp)
 
 
 def _dense_forward(
@@ -345,7 +264,8 @@ def routed_forward(
             lora=factors,
             adapter_slots=slots,
         )
-    return out.reshape_as(hidden_states)
+    # Keep the FSDP bank output a non-view for its pre-backward hook.
+    return out if hidden_states.ndim == 2 else out.reshape_as(hidden_states)
 
 
 def configure_experts(

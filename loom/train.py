@@ -36,6 +36,8 @@ from .parallelism import (
     expert_shards,
 )
 
+DEFAULT_MICROBATCH_TOKENS = 1 << 16
+
 
 class ActivationCheckpointing(StrEnum):
     """Recompute the whole layer or save gate/up for selective SwiGLU replay."""
@@ -58,7 +60,7 @@ class TrainingConfig:
     """Execution settings shared by policy, reference and standalone training."""
 
     parallelism: Parallelism = Parallelism()
-    microbatch_tokens: int | None = None
+    microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
     attention: AttentionBackend = AttentionBackend.AUTO
     experts: str = "auto"
     expert_compute: DType = DType.BF16

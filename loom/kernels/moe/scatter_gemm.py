@@ -257,10 +257,3 @@ def scatter_bf16(
             config=default_config(rows.device),
             tuned=False,
         )
-
-
-def scatter_project(
-    rows: Tensor, bank: Tensor, cu: Tensor, slots_i32: Tensor, destination: Tensor
-) -> Tensor:
-    scatter_bf16(rows, cu, bank, slots_i32, destination)
-    return destination

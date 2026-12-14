@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal, TypedDict
 
 import pytest
@@ -35,7 +36,6 @@ def _check_peer(
         NativeNVFP4Weight,
     )
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
-    from loom.kernels.moe.native_peer import native_peer_moe, prepare_native_peer_moe
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
@@ -54,41 +54,28 @@ def _check_peer(
         ordered_bf16_sum=bool(biased),
         save_preactivation=DType.MXFP8 if biased else None,
     )
-    if biased:
-        prepared = build_moe_plan(
-            dev,
-            group=group,
-            activation=activation,
-            ordered_bf16_sum=True,
-            peer=MoEWorkspace(
-                tokens_per_rank=t,
-                topk=k,
-                hidden=h,
-                experts_per_rank=e,
-                lora_rank=r,
-                compute=None if biased == "mxfp8" else DType(biased),
-                rounding_rng=seed_gen,
-            ),
-        )
-        plan = prepared._peer
-        assert plan is not None
-        if biased == "mxfp4":
-            # Staging is in source tokens while metadata covers complete skew.
-            assert plan.route.buffers[0][0].numel() == t * (h + 16)
-            assert plan.route.route_buffer.numel() == t * k * group.size()
-    else:
-        plan = prepare_native_peer_moe(
-            group,
-            dev,
-            tokens=t,
+    prepared = build_moe_plan(
+        dev,
+        group=group,
+        activation=activation,
+        ordered_bf16_sum=bool(biased),
+        save_preactivation=DType.MXFP8 if biased else None,
+        peer=MoEWorkspace(
+            tokens_per_rank=t,
             topk=k,
             hidden=h,
             experts_per_rank=e,
-            rank=r + (-r % 8),
-            capacity=t * k + 17,
-            align_experts=align_experts,
+            lora_rank=r,
+            compute=DType(biased) if biased and biased != "mxfp8" else None,
             rounding_rng=seed_gen,
-        )
+            align_experts=align_experts,
+        ),
+    )
+    plan = prepared._peer
+    assert plan is not None
+    if biased == "mxfp4":
+        assert plan.route.buffers[0][0].numel() == t * (h + 16)
+        assert plan.route.route_buffer.numel() == t * k
     try:
         if biased:
             plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
@@ -134,11 +121,11 @@ def _check_peer(
         for idx in (0, 2, 5):
             dist.broadcast(factors[idx].detach(), src=0, group=group)
         row = torch.arange(t, device=dev)
-        # One route per owner per token. The second pass changes which experts
-        # receive no rows. Both include spare capacity on each rank.
+        # Reuse the same buffers across an even split and an all-hot owner.
+        # The second backward must reload the original placement for each bank.
         routes = (
             torch.stack(((row + rank) % e, torch.full_like(row, e + 1)), dim=-1).int(),
-            torch.stack((torch.full_like(row, 2), e + (row + rank) % e), dim=-1).int(),
+            torch.stack((torch.full_like(row, 2), (row + rank) % 2), dim=-1).int(),
         )
         xs = tuple(
             torch.randn(t, h, device=dev, dtype=torch.bfloat16).requires_grad_()
@@ -180,20 +167,6 @@ def _check_peer(
                     ys.append(
                         torch.where(assignment[:, None] == 0, separate[0], separate[1])
                     )
-                elif peer and not biased:
-                    ys.append(
-                        native_peer_moe(
-                            x,
-                            ids,
-                            s,
-                            gu,
-                            down,
-                            plan=plan,
-                            lora=lora,
-                            activation=activation,
-                            adapter_slots=assignment if mixed else None,
-                        )
-                    )
                 else:
                     ys.append(
                         run_moe(
@@ -228,11 +201,10 @@ def _check_peer(
         plan.stochastic_rounding = False
         # Compare the default all-to-all and peer saves. The first biased
         # microbatch has no expert adapter, the second does.
-        policy = prepared if biased else plan
         expected, got = run(False), run(True)
         if biased:
-            assert policy.save_preactivation == DType.MXFP8
-            policy.save_preactivation = None
+            assert prepared.save_preactivation == DType.MXFP8
+            prepared.save_preactivation = None
         names = ["y0", "y1"]
         for j in (1, 0):
             names.extend((f"dx{j}", f"dScores{j}"))
@@ -273,7 +245,7 @@ def _check_peer(
             baseline = run(True)
             end = seed_gen.state_dict()
             for precision in (DType.BF16, DType.MXFP8):
-                policy.save_preactivation = precision
+                prepared.save_preactivation = precision
                 if precision == DType.MXFP8:
                     # Isolate down replay from compression in SwiGLU backward.
                     plan.replay_down = False
@@ -285,7 +257,7 @@ def _check_peer(
                 assert seed_gen.state_dict() == end
                 for actual, ref in zip(replay, baseline, strict=True):
                     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
-            policy.save_preactivation = None
+            prepared.save_preactivation = None
         if fuse_gate_grad_cast:
             plan.stochastic_rounding = True
             gu = NativeNVFP4Weight.prepare(packed_gu)
@@ -318,10 +290,55 @@ def _check_peer(
                 seed_gen.load_state_dict(state)
                 compare(run(True), first)
     finally:
-        if biased:
-            prepared.close()
-        else:
-            plan.close()
+        prepared.close()
+
+
+def _check_owner_rounding(dev: torch.device) -> None:
+    """A guest must use the owner's freshly gathered, identically rounded adjoint."""
+    from ..rounding_rng import SeedGenerator
+    from .blockscaled import NativeNVFP4Weight
+    from .inkling_quant import InklingPackedWeight
+    from .replicas import ReplicaPool, replicate_experts
+
+    group = dist.group.WORLD
+    assert group is not None and group.size() == 2
+    rng = SeedGenerator(413 + group.rank(), dev)
+    ids = torch.tensor([[-1], [0]], device=dev)
+
+    def weight() -> NativeNVFP4Weight:
+        x = torch.randn(1, 256, 128, device=dev, dtype=torch.bfloat16)
+        return NativeNVFP4Weight.prepare(
+            InklingPackedWeight.quantize(x, "nvfp4"), rounding_rng=rng
+        )
+
+    fresh = weight()
+    # Simulate an FSDP reshard. The old forward object is now unusable.
+    stale = replace(weight(), reload=lambda: fresh)
+    initial = rng.state_dict()
+    expected = fresh.materialize_adjoint()
+    advanced = rng.state_dict()
+    pool = ReplicaPool(group)
+    try:
+        for transport in (pool, None):
+            rng.load_state_dict(initial)
+            bank, *_ = replicate_experts(
+                ids, group, stale, stale, None, None, None, pool=transport
+            )
+            assert isinstance(bank, NativeNVFP4Weight)
+            assert rng.state_dict() == initial
+            restored = bank.for_backward()()
+            assert restored.shape == (2, 256, 128)
+            actual = restored.materialize_adjoint()
+            assert rng.state_dict() == advanced
+            for source, result in (
+                (expected.qdata.mT, actual.qdata.mT),
+                (expected.scale, actual.scale),
+            ):
+                home = source[0].view(torch.uint8).clone()
+                dist.broadcast(home, src=0)
+                assert torch.equal(result[group.rank()].view(torch.uint8), home)
+    finally:
+        pool.close()
 
 
 def _worker(rank: int, store: str) -> None:
@@ -332,6 +349,7 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
+        _check_owner_rounding(dev)
         _check_peer(dev, backend="peer")
         _check_peer(dev, fuse_gate_grad_cast=True)
         _check_peer(dev, biased="mxfp8")

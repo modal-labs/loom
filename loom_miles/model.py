@@ -281,6 +281,7 @@ def build_model(
         model,
         TrainingConfig(
             parallelism=layout,
+            microbatch_tokens=None,
             expert_compute=DType.MXFP4
             if packed and family == "blackwell"
             else DType.BF16,

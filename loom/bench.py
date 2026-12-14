@@ -23,7 +23,7 @@ from .cli import (
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
-    default_microbatch_tokens,
+    aligned_document_width,
     parallelism_from_args,
 )
 from .engine import (
@@ -52,6 +52,7 @@ from .token_file import (
 )
 from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
+    DEFAULT_MICROBATCH_TOKENS,
     ActivationCheckpointing,
     TrainingConfig,
     batch_flop_count,
@@ -124,7 +125,8 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="independent sequences per microbatch (maximum in token-budget mode)",
     )
-    add_microbatch_tokens_argument(parser)
+    # Only packed ragged inputs use a token cap. Resolve it after loading the file.
+    add_microbatch_tokens_argument(parser, default=None)
     parser.add_argument(
         "--seq-len",
         help="one length (maximum in token-budget mode) or one per synthetic microbatch; default 128 or inferred from file",
@@ -618,12 +620,14 @@ def _benchmark(
                 and not args.pad_to_longest
                 and _supports_packing(args)
             ):
-                args.pack_tokens = default_microbatch_tokens(
-                    context,
-                    None,
-                    cp,
-                    activation_checkpointing=args.activation_checkpointing,
-                )
+                args.pack_tokens = DEFAULT_MICROBATCH_TOKENS
+            if args.pack_tokens is not None and args.global_batch_tokens is None:
+                width = aligned_document_width(observed_max, cp)
+                if width > args.pack_tokens:
+                    raise ValueError(
+                        f"longest aligned document needs {width} tokens, "
+                        f"set --microbatch-tokens {width} or higher"
+                    )
         else:
             if args.pack_tokens:
                 raise ValueError("--microbatch-tokens requires a ragged .npz file")
@@ -751,7 +755,7 @@ def _benchmark(
             microbatch_size=args.microbatch_size,
             world_size=1 if args.pack_tokens else dp,
             rank=0 if args.pack_tokens else dp_rank,
-            context=min(context, args.pack_tokens) if args.pack_tokens else context,
+            context=context,
             pad_to_longest=args.pad_to_longest,
             row_alignment=1 if args.pack_tokens else cp_alignment,
             document_order=document_order,

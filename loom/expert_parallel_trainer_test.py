@@ -33,7 +33,11 @@ def _batches(step: int, replica: int) -> list[Microbatch]:
             PackedDocuments.from_lengths(lengths, "cpu"),
             adapter_slots=torch.tensor([1, replica, 1]),
         ),
-        Microbatch(tokens[:, :5].flip((1,)), adapter_slots=torch.tensor([replica])),
+        # With EP across packs, sources have different lengths and disjoint
+        # adapters. Their expert banks must agree on both the bound and slots.
+        Microbatch(
+            tokens[:, : 5 + replica].flip((1,)), adapter_slots=torch.tensor([replica])
+        ),
     ]
 
 
@@ -99,11 +103,11 @@ def _compare_local_shard(
 
 
 @reference_attention()
-def _train_resume(rank: int, root: str, world: int) -> None:
+def _train_resume(rank: int, root: str, world: int, context: int) -> None:
     torch.set_num_threads(1)
     path = Path(root)
-    mesh = Parallelism(num_gpus=world, cp=2, ep=2)
-    replica, owner = divmod(rank, mesh.ep)
+    mesh = Parallelism(num_gpus=world, cp=context, ep=2)
+    replica, owner = rank // mesh.cp, rank % mesh.ep
 
     def initialize(name: str) -> None:
         dist.init_process_group(
@@ -128,7 +132,7 @@ def _train_resume(rank: int, root: str, world: int) -> None:
             ref = train_step(serial.model, serial.optimizer, whole_batch)
             run = train_step(local.model, local.optimizer, batches, context_group=cp)
             assert (
-                run.target_tokens == ref.target_tokens == (13 if mesh.dp == 1 else 24)
+                run.target_tokens == ref.target_tokens == (13 if mesh.dp == 1 else 25)
             )
             assert run.loss == pytest.approx(ref.loss, abs=2e-6)
             assert run.grad_norm == pytest.approx(ref.grad_norm, abs=3e-7, rel=3e-5)
@@ -168,6 +172,8 @@ def _train_resume(rank: int, root: str, world: int) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-@pytest.mark.parametrize("world", [2, 4], ids=["one-replica", "two-replicas"])
-def test_gpt_oss_cp2_ep2_matches_serial_and_resumes(tmp_path: Path, world: int) -> None:
-    run_cpu_workers(_train_resume, str(tmp_path), world, nprocs=world)
+@pytest.mark.parametrize(("world", "cp"), [(2, 1), (2, 2), (4, 2)])
+def test_gpt_oss_ep2_matches_serial_and_resumes(
+    tmp_path: Path, world: int, cp: int
+) -> None:
+    run_cpu_workers(_train_resume, str(tmp_path), world, cp, nprocs=world)

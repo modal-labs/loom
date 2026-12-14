@@ -8,6 +8,35 @@ import pytest
 import torch
 
 
+@pytest.mark.gpu
+def test_gate_waves_clip_boundaries_during_ramp() -> None:
+    from loom.kernels.moe.peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+
+    stream = torch.cuda.Stream()
+    default = DEFAULT_GATE_CHUNK_ROWS
+    for rows, chunk, first in (
+        (4 * default, default, default),
+        (8 * default + 1, default, default // 4),
+        (8 * default + 1, default // 2, default // 2),
+    ):
+        cu = torch.tensor(
+            [0, 0, chunk // 4 + 1, chunk - 3, rows, rows],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        start = 0
+        waves = stage_waves(cu, rows, chunk, stream, lambda _, offsets: offsets.clone())
+        for wave, offsets in waves:
+            wave.ready.wait()
+            assert wave.rows.start == start
+            stop = wave.rows.stop
+            if start == 0:
+                assert stop == first
+            assert torch.equal(offsets, (cu - start).clamp(0, stop - start))
+            start = stop
+        assert start == rows
+
+
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
