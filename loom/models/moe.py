@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule
-from loom.kernels.moe.router import gather_scores
+from loom.kernels.moe.router import gather_scores, sigmoid_topk
 from loom.layers.expert_lora import ExpertLoRA
+from loom.layers.gated_mlp import gated_mlp
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -18,10 +21,76 @@ from loom.numerics import DType
 from .base import Model
 
 if TYPE_CHECKING:
+    from loom.kernels.attention.kda import KDAState
     from loom.kernels.moe.cute_mlp import ExpertBank as Operand
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ExpertParallel
+
+
+class LayerRouting:
+    """Save routing decisions and recurrent boundary states for layer replay."""
+
+    experts: tuple[Tensor, Tensor] | None = None
+
+    def __init__(self, attention: Tensor | None = None) -> None:
+        self.attention = attention
+        self.recurrent: list[KDAState] = []
+
+
+class GatedMLP(nn.Module):
+    """Three independent projections for a dense layer or a shared expert."""
+
+    save_preactivation: DType | None = None
+
+    def __init__(
+        self,
+        hidden: int,
+        intermediate: int,
+        activation: MoEActivation = MoEActivation.SWIGLU,
+    ) -> None:
+        super().__init__()
+        self.activation = activation
+        self.gate_proj = Linear(hidden, intermediate, bias=False)
+        self.up_proj = Linear(hidden, intermediate, bias=False)
+        self.down_proj = Linear(intermediate, hidden, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return gated_mlp(
+            x,
+            self.gate_proj,
+            self.up_proj,
+            self.down_proj,
+            activation=self.activation,
+            save_preactivation=self.save_preactivation,
+        )
+
+
+class SigmoidRouter(nn.Module):
+    """Select experts with a correction bias, then normalize the unbiased scores."""
+
+    def __init__(
+        self, hidden: int, experts: int, top_k: int, scale: float = 1.0
+    ) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(experts, hidden))
+        self.e_score_correction_bias = nn.Parameter(
+            torch.empty(experts, dtype=torch.float32)
+        )
+        self.top_k = top_k
+        self.scale = scale
+
+    def forward(
+        self, rows: Tensor, routes: LayerRouting | None = None
+    ) -> tuple[Tensor, Tensor]:
+        cached = routes.experts if routes is not None else None
+        chosen, ids = sigmoid_topk(
+            rows, self.weight, self.e_score_correction_bias, self.top_k, cached
+        )
+        if routes is not None and cached is None:
+            # Cache only the top-k probabilities and IDs, never full scores.
+            routes.experts = (chosen.detach(), ids)
+        return chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * self.scale, ids
 
 
 class ExpertBank(BlockScaledModule):
@@ -114,6 +183,7 @@ class ExpertBank(BlockScaledModule):
 class RoutedModel(Model):
     """Share one execution plan and NVLink workspace across the sparse layers."""
 
+    checkpointing = False
     expert_adapter_format = "loom.expert_lora.v1"
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
@@ -129,6 +199,24 @@ class RoutedModel(Model):
 
     def expert_banks(self) -> tuple[ExpertBank, ...]:
         return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
+
+    def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
+        """Require every routed bank and all configured dense/shared MLP targets."""
+        required = set()
+        projections = set()
+        targets = getattr(self, "lora_mlp_targets", ())
+        for name, module in self.named_modules():
+            if isinstance(module, ExpertBank):
+                required.add(f"{name}.expert_lora")
+            elif isinstance(module, (nn.Linear, LoRALinear)) and any(
+                fnmatchcase(name, target) or fnmatchcase(name, "*." + target)
+                for target in targets
+            ):
+                projections.add(name)
+        if experts != required or not projections.issubset(dense):
+            raise ValueError(
+                "MLP adapters require all dense, shared and routed experts"
+            )
 
     def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
         return tuple(
@@ -177,6 +265,17 @@ class RoutedModel(Model):
             schedule="packed" if group is not None and peer is None else "serial",
             peer=peer,
         )
+        if (
+            self.checkpointing
+            and peer is not None
+            and peer.compute == DType.MXFP4
+            and peer.lora_rank
+        ):
+            # Within a layer replay, retain post-LoRA gate/up in BF16 instead
+            # of both wide LoRA deltas and SwiGLU. Keep the original W2 output.
+            assert plan._peer is not None
+            plan.save_preactivation = DType.BF16
+            plan._peer.replay_down = False
         for bank in banks:
             bank.moe_plan = plan
 

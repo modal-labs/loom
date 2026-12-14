@@ -6,19 +6,16 @@ from collections.abc import Sequence as LayerSequence
 from typing import TYPE_CHECKING, cast
 
 import torch
-import torch.distributed as dist
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from loom.kernels.attention import AttentionBackend
 from loom.layers.adapter_routing import checkpoint_adapter_context
+from loom.layers.context import contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mhc import hc_post, hc_pre, hc_read
-from loom.numerics import DType
-from loom.train import ActivationCheckpointing
 
 from ..base import _count_expert_rows
-from ..moe import RoutedModel
+from ..mxfp4 import MXFP4Model
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -97,15 +94,10 @@ class Layer(nn.Module):
         return hc_post(update, residual, post, mix), pre, memory
 
 
-class DeepseekV41(RoutedModel):
-    supports_context_parallel = True
-    supports_zigzag_cp = False
-    cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
+class DeepseekV41(MXFP4Model):
     lora_attention_targets = ("attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b")
     lora_mlp_targets = ("shared_experts.w1", "shared_experts.w2", "shared_experts.w3")
     lm_head: Linear | LoRALinear
-    _compute = DType.MXFP4
 
     def __init__(
         self, c: DeepseekV41Config, expert_range: tuple[int, int] | None = None
@@ -137,58 +129,10 @@ class DeepseekV41(RoutedModel):
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
 
-    def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
-        prefixes = [f"layers.{i}.ffn" for i in range(len(self.layers))]
-        if experts != {f"{p}.experts.expert_lora" for p in prefixes} or not {
-            f"{p}.shared_experts.w{j}" for p in prefixes for j in (1, 2, 3)
-        }.issubset(dense):
-            raise ValueError(
-                "DeepSeek MLP adapters require all routed and shared experts"
-            )
-
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = AttentionBackend.SPARSE_MLA
-    ) -> None:
-        if backend != AttentionBackend.SPARSE_MLA:
-            raise ValueError("DeepSeek V4.1 uses sparse MLA")
-        self.cp_attention_backend = backend
-
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.attention not in (AttentionBackend.SPARSE_MLA, AttentionBackend.AUTO):
-            raise ValueError("DeepSeek V4.1 uses sparse MLA")
-        if config.experts not in ("auto", "cute") or config.expert_compute not in (
-            DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
-            DType.MXFP4,
-        ):
-            raise ValueError("DeepSeek V4.1 uses native MXFP4 experts")
-        if config.expert_grad_rounding not in ("nearest", "stochastic"):
-            raise ValueError("Expected nearest or stochastic expert gradient rounding")
-        policy = config.activation_checkpointing
-        self.checkpointing = policy == ActivationCheckpointing.LAYER
-        self._save_preactivation = policy.preactivation if policy else None
-        self._expert_backend = "cute"
-        if config.expert_grad_rounding == "stochastic":
-            from loom.kernels.rounding_rng import SeedGenerator
-
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            self.rounding_rng = SeedGenerator(
-                torch.initial_seed() ^ rank, self.embed.weight.device
-            )
-        else:
-            self.rounding_rng = None
+        super().configure_training(config)
         for layer in self.decoder_layers():
             layer.ffn.shared_experts.save_preactivation = self._save_preactivation
-            layer.ffn.experts.grad_rng = self.rounding_rng
-        if config.parallelism.ep == 1:
-            self._prepare_experts()
-
-    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
-        return {
-            **super().expert_precision(backend, pretrained),
-            "resident_dtype": DType.MXFP4,
-            "forward_arithmetic": DType.MXFP4,
-            "input_gradient_arithmetic": DType.MXFP8,
-        }
 
     def expert_row_counts(
         self,
@@ -214,9 +158,22 @@ class DeepseekV41(RoutedModel):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
-        seq = Sequence.prepare(input_ids, packed, context_parallel, self.config)
+        # Compression, n-grams and local attention share one sequential layout.
+        with contiguous_context(context_parallel) as layout:
+            seq = Sequence.prepare(
+                layout.to_contiguous(input_ids), packed, layout.shard, self.config
+            )
+            return layout.restore(self._decode(seq))
+
+    def _decode(self, seq: Sequence) -> Tensor:
+        input_ids = seq.ids
         streams = self.config.hc_mult
-        x = self.embed(input_ids).unsqueeze(-2).expand(-1, -1, streams, -1).contiguous()
+        x = self.embed(input_ids)
+        # A shard with only head adapters must still return gradients through
+        # the window and compressed KV exchanges to its CP peers.
+        if seq.cp is not None and self.num_adapters > 1 and torch.is_grad_enabled():
+            x.requires_grad_()
+        x = x.unsqueeze(-2).expand(-1, -1, streams, -1).contiguous()
         pre = x.new_zeros((*input_ids.shape, streams), dtype=torch.float32)
         pre[..., 0] = 1
         memory = None

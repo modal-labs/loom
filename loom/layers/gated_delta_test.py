@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.parallelism import ContextShard
+from loom.parallelism import ContiguousShard
 
 from .gated_delta import GatedDeltaNet
 from .linear import LoRALinear
@@ -66,7 +66,7 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         widths = (98, 97)
         start = sum(widths[:rank])
         owned = slice(start, start + widths[rank])
-        shard = ContextShard(
+        shard = ContiguousShard(
             group, packed.position_ids[:, owned], packed, start, sum(widths), widths
         )
         packed = None

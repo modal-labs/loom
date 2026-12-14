@@ -232,13 +232,13 @@ def relative_attention(
             key = key.detach().requires_grad_()
         documents = cp.packed.physical_lengths if cp.packed is not None else None
         ((span, pairs),) = query_regions(
-            lengths, cp.group.rank(), "contiguous", documents, window
+            lengths, cp.group.rank(), cp.sequence_layout, documents, window
         )
         if window is not None and 1 < window < sum(lengths):
             key, value = WindowKV.apply(key, value, window - 1, cp)
         else:
             key, value = GatherKV.apply(
-                key, value, lengths, "contiguous", (span,), cp.group, True
+                key, value, lengths, cp.sequence_layout, (span,), cp.group, True
             )
     extent = bank.size(-1)
     far = None

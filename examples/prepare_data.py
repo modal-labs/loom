@@ -81,14 +81,17 @@ def load_tokenizer(
 ) -> PreTrainedTokenizerBase:
     from transformers import AutoTokenizer
 
-    checkpoint, revision = PRESETS[model].tokenizer_source
+    preset = PRESETS[model]
+    checkpoint, revision = preset.tokenizer_source
     tokenizer = AutoTokenizer.from_pretrained(
         checkpoint,
         revision=revision,
-        subfolder=PRESETS[model].tokenizer_subfolder,
+        subfolder=preset.tokenizer_subfolder,
+        # Some pinned releases implement apply_chat_template in the tokenizer.
+        trust_remote_code=preset.custom_tokenizer,
         local_files_only=local_files_only,
     )
-    if tokenizer is None or not tokenizer.chat_template:
+    if tokenizer is None or not (preset.custom_tokenizer or tokenizer.chat_template):
         raise ValueError(f"No chat template found for {checkpoint}")
     # Some releases include the vocabulary entries without assigning aliases.
     markers = tokenizer.get_added_vocab()

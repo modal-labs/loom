@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,13 +12,15 @@ from safetensors.torch import save_file
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import PackedDocuments
 from loom.flops import FlopBatch
+from loom.kernels.attention.cp_exchange import WindowKV
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.numerics import DType
-from loom.parallelism import ContextShard, Parallelism
+from loom.parallelism import ContextShard, ContiguousShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
 from loom.train import TrainingConfig
 
@@ -33,6 +36,7 @@ def test_flash_targets_and_logical_work() -> None:
     model = build_model(
         "deepseek-v4.1-flash-1017", device="meta", lora_adapters=[adapter]
     )
+    assert isinstance(model, DeepseekV41)
     assert model.base_model_name_or_path == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     with pytest.raises(ValueError, match="native MXFP4"):
         model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
@@ -60,8 +64,8 @@ def test_flash_targets_and_logical_work() -> None:
     assert packed.backward_weight > 0
 
 
-def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
-    config = DeepseekV41Config(
+def _layer_config() -> DeepseekV41Config:
+    return DeepseekV41Config(
         hidden_size=64,
         moe_intermediate_size=32,
         vocab_size=64,
@@ -75,6 +79,50 @@ def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
         num_experts_per_tok=2,
         engram_layer_ids=(),
     )
+
+
+def test_cp_head_only_adapter_participates_in_kv_backward(tmp_path: Path) -> None:
+    run_cpu_workers(_mixed_adapters, (tmp_path / "gloo").as_uri())
+
+
+def _mixed_adapters(rank: int, rendezvous: str) -> None:
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        model = DeepseekV41(_layer_config())
+        model.attach_adapters(
+            (
+                LoRAConfig(4, train_mlp=False),
+                LoRAConfig(4, train_attn=False, train_mlp=False),
+            )
+        )
+        model.checkpointing = True
+        (layer,) = model.decoder_layers()
+
+        # Exercise the real projection and halo exchange without CUDA-only layers.
+        def project(
+            x: Tensor, pre: Tensor, seq: Sequence, *_: object
+        ) -> tuple[Tensor, Tensor, None]:
+            assert seq.cp is not None
+            window = layer.attn.wkv(x[..., 0, :])
+            assert window.requires_grad
+            k, v = WindowKV.apply(*window.chunk(2, dim=-1), 1, seq.cp)
+            return x + (k + v)[:, :-1].sum(-1)[..., None, None], pre, None
+
+        group = dist.group.WORLD
+        assert group is not None
+        packed = PackedDocuments.from_lengths((4, 4), "cpu")
+        cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), packed, rank, 8)
+        # Restoring contiguous order leaves rank 1 with just the head adapter.
+        slots = torch.tensor([[0, 0, 1, 1]])
+        with patch.object(layer, "forward", project):
+            model(slots, context_parallel=cp, adapter_slots=slots).sum().backward()
+        assert model.embed.weight.grad is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
+    config = _layer_config()
     with torch.device("meta"):
         model = DeepseekV41(config, (2, 4))
         model.decoder_layers()[0].attn.wq_a.bfloat16()
@@ -186,7 +234,9 @@ def _check_latents(rank: int) -> None:
     part = slice(start, start + widths[rank])
     group = dist.group.WORLD
     assert group is not None
-    cp = ContextShard(group, packed.position_ids[:, part], packed, start, 174, widths)
+    cp = ContiguousShard(
+        group, packed.position_ids[:, part], packed, start, 174, widths
+    )
     local = x[:, part].detach().requires_grad_()
     together = run(local, cp)
     separate = torch.cat((run(x[:, :67]), run(x[:, 67:])), dim=1)

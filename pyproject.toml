@@ -38,7 +38,10 @@ dev = [
 ]
 
 [dependency-groups]
-examples = ["ijson>=3.3,<4"]
+examples = [
+    "ijson>=3.3,<4",
+    "tiktoken>=0.14,<1",
+]
 
 [tool.uv]
 default-groups = ["examples"]

@@ -10,7 +10,8 @@ from .mhc import hc_post, hc_pre, hc_read
 
 
 @pytest.mark.gpu(sm_min=90)
-def test_hc_update_and_gradients() -> None:
+@pytest.mark.parametrize("immediate", [True, False])
+def test_hc_update_and_gradients(immediate: bool) -> None:
     torch.manual_seed(132)
     width = 5120
     hidden = torch.randn(1, 35, 4, width, dtype=torch.bfloat16)
@@ -27,7 +28,11 @@ def test_hc_update_and_gradients() -> None:
             t.to(device).requires_grad_() for t in (hidden, previous, delta)
         )
         y, residual, gates, post, comb = hc_read(
-            x, pre, fn.to(device), scale.to(device), base.to(device)
+            x,
+            None if immediate else pre,
+            fn.to(device),
+            scale.to(device),
+            base.to(device),
         )
         z = hc_pre(hc_post(update, residual, post, comb), gates)
         # Isolate Sinkhorn so a large direct residual cannot mask an error.
@@ -35,7 +40,9 @@ def test_hc_update_and_gradients() -> None:
             comb, x, matrix_grad.to(device), retain_graph=True
         )
         grads = torch.autograd.grad(
-            (y, z), (x, pre, update), (dy.to(device), dz.to(device))
+            (y, z),
+            (x, update) if immediate else (x, pre, update),
+            (dy.to(device), dz.to(device)),
         )
         return y, gates, post, comb, z, dcomb, *grads
 

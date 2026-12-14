@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections.abc import Iterator
 from functools import lru_cache
-from itertools import pairwise
-from math import isqrt
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,7 +11,6 @@ from torch import Tensor
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
 from loom.hardware import training_gpu_family
-from loom.kernels.attention.cp_exchange import Repartition
 from loom.kernels.attention.cp_gather import GatherKV, query_regions
 from loom.kernels.attention.qsa_select import prepare_index, select_groups
 
@@ -35,27 +31,13 @@ type Lengths = tuple[tuple[int, int], ...]
 _SPARSE_MIN_KEYS = 8192
 
 
-@lru_cache
-def _blackwell(
-    device: torch.device, group: torch.distributed.ProcessGroup | None
-) -> bool:
-    # Unequal all-to-all splits must agree even on a mixed CP group.
-    supported = training_gpu_family(device) == "blackwell"
-    if group is None:
-        return supported
-    flag = torch.tensor(int(supported), device=device)
-    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
-    return bool(flag.item())
-
-
-def _use_sparse(q: Tensor, k: Tensor, longest: int, cp: ContextShard | None) -> bool:
-    # Use global document lengths for CP planning, never local shard sizes.
+def _use_sparse(q: Tensor, k: Tensor, longest: int) -> bool:
     if (
         longest < _SPARSE_MIN_KEYS
         or q.dtype != torch.bfloat16
         or q.size(-1) != 256
         or q.size(-2) != 8 * k.size(-2)
-        or not _blackwell(q.device, cp.group if cp is not None else None)
+        or training_gpu_family(q.device) != "blackwell"
     ):
         return False
     from loom.kernels.attention.qsa_sparse import sparse_offsets_fit
@@ -63,56 +45,13 @@ def _use_sparse(q: Tensor, k: Tensor, longest: int, cp: ContextShard | None) -> 
     return sparse_offsets_fit(longest, q.size(-2))
 
 
-@lru_cache(maxsize=128)
-def _query_widths(
-    documents: tuple[int, ...], widths: tuple[int, ...], *, sparse: bool = False
-) -> tuple[int, ...]:
-    """Balance indexed attention work while leaving token ownership unchanged."""
-    # For small shards the extra query and output exchanges cost more than
-    # the imbalance. Keep the original layout and still use sparse attention.
-    if len(widths) == 1 or (sparse and sum(widths) < len(widths) * _SPARSE_MIN_KEYS):
-        return widths
-    # B300 FA4 time scales with twice the causal pairs plus a per-key cost.
-    # A prefix of x queries costs x² + k*x. Its suffix still reads all n
-    # keys, costing n² - x² + k*n. Charge half the extra prefix read at a cut.
-    k = 3072
-
-    # Beyond the crossover, selected pages grow more slowly than the
-    # causal prefix. B300 sweeps including selection and backward fit
-    # an effective key count proportional to the square root of length.
-    def cost(n: int) -> int:
-        keys = isqrt(n * _SPARSE_MIN_KEYS) if sparse and n > _SPARSE_MIN_KEYS else n
-        return n * (keys + k)
-
-    costs = tuple(map(cost, documents))
-    work = sum(costs)
-    size, world = sum(widths), len(widths)
-    cuts = [0]
-    offset = prior = i = 0
-    for rank in range(1, world):
-        target = work * rank // world - prior
-        while target > costs[i]:
-            target -= costs[i]
-            prior += costs[i]
-            offset += documents[i]
-            i += 1
-        n = documents[i]
-        if sparse and n >= _SPARSE_MIN_KEYS:
-            prefix = bisect_left(range(n + 1), target, key=cost)
-        else:
-            prefix = min(n, isqrt(target + (k // 4) ** 2) - k // 4)
-        cuts.append(max(cuts[-1] + 1, min(offset + prefix, size - world + rank)))
-    cuts.append(size)
-    return tuple(b - a for a, b in pairwise(cuts))
-
-
 def _runs(lengths: Lengths, *, sparse: bool) -> Iterator[Lengths]:
-    """Isolate sparse documents and CP suffixes, batching the rest in FA4."""
+    """Batch short CP prefixes in FA4 and isolate long indexed runs."""
     start = 0
     for i, (nq, nk) in enumerate(lengths):
-        # A split document has a different causal offset. Isolate it so
-        # fixed-length FA4 can skip its unused backward tiles.
-        if nq != nk or (sparse and nk >= _SPARSE_MIN_KEYS):
+        # With zigzag each document contributes two prefixes. Keep short
+        # ones together even if their bottom-right causal offsets differ.
+        if nk >= _SPARSE_MIN_KEYS and (sparse or nq != nk):
             if i > start:
                 yield lengths[start:i]
             yield lengths[i : i + 1]
@@ -223,38 +162,35 @@ class Attention(GatedAttention):
                     rotary,
                 )
         pairs = tuple((n, n) for n in lengths)
-        sparse = index_q is not None and _use_sparse(q, k, longest, cp)
-        widths = None
-        if cp is not None:
-            original = cp.contiguous_lengths
-            widths = (
-                original
-                if index_q is None
-                else _query_widths(lengths, original, sparse=sparse)
+        sparse = index_q is not None and _use_sparse(q, k, longest)
+        if cp is not None and cp.group.size() > 1:
+            regions = query_regions(
+                cp.widths, cp.group.rank(), cp.sequence_layout, lengths, None
             )
-            if widths != original:
-                assert index_q is not None
-                if torch.is_grad_enabled() and not q.requires_grad:
-                    q = q.detach().requires_grad_()
-                q = Repartition.apply(q, original, widths, cp.group)
-                index_q = (
-                    Repartition.apply(
-                        index_q.unflatten(0, x.shape[:2]), original, widths, cp.group
-                    )
-                    .flatten(0, 1)
-                    .contiguous()
-                )
-            ((span, pairs),) = query_regions(
-                widths, cp.group.rank(), "contiguous", lengths, None
-            )
+            pairs = tuple(pair for _, runs in regions for pair in runs)
             if index_k is not None:
                 k = torch.cat((k, index_k.unflatten(-1, (k.size(-2), -1))), dim=-1)
             if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
                 # Every CP rank must participate in the reverse exchange.
                 k = k.detach().requires_grad_()
-            k, v = GatherKV.apply(
-                k, v, cp.contiguous_lengths, "contiguous", (span,), cp.group, True
+            # The packed path copies each document's two visible prefixes
+            # straight from the all-gather into varlen FA4 order.
+            views = GatherKV.apply(
+                k,
+                v,
+                cp.widths,
+                cp.sequence_layout,
+                tuple(span for span, _ in regions),
+                cp.group,
+                True,
+                lengths if len(regions) > 1 and x.size(0) == 1 else None,
             )
+            if len(views) == 2:
+                k, v = views
+            else:
+                # Multiple unpacked rows share the same two query ranges.
+                k = torch.cat(views[::2], dim=1)
+                v = torch.cat(views[1::2], dim=1)
             if index_k is not None:
                 k, index_k = k.split(
                     (self.head_dim, k.size(-1) - self.head_dim), dim=-1
@@ -294,11 +230,4 @@ class Attention(GatedAttention):
                 else:
                     outputs.append(attention(qr, kr, vr, sizes, groups))
             out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
-        if cp is not None and widths != cp.contiguous_lengths:
-            out = Repartition.apply(
-                out.unflatten(0, (x.size(0), -1)),
-                widths,
-                cp.contiguous_lengths,
-                cp.group,
-            )
         return self.project_output(out, gate)

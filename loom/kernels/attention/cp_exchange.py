@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
-from itertools import accumulate, pairwise
-from math import prod
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -30,46 +31,83 @@ def _exchange(
     return wait_tensor(out)
 
 
-@lru_cache(maxsize=256)
-def _overlaps(
-    source: tuple[int, ...], target: tuple[int, ...], rank: int
-) -> tuple[int, ...]:
-    start = sum(source[:rank])
-    end = start + source[rank]
-    return tuple(
-        max(0, min(end, hi) - max(start, lo))
-        for lo, hi in pairwise(accumulate(target, initial=0))
-    )
+@dataclass(frozen=True)
+class ContextExchange:
+    """Permutation between per-document zigzags and contiguous context shards."""
 
-
-class _RepartitionCtx(FunctionCtx):
-    group: dist.ProcessGroup
     send: tuple[int, ...]
-    recv: tuple[int, ...]
+    receive: tuple[int, ...]
+    order: Tensor | None
+    inverse: Tensor | None
+
+    def move(self, x: Tensor, group: dist.ProcessGroup, *, restore: bool) -> Tensor:
+        if x.ndim < 2 or x.size(1) != sum(self.send):
+            raise ValueError(
+                "Expected [batch, local tokens, ...] for CP redistribution"
+            )
+        # Zigzag rows are already in increasing global order. Only the
+        # contiguous side of an all-to-all needs a local permutation.
+        wire = x.transpose(0, 1).contiguous()
+        if restore:
+            if self.order is not None:
+                wire = wire.index_select(0, self.order)
+            wire = _exchange(wire, self.send, self.receive, group)
+        else:
+            wire = _exchange(wire, self.receive, self.send, group)
+            if self.inverse is not None:
+                wire = wire.index_select(0, self.inverse)
+        return wire.transpose(0, 1).contiguous()
 
 
-class Repartition(Function):
-    """Move boundaries between contiguous [batch, tokens, ...] shards."""
+@lru_cache(maxsize=16)
+def context_exchange(
+    documents: tuple[int, ...], size: int, rank: int, device: torch.device
+) -> ContextExchange:
+    """Build static row maps once per pack, without device synchronization."""
+    if any(n % (2 * size) or n <= 0 for n in documents):
+        raise ValueError("each physical document length must be divisible by 2 × CP")
+    # Rank r owns chunk r and its mirror in each document. Lay out the
+    # owners in global token order, then split at contiguous shard boundaries.
+    ranks = np.arange(size)
+    owners = np.repeat(
+        np.tile(np.concatenate((ranks, ranks[::-1])), len(documents)),
+        np.repeat(np.asarray(documents) // (2 * size), 2 * size),
+    ).reshape(size, -1)
+    send = tuple((owners == rank).sum(axis=1).tolist())
+    peers = owners[rank]
+    receive = tuple(np.bincount(peers, minlength=size).tolist())
+    if np.all(peers[:-1] <= peers[1:]):
+        return ContextExchange(send, receive, None, None)
+    order = peers.argsort(kind="stable")
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(len(order))
+    maps = torch.from_numpy(np.stack((order, inverse))).to(device, non_blocking=True)
+    return ContextExchange(send, receive, maps[0], maps[1])
 
+
+class _RedistributeCtx(FunctionCtx):
+    plan: ContextExchange
+    group: dist.ProcessGroup
+    restore: bool
+
+
+class Redistribute(Function):
     @staticmethod
     def forward(
-        ctx: _RepartitionCtx,
+        ctx: _RedistributeCtx,
         x: Tensor,
-        source: tuple[int, ...],
-        target: tuple[int, ...],
+        plan: ContextExchange,
         group: dist.ProcessGroup,
+        restore: bool,
     ) -> Tensor:
-        ctx.group = group
-        ctx.send = _overlaps(source, target, group.rank())
-        ctx.recv = _overlaps(target, source, group.rank())
-        wire = x.transpose(0, 1).contiguous()
-        return _exchange(wire, ctx.recv, ctx.send, group).transpose(0, 1)
+        ctx.plan, ctx.group, ctx.restore = plan, group, restore
+        return plan.move(x, group, restore=restore)
 
     @staticmethod
-    def backward(ctx: _RepartitionCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
-        wire = grad.transpose(0, 1).contiguous()
-        dx = _exchange(wire, ctx.send, ctx.recv, ctx.group)
-        return dx.transpose(0, 1), None, None, None
+    def backward(
+        ctx: _RedistributeCtx, grad: Tensor
+    ) -> tuple[Tensor, None, None, None]:
+        return ctx.plan.move(grad, ctx.group, restore=not ctx.restore), None, None, None
 
 
 @lru_cache(maxsize=128)
@@ -160,120 +198,3 @@ class WindowKV(Function):
         add_left_halo_grad(local, prefix, ctx.shard)
         k, v = local.split((dk.size(-1), dv.size(-1)), dim=-1)
         return k, v, None, None
-
-
-class _SequenceToHeadsCtx(FunctionCtx):
-    lengths: tuple[int, ...]
-    group: dist.ProcessGroup
-    shapes: tuple[tuple[int, int], ...]
-    batch: int
-    local: int
-    fused: bool
-
-
-class SequenceToHeads(Function):
-    """Exchange all three projections in a single message per peer."""
-
-    @staticmethod
-    def forward(
-        ctx: _SequenceToHeadsCtx,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        lengths: tuple[int, ...],
-        group: dist.ProcessGroup,
-    ) -> tuple[Tensor, ...]:
-        world, batch, local = len(lengths), q.size(0), q.size(1)
-        qkv = (q, k, v)
-        shapes = tuple((t.size(2) // world, t.size(3)) for t in qkv)
-        widths = tuple(map(prod, shapes))
-        ctx.lengths, ctx.group, ctx.shapes = lengths, group, shapes
-        ctx.batch, ctx.local = batch, local
-        # Triton addresses the head and feature axes as a single channel index.
-        ctx.fused = (
-            batch == 1
-            and q.is_cuda
-            and all(t.stride(3) == 1 and t.stride(2) == t.size(3) for t in qkv)
-        )
-        if ctx.fused:
-            from .cp_qkv_layout import copy_qkv
-
-            wire = q.new_empty(world * local, batch, sum(widths))
-            copy_qkv(qkv, wire, world, unpack=False)
-        else:
-            parts = [
-                t.reshape(batch, local, world, c).permute(2, 1, 0, 3)
-                for t, c in zip(qkv, widths, strict=True)
-            ]
-            wire = torch.cat(parts, dim=-1).contiguous().flatten(0, 1)
-        out = _exchange(wire, lengths, (local,) * world, group)
-        parts = out.transpose(0, 1).split(widths, dim=-1)
-        return tuple(t.unflatten(-1, sh) for t, sh in zip(parts, shapes, strict=True))
-
-    @staticmethod
-    def backward(
-        ctx: _SequenceToHeadsCtx, dq: Tensor, dk: Tensor, dv: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, None, None]:
-        lengths, shapes = ctx.lengths, ctx.shapes
-        world, batch, local = len(lengths), ctx.batch, ctx.local
-        parts = [t.flatten(2).transpose(0, 1) for t in (dq, dk, dv)]
-        wire = torch.cat(parts, dim=-1).contiguous()
-        out = _exchange(wire, (local,) * world, lengths, ctx.group)
-        if ctx.fused:
-            from .cp_qkv_layout import copy_qkv
-
-            grads = tuple(out.new_empty(batch, local, world * h, d) for h, d in shapes)
-            copy_qkv(grads, out, world, unpack=True)
-        else:
-            parts = out.view(world, local, batch, -1).split(
-                tuple(map(prod, shapes)), dim=-1
-            )
-            grads = tuple(
-                t.unflatten(-1, sh).permute(2, 1, 0, 3, 4).flatten(2, 3)
-                for t, sh in zip(parts, shapes, strict=True)
-            )
-        dq, dk, dv = grads
-        return dq, dk, dv, None, None
-
-
-class _HeadsToSequenceCtx(FunctionCtx):
-    group: dist.ProcessGroup
-    lengths: tuple[int, ...]
-    shape: tuple[int, ...]
-
-
-class HeadsToSequence(Function):
-    """Return output heads to token owners and exchange their adjoints."""
-
-    @staticmethod
-    def forward(
-        ctx: _HeadsToSequenceCtx,
-        t: Tensor,
-        local: int,
-        lengths: tuple[int, ...],
-        group: dist.ProcessGroup,
-    ) -> Tensor:
-        world = len(lengths)
-        ctx.group, ctx.lengths, ctx.shape = (
-            group,
-            lengths,
-            (t.size(0), local, world, *t.shape[2:]),
-        )
-        batch, _, _, heads, dim = ctx.shape
-        recv = _exchange(
-            t.transpose(0, 1).contiguous(), (local,) * world, lengths, group
-        )
-        return (
-            recv.view(world, local, batch, heads, dim)
-            .permute(2, 1, 0, 3, 4)
-            .flatten(2, 3)
-        )
-
-    @staticmethod
-    def backward(
-        ctx: _HeadsToSequenceCtx, dt: Tensor
-    ) -> tuple[Tensor, None, None, None]:
-        _, local, world, _, _ = ctx.shape
-        send = dt.reshape(ctx.shape).permute(2, 1, 0, 3, 4).contiguous().flatten(0, 1)
-        grad = _exchange(send, ctx.lengths, (local,) * world, ctx.group)
-        return grad.transpose(0, 1), None, None, None

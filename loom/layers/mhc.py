@@ -26,7 +26,7 @@ def hc_pre(x: Tensor, pre_mix: Tensor) -> Tensor:
 
 def hc_read(
     x: Tensor,
-    pre_mix: Tensor,
+    pre_mix: Tensor | None,
     fn: Tensor,
     scale: Tensor,
     base: Tensor,
@@ -34,7 +34,7 @@ def hc_read(
     sinkhorn_iters: int = 20,
     eps: float = 1e-6,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Read using the preceding sublayer's gates. Predict the next gates and this update.
+    """Collapse using the supplied gates, or this sublayer's own gates if None.
 
     Return the collapsed input, residual, next pre-mix, output gates and
     doubly stochastic residual matrix. The residual passes through the same
@@ -43,7 +43,7 @@ def hc_read(
     streams = x.size(-2)
     count = streams * (streams + 2)
     if (
-        pre_mix.shape != x.shape[:-1]
+        (pre_mix is not None and pre_mix.shape != x.shape[:-1])
         or fn.shape != (count, streams * x.size(-1))
         or scale.shape != (3,)
         or base.shape != (count,)
@@ -57,7 +57,7 @@ def hc_read(
 
         return Read.apply(
             x.contiguous(),
-            pre_mix.contiguous(),
+            pre_mix.contiguous() if pre_mix is not None else None,
             fn.float().contiguous(),
             scale.contiguous(),
             base.contiguous(),
@@ -81,7 +81,9 @@ def hc_read(
         if i:
             matrix = matrix / (matrix.sum(-1, keepdim=True) + eps)
         matrix = matrix / (matrix.sum(-2, keepdim=True) + eps)
-    return hc_pre(x, pre_mix), x, a.sigmoid() + eps, 2 * b.sigmoid(), matrix
+    pre = a.sigmoid() + eps
+    hidden = hc_pre(x, pre if pre_mix is None else pre_mix)
+    return hidden, x, pre, 2 * b.sigmoid(), matrix
 
 
 def hc_post(update: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:

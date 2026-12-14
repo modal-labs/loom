@@ -148,6 +148,7 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
 
     with patch("loom.models.qwen3.build_qwen3", return_value=loaded):
         model = build_model("qwen3-4b", device="cpu", max_lora_rank=4, num_adapters=2)
+    assert isinstance(model, Qwen3)
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     assert len(model.lora_targets) == 7 * config.num_hidden_layers + 1
     optimizer = torch.optim.AdamW(model.parameters())

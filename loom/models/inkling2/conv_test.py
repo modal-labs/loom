@@ -9,9 +9,9 @@ import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments, context_shard_widths
+from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_exchange import add_left_halo_grad, left_halo
-from loom.parallelism import ContextShard
+from loom.parallelism import ContiguousShard
 
 from .attention import ShortConv, _convolve, _DynamicConv
 
@@ -33,11 +33,13 @@ def _check_halo(rank: int, init: str, world: int) -> None:
         # Ragged shards, then a halo spanning several ranks and a document reset.
         for docs in ((7, 14, 26), (3, 6)):
             packed = PackedDocuments.from_lengths(docs, "cpu")
-            widths = context_shard_widths(sum(docs), world, False)
+            widths = tuple(
+                t.numel() for t in packed.position_ids.tensor_split(world, dim=1)
+            )
             start = sum(widths[:rank])
             cols = slice(start, start + widths[rank])
             pos = packed.position_ids[:, cols]
-            cp = ContextShard(group, pos, packed, start, sum(docs), widths)
+            cp = ContiguousShard(group, pos, packed, start, sum(docs), widths)
             # The fused backward adds only the trailing rows, even when
             # several neighbors contribute to one short shard.
             rows = torch.randn(2, widths[rank], 2, 4, requires_grad=True)

@@ -103,23 +103,36 @@ def _qwen_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
     return encode
 
 
-def _inkling_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
-    # Generation starts at the model role itself. Mini's template marks this
-    # entire span. Small emits the same tokens without the generation tags.
-    markers = ("<|message_model|>", "<|content_model_end_sampling|>")
-    start, end = (tokenizer.convert_tokens_to_ids(marker) for marker in markers)
-    if not isinstance(start, int) or not isinstance(end, int):
-        raise ValueError("expected Inkling 2 assistant markers to be single tokens")
+def _delimited_encoder(
+    tokenizer: PreTrainedTokenizerBase,
+    header: str,
+    end: str,
+    *,
+    include_header: bool = False,
+) -> ChatEncoder:
+    """Supervise responses and their stop markers in a rendered conversation."""
+    prefix = tokenizer.encode(header, add_special_tokens=False)
+    stop = tokenizer.get_added_vocab()[end]
+    first = tokenizer.convert_ids_to_tokens(prefix[0])
+    assert isinstance(first, str)
+    markers = (first, end)
 
     def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
+        # A literal role or stop marker in user content could forge a turn.
         if any(marker in m["content"] for m in messages for marker in markers):
             return [], []
         ids = encode_chat(tokenizer, messages)
         mask = [False] * len(ids)
         for i, token in enumerate(ids):
-            if token == start:
-                stop = ids.index(end, i + 1) + 1
-                mask[i:stop] = [True] * (stop - i)
+            if token != prefix[0] or ids[i : i + len(prefix)] != prefix:
+                continue
+            start = i if include_header else i + len(prefix)
+            # Some templates omit the final stop marker.
+            try:
+                limit = ids.index(stop, start) + 1
+            except ValueError:
+                limit = len(ids)
+            mask[start:limit] = [True] * (limit - start)
         return ids, mask
 
     return encode
@@ -131,7 +144,20 @@ def _chat_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
     if {"<|channel|>", "<|return|>"} <= markers:
         return _harmony_encoder(tokenizer)
     if {"<|message_model|>", "<|content_model_end_sampling|>"} <= markers:
-        return _inkling_encoder(tokenizer)
+        # Inkling generates the model role itself.
+        return _delimited_encoder(
+            tokenizer,
+            "<|message_model|>",
+            "<|content_model_end_sampling|>",
+            include_header=True,
+        )
+    if {"<|open|>", "<|sep|>", "<|end_of_msg|>"} <= markers:
+        return _delimited_encoder(
+            tokenizer, "<|open|>response<|sep|>", "<|end_of_msg|>"
+        )
+    if {"<|assistant|>", "<think>", "</think>", "<|user|>"} <= markers:
+        # GLM uses the next user marker as one of its EOS tokens.
+        return _delimited_encoder(tokenizer, "<|assistant|><think></think>", "<|user|>")
     if {"<|im_start|>", "<|im_end|>"} <= markers:
         return _qwen_encoder(tokenizer)
     raise ValueError("Unsupported chat format for assistant-only SFT")

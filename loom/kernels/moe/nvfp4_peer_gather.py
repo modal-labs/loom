@@ -329,8 +329,8 @@ def gather_gate_up(
             bm, bn, bk, warps, stages = 128, 256, 512, 4, 3
         tile_rows = m // bm + e
         launch = (tile_rows * triton.cdiv(n, bn),)
-        # The source tokens and LoRA features occupy the ends of wide staging.
-        # Reuse its unused middle as a rank-local cache of received packed rows.
+        # The cache is local. It may exceed the staging space between
+        # published source tokens and LoRA features on an expert-heavy rank.
         if peer_slots is not None and cache_tiles:
             raise ValueError("TMA gather4 reads the peer slot table directly")
         if cache_tiles is None:
@@ -339,11 +339,14 @@ def gather_gate_up(
         if cache_tiles:
             scratch_offset = (plan.max_slots // topk) * stride
             scratch_end = scratch_offset + m * stride
-            if scratch_end > 2 * plan.max_rows * k:
-                raise ValueError(
-                    "peer staging cannot hold both packed source and cached expert rows"
+            if scratch_end <= 2 * plan.max_rows * k:
+                scratch = plan.buffers[0][0].view(torch.uint8)[
+                    scratch_offset:scratch_end
+                ]
+            else:
+                scratch = torch.empty(
+                    m * stride, dtype=torch.uint8, device=source.device
                 )
-            scratch = plan.buffers[0][0].view(torch.uint8)[scratch_offset:scratch_end]
             ready = torch.zeros(tile_rows, device=source.device, dtype=torch.int32)
         else:
             scratch = ready = None

@@ -16,6 +16,7 @@ from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
 from loom.kernels.attention import AttentionBackend
 from loom.kernels.rounding_rng import SeedGenerator
+from loom.layers.context import contiguous_context
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.moe import MoEPlan, gated_moe_flops
 from loom.layers.transformer import attention_flops
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
 
 
 class Inkling2(Model):
-    supports_context_parallel = True
     cp_attention_strategy = "all-gather"
     cp_attention_backend: AttentionBackend | None = None
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
@@ -191,10 +191,15 @@ class Inkling2(Model):
         if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         if context_parallel is not None:
-            if context_parallel.sequence_layout != "contiguous":
-                raise ValueError("Inkling 2 requires contiguous context shards")
-            positions = context_parallel.position_ids
-        elif packed is not None:
+            # All controllers need adjacent token halos. Switch once around the stack.
+            with contiguous_context(context_parallel) as layout:
+                cp = layout.shard
+                assert cp is not None
+                hidden = self.backbone(
+                    layout.to_contiguous(input_ids), cp.position_ids, cp
+                )
+                return layout.restore(hidden)
+        if packed is not None:
             positions = packed.position_ids
         else:
             positions = torch.arange(

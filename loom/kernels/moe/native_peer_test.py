@@ -72,6 +72,10 @@ def _check_peer(
         )
         plan = prepared._peer
         assert plan is not None
+        if biased == "mxfp4":
+            # Staging is in source tokens while metadata covers complete skew.
+            assert plan.route.buffers[0][0].numel() == t * (h + 16)
+            assert plan.route.route_buffer.numel() == t * k * group.size()
     else:
         plan = prepare_native_peer_moe(
             group,

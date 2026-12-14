@@ -13,6 +13,7 @@ from torch.utils.checkpoint import checkpoint
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention import AttentionBackend
 from loom.layers.adapter_routing import checkpoint_adapter_context
+from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.numerics import DType
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     from loom.engine import PackedDocuments
+    from loom.layers.context import DecoderContext
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
@@ -39,8 +41,13 @@ class SequenceInputs:
     ids: Tensor
     positions: Tensor
     packed: PackedDocuments | None
-    cp: ContextShard | None
+    layout: DecoderContext
     rotary: tuple[Tensor, Tensor]
+
+    def attend(self, attention: Attention, x: Tensor) -> Tensor:
+        with self.layout.attention_input(x) as (rows, cp):
+            update = attention(rows, self.rotary, self.packed, cp)
+        return self.layout.to_contiguous(update)
 
 
 class Layer(nn.Module):
@@ -64,10 +71,10 @@ class Layer(nn.Module):
         x = self.input_layernorm(hidden)
         if hasattr(self, "linear_attn"):
             delta = self.linear_attn(
-                x, packed=inputs.packed, context_parallel=inputs.cp
+                x, packed=inputs.packed, context_parallel=inputs.layout.shard
             )
         else:
-            delta = self.self_attn(x, inputs.rotary, inputs.packed, inputs.cp)
+            delta = inputs.attend(self.self_attn, x)
         hidden = hidden + delta
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
@@ -98,21 +105,26 @@ class Decoder(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
-        hidden = self.embed(ids)
-        rotary = rotary_tables(positions, self.rotary_dim, self.theta, hidden.dtype)
-        inputs = SequenceInputs(ids, positions, packed, cp, rotary)
-        for layer in self.layers:
-            if self.checkpointing and self.training and torch.is_grad_enabled():
-                hidden = checkpoint(
-                    layer,
-                    hidden,
-                    inputs,
-                    use_reentrant=False,
-                    context_fn=checkpoint_adapter_context,
-                )
-            else:
-                hidden = layer(hidden, inputs)
-        return self.finish(hidden)
+        # Keep the residual stream in document order. Only full attention
+        # uses the original zigzag positions and token ownership.
+        with contiguous_context(cp) as layout:
+            ids = layout.to_contiguous(ids)
+            hidden = self.embed(ids)
+            rotary = rotary_tables(positions, self.rotary_dim, self.theta, hidden.dtype)
+            local = layout.shard.position_ids if layout.shard is not None else positions
+            inputs = SequenceInputs(ids, local, packed, layout, rotary)
+            for layer in self.layers:
+                if self.checkpointing and self.training and torch.is_grad_enabled():
+                    hidden = checkpoint(
+                        layer,
+                        hidden,
+                        inputs,
+                        use_reentrant=False,
+                        context_fn=checkpoint_adapter_context,
+                    )
+                else:
+                    hidden = layer(hidden, inputs)
+            return layout.restore(self.finish(hidden))
 
 
 class TextDecoder(Decoder):
@@ -128,8 +140,6 @@ class TextDecoder(Decoder):
 
 class Qwen3_5(Model):
     lm_head: nn.Linear | LoRALinear
-    supports_context_parallel = True
-    supports_zigzag_cp = False
     cp_attention_strategy = "all-gather"
     cp_attention_backend: AttentionBackend | None = None
     lora_attention_targets: tuple[str, ...] = (
@@ -221,8 +231,6 @@ class Qwen3_5(Model):
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
         if context_parallel is not None:
-            if context_parallel.sequence_layout != "contiguous":
-                raise ValueError("Qwen hybrid attention requires contiguous CP shards")
             positions = context_parallel.position_ids
         elif packed is not None:
             if input_ids.shape != (1, sum(packed.physical_lengths)):

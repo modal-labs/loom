@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from ..numerics import DType
 from .linear import _project, project_lora_a, single_bf16_adapter
+from .moe_config import MoEActivation
 
 
 def gated_mlp(
@@ -16,7 +17,7 @@ def gated_mlp(
     up: nn.Module,
     down: nn.Module,
     *,
-    clamped: bool = False,
+    activation: MoEActivation = MoEActivation.SWIGLU,
     save_preactivation: DType | None = DType.BF16,
 ) -> Tensor:
     """Apply three independent dense projections around a fused SwiGLU.
@@ -26,18 +27,26 @@ def gated_mlp(
     """
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
+    if activation == MoEActivation.CLIPPED_SWIGLU:
+        raise ValueError("Clipped SwiGLU is only supported by the expert kernels")
+
+    def activate(g: Tensor, u: Tensor) -> Tensor:
+        if activation == MoEActivation.CLAMPED_SWIGLU:
+            return (F.silu(g.float().clamp(max=10)) * u.float().clamp(-10, 10)).to(
+                g.dtype
+            )
+        if activation == MoEActivation.SOFTCAPPED_SWIGLU:
+            gate = 4 * torch.tanh(g.float() / 4) * torch.sigmoid(g.float())
+            return (gate * (25 * torch.tanh(u.float() / 25))).to(g.dtype)
+        return F.silu(g) * u
+
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
         or not x.numel()
         or torch.is_autocast_enabled("cuda")
     ):
-        g, u = gate(x), up(x)
-        if clamped:
-            return down(
-                (F.silu(g.float().clamp(max=10)) * u.float().clamp(-10, 10)).to(g.dtype)
-            )
-        return down(F.silu(g) * u)
+        return down(activate(gate(x), up(x)))
 
     from ..kernels.gated_mlp import SwiGLU
 
@@ -67,16 +76,14 @@ def gated_mlp(
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
-        if clamped:
-            g, u = g.clamp(max=10), u.clamp(-10, 10)
-        return down((F.silu(g) * u).view(*x.shape[:-1], -1))
+        return down(activate(g, u).view(*x.shape[:-1], -1))
     factors = single_bf16_adapter(down)
     act, low = SwiGLU.apply(
         g,
         u,
         factors[1] if factors else None,
         save_preactivation or DType.BF16,
-        "clamped_swiglu" if clamped else "swiglu",
+        activation.value,
     )
     del g, u
     if factors is None:

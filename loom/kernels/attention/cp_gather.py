@@ -4,24 +4,24 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import accumulate, pairwise
-from typing import Literal
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 
+from ...parallelism import ContextLayout
 from ..autograd import Function, FunctionCtx
 from .cp_layout import document_zigzag_spans
 
-Layout = Literal["contiguous", "zigzag"]
-
 
 def _ownership(
-    lengths: tuple[int, ...], layout: Layout, documents: tuple[int, ...] | None = None
+    lengths: tuple[int, ...],
+    layout: ContextLayout,
+    documents: tuple[int, ...] | None = None,
 ) -> list[tuple[int, int, int]]:
     """(owner, local offset, length) in global sequence order."""
-    if layout == "contiguous":
+    if layout == ContextLayout.CONTIGUOUS:
         return [(rank, 0, n) for rank, n in enumerate(lengths)]
     if len(set(lengths)) != 1 or lengths[0] % 2:
         raise ValueError("zigzag requires equal, even sequence lengths on all CP ranks")
@@ -43,15 +43,15 @@ def _ownership(
 def query_regions(
     lengths: tuple[int, ...],
     rank: int,
-    layout: Layout,
+    layout: ContextLayout,
     documents: tuple[int, ...] | None,
     window: int | None,
 ) -> list[tuple[tuple[int, int], tuple[tuple[int, int], ...]]]:
     """For each local query run, find the visible KV span and per-document Q/K lengths."""
     documents = documents or (sum(lengths),)
-    if layout == "zigzag" and len(lengths) == 1:
-        layout = "contiguous"
-    if layout == "zigzag":
+    if layout == ContextLayout.ZIGZAG and len(lengths) == 1:
+        layout = ContextLayout.CONTIGUOUS
+    if layout == ContextLayout.ZIGZAG:
         if len(set(lengths)) != 1 or sum(documents) != sum(lengths):
             raise ValueError(
                 "document zigzag requires equal CP shards covering the pack"
@@ -111,18 +111,18 @@ def pack_kv(k: Tensor, v: Tensor, lengths: tuple[int, ...], fused: bool) -> Tens
 def arrange_kv(
     received: Tensor,
     lengths: tuple[int, ...],
-    layout: Layout,
+    layout: ContextLayout,
     fused: bool,
     documents: tuple[int, ...] | None = None,
 ) -> Tensor:
     """Place received KV rows in chronological order and trim uneven-rank padding."""
     max_len = max(lengths)
-    if layout == "contiguous" and min(lengths) == max_len:
+    if layout == ContextLayout.CONTIGUOUS and min(lengths) == max_len:
         return received
     if documents is None and _use_cuda_layout(received, fused):
         from .cp_gather_layout import arrange
 
-        return arrange(received, lengths, layout == "zigzag")
+        return arrange(received, lengths, layout == ContextLayout.ZIGZAG)
     rank_rows = received.unflatten(0, (len(lengths), max_len))
     return torch.cat(
         [rank_rows[r, s : s + n] for r, s, n in _ownership(lengths, layout, documents)]
@@ -133,7 +133,7 @@ def pack_kv_grads(
     grads: tuple[Tensor, ...],
     spans: tuple[tuple[int, int], ...],
     lengths: tuple[int, ...],
-    layout: Layout,
+    layout: ContextLayout,
     fused: bool,
     documents: tuple[int, ...] | None = None,
 ) -> Tensor:
@@ -142,7 +142,7 @@ def pack_kv_grads(
     if documents is None and len(spans) <= 2 and _use_cuda_layout(grads[0], fused):
         from .cp_gather_layout import pack
 
-        return pack(grads, spans, lengths, max_len, layout == "zigzag")
+        return pack(grads, spans, lengths, max_len, layout == ContextLayout.ZIGZAG)
     batch, _, heads, key_dim = grads[0].shape
     value_dim = grads[1].size(-1)
     wire = grads[0].new_zeros((world, max_len, batch, heads, key_dim + value_dim))
@@ -154,7 +154,7 @@ def pack_kv_grads(
         first = 2 * (i // (2 * world))
         visible = (
             contributions[first : first + 2]
-            if documents and layout == "zigzag"
+            if documents and layout == ContextLayout.ZIGZAG
             else contributions
         )
         for (start, end), dk, dv in visible:
@@ -169,7 +169,9 @@ def pack_kv_grads(
     return wire.flatten(0, 1)
 
 
+# Training saves the adjoint even if scoring populated the cache.
 @lru_cache(maxsize=4)
+@torch.inference_mode(False)
 def _document_indices(
     documents: tuple[int, ...],
     spans: tuple[tuple[int, int], ...],
@@ -194,7 +196,7 @@ def _document_indices(
 class _GatherKVCtx(FunctionCtx):
     lengths: tuple[int, ...]
     group: dist.ProcessGroup
-    layout: Layout
+    layout: ContextLayout
     spans: tuple[tuple[int, int], ...]
     local: int
     fused: bool
@@ -210,7 +212,7 @@ class GatherKV(Function):
         k: Tensor,
         v: Tensor,
         lengths: tuple[int, ...],
-        layout: Layout,
+        layout: ContextLayout,
         spans: tuple[tuple[int, int], ...],
         group: dist.ProcessGroup,
         fused: bool = False,

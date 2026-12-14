@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.parallelism import ContextShard
+from loom.parallelism import ContiguousShard
 
 from . import relative
 
@@ -63,7 +63,7 @@ def _check_cp(rank: int, rendezvous: str) -> None:
         owned = slice(start, start + widths[rank])
         pos = packed.position_ids
         assert dist.group.WORLD is not None
-        cp = ContextShard(
+        cp = ContiguousShard(
             dist.group.WORLD, pos[:, owned], packed, start, sum(widths), widths
         )
         inputs = tuple(
@@ -107,7 +107,7 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
     local = pos.size(1)
     group = Mock(spec=dist.ProcessGroup)
     group.size.return_value, group.rank.return_value = 2, 1
-    cp = ContextShard(group, pos, packed, prefix, total, (prefix, local))
+    cp = ContiguousShard(group, pos, packed, prefix, total, (prefix, local))
 
     def sample(*shape: int) -> Tensor:
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).requires_grad_()

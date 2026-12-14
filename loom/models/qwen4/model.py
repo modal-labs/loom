@@ -42,14 +42,14 @@ class Layer(nn.Module):
         self.mlp = SparseMoE(c, expert_range=expert_range)
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
-        cp = inputs.cp
+        cp = inputs.layout.shard
         if self.ple is not None:
             hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
         x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
-            update = self.self_attn(x, inputs.rotary, inputs.packed, cp)
+            update = inputs.attend(self.self_attn, x)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
         return inject(hidden, self.mlp(x), gates)

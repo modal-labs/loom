@@ -30,16 +30,18 @@ def _hc_collapse(
     for i in tl.static_range(4):
         idx = (4 * row + i) * WIDTH + c
         x = tl.load(X + idx, c < WIDTH, 0.0).to(tl.float32)
-        pre = tl.load(Pre + row * 4 + i)
         if DPre is None:
-            out += pre * x
+            if Pre is not None:
+                out += tl.load(Pre + row * 4 + i) * x
             sq += x * x
         else:
             g = tl.load(Y + row * WIDTH + c, c < WIDTH, 0.0).to(tl.float32)
             tl.store(DPre + row * 4 + i, tl.sum(g * x, 0))
-            tl.store(DX + idx, g * pre, c < WIDTH)
+            if DX is not None:
+                tl.store(DX + idx, g * tl.load(Pre + row * 4 + i), c < WIDTH)
     if DPre is None:
-        tl.store(Y + row * WIDTH + c, out, c < WIDTH)
+        if Y is not None:
+            tl.store(Y + row * WIDTH + c, out, c < WIDTH)
         if Inv is not None:
             tl.store(Inv + row, tl.rsqrt(tl.sum(sq, 0) / (4 * WIDTH) + EPS))
 
@@ -287,8 +289,9 @@ def _hc_read_grad(
     dot = tl.dot(dc, w, input_precision="tf32x3")
     dx = r + p[:, None] * g + (c[:, None] * x + dot)
     tl.store(DX + off, dx, mask)
-    dp = tl.sum(g * x, 1)
-    tl.store(DPre + (t * 4 + s) * tl.cdiv(WIDTH, BLOCK) + tile, dp, t < N)
+    if DPre is not None:
+        dp = tl.sum(g * x, 1)
+        tl.store(DPre + (t * 4 + s) * tl.cdiv(WIDTH, BLOCK) + tile, dp, t < N)
 
 
 @triton.jit
@@ -306,6 +309,7 @@ def _hc_pack_coefficients(
 class _ReadCtx(FunctionCtx):
     eps: float
     iters: int
+    immediate: bool
 
 
 def _project(x: Tensor, fn: Tensor) -> Tensor:
@@ -325,7 +329,7 @@ class Read(Function):
     def forward(
         ctx: _ReadCtx,
         x: Tensor,
-        pre_mix: Tensor,
+        pre_mix: Tensor | None,
         fn: Tensor,
         scale: Tensor,
         base: Tensor,
@@ -333,12 +337,28 @@ class Read(Function):
         iters: int,
         eps: float,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        n = pre_mix.numel() // 4
+        width = x.size(-1)
+        n = x.numel() // (4 * width)
         inv = scale.new_empty(n, dtype=torch.float32)
-        y = _collapse(x, pre_mix, inv, norm_eps)
+        if pre_mix is None:
+            # Same-layer gates depend on the norm before we can collapse.
+            _hc_collapse[(n,)](
+                x,
+                None,
+                None,
+                inv,
+                None,
+                None,
+                norm_eps,
+                width,
+                next_power_of_2(width),
+                num_warps=8,
+            )
+        else:
+            y = _collapse(x, pre_mix, inv, norm_eps)
         projected = _project(x, fn)
-        pre = torch.empty_like(pre_mix)
-        post = torch.empty_like(pre_mix)
+        pre = inv.new_empty(x.shape[:-1])
+        post = torch.empty_like(pre)
         comb = pre.new_empty((*pre.shape, 4))
         _hc_sinkhorn[(triton.cdiv(n, 2),)](
             projected,
@@ -358,6 +378,10 @@ class Read(Function):
             num_warps=1,
         )
         ctx.iters, ctx.eps = iters, eps
+        ctx.immediate = pre_mix is None
+        if pre_mix is None:
+            pre_mix = pre
+            y = _collapse(x, pre)
         ctx.save_for_backward(x, pre_mix, fn, scale, base, projected, inv)
         return y, x, pre, post, comb
 
@@ -369,9 +393,27 @@ class Read(Function):
         dp: Tensor,
         du: Tensor,
         dc: Tensor,
-    ) -> tuple[Tensor, Tensor, None, None, None, None, None, None]:
+    ) -> tuple[Tensor, Tensor | None, None, None, None, None, None, None]:
         x, pre_mix, fn, scale, base, projected, inv = ctx.saved_tensors
         n = inv.numel()
+        width = x.size(-1)
+        dy = dy.contiguous()
+        if ctx.immediate:
+            # The collapse gradient also contributes to this read's logits.
+            local = torch.empty_like(pre_mix)
+            _hc_collapse[(n,)](
+                x,
+                None,
+                dy,
+                None,
+                local,
+                None,
+                0.0,
+                width,
+                next_power_of_2(width),
+                num_warps=8,
+            )
+            dp = local.add_(dp)
         grad = torch.empty_like(projected)
         correction = torch.empty_like(inv)
         _hc_sinkhorn[(triton.cdiv(n, 2),)](
@@ -391,14 +433,13 @@ class Read(Function):
             2,
             num_warps=1,
         )
-        width = x.size(-1)
         tiles = triton.cdiv(width, 64)
-        parts = pre_mix.new_empty((*pre_mix.shape, tiles))
+        parts = None if ctx.immediate else pre_mix.new_empty((*pre_mix.shape, tiles))
         dx = torch.empty_like(x)
         _hc_read_grad[(triton.cdiv(n, 16), 4, tiles)](
             x,
             pre_mix,
-            dy.contiguous(),
+            dy,
             dr.contiguous(),
             grad,
             fn,
@@ -411,5 +452,5 @@ class Read(Function):
             64,
             num_warps=1,
         )
-        dpre = parts.sum(-1)
+        dpre = parts.sum(-1) if parts is not None else None
         return dx, dpre, None, None, None, None, None, None

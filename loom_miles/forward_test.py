@@ -10,7 +10,9 @@ import torch.distributed as dist
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
-from loom_miles.forward import _context_shard, _contiguous_shard, miles_forward
+from loom.layers.context import contiguous_context
+from loom.parallelism import ContextLayout, ContextShard
+from loom_miles.forward import miles_forward
 
 
 @pytest.mark.parametrize(
@@ -116,24 +118,42 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
         miles_positions = positions.clone()
         miles_positions[5:8] = miles_positions[18:] = 0
         batch = dict(
+            tokens=tokens,
             total_lengths=(5, 10),
             position_ids=miles_positions[tokens],
             cu_seqlens_host=(0, 8, 20, 24),
             cu_seqlens=torch.tensor([0, 8, 20, 24], dtype=torch.int32),
         )
-        head = torch.nn.Identity()
-        shard = _context_shard(batch, tokens, group)
-        with _contiguous_shard(head, tokens, shard) as (ids, cp):
-            assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
-            assert cp.start == rank * 12 and cp.sequence_layout == "contiguous"
-            torch.testing.assert_close(ids[0], torch.arange(24).chunk(2)[rank])
-            torch.testing.assert_close(cp.position_ids, positions[ids])
-            hidden = ids.float().unsqueeze(-1).requires_grad_()
-            output = head(hidden)
-        torch.testing.assert_close(output[..., 0], tokens.float())
+
+        class Probe(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.ones(()))
+
+            def forward(
+                self, ids: torch.Tensor, *, context_parallel: ContextShard
+            ) -> torch.Tensor:
+                cp = context_parallel
+                assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
+                assert cp.sequence_layout is ContextLayout.ZIGZAG
+                torch.testing.assert_close(ids, tokens)
+                torch.testing.assert_close(cp.position_ids, miles_positions[ids])
+                self.hidden = ids.unsqueeze(-1) * self.scale
+                self.hidden.retain_grad()
+                with contiguous_context(cp) as layout:
+                    local = layout.shard
+                    assert local is not None and local.start == rank * 12
+                    rows = layout.to_contiguous(ids)
+                    torch.testing.assert_close(rows[0], torch.arange(24).chunk(2)[rank])
+                    torch.testing.assert_close(local.position_ids, positions[rows])
+                    ordered = layout.to_contiguous(self.hidden)
+                    return layout.restore(ordered + rank)
+
+        model = Probe()
+        output = miles_forward(model, batch, cp_group=group)
+        torch.testing.assert_close(output[..., 0], tokens.float() + tokens // 12)
         output.backward(output.detach())
-        torch.testing.assert_close(hidden.grad, hidden)
-        assert head(hidden) is hidden
+        torch.testing.assert_close(model.hidden.grad, output)
     finally:
         dist.destroy_process_group()
 

@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
-from loom.parallelism import ContextShard
+from loom.parallelism import ContiguousShard
 
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -63,7 +63,7 @@ def _check_rows(rank: int, directory: Path) -> None:
         pos = packed.position_ids[:, cols]
         group = dist.group.WORLD
         assert group is not None
-        cp = ContextShard(group, pos, packed, start, ids.size(1), widths)
+        cp = ContiguousShard(group, pos, packed, start, ids.size(1), widths)
         rows = layer.hash_ids(ids[:, cols], pos, cp)
         torch.testing.assert_close(rows[0], expected[cols])
     finally:

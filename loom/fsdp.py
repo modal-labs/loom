@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -175,10 +176,21 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
             for p in bank.parameters()
         ):
             prepare()
+    sharded_banks = set()
     if layout.ep > 1 and layout.efsdp > 1:
         _shard_experts(banks, layout, ranks, device, ignored)
+        sharded_banks = set(banks)
+    forward_order = []
     for block in blocks:
         _shard_unit(block, mesh, ignored)
+        forward_order.append(block)
+        if sharded_banks:
+            forward_order.extend(m for m in block.modules() if m in sharded_banks)
+    # Prefetch one unit ahead. With E-FSDP, attention overlaps the current
+    # expert gather and the experts overlap the next block's dense gather.
+    # FSDP already prefetches in reverse execution order during backward.
+    for current, following in pairwise(forward_order):
+        current.set_modules_to_forward_prefetch([following])
     _shard_unit(model, mesh, ignored)
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")

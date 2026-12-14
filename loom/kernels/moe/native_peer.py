@@ -140,6 +140,7 @@ def prepare_native_peer_moe(
     experts_per_rank: int,
     rank: int,
     capacity: int,
+    compact: bool = False,
     align_experts: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
     compute: DType | None = None,
@@ -152,6 +153,7 @@ def prepare_native_peer_moe(
     with the actual source count for each variable-length microbatch.
     Use the plan in the same order on all ranks. Independent concurrent streams
     need their own plans and EP process groups.
+    Compact staging requires scattered dX and pulled dY.
     Pass a rank-local generator shared across layers to checkpoint its cursor.
     """
     if (
@@ -176,11 +178,19 @@ def prepare_native_peer_moe(
         rounding_rng = SeedGenerator(seed ^ dist.get_rank(), device)
     elif rounding_rng.device != device:
         raise ValueError("rounding_rng must be on the peer plan's CUDA device")
+    # Forward publishes one [x, gate-A, up-A] per source token. The wide
+    # return rows go straight to PeerSlots. Only the two narrow LoRA
+    # gradients can require a symmetric row for every incoming route.
+    width = hidden + 2 * rank
+    staging = (
+        max(tokens, triton.cdiv(capacity * 2 * rank, width)) if compact else capacity
+    )
     route = prepare_peer_plan(
         group,
         device,
-        max_rows=capacity,
-        max_width=hidden + 2 * rank,
+        max_rows=staging,
+        max_routes=capacity,
+        max_width=width,
         max_slots=tokens * topk,
         graphable=True,
         gate_chunk_rows=None,
@@ -535,11 +545,10 @@ def _replay_down_grad(
         if residual is not None
         else grad.new_empty((source.numel(), plan.hidden))
     )
-    # The original dispatch map was cloned in forward. Its symmetric int64
-    # workspace can now receive FP32 dots, and the wide buffer can hold W2.
-    values = route.buffers[0][0][: route.max_rows * plan.hidden].view(-1, plan.hidden)
     if source.numel():
-        # Replay stays in expert order. No destination indices or peer writes.
+        # Replay stays local. Size W2 output by the actual incoming rows
+        # instead of reserving worst-case expert skew on every peer.
+        values = grad.new_empty((source.numel(), plan.hidden))
         if isinstance(bank, Tensor):
             from ..quack import bf16_residual
 
@@ -549,7 +558,7 @@ def _replay_down_grad(
                 bank.mT,
                 residual,
                 cu_seqlens_m=cu,
-                out={"D": values[: source.numel()]},
+                out={"D": values},
                 tuned=False,
             )
         elif scales is None:
@@ -880,6 +889,10 @@ def native_peer_moe(
             )
     if not native and (not plan.scatter_dx or plan.push_dy):
         raise ValueError("BF16 peer routing requires scattered dX and gathered dY")
+    if (
+        not plan.scatter_dx or plan.push_dy
+    ) and plan.route.max_rows < plan.route.route_buffer.numel():
+        raise ValueError("pushing dY or staging dX requires compact=False")
     recompute = native and plan.save_preactivation is not None and lora is not None
     if recompute and (
         not plan.scatter_dx or plan.save_preactivation not in (DType.BF16, DType.MXFP8)

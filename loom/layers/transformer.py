@@ -87,12 +87,6 @@ class CausalAttention(nn.Module):
             k,
             v,
             group=context_parallel.group if context_parallel else None,
-            sequence_layout=context_parallel.sequence_layout
-            if context_parallel
-            else "contiguous",
-            sequence_lengths=context_parallel.sequence_lengths
-            if context_parallel
-            else None,
             packed=context_parallel.packed if context_parallel else packed,
         )
         return self.o_proj(y.reshape(batch, length, width))
