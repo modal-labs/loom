@@ -41,12 +41,18 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter index per document. Loom groups documents by adapter and returns scores in the original order. Each adapter can step on its own schedule.
 
 ```python
+import torch
+from loom import LoRAConfig, Microbatch, Trainer, TrainingConfig
+from loom.models import build_model
+
 model = build_model(
     "gpt-oss-20b", weights="pretrained", expert_weights="mxfp4",
     num_adapters=2, max_lora_rank=32,
 )
 
-with Trainer(model, config, lr=1e-4) as trainer:
+ids = torch.randint(model.vocab_size, (2, 1024), device="cuda")
+batch = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device=ids.device))
+with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
     trainer.add_adapter(slot=0, config=LoRAConfig(rank=16), seed=42)
     trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(slot=0)
