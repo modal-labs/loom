@@ -13,7 +13,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 | Text, Images |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Images |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Images |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214` | 1,048,576 | Text, Images |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Images |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Images |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Images |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |
