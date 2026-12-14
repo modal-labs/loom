@@ -27,6 +27,14 @@ if product == "GB200" and int(count or 1) > 4:
     if extra:
         raise ValueError("A GB200 cluster requires four GPUs per host")
     worker_gpu = "GB200:4"
+
+
+def host_cpus(ranks: int) -> int:
+    """Cores to reserve on a host. Modal lets a container burst past them only
+    while its neighbors are idle, and each rank launches kernels from one core."""
+    return max(8, 3 * ranks)
+
+
 if modal.is_local() and product == "GB200":
     # Grace hosts use runc.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
@@ -142,7 +150,11 @@ def kernel_cache() -> Generator[dict[str, str]]:
 
 
 @app.function(
-    image=train_image, gpu=worker_gpu, cpu=8, timeout=3600, volumes=kernel_volumes
+    image=train_image,
+    gpu=worker_gpu,
+    cpu=host_cpus(int(worker_gpu.partition(":")[2] or 1)),
+    timeout=3600,
+    volumes=kernel_volumes,
 )
 def train_on_gpu(args: list[str], files: modal.Volume) -> dict[str, list[str]]:
     with kernel_cache() as cache:
@@ -193,7 +205,7 @@ def _gather_traces(master: str, rank: int, directory: Path) -> None:
 @app.function(
     image=image,
     gpu=worker_gpu,
-    cpu=8,
+    cpu=host_cpus(int(worker_gpu.partition(":")[2] or 1)),
     timeout=3600,
     volumes=kernel_volumes,
     experimental_options={"fabric_size": hosts} if hosts > 1 else None,
