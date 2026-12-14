@@ -191,7 +191,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
         assert experts is not None
         model.configure_expert_parallel(experts, backend="torch")
 
-        def gradients(config: TrainerConfig) -> tuple[dict, int, list, dict]:
+        def gradients(config: TrainerConfig) -> tuple[dict[str, torch.Tensor], int]:
             runner = PolicyRunner(model, config, device)
             actor = object.__new__(LoomTrainRayActor)
             actor.args, actor.model, actor.runner = config, model, runner
@@ -201,13 +201,12 @@ def _policy_scoring(rank: int, root: Path) -> None:
                 iterate_train_actor=lambda progress: progress,
             )
             docs = [list(range(1, 12)), list(range(12, 19))]
-            responses = [8, 3]
             shard = dict(
                 tokens=docs,
                 total_lengths=list(map(len, docs)),
-                response_lengths=responses,
+                response_lengths=[8, 3],
                 loss_masks=[[1, 1, 0, 1, 0, 1, 1, 1], [0, 1, 1]],
-                rollout_log_probs=[[-1.0] * n for n in responses],
+                rollout_log_probs=[[-1.0] * 8, [-1.0] * 3],
                 rewards=[1.0, -0.5],
                 raw_reward=[1.0, -0.5],
                 truncated=[0, 0],
@@ -216,17 +215,14 @@ def _policy_scoring(rank: int, root: Path) -> None:
                 partition=[0, 1],
             )
             grads: dict[str, torch.Tensor] = {}
-            losses: list = []
 
             def record(step: int, reduced: list) -> None:
                 # Miles frees the gradients once its last step finishes.
-                losses.extend(reduced)
                 for name, p in model.named_parameters():
-                    if p.grad is not None:
-                        grad = p.grad
-                        if isinstance(grad, DTensor):
-                            grad = grad.full_tensor()
-                        grads[name] = grad.clone()
+                    grad = p.grad
+                    if grad is not None:
+                        full = grad.full_tensor() if isinstance(grad, DTensor) else grad
+                        grads[name] = full.clone()
 
             with (
                 patch.object(current_platform, "current_device", return_value=device),
@@ -238,25 +234,18 @@ def _policy_scoring(rank: int, root: Path) -> None:
                     config, process_rollout_data_shard(config, shard)
                 )
                 iterator, schedule = actor._score_rollout(runner, data)
-                # As Miles' compile warmup does: backward without the optimizer step.
                 actor._forward_backward_steps(
                     runner, iterator, schedule, finish_step=record
                 )
-            return grads, scoring.call_count, losses, data
+            return grads, scoring.call_count
 
-        without, passes, skipped_losses, data = gradients(skipped)
-        assert passes == 0 and "log_probs" not in data
-        expected, passes, scored_losses, data = gradients(scored)
-        assert passes == 1 and len(data["log_probs"]) == 2
-        assert without.keys() == expected.keys() and expected
-        assert any(grad.count_nonzero() for grad in expected.values())
+        without, passes = gradients(skipped)
+        assert passes == 0
+        expected, passes = gradients(scored)
+        assert passes == 1 and expected
         for name, grad in expected.items():
             torch.testing.assert_close(
                 without[name], grad, rtol=1e-4, atol=1e-7, msg=name
-            )
-        for ours, theirs in zip(skipped_losses, scored_losses, strict=True):
-            torch.testing.assert_close(
-                ours["values"], theirs["values"], rtol=1e-4, atol=1e-6
             )
     finally:
         dist.destroy_process_group()

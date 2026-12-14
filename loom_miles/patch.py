@@ -72,9 +72,7 @@ def _validate_lora(args: argparse.Namespace) -> None:
         args.sglang_experts_shared_outer_loras = True
 
 
-# Miles asks these questions of Megatron models before it lets the training
-# forward stand in for the actor's scoring pass. Loom's parser has no such
-# options: its models run without dropout, router jitter or forced routing.
+# Megatron options read by Miles' skip check. Loom models enable none of them.
 _MEGATRON_FORWARD_OPTIONS = {
     "hidden_dropout": 0.0,
     "attention_dropout": 0.0,
@@ -88,14 +86,13 @@ _MEGATRON_FORWARD_OPTIONS = {
 def _scoring_pass_blockers(
     args: argparse.Namespace, megatron: Callable[[argparse.Namespace], list[str]]
 ) -> list[str]:
-    """Apply Miles' own conditions for --skip-actor-forward-only to a Loom run."""
     view = argparse.Namespace(
         **{**_MEGATRON_FORWARD_OPTIONS, **vars(args), "train_backend": "megatron"}
     )
     try:
         return megatron(view)
     except AttributeError as missing:
-        # A newer Miles reads an option that Loom has not classified. Keep the pass.
+        # Miles reads an option Loom has not classified. Keep the pass.
         return [f"--skip-actor-forward-only could not be checked for Loom: {missing}"]
 
 

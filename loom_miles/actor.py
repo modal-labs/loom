@@ -140,9 +140,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         num_microbatches: list[int],
         store_prefix: str = "",
     ) -> dict[str, list[torch.Tensor]]:
-        # With one optimizer step per rollout, the training forward scores the
-        # same weights. Miles' loss then reuses its detached log-probs, as it
-        # does for Megatron, and each rollout saves a forward over every token.
+        # The training forward scores the same weights. Miles reuses its log-probs.
         if store_prefix or not self.args.skip_actor_forward_only:
             return super()._log_probs(
                 runner, data_iterator, num_microbatches, store_prefix

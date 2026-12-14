@@ -36,7 +36,7 @@ python -m loom_miles.train \
     --lr 1e-4 --clip-grad 1.0
 ```
 
-Policy losses with one optimizer step per rollout follow Miles' `--skip-actor-forward-only`. The training forward scores the same weights, so Loom drops the actor's separate scoring pass and Miles reuses the detached training log-probs. The pass's `rollout/log_probs` and entropy metrics are not logged. Pass `--no-skip-actor-forward-only` to keep it.
+Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
 ## Run ShareGPT SFT
 
