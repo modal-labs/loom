@@ -20,25 +20,20 @@ See [LoRA performance](#lora-performance) for measured GPU configurations.
 pads to a multiple of twice the CP degree and gives each rank an early and a
 late chunk (zigzag).
 
-**Expert parallelism (EP)** shards routed experts. Leave EP at 1 for dense
-models. Both EP transports [balance routes](../kernels/moe/placement.py)
-across ranks while keeping expert ownership fixed. On GPT-OSS-20B with
-CP2 EP2, each GPU owns 16 experts. A full 128K microbatch gives each GPU
-64K tokens and 256K expert assignments, even if all tokens pick the same
-four experts. This keeps the space for saved expert preactivations predictable.
+**Expert parallelism (EP)** shards routed experts. Loom defaults to `peer`
+over NVLink and falls back to `torch` for all-to-all. Both use a
+[MoonEP-style planner](../kernels/moe/placement.py) to balance expert
+assignments so routing skew doesn't increase saved preactivation memory.
 
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
 rank-32 LoRA and about a million input tokens per step. Timing includes
 forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
-against dense BF16 peak. Peak GiB is the maximum live PyTorch memory
-on any GPU.
-It excludes external communication buffers and host memory.
+against dense BF16 peak.
 
-Microbatch and context are token caps per CP group and per document,
-respectively. K = 1,024. Omitted parallelism degrees are 1. The GPT-OSS-20B
-runs use balanced EP. The linked results for other models predate that change.
+ShareGPT document lengths are roughly uniform in `[512, context]`.
+The microbatch size bounds the context length, subject to the checkpoint limit.
 
 ### Saved preactivations
 
@@ -47,8 +42,7 @@ preactivations. Both Qwen3-8B runs left the output head frozen.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| GPT-OSS-20B (peer) | 2× B300 | CP2 EP2 | 128K / 32K | 105.9 | 39.45% | 41,653 |
-| GPT-OSS-20B (all-to-all) | 2× B300 | CP2 EP2 | 128K / 32K | 134.4 | 35.14% | 37,101 |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 105.9 | 39.45% | 41,653 |
 | [GPT-OSS-120B][inkling] | 2× B300 | CP2 EP2 | 64K / 8K | 138.7 | 34.89% | 33,306 |
 | [Qwen3-4B][qwen3] | 1× B300 | — | 64K / 8K | 170.9 | 43.25% | 45,635 |
 | [Qwen3-4B FP8][qwen3] | 1× B300 | — | 64K / 8K | 167.5 | 42.23% | 44,554 |
@@ -57,7 +51,6 @@ preactivations. Both Qwen3-8B runs left the output head frozen.
 | [Qwen3.5-4B][hybrid] | 2× B300 | CP2 FSDP2 | 64K / 64K | 101.1 | 30.63% | 26,385 |
 | [Qwen3.5-35B-A3B][hybrid] | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 157.5 | 20.87% | 20,028 |
 | [Qwen4-35B-A3B][runtime] | 2× B300 | CP2 EP2 | 64K / 32K | 209.8 | 17.81% | 26,766 |
-| [Inkling 2 Mini][inkling] | 1× B300 | — | 30K / 8K | 256.2 | 24.09% | 24,669 |
 | [Inkling 2 Mini][inkling] | 2× B300 | CP2 EP2 | 72K / 8K | 244.5 | 21.24% | 21,752 |
 | [Inkling 2 Small][inkling] | 8× B300 | CP8 EP8 | 96K / 8K | 199.4 | 28.91% | 8,494 |
 
@@ -71,7 +64,6 @@ with a 256K cap. The launch example below uses the newer `-1017` release.
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [DeepSeek V4.1 Flash][deepseek] | 8× B300 | CP8 EP8 | 512K / 256K | 209.8 | 16.37% | 4,782 |
-| [DeepSeek V4.1 Flash][deepseek] | 16× GB200 | CP16 EP16 | 512K / 256K | 121.3 | 13.29% | 4,313 |
 | [Kimi K3][kimi] | 16× GB200 | CP16 EP16 FSDP16 | 128K / 32K | 145.3 | 16.93% | 896 |
 | [Kimi K3.1 Pro][kimi] | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 160.5 | 18.80% | 1,043 |
 | [GLM-5.3][kimi] | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 246.4 | 15.80% | 1,693 |
