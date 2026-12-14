@@ -81,6 +81,7 @@ def build_glm5(
     dtype: torch.dtype,
     weights: str,
     parallelism: Parallelism | None,
+    directory: Path | None = None,
 ) -> Glm5:
     from .model import Glm5
 
@@ -99,15 +100,22 @@ def build_glm5(
             model = Glm5(c, owned_expert_range(c.n_routed_experts, parallelism))
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = preset.checkpoint
-    model.base_model_revision = preset.revision
+    model.base_model_name_or_path = str(directory) if directory else preset.checkpoint
+    if directory is None:
+        model.base_model_revision = preset.revision
     if device.type != "meta":
-        from huggingface_hub import snapshot_download
+        if directory is None:
+            from huggingface_hub import snapshot_download
 
-        path = snapshot_download(
-            preset.checkpoint,
-            revision=preset.revision,
-            allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-        )
-        load_weights(model, Path(path), device)
+            directory = Path(
+                snapshot_download(
+                    preset.checkpoint,
+                    revision=preset.revision,
+                    allow_patterns=[
+                        "model*.safetensors",
+                        "model.safetensors.index.json",
+                    ],
+                )
+            )
+        load_weights(model, directory, device)
     return model.requires_grad_(False)
