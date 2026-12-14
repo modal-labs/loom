@@ -17,6 +17,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
 | [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
+| [Nemotron 3](nemotron3/) | `nemotron3-nano-4b`, `nemotron3-nano-30b-a3b`, `nemotron3-super-120b-a12b`, `nemotron3-ultra-550b-a55b` | 262,144 |
 
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
 pads to a multiple of twice the CP degree and gives each rank an early and a
@@ -57,6 +58,9 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 196.5 | 27.94% | 7,694 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 220.8 | 21.25% | 2,268 |
+| [Nemotron 3 Nano-4B](nemotron3/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 92.8 | 31.94% | 35,765 |
+| [Nemotron 3 Nano-30B-A3B](nemotron3/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 130.3 | 28.04% | 31,717 |
+| [Nemotron 3 Super-120B-A12B](nemotron3/) | 4× B300 | CP4 EP4 FSDP4 | 64K / 64K | 169.3 | 19.66% | 7,418 |
 
 ### Whole-layer checkpointing
 
@@ -239,3 +243,38 @@ For Flash, use `--model glm-5.3-flash` with its own token file and omit
 `--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
+
+## Nemotron 3
+
+The [benchmark report](nemotron3/README.md) includes the packed 64K and
+single-document 256K runs, peak memory, training revenue estimates and
+rank-zero Perfetto traces.
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+    --model nemotron3-nano-30b-a3b --weights pretrained --token-file nemotron.npz \
+    --cp 2 --ep 2 --fsdp 2 --microbatch-tokens 65536 \
+    --head-backend combined --head-chunk-size 4096 --lr 1e-4 --warmup 1 --steps 2
+```
+
+For Nano-4B, use `--ep 1` and its own token file. Super ran with
+`--cp 4 --ep 4 --fsdp 4` on four B300s. The three MoE presets share a tokenizer.
+
+Nemotron 3 interleaves Mamba-2, causal attention and ReLU² MLP or MoE layers.
+LoRA adapts the Mamba input and output projections, attention, the MLP, shared
+and routed experts, and the output head.
+
+The [Mamba-2 scan](../kernels/attention/ssd.py) carries state across CP ranks
+in document order, so a document can span any number of ranks. Each rank
+publishes how its last document transforms an incoming state, and backward
+returns the state gradient the same way. The scan uses FLA's chunk kernels at
+a fixed launch configuration, which avoids their tuning sweep on first use.
+Backward rebuilds the SiLU gate and group RMSNorm instead of saving them.
+
+Loom does not clamp the Mamba time step, which matches NVIDIA's kernels.
+The `transformers` fallback clamps it at 1e-3 and loses accuracy on the
+released weights (2.07 to 2.14 nats on a 4K-token Nano-4B sample).
+
+Super and Ultra route experts in a latent space. Preactivation policies replay
+those experts between the two latent projections instead of saving their
+ReLU² inputs.

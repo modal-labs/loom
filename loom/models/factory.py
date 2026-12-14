@@ -21,6 +21,7 @@ from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
 from .kimi_k2.checkpoint import PRESETS as _kimi_k2
 from .kimi_k3.checkpoint import PRESETS as _kimi_k3
+from .nemotron3.checkpoint import PRESETS as _nemotron3
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
@@ -35,6 +36,7 @@ PRESETS: dict[str, ModelPreset] = {
     **_kimi_k2,
     **_kimi_k3,
     **_glm5,
+    **_nemotron3,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -146,6 +148,12 @@ def build_model(
     device = torch.device(device)
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
+    elif name in _nemotron3:
+        from .nemotron3.loader import build_nemotron3
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("Nemotron 3 uses a frozen base and requires LoRA")
+        model = build_nemotron3(_nemotron3[name], device, dtype, weights, parallelism)
     elif name in _kimi_k2:
         from .kimi_k2.loader import build_kimi_k2
 

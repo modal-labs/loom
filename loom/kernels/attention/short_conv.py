@@ -240,6 +240,7 @@ def _silu_qkv(
     Halo: tl.tensor,
     Pos: tl.tensor,
     Weight: tl.tensor,
+    Bias: tl.tensor,
     Q: tl.tensor,
     K: tl.tensor,
     V: tl.tensor,
@@ -247,6 +248,7 @@ def _silu_qkv(
     tokens: tl.tensor,
     WIDTH: tl.constexpr,
     Q_WIDTH: tl.constexpr,
+    K_WIDTH: tl.constexpr,
     TAPS: tl.constexpr,
     BACKWARD: tl.constexpr,
     ROWS: tl.constexpr,
@@ -257,11 +259,14 @@ def _silu_qkv(
     batch = tl.program_id(1)
     tile = tl.program_id(0)
     base = tile % (WIDTH // DIM) * DIM
-    part = tl.minimum(base // Q_WIDTH, 2)
-    stride = tl.where(part == 2, WIDTH - 2 * Q_WIDTH, Q_WIDTH)
+    part = tl.where(base < Q_WIDTH, 0, tl.where(base < Q_WIDTH + K_WIDTH, 1, 2))
+    start = tl.where(part == 2, Q_WIDTH + K_WIDTH, tl.where(part == 1, Q_WIDTH, 0))
+    stride = tl.where(
+        part == 2, WIDTH - Q_WIDTH - K_WIDTH, tl.where(part == 1, K_WIDTH, Q_WIDTH)
+    )
     ptr = tl.where(part == 2, V, tl.where(part == 1, K, Q))
     col = base + tl.arange(0, DIM)
-    local = col - part * Q_WIDTH
+    local = col - start
     first = (tile // (WIDTH // DIM) * ROWS).to(tl.int64)
     if not BACKWARD or Halo is not None:
         first -= TAPS - 1
@@ -292,6 +297,8 @@ def _silu_qkv(
         positions += (tl.load(Pos + idx, valid, -1),)
         if i >= TAPS - 1:
             acc = tl.full((DIM,), 0.0, tl.float32)
+            if Bias is not None and not BACKWARD:
+                acc = tl.load(Bias + col).to(tl.float32)
             for j in tl.static_range(TAPS):
                 value = samples[i - (TAPS - 1) + j]
                 if BACKWARD:
@@ -323,6 +330,7 @@ def _run_qkv(
     halo: Tensor | None,
     positions: Tensor,
     weight: Tensor,
+    bias: Tensor | None,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -333,7 +341,7 @@ def _run_qkv(
     batch, tokens, width = x.shape
     taps = weight.size(-1)
     rows = 8
-    dim = 256 if q.size(-1) % 256 == v.size(-1) % 256 == 0 else 128
+    dim = 128 if any(t.size(-1) % 256 for t in (q, k, v)) else 256
     extra = taps - 1 if backward and halo is not None else 0
     grid = (triton.cdiv(tokens + extra, rows) * (width // dim), batch)
     _silu_qkv[grid](
@@ -341,6 +349,7 @@ def _run_qkv(
         halo,
         positions,
         weight,
+        bias,
         q,
         k,
         v,
@@ -348,6 +357,7 @@ def _run_qkv(
         tokens,
         width,
         q.size(-1),
+        k.size(-1),
         taps,
         backward,
         rows,
@@ -371,6 +381,7 @@ class QKVConv(Function):
         weight: Tensor,
         widths: tuple[int, int, int],
         shard: ContextShard | None,
+        bias: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         halo = left_halo(x, weight.size(-1) - 1, shard)
         if halo is not None:
@@ -378,7 +389,7 @@ class QKVConv(Function):
         positions = positions.expand(x.shape[:2]).contiguous()
         q, k, v = (x.new_empty(*x.shape[:2], width) for width in widths)
         pre = torch.empty_like(x) if ctx.needs_input_grad[0] else None
-        _run_qkv(x, halo, positions, weight, q, k, v, pre, backward=False)
+        _run_qkv(x, halo, positions, weight, bias, q, k, v, pre, backward=False)
         ctx.shard = shard if halo is not None else None
         ctx.save_for_backward(positions, weight, pre)
         return q, k, v
@@ -386,7 +397,7 @@ class QKVConv(Function):
     @staticmethod
     def backward(
         ctx: _QKVContext, dq: Tensor, dk: Tensor, dv: Tensor
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None, None]:
         positions, weight, pre = ctx.saved_tensors
         assert pre is not None
         dx = torch.empty_like(pre)
@@ -400,6 +411,7 @@ class QKVConv(Function):
             dh,
             positions,
             weight,
+            None,
             dq.contiguous(),
             dk.contiguous(),
             dv.contiguous(),
@@ -409,4 +421,4 @@ class QKVConv(Function):
         if ctx.shard is not None:
             assert dh is not None
             add_left_halo_grad(dx, dh, ctx.shard)
-        return dx, None, None, None, None
+        return dx, None, None, None, None, None

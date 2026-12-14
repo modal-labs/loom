@@ -59,7 +59,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             for slot in range(expert.num_adapters):
                 factors = expert.adapter_for_slot(slot)
                 group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
-                for factor in ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B"):
+                for factor in factors.factor_names:
                     projection, letter = factor.split("_")
                     name = f"{prefix}{group}{projection}_proj.lora_{letter}.weight"
                     operands[f"{prefix}expert_lora.{group}{factor}"] = (

@@ -95,9 +95,15 @@ class SigmoidRouter(nn.Module):
 
 
 class ExpertBank(BlockScaledModule):
-    """Local gate/up and down parameters with an optional expert adapter."""
+    """Local gate/up and down parameters with an optional expert adapter.
+
+    Ungated subclasses name their own banks and bring their own forward.
+    activation and operands() describe gated banks only.
+    """
 
     activation = MoEActivation.SWIGLU
+    weight_names = ("gate_up_proj", "down_proj")
+    gated = True
     gate_up_proj: nn.Parameter
     down_proj: nn.Parameter
 
@@ -127,12 +133,12 @@ class ExpertBank(BlockScaledModule):
         return self.gate_up_proj, self.down_proj
 
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
-        yield self, "gate_up_proj"
-        yield self, "down_proj"
+        for name in self.weight_names:
+            yield self, name
         if self.expert_lora is not None:
             for i in range(self.expert_lora.num_adapters):
                 adapter = self.expert_lora.adapter_for_slot(i)
-                for name in ("gate_B", "up_B", "down_A"):
+                for name in adapter.expert_factor_names:
                     yield adapter, name
 
     def shard(self, start: int, stop: int) -> None:
@@ -228,14 +234,15 @@ class RoutedModel(Model):
 
     def attach_expert_lora(self, configs: tuple[LoRAConfig, ...]) -> None:
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
-        if not any(ranks):
+        banks = self.expert_banks()
+        if not banks or not any(ranks):
             return
         self._expert_lora_capacity = max(ranks)
-        for bank in self.expert_banks():
+        for bank in banks:
             if bank.expert_lora is not None:
                 raise ValueError("expert adapters already attached")
             # Initialize identically to EP1, then retain only this rank's expert rows.
-            bank.expert_lora = ExpertLoRA(
+            bank.expert_lora = adapter = ExpertLoRA(
                 bank.hidden_size,
                 bank.intermediate_size,
                 bank.total_experts,
@@ -243,14 +250,11 @@ class RoutedModel(Model):
                 bank.down_proj.device,
                 num_adapters=len(ranks),
                 slot_ranks=ranks,
+                gated=bank.gated,
             )
             if bank.num_experts != bank.total_experts:
                 bank.shard(*bank.expert_range)
-        self.lora_targets += (
-            "experts.gate_proj",
-            "experts.up_proj",
-            "experts.down_proj",
-        )
+        self.lora_targets += tuple(f"experts.{p}_proj" for p in adapter.projections)
 
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
         banks = self.expert_banks()
@@ -290,6 +294,8 @@ class RoutedModel(Model):
         if backend == "peer" and self._expert_backend == "torch":
             raise ValueError("peer EP requires the auto or cute expert backend")
         banks = self.expert_banks()
+        if not banks:
+            raise ValueError("Expert parallelism requires a routed model")
         count, remainder = divmod(banks[0].total_experts, ep.group.size())
         if remainder:
             raise ValueError("experts must divide evenly across EP ranks")

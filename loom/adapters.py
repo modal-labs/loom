@@ -144,7 +144,8 @@ class AdapterSlot:
             if not rank:
                 continue
             if isinstance(factors, ExpertLoRA):
-                initialize_a(factors.gate_A[:rank])
+                if "gate" in factors.projections:
+                    initialize_a(factors.gate_A[:rank])
                 initialize_a(factors.up_A[:rank])
                 down = factors.down_A[:, :rank]
                 if ep is None:

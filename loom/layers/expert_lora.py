@@ -20,7 +20,11 @@ ExpertGroups = tuple[tuple[int, slice, Tensor, Tensor], ...]
 
 
 class ExpertLoRA(nn.Module):
-    """Six ordinary FP32 factors. A maps in -> rank and B maps rank -> out."""
+    """FP32 up/down factors with an optional gate for GLU experts.
+
+    routed_factors serves both layouts. The eager gate/up methods and
+    checkpointed_down are gated-only.
+    """
 
     def __init__(
         self,
@@ -32,6 +36,7 @@ class ExpertLoRA(nn.Module):
         *,
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
+        gated: bool = True,
     ) -> None:
         super().__init__()
         if num_adapters < 1:
@@ -42,27 +47,46 @@ class ExpertLoRA(nn.Module):
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
         rank = ranks[0]
         self.rank = rank
+        self.projections = ("gate", "up", "down") if gated else ("up", "down")
         self.compute_dtypes: dict[str, torch.dtype] = {}
 
         def factor(*shape: int, zero: bool = False) -> nn.Parameter:
             allocate = torch.zeros if zero else torch.empty
             return nn.Parameter(allocate(shape, device=device, dtype=torch.float32))
 
-        self.gate_A = factor(rank, hidden)
+        if gated:
+            self.gate_A = factor(rank, hidden)
         self.up_A = factor(rank, hidden)
-        self.gate_B = factor(experts, intermediate, rank, zero=True)
+        if gated:
+            self.gate_B = factor(experts, intermediate, rank, zero=True)
         self.up_B = factor(experts, intermediate, rank, zero=True)
         self.down_A = factor(experts, rank, intermediate)
         self.down_B = factor(hidden, rank, zero=True)
-        nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
+        if gated:
+            nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.up_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.down_A, -1 / sqrt(intermediate), 1 / sqrt(intermediate))
 
         if not rank:
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
-            ExpertLoRA(hidden, intermediate, experts, r, device) for r in ranks[1:]
+            ExpertLoRA(hidden, intermediate, experts, r, device, gated=gated)
+            for r in ranks[1:]
         )
+
+    @property
+    def factor_names(self) -> tuple[str, ...]:
+        return tuple(f"{p}_{f}" for p in self.projections for f in ("A", "B"))
+
+    @property
+    def expert_factor_names(self) -> tuple[str, ...]:
+        """Factors with a leading expert axis. The others are shared."""
+        *inputs, output = self.projections
+        return (*(f"{p}_B" for p in inputs), f"{output}_A")
+
+    def _require_gate(self) -> None:
+        if "gate" not in self.projections:
+            raise ValueError("the eager gate/up adapter API requires gated experts")
 
     @property
     def lora_alpha(self) -> int:
@@ -109,7 +133,7 @@ class ExpertLoRA(nn.Module):
         rank = max(bank.rank for bank in banks)
         if rank == 0:
             return None, None
-        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+        names = self.factor_names
         if len(banks) == 1:
             return tuple(banks[0]._factor(name) for name in names), None
 
@@ -150,6 +174,7 @@ class ExpertLoRA(nn.Module):
         return self, tuple(routing.expert_groups(token_ids, ends))
 
     def _shared_gate_up(self, states: Tensor) -> Tensor:
+        self._require_gate()
         ga = self.compute_dtypes.get("gate_A", states.dtype)
         ua = self.compute_dtypes.get("up_A", states.dtype)
         gate_a, up_a = self._factor("gate_A"), self._factor("up_A")
@@ -162,6 +187,7 @@ class ExpertLoRA(nn.Module):
 
     def source_gate_up(self, states: Tensor) -> Tensor:
         """Project each source token once, before its top-k copies go to expert owners."""
+        self._require_gate()
         if self.num_adapters == 1 and self.rank and not self.compute_dtypes:
             return self._shared_gate_up(states)
         banks = [self.adapter_for_slot(i) for i in range(self.num_adapters)]
@@ -232,6 +258,7 @@ class ExpertLoRA(nn.Module):
         ends: Tensor,
         source_lora: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
+        self._require_gate()
         if not self.rank:
             zeros = states.new_zeros((token_ids.numel(), self.gate_B.size(1)))
             return zeros, zeros
@@ -290,6 +317,8 @@ class ExpertLoRA(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Save the combined gate/up and replay the input of each down-A factor."""
         from ..kernels.moe.recompute import checkpointed_activation
+
+        self._require_gate()
 
         if groups is not None:
             parts = [

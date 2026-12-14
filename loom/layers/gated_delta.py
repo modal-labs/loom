@@ -159,7 +159,7 @@ def _convolve(
             torch.is_inference_mode_enabled(),
         )
         return QKVConv.apply(
-            qkv.contiguous(), positions, weight.contiguous(), widths, cp
+            qkv.contiguous(), positions, weight.contiguous(), widths, cp, None
         )
 
     from fla.modules.causal_conv1d import causal_conv1d

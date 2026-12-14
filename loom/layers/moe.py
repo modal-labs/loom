@@ -1,4 +1,4 @@
-"""Routed gated experts on one GPU or an explicit expert-parallel process group."""
+"""Routed experts on one GPU or an explicit expert-parallel process group."""
 
 from __future__ import annotations
 
@@ -107,15 +107,15 @@ def _project_source(
     *,
     use_cute: bool = True,
 ) -> Tensor:
-    gate_a, _, up_a, _, _, _ = lora
+    # Every projection that reads the hidden state shares one input GEMM.
+    source = lora[:-2:2]
+    weights = source[0] if len(source) == 1 else torch.cat(source, dim=-2)
     with torch.profiler.record_function("loom.moe.source_lora_A"):
         if adapter_slots is not None:
             from .mixed_lora import project_by_adapter
 
-            return project_by_adapter(
-                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots, use_cute=use_cute
-            )
-        return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
+            return project_by_adapter(rows, weights, adapter_slots, use_cute=use_cute)
+        return project_lora_a(rows, weights.to(rows.dtype))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -145,7 +145,8 @@ class MoEPlan:
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
-    _mixed_mlp: Callable[..., Tensor] | None = None
+    _custom: bool = False
+    _reload_frozen: bool = True
     _schedule: str = "serial"
     _fp8: bool = False
     _projection_stream: torch.cuda.Stream | None = None
@@ -181,6 +182,7 @@ def build_moe_plan(
     wire_dtype: str = "bf16",
     projection_stream: torch.cuda.Stream | None = None,
     local_mlp: Callable[..., Tensor] | None = None,
+    local_mlp_reloads_frozen: bool = False,
     kernel_options: dict[str, Any] | None = None,
 ) -> MoEPlan:
     """Choose expert kernels and communication once, before forwarding any rows.
@@ -191,6 +193,18 @@ def build_moe_plan(
     Local and all-to-all paths infer expert shapes from the current tensors.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
     BF16 for uncompressed replay or None for ordinary autograd.
+
+    The built-in kernels are gated. Other experts supply local_mlp, called on
+    rows sorted by expert as local_mlp(rows, ends, gate_up, down, *, lora,
+    shared_reduced, activation, **options), where gate_up is whatever first
+    bank run_moe received. lora is None or an (A, B) pair per projection with
+    down last, and shared_reduced is the routed result of the input A factors.
+    Mixed adapters add adapter_ends over (expert, adapter) groups and stack
+    the factors adapter-major. The kernel owns its saved activations. Set
+    local_mlp_reloads_frozen when it reads the banks only through
+    reference_projection: under EP a frozen CUDA bank then arrives as a
+    ReloadableWeight, gathered again in backward, instead of a clone that
+    every layer retains.
     """
     device = torch.device(device)
     activation = MoEActivation(activation)
@@ -221,7 +235,6 @@ def build_moe_plan(
             or wire_dtype != "bf16"
             or schedule != "serial"
             or projection_stream is not None
-            or local_mlp is not None
         ):
             raise ValueError(
                 "direct peer routing requires CuTe, an EP group and the default communication settings"
@@ -260,7 +273,10 @@ def build_moe_plan(
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
             # The generic fallback for trainable MXFP8 and custom kernels
             # can stage a full hidden row on every incoming route.
-            compact=not kernel_options and peer.compute not in (None, DType.MXFP8),
+            compact=local_mlp is None
+            and not kernel_options
+            and peer.compute not in (None, DType.MXFP8),
+            native=local_mlp is None,
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,
@@ -274,7 +290,7 @@ def build_moe_plan(
             device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
         )
         backend = "cute" if sm100 and find_spec("quack") is not None else "torch"
-    use_mixed_mlp = local_mlp is None
+    custom = local_mlp is not None
     if local_mlp is None:
         if backend == "torch":
             from ..kernels.moe.torch_mlp import torch_mlp as local_mlp
@@ -290,7 +306,8 @@ def build_moe_plan(
         save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
-        _mixed_mlp=mixed_mlp if use_mixed_mlp else None,
+        _custom=custom,
+        _reload_frozen=not custom or local_mlp_reloads_frozen,
         _schedule=schedule,
         _fp8=wire_dtype == "fp8",
         _projection_stream=projection_stream
@@ -316,13 +333,15 @@ def run_moe(
     adapter_slots: Tensor | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
-    """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
+    """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
-    Weights use interleaved gate/up [E,2I,H] and down [E,H,I]. Each EP rank
-    owns a contiguous checkpoint interval. MoonEP-style balancing moves
-    execution and reduces guest gradients to those owners. Gate/up A and down B
-    are shared across experts. For mixed LoRA, stack all six factors on their
-    leading adapter axis and pass a nondecreasing slot ID per source token.
+    Gated weights use interleaved gate/up [E,2I,H] and down [E,H,I]. A custom
+    local_mlp defines its own first bank, such as an ungated up [E,I,H]. Each
+    EP rank owns a contiguous checkpoint interval. MoonEP-style balancing moves
+    execution and reduces guest gradients to those owners. LoRA is an (A, B)
+    pair per projection, down last: the input A factors and down B are shared
+    across experts. For mixed LoRA, stack every factor on its leading adapter
+    axis and pass a nondecreasing slot ID per source token.
     """
     local_mlp = plan._local_mlp
     if local_mlp is None:
@@ -337,6 +356,8 @@ def run_moe(
         )
     if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
         raise ValueError("ordered BF16 accumulation requires BF16 states")
+    if lora is not None and (len(lora) < 4 or len(lora) % 2):
+        raise ValueError("LoRA factors are an (A, B) pair per expert projection")
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
     if plan.group is not None and torch.is_grad_enabled() and not states.requires_grad:
@@ -386,7 +407,7 @@ def run_moe(
             down_bias,
             lora,
             pool=plan._replicas,
-            reload_frozen=plan._mixed_mlp is not None,
+            reload_frozen=plan._reload_frozen,
         )
     if plan._peer is not None:
         from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
@@ -403,7 +424,8 @@ def run_moe(
         ):
             raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
         if (
-            not plan._kernel_options
+            not plan._custom
+            and not plan._kernel_options
             and isinstance(gate_up, PeerBank)
             and isinstance(down, PeerBank)
         ):
@@ -426,10 +448,9 @@ def run_moe(
     options = {**plan._kernel_options, "activation": plan.activation}
     if plan.save_preactivation is not None and torch.is_grad_enabled():
         options["save_preactivation"] = plan.save_preactivation
-    if adapter_slots is not None:
-        if plan._mixed_mlp is not None:
-            options["backend"] = plan._backend
-            local_mlp = plan._mixed_mlp
+    if adapter_slots is not None and not plan._custom:
+        options["backend"] = plan._backend
+        local_mlp = mixed_mlp
     if gate_up_bias is not None:
         options["gate_up_bias"] = gate_up_bias
     if down_bias is not None:
@@ -601,7 +622,7 @@ def _grouped_routes(
 
     if projection_stream is not None and lora is not None:
         with torch.cuda.stream(projection_stream):
-            for tensor in (states, lora[0], lora[2]):
+            for tensor in (states, *lora[:-2:2]):
                 tensor.record_stream(projection_stream)
             if adapter_slots is not None:
                 adapter_slots.record_stream(projection_stream)
@@ -658,7 +679,7 @@ def reduce_shared_lora_grads(
     """Sum the contributions to replicated source A and down B after accumulation."""
     if group is None:
         return
-    for factor in (lora[0], lora[2], lora[5]):
+    for factor in (*lora[:-2:2], lora[-1]):
         if factor.grad is not None:
             grad = factor.grad
             wire = grad.contiguous()

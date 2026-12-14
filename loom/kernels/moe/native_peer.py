@@ -138,6 +138,7 @@ def prepare_native_peer_moe(
     experts_per_rank: int,
     rank: int,
     compact: bool = False,
+    native: bool = True,
     align_experts: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
     compute: DType | None = None,
@@ -151,6 +152,8 @@ def prepare_native_peer_moe(
     Use the plan in the same order on all ranks. Independent concurrent streams
     need their own plans and EP process groups.
     Compact staging requires scattered dX and pulled dY.
+    Pass native=False when only a custom kernel will use the route, which
+    returns rows through staging and needs no wide return slots.
     Pass a rank-local generator shared across layers to checkpoint its cursor.
     """
     if min(tokens, topk, experts_per_rank, rank, hidden) < 1 or hidden % 32 or rank % 8:
@@ -188,7 +191,7 @@ def prepare_native_peer_moe(
     rows_per_peer = max(
         tokens * topk, triton.cdiv(capacity, dist.get_world_size(group))
     )
-    slots = PeerSlots(group, device, rows_per_peer, hidden)
+    slots = PeerSlots(group, device, rows_per_peer if native else 1, hidden)
     return NativePeerPlan(
         route,
         slots,

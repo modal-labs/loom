@@ -105,7 +105,7 @@ def _gather_traces(master: str, rank: int, directory: Path) -> None:
     image=image,
     gpu=worker_gpu,
     cpu=8,
-    timeout=3600,
+    timeout=7200,
     experimental_options={"fabric_size": hosts} if hosts > 1 else None,
 )
 @(modal.clustered(size=hosts, rdma=True) if hosts > 1 else _single_node)

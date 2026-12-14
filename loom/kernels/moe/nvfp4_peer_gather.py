@@ -10,7 +10,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from ...numerics import DType
 from ..triton_utils import next_power_of_2
 from .blockscaled import NativeNVFP4Weight
-from .gated_mxfp8_backward import _save_preact_mxfp8
+from .gated_mxfp8_backward import save_preact_mxfp8
 from .inkling_dequant_cuda import _nvfp4_candidate
 from .nvlink import PeerPlan
 from .peer_slots import PeerSlots
@@ -64,7 +64,7 @@ def _pack_mxfp8_rows(
     even, odd = tl.split(x.reshape(TILE // 2, 2))
     record = Packed + row * STRIDE
     # Saved preactivations use the same RNE E4M3 pairs and one scale per 32.
-    _save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
+    save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
 
 
 def _record_layout(k: int, fmt: DType = DType.NVFP4) -> tuple[int, int, int]:

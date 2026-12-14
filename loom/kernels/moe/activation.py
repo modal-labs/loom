@@ -75,7 +75,7 @@ def _gate_terms(
 
 
 @triton.jit
-def _decode_blocks(codes: tl.tensor, exponent: tl.tensor) -> tl.tensor:
+def decode_blocks(codes: tl.tensor, exponent: tl.tensor) -> tl.tensor:
     # E8M0 code zero denotes 2^-127, a subnormal value in FP32.
     scale = tl.where(exponent == 0, 1 << 22, exponent << 23).to(
         tl.float32, bitcast=True
@@ -109,7 +109,7 @@ def _swiglu(
     if Scales is not None:
         block = tl.program_id(0).to(tl.int64) * (TILE // 16) + tl.arange(0, TILE // 16)
         exponent = tl.load(Scales + block, block < size // 16, 0).to(tl.int32)
-        values = _decode_blocks(values.reshape(TILE // 16, 32), exponent)
+        values = decode_blocks(values.reshape(TILE // 16, 32), exponent)
     g, u = tl.split(values.reshape(TILE, 2))
     if RESIDUAL:
         # Preserve the BF16 projection/add boundaries used in the reference.

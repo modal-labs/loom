@@ -9,7 +9,7 @@ from torch import Tensor
 
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
-from .moe.activation import _decode_blocks, _gate_terms
+from .moe.activation import _gate_terms, decode_blocks
 from .moe.gated_mxfp8_backward import _save_preact_mxfp8
 
 
@@ -56,7 +56,7 @@ def _dense_swiglu_backward(
         values = tl.load(First + pair, pair // 2 < size, 0.0).to(tl.float32)
         group = base // 16 + tl.arange(0, TILE // 16)
         scales = tl.load(Second + group, group < size // 16, 0).to(tl.int32)
-        mixed = _decode_blocks(values.reshape(TILE // 16, 32), scales)
+        mixed = decode_blocks(values.reshape(TILE // 16, 32), scales)
         g, u = tl.split(mixed.reshape(TILE, 2))
     else:
         g = tl.load(First + idx, valid, 0).to(tl.float32)

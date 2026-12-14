@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .activation import _gate_terms, _swiglu
-from .gated_mxfp8_backward import _save_preact_mxfp8
+from .gated_mxfp8_backward import save_preact_mxfp8
 
 
 @triton.jit
@@ -40,7 +40,7 @@ def _swiglu_save_preact(
     if Scales is None:
         tl.store(Mixed + pair, tl.join(g, u).reshape(2 * TILE), valid)
     else:
-        _save_preact_mxfp8(Mixed, Scales, g, u, base, size, TILE)
+        save_preact_mxfp8(Mixed, Scales, g, u, base, size, TILE)
     gate, up, _, _ = _gate_terms(g, u, ACTIVATION, False)
     tl.store(Act + idx, gate * up, idx < size)
 
@@ -81,7 +81,7 @@ class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | 
     use_cute: bool
 
 
-def _adapter_mm(
+def adapter_mm(
     a: Tensor, b: Tensor, offsets: Tensor, use_cute: bool, *, wgrad: bool = False
 ) -> Tensor:
     if use_cute:
@@ -114,7 +114,7 @@ class _CheckpointedActivation(Function):
         low = None
         if down_a is not None:
             assert offsets is not None
-            low = _adapter_mm(act, down_a.mT, offsets, use_cute)
+            low = adapter_mm(act, down_a.mT, offsets, use_cute)
         return act, low
 
     @staticmethod
@@ -126,7 +126,7 @@ class _CheckpointedActivation(Function):
         if dlow is not None:
             assert down_a is not None and offsets is not None
             dlow = dlow.contiguous()
-            dr = _adapter_mm(dlow, down_a, offsets, ctx.use_cute)
+            dr = adapter_mm(dlow, down_a, offsets, ctx.use_cute)
             if ctx.needs_input_grad[5]:
                 replay = torch.empty_like(dr)
         dpre = torch.empty_like(saved, dtype=grad.dtype)
@@ -153,7 +153,7 @@ class _CheckpointedActivation(Function):
             )
         if replay is not None:
             assert dlow is not None and offsets is not None
-            dda = _adapter_mm(dlow.T, replay, offsets, ctx.use_cute, wgrad=True)
+            dda = adapter_mm(dlow.T, replay, offsets, ctx.use_cute, wgrad=True)
         return dpre, dg, du, None, None, dda, None, None
 
 

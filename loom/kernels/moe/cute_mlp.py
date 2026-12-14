@@ -22,7 +22,7 @@ from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
-from .torch_mlp import is_native_weight
+from .torch_mlp import gated_factors, is_native_weight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
@@ -651,7 +651,7 @@ def routed_mlp(
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None:
-        gate_a, gate_b, up_a, up_b, down_a, down_b = lora
+        gate_a, gate_b, up_a, up_b, down_a, down_b = gated_factors(lora)
         rank = gate_a.size(0)
         expected = ((rank, hidden), (experts, intermediate, rank)) * 2 + (
             (experts, rank, intermediate),

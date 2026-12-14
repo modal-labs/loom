@@ -33,24 +33,18 @@ def validate_mixed_lora(
         raise ValueError(
             "adapter_slots must be one integer per source token on the states device"
         )
-    if lora is None or len(lora) != 6 or lora[0].ndim != 3:
-        raise ValueError(
-            "adapter_slots requires six stacked adapter-major LoRA factors"
-        )
+    if lora is None or len(lora) < 4 or len(lora) % 2 or lora[0].ndim != 3:
+        raise ValueError("adapter_slots requires stacked adapter-major LoRA factors")
     adapters, rank, hidden = lora[0].shape
     experts, width, base_hidden = gate_up.shape
-    inner = width // 2
-    shapes = (
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, experts, rank, inner),
-        (adapters, hidden, rank),
-    )
+    # The first bank interleaves one output row per input projection.
+    projections = len(lora) // 2 - 1
+    inner = width // projections
+    shapes = ((adapters, rank, hidden), (adapters, experts, inner, rank)) * projections
+    shapes += ((adapters, experts, rank, inner), (adapters, hidden, rank))
     if (
         min(adapters, rank) < 1
-        or width % 2
+        or width % projections
         or base_hidden != hidden
         or states.size(1) != hidden
         or down.shape != (experts, hidden, inner)
@@ -111,8 +105,9 @@ def mixed_mlp(
     from ..kernels.moe.torch_mlp import (
         _activation,
         _activation_cuda,
-        _reference_projection,
+        gated_factors,
         is_native_weight,
+        reference_projection,
     )
 
     if schedule not in ("base", "adapter"):
@@ -139,9 +134,9 @@ def mixed_mlp(
             return bank.project(x, cu, waves=waves)
         if backend == "cute":
             return _ExpertProjection.apply(x, bank, cu, config, waves)
-        return _reference_projection(x, bank, ends)
+        return reference_projection(x, bank, ends)
 
-    _, gate_b, _, up_b, down_a, down_b = lora
+    _, gate_b, _, up_b, down_a, down_b = gated_factors(lora)
     pre = project(rows, gate_up, gate_waves)
     if gate_up_bias is not None or down_bias is not None:
         experts = torch.searchsorted(

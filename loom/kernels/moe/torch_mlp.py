@@ -87,9 +87,20 @@ def _activation(
 _activation_cuda = torch.compile(_activation, fullgraph=True)
 
 
-def _reference_projection(
+def gated_factors(lora: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+    """Reject ungated factors before a built-in kernel unpacks gate, up and down."""
+    if len(lora) != 6:
+        raise ValueError(
+            "the built-in expert kernels take gate, up and down LoRA factors; "
+            "ungated experts need a custom local_mlp"
+        )
+    return lora
+
+
+def reference_projection(
     rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
 ) -> Tensor:
+    """Project sorted rows by expert, decoding a packed or reloadable bank per pass."""
     from .grouped_linear import grouped_linear
 
     if isinstance(weight, torch.Tensor):
@@ -119,12 +130,12 @@ def torch_mlp(
         ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
             counts, output_size=x.size(0)
         )
-    gu = _reference_projection(x, gate_up, ends)
+    gu = reference_projection(x, gate_up, ends)
     if gate_up_bias is not None:
         gu = gu + gate_up_bias.index_select(0, ids).to(gu.dtype)
     dg = du = None
     if lora is not None:
-        ga, gb, ua, ub, da, db = lora
+        ga, gb, ua, ub, da, db = gated_factors(lora)
         shared = (
             shared_reduced
             if shared_reduced is not None
@@ -149,7 +160,7 @@ def torch_mlp(
     else:
         gate_fn = _activation_cuda if gu.is_cuda else _activation
         act = gate_fn(gu, dg, du, activation)
-    y = _reference_projection(act, down, ends)
+    y = reference_projection(act, down, ends)
     if down_bias is not None:
         y = y + down_bias.index_select(0, ids).to(y.dtype)
     if lora is not None:

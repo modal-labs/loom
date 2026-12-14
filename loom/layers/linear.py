@@ -189,9 +189,15 @@ class FP8BlockLinear(BlockScaledModule, Linear):
 
 
 class _LinearFactors(nn.Module):
-    def __init__(self, base: nn.Linear, rank: int) -> None:
+    def __init__(
+        self, base: nn.Linear, rank: int, device: torch.device | None = None
+    ) -> None:
         super().__init__()
-        options = {"bias": False, "dtype": torch.float32, "device": base.weight.device}
+        options = {
+            "bias": False,
+            "dtype": torch.float32,
+            "device": device or base.weight.device,
+        }
         self.compute_dtypes: dict[str, torch.dtype] = {}
         self.lora_A = nn.Linear(base.in_features, rank, **options)
         self.lora_B = nn.Linear(rank, base.out_features, **options)
@@ -229,6 +235,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         projection: str = "linear",
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
+        adapter_device: torch.device | None = None,
     ) -> None:
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
@@ -252,7 +259,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             raise ValueError(
                 "Expected one nonnegative rank per slot and at least one active slot"
             )
-        super().__init__(base, ranks[0])
+        super().__init__(base, ranks[0], adapter_device)
         self.in_features = base.in_features
         self.out_features = base.out_features
         self.weight = base.weight
@@ -265,7 +272,9 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         if isinstance(base, Linear):
             self.compute_dtypes.update(base.compute_dtypes)
         self.num_adapters = num_adapters
-        self.extra_adapters = nn.ModuleList(_LinearFactors(base, r) for r in ranks[1:])
+        self.extra_adapters = nn.ModuleList(
+            _LinearFactors(base, r, adapter_device) for r in ranks[1:]
+        )
 
     def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
         """Use the projection's target group and the requested logical rank."""
@@ -569,7 +578,11 @@ def attach_lora(model: nn.Module, rank: int, *, num_adapters: int = 1) -> None:
 
 
 def attach_configured_lora(
-    model: nn.Module, configs: tuple[LoRAConfig, ...], *, expert_bank: bool = False
+    model: nn.Module,
+    configs: tuple[LoRAConfig, ...],
+    *,
+    expert_bank: bool = False,
+    adapter_device: torch.device | None = None,
 ) -> None:
     """Create precisely the requested attention, feed-forward and unembedding adapters."""
     targets = {
@@ -595,6 +608,7 @@ def attach_configured_lora(
                         projection=path.rsplit(".", 1)[-1],
                         num_adapters=len(ranks),
                         slot_ranks=ranks,
+                        adapter_device=adapter_device,
                     )
                     replacements[path].lora_target = field
                     matched.add(field)

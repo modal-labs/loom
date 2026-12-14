@@ -12,7 +12,7 @@ from ...layers.moe_config import MoEActivation
 from ..blockscaled_cast import _scale_buffer
 from ..rounding_rng import RoundingReservation
 from ..triton_utils import next_power_of_2
-from .activation import _decode_blocks, _gate_terms
+from .activation import _gate_terms, decode_blocks
 
 
 @triton.jit
@@ -39,7 +39,7 @@ def _encode_pairs(a: tl.tensor, b: tl.tensor, inv: tl.tensor) -> tl.tensor:
 
 
 @triton.jit
-def _save_preact_mxfp8(
+def save_preact_mxfp8(
     values: tl.tensor,
     scales: tl.tensor,
     g: tl.tensor,
@@ -70,6 +70,10 @@ def _save_preact_mxfp8(
         tl.store(values + pair, scaled.to(tl.float8e4nv), pair < 2 * size.to(tl.int64))
     group = base // 16 + tl.arange(0, TILE // 16)
     tl.store(scales + group, power + 127, group < size // 16)
+
+
+# The dense SwiGLU kernel still imports the private name.
+_save_preact_mxfp8 = save_preact_mxfp8
 
 
 @triton.jit
@@ -123,7 +127,7 @@ def _gated_mxfp8_backward(
     if pre_scales is not None:
         offsets = row[:, None].to(tl.int64) * (WIDTH // 16) + groups[None, :]
         exponent = tl.load(pre_scales + offsets, valid_group, 0).to(tl.int32)
-        values = _decode_blocks(values.reshape(ROWS, COLS // 16, 32), exponent)
+        values = decode_blocks(values.reshape(ROWS, COLS // 16, 32), exponent)
     g, u = tl.split(values.reshape(ROWS, COLS, 2))
     if gate_delta is not None:
         g = (

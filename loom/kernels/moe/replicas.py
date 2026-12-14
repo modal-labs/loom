@@ -309,10 +309,11 @@ class _Replicas:
         )
 
     def lora(self, factors: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-        # Exchange gate-B, up-B and down-A together in expert-major order.
-        # The other three factors are shared across experts.
-        ga, gb, ua, ub, da, db = factors
-        mixed = gb.ndim == 4
+        # Exchange the per-expert factors together in expert-major order:
+        # each input projection's B and the down projection's A. The input
+        # A factors and down-B are shared across experts.
+        bank = factors[1:-2:2] + (factors[-2],)
+        mixed = bank[0].ndim == 4
 
         def pack(x: Tensor) -> Tensor:
             flat = x.flatten(-2)
@@ -322,9 +323,15 @@ class _Replicas:
             flat = x.transpose(0, 1) if mixed else x
             return flat.contiguous().view(*flat.shape[:-1], *shape[-2:])
 
-        stacked = torch.stack((pack(gb), pack(ub), pack(da)), dim=1)
-        g, u, d = self.parameter(stacked).unbind(1)
-        return ga, unpack(g, gb.shape), ua, unpack(u, ub.shape), unpack(d, da.shape), db
+        stacked = torch.stack([pack(w) for w in bank], dim=1)
+        local = [
+            unpack(w, home.shape)
+            for w, home in zip(self.parameter(stacked).unbind(1), bank, strict=True)
+        ]
+        replicated = list(factors)
+        replicated[1:-2:2] = local[:-1]
+        replicated[-2] = local[-1]
+        return tuple(replicated)
 
 
 def replicate_experts(

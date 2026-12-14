@@ -465,7 +465,8 @@ def peer_moe(
 
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
-    width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
+    # Source rows carry one shared-A projection per input factor.
+    width = x.size(1) + sum(a.size(-2) for a in (lora or ())[:-2:2])
     if max(placement.rows, x.size(0)) > plan.max_rows or width > plan.max_width:
         raise ValueError("invalid local geometry for peer routing")
     source, dest = peer_routes(placement, plan, ids)
