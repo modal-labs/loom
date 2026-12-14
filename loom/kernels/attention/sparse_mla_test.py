@@ -5,22 +5,46 @@ import torch
 
 from loom.engine import _deterministic_training
 
-from .sparse_mla import sparse_mla
+from .sparse_mla import project_heads, sparse_mla
 
 
-@pytest.mark.gpu(sm_min=90)
-def test_sparse_mla_gradients() -> None:
+def test_project_heads_preserves_tail_and_token_order() -> None:
+    # Both projection matrices are views into a single KV expansion.
+    x = torch.randn(19, 3, 16, requires_grad=True)
+    w = torch.randn(3, 20, 24, requires_grad=True)
+    wk, wv = w.split((12, 8), 1)
+    q = project_heads(x, wk)
+    assert q.is_contiguous()
+    assert torch.equal(q[..., 24:], x[..., 12:])
+    out = project_heads(q[..., :24], wv.mT)
+    ref_q = torch.einsum("thd,hdk->thk", x[..., :12], wk)
+    ref = torch.einsum("thk,hvk->thv", ref_q, wv)
+    dy = torch.randn_like(out)
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(
+        torch.autograd.grad(out, (x, w), dy), torch.autograd.grad(ref, (x, w), dy)
+    )
+
+
+@pytest.mark.parametrize(
+    "h,d,context,topk",
+    [
+        pytest.param(64, 512, 4096, 637, marks=pytest.mark.gpu(sm_min=90)),
+        pytest.param(96, 576, 32768, 2048, marks=pytest.mark.gpu(sm=(100, 103))),
+    ],
+)
+def test_sparse_mla_gradients(h: int, d: int, context: int, topk: int) -> None:
     torch.manual_seed(283)
-    n, h, d = 301, 64, 512
+    n = 301
     scale = 0.75 * d**-0.5
     with torch.device("cuda"):
         q = torch.randn(n, h, d, dtype=torch.bfloat16, requires_grad=True)
-        kv = torch.randn(4096, d, dtype=torch.bfloat16, requires_grad=True)
-        dy = torch.randn_like(q)
+        kv = torch.randn(context, d, dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.randn_like(q[..., :512])
         sinks = torch.linspace(-4, 12, h, requires_grad=True)
         # A sliding window and popular keys shared across multiple dKV
         # reduction waves. Top-k is unique within a row except in row 2.
-        indices = torch.arange(637, dtype=torch.int32).expand(n, -1).clone()
+        indices = torch.arange(topk, dtype=torch.int32).expand(n, -1).clone()
         indices[:, :128] += torch.arange(n, dtype=torch.int32)[:, None]
         indices[:, 128:] += n
         indices[:, 3:29] = -1
@@ -32,7 +56,7 @@ def test_sparse_mla_gradients() -> None:
     scores = (q.float() @ keys.transpose(1, 2)) * scale
     scores.masked_fill_((indices == -1).unsqueeze(1), -torch.inf)
     logits = torch.cat((scores, sinks[None, :, None].expand(n, h, 1)), dim=-1)
-    ref = logits.softmax(-1)[..., :-1] @ keys
+    ref = logits.softmax(-1)[..., :-1] @ keys[..., :512]
     expected = torch.autograd.grad(ref, (q, kv, sinks), dy)
     with _deterministic_training():
         out = sparse_mla(q, kv, indices, sinks, scale)

@@ -69,3 +69,10 @@ def test_two_level_index_selection() -> None:
     # The shard contains only token 1025, the first to see 513 keys.
     suffix, _ = select_indices(q[:1], k, weights[:1], ratio=2, start=1025)
     assert torch.equal(suffix, top(scores[:1, :513], 512))
+    # A CP slice can straddle the first row that needs pruning. The
+    # final visible key count is 519, requiring a padded score pitch.
+    mixed, _ = select_indices(q, k, weights, ratio=2, start=1021)
+    valid = (torch.arange(rows, device="cuda") + 1022)[:, None] // 2
+    future = torch.arange(519, device="cuda") >= valid
+    expected = top(scores[:, :519].masked_fill(future, -torch.inf), 512)
+    assert torch.equal(mixed, torch.where(expected < valid, expected, -1))

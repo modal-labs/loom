@@ -32,12 +32,17 @@ def gated_moe_flops(
     experts: int,
     top_k: int,
     input_grad: bool,
+    router_width: int | None = None,
 ) -> FlopCount:
     """Top-k router, gated experts and optional shared-outer LoRA."""
     tokens = batch.tokens
     routes = tokens * top_k
     router = batch.gemm(
-        tokens, width, experts, input_grad=input_grad, weight_grad=batch.train_base
+        tokens,
+        router_width or width,
+        experts,
+        input_grad=input_grad,
+        weight_grad=batch.train_base,
     )
     gate_up = batch.gemm(
         routes,
@@ -347,6 +352,9 @@ def build_moe_plan(
             experts_per_rank=peer.experts_per_rank,
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
             capacity=capacity,
+            # The generic fallback for trainable MXFP8 and custom kernels
+            # can stage a full hidden row on every incoming route.
+            compact=not kernel_options and peer.compute not in (None, DType.MXFP8),
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,

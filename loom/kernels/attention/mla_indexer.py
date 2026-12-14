@@ -75,26 +75,42 @@ def select_indices(
     )
     visible = (start + rows) // ratio
     prune = produce_candidates and visible > block_size * topk_blocks
-    if visible <= count and candidate_blocks is None and not prune:
-        positions = torch.arange(count, dtype=torch.int32, device=q.device)
-        return torch.where(positions < lengths[:, None], positions, -1), None
+    selected = lengths.new_empty((rows, count))
+    k = k[:visible]
+    first = 0
+    if candidate_blocks is None and not prune:
+        # Early rows keep every causal key. No score or sort is needed.
+        first = min(rows, max(0, (count + 1) * ratio - 1 - start))
+        if first:
+            positions = torch.arange(count, dtype=torch.int32, device=q.device)
+            selected[:first] = torch.where(
+                positions < lengths[:first, None], positions, -1
+            )
+        if first == rows:
+            return selected, None
+        # TMA writes FP32 scores with a 16-byte aligned pitch. Pad the
+        # compact keys once to avoid copying every score strip to unpad
+        # it. The per-row lengths exclude the extra keys from selection.
+        if pad := -visible % 4:
+            k = F.pad(k, (0, 0, 0, pad))
+        k = k.contiguous()
 
     from cudnn.deepseek_sparse_attention import indexer_forward_wrapper
 
-    selected = lengths.new_empty((rows, count))
     candidates = None
     if prune:
         candidates = lengths.new_empty((rows, topk_blocks))
 
     # cuDNN fuses QK, ReLU, the weighted head sum and the ratio-causal
-    # mask. Limit each strip to 128 MiB of FP32 scores.
-    step = max(1, (1 << 25) // visible)
-    for lo in range(0, rows, step):
+    # mask. Budget 256 MiB per strip, halved for two-stage selection.
+    elements = 1 << (25 if candidate_blocks is not None or prune else 26)
+    step = max(1, elements // k.size(0))
+    for lo in range(first, rows, step):
         chunk = slice(lo, lo + step)
         offsets = lengths.new_full((1,), start + lo)
         scores = indexer_forward_wrapper(
             q[chunk].unsqueeze(0),
-            k[None, :visible, None],
+            k[None, :, None],
             weights[chunk].unsqueeze(0),
             ratio=ratio,
             q_causal_offsets=offsets,
@@ -113,4 +129,5 @@ def select_indices(
                 block_lengths = (limits + block_size - 1) // block_size
                 candidates[chunk] = _topk(blocks, block_lengths, topk_blocks)
             selected[chunk] = _topk(scores, limits, count)
+        del scores
     return selected, candidates

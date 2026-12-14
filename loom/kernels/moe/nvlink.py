@@ -200,13 +200,16 @@ def prepare_peer_plan(
     max_rows: int,
     max_width: int,
     max_slots: int,
+    max_routes: int | None = None,
     graphable: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
 ) -> PeerPlan:
     """Collectively allocate one reusable scratch area per EP rank on NVLink."""
     import torch.distributed._symmetric_memory as symm
 
-    if group is None or min(max_rows, max_width, max_slots) <= 0:
+    if max_routes is None:
+        max_routes = max_rows
+    if group is None or min(max_rows, max_width, max_slots, max_routes) <= 0:
         raise ValueError("an EP group and positive buffer capacities are required")
     if gate_chunk_rows is not None and gate_chunk_rows < 1:
         raise ValueError("gate_chunk_rows must be positive or None")
@@ -230,7 +233,7 @@ def prepare_peer_plan(
 
     wide, ptrs = allocate(max_rows * max_width, torch.bfloat16)
     scores, wptrs = allocate(max_slots, torch.float32)
-    routes, rptrs = allocate(max_rows, torch.int64) if graphable else (None, None)
+    routes, rptrs = allocate(max_routes, torch.int64) if graphable else (None, None)
     return PeerPlan(
         group,
         (wide, scores, routes),
@@ -520,7 +523,11 @@ def _device_routes(
     subgroups: int = 1,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Map top-k slots to owner rows, aligning groups of consecutive adapter subgroups."""
-    if row_alignment < 1 or plan.max_rows % row_alignment:
+    # Scattered returns need metadata for every possible incoming route,
+    # even when only the source tokens have a wide staging allocation.
+    buffer = plan.route_buffer
+    capacity = buffer.numel()
+    if row_alignment < 1 or capacity % row_alignment:
         raise ValueError("peer route capacity must be divisible by its row alignment")
     if subgroups < 1 or experts % subgroups:
         raise ValueError("expected a whole number of adapter subgroups per expert")
@@ -552,7 +559,7 @@ def _device_routes(
         world,
         experts,
         rank,
-        plan.max_rows,
+        capacity,
         row_alignment,
         ids.numel(),
         min(32, next_power_of_2(world)),
@@ -563,7 +570,6 @@ def _device_routes(
     )
     torch._assert_async(fits.all(), "invalid expert ID or peer route capacity exceeded")
     dest = torch.empty_like(order).view_as(ids)
-    buffer = plan.route_buffer
     plan.synchronize()
     buffer.fill_(-1)
     plan.synchronize()
@@ -578,7 +584,7 @@ def _device_routes(
             ids.numel(),
             experts,
             world,
-            plan.max_rows,
+            capacity,
             256,
         )
     plan.synchronize()
@@ -608,6 +614,8 @@ def peer_moe(
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
     if plan.route_pointers is not None:
+        if plan.max_rows < plan.route_buffer.numel():
+            raise ValueError("generic peer routing requires full expert staging")
         width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
         if (
             ids.numel() > plan.max_slots
