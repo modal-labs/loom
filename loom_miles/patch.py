@@ -75,6 +75,30 @@ def _validate_lora(args: argparse.Namespace) -> None:
         args.sglang_experts_shared_outer_loras = True
 
 
+# Megatron options read by Miles' skip check. Loom models enable none of them.
+_MEGATRON_FORWARD_OPTIONS = {
+    "hidden_dropout": 0.0,
+    "attention_dropout": 0.0,
+    "moe_input_jitter_eps": None,
+    "moe_router_force_load_balancing": False,
+    "moe_router_force_biased": None,
+    "moe_router_load_balancing_type": "",
+}
+
+
+def _scoring_pass_blockers(
+    args: argparse.Namespace, megatron: Callable[[argparse.Namespace], list[str]]
+) -> list[str]:
+    view = argparse.Namespace(
+        **{**_MEGATRON_FORWARD_OPTIONS, **vars(args), "train_backend": "megatron"}
+    )
+    try:
+        return megatron(view)
+    except AttributeError as missing:
+        # Miles reads an option Loom has not classified. Keep the pass.
+        return [f"--skip-actor-forward-only could not be checked for Loom: {missing}"]
+
+
 def _warn_small_microbatch(config: Any) -> None:
     tokens = config.max_tokens_per_gpu
     if config.use_dynamic_batch_size and tokens < _MIN_MICROBATCH_TOKENS:
@@ -164,6 +188,7 @@ def patch_miles() -> None:
     detect = arguments.parse_args_train_backend
     load = fsdp_args.load_fsdp_args
     validate = arguments.validate_lora_args
+    blockers = arguments._compute_skip_actor_forward_only_blockers
     create = TrainerSpec.create
 
     # Miles' preliminary parser consumes --help before backend flags are added.
@@ -225,6 +250,14 @@ def patch_miles() -> None:
         args.train_backend = "fsdp"
         args.train_env_vars = {**args.train_env_vars, "LOOM_MILES_BACKEND": "1"}
 
+    @wraps(blockers)
+    def skip_blockers(args: argparse.Namespace) -> list[str]:
+        # validate_backend has already renamed the backend and marked the run.
+        env = getattr(args, "train_env_vars", None) or {}
+        if env.get("LOOM_MILES_BACKEND") != "1":
+            return blockers(args)
+        return _scoring_pass_blockers(args, blockers)
+
     def create_spec(cls: type, config: Any) -> Any:
         spec = create(config)
         if (
@@ -240,5 +273,6 @@ def patch_miles() -> None:
     setattr(arguments, "parse_args_train_backend", detect_backend)
     setattr(fsdp_args, "load_fsdp_args", load_backend)
     setattr(arguments, "validate_lora_args", validate_backend)
+    setattr(arguments, "_compute_skip_actor_forward_only_blockers", skip_blockers)
     setattr(TrainerSpec, "create", classmethod(create_spec))
     setattr(TrainerSpec, "_loom_patched", True)

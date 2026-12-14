@@ -98,7 +98,6 @@ class Model(nn.Module, ABC):
     max_lora_rank: int | None = None
     num_adapters = 0
     pad_token_id = 0
-    ddp_find_unused_parameters = False
     # Bound vocabulary workspace on long context shards.
     cp_head_chunk_size = 4096
     supports_chunked_sft = True

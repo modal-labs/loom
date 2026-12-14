@@ -50,7 +50,7 @@ def _local(tensor: Tensor) -> Tensor:
 
 
 class MasterAdamW(torch.optim.AdamW):
-    """Keep model parameters in the optimizer groups for DDP, FSDP and DCP.
+    """Keep model parameters in the optimizer groups for replicas, FSDP and DCP.
 
     AdamW updates a private FP32 master on the same mesh as each BF16/FP16
     leaf. Parameters without a gradient keep their previous state untouched.

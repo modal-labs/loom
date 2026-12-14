@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -12,6 +12,7 @@ import torch.distributed as dist
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner
 from miles.backends.training_utils.torch_native.step_runner import (
     StepRunner as MilesStepRunner,
 )
@@ -22,13 +23,26 @@ from miles.utils.timer import Timer
 from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.workers.rpc.common.wire_types import Pickled
 
-from loom.engine import StepRunner
+from loom.engine import _deterministic_training
+from loom.train import Trainer
 
 from . import checkpoint, inkling2, qwen
 from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
 from .weights import LoomWeightIterator
+
+
+class ReferenceRunner(LinearStepRunner):
+    """Score the frozen reference in the policy's deterministic mode."""
+
+    @_deterministic_training()
+    def forward_only_step(
+        self,
+        batches: Iterable[dict],
+        compute: Callable[[torch.Tensor, dict], dict],
+    ) -> list[dict]:
+        return super().forward_only_step(batches, compute)
 
 
 class LoomTrainRayActor(TorchNativeTrainRayActor):
@@ -99,7 +113,6 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         self.runner = PolicyRunner(self.model, args, device)
         self.model_parts = [self.model]
         self.optimizer = self.runner.optimizer
-        assert self.optimizer is not None
         self.optimizers = [self.optimizer]
         self.lr_scheduler = self.runner.lr_scheduler
         self.global_step = self.micro_step = 0
@@ -109,10 +122,10 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             reference = build_model(
                 args, device, reference=True, expert_parallel=experts
             )
-            self.ref_runner = cast(
-                MilesStepRunner,
-                StepRunner(reference, None, forward_fn=self.runner.forward_fn),
+            scorer = Trainer[dict]._from_prepared(
+                reference, None, forward_fn=self.runner.forward_fn
             )
+            self.ref_runner = ReferenceRunner(scorer.forward)
         self.weight_updater = self._build_weight_updater(
             self.model, LoomWeightIterator.build
         )
@@ -132,6 +145,28 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
     def _step_runner(self) -> MilesStepRunner:
         # The two runners expose identical StepMetrics fields via separate dataclasses.
         return cast(MilesStepRunner, self.runner)
+
+    def _log_probs(
+        self,
+        runner: MilesStepRunner,
+        data_iterator: DataIterator,
+        num_microbatches: list[int],
+        store_prefix: str = "",
+    ) -> dict[str, list[torch.Tensor]]:
+        # The training forward scores the same weights. Miles reuses its log-probs.
+        if store_prefix or not self.args.skip_actor_forward_only:
+            return super()._log_probs(
+                runner, data_iterator, num_microbatches, store_prefix
+            )
+        if (
+            len(num_microbatches) != 1
+            or data_iterator.rollout_data.get("log_probs") is not None
+        ):
+            raise ValueError(
+                "--skip-actor-forward-only requires one optimizer step per rollout "
+                "and rollout data without actor log-probs"
+            )
+        return {}
 
     def _optimizer_steps(
         self,

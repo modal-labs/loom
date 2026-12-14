@@ -11,7 +11,7 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.layers.lora_config import LoRAConfig
 from loom.parallelism import Parallelism
-from loom.train import prepare_training, training_optimizer
+from loom.train import Trainer, sft_step, training_optimizer
 from loom.training_state import TrainingState
 
 
@@ -126,17 +126,17 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
     ids = torch.tensor([[1, 2, 3, 4]])
     batch = [Microbatch(ids, adapter_slots=torch.tensor([1]))]
     with (
-        prepare_training(source, lr=0.01) as original,
-        prepare_training(target, lr=0.01) as resumed,
+        Trainer(source, lr=0.01) as original,
+        Trainer(target, lr=0.01) as resumed,
     ):
-        original.add_adapter(config, adapter_slot=1, seed=42)
-        original.step(batch)
+        original.add_adapter(config, slot=1, seed=42)
+        sft_step(original, batch)
         saved = TrainingState(original.model, original.optimizer, step=1)
         dcp.save({"train": saved}, checkpoint_id=tmp_path)
 
         # Restore over a different live adapter, including its Adam moments.
-        resumed.add_adapter(LoRAConfig(4), adapter_slot=0, seed=11)
-        resumed.step([Microbatch(ids, adapter_slots=torch.tensor([0]))])
+        resumed.add_adapter(LoRAConfig(4), slot=0, seed=11)
+        sft_step(resumed, [Microbatch(ids, adapter_slots=torch.tensor([0]))])
         restored = TrainingState(resumed.model, resumed.optimizer)
         dcp.load({"train": restored}, checkpoint_id=tmp_path)
         assert target.lora_adapters == (None, config)
@@ -148,8 +148,8 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
             atol=0,
         )
 
-        original.step(batch)
-        resumed.step(batch)
+        sft_step(original, batch)
+        sft_step(resumed, batch)
         torch.testing.assert_close(
             target.state_dict(), source.state_dict(), rtol=0, atol=0
         )
@@ -300,7 +300,7 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
 
 
 def _check_master_resharding(root: Path) -> None:
-    """Resume the same sub-BF16 update across DDP and uneven FSDP shards."""
+    """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
     def state(fsdp: int) -> TrainingState:
         model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16)

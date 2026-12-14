@@ -384,22 +384,20 @@ class BlockScaledTensor(Tensor):
         return None
 
 
-def prepare_block_scaled_ddp(module: nn.Module) -> None:
-    """Synchronize packed parameters once before DDP flattens ordinary weights."""
-    ignored: set[str] = set(getattr(module, "_ddp_params_and_buffers_to_ignore", ()))
-    ignored.update(getattr(module, "host_parameter_names", ()))
+def broadcast_block_scaled(module: nn.Module) -> set[str]:
+    """Copy rank 0's packed parameters and name those an ordinary broadcast must skip."""
+    skipped: set[str] = set(getattr(module, "host_parameter_names", ()))
     for name, weight in module.named_parameters():
-        if not isinstance(weight, BlockScaledTensor) or name in ignored:
+        if not isinstance(weight, BlockScaledTensor) or name in skipped:
             continue
-        # DDP would concatenate these frozen weights with logical BF16 tensors.
+        # Packed parts cannot be flattened with logical BF16 tensors.
         for part in weight.parts:
             data = part.contiguous()
             dist.broadcast(data.view(-1).view(torch.uint8), src=0)
             if data is not part:
                 part.copy_(data)
-        ignored.add(name)
-    if ignored:
-        setattr(module, "_ddp_params_and_buffers_to_ignore", ignored)
+        skipped.add(name)
+    return skipped
 
 
 def prepare_block_scaled_fsdp(module: nn.Module) -> None:
