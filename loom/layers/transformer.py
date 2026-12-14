@@ -134,7 +134,7 @@ class RoutedMLP(nn.Module):
         rows = x.flatten(0, 1)
         weights, indices = self.router(rows)
         output = torch.zeros_like(rows)
-        # Empty experts receive zero rows, so all parameters participate in DDP backward.
+        # Empty experts receive zero rows, so all parameters participate in backward.
         for number, expert in enumerate(self.experts):
             tokens, slots = torch.where(indices == number)
             if tokens.numel() == 0 and current_adapter_routing() is not None:

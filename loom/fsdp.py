@@ -135,7 +135,7 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
     if not dist.is_initialized():
         raise ValueError("FSDP requires an initialized torch.distributed process group")
     layout.validate_runtime(dist.get_world_size())
-    if isinstance(model, (FSDPModule, nn.parallel.DistributedDataParallel)):
+    if isinstance(model, FSDPModule):
         raise ValueError("apply FSDP once to an unwrapped model")
     ep = getattr(model, "expert_parallel", None)
     if (ep.group.size() if ep else 1) != layout.ep:

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import sys
+import warnings
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from loom import bench
-from loom.parallelism import Parallelism, default_ep_backend
+from loom.parallelism import Parallelism, default_ep_backend, owned_expert_range
 from loom.train import ActivationCheckpointing
 
 
@@ -189,3 +191,15 @@ def test_layout_rejected_before_process_group(
     with pytest.raises(SystemExit):
         bench.main()
     assert message in capsys.readouterr().err
+
+
+def test_full_expert_bank_fallback_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    layout = Parallelism(num_gpus=2, ep=2)
+    assert not dist.is_initialized()
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.warns(UserWarning, match="training_device"):
+        assert owned_expert_range(4, layout) is None
+    monkeypatch.delenv("WORLD_SIZE")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert owned_expert_range(4, layout) is None

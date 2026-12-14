@@ -10,7 +10,6 @@ from fnmatch import fnmatchcase
 import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
-from torch.nn.parallel import DistributedDataParallel
 
 from .block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from .layers import Linear, LoRALinear
@@ -231,11 +230,10 @@ def configure_parameter_numerics(
     Providers can declare fixed arithmetic through a `weight_operand_dtypes`
     mapping from canonical parameter names to torch dtypes.
     """
-    if isinstance(model, DistributedDataParallel):
-        replicas = torch.distributed.get_world_size(model.process_group)
+    if getattr(model, "loom_replicas", False) and torch.distributed.is_initialized():
+        replicas = torch.distributed.get_world_size()
         parallelism = parallelism or Parallelism(num_gpus=replicas)
         parallelism.validate_runtime(replicas)
-        model = model.module
     configured = getattr(model, "loom_parallelism", None)
     if configured is not None and parallelism is not None and parallelism != configured:
         raise ValueError("numerical policy layout differs from the model's FSDP mesh")

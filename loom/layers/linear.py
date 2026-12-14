@@ -566,8 +566,6 @@ def attach_lora(model: nn.Module, rank: int, *, num_adapters: int = 1) -> None:
         model.set_submodule(path, adapter)
     setattr(model, "num_adapters", num_adapters)
     setattr(model, "lora_adapters", (LoRAConfig(rank),) * num_adapters)
-    if num_adapters > 1:
-        setattr(model, "ddp_find_unused_parameters", True)
 
 
 def attach_configured_lora(
@@ -611,8 +609,3 @@ def attach_configured_lora(
     setattr(model, "lora_targets", tuple(replacements))
     setattr(model, "lora_adapters", configs)
     setattr(model, "num_adapters", len(configs))
-    setattr(
-        model,
-        "ddp_find_unused_parameters",
-        getattr(model, "ddp_find_unused_parameters", False) or len(configs) > 1,
-    )

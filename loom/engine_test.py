@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,21 +10,21 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from torch.nn.parallel import DistributedDataParallel
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
-    StepRunner,
     _deterministic,
+    _synchronize_local_gradients,
+    _training_group,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers import LoRALinear
 from loom.layers.head import chunked_target_logprobs
 from loom.layers.lora_config import LoRAConfig
-from loom.train import temporary_update
+from loom.train import Trainer, temporary_update
 
 
 class TokenClassifier(nn.Module):
@@ -54,10 +55,17 @@ def test_packed_microbatch_expands_document_slots_including_physical_padding() -
     packed = PackedDocuments.from_lengths([4, 2, 3], device="cpu")
     ids = torch.arange(9).view(1, -1)
     batch = Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0, 1]))
-    assert batch.adapter_slots is not None
-    assert batch.adapter_slots.tolist() == [[2, 2, 2, 2, 0, 0, 1, 1, 1]]
-    with pytest.raises(ValueError, match="slot"):
-        Microbatch(ids, packed=packed, adapter_slots=torch.tensor([2, 0]))
+    assert batch._token_slots is not None
+    assert batch._token_slots.tolist() == [[2, 2, 2, 2, 0, 0, 1, 1, 1]]
+    # The public field stays as given, so a batch can be rebuilt from its fields.
+    masked = replace(batch, loss_mask=ids.ne(5))
+    assert masked.adapter_slots is batch.adapter_slots and masked._slots == (2, 0, 1)
+    # Tokens of one document cannot use different adapters.
+    for slots in (torch.tensor([2, 0]), torch.tensor([[2] * 4 + [0] * 2 + [1] * 3])):
+        with pytest.raises(ValueError, match="one adapter slot per document"):
+            Microbatch(ids, packed=packed, adapter_slots=slots)
+    with pytest.raises(ValueError, match="one adapter slot per document"):
+        Microbatch(ids, adapter_slots=torch.zeros_like(ids))
 
 
 def test_mixed_step_matches_separate_forwards_and_skips_inactive_adamw() -> None:
@@ -206,9 +214,7 @@ def _distributed_adapter_update(rank: int, store: str) -> None:
             lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 4
         )
         reference = deepcopy(model)
-        runner = DistributedDataParallel(
-            model, find_unused_parameters=model.ddp_find_unused_parameters
-        )
+        runner = as_replicas(model)
         all_batches = [
             [
                 Microbatch(
@@ -232,7 +238,7 @@ def _distributed_adapter_update(rank: int, store: str) -> None:
         dist.destroy_process_group()
 
 
-def test_adapter_gradients_accumulate_across_disjoint_ddp_ranks(tmp_path: Path) -> None:
+def test_adapter_gradients_accumulate_across_disjoint_replicas(tmp_path: Path) -> None:
     run_cpu_workers(_distributed_adapter_update, str(tmp_path / "store"))
 
 
@@ -243,24 +249,55 @@ def _run_distributed_update(rank: int, rendezvous: str) -> None:
         torch.manual_seed(3)
         model = TokenClassifier()
         reference = deepcopy(model)
-        ddp = DistributedDataParallel(model)
+        runner = as_replicas(model)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         expected = reference_update(
             reference,
             torch.optim.SGD(reference.parameters(), lr=0.1),
             batches_for_rank(0) + batches_for_rank(1),
         )
-        result = train_step(ddp, optimizer, batches_for_rank(rank), head_chunk_size=2)
+        result = train_step(
+            runner, optimizer, batches_for_rank(rank), head_chunk_size=2
+        )
         assert result.target_tokens == 5
         assert result.loss == pytest.approx(expected, rel=1e-6)
         assert_update_agrees(model, reference)
         assert result.grad_norm == pytest.approx(_grad_norm(reference))
+        assert _training_group(deepcopy(runner)) is dist.group.WORLD
     finally:
         dist.destroy_process_group()
+    # The mark holds no group, so the model trains alone once the world is gone.
+    assert _training_group(runner) is None
 
 
 def test_two_rank_accumulation_with_empty_local_targets(tmp_path: Path) -> None:
     run_cpu_workers(_run_distributed_update, (tmp_path / "rendezvous").as_uri())
+
+
+def _reduce_lone_buckets(rank: int, rendezvous: str) -> None:
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        # One tensor per dtype gives each gradient its own bucket.
+        leaves = [
+            nn.Parameter(torch.zeros(3, 4)),
+            nn.Parameter(torch.zeros(4, 3, dtype=torch.float64).t()),
+            nn.Parameter(torch.zeros(5, dtype=torch.bfloat16)),
+        ]
+        for leaf in leaves[: 2 + rank]:
+            leaf.grad = torch.full_like(leaf, 2.0 + 4 * rank)
+        packed = leaves[1].grad
+        assert packed is not None and not packed.is_contiguous()
+        _synchronize_local_gradients(leaves, set(), None, dist.group.WORLD)
+        # The first is reduced where it is. The second needs a contiguous copy.
+        for leaf, mean in zip(leaves, (4.0, 4.0, 3.0), strict=True):
+            assert leaf.grad is not None
+            assert torch.equal(leaf.grad, torch.full_like(leaf, mean))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lone_gradients_average_in_place_across_replicas(tmp_path: Path) -> None:
+    run_cpu_workers(_reduce_lone_buckets, (tmp_path / "rendezvous").as_uri())
 
 
 def test_actor_callbacks_control_objective_and_update() -> None:
@@ -269,28 +306,32 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     torch.manual_seed(10)
     model = nn.Linear(2, 3)
     reference = deepcopy(model)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     batches: list[dict[str, object]] = [
         {"features": torch.randn(2, 2), "weight": -0.5, "uid": "a"},
         {"features": torch.randn(1, 2), "weight": 2.0, "uid": "b"},
     ]
+
+    calls = []
 
     def forward(module: nn.Module, batch: dict) -> torch.Tensor:
         # FlashAttention chooses its backward reduction order during forward.
         assert torch.are_deterministic_algorithms_enabled()
         assert not torch.is_deterministic_algorithms_warn_only_enabled()
         assert not _deterministic.fill_uninitialized_memory
+        calls.append(torch.is_grad_enabled())
         return module(batch["features"])
 
-    runner = StepRunner(model, optimizer, forward_fn=forward)
+    runner = Trainer[dict]._from_prepared(model, optimizer, forward_fn=forward)
 
     def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
-        assert not torch.is_grad_enabled() and not logits.requires_grad
+        assert not logits.requires_grad
         return {"uid": batch["uid"], "logits": logits}
 
-    scores = runner.forward_only_step(iter(batches), score)
+    scores = [score(runner.forward(batch), batch) for batch in batches]
     assert torch.get_deterministic_debug_mode() == previous_mode
+    assert calls == [False, False]
     for batch, entry in zip(batches, scores, strict=True):
         assert entry["uid"] == batch["uid"]
         torch.testing.assert_close(entry["logits"], model(batch["features"]))
@@ -319,22 +360,25 @@ def test_actor_callbacks_control_objective_and_update() -> None:
         return objective(logits, batch)
 
     runner.zero_grad()
-    logs = runner.forward_backward_step(lazy_batches(), record_objective)
+    logs = [
+        runner.forward_backward(batch, record_objective) for batch in lazy_batches()
+    ]
     assert torch.get_deterministic_debug_mode() == previous_mode
+    assert calls == [False, False, True, True]
     assert logs == [{"uid": "a"}, {"uid": "b"}]
     loss = torch.stack(
         [objective(reference(batch["features"]), batch)[0] for batch in batches]
     ).sum()
     loss.backward()
-    # No weights have changed until apply_step and the closure's scale is exact.
+    # No weights have changed until optim_step and the closure's scale is exact.
     assert_update_agrees(model, reference)
     expected_norm = _grad_norm(reference)
-    metrics = runner.apply_step()
+    metrics = runner.optim_step()
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert _deterministic.fill_uninitialized_memory == previous_fill
     reference_optimizer.step()
+    reference_optimizer.zero_grad(set_to_none=True)
     assert metrics.grad_norm == pytest.approx(expected_norm)
     assert metrics.extra_metrics == {}
     assert_update_agrees(model, reference)
-    runner.zero_grad()
     assert all(p.grad is None for p in model.parameters())

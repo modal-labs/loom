@@ -17,7 +17,6 @@ from loom import DType, Parallelism
 import torch
 import torch.distributed as dist
 
-from loom.checkpoint import save_adapter
 from loom.cli import (
     DEFAULT_LORA_RANK,
     add_checkpoint_arguments,
@@ -32,12 +31,13 @@ from loom.models import MODEL_NAMES, PRESETS, Model, build_model
 from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
 from loom.train import (
-    PreparedTraining,
+    Trainer,
     TrainingConfig,
-    prepare_training,
+    sft_step,
     step_utilization,
     temporary_update,
     training_device,
+    warmup,
 )
 
 from .sft_data import sharegpt_batches
@@ -79,10 +79,8 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         head_backend="combined" if args.train_unembed else "fused",
         head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
     )
-    with prepare_training(
-        model, config, lr=args.lr, broadcast_buffers=False
-    ) as training:
-        _run_steps(args, config, device, model, training)
+    with Trainer(model, config, lr=args.lr, broadcast_buffers=False) as trainer:
+        _run_steps(args, config, device, model, trainer)
 
 
 def _run_steps(
@@ -90,17 +88,17 @@ def _run_steps(
     config: TrainingConfig,
     device: torch.device,
     model: Model,
-    training: PreparedTraining,
+    trainer: Trainer,
 ) -> None:
     rank = dist.get_rank() if dist.is_initialized() else 0
     layout = config.parallelism
     precision_metrics = model.precision_metrics(config, pretrained=True)
     if precision_metrics.pop("expert_precision", None) is not None:
-        precision_metrics["ep_backend"] = training.ep_backend
+        precision_metrics["ep_backend"] = trainer.ep_backend
     if PRESETS[args.model].lora_expert_weights is not None:
         precision_metrics["requested_expert_compute"] = config.expert_compute
-    runner, optimizer = training.model, training.optimizer
-    head_chunk_size = training.head_chunk_size
+    runner, optimizer = trainer.model, trainer.optimizer
+    head_chunk_size = trainer.head_chunk_size
     batches = sharegpt_batches(
         model=args.model,
         vocab_size=model.vocab_size,
@@ -129,12 +127,12 @@ def _run_steps(
                 f"ShareGPT exhausted before optimizer update {step} could be filled"
             )
         if step == 1:
-            training.warmup(microbatches)
+            warmup(trainer, microbatches)
             torch.cuda.synchronize(device)
             if dist.is_initialized():
                 dist.barrier()
         torch.cuda.reset_peak_memory_stats(device)
-        result = training.step(microbatches)
+        result = sft_step(trainer, microbatches)
         metrics = asdict(result) | step_utilization(
             model, microbatches, layout, result.total_ms, aggregate_peak
         )
@@ -172,8 +170,8 @@ def _run_steps(
             {"train": TrainingState(model, optimizer, args.steps)},
             checkpoint_id=args.output_dir,
         )
-    elif args.output_dir and rank == 0:
-        save_adapter(model, args.output_dir)
+    elif args.output_dir:
+        trainer.save_adapter(slot=0, directory=args.output_dir)
 
     if args.trace_dir:
         path = args.trace_dir / f"rank-{rank:04d}.json.gz"
@@ -182,7 +180,7 @@ def _run_steps(
                 runner,
                 scratch,
                 microbatches,
-                context_group=training.context_group,
+                context_group=trainer.context_group,
                 head_chunk_size=head_chunk_size,
                 activities=args.trace_activities or "cpu,cuda",
                 mode=args.trace_mode,

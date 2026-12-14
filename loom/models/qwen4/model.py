@@ -110,7 +110,7 @@ class Qwen4Moe(Qwen3_5Moe):
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
         # A caller using from_config or assigning a state dict can bypass the
-        # streaming loader. Restore the host placement before DDP/FSDP setup.
+        # streaming loader. Restore the host placement before replica or FSDP setup.
         device = self.backbone.embed_tokens.weight.device
         if device.type == "cuda":
             for name in self.host_parameter_names:

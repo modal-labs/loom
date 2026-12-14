@@ -52,9 +52,10 @@ from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
     DEFAULT_MICROBATCH_TOKENS,
     ActivationCheckpointing,
+    Trainer,
     TrainingConfig,
     batch_flop_count,
-    prepare_training,
+    sft_step,
     training_device,
 )
 
@@ -649,19 +650,19 @@ def _benchmark(
         head_backend=args.head_backend,
         head_chunk_size=args.head_chunk_size,
     )
-    training = stack.enter_context(
-        prepare_training(
+    trainer = stack.enter_context(
+        Trainer(
             model, config, lr=args.lr, broadcast_buffers=args.expert_weights != "mxfp4"
         )
     )
-    runner, optimizer = training.model, training.optimizer
-    ep_backend, context_group = training.ep_backend, training.context_group
+    runner, optimizer = trainer.model, trainer.optimizer
+    ep_backend, context_group = trainer.ep_backend, trainer.context_group
     numerics = (
-        {name: policy.to_dict() for name, policy in training.policies.items()}
-        if training.policies is not None
+        {name: policy.to_dict() for name, policy in trainer.policies.items()}
+        if trainer.policies is not None
         else None
     )
-    numerics_unavailable = training.numerics_unavailable
+    numerics_unavailable = trainer.numerics_unavailable
     sharded = expert_shards(model) if ep_backend else set()
     parameter_count = 0
     trainable_by_dtype = Counter()
@@ -782,13 +783,14 @@ def _benchmark(
             layout = [tuple(real_lengths[i] for i in pack) or (0,) for pack in packs]
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
+    # Benchmark warmup advances AdamW so timed steps use steady-state buffers.
     for _ in range(args.warmup):
-        training.step(batches)
+        sft_step(trainer, batches)
     if world_size > 1:
         dist.barrier()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    results = [asdict(training.step(batches)) for _ in range(args.steps)]
+    results = [asdict(sft_step(trainer, batches)) for _ in range(args.steps)]
     counts = [
         context_token_counts(batch, lengths, cp, cp_rank)
         for batch, lengths in zip(batches, layout, strict=True)

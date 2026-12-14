@@ -100,11 +100,29 @@ def _sft_step(rank: int, root: Path) -> None:
                 iterator.reset(), list(data), pad_multiplier=8, get_position_ids=True
             )
         assert batch["cu_seqlens_host"] == (0, 12, 20, 32)
-        runner.zero_grad()
-        (log,) = runner.forward_backward_step(
-            [batch], partial(_step_loss, config, 1, count)
+        (score,) = runner.forward_only_step(
+            iter([batch]), lambda logits, _: {"logits": logits}
         )
-        metrics = runner.apply_step()
+        assert not score["logits"].requires_grad
+        runner.zero_grad()
+        # Repeat the pack so two calls must accumulate before the optimizer step.
+        log, _ = runner.forward_backward_step(
+            iter([batch, batch]), partial(_step_loss, config, 2, 2 * count)
+        )
+        gradients: dict[str, torch.Tensor] = {}
+
+        def capture(
+            optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
+        ) -> None:
+            for name, p in model.named_parameters():
+                if p.grad is not None:
+                    gradients[name] = p.grad.detach().clone()
+
+        epoch = runner.lr_scheduler.last_epoch
+        with runner.optimizer.register_step_pre_hook(capture):
+            metrics = runner.apply_step()
+        assert runner.lr_scheduler.last_epoch == epoch + 1
+        assert all(p.grad is None for p in model.parameters())
 
         losses = []
         for ids, mask in zip(docs, masks, strict=True):
@@ -127,7 +145,9 @@ def _sft_step(rank: int, root: Path) -> None:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            grad = p.grad.full_tensor() if isinstance(p.grad, DTensor) else p.grad
+            grad = gradients[name]
+            if isinstance(grad, DTensor):
+                grad = grad.full_tensor()
             target = ref.get_parameter(name).grad
             assert target is not None, name
             if p in owned:

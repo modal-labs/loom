@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 if TYPE_CHECKING:
     import torch
+    from torch import nn
     from transformers import GptOssConfig
 
     from loom.models.gpt_oss import GptOss
@@ -92,6 +93,12 @@ def build_miles_test_model(
     )
     if args.backend.context_parallel_size == 1:
         model.backbone.set_attn_implementation("eager")
+    return model
+
+
+def as_replicas[M: nn.Module](model: M) -> M:
+    """Reduce this module's gradients with the world's other full replicas."""
+    setattr(model, "loom_replicas", True)
     return model
 
 

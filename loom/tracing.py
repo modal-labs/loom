@@ -115,12 +115,7 @@ def _decoder_ranges(
     model: nn.Module,
 ) -> Generator[Callable[[str], AbstractContextManager]]:
     """Annotate decoder calls and the gradient intervals between residual streams."""
-    module = (
-        model.module
-        if isinstance(model, nn.parallel.DistributedDataParallel)
-        else model
-    )
-    layers = getattr(module, "decoder_layers", tuple)()
+    layers = getattr(model, "decoder_layers", tuple)()
     labels: dict[nn.Module, str] = {
         layer: f"loom.layer.{i}" for i, layer in enumerate(layers)
     }

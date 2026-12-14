@@ -237,7 +237,6 @@ def build_model(
 
             assert isinstance(model, Model)
             model.max_lora_rank = max_lora_rank
-            model.ddp_find_unused_parameters = True
             set_adapter_layout(model, (None,) * num_adapters)
     if numerics is not None:
         from ..parameter_policy import configure_parameter_numerics

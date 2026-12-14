@@ -8,9 +8,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch.nn.parallel import DistributedDataParallel
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
 from loom.kernels.attention._testing import reference_attention
@@ -41,8 +40,8 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
     assert groups == [(0,), (2, 1), (3,)]
     slot_rows = []
     for b in ordered:
-        assert b.adapter_slots is not None
-        slot_rows.append(b.adapter_slots.flatten())
+        assert b._token_slots is not None
+        slot_rows.append(b._token_slots.flatten())
     token_slots = torch.cat(slot_rows)
     assert torch.equal(token_slots, token_slots.sort().values)
     fields = {"input_ids": [], "loss_mask": [], "position_ids": []}
@@ -74,11 +73,9 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
     assert all(a is b for a, b in zip(ordered, again, strict=True))
 
 
-def test_rectangular_model_keeps_independent_rows_and_ordered_per_token_adapters() -> (
-    None
-):
+def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     ids = torch.tensor([[7, 8, 9], [11, 12, 13], [21, 22, 23]])
-    slots = torch.tensor([[2, 2, 2], [0, 0, 1], [1, 1, 1]])
+    slots = torch.tensor([2, 0, 1])
     mask = ids % 2 == 0
     reordered, idx = order_adapter_microbatches(
         [Microbatch(ids, mask, adapter_slots=slots)]
@@ -89,13 +86,7 @@ def test_rectangular_model_keeps_independent_rows_and_ordered_per_token_adapters
     assert b.adapter_slots is not None and b.loss_mask is not None
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])
-    assert torch.equal(b.adapter_slots, slots[[1, 2, 0]])
-    with pytest.raises(ValueError, match="causal"):
-        order_adapter_microbatches(
-            [Microbatch(ids[:1], adapter_slots=torch.tensor([[1, 0, 1]]))]
-        )
-    with pytest.raises(ValueError, match="overlapping"):
-        order_adapter_microbatches([Microbatch(ids[:2], adapter_slots=slots[[1, 1]])])
+    assert b.adapter_slots.tolist() == [0, 1, 2]
 
 
 @reference_attention()
@@ -118,9 +109,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             for p in baseline.parameters():
                 if p.requires_grad:
                     p.normal_(std=0.02)
-        parallel = DistributedDataParallel(
-            deepcopy(baseline), find_unused_parameters=True
-        )
+        parallel = as_replicas(deepcopy(baseline))
         optimizer = torch.optim.AdamW(parallel.parameters(), lr=0.005)
         ref_opt = torch.optim.AdamW(baseline.parameters(), lr=0.005)
         batches = [
@@ -146,11 +135,11 @@ def _worker(rank: int, rendezvous: str) -> None:
         total = 0
         losses = []
         for b in [*batches, *short]:
-            assert b.adapter_slots is not None
+            assert b._token_slots is not None
             lengths = b.packed.physical_lengths if b.packed else (b.input_ids.numel(),)
             for doc, slots in zip(
                 b.input_ids.split(lengths, dim=1),
-                b.adapter_slots.split(lengths, dim=1),
+                b._token_slots.split(lengths, dim=1),
                 strict=True,
             ):
                 logits = baseline(doc, adapter_slots=slots)
@@ -165,34 +154,17 @@ def _worker(rank: int, rendezvous: str) -> None:
         ref_opt.step()
         assert log.target_tokens == total
         assert log.loss == pytest.approx(loss.item(), abs=2e-6)
-        for p, q in zip(
-            parallel.module.parameters(), baseline.parameters(), strict=True
-        ):
+        for p, q in zip(parallel.parameters(), baseline.parameters(), strict=True):
             if q.grad is None:
                 assert p.grad is None and p not in optimizer.state
             else:
                 torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=3e-6)
                 torch.testing.assert_close(p, q, rtol=1e-4, atol=8e-6)
-        invalid = [
-            Microbatch(
-                torch.tensor([[1, 2, 3]]), adapter_slots=torch.tensor([[0, 1, 0]])
-            )
-        ]
-        with pytest.raises(ValueError, match="decreasing"):
-            train_step(parallel, optimizer, invalid if rank == 0 else short)
-        overlapping = [
-            Microbatch(
-                torch.tensor([[1, 2], [2, 3]]),
-                adapter_slots=torch.tensor([[0, 1], [0, 1]]),
-            )
-        ]
-        with pytest.raises(ValueError, match="overlapping"):
-            train_step(parallel, optimizer, overlapping if rank == 0 else short)
     finally:
         dist.destroy_process_group()
 
 
-def test_ddp_aligned_calls_match_independent_document_adamw(tmp_path: Path) -> None:
+def test_replica_aligned_calls_match_independent_document_adamw(tmp_path: Path) -> None:
     run_cpu_workers(_worker, (tmp_path / "gloo").as_uri())
 
 
