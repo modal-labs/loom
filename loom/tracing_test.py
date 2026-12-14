@@ -101,10 +101,10 @@ def test_phase_trace_brackets_microbatches_and_updates_once(
 ) -> None:
     device = "cuda" if "cuda" in activities else "cpu"
     model = build_test_gpt_oss(
+        eager=False,
         device=device,
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)],
     )
-    model.configure_context_parallel()
     opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)
     batches = [

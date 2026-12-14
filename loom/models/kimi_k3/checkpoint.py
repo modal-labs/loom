@@ -5,28 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-from loom.kernels.attention import AttentionBackend
-
 from ..base import ModelPreset
-
-
-class KimiPreset(ModelPreset):
-    has_experts = True
-    custom_tokenizer = True
-
-
-class KimiSparsePreset(KimiPreset):
-    packed_attention = AttentionBackend.SPARSE_MLA
-
-
-PRESETS = {
-    "kimi-k3": KimiPreset(
-        "moonshotai/Kimi-K3", "f831ab66814297da540d832a5235f8e904f29d06"
-    ),
-    "kimi-k3.1-pro": KimiSparsePreset(
-        "moonshotai/Kimi-K3.1-Pro", "80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
-    ),
-}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -65,3 +44,24 @@ class KimiConfig:
     num_experts: int = 896
     num_experts_per_token: int = 16
     num_shared_experts: int = 2
+
+
+@dataclass(frozen=True, kw_only=True)
+class KimiPreset(ModelPreset):
+    has_experts = True
+    custom_tokenizer = True
+    config: KimiConfig
+
+
+PRESETS = {
+    "kimi-k3": KimiPreset(
+        "moonshotai/Kimi-K3",
+        "f831ab66814297da540d832a5235f8e904f29d06",
+        config=KimiConfig(index_topk=0, mla_norm_eps=1e-6),
+    ),
+    "kimi-k3.1-pro": KimiPreset(
+        "moonshotai/Kimi-K3.1-Pro",
+        "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+        config=KimiConfig(),
+    ),
+}

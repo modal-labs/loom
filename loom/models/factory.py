@@ -208,7 +208,7 @@ def build_model(
                 "and route their LoRA layers, or inherit from loom.models.Model"
             )
     if parallelism is not None and parallelism.cp > 1:
-        if not isinstance(model, SupportsContextParallel):
+        if not isinstance(model, (Model, SupportsContextParallel)):
             raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
         attach = getattr(model, "attach_adapters", None)

@@ -4,7 +4,7 @@ Loom is a multi-LoRA training backend for [Spindle](https://github.com/modal-lab
 
 ## Philosophy
 
-- Use FSDP, EP and CP (AllGather-KV).
+- Use FSDP, EP (MoonEP-style) and CP (AllGather-KV).
 - Training is bitwise deterministic. Be careful with numerics, and use SR.
 - Always LoRA-first. Run frozen base models at quantized precision.
 - Use combined batches with masks, not padding.
@@ -50,12 +50,12 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --cp 2 --ep 2 --expert-compute mxfp4 --context-length 8192 --steps 2
 ```
 
-Each GPU handles half the context and 16 experts per GPT-OSS-20B layer. For Grace Blackwell, set `LOOM_GPU=GB200:2`. On local Blackwell GPUs, pass the same flags to `uv run python -m examples.train --num-gpus 2`.
+Each GPU gets half the tokens and owns 16 experts per GPT-OSS-20B layer. Loom balances routed work across both GPUs. For Grace Blackwell, set `LOOM_GPU=GB200:2`. On local Blackwell GPUs, pass the same flags to `uv run python -m examples.train --num-gpus 2`.
 
 | Option | What it controls |
 | --- | --- |
 | `--batch-tokens` | Global token cap per step, including CP alignment (default 1,048,576). Unused capacity stays empty. |
-| `--microbatch-tokens` | Token cap per CP group before sharding. Defaults depend on activation checkpointing. |
+| `--microbatch-tokens` | Token cap per CP group before sharding, including padding (default 65,536). |
 | `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. |
 | `--no-train-attn`, `--no-train-mlp`, `--no-train-unembed` | Disable attention, MLP or output head adapters. Keep at least one enabled. |
 | `--head-chunk-size` | Tokens per chunk (default 4,096). Each rank alternates forward and backward with full-vocabulary FP32 logits. |
@@ -68,15 +68,15 @@ The [packer](loom/token_file.py) keeps documents whole, resets positions and mas
 
 `--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
 
-| Policy | What backward recomputes | Default microbatch target |
-| --- | --- | --- |
-| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates | 65,536 tokens per CP rank |
-| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values | 49,152 tokens per CP rank |
-| `layer` | Entire layer, including attention, CP communication and MoE | 262,144 tokens per CP group |
+| Policy | What backward recomputes |
+| --- | --- |
+| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates |
+| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values |
+| `layer` | Entire layer, including attention, CP communication and MoE |
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
-With CP2, `preact_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps targets at 262,144 per CP group, then adjusts for document length and the batch cap. Use `--microbatch-tokens` to override.
+Every policy uses the same 65,536-token default per CP group. With CP2, each GPU gets up to 32,768 tokens. For longer documents, set `--microbatch-tokens` high enough to fit the longest document including CP padding.
 
 ## Benchmark a fixed batch
 
@@ -96,7 +96,7 @@ Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. Fo
 
 The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
-By default, LoRA adapts Q/K/V/O, MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 weights.
+LoRA targets depend on the preset. GPT-OSS defaults to Q/K/V/O, MLPs and the output head. Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head. Full training uses `--lora-rank 0` with BF16 weights.
 
 ### Metrics and traces
 
@@ -127,7 +127,9 @@ Models define architecture and checkpoint layout using shared [layers](loom/laye
 
 [Parallelism](loom/parallelism.py) takes `num_gpus`, `cp`, `ep` and `fsdp` as keywords. Each degree must divide `num_gpus`. CP and EP are independent. There are `num_gpus // cp` data ranks and `fsdp` dense weight shards. When `fsdp > ep`, `ep` must divide `fsdp` and each expert spans `fsdp // ep` GPUs.
 
-With `--ep` greater than one, local Hopper and Blackwell groups with mutual GPU access default to `--ep-backend peer`. Use `--ep-backend torch` for all-to-all.
+For EP groups with mutual GPU access, Loom defaults to `--ep-backend peer`. Across hosts this requires a single verified NVLink fabric. Use `--ep-backend torch` for all-to-all.
+
+Both transports use a [MoonEP-style planner](loom/kernels/moe/placement.py). It balances expert assignments across ranks without dropping routes or requiring a capacity factor. Temporary replicas send gradients back to the original owners.
 
 With `--fsdp` greater than one, configure each direction independently.
 
@@ -202,7 +204,7 @@ For custom losses, pass `head_chunk_size` and `target_ids` shaped `[B, S]` or `[
 
 ### Routed experts
 
-[`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and reserves peer memory once. Pass weights to `run_moe` each time so FSDP can release them after forward.
+[`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and sets up reusable communication buffers. Pass weights to `run_moe` each time so FSDP can release them after forward.
 
 ```python
 from loom.layers import build_moe_plan, run_moe

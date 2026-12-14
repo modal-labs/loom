@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from loom.kernels.attention import AttentionBackend
 from loom.numerics import DType
 
 from ..base import ModelPreset
@@ -73,7 +72,6 @@ class Inkling2Config:
 class Inkling2Preset(ModelPreset):
     config: Inkling2Config
 
-    packed_attention = AttentionBackend.RELATIVE
     has_experts = True
     supports_mlp_lora = False
 

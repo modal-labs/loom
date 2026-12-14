@@ -23,7 +23,7 @@ from .cli import (
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
-    default_microbatch_tokens,
+    aligned_document_width,
     parallelism_from_args,
 )
 from .engine import (
@@ -32,11 +32,9 @@ from .engine import (
     prepare_microbatch,
 )
 from .hardware import resolve_peak, training_gpu_family
-from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .models import MODEL_NAMES, PRESETS, Model, build_model
 from .models.inkling2.checkpoint import Inkling2Preset
-from .models.kimi_k3.checkpoint import KimiPreset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
 from .numerics import DType
@@ -52,6 +50,7 @@ from .token_file import (
 )
 from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
+    DEFAULT_MICROBATCH_TOKENS,
     ActivationCheckpointing,
     TrainingConfig,
     batch_flop_count,
@@ -63,10 +62,7 @@ DEFAULT_MICROBATCHES = 4
 
 
 def _supports_packing(args: argparse.Namespace) -> bool:
-    preset = PRESETS.get(args.model)
-    return args.cp > 1 or (
-        preset is not None and args.attention == preset.packed_attention
-    )
+    return args.model in PRESETS or args.cp > 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -124,7 +120,8 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="independent sequences per microbatch (maximum in token-budget mode)",
     )
-    add_microbatch_tokens_argument(parser)
+    # Only packed ragged inputs use a token cap. Resolve it after loading the file.
+    add_microbatch_tokens_argument(parser, default=None)
     parser.add_argument(
         "--seq-len",
         help="one length (maximum in token-budget mode) or one per synthetic microbatch; default 128 or inferred from file",
@@ -133,12 +130,6 @@ def parse_args() -> argparse.Namespace:
         "--token-file",
         type=Path,
         help="replay independent sequences from an int32 .npy matrix or a ragged .npz of tokens and offsets",
-    )
-    parser.add_argument(
-        "--attention",
-        type=AttentionBackend,
-        choices=list(AttentionBackend),
-        help="attention backend (defaults to the preset’s packed attention backend)",
     )
     parser.add_argument(
         "--experts",
@@ -207,36 +198,24 @@ def parse_args() -> argparse.Namespace:
         parser.error(str(error))
     preset = PRESETS.get(args.model)
     configurable_experts = preset is not None and preset.lora_expert_weights is not None
-    if args.attention in (AttentionBackend.RELATIVE, AttentionBackend.SPARSE_MLA):
-        if preset is None or preset.packed_attention != args.attention:
-            parser.error(f"{args.model} does not support {args.attention} attention")
-    uses_mla = isinstance(preset, KimiPreset) or (
-        preset is not None and preset.packed_attention == AttentionBackend.SPARSE_MLA
+    fixed_experts = (
+        preset is not None and preset.has_experts and not configurable_experts
     )
-    if preset is not None and (
-        uses_mla or isinstance(preset, (Inkling2Preset, HybridPreset))
-    ):
+    hybrid = isinstance(preset, HybridPreset)
+    if fixed_experts or hybrid:
         if args.weights != "pretrained" or args.lora_rank == 0:
             parser.error(f"{args.model} requires --weights pretrained and LoRA")
         if args.dtype not in ("auto", "bf16"):
             parser.error(f"{args.model} requires BF16 activations")
         if isinstance(preset, Inkling2Preset) and args.parallelism.efsdp > 1:
             parser.error("Inkling 2 requires FSDP no greater than EP")
-        if (uses_mla or isinstance(preset, Inkling2Preset)) and (
-            args.expert_weights or args.expert_compute or args.experts
-        ):
+        if not hybrid and (args.expert_weights or args.expert_compute or args.experts):
             parser.error(f"{args.model} uses its checkpoint's expert formats")
-        if args.attention not in (None, AttentionBackend.AUTO, preset.packed_attention):
-            parser.error(f"{args.model} requires {preset.packed_attention} attention")
-        args.attention = preset.packed_attention
-    elif isinstance(preset, Qwen3Preset):
-        if preset.fp8:
-            if args.weights != "pretrained" or args.lora_rank == 0:
-                parser.error("FP8 Qwen3 requires --weights pretrained and LoRA")
-            if args.dtype not in {"auto", "bf16"}:
-                parser.error("FP8 Qwen3 requires BF16 activations (--dtype bf16)")
-        if args.attention == AttentionBackend.FLEX:
-            parser.error("Dense Qwen3 supports eager and FA4 attention")
+    elif isinstance(preset, Qwen3Preset) and preset.fp8:
+        if args.weights != "pretrained" or args.lora_rank == 0:
+            parser.error("FP8 Qwen3 requires --weights pretrained and LoRA")
+        if args.dtype not in {"auto", "bf16"}:
+            parser.error("FP8 Qwen3 requires BF16 activations (--dtype bf16)")
     if (
         preset is not None
         and not preset.has_experts
@@ -271,8 +250,6 @@ def parse_args() -> argparse.Namespace:
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
-    if preset is not None and (args.cp > 1 or args.dtype in ("auto", "bf16")):
-        args.attention = args.attention or preset.packed_attention
     if args.pack_tokens is not None and (
         args.pack_tokens < 2
         or not _supports_packing(args)
@@ -327,22 +304,8 @@ def parse_args() -> argparse.Namespace:
             args.experts = "cute" if args.lora_rank == 0 else "grouped"
         else:
             args.experts = "eager"
-    args.attention = args.attention or (
-        AttentionBackend.AUTO if args.cp > 1 else AttentionBackend.EAGER
-    )
-    if args.attention == "auto" and args.cp == 1:
-        parser.error("--attention auto requires --cp > 1")
-    if args.cp > 1:
-        backend = preset.packed_attention if preset else AttentionBackend.FA4
-        if args.attention not in (AttentionBackend.AUTO, backend):
-            parser.error(f"context-parallel attention requires {backend}")
-        if preset is not None:
-            args.attention = backend
-    if (
-        (args.attention != "eager" and args.cp == 1)
-        or args.activation_checkpointing is not None
-    ) and args.model not in PRESETS:
-        parser.error("nondefault attention and decoder checkpointing require a preset")
+    if args.activation_checkpointing is not None and preset is None:
+        parser.error("decoder checkpointing requires a preset")
     if args.token_file is None:
         if args.global_batch_tokens is not None:
             parser.error(
@@ -381,7 +344,7 @@ def parse_args() -> argparse.Namespace:
         preset is None or not preset.supports_fused_dense or args.lora_rank < 1
     ):
         parser.error("--fuse-dense requires a supported LoRA preset")
-    chunked_head = uses_mla or isinstance(preset, (Inkling2Preset, HybridPreset))
+    chunked_head = fixed_experts or hybrid
     if args.head_chunk_size is None:
         args.head_chunk_size = (
             Model.cp_head_chunk_size
@@ -618,12 +581,14 @@ def _benchmark(
                 and not args.pad_to_longest
                 and _supports_packing(args)
             ):
-                args.pack_tokens = default_microbatch_tokens(
-                    context,
-                    None,
-                    cp,
-                    activation_checkpointing=args.activation_checkpointing,
-                )
+                args.pack_tokens = DEFAULT_MICROBATCH_TOKENS
+            if args.pack_tokens is not None and args.global_batch_tokens is None:
+                width = aligned_document_width(observed_max, cp)
+                if width > args.pack_tokens:
+                    raise ValueError(
+                        f"longest aligned document needs {width} tokens, "
+                        f"set --microbatch-tokens {width} or higher"
+                    )
         else:
             if args.pack_tokens:
                 raise ValueError("--microbatch-tokens requires a ragged .npz file")
@@ -640,14 +605,8 @@ def _benchmark(
     activities = args.trace_activities or "cpu,cuda"
     base_format = DType.BF16 if args.dtype == "auto" else DType(args.dtype)
     dtype = base_format.as_torch()
-    if (
-        args.attention == "fa4"
-        and cp > 1
-        and dtype not in (torch.bfloat16, torch.float16)
-    ):
-        raise ValueError("--attention fa4 with CP requires BF16 or FP16 model math")
-    if args.attention == "fa4" and cp == 1 and dtype != torch.bfloat16:
-        raise ValueError("--attention fa4 requires BF16 model math")
+    if args.model in PRESETS and device.type == "cuda" and dtype == torch.float32:
+        raise ValueError("Loom attention requires BF16 or FP16 activations")
     if dtype != torch.bfloat16:
         if args.fuse_dense:
             raise ValueError("--fuse-dense requires BF16")
@@ -679,7 +638,6 @@ def _benchmark(
     config = TrainingConfig(
         parallelism=args.parallelism,
         microbatch_tokens=capacity,
-        attention=args.attention,
         experts=args.experts,
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
@@ -751,7 +709,7 @@ def _benchmark(
             microbatch_size=args.microbatch_size,
             world_size=1 if args.pack_tokens else dp,
             rank=0 if args.pack_tokens else dp_rank,
-            context=min(context, args.pack_tokens) if args.pack_tokens else context,
+            context=context,
             pad_to_longest=args.pad_to_longest,
             row_alignment=1 if args.pack_tokens else cp_alignment,
             document_order=document_order,
@@ -976,11 +934,7 @@ def _benchmark(
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "head_backend": args.head_backend,
-        "attention": args.attention if args.model in PRESETS else None,
         "cp_layout": ContextLayout.ZIGZAG if cp > 1 else None,
-        "cp_attention_backend": getattr(model, "cp_attention_backend", None)
-        if cp > 1
-        else None,
         "cp_attention_strategy": getattr(model, "cp_attention_strategy", None)
         if cp > 1
         else None,

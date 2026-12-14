@@ -8,20 +8,6 @@ from torch import Tensor
 from ..autograd import Function, FunctionCtx
 
 
-class PermuteRows(Function):
-    @staticmethod
-    def forward(
-        ctx: FunctionCtx, rows: Tensor, order: Tensor, inverse: Tensor
-    ) -> Tensor:
-        ctx.save_for_backward(inverse)
-        return rows.index_select(0, order)
-
-    @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, None, None]:
-        (inverse,) = ctx.saved_tensors
-        return grad.index_select(0, inverse), None, None
-
-
 def _sum_slots(grad: Tensor, inverse: Tensor, k: int) -> Tensor:
     return (
         grad.index_select(0, inverse)

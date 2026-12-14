@@ -6,10 +6,9 @@ import argparse
 
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .parallelism import Parallelism
-from .train import ActivationCheckpointing
+from .train import DEFAULT_MICROBATCH_TOKENS, ActivationCheckpointing
 
 DEFAULT_LORA_RANK = 32
-DEFAULT_MICROBATCH_TOKENS = 1 << 18
 
 
 def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
@@ -52,17 +51,19 @@ def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallel
     return layout
 
 
-def add_microbatch_tokens_argument(parser: argparse.ArgumentParser) -> None:
+def add_microbatch_tokens_argument(
+    parser: argparse.ArgumentParser, *, default: int | None = DEFAULT_MICROBATCH_TOKENS
+) -> None:
     """Use the same physical microbatch budget and historical destination on both CLIs."""
     parser.add_argument(
         "--microbatch-tokens",
         dest="pack_tokens",
         metavar="TOKENS",
         type=int,
+        default=default,
         help=(
-            "maximum tokens including padding per packed microbatch in a CP group, "
-            "before context sharding. Defaults fit a whole aligned document "
-            "and the global batch."
+            "maximum tokens per packed microbatch across the CP group, including "
+            f"padding (default: {DEFAULT_MICROBATCH_TOKENS})"
         ),
     )
     parser.add_argument(
@@ -89,21 +90,3 @@ def add_checkpoint_arguments(
             "or MXFP8 gate/up preactivations (default: preact_mxfp8)"
         ),
     )
-
-
-def default_microbatch_tokens(
-    context: int,
-    batch_tokens: int | None,
-    cp: int,
-    *,
-    activation_checkpointing: ActivationCheckpointing | None = None,
-) -> int:
-    """Fit a whole CP-aligned document, even when it exceeds the packing target."""
-    cap = DEFAULT_MICROBATCH_TOKENS
-    # Saving preactivations caps the budget per CP rank.
-    if activation_checkpointing == ActivationCheckpointing.PREACT_MXFP8:
-        cap = min(cap, cp * 65536)
-    elif activation_checkpointing == ActivationCheckpointing.PREACT_BF16:
-        cap = min(cap, cp * 49152)
-    cap = max(aligned_document_width(context, cp), cap)
-    return min(batch_tokens, cap) if batch_tokens is not None else cap

@@ -6,19 +6,16 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.train import ActivationCheckpointing
 
 
-@pytest.mark.parametrize(
-    "attention", ["eager", pytest.param("flex", marks=pytest.mark.gpu)]
-)
-def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> None:
+@reference_attention()
+def test_gpt_oss_checkpointed_attention_matches_reference() -> None:
     pytest.importorskip("transformers")
-    device = "cuda" if attention == "flex" else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
     torch.manual_seed(21)
-    model = build_test_gpt_oss(device=device, dtype=dtype, lora_rank=2)
+    model = build_test_gpt_oss(eager=False, lora_rank=2)
     model.backbone.config.sliding_window = 3
     for layer in model.backbone.layers:
         if layer.self_attn.layer_type == "sliding_attention":
@@ -33,9 +30,9 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
                 param.normal_(std=0.05)
 
     checkpointed = deepcopy(model)
+    model.backbone.set_attn_implementation("eager")
     configure_gpt_oss_training(
         checkpointed,
-        attention=attention,
         activation_checkpointing=ActivationCheckpointing.LAYER,
     )
     assert checkpointed.state_dict().keys() == model.state_dict().keys()
@@ -46,11 +43,10 @@ def test_gpt_oss_checkpointed_attention_matches_reference(attention: str) -> Non
         "sliding_attention",
         "full_attention",
     ]
-    ids = torch.randint(model.vocab_size, (1, 35), device=device)
+    ids = torch.randint(model.vocab_size, (1, 35))
     expected, actual = model(ids).float(), checkpointed(ids).float()
     torch.testing.assert_close(actual, expected, atol=0.0015, rtol=0.005)
-    # Loss-scale the FP16 run so small adapter gradients stay out of the subnormal range.
-    weights = torch.randn_like(expected) * 1024
+    weights = torch.randn_like(expected)
     (actual * weights).mean().backward()
     (expected * weights).mean().backward()
     for name, param in model.named_parameters():

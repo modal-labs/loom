@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..autograd import Function, FunctionCtx
+from ...autograd import Function, FunctionCtx
 from .latent_rope import latent_rope
 
 

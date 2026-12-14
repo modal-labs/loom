@@ -21,14 +21,17 @@ def _chunk_offsets(
     LOCAL_CU: tl.tensor,
     M: tl.tensor,
     CHUNK: tl.constexpr,
+    RAMP: tl.constexpr,
     E: tl.constexpr,
     WIDTH: tl.constexpr,
 ) -> None:
     chunk = tl.program_id(0)
     cols = tl.arange(0, WIDTH)
-    begin = chunk * CHUNK
+    level = tl.minimum(chunk, RAMP)
+    size = (CHUNK >> RAMP) << level
+    begin = size - (CHUNK >> RAMP) + (chunk - level) * CHUNK
     cu = tl.load(CU + cols, cols <= E, 0)
-    local_cu = tl.minimum(tl.maximum(cu - begin, 0), tl.minimum(CHUNK, M - begin))
+    local_cu = tl.minimum(tl.maximum(cu - begin, 0), tl.minimum(size, M - begin))
     tl.store(LOCAL_CU + chunk * (tl.cdiv(E + 1, 4) * 4) + cols, local_cu, cols <= E)
 
 
@@ -51,15 +54,24 @@ def stage_waves[T](
         raise ValueError("gate_chunk_rows must be positive or None")
     consumer = torch.cuda.current_stream(cu.device)
     stream.wait_stream(consumer)
-    chunks = triton.cdiv(m, chunk_rows)
+    # Amortize two extra launches over long runs of default-size waves.
+    # Start at 8K, then 16K, then 32K. The ramp sums to chunk_rows - first.
+    ramp = 2 if chunk_rows == DEFAULT_GATE_CHUNK_ROWS and m >= 8 * chunk_rows else 0
+    first = chunk_rows >> ramp
+    chunks = ramp + triton.cdiv(m - (chunk_rows - first), chunk_rows)
     e = cu.numel() - 1
     with torch.cuda.stream(stream):
         # Each QuACK offset vector must start on a 16-byte boundary.
         offsets = cu.new_empty((chunks, triton.cdiv(e + 1, 4) * 4))[:, : e + 1]
-        _chunk_offsets[(chunks,)](cu, offsets, m, chunk_rows, e, next_power_of_2(e + 1))
+        _chunk_offsets[(chunks,)](
+            cu, offsets, m, chunk_rows, ramp, e, next_power_of_2(e + 1)
+        )
     offsets.record_stream(consumer)
+    start = 0
     for i in range(chunks):
-        rows = slice(i * chunk_rows, min((i + 1) * chunk_rows, m))
+        size = first << min(i, ramp)
+        rows = slice(start, min(start + size, m))
+        start += size
         with torch.cuda.stream(stream):
             local = offsets[i]
             value = gather(rows, local)

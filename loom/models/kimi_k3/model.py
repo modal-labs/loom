@@ -10,7 +10,6 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from loom.kernels.attention import AttentionBackend
 from loom.kernels.attention.residual import residual_attention
 from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import DecoderContext, contiguous_context
@@ -161,9 +160,6 @@ class KimiK3(MXFP4Model):
     ) -> None:
         super().__init__()
         self.config = c
-        self.attention_backend = (
-            AttentionBackend.SPARSE_MLA if c.index_topk else AttentionBackend.FA4
-        )
         self.vocab_size = c.vocab_size
         self.pad_token_id = c.pad_token_id
         self.max_seq_len = c.max_position_embeddings

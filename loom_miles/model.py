@@ -118,7 +118,6 @@ def _load(
             use_safetensors=True,
             dtype=torch.bfloat16,
             device_map={"": str(device)},
-            attn_implementation="eager",
             output_loading_info=True,
         )
         if not isinstance(loaded, tuple):
@@ -281,6 +280,7 @@ def build_model(
         model,
         TrainingConfig(
             parallelism=layout,
+            microbatch_tokens=None,
             expert_compute=DType.MXFP4
             if packed and family == "blackwell"
             else DType.BF16,

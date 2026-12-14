@@ -24,7 +24,6 @@ from .engine import (
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu
-from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
@@ -35,6 +34,8 @@ from .parallelism import (
     default_ep_backend,
     expert_shards,
 )
+
+DEFAULT_MICROBATCH_TOKENS = 1 << 16
 
 
 class ActivationCheckpointing(StrEnum):
@@ -58,8 +59,7 @@ class TrainingConfig:
     """Execution settings shared by policy, reference and standalone training."""
 
     parallelism: Parallelism = Parallelism()
-    microbatch_tokens: int | None = None
-    attention: AttentionBackend = AttentionBackend.AUTO
+    microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
     experts: str = "auto"
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
@@ -74,7 +74,6 @@ class TrainingConfig:
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "attention", AttentionBackend(self.attention))
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         if self.activation_checkpointing is not None:
@@ -139,13 +138,12 @@ def prepare_model(
             "model must implement configure_training() for these execution settings"
         )
     if layout.cp > 1:
-        if not isinstance(model, SupportsContextParallel):
+        from .models.base import Model
+
+        if isinstance(model, SupportsContextParallel):
+            model.configure_context_parallel()
+        elif not isinstance(model, Model):
             raise ValueError("model does not support context parallelism")
-        if not getattr(model, "cp_attention_backend", None):
-            if config.attention == AttentionBackend.AUTO:
-                model.configure_context_parallel()
-            else:
-                model.configure_context_parallel(backend=config.attention)
 
     tokens = config.microbatch_tokens
     if backend != "torch" and tokens is None and expert_parallel is None:

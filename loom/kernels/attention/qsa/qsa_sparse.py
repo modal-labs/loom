@@ -9,7 +9,7 @@ from torch import Tensor
 
 from loom.hardware import training_gpu_family
 
-from ..autograd import Function, FunctionCtx
+from ...autograd import Function, FunctionCtx
 from .qsa_dkv import dkv
 from .qsa_dq import dq
 from .qsa_paged import compact_pages, paged_forward
