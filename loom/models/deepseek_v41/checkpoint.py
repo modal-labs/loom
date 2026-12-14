@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
-from ..base import VisionLoader, VisionPreset
+import torch
+
+from ..base import ModelPreset
+from ..vision import ImageTower, VisionCheckpoint
 
 
-class DeepseekV41Preset(VisionPreset):
+class DeepseekV41Preset(ModelPreset):
     has_experts = True
 
-    @property
-    def vision_loader(self) -> VisionLoader:
-        from .vision import build_vision
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower:
+        from .vision import encode_image
 
-        return build_vision
+        keys = (
+            k
+            for k in checkpoint.weight_map
+            if k.startswith(("vision.", "aligner.", "image_"))
+        )
+        weights = checkpoint.load(keys, device)
+        project = partial(
+            encode_image, checkpoint.config["vision_config"], weights, device=device
+        )
+        return ImageTower.from_features(checkpoint.config["image_token_id"], project)
 
 
 PRESETS = {

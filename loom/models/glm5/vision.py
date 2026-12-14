@@ -2,23 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import math
-from functools import partial
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..vision import ImageTower, VisionCheckpoint, merged_patches
-
-
-def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
-    config = json.loads(checkpoint.path("processor_config.json").read_text())[
-        "image_processor"
-    ]
-    project = partial(encode_image, checkpoint.visual(device), config, device=device)
-    return ImageTower.from_features(checkpoint.config["image_token_id"], project)
+from ..vision import merged_patches
 
 
 def _canvas(rgb: Tensor, config: dict) -> Tensor:

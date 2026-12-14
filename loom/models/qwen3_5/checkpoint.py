@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import torch
+
 from loom.parallelism import owned_expert_range
 
-from ..base import VisionLoader, VisionPreset
+from ..base import ModelPreset
+from ..vision import ImageTower, VisionCheckpoint
 
 IMAGE_TOKEN_ID = 248056
 
@@ -21,14 +24,15 @@ if TYPE_CHECKING:
     from .sparse import Qwen3_5Moe
 
 
-class HybridPreset(VisionPreset):
+class HybridPreset(ModelPreset, ABC):
     """Frozen BF16 text models with interleaved attention and Gated DeltaNet."""
 
-    @property
-    def vision_loader(self) -> VisionLoader:
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower:
         from .vision import build_vision
 
-        return build_vision
+        return build_vision(checkpoint, device)
 
     @abstractmethod
     def build(self, parallelism: Parallelism | None) -> Qwen3_5: ...

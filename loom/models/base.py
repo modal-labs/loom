@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -83,16 +83,11 @@ class ModelPreset:
     def tokenizer_source(self) -> tuple[str, str]:
         return self.checkpoint, self.revision
 
-
-type VisionLoader = Callable[[VisionCheckpoint, torch.device], ImageTower]
-
-
-class VisionPreset(ModelPreset, ABC):
-    """Load a frozen image tower independently of the decoder."""
-
-    @property
-    @abstractmethod
-    def vision_loader(self) -> VisionLoader: ...
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower | None:
+        """Load the frozen image tower, or return None for text-only presets."""
+        return None
 
 
 class Model(nn.Module, ABC):

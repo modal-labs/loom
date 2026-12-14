@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-from ..base import VisionLoader, VisionPreset
+import torch
+
+from ..base import ModelPreset
+from ..vision import ImageTower, VisionCheckpoint
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -47,16 +50,17 @@ class KimiConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class KimiPreset(VisionPreset):
+class KimiPreset(ModelPreset):
     has_experts = True
     custom_tokenizer = True
     config: KimiConfig
 
-    @property
-    def vision_loader(self) -> VisionLoader:
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower:
         from .vision import build_vision
 
-        return build_vision
+        return build_vision(checkpoint, device)
 
 
 PRESETS = {

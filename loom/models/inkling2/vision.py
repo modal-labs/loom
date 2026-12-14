@@ -2,23 +2,9 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import torch
 from torch import Tensor
 from torch.nn import functional as F
-
-from ..vision import ImageTower, VisionCheckpoint
-from .checkpoint import IMAGE_TOKEN_ID
-
-
-def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
-    keys = (k for k in checkpoint.weight_map if k.startswith("model.visual."))
-    weights = checkpoint.load(keys, device)
-    project = partial(
-        encode_image, checkpoint.config["vision_config"], weights, device=device
-    )
-    return ImageTower.from_features(IMAGE_TOKEN_ID, project)
 
 
 def _patches(image: Tensor, patch: int, merge: int) -> Tensor:

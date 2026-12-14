@@ -3,26 +3,10 @@
 from __future__ import annotations
 
 import math
-from functools import partial
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
-
-from ..vision import ImageTower, VisionCheckpoint
-
-
-def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
-    keys = (
-        k
-        for k in checkpoint.weight_map
-        if k.startswith(("vision.", "aligner.", "image_"))
-    )
-    weights = checkpoint.load(keys, device)
-    project = partial(
-        encode_image, checkpoint.config["vision_config"], weights, device=device
-    )
-    return ImageTower.from_features(checkpoint.config["image_token_id"], project)
 
 
 def _grid(height: int, width: int, config: dict) -> tuple[int, int]:

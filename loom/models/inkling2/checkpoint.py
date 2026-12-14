@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
+
+import torch
 
 from loom.numerics import DType
 
-from ..base import VisionLoader, VisionPreset
+from ..base import ModelPreset
+from ..vision import ImageTower, VisionCheckpoint
 
 IMAGE_TOKEN_ID = 200054  # <|unused_200054|> in the checkpoint's chat template
 
@@ -71,17 +75,23 @@ class Inkling2Config:
 
 
 @dataclass(frozen=True)
-class Inkling2Preset(VisionPreset):
+class Inkling2Preset(ModelPreset):
     config: Inkling2Config
 
     has_experts = True
     supports_mlp_lora = False
 
-    @property
-    def vision_loader(self) -> VisionLoader:
-        from .vision import build_vision
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower:
+        from .vision import encode_image
 
-        return build_vision
+        keys = (k for k in checkpoint.weight_map if k.startswith("model.visual."))
+        weights = checkpoint.load(keys, device)
+        project = partial(
+            encode_image, checkpoint.config["vision_config"], weights, device=device
+        )
+        return ImageTower.from_features(IMAGE_TOKEN_ID, project)
 
 
 PRESETS = {

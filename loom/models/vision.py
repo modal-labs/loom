@@ -16,16 +16,8 @@ from torch import Tensor, nn
 
 from loom.multimodal import ImageFeatures
 
-from .base import VisionPreset
-from .factory import PRESETS
-
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
-
-VISION_MODELS = tuple(
-    name for name, preset in PRESETS.items() if isinstance(preset, VisionPreset)
-)
-
 
 type ExpandPlaceholder = Callable[[int], Tensor]
 
@@ -57,10 +49,11 @@ class VisionCheckpoint:
     """View the vision weights in a pinned preset or a local training snapshot."""
 
     def __init__(self, name: str, directory: str | Path | None = None) -> None:
-        preset = PRESETS.get(name)
-        if not isinstance(preset, VisionPreset):
-            raise ValueError(f"{name} does not support images")
-        self.preset = preset
+        from .factory import PRESETS
+
+        if name not in PRESETS:
+            raise ValueError(f"Unknown model {name!r}")
+        self.preset = PRESETS[name]
         self.directory = Path(directory) if directory is not None else None
 
     def path(self, filename: str) -> Path:
@@ -151,8 +144,11 @@ class VisionEncoder:
     ) -> None:
         checkpoint = VisionCheckpoint(name, directory)
         self.device = torch.device(device)
-        self._tower = checkpoint.preset.vision_loader(checkpoint, self.device)
-        self.image_token_id = self._tower.image_token_id
+        tower = checkpoint.preset.load_vision(checkpoint, self.device)
+        if tower is None:
+            raise ValueError(f"{name} does not support images")
+        self._tower = tower
+        self.image_token_id = tower.image_token_id
 
     @torch.no_grad()
     def encode(self, input_ids: Tensor, rgb: Tensor) -> tuple[Tensor, ImageFeatures]:
