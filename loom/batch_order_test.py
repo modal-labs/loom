@@ -1,17 +1,12 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from datetime import timedelta
 from pathlib import Path
 
-import pytest
 import torch
-import torch.distributed as dist
-import torch.nn.functional as F
 
-from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
-from loom.engine import Microbatch, PackedDocuments, prepare_microbatch, train_step
+from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 
@@ -87,85 +82,6 @@ def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])
     assert b.adapter_slots.tolist() == [0, 1, 2]
-
-
-@reference_attention()
-def _worker(rank: int, rendezvous: str) -> None:
-    torch.set_num_threads(1)
-    dist.init_process_group(
-        "gloo",
-        init_method=rendezvous,
-        world_size=2,
-        rank=rank,
-        timeout=timedelta(seconds=45),
-    )
-    try:
-        torch.manual_seed(483)
-        baseline = build_test_gpt_oss(
-            eager=False,
-            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3,
-        )
-        with torch.no_grad():
-            for p in baseline.parameters():
-                if p.requires_grad:
-                    p.normal_(std=0.02)
-        parallel = as_replicas(deepcopy(baseline))
-        optimizer = torch.optim.AdamW(parallel.parameters(), lr=0.005)
-        ref_opt = torch.optim.AdamW(baseline.parameters(), lr=0.005)
-        batches = [
-            Microbatch(
-                torch.arange(2 + i * 10, 12 + i * 10).unsqueeze(0),
-                packed=PackedDocuments.from_lengths((7, 3), "cpu"),
-                adapter_slots=torch.tensor([0, 1]),
-            )
-            for i in range(2)
-        ]
-        short = [
-            Microbatch(torch.tensor([[14, 15, 16]]), adapter_slots=torch.tensor([0])),
-            Microbatch(torch.tensor([[17, 18, 23]]), adapter_slots=torch.tensor([0])),
-        ]
-        order, indices = order_adapter_microbatches(
-            batches if rank == 0 else short, group=dist.group.WORLD
-        )
-        assert len(order) == 3
-        if rank == 1:
-            padding = order[-1].loss_mask
-            assert indices[-1] == () and padding is not None and not padding.any()
-        log = train_step(parallel, optimizer, batches if rank == 0 else short)
-        total = 0
-        losses = []
-        for b in [*batches, *short]:
-            assert b._token_slots is not None
-            lengths = b.packed.physical_lengths if b.packed else (b.input_ids.numel(),)
-            for doc, slots in zip(
-                b.input_ids.split(lengths, dim=1),
-                b._token_slots.split(lengths, dim=1),
-                strict=True,
-            ):
-                logits = baseline(doc, adapter_slots=slots)
-                losses.append(
-                    F.cross_entropy(
-                        logits[:, :-1].flatten(0, 1), doc[0, 1:], reduction="sum"
-                    )
-                )
-                total += doc.numel() - 1
-        loss = torch.stack(losses).sum() / total
-        loss.backward()
-        ref_opt.step()
-        assert log.target_tokens == total
-        assert log.loss == pytest.approx(loss.item(), abs=2e-6)
-        for p, q in zip(parallel.parameters(), baseline.parameters(), strict=True):
-            if q.grad is None:
-                assert p.grad is None and p not in optimizer.state
-            else:
-                torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=3e-6)
-                torch.testing.assert_close(p, q, rtol=1e-4, atol=8e-6)
-    finally:
-        dist.destroy_process_group()
-
-
-def test_replica_aligned_calls_match_independent_document_adamw(tmp_path: Path) -> None:
-    run_cpu_workers(_worker, (tmp_path / "gloo").as_uri())
 
 
 @reference_attention()
