@@ -112,7 +112,7 @@ python -m loom_miles.train \
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
-With `--use-dynamic-batch-size`, use the largest `--max-tokens-per-gpu` that fits. Small microbatches leave the GPUs waiting on kernel launches, and Loom warns below 16,384. GPT-OSS-20B on two B300s (CP2 EP2, MXFP4 experts, 8,192-token documents):
+With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches leave the GPUs waiting on kernel launches, and Loom warns below 16,384. GPT-OSS-20B on two B300s (CP2 EP2, MXFP4 experts, 8,192-token documents):
 
 | Tokens per GPU per microbatch | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | ---: | ---: | ---: | ---: |
