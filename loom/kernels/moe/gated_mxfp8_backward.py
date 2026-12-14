@@ -72,10 +72,6 @@ def save_preact_mxfp8(
     tl.store(scales + group, power + 127, group < size // 16)
 
 
-# The dense SwiGLU kernel still imports the private name.
-_save_preact_mxfp8 = save_preact_mxfp8
-
-
 @triton.jit
 def _gated_mxfp8_backward(
     pre: tl.tensor,

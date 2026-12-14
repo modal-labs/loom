@@ -10,7 +10,7 @@ from torch import Tensor
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
 from .moe.activation import _gate_terms, decode_blocks
-from .moe.gated_mxfp8_backward import _save_preact_mxfp8
+from .moe.gated_mxfp8_backward import save_preact_mxfp8
 
 
 @triton.jit
@@ -29,7 +29,7 @@ def _dense_swiglu(
     g = tl.load(Gate + idx, idx < size, 0).to(tl.float32)
     u = tl.load(Up + idx, idx < size, 0).to(tl.float32)
     if Scales is not None:
-        _save_preact_mxfp8(Values, Scales, g, u, base, size, TILE)
+        save_preact_mxfp8(Values, Scales, g, u, base, size, TILE)
     gate, up, _, _ = _gate_terms(g, u, ACTIVATION, False)
     tl.store(Act + idx, gate * up, idx < size)
 
