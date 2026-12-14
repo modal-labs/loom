@@ -36,6 +36,8 @@ python -m loom_miles.train \
     --lr 1e-4 --clip-grad 1.0
 ```
 
+Policy losses with one optimizer step per rollout follow Miles' `--skip-actor-forward-only`. The training forward scores the same weights, so Loom drops the actor's separate scoring pass and Miles reuses the detached training log-probs. The pass's `rollout/log_probs` and entropy metrics are not logged. Pass `--no-skip-actor-forward-only` to keep it.
+
 ## Run ShareGPT SFT
 
 The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
