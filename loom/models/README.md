@@ -188,7 +188,7 @@ Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
 use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
 of pinned memory** for the MXFP8 Engram tables.
 
-## Kimi K2.6 NVFP4
+## Kimi K2.6 NVFP4 ([#18](https://github.com/modal-labs/loom/pull/18))
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
