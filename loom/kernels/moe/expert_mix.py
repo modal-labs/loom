@@ -30,7 +30,7 @@ def _mix_forward(
     combined = tl.full((WIDTH,), 0, tl.float32)
     for slot in tl.static_range(K):
         offset = token * K + slot
-        row = offset if Inverse is None else tl.load(Inverse + offset)
+        row = offset if Inverse is None else tl.load(Inverse + offset).to(tl.int64)
         value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
         if SNAPSHOT is not None:
             tl.store(SNAPSHOT + offset * H + h, value, h < H)
@@ -61,9 +61,9 @@ def _mix_backward(
     WIDTH: tl.constexpr,
     HAS_BIAS: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     h = tl.arange(0, WIDTH)
-    slot = tl.load(Permutation + row)
+    slot = tl.load(Permutation + row).to(tl.int64)
     token = slot // K
     dy = tl.load(Grad + token * GRAD_ROW_STRIDE + h * GRAD_COL_STRIDE, h < H, 0).to(
         tl.float32
@@ -119,24 +119,53 @@ class MixExperts(Function):
         grad: Tensor,
     ) -> tuple[Tensor | None, Tensor | None, None, None, None, None]:
         values, weights, permutation, bias, experts = ctx.saved_tensors
-        rows, hidden = values.shape
-        dvalues = torch.empty_like(values)
-        dweights = torch.empty_like(weights)
-        if not rows:
-            return dvalues, dweights, None, None, None, None
-        _mix_backward[(rows,)](
-            grad,
-            values,
-            weights,
-            permutation,
-            bias,
-            experts,
-            dvalues,
-            dweights,
-            *grad.stride(),
-            hidden,
-            weights.size(1),
-            WIDTH=next_power_of_2(hidden),
-            HAS_BIAS=bias is not None,
+        dvalues, dweights = ordered_adjoint(
+            grad, values, permutation, weights, bias, experts
         )
         return dvalues, dweights, None, None, None, None
+
+
+def ordered_adjoint(
+    grad: Tensor,
+    values: Tensor,
+    permutation: Tensor,
+    weights: Tensor,
+    bias: Tensor | None = None,
+    experts: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Compute value gradients and BF16-rounded score dot products."""
+    rows, hidden = values.shape
+    dvalues = torch.empty_like(values)
+    dweights = torch.empty_like(weights)
+    if not rows:
+        return dvalues, dweights
+    _mix_backward[(rows,)](
+        grad,
+        values,
+        weights,
+        permutation,
+        bias,
+        experts,
+        dvalues,
+        dweights,
+        *grad.stride(),
+        hidden,
+        weights.size(1),
+        WIDTH=next_power_of_2(hidden),
+        HAS_BIAS=bias is not None,
+    )
+    return dvalues, dweights
+
+
+def ordered_sum(rows: Tensor, scores: Tensor, order: Tensor, inverse: Tensor) -> Tensor:
+    """Round weighted contributions and each addition to BF16 in top-k order."""
+    if rows.is_cuda:
+        return MixExperts.apply(
+            rows.contiguous(), scores.contiguous(), order, inverse, None, None
+        )
+    values = rows.index_select(0, inverse).view(*scores.shape, rows.size(-1))
+    terms = (values * scores.unsqueeze(-1)).to(torch.bfloat16)
+    out = terms[:, 0]
+    for term in terms.unbind(dim=1)[1:]:
+        out = out + term
+    return out

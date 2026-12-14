@@ -40,17 +40,17 @@ from .nvfp4_peer_gather import (
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
-    _device_routes,
     _dots,
     _grid,
     _pull,
     _pull_sum,
     _pull_weighted_dy,
+    peer_routes,
     prepare_peer_plan,
 )
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .peer_slots import PeerSlots
-from .scatter import _consume
+from .placement import Placement, row_bound
 from .scatter_gemm import scatter_bf16
 from .torch_mlp import ReloadableWeight
 
@@ -97,8 +97,7 @@ class NativePeerPlan:
 
         The source count can differ across ranks. All ranks keep the same
         physical buffer strides and the same upper bound from preparation.
-        Outside CUDA graph capture the expert GEMMs use the local incoming
-        count. Only the original plan owns the collective allocations.
+        The original plan owns all collective allocations.
         """
         from copy import copy
 
@@ -112,7 +111,6 @@ class NativePeerPlan:
         view.tokens = tokens
         view._owns_workspace = False
         view._route = copy(route)
-        view._route.trim_rows = True
         return view
 
     def reserve_activation_grad(self, num_values: int) -> RoundingReservation | None:
@@ -139,7 +137,6 @@ def prepare_native_peer_moe(
     hidden: int,
     experts_per_rank: int,
     rank: int,
-    capacity: int,
     compact: bool = False,
     align_experts: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
@@ -156,19 +153,11 @@ def prepare_native_peer_moe(
     Compact staging requires scattered dX and pulled dY.
     Pass a rank-local generator shared across layers to checkpoint its cursor.
     """
-    if (
-        min(tokens, topk, experts_per_rank, rank, hidden) < 1
-        or hidden % 32
-        or rank % 8
-        or capacity < tokens * topk
-    ):
-        raise ValueError(
-            "expected positive dimensions, H % 32 == 0, rank % 8 == 0 and capacity >= tokens * topk"
-        )
+    if min(tokens, topk, experts_per_rank, rank, hidden) < 1 or hidden % 32 or rank % 8:
+        raise ValueError("expected positive dimensions, H % 32 == 0, rank % 8 == 0")
     if gate_chunk_rows is not None and gate_chunk_rows < 1:
         raise ValueError("gate_chunk_rows must be positive or None")
-    if align_experts:
-        capacity = (triton.cdiv(capacity, 128) + experts_per_rank - 1) * 128
+    capacity = row_bound(tokens * topk, experts_per_rank, 128 if align_experts else 1)
     if capacity >= 2**31:
         raise ValueError("incoming expert rows must fit signed int32 offsets")
     if device.index is None:
@@ -192,7 +181,6 @@ def prepare_native_peer_moe(
         max_routes=capacity,
         max_width=width,
         max_slots=tokens * topk,
-        graphable=True,
         gate_chunk_rows=None,
     )
     # The GEMM uses its activation row count for the local view of the VMM
@@ -237,9 +225,10 @@ def _dispatch_gate_up(
         publish_mxfp8_rows(x.contiguous(), route)
     else:
         publish_nvfp4_rows(x.contiguous(), route, peer_slots=peer_slots)
-    main = torch.cuda.current_stream(x.device)
-    main.wait_stream(plan.projection_stream)
-    low.record_stream(main)
+    if low.size(1):
+        main = torch.cuda.current_stream(x.device)
+        main.wait_stream(plan.projection_stream)
+        low.record_stream(main)
     offset = route.max_rows * plan.hidden
     route.buffers[0][0][offset : offset + low.numel()].copy_(low.reshape(-1))
     route.synchronize()
@@ -391,6 +380,8 @@ class _PeerGateUp(Function):
         ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
         cu, dest, slots, saved, saved_scales = ctx.saved_tensors
+        # Reserve owner weight draws before activation draws in both gate paths.
+        bank = ctx.load_bank()
         scales = None
         if saved is not None:
             # Frozen experts can write the activation adjoint straight to the
@@ -418,7 +409,7 @@ class _PeerGateUp(Function):
                 cu,
                 dest,
                 slots,
-                ctx.load_bank(),
+                bank,
                 ctx.plan,
             )
             return (dx, dshared) + (None,) * (len(ctx.needs_input_grad) - 2)
@@ -432,6 +423,32 @@ def _sum_peer_rows(
         pointers, dest, dest, out, out, width, plan.topk, False, False, 512, num_warps=8
     )
     return out
+
+
+@triton.jit
+def _consume(
+    Y: tl.tensor,
+    Scores: tl.tensor,
+    Out: tl.tensor,
+    Snapshot: tl.tensor,
+    K: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    WEIGHT: tl.constexpr,
+    SAVE: tl.constexpr,
+) -> None:
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * B + tl.arange(0, B)
+    k = tl.arange(0, next_power_of_2(K))
+    offset = (t * K + k[:, None]) * H + h[None, :]
+    valid = (k[:, None] < K) & (h[None, :] < H)
+    y = tl.load(Y + offset, valid, 0)
+    if SAVE:
+        tl.store(Snapshot + offset, y, valid)
+    values = y.to(tl.float32)
+    if WEIGHT:
+        values *= tl.load(Scores + t * K + k, k < K, 0)[:, None]
+    tl.store(Out + t * H + h, tl.sum(values, 0), h < H)
 
 
 def _consume_slots(
@@ -849,6 +866,7 @@ def native_peer_moe(
     *,
     lora: tuple[Tensor, ...] | None = None,
     plan: NativePeerPlan,
+    placement: Placement,
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -918,7 +936,7 @@ def native_peer_moe(
         )
     if ordered_bf16_sum and plan.push_dy:
         raise ValueError("ordered BF16 routing requires the gathered gradient schedule")
-    e, h = plan.experts_per_rank, plan.hidden
+    e, h = 2 * plan.experts_per_rank, plan.hidden
     i = down.shape[-1]
     for bias, width in ((gate_up_bias, 2 * i), (down_bias, h)):
         if bias is not None and (
@@ -938,11 +956,7 @@ def native_peer_moe(
     shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
     num_adapters = 1
     if adapter_slots is not None:
-        from ...layers.mixed_lora import validate_mixed_lora
-
-        validate_mixed_lora(x, gate_up, down, lora, adapter_slots)
         assert lora is not None
-        adapter_slots.record_stream(torch.cuda.current_stream(x.device))
         num_adapters = lora[0].shape[0]
         if num_adapters == 1:
             lora = tuple(w[0] for w in lora)
@@ -979,18 +993,17 @@ def native_peer_moe(
             "peer inputs and shared-outer LoRA factors must match the prepared EP geometry"
         )
     # The shared A factors only need source tokens. Project them while the
-    # main stream computes the route table and publishes the source rows.
-    if events is not None:
-        events["start"] = torch.cuda.Event(enable_timing=True)
-        events["start"].record()
+    # main stream publishes routes and source rows.
     gate_op = _PeerGateUp if native else BF16GateUp
     # For narrow experts the exact W2 input is cheaper to keep than the
     # per-route outputs needed for the gradient through the router.
     replay_bf16 = (
         plan.replay_down
         and plan.save_preactivation is not None
-        and isinstance(down, Tensor)
-        and not down.requires_grad
+        and (
+            isinstance(down, ReloadableWeight)
+            or (isinstance(down, Tensor) and not down.requires_grad)
+        )
         and down_bias is None
         and i < h
     )
@@ -1009,20 +1022,8 @@ def native_peer_moe(
             # The grouped B projections need aligned features on the wire.
             if pad:
                 low = F.pad(low.reshape(-1, 2, r), (0, pad)).flatten(1)
-    # Sort by expert first so base GEMMs run over one contiguous group per
-    # expert. The adapter GEMMs see the finer (expert, adapter) boundaries.
-    keys = (
-        ids
-        if adapter_slots is None
-        else ids.to(torch.int64) * num_adapters + adapter_slots[:, None]
-    )
-    source, dest, ends = _device_routes(
-        keys,
-        e * num_adapters,
-        plan.route,
-        row_alignment=128 if plan.align_experts else 1,
-        subgroups=num_adapters,
-    )
+    source, dest = peer_routes(placement, plan.route, ids)
+    ends = placement.ends
     lora_cu = F.pad(ends, (1, 0))
     cu = (
         lora_cu

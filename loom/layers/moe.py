@@ -12,8 +12,9 @@ from torch import Tensor
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.autograd import Function, FunctionCtx
-from ..kernels.moe.routed_rows import CombineRows, DispatchRows, PermuteRows
+from ..kernels.moe.routed_rows import CombineRows, DispatchRows
 from ..numerics import DType
+from .adapter_routing import ExpertBatch, expert_batch
 from .linear import linear_flops, project_lora_a
 from .mixed_lora import mixed_mlp, validate_mixed_lora
 from .moe_config import MoEActivation
@@ -21,6 +22,8 @@ from .moe_config import MoEActivation
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
     from ..kernels.moe.native_peer import NativePeerPlan
+    from ..kernels.moe.placement import Placement
+    from ..kernels.moe.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
 
 
@@ -72,57 +75,6 @@ def gated_moe_flops(
     return router + gate_up + down
 
 
-def _exchange(
-    rows: Tensor,
-    send: list[int],
-    receive: list[int],
-    group: dist.ProcessGroup,
-    fp8: bool,
-) -> Tensor:
-    if fp8:
-        from ..kernels.moe.ep_transport import decode_rows, encode_rows
-
-        wire = encode_rows(rows)
-    else:
-        wire = rows.contiguous()
-    out = wire.new_empty(sum(receive), *wire.shape[1:])
-    dist.all_to_all_single(out, wire, receive, send, group)
-    return decode_rows(out, rows.size(1), rows.dtype) if fp8 else out
-
-
-class _ExchangeContext(FunctionCtx):
-    send: list[int]
-    receive: list[int]
-    group: dist.ProcessGroup
-    fp8: bool
-
-
-class _Exchange(Function):
-    @staticmethod
-    def forward(
-        ctx: _ExchangeContext,
-        rows: Tensor,
-        send: list[int],
-        receive: list[int],
-        group: dist.ProcessGroup,
-        fp8: bool,
-    ) -> Tensor:
-        ctx.send, ctx.receive, ctx.group, ctx.fp8 = send, receive, group, fp8
-        return _exchange(rows, send, receive, group, fp8)
-
-    @staticmethod
-    def backward(ctx: _ExchangeContext, grad: Tensor) -> tuple[Tensor | None, ...]:
-        # Compressed communication uses a straight-through adjoint: exchange
-        # the actual upstream gradient with a freshly computed per-row scale.
-        return (
-            _exchange(grad, ctx.receive, ctx.send, ctx.group, ctx.fp8),
-            None,
-            None,
-            None,
-            None,
-        )
-
-
 class _AfterExchange(Function):
     """Order the two collective adjoints even when a rank owns no active experts."""
 
@@ -138,55 +90,6 @@ class _AfterExchange(Function):
     @staticmethod
     def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
         return grad, None
-
-
-@dataclass
-class _Routes:
-    order: torch.Tensor
-    local_order: torch.Tensor | None
-    ends: torch.Tensor
-    send: list[int]
-    receive: list[int]
-
-
-def _plan(
-    ids: Tensor,
-    local_experts: int,
-    group: dist.ProcessGroup | None,
-    source_start_rank: int | None = None,
-) -> _Routes:
-    flat = ids.flatten()
-    if group is None:
-        values, order = flat.sort(stable=True)
-        boundaries = torch.arange(1, local_experts + 1, device=ids.device)
-        ends = torch.searchsorted(values, boundaries).int()
-        return _Routes(order, None, ends, [], [])
-    world = dist.get_world_size(group)
-    order = torch.argsort(flat, stable=True)
-    counts = torch.bincount(flat, minlength=world * local_experts).reshape(
-        world, local_experts
-    )
-    # Each destination needs just its count for each local expert on each source.
-    # The send within each peer is expert-sorted, so no per-token IDs cross NVLink.
-    received = torch.empty_like(counts)
-    dist.all_to_all_single(received, counts, group=group)
-    totals = torch.stack((counts.sum(1), received.sum(1))).cpu().tolist()
-    expert_ids = torch.arange(local_experts, device=ids.device)
-    if source_start_rank is None:
-        local_ids = expert_ids.repeat(world)
-    else:
-        # Keep expert groups intact but start each receiver's reads at a
-        # different peer. All rows from one source stay in token order.
-        source_ids = (
-            torch.arange(world, device=ids.device) - source_start_rank
-        ) % world
-        local_ids = (expert_ids[None, :] * world + source_ids[:, None]).flatten()
-    recv_ids = local_ids.repeat_interleave(
-        received.flatten(), output_size=sum(totals[1])
-    )
-    local_order = torch.argsort(recv_ids, stable=True)
-    ends = received.sum(0).cumsum(0, dtype=torch.int32)
-    return _Routes(order, local_order, ends, *totals)
 
 
 def _invert(permutation: Tensor) -> Tensor:
@@ -229,11 +132,12 @@ class MoEWorkspace:
     lora_rank: int = 0
     compute: DType | None = DType.BF16
     rounding_rng: SeedGenerator | None = None
+    align_experts: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
 class MoEPlan:
-    """Reusable execution policy. The plan never holds model weights or activations."""
+    """Execution policy and reusable scratch shared by successive layers."""
 
     group: dist.ProcessGroup | None
     activation: MoEActivation
@@ -247,6 +151,7 @@ class MoEPlan:
     _projection_stream: torch.cuda.Stream | None = None
     _kernel_options: dict[str, Any] = field(default_factory=dict)
     _peer: NativePeerPlan | None = None
+    _replicas: ReplicaPool | None = None
 
     @property
     def uses_peer(self) -> bool:
@@ -256,6 +161,9 @@ class MoEPlan:
         """Release peer buffers collectively after all backwards and graph replays."""
         if self._peer is not None:
             self._peer.close()
+        if self._replicas is not None:
+            self._replicas.close()
+        self._replicas = None
         self._peer = None
         self._local_mlp = None
 
@@ -305,6 +213,7 @@ def build_moe_plan(
     ):
         raise ValueError("overlap requires a CUDA projection stream")
     peer_plan = None
+    replicas = None
     if peer is not None:
         if (
             group is None
@@ -325,11 +234,9 @@ def build_moe_plan(
             raise ValueError(
                 "peer dimensions must be positive and LoRA rank nonnegative"
             )
-        # Every source may route all of its rows to one owner.
-        assignments = peer.tokens_per_rank * peer.topk
-        capacity = assignments * group.size()
         from ..hardware import require_training_gpu
         from ..kernels.moe.native_peer import prepare_native_peer_moe
+        from ..kernels.moe.replicas import ReplicaPool
 
         if peer.compute not in (
             None,
@@ -351,14 +258,15 @@ def build_moe_plan(
             hidden=peer.hidden,
             experts_per_rank=peer.experts_per_rank,
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-            capacity=capacity,
             # The generic fallback for trainable MXFP8 and custom kernels
             # can stage a full hidden row on every incoming route.
             compact=not kernel_options and peer.compute not in (None, DType.MXFP8),
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,
+            align_experts=peer.align_experts,
         )
+        replicas = ReplicaPool(group, rounding_rng=peer_plan.rounding_rng)
         backend = "cute"
 
     if backend == "auto":
@@ -389,6 +297,7 @@ def build_moe_plan(
         if schedule in ("overlap", "pipeline")
         else None,
         _peer=peer_plan,
+        _replicas=replicas,
         _kernel_options=dict(kernel_options or {}),
     )
 
@@ -410,10 +319,22 @@ def run_moe(
     """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
 
     Weights use interleaved gate/up [E,2I,H] and down [E,H,I]. Each EP rank
-    owns a contiguous expert interval. Gate/up A and down B are shared across
-    experts. For mixed LoRA, stack all six factors on their leading adapter
-    axis and pass nondecreasing integer adapter slots, one per source token.
+    owns a contiguous checkpoint interval. MoonEP-style balancing moves
+    execution and reduces guest gradients to those owners. Gate/up A and down B
+    are shared across experts. For mixed LoRA, stack all six factors on their
+    leading adapter axis and pass a nondecreasing slot ID per source token.
     """
+    local_mlp = plan._local_mlp
+    if local_mlp is None:
+        raise RuntimeError("MoE plan is closed")
+    if (
+        expert_ids.ndim != 2
+        or expert_ids.shape != scores.shape
+        or expert_ids.shape[0] != states.shape[0]
+    ):
+        raise ValueError(
+            "expected expert IDs and route scores of shape [source tokens, top_k]"
+        )
     if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
         raise ValueError("ordered BF16 accumulation requires BF16 states")
     if adapter_slots is None and lora and lora[0].ndim == 3:
@@ -422,10 +343,56 @@ def run_moe(
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
         states = states.detach().requires_grad_()
+    if adapter_slots is not None:
+        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
+    if events is not None:
+        events["start"] = torch.cuda.Event(enable_timing=True)
+        events["start"].record()
+    placement = None
+    if plan.group is not None:
+        from ..kernels.moe.placement import place_routes
+        from ..kernels.moe.replicas import replicate_experts
+
+        batch = expert_batch(plan.group)
+        if batch is not None:
+            max_routes = batch.max_tokens * expert_ids.size(1)
+        elif plan._peer is not None:
+            max_routes = plan._peer.route.max_slots
+        else:
+            # A direct layer call may have unequal source sizes and no
+            # enclosing model pack. Negotiate input length, never route counts.
+            batch = ExpertBatch.prepare(plan.group, states, states.size(0))
+            max_routes = batch.max_tokens * expert_ids.size(1)
+        adapters = 1
+        keys = expert_ids
+        if adapter_slots is not None:
+            assert lora is not None
+            adapters = lora[0].size(0)
+            keys = expert_ids.long() * adapters + adapter_slots[:, None]
+        placement = place_routes(
+            keys,
+            gate_up.shape[0] * plan.group.size(),
+            plan.group,
+            max_routes,
+            adapters=adapters,
+            alignment=128 if plan._peer and plan._peer.align_experts else 1,
+        )
+        gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
+            placement.replicas,
+            plan.group,
+            gate_up,
+            down,
+            gate_up_bias,
+            down_bias,
+            lora,
+            pool=plan._replicas,
+            reload_frozen=plan._mixed_mlp is not None,
+        )
     if plan._peer is not None:
         from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
         from ..kernels.moe.native_peer import PeerBank, native_peer_moe
 
+        assert placement is not None
         view = plan._peer.for_tokens(states.size(0))
         view.save_preactivation = (
             plan.save_preactivation if torch.is_grad_enabled() else None
@@ -447,6 +414,7 @@ def run_moe(
                 gate_up,
                 down,
                 plan=view,
+                placement=placement,
                 activation=plan.activation,
                 ordered_bf16_sum=plan.ordered_bf16_sum,
                 lora=lora,
@@ -455,22 +423,10 @@ def run_moe(
                 down_bias=down_bias,
                 events=events,
             )
-    local_mlp = plan._local_mlp
-    if local_mlp is None:
-        raise RuntimeError("MoE plan is closed")
-    if (
-        expert_ids.ndim != 2
-        or expert_ids.shape != scores.shape
-        or expert_ids.shape[0] != states.shape[0]
-    ):
-        raise ValueError(
-            "expected expert IDs and route scores of shape [source tokens, top_k]"
-        )
     options = {**plan._kernel_options, "activation": plan.activation}
     if plan.save_preactivation is not None and torch.is_grad_enabled():
         options["save_preactivation"] = plan.save_preactivation
     if adapter_slots is not None:
-        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
         if plan._mixed_mlp is not None:
             options["backend"] = plan._backend
             local_mlp = plan._mixed_mlp
@@ -481,9 +437,7 @@ def run_moe(
     if plan._peer is not None:
         from ..kernels.moe.nvlink import peer_moe
 
-        if events is not None:
-            events["start"] = torch.cuda.Event(enable_timing=True)
-            events["start"].record()
+        assert placement is not None
         view.route.gate_chunk_rows = view.gate_chunk_rows
         view.route.gather_stream = view.projection_stream
         return peer_moe(
@@ -493,6 +447,7 @@ def run_moe(
             gate_up,
             down,
             plan=view.route,
+            placement=placement,
             lora=lora,
             local_mlp=local_mlp,
             options=options,
@@ -506,6 +461,7 @@ def run_moe(
         gate_up,
         down,
         plan=plan,
+        placement=placement,
         lora=lora,
         adapter_slots=adapter_slots,
         local_mlp=local_mlp,
@@ -522,6 +478,7 @@ def _grouped_routes(
     down: ExpertWeight,
     *,
     plan: MoEPlan,
+    placement: Placement | None,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor | None,
     local_mlp: Callable[..., Tensor],
@@ -562,74 +519,54 @@ def _grouped_routes(
         mark("A_end")
         return result
 
-    mark("start")
-    if adapter_slots is None:
-        routes = _plan(expert_ids, local_experts, group)
-        expert_ends = routes.ends
-    else:
-        # The count exchange and sort handle (expert, adapter) just like a
-        # single expert ID. Consecutive subgroups share the same base weights.
-        assert lora is not None
-        num_adapters = lora[0].size(0)
-        keys = expert_ids.long() * num_adapters + adapter_slots[:, None]
-        routes = _plan(keys, local_experts * num_adapters, group)
-        options["adapter_ends"] = routes.ends
-        expert_ends = routes.ends[num_adapters - 1 :: num_adapters].contiguous()
+    adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
     top_k = expert_ids.size(1)
-    tokens = routes.order // top_k
-    slot_inverse = _invert(routes.order)
-    recv_inverse = (
-        _invert(routes.local_order) if routes.local_order is not None else None
-    )
-
-    def dispatch(rows: Tensor) -> Tensor:
-        return DispatchRows.apply(rows, tokens, slot_inverse, top_k)
-
-    def local_order(rows: Tensor) -> Tensor:
-        return (
-            rows
-            if routes.local_order is None
-            else PermuteRows.apply(rows, routes.local_order, recv_inverse)
+    exchange = None
+    if placement is None:
+        keys = (
+            expert_ids
+            if adapter_slots is None
+            else expert_ids.long() * adapters + adapter_slots[:, None]
         )
-
-    def exchange(tensor: Tensor, compressed: bool = False) -> Tensor:
-        return (
-            tensor
-            if group is None
-            else _Exchange.apply(tensor, routes.send, routes.receive, group, compressed)
+        values, order = keys.flatten().sort(stable=True)
+        boundaries = torch.arange(
+            1, local_experts * adapters + 1, device=expert_ids.device
         )
+        ends = torch.searchsorted(values, boundaries).int()
+        slot_inverse = _invert(order)
+    else:
+        from ..kernels.moe.exchange import make_exchange
+
+        assert group is not None
+        exchange = make_exchange(placement.dest, placement.rows, group)
+        ends = placement.ends
+    if adapter_slots is not None:
+        options["adapter_ends"] = ends
+    expert_ends = ends[adapters - 1 :: adapters].contiguous()
+
+    def dispatch(rows: Tensor, compressed: bool = False) -> Tensor:
+        if exchange is not None:
+            return exchange.dispatch_tokens(rows, top_k, compressed=compressed)
+        return DispatchRows.apply(rows, order // top_k, slot_inverse, top_k)
 
     ordered = plan.ordered_bf16_sum
 
     def combine(returned: Tensor) -> Tensor:
         if ordered:
-            if returned.is_cuda:
-                from ..kernels.moe.expert_mix import MixExperts
+            from ..kernels.moe.expert_mix import ordered_sum
 
-                return MixExperts.apply(
-                    returned.contiguous(),
-                    scores.contiguous(),
-                    routes.order,
-                    slot_inverse,
-                    None,
-                    expert_ids.contiguous(),
-                )
-            terms = returned.index_select(0, slot_inverse).view(*scores.shape, -1)
-            terms = (terms * scores.unsqueeze(-1)).to(torch.bfloat16)
-            out = terms[:, 0]
-            for term in terms.unbind(dim=1)[1:]:
-                out = out + term
-            return out
-        return CombineRows.apply(returned, routes.order, slot_inverse, scores)
+            return ordered_sum(returned, scores, order, slot_inverse)
+        return CombineRows.apply(returned, order, slot_inverse, scores)
 
     if lora is not None and projection_stream is None:
         reduced = project(lora)
+    fuse_local = False
     if group is None and schedule == "serial" and plan._backend == "cute":
         from ..kernels.moe.cute_mlp import routed_mlp
 
         # Let the local kernel gather source rows inside the gate GEMM.
         if local_mlp is routed_mlp:
-            options["local_routes"] = routes.order, slot_inverse, top_k
+            options["local_routes"] = order, slot_inverse, top_k
             # The router gradient needs the unweighted expert outputs. For narrow
             # frozen experts keep W2's input instead, just like the peer path.
             if (
@@ -643,25 +580,24 @@ def _grouped_routes(
                 and down.size(-1) < down.size(-2)
             ):
                 options["combine"] = combine
-            send_rows = states
-        else:
-            send_rows = dispatch(states)
-    elif lora is not None and schedule == "packed":
-        send_rows = dispatch(torch.cat((states, reduced), dim=1))
-    else:
-        send_rows = dispatch(states)
+            fuse_local = True
+    send_rows = (
+        torch.cat((states, reduced), dim=1)
+        if lora is not None and schedule == "packed"
+        else states
+    )
     if projection_stream is not None:
         main = torch.cuda.current_stream(states.device)
         # Capture input readiness before enqueuing the wide NCCL transfer.
         projection_stream.wait_stream(main)
     mark("dispatch_start")
     with torch.profiler.record_function("loom.moe.dispatch"):
-        incoming = exchange(send_rows, plan._fp8)
+        incoming = send_rows if fuse_local else dispatch(send_rows, plan._fp8)
     mark("dispatch_end")
 
     def exchange_reduced(values: Tensor) -> Tensor:
-        payload = _AfterExchange.apply(dispatch(values), incoming)
-        return local_order(exchange(payload))
+        payload = _AfterExchange.apply(values, incoming)
+        return dispatch(payload)
 
     if projection_stream is not None and lora is not None:
         with torch.cuda.stream(projection_stream):
@@ -673,14 +609,14 @@ def _grouped_routes(
             if pipeline:
                 # The narrow exchange can run alongside the main-stream W13 GEMM.
                 # Its first consumer joins this stream in the low-rank expansion.
-                tokens.record_stream(projection_stream)
-                if routes.local_order is not None:
-                    routes.local_order.record_stream(projection_stream)
-                slot_inverse.record_stream(projection_stream)
-                if recv_inverse is not None:
-                    recv_inverse.record_stream(projection_stream)
+                if exchange is None:
+                    order.record_stream(projection_stream)
+                    slot_inverse.record_stream(projection_stream)
+                else:
+                    exchange.pull.record_stream(projection_stream)
+                    exchange.push.record_stream(projection_stream)
                 routed_a = exchange_reduced(reduced)
-    local_rows = local_order(incoming)
+    local_rows = incoming
     local_a = None
     if lora is not None and schedule == "packed":
         local_x, local_a = local_rows.split((states.size(1), reduced.size(1)), dim=1)
@@ -709,13 +645,11 @@ def _grouped_routes(
     )
     if "combine" in options:
         return local_y
-    returned = local_y
-    if group is not None:
-        peer_order = PermuteRows.apply(local_y, recv_inverse, routes.local_order)
-        returned = _Exchange.apply(
-            peer_order, routes.receive, routes.send, group, plan._fp8
+    if exchange is not None:
+        return exchange.combine_weighted(
+            local_y, scores, ordered_bf16_sum=ordered, compressed=plan._fp8
         )
-    return combine(returned)
+    return combine(local_y)
 
 
 def reduce_shared_lora_grads(

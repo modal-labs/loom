@@ -146,11 +146,12 @@ class TransformersDecoder(Model):
                 self.backbone.gradient_checkpointing_disable()
             return
         # Non-reentrant checkpointing supports frozen inputs and trainable adapters.
-        kwargs: dict[str, object] = {"use_reentrant": False}
-        if self.num_adapters > 1:
-            from loom.layers.adapter_routing import checkpoint_adapter_context
+        from loom.layers.adapter_routing import checkpoint_adapter_context
 
-            kwargs["context_fn"] = checkpoint_adapter_context
+        kwargs: dict[str, object] = {
+            "use_reentrant": False,
+            "context_fn": checkpoint_adapter_context,
+        }
         self.backbone.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs=kwargs
         )

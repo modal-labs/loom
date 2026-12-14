@@ -102,6 +102,8 @@ class PeerGateActivation(Function):
         pre, second, third, gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots = (
             ctx.saved_tensors
         )
+        # Reserve owner weight draws before activation draws in both gate paths.
+        bank = ctx.load_bank()
         dda = None
         with torch.profiler.record_function(
             "Expert activation backward and MXFP8 cast"
@@ -171,7 +173,7 @@ class PeerGateActivation(Function):
                 cu,
                 dest,
                 slots,
-                ctx.load_bank(),
+                bank,
                 ctx.plan,
             )
         return (dx, dlow, dgb, dub) + (None,) * 11 + (dda,)

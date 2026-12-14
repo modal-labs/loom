@@ -14,7 +14,7 @@ from torch.nn import functional as F
 from ..kernels.moe.grouped_linear import grouped_linear
 from ..numerics import DType
 from ..tracing import adapter_range
-from .adapter_routing import current_adapter_routing
+from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
 
 ExpertGroups = tuple[tuple[int, slice, Tensor, Tensor], ...]
 
@@ -90,14 +90,15 @@ class ExpertLoRA(nn.Module):
         """Select active adapters and align heterogeneous ranks for grouped BF16 GEMMs."""
         routing = current_adapter_routing() if self.num_adapters > 1 else None
         active = [slot for slot, _, _ in routing.spans] if routing is not None else [0]
+        slot_map = None
         if group is not None and self.num_adapters > 1:
-            # Source ranks may have disjoint slots. Use the same compressed IDs on every owner.
-            mask = torch.zeros(
-                self.num_adapters, device=expert_ids.device, dtype=torch.int32
+            # Every executor needs the same adapter order, even if the local
+            # input contains only a subset. Direct layer calls have no model context.
+            batch = expert_batch(group) or ExpertBatch.prepare(
+                group, expert_ids, expert_ids.size(0), num_adapters=self.num_adapters
             )
-            mask[active] = 1
-            dist.all_reduce(mask, op=dist.ReduceOp.MAX, group=group)
-            active = mask.nonzero().flatten().tolist()
+            active = list(batch.adapters)
+            slot_map = batch.slot_map
         banks = [self.adapter_for_slot(slot) for slot in active]
         if any(
             dtype != torch.bfloat16
@@ -131,7 +132,11 @@ class ExpertLoRA(nn.Module):
             if routing is not None
             else expert_ids.new_zeros(expert_ids.size(0))
         )
-        slots = torch.searchsorted(source.new_tensor(active), source)
+        slots = (
+            slot_map.index_select(0, source)
+            if slot_map is not None
+            else torch.searchsorted(source.new_tensor(active), source)
+        )
         return tuple(stacked(name) for name in names), slots
 
     def route_rows(
