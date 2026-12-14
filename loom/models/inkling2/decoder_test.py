@@ -103,7 +103,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
                     torch.autograd.grad(actual, queries, dy), gradients
                 )
             # One projection per pass. Only whole-layer checkpointing replays it.
-            if policy is ActivationCheckpointing.LAYER:
+            if policy.whole_layer:
                 assert calls.call_count > 3
             else:
                 assert calls.call_count == 3

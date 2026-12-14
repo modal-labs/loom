@@ -22,7 +22,7 @@ from loom.models import build_model
 from loom.numerics import DType
 from loom.parallelism import ContextShard, ContiguousShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
-from loom.train import TrainingConfig
+from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .attention import Attention, Sequence
 from .checkpoint import DeepseekV41Config
@@ -95,7 +95,7 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
                 LoRAConfig(4, train_attn=False, train_mlp=False),
             )
         )
-        model.checkpointing = True
+        model.checkpointing = ActivationCheckpointing.LAYER
         (layer,) = model.decoder_layers()
 
         # Exercise the real projection and halo exchange without CUDA-only layers.

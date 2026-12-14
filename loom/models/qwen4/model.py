@@ -127,7 +127,7 @@ class Qwen4Moe(Qwen3_5Moe):
             if isinstance(module, HyperConnection):
                 module.recompute_read = (
                     config.activation_checkpointing is not None
-                    and not self.backbone.checkpointing
+                    and not config.activation_checkpointing.whole_layer
                 )
 
     @classmethod

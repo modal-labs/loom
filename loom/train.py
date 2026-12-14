@@ -42,12 +42,20 @@ class ActivationCheckpointing(StrEnum):
     """Recompute the whole layer or save gate/up for selective SwiGLU replay."""
 
     LAYER = "layer"
+    LAYER_OFFLOAD = "layer_offload"
     PREACT_BF16 = "preact_bf16"
     PREACT_MXFP8 = "preact_mxfp8"
 
     @property
+    def whole_layer(self) -> bool:
+        return self in (
+            ActivationCheckpointing.LAYER,
+            ActivationCheckpointing.LAYER_OFFLOAD,
+        )
+
+    @property
     def preactivation(self) -> DType | None:
-        if self is ActivationCheckpointing.LAYER:
+        if self.whole_layer:
             return None
         return (
             DType.MXFP8 if self is ActivationCheckpointing.PREACT_MXFP8 else DType.BF16
@@ -129,7 +137,10 @@ def prepare_model(
     if configure is not None:
         configure(config)
     elif (
-        config.activation_checkpointing is ActivationCheckpointing.LAYER
+        (
+            config.activation_checkpointing is not None
+            and config.activation_checkpointing.whole_layer
+        )
         or config.fuse_dense
         or config.experts not in ("auto", "eager")
         or config.expert_compute != DType.BF16
