@@ -258,7 +258,9 @@ def test_saved_optimizer_state_resumes_fp32_masters(tmp_path: Path) -> None:
     save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
     saved = safetensors.load_file(tmp_path / "loom_optimizer.safetensors")
     assert sum(key.endswith(".master") for key in saved) == len(params)
-    assert sum(int(v) for k, v in saved.items() if k.endswith(".step")) == len(stepped)
+    assert sum(int(v[0]) for k, v in saved.items() if k.endswith(".step")) == len(
+        stepped
+    )
 
     _random_step(optimizer, params, 1)
     expected = [p.detach().clone() for p in params]

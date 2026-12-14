@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
+from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
 from .parallelism import (
@@ -649,6 +650,12 @@ def train_step(
     """
     if len(microbatches) == 0:
         raise ValueError("a step requires at least one microbatch")
+    if isinstance(model, DistributedDataParallel):
+        # Its token counts would stay local while the wrapper averages gradients.
+        raise TypeError(
+            "Loom reduces replica gradients itself. Pass the unwrapped model "
+            "returned by training_optimizer"
+        )
     device = microbatches[0].input_ids.device
     if any(batch.input_ids.device != device for batch in microbatches):
         raise ValueError("all microbatches must be on the same device")

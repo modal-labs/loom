@@ -171,6 +171,26 @@ def _resume_distributed(rank: int, root: Path) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
     run_cpu_workers(_resume_distributed, tmp_path)
+    # A single process continues the same snapshot and writes the same file.
+    model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+    model.base_model_name_or_path = "fixtures/base"
+    file = "loom_optimizer.safetensors"
+    with Trainer(model) as training:
+        training.load_adapter(tmp_path / "resumable", optimizer_state=True)
+        steps = {int(entry["step"]) for entry in training.optimizer.state.values()}
+        assert steps == {2}
+        training.save_adapter(tmp_path / "serial", optimizer_state=True)
+        saved = load_file(tmp_path / "resumable" / file)
+        again = load_file(tmp_path / "serial" / file)
+        assert saved.keys() == again.keys()
+        assert all(torch.equal(saved[key], again[key]) for key in saved)
+
+        # Expert rows that one rank would own must agree on their step.
+        key = next(k for k, v in saved.items() if k.endswith(".step") and len(v) > 1)
+        saved[key][0] += 1
+        save_file(saved, tmp_path / "serial" / file)
+        with pytest.raises(ValueError, match="one whole step count"):
+            training.load_adapter(tmp_path / "serial", optimizer_state=True)
 
 
 def _swap_distributed(rank: int, root: Path) -> None:
