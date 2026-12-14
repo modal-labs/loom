@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import math
-from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-if TYPE_CHECKING:
-    from ..vision import VisionCheckpoint
+from ..vision import ImageTower, VisionCheckpoint
+
+
+def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
+    return ImageTower.from_features(
+        checkpoint.config["media_placeholder_token_id"], MoonViT(checkpoint, device)
+    )
 
 
 def _preprocess(rgb: Tensor, config: dict) -> Tensor:

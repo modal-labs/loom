@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
+
+import torch
 
 from loom.layers.moe_config import MoEActivation
 
 from ..base import ModelPreset
+from ..vision import ImageTower, VisionCheckpoint
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +60,21 @@ class Glm5Config:
 class Glm5Preset(ModelPreset):
     has_experts = True
     flash: bool = False
+
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower | None:
+        if not self.flash:
+            return None
+        from .vision import encode_image
+
+        config = json.loads(checkpoint.path("processor_config.json").read_text())[
+            "image_processor"
+        ]
+        project = partial(
+            encode_image, checkpoint.visual(device), config, device=device
+        )
+        return ImageTower.from_features(checkpoint.config["image_token_id"], project)
 
     def config(self) -> Glm5Config:
         if not self.flash:

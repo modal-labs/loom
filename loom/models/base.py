@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from loom.flops import FlopBatch, FlopCount
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
@@ -81,6 +82,12 @@ class ModelPreset:
     @property
     def tokenizer_source(self) -> tuple[str, str]:
         return self.checkpoint, self.revision
+
+    def load_vision(
+        self, checkpoint: VisionCheckpoint, device: torch.device
+    ) -> ImageTower | None:
+        """Load the frozen image tower, or return None for text-only presets."""
+        return None
 
 
 class Model(nn.Module, ABC):
