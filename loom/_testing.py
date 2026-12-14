@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.models.gpt_oss import GptOss
-    from loom.parallelism import ExpertParallel
 
 
 def small_gpt_oss_config() -> GptOssConfig:
@@ -76,7 +75,6 @@ def build_miles_test_model(
     device: torch.device,
     *,
     reference: bool = False,
-    expert_parallel: ExpertParallel | None = None,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
     from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
@@ -94,8 +92,6 @@ def build_miles_test_model(
     )
     if args.backend.context_parallel_size == 1:
         model.backbone.set_attn_implementation("eager")
-    if expert_parallel is not None:
-        model.configure_expert_parallel(expert_parallel, backend="torch")
     return model
 
 
