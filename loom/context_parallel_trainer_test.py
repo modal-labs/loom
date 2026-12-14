@@ -9,9 +9,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
-from torch.nn.parallel import DistributedDataParallel
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -53,7 +52,7 @@ def _logical_batches(dp_rank: int, step: int) -> list[Microbatch]:
         ids, mask, PackedDocuments.from_lengths(lengths, "cpu"), torch.tensor([0, 1])
     )
     # Only slot 1 runs on the last accumulation microbatch. Preserve the slot 0
-    # gradients produced under DDP.no_sync() on one or more other ranks.
+    # gradients accumulated on one or more other ranks.
     return [packed, Microbatch(torch.flip(ids, (1,)), adapter_slots=torch.tensor([1]))]
 
 
@@ -104,21 +103,6 @@ def test_step_utilization_sums_per_document_adapter_flops() -> None:
         assert reported[f"model_flops_{scope}"] == expected
 
 
-def test_step_utilization_preserves_attention_across_adapter_boundaries() -> None:
-    batch = Microbatch(
-        torch.arange(6)[None], adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1]])
-    )
-    same = build_test_gpt_oss(lora_adapters=[_ADAPTERS[0]] * 2)
-    expected = same.flop_count(FlopBatch(lengths=(6,), lora=_ADAPTERS[0]))
-    stats = step_utilization(same, [batch], Parallelism(), 10.0, 8.0)
-    assert stats["model_flops_unpadded"] == expected.total
-
-    mixed = build_test_gpt_oss(lora_adapters=_ADAPTERS)
-    stats = step_utilization(mixed, [batch], Parallelism(), 10.0, 8.0)
-    assert stats["unpadded_tokens"] == 6
-    assert stats["mfu_unpadded_percent"] is stats["mfu_padded_percent"] is None
-
-
 @reference_attention()
 def _compare_updates(rank: int, directory: Path) -> None:
     torch.set_num_threads(1)
@@ -159,7 +143,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
             if ".extra_adapters.1." in n
         }
         assert dormant
-        runner = DistributedDataParallel(deepcopy(serial), find_unused_parameters=True)
+        runner = as_replicas(deepcopy(serial))
         state = training_state(runner)
         reference = training_state(serial)
 
@@ -194,7 +178,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
             assert actual.grad_norm == pytest.approx(
                 expected.grad_norm, rel=3e-5, abs=2e-7
             )
-            for name, param in runner.module.named_parameters():
+            for name, param in runner.named_parameters():
                 ref = serial.get_parameter(name)
                 torch.testing.assert_close(param, ref, atol=3e-6, rtol=3e-5)
                 torch.testing.assert_close(param.grad, ref.grad, atol=3e-7, rtol=3e-5)
@@ -211,9 +195,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
             if step == 0:
                 dcp.save({"train": state}, checkpoint_id=checkpoint)
             elif step == 1:
-                fresh = DistributedDataParallel(
-                    new_model(), find_unused_parameters=True
-                )
+                fresh = as_replicas(new_model())
                 restored = training_state(fresh)
                 dcp.load({"train": restored}, checkpoint_id=checkpoint)
                 assert restored.step == 1
@@ -353,7 +335,7 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
     batch = Microbatch(
         tokens,
         packed=PackedDocuments.from_lengths((8, 16), device),
-        adapter_slots=tokens.ge(8).long(),
+        adapter_slots=torch.tensor([0, 1], device=device),
     )
     local = prepare_microbatch(batch, group)
     ids = local["input_ids"]
@@ -419,9 +401,7 @@ def _cuda_update_parity(rank: int, init: str) -> None:
         group = Parallelism(num_gpus=2, cp=2).create_context_group()
         assert group is not None
         _check_recurrent_exchange(group, device)
-        runner = DistributedDataParallel(
-            model, device_ids=[rank], find_unused_parameters=True
-        )
+        runner = as_replicas(model)
         before = {
             n: p.detach().clone()
             for n, p in serial.named_parameters()

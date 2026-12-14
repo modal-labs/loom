@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
@@ -18,9 +16,8 @@ from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
 from loom.layers.moe import gated_moe_flops
 from loom.numerics import DType
-from loom.train import ActivationCheckpointing
 
-from ..base import _count_expert_rows
+from ..base import _count_expert_rows, run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
 from .checkpoint import Glm5Config
 
@@ -165,7 +162,6 @@ class Glm5(RoutedModel):
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
-        self.checkpointing = False
         # Preserve the text namespace of Flash's multimodal checkpoint.
         decoder = Decoder(c, expert_range)
         if c.linear_attn_config:
@@ -193,7 +189,7 @@ class Glm5(RoutedModel):
             raise ValueError(f"Unknown GLM expert backend {config.experts!r}")
         self._expert_backend = config.experts
         policy = config.activation_checkpointing
-        self.checkpointing = policy is ActivationCheckpointing.LAYER
+        self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
         for module in self.modules():
             if isinstance(module, GatedMLP):
@@ -247,18 +243,7 @@ class Glm5(RoutedModel):
         indices = None
         for layer in self.decoder_layers():
             routing = LayerRouting(indices if layer.share_indices else None)
-            if self.checkpointing and self.training and torch.is_grad_enabled():
-                x = checkpoint(
-                    layer,
-                    x,
-                    packed,
-                    layout,
-                    routing,
-                    use_reentrant=False,
-                    context_fn=checkpoint_adapter_context,
-                )
-            else:
-                x = layer(x, packed, layout, routing)
+            x = run_layer(self.checkpointing, layer, x, packed, layout, routing)
             indices = routing.attention
         return self.backbone.norm(x.mean(dim=2) if streams > 1 else x)
 

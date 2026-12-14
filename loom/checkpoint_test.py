@@ -8,6 +8,7 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.checkpoint import load_adapter, save_adapter
 from loom.layers.lora_config import LoRAConfig
+from loom.optimizer.adam import MasterAdamW
 
 safetensors = pytest.importorskip("safetensors.torch")
 
@@ -233,6 +234,64 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
     )
     with pytest.raises(ValueError, match="scope"):
         load_adapter(attention, tmp_path, **BASE)
+
+
+def _random_step(
+    optimizer: MasterAdamW, params: list[torch.nn.Parameter], seed: int
+) -> None:
+    generator = torch.Generator().manual_seed(seed)
+    for p in params:
+        p.grad = torch.randn(p.shape, generator=generator).to(p.dtype)
+    optimizer.step()
+    optimizer.zero_grad()
+
+
+def test_saved_optimizer_state_resumes_fp32_masters(tmp_path: Path) -> None:
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(2, train_unembed=False)])
+    params = [p for p in model.parameters() if p.requires_grad]
+    for p in params:
+        # Loom's own adapters are FP32. A custom model may train BF16 leaves.
+        p.data = p.data.bfloat16()
+    idle, *stepped = params
+    optimizer = MasterAdamW(params, lr=0.01)
+    _random_step(optimizer, stepped, 0)
+    save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
+    saved = safetensors.load_file(tmp_path / "loom_optimizer.safetensors")
+    assert sum(key.endswith(".master") for key in saved) == len(params)
+    assert sum(int(v) for k, v in saved.items() if k.endswith(".step")) == len(stepped)
+
+    _random_step(optimizer, params, 1)
+    expected = [p.detach().clone() for p in params]
+    masters = [optimizer.state[p]["master"].clone() for p in params]
+    load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
+    # A leaf that had not stepped is as fresh as it was when saved.
+    assert idle not in optimizer.state
+    assert {int(optimizer.state[p]["step"]) for p in stepped} == {1}
+    _random_step(optimizer, params, 1)
+    for p, weight, master in zip(params, expected, masters, strict=True):
+        assert torch.equal(p, weight)
+        assert torch.equal(optimizer.state[p]["master"], master)
+
+    # Weights alone restart AdamW from the rounded leaves.
+    load_adapter(model, tmp_path, optimizer=optimizer, **BASE)
+    assert not any(p in optimizer.state for p in params)
+    _random_step(optimizer, params, 1)
+    assert not all(
+        torch.equal(optimizer.state[p]["master"], master)
+        for p, master in zip(params, masters, strict=True)
+    )
+
+    save_adapter(model, tmp_path, **BASE)
+    assert not (tmp_path / "loom_optimizer.safetensors").exists()
+    before = [p.detach().clone() for p in params]
+    with pytest.raises(ValueError, match="without optimizer state"):
+        load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
+    with pytest.raises(ValueError, match="requires the optimizer"):
+        load_adapter(model, tmp_path, optimizer_state=True, **BASE)
+    with pytest.raises(TypeError, match="AdamW"):
+        save_adapter(model, tmp_path, optimizer=torch.optim.SGD(params), **BASE)
+    assert all(torch.equal(p, b) for p, b in zip(params, before, strict=True))
+    assert all(int(optimizer.state[p]["step"]) == 1 for p in params)
 
 
 def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(

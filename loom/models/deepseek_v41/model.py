@@ -7,15 +7,13 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
-from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
-from ..base import _count_expert_rows
-from ..mxfp4 import MXFP4Model
+from ..base import _count_expert_rows, run_layer
+from ..fp4 import FP4Model
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -94,7 +92,7 @@ class Layer(nn.Module):
         return hc_post(update, residual, post, mix), pre, memory
 
 
-class DeepseekV41(MXFP4Model):
+class DeepseekV41(FP4Model):
     lora_attention_targets = ("attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b")
     lora_mlp_targets = ("shared_experts.w1", "shared_experts.w2", "shared_experts.w3")
     lm_head: Linear | LoRALinear
@@ -114,7 +112,6 @@ class DeepseekV41(MXFP4Model):
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
         self._top_k = c.num_experts_per_tok
-        self.checkpointing = False
         self.host_parameter_names = tuple(
             f"layers.{i}.engram.embed.{part}"
             for i, layer in enumerate(self.layers)
@@ -178,19 +175,9 @@ class DeepseekV41(MXFP4Model):
         pre[..., 0] = 1
         memory = None
         for layer in self.decoder_layers():
-            if self.checkpointing and self.training and torch.is_grad_enabled():
-                x, pre, memory = checkpoint(
-                    layer,
-                    x,
-                    pre,
-                    seq,
-                    memory,
-                    LayerRouting(),
-                    use_reentrant=False,
-                    context_fn=checkpoint_adapter_context,
-                )
-            else:
-                x, pre, memory = layer(x, pre, seq, memory)
+            x, pre, memory = run_layer(
+                self.checkpointing, layer, x, pre, seq, memory, LayerRouting()
+            )
         return self.norm(hc_pre(x, pre))
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:

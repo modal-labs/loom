@@ -61,8 +61,7 @@ class _Document:
     source: Microbatch
     start: int
     stop: int
-    first_slot: int
-    last_slot: int
+    slot: int
     real_length: int
 
     @property
@@ -76,7 +75,6 @@ class _Document:
 def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
     ids = [d.rows(d.source.input_ids) for d in docs]
     masks = [d.source.loss_mask for d in docs]
-    slots = [d.source.adapter_slots for d in docs]
     join = torch.cat if packed else torch.stack
     shape = (1, -1) if packed else (len(docs), -1)
     input_ids = join(ids).view(shape)
@@ -91,16 +89,8 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         else None
     )
     adapter_slots = None
-    if any(s is not None for s in slots):
-        if all(d.first_slot == d.last_slot for d in docs):
-            adapter_slots = input_ids.new_tensor([d.first_slot for d in docs])
-        else:
-            adapter_slots = join(
-                [
-                    d.rows(s) if s is not None else torch.zeros_like(t)
-                    for d, s, t in zip(docs, slots, ids, strict=True)
-                ]
-            ).view(shape)
+    if any(d.source.adapter_slots is not None for d in docs):
+        adapter_slots = input_ids.new_tensor([d.slot for d in docs])
     layout = None
     if packed:
         widths = tuple(d.width for d in docs)
@@ -142,7 +132,7 @@ def order_adapter_microbatches(
 
     Return the original flat document indices for every new microbatch. Keep
     rectangular input for models that received ordinary independent rows.
-    DDP replicas may own different documents; they agree on a backward-call
+    Replicas may own different documents; they agree on a backward-call
     count before starting the model, and never exchange data to perform the sort.
     """
     if not batches or cp_alignment < 1:
@@ -155,32 +145,22 @@ def order_adapter_microbatches(
             if batch.packed
             else (batch.input_ids.size(1),) * batch.input_ids.size(0)
         )
-        bounds = batch._slot_bounds or ((0, 0),) * len(widths)
+        slots = batch._slots or (0,) * len(widths)
         start = 0
         original.append(tuple(range(len(documents), len(documents) + len(widths))))
         real = batch.packed.real_lengths if batch.packed is not None else widths
-        for width, n, (lo, hi) in zip(widths, real, bounds, strict=True):
-            documents.append(_Document(batch, start, start + width, lo, hi, n))
+        for width, n, slot in zip(widths, real, slots, strict=True):
+            documents.append(_Document(batch, start, start + width, slot, n))
             start += width
 
     packed = any(b.packed is not None for b in batches)
-    ordered = all(a.last_slot <= b.first_slot for a, b in zip(documents, documents[1:]))
+    ordered = all(a.slot <= b.slot for a, b in zip(documents, documents[1:]))
     packs = original
-    decreasing = any(b._decreasing_slots for b in batches)
-    overlap = False
     if not ordered:
-        order = sorted(
-            range(len(documents)),
-            key=lambda i: (documents[i].first_slot, documents[i].last_slot),
-        )
-        overlap = any(
-            documents[a].last_slot > documents[b].first_slot
-            for a, b in zip(order, order[1:])
-        )
+        order = sorted(range(len(documents)), key=lambda i: documents[i].slot)
         physical = aligned_document_lengths([d.width for d in documents], cp_alignment)
         cap = max(sum(physical[i] for i in pack) for pack in original)
         if packed:
-            # order already accounts for valid ascending intra-document changes.
             packs = _pack_order(order, physical, cap, len(batches))
         else:
             packs = []
@@ -198,18 +178,9 @@ def order_adapter_microbatches(
 
     count = len(packs)
     if group is not None:
-        # One replica's invalid document layout must stop all participants
-        # before another can enter a model forward and wait in a collective.
-        status = torch.tensor(
-            (count, decreasing, overlap), device=batches[0].input_ids.device
-        )
-        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
-        count, decreasing, overlap = status.tolist()
-    if decreasing or overlap:
-        reason = "overlapping adapter ranges" if overlap else "decreasing adapter slots"
-        raise ValueError(
-            f"{reason} cannot be globally sorted while preserving causal token order within documents"
-        )
+        calls = torch.tensor(count, device=batches[0].input_ids.device)
+        dist.all_reduce(calls, op=dist.ReduceOp.MAX, group=group)
+        count = int(calls)
     if count > len(packs):
         packs = _split_packs(packs, min(count, len(documents)))
     if packs == original:
@@ -225,7 +196,7 @@ def order_adapter_microbatches(
         last = documents[packs[-1][-1]]
         ids = last.rows(last.source.input_ids)[:2].reshape(1, 2)
         slots = (
-            ids.new_tensor([last.last_slot])
+            ids.new_tensor([last.slot])
             if last.source.adapter_slots is not None
             else None
         )

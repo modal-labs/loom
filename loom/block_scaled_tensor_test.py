@@ -206,5 +206,5 @@ def _worker(rank: int, root: Path) -> None:
         dist.destroy_process_group()
 
 
-def test_ddp_sync_fsdp_gather_and_checkpoint_reshard(tmp_path: Path) -> None:
+def test_replica_sync_fsdp_gather_and_checkpoint_reshard(tmp_path: Path) -> None:
     run_cpu_workers(_worker, tmp_path)

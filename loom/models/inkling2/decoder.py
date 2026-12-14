@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
-from loom.layers.adapter_routing import checkpoint_adapter_context
 
+from ..base import run_layer
 from .attention import Attention, ShortConv
 from .moe import MoE
 
 if TYPE_CHECKING:
     from loom.layers.linear import LoRALinear
     from loom.parallelism import ContextShard
+    from loom.train import ActivationCheckpointing
 
     from .checkpoint import Inkling2Config
 
@@ -172,7 +172,8 @@ class _Layer(nn.Module):
 
     def forward(
         self,
-        blocks: tuple[Tensor, ...],
+        partial: Tensor,
+        completed: tuple[Tensor, ...],
         sequence: _Sequence,
         attn_query: Tensor | None,
         mlp_query: Tensor,
@@ -180,8 +181,11 @@ class _Layer(nn.Module):
         message_queries: Tensor | None,
     ) -> tuple[Tensor, ...]:
         positions, context_parallel = sequence.positions, sequence.context_parallel
-        partial = blocks[-1]
-        inputs = (partial,) if attn_query is None else _read(blocks, attn_query)
+        inputs = (
+            (partial,)
+            if attn_query is None
+            else _read((*completed, partial), attn_query)
+        )
         q, k, v = inputs * 3 if len(inputs) == 1 else inputs
         if message_queries is not None:
             mq, mk, mv, mlp_message = _read(previous, message_queries)
@@ -207,9 +211,10 @@ class _Layer(nn.Module):
         )
 
         # The block boundary falls between the attention read and its write.
-        completed = blocks if self.starts_block else blocks[:-1]
         updated = attention.float()
-        if not self.starts_block:
+        if self.starts_block:
+            completed = (*completed, partial)
+        else:
             updated = updated + partial.float()
         (x,) = _read((*completed, updated), mlp_query)
         if message_queries is not None:
@@ -217,14 +222,14 @@ class _Layer(nn.Module):
         else:
             x = self.mlp_norm(x)
         mlp = self.mlp_sconv(self.mlp(x), positions, context_parallel)
-        return (*completed, (updated + mlp).to(blocks[-1].dtype))
+        return (*completed, (updated + mlp).to(partial.dtype))
 
 
 class Decoder(nn.Module):
     """The checkpoint's model.llm stack up to and including the final norm."""
 
     unembed: nn.Linear | LoRALinear
-    checkpointing: bool = False
+    checkpointing: ActivationCheckpointing | None = None
 
     def __init__(
         self, config: Inkling2Config, *, expert_range: tuple[int, int] | None = None
@@ -259,7 +264,7 @@ class Decoder(nn.Module):
         previous: tuple[Tensor, ...] = (),
     ) -> tuple[Tensor, ...]:
         for offset, i in enumerate(indices):
-            layer = self.layers[i]
+            layer = cast(_Layer, self.layers[i])
             messages = None
             if previous:
                 # Both tables alternate two rows for each physical core layer.
@@ -267,23 +272,18 @@ class Decoder(nn.Module):
                 q_mlp = self.middle_cycle_cross_pass_queries
                 kv = self.middle_cycle_cross_pass_kv_queries
                 messages = torch.stack((q_mlp[j], kv[j], kv[j + 1], q_mlp[j + 1]))
-            args = (
-                blocks,
+            blocks = run_layer(
+                self.checkpointing,
+                layer,
+                blocks[-1],
+                blocks[:-1],
                 sequence,
                 self.attn_res.attn_queries[i - 1] if i else None,
                 self.attn_res.mlp_queries[i],
                 previous,
                 messages,
+                keep_input=layer.starts_block,
             )
-            if self.checkpointing and self.training and torch.is_grad_enabled():
-                blocks = checkpoint(
-                    layer,
-                    *args,
-                    use_reentrant=False,
-                    context_fn=checkpoint_adapter_context,
-                )
-            else:
-                blocks = layer(*args)
         return blocks
 
     def forward(

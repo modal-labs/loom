@@ -86,7 +86,8 @@ def add_checkpoint_arguments(
         choices=list(ActivationCheckpointing),
         default=default,
         help=(
-            "recompute each decoder layer or recompute SwiGLU from saved BF16 "
-            "or MXFP8 gate/up preactivations (default: preact_mxfp8)"
+            "replay layers from GPU inputs (layer) or pinned CPU inputs "
+            "(layer_offload), or replay SwiGLU from BF16 or MXFP8 gate/up "
+            "preactivations (default: preact_mxfp8)"
         ),
     )

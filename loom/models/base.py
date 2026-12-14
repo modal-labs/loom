@@ -6,19 +6,22 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
+    checkpoint_adapter_context,
     use_adapter_routing,
     use_expert_batch,
 )
 from ..layers.head import chunked_target_logprobs, finalize_logits
 from ..numerics import DType
+from ..train import ActivationCheckpointing
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -27,6 +30,38 @@ if TYPE_CHECKING:
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
+
+
+def run_layer(
+    policy: ActivationCheckpointing | None,
+    layer: nn.Module,
+    hidden: Tensor,
+    *args: object,
+    keep_input: bool = False,
+) -> Any:
+    """Replay a decoder layer in backward, optionally offloading its input."""
+    if not (
+        policy and policy.whole_layer and layer.training and torch.is_grad_enabled()
+    ):
+        return layer(hidden, *args)
+
+    # The outer hook sees direct tensor inputs. Non-reentrant checkpointing
+    # handles intermediate saves itself. Shared residual blocks stay resident.
+    offload = (
+        policy is ActivationCheckpointing.LAYER_OFFLOAD
+        and hidden.is_cuda
+        and not keep_input
+    )
+    with (
+        torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else nullcontext()
+    ):
+        return checkpoint(
+            layer,
+            hidden,
+            *args,
+            use_reentrant=False,
+            context_fn=checkpoint_adapter_context,
+        )
 
 
 @dataclass(frozen=True)
@@ -63,7 +98,6 @@ class Model(nn.Module, ABC):
     max_lora_rank: int | None = None
     num_adapters = 0
     pad_token_id = 0
-    ddp_find_unused_parameters = False
     # Bound vocabulary workspace on long context shards.
     cp_head_chunk_size = 4096
     supports_chunked_sft = True

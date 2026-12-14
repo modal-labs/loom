@@ -11,7 +11,7 @@ from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.models.gpt_oss import GptOss
-from loom.train import batch_flop_count, prepare_training
+from loom.train import Trainer, batch_flop_count
 
 
 def visible_pairs(lengths: Sequence[int], window: int | None = None) -> int:
@@ -53,7 +53,7 @@ def test_custom_models_must_report_flops(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     with pytest.raises(TypeError, match="flop_count"):
         build_model(f"{__name__}:build_custom", device="cpu")
-    with pytest.raises(TypeError, match="flop_count"), prepare_training(model, lr=1e-3):
+    with pytest.raises(TypeError, match="flop_count"), Trainer(model, lr=1e-3):
         pass
     setattr(model, "flop_count", lambda batch: FlopCount(batch.tokens))
     assert batch_flop_count(model, [5, 2]) == FlopCount(forward=7)

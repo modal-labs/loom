@@ -21,7 +21,6 @@ from loom.layers.moe import MoEPlan, gated_moe_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.parallelism import owned_expert_range
-from loom.train import ActivationCheckpointing
 
 from ..base import Model, _count_expert_rows
 from .checkpoint import PRESETS, Inkling2Config
@@ -92,7 +91,7 @@ class Inkling2(Model):
         tokens = config.microbatch_tokens
         for layer in self.decoder_layers():
             layer.attn.max_local_tokens = (tokens + cp - 1) // cp if tokens else None
-        self.backbone.checkpointing = policy is ActivationCheckpointing.LAYER
+        self.backbone.checkpointing = policy
         self.save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")

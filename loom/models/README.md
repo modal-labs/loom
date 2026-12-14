@@ -14,6 +14,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` | 1,048,576 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
 | [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
 
@@ -33,13 +34,14 @@ rank-32 LoRA and about a million input tokens per step. Timing includes
 forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
 against dense BF16 peak.
 
-ShareGPT document lengths are roughly uniform in `[512, context]`.
+Document lengths are roughly uniform in `[512, context]`. Kimi and GLM use
+Project Gutenberg excerpts. The other models use ShareGPT.
 The microbatch size bounds the context length, subject to the checkpoint limit.
 
 ### Saved preactivations
 
-These runs used `preact_mxfp8` (default), which saves attention data and
-MoE/MLP intermediates just before the activation function.
+These runs use `--activation-checkpointing preact_mxfp8` (default), which saves
+attention data and MoE/MLP intermediates to avoid recompute.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -54,19 +56,24 @@ MoE/MLP intermediates just before the activation function.
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 211.4 | 16.91% | 25,404 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 196.5 | 27.94% | 7,694 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 220.8 | 21.25% | 2,268 |
 
 ### Whole-layer checkpointing
 
-Use `--activation-checkpointing layer` to trade extra computation for longer
-contexts.
+These runs use `--activation-checkpointing layer`, which only saves residuals of
+each layer for the backward pass. This reduces long-context memory usage.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 17.89% | 5,224 |
-| [Kimi K3](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 167.0 | 20.06% | 615 |
-| [Kimi K3.1 Pro](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 146.1 | 21.28% | 1,180 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.3 | 17.81% | 1,901 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 115.7 | 29.19% | 1,428 |
+| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 167.0 | 20.06% | 615 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 146.1 | 21.28% | 1,180 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.28% | 1,852 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 17.47% | 5,241 |
+
+_† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
 The whole-layer examples below use `modal_bench` on Blackwell. Set
 `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
@@ -181,13 +188,30 @@ Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
 use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
 of pinned memory** for the MXFP8 Engram tables.
 
+## Kimi K2.6 NVFP4 ([#18](https://github.com/modal-labs/loom/pull/18))
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model kimi-k2.6-nvfp4 --weights pretrained --token-file kimi-32k.npz \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768 --activation-checkpointing layer \
+    --lr 1e-4 --warmup 1 --steps 2
+```
+
+At 32K, use `--activation-checkpointing preact_mxfp8` to avoid layer replay.
+For 128K, keep `layer`, supply a 128K token file and set `--microbatch-tokens 131072`.
+
+The [NVIDIA checkpoint](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)
+requires Blackwell and LoRA. The text decoder uses dense MLA with YaRN.
+Loom keeps the routed experts in NVFP4, scales activations dynamically and
+computes input gradients in MXFP8.
+
 ## Kimi K3 and K3.1 Pro ([#11](https://github.com/modal-labs/loom/pull/11))
 
 ```bash
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
     --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
     --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 262144 \
-    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
 ```
 
 K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
@@ -196,14 +220,11 @@ queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
 MXFP8 input gradients. Data preparation runs custom tokenizer code from
 each [pinned revision](kimi_k3/checkpoint.py).
 
-> [!WARNING]
-> Only K3 and K3.1 Pro automatically offload checkpoint inputs. With
-> `--activation-checkpointing layer`, this happens when layer inputs total
-> more than 8 GiB per GPU. Residual block boundaries stay on the GPU.
-> Offload should become a separate `--activation-checkpointing` option.
-
-At 256K with CP16, budget **19 GiB of pinned host memory per GPU** plus
-allocator overhead. K3 completed this run with GPU allocator retries.
+At 256K with CP16, `layer_offload` keeps 8 residual block inputs on the GPU
+and offloads the other 85 (18.6 GiB per GPU in BF16). Budget **32 GiB of
+pinned host memory per GPU** for this batch. PyTorch reserved 31.9 GiB
+across its different microbatch sizes in a checkpoint storage test.
+With `layer`, K3 ran out of memory and K3.1 Pro used 18.2 GiB more GPU memory.
 
 ## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 

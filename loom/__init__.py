@@ -20,14 +20,19 @@ if "expandable_segments" not in _allocator:
 
 if TYPE_CHECKING:
     from .block_scaled_tensor import BlockScaledTensor
+    from .engine import Microbatch
     from .kernels.logprobs import logprobs_extract
     from .kernels.rounding_rng import SeedGenerator
     from .layers.lora_config import LoRAConfig
+    from .train import Trainer, TrainingConfig
 
 __all__ = [
     "BlockScaledTensor",
     "DType",
     "LoRAConfig",
+    "Microbatch",
+    "Trainer",
+    "TrainingConfig",
     "Parallelism",
     "ParameterNumerics",
     "SeedGenerator",
@@ -37,6 +42,14 @@ __all__ = [
 
 def __getattr__(name: str) -> object:
     # Configuration and Modal launchers can import Loom without loading Torch.
+    if name == "Microbatch":
+        from .engine import Microbatch
+
+        return Microbatch
+    if name in {"Trainer", "TrainingConfig"}:
+        from .train import Trainer, TrainingConfig
+
+        return Trainer if name == "Trainer" else TrainingConfig
     if name == "BlockScaledTensor":
         from .block_scaled_tensor import BlockScaledTensor
 

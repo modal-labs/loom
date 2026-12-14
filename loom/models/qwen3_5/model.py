@@ -8,17 +8,14 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.adapter_routing import checkpoint_adapter_context
 from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.numerics import DType
-from loom.train import ActivationCheckpointing
 
-from ..base import Model
+from ..base import Model, run_layer
 from .attention import Attention, RMSNorm, gated_attention_flops, rotary_tables
 from .mlp import MLP, mlp_flops
 
@@ -30,7 +27,7 @@ if TYPE_CHECKING:
     from loom.layers.context import DecoderContext
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard
-    from loom.train import TrainingConfig
+    from loom.train import ActivationCheckpointing, TrainingConfig
 
     type Config = Qwen3_5TextConfig | Qwen3_5MoeTextConfig | Qwen4ExpTextConfig
 
@@ -84,7 +81,7 @@ class Decoder(nn.Module):
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = layers
-        self.checkpointing = False
+        self.checkpointing: ActivationCheckpointing | None = None
 
         rope = config.rope_parameters
         assert rope is not None and rope["partial_rotary_factor"] and rope["rope_theta"]
@@ -113,16 +110,7 @@ class Decoder(nn.Module):
             local = layout.shard.position_ids if layout.shard is not None else positions
             inputs = SequenceInputs(ids, local, packed, layout, rotary)
             for layer in self.layers:
-                if self.checkpointing and self.training and torch.is_grad_enabled():
-                    hidden = checkpoint(
-                        layer,
-                        hidden,
-                        inputs,
-                        use_reentrant=False,
-                        context_fn=checkpoint_adapter_context,
-                    )
-                else:
-                    hidden = layer(hidden, inputs)
+                hidden = run_layer(self.checkpointing, layer, hidden, inputs)
             return layout.restore(self.finish(hidden))
 
 
@@ -188,13 +176,9 @@ class Qwen3_5(Model):
         attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        self.backbone.checkpointing = (
-            config.activation_checkpointing is ActivationCheckpointing.LAYER
-        )
-        replay = (
-            config.activation_checkpointing is not None
-            and not self.backbone.checkpointing
-        )
+        policy = config.activation_checkpointing
+        self.backbone.checkpointing = policy
+        replay = policy is not None and not policy.whole_layer
         for module in self.backbone.modules():
             if isinstance(module, GatedDeltaNet):
                 module.recompute_gate = replay

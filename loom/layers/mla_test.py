@@ -71,7 +71,7 @@ def _worker(rank: int, rendezvous: str) -> None:
 def _expanded(layer: MLA, x: Tensor) -> Tensor:
     # Independent unabsorbed MLA. For a short document every key is selected.
     def rotate(y: Tensor) -> Tensor:
-        if layer.theta is None:
+        if layer.rope is None:
             return y
         pos = torch.arange(x.size(1), device=x.device)
         freq = 8_000_000.0 ** (-torch.arange(32, device=x.device) / 32)

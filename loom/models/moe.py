@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ExpertParallel
+    from loom.train import ActivationCheckpointing
 
 
 class LayerRouting:
@@ -183,7 +184,7 @@ class ExpertBank(BlockScaledModule):
 class RoutedModel(Model):
     """Share one execution plan and NVLink workspace across the sparse layers."""
 
-    checkpointing = False
+    checkpointing: ActivationCheckpointing | None = None
     expert_adapter_format = "loom.expert_lora.v1"
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
@@ -265,7 +266,8 @@ class RoutedModel(Model):
             peer=peer,
         )
         if (
-            self.checkpointing
+            self.checkpointing is not None
+            and self.checkpointing.whole_layer
             and peer is not None
             and peer.compute == DType.MXFP4
             and peer.lora_rank

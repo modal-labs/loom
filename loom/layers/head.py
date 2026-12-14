@@ -147,7 +147,7 @@ class _ChunkedSFTLoss(torch.autograd.Function):
                             grads[i] = grad
                         else:
                             accumulated.add_(grad)
-        # Keep the actual parameter accumulation and DDP hooks in the outer graph.
+        # Keep the actual parameter accumulation in the outer graph.
         ctx.save_for_backward(dx, *grads)
         return total * scale
 

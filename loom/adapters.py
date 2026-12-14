@@ -7,7 +7,6 @@ from math import sqrt
 
 import torch
 from torch import nn
-from torch.nn.parallel import DistributedDataParallel
 
 from .layers.expert_lora import ExpertLoRA
 from .layers.linear import LoRALinear, _LinearFactors
@@ -54,12 +53,34 @@ def _parameters(factors: _LinearFactors | ExpertLoRA) -> Iterator[torch.Tensor]:
         yield factors.lora_B.weight
 
 
+def parameters_by_slot(
+    model: nn.Module, optimizer: torch.optim.Optimizer
+) -> list[list[nn.Parameter]]:
+    """Partition optimizer leaves once, after EP and FSDP have replaced parameters."""
+    params = [p for group in optimizer.param_groups for p in group["params"]]
+    num_adapters = getattr(model, "num_adapters", 0)
+    if num_adapters < 2:
+        return [params]
+    owners = {
+        p: slot
+        for layer in model.modules()
+        if isinstance(layer, (LoRALinear, ExpertLoRA))
+        and layer.num_adapters == num_adapters
+        for slot in range(num_adapters)
+        for p in _parameters(layer.adapter_for_slot(slot))
+    }
+    slots: list[list[nn.Parameter]] = [[] for _ in range(num_adapters)]
+    for p in params:
+        if p not in owners:
+            raise ValueError("Multi-adapter training requires a frozen base")
+        slots[owners[p]].append(p)
+    return slots
+
+
 class AdapterSlot:
     """A view of one preallocated index across all model projections."""
 
     def __init__(self, model: nn.Module, slot: int) -> None:
-        if isinstance(model, DistributedDataParallel):
-            model = model.module
         if not isinstance(model, Model) or model.max_lora_rank is None:
             raise ValueError(
                 "Reserve dynamic adapters with max_lora_rank when building the model"
