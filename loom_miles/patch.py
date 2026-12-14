@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import warnings
 from collections.abc import Callable
 from functools import wraps
@@ -248,7 +249,13 @@ def patch_miles() -> None:
             raise ValueError("Loom requires the Miles Ray launcher")
         _validate_lora(args)
         args.train_backend = "fsdp"
-        args.train_env_vars = {**args.train_env_vars, "LOOM_MILES_BACKEND": "1"}
+        env = {**args.train_env_vars, "LOOM_MILES_BACKEND": "1"}
+        if args.expert_model_parallel_size > 1:
+            # Peer EP uses NCCL symmetric memory, which Miles' cuMem default disables.
+            env.setdefault(
+                "NCCL_CUMEM_ENABLE", os.environ.get("NCCL_CUMEM_ENABLE", "1")
+            )
+        args.train_env_vars = env
 
     @wraps(blockers)
     def skip_blockers(args: argparse.Namespace) -> list[str]:

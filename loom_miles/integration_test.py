@@ -62,6 +62,7 @@ def _sft_step(rank: int, root: Path) -> None:
     )
     layout = parallelism(config.backend)
     assert layout.cp == layout.ep == layout.fsdp == 2
+    assert config.train_env_vars["NCCL_CUMEM_ENABLE"] == "1"
 
     dist.init_process_group(
         "gloo", init_method=(root / "init").as_uri(), rank=rank, world_size=2
