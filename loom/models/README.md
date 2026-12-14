@@ -11,6 +11,8 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` | 1,048,576 |
+| [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
+| [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
 
 CP always uses per-document zigzag. Loom pads each document to a multiple
 of twice the CP degree and gives each rank an early and a late chunk.
@@ -122,3 +124,53 @@ different chat templates.
 
 The GB200 benchmark launches four hosts on one NVLink fabric. The multi-host
 launcher is available in `modal_bench.py` only.
+
+## Kimi K3, K3.1 Pro and GLM-5.3
+
+These presets train LoRA on the frozen text decoder and require Blackwell. EP
+distributes routed experts. K3 uses full gated multi-head latent attention
+(MLA) with FA4. K3.1 Pro and both GLMs use sparse MLA. CP gathers compact
+KV latents and runs attention on zigzag queries. Kimi and GLM-5.3-Flash
+keep the residual stream in document order for Kimi Delta Attention and
+redistribute only the MLA inputs and outputs.
+
+Kimi keeps the routed experts in MXFP4 and uses MXFP8 for their input gradients.
+Use FSDP to shard the dense weights. Both GLM presets decode the checkpoint's
+128×128 FP8 blocks to BF16 at load time. GLM-5.3 shares sparse selections across
+groups of layers.
+
+The default `preact_mxfp8` saves compact feed-forward preactivations. Use
+`layer` for long microbatches. Layer replay reuses expert and attention indices
+and the incoming Kimi Delta Attention state.
+
+Prepare the batch with the same preset you plan to train. Kimi's data preparation
+runs the custom tokenizer code from each [pinned revision](kimi_k3/checkpoint.py).
+Set `LOOM_HF_VOLUME` to a Modal Volume containing the Hugging Face Hub cache.
+
+```bash
+export LOOM_HF_VOLUME=your-hf-cache
+uv run python -m examples.prepare_data --model kimi-k3.1-pro \
+    --context-length 65536 --output kimi.npz
+LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
+    --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
+    --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 65536 \
+    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+```
+
+For K3, use `--model kimi-k3` in both commands. Start with
+`--context-length 32768` for data preparation and `--microbatch-tokens 131072`
+for the benchmark.
+
+For GLM-5.3 on eight B300s, use `--cp 8 --ep 8 --fsdp 4 --microbatch-tokens 131072`
+with `layer`. For GLM-5.3-Flash, use `--cp 8 --ep 8 --microbatch-tokens 65536`
+with the default checkpointing policy.
+
+For a single 262,144-token sequence, use a token file containing a document
+that long and set `--microbatch-tokens 262144 --activation-checkpointing layer`.
+Both GLMs fit on eight B300s with `--cp 8 --ep 8`. Add `--fsdp 8` for GLM-5.3.
+The ShareGPT corpus may run out of sufficiently long conversations.
+
+For K3.1 Pro, keep `--cp 16 --ep 16 --fsdp 16` on 16 GB200s. When the layer inputs
+exceed 8 GiB per GPU in total, `layer` keeps residual block boundaries on the GPU
+and saves the other inputs in pinned host memory. At 256K, budget at least
+19 GiB of host memory per GPU for these inputs, plus allocator overhead.

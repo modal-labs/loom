@@ -32,6 +32,7 @@ class ModelPreset:
     checkpoint: str
     revision: str
     tokenizer_subfolder: ClassVar[str] = ""
+    custom_tokenizer: ClassVar[bool] = False
     packed_attention: ClassVar[AttentionBackend] = AttentionBackend.FA4
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True

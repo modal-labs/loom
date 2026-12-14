@@ -21,6 +21,7 @@
 - When making onboarding a new model, include details in a table for parallelism
   configs with: microbatch size (context length), peak GPU memory, MFU, tokens
   per second per GPU, and revenue $/GPU-hr at market price.
+- Use Perfetto traces to find bottlenecks.
 
 ## Model architecture decisions
 

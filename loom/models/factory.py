@@ -16,8 +16,10 @@ from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism, SupportsContextParallel
 from .base import Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
+from .glm5.checkpoint import PRESETS as _glm5
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
+from .kimi_k3.checkpoint import PRESETS as _kimi
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
@@ -29,6 +31,8 @@ PRESETS: dict[str, ModelPreset] = {
     **_qwen3_5,
     **_qwen4,
     **_deepseek_v41,
+    **_kimi,
+    **_glm5,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -140,6 +144,18 @@ def build_model(
     device = torch.device(device)
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
+    elif name in _kimi:
+        from .kimi_k3.loader import build_kimi
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("Kimi K3 models use a frozen base and require LoRA")
+        model = build_kimi(_kimi[name], device, dtype, weights, parallelism)
+    elif name in _glm5:
+        from .glm5.loader import build_glm5
+
+        if not lora_rank and device.type != "meta":
+            raise ValueError("GLM-5.3 uses a frozen base and requires LoRA")
+        model = build_glm5(_glm5[name], device, dtype, weights, parallelism)
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
 
