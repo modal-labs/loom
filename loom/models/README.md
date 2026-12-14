@@ -53,7 +53,7 @@ MoE/MLP intermediates just before the activation function.
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 164.6 | 25.96% | 24,917 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 211.4 | 16.91% | 25,404 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | — | Pending | — |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 196.5 | 27.94% | 7,694 |
 
 ### Whole-layer checkpointing
 
@@ -196,10 +196,14 @@ queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
 MXFP8 input gradients. Data preparation runs custom tokenizer code from
 each [pinned revision](kimi_k3/checkpoint.py).
 
-With whole-layer checkpointing, both Kimi models offload layer inputs when
-their estimated total exceeds 8 GiB per GPU. Residual block boundaries stay
-on the GPU. At 256K with CP16, budget **19 GiB of pinned host memory per GPU**
-plus allocator overhead. K3 completed this run with GPU allocator retries.
+> [!WARNING]
+> Only K3 and K3.1 Pro automatically offload checkpoint inputs. With
+> `--activation-checkpointing layer`, this happens when layer inputs total
+> more than 8 GiB per GPU. Residual block boundaries stay on the GPU.
+> Offload should become a separate `--activation-checkpointing` option.
+
+At 256K with CP16, budget **19 GiB of pinned host memory per GPU** plus
+allocator overhead. K3 completed this run with GPU allocator retries.
 
 ## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 
