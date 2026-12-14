@@ -76,11 +76,8 @@ def _validate_lora(args: argparse.Namespace) -> None:
 
 
 def _warn_small_microbatch(config: Any) -> None:
-    """Recipes tuned for other trainers often carry a small per-GPU token budget."""
-    if not config.use_dynamic_batch_size:
-        return
     tokens = config.max_tokens_per_gpu
-    if tokens < _MIN_MICROBATCH_TOKENS:
+    if config.use_dynamic_batch_size and tokens < _MIN_MICROBATCH_TOKENS:
         warnings.warn(
             f"--max-tokens-per-gpu {tokens} keeps the GPUs waiting on kernel "
             f"launches. Use {_MIN_MICROBATCH_TOKENS} or more if memory allows.",
