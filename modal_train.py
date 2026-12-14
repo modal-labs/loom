@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import modal
 
-from modal_bench import app, gpu, host_cpus, kernel_volumes, train_on_gpu
+from modal_bench import app, gpu, kernel_volumes, train_on_gpu
 
 
 @app.local_entrypoint(name="train")
@@ -48,9 +48,7 @@ def main(*args: str) -> None:
         else:
             forwarded.append("--no-trace")
         remote = train_on_gpu.with_options(
-            gpu=f"{product}:{count}",
-            cpu=host_cpus(count),
-            volumes={**kernel_volumes, "/loom-run": files},
+            gpu=f"{product}:{count}", volumes={**kernel_volumes, "/loom-run": files}
         )
         artifacts = remote.remote([*forwarded, "--num-gpus", str(count)], files)
         if options.output_dir:
