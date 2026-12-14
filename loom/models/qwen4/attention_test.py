@@ -21,7 +21,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import document_zigzag_spans
-from loom.kernels.attention.qsa_select import prepare_index
+from loom.kernels.attention.qsa.qsa_select import prepare_index
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
@@ -248,7 +248,7 @@ def _packed(rank: int, init: str) -> None:
             patch.object(RMSNorm, "forward", _norm),
             patch("loom.models.qwen4.attention.prepare_index", _prepare),
             patch("loom.models.qwen4.attention.select_groups", _select),
-            patch("loom.kernels.attention.qsa_fa4.attention", _reference),
+            patch("loom.kernels.attention.qsa.qsa_fa4.attention", _reference),
         ):
             delta = attn(q, rotary_tables(pos, 4, 1e7, q.dtype), None, cp)
         actual = inject(h, delta, gates)

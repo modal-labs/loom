@@ -92,7 +92,7 @@ def test_replay_normalized_lora_inputs() -> None:
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
-def compare_dense(attention: str) -> dict[str, float]:
+def compare_dense() -> dict[str, float]:
     from transformers import AutoModelForCausalLM, GptOssConfig
 
     torch.manual_seed(47)
@@ -111,9 +111,7 @@ def compare_dense(attention: str) -> dict[str, float]:
         use_cache=False,
     )
     with torch.device("cuda"):
-        hf = AutoModelForCausalLM.from_config(
-            config, attn_implementation="eager", dtype=torch.bfloat16
-        )
+        hf = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
     eager = GptOss(hf).train()
     eager.attach_adapters((LoRAConfig(8, train_mlp=False, train_unembed=False),))
     with torch.no_grad():
@@ -121,12 +119,8 @@ def compare_dense(attention: str) -> dict[str, float]:
             if ".lora_B.weight" in name:
                 p.normal_(std=0.01)
     fused = deepcopy(eager)
-    configure_gpt_oss_training(
-        eager, attention=attention, activation_checkpointing=None
-    )
-    configure_gpt_oss_training(
-        fused, attention=attention, activation_checkpointing=None, fuse_dense=True
-    )
+    configure_gpt_oss_training(eager, activation_checkpointing=None)
+    configure_gpt_oss_training(fused, activation_checkpointing=None, fuse_dense=True)
     assert eager.state_dict().keys() == fused.state_dict().keys()
     ids = torch.randint(512, (1, 513), device="cuda")
 
@@ -166,9 +160,7 @@ def compare_dense(attention: str) -> dict[str, float]:
         ((a - b).norm() / b.norm()).item()
         for a, b in zip(grads, ref_grads, strict=True)
     ]
-    configure_gpt_oss_training(
-        fused, attention=attention, activation_checkpointing=None, fuse_dense=False
-    )
+    configure_gpt_oss_training(fused, activation_checkpointing=None, fuse_dense=False)
     assert all(not hasattr(m, "_loom_original_forward") for m in fused.modules())
     with torch.no_grad():
         restored = fused(ids, head_chunk_size=128)
@@ -184,7 +176,7 @@ def compare_dense(attention: str) -> dict[str, float]:
 @pytest.mark.gpu(sm_min=90)
 def test_fused_gpt_oss_dense_parity() -> None:
     pytest.importorskip("transformers")
-    result = compare_dense("eager")
+    result = compare_dense()
     assert result["logprob_relative_l2"] < 0.001
     assert result["max_lora_grad_relative_l2"] < 0.05
     assert result["restored_max_logprob_abs"] == 0

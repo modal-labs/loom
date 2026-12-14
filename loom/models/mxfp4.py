@@ -10,7 +10,6 @@ import torch.distributed as dist
 from torch import nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.kernels.attention import AttentionBackend
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing
@@ -115,21 +114,10 @@ class MXFP4ExpertBank(ExpertBank):
 class MXFP4Model(RoutedModel):
     """MLA decoders with frozen MXFP4 experts and MXFP8 input gradients."""
 
-    attention_backend = AttentionBackend.SPARSE_MLA
     cp_attention_strategy = "all-gather"
-    cp_attention_backend: AttentionBackend | None = None
     _compute = DType.MXFP4
 
-    def configure_context_parallel(
-        self, *, backend: AttentionBackend = AttentionBackend.AUTO
-    ) -> None:
-        if backend not in (AttentionBackend.AUTO, self.attention_backend):
-            raise ValueError(f"This decoder uses {self.attention_backend} attention")
-        self.cp_attention_backend = self.attention_backend
-
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.attention not in (self.attention_backend, AttentionBackend.AUTO):
-            raise ValueError(f"This decoder uses {self.attention_backend} attention")
         if config.experts not in ("auto", "cute") or config.expert_compute not in (
             DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
             DType.MXFP4,

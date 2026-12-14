@@ -25,12 +25,13 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     slots: tuple[int, int] | None,
 ) -> None:
     torch.manual_seed(17)
-    model = build_test_gpt_oss(lora_rank=2, num_adapters=3 if slots else 1)
+    model = build_test_gpt_oss(eager=False, lora_rank=2, num_adapters=3 if slots else 1)
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
                 p.normal_(std=0.05)
     reference = deepcopy(model)
+    reference.backbone.set_attn_implementation("eager")
     docs = [torch.tensor([3, 4, 5, 6]), torch.tensor([7, 8])]
     batch: dict = {
         "total_lengths": [4, 2],
@@ -41,7 +42,6 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     if slots is not None:
         batch["adapter_slots"] = slots
     if layout == "thd":
-        model.configure_context_parallel()
         batch.update(
             tokens=torch.tensor([[3, 4, 5, 6, 7, 8, 0, 0]]),
             position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 0, 0]]),

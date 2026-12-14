@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from torch import Tensor, nn
 
-from ..kernels.attention import AttentionBackend
 from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
@@ -38,7 +37,6 @@ class ModelPreset:
     revision: str
     tokenizer_subfolder: ClassVar[str] = ""
     custom_tokenizer: ClassVar[bool] = False
-    packed_attention: ClassVar[AttentionBackend] = AttentionBackend.FA4
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
     supports_fused_dense: ClassVar[bool] = False

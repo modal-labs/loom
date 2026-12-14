@@ -9,7 +9,6 @@ from safetensors.torch import save_file
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch
-from loom.kernels.attention import AttentionBackend
 from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
@@ -22,20 +21,18 @@ from .model import KimiK3
 
 
 @pytest.mark.parametrize(
-    ("preset", "backend", "eps", "parameters"),
+    ("preset", "index_topk", "eps", "parameters"),
     [
-        ("kimi-k3", AttentionBackend.FA4, 1e-6, 2_779_484_478_208),
-        ("kimi-k3.1-pro", AttentionBackend.SPARSE_MLA, 1e-5, 2_779_663_004_416),
+        ("kimi-k3", 0, 1e-6, 2_779_484_478_208),
+        ("kimi-k3.1-pro", 2048, 1e-5, 2_779_663_004_416),
     ],
 )
 def test_kimi_text_and_latent_expert_layout(
-    preset: str, backend: AttentionBackend, eps: float, parameters: int
+    preset: str, index_topk: int, eps: float, parameters: int
 ) -> None:
     adapter = LoRAConfig(rank=32)
     model = build_model(preset, device="meta", lora_adapters=[adapter])
     assert isinstance(model, KimiK3)
-    model.configure_context_parallel()
-    assert model.cp_attention_backend == backend
     layers = model.decoder_layers()
     assert len(layers) == 93
     assert [
@@ -46,7 +43,8 @@ def test_kimi_text_and_latent_expert_layout(
     )
     assert isinstance(layers[0].self_attn, KDA)
     assert isinstance(layers[3].self_attn, MLA)
-    assert (layers[3].self_attn.indexer is None) == (backend == AttentionBackend.FA4)
+    indexer = layers[3].self_attn.indexer
+    assert (indexer.topk if indexer is not None else 0) == index_topk
     assert layers[3].self_attn.q_a_layernorm.eps == eps
     assert layers[3].self_attn.kv_a_layernorm.eps == eps
     assert layers[0].self_attn.A_log.shape == (128,)

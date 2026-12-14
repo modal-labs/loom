@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.models.gpt_oss import GptOss
-    from loom.parallelism import ExpertParallel
 
 
 def small_gpt_oss_config() -> GptOssConfig:
@@ -40,6 +39,7 @@ def small_gpt_oss_config() -> GptOssConfig:
 
 @contextmanager
 def use_small_gpt_oss() -> Generator[None]:
+    from loom.kernels.attention._testing import reference_attention
     from loom.models.gpt_oss import GptOss
     from loom.models.transformers import random_hf_model
 
@@ -49,11 +49,12 @@ def use_small_gpt_oss() -> Generator[None]:
         assert name == "gpt-oss-20b" and weights == "random"
         return GptOss(random_hf_model(small_gpt_oss_config(), device, dtype))
 
-    with patch("loom.models.gpt_oss.build_gpt_oss", build):
+    with patch("loom.models.gpt_oss.build_gpt_oss", build), reference_attention():
         yield
 
 
-def build_test_gpt_oss(**kwargs: Any) -> GptOss:
+def build_test_gpt_oss(*, eager: bool = True, **kwargs: Any) -> GptOss:
+    """Use HF eager attention unless the test exercises Loom attention."""
     import torch
 
     from loom.models import build_model
@@ -64,6 +65,8 @@ def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     with use_small_gpt_oss():
         model = build_model("gpt-oss-20b", **kwargs)
     assert isinstance(model, GptOss)
+    if eager:
+        model.backbone.set_attn_implementation("eager")
     return model
 
 
@@ -72,7 +75,6 @@ def build_miles_test_model(
     device: torch.device,
     *,
     reference: bool = False,
-    expert_parallel: ExpertParallel | None = None,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
     from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
@@ -84,15 +86,12 @@ def build_miles_test_model(
     assert isinstance(model, GptOss)
     configure_gpt_oss_training(
         model,
-        attention="eager",
         activation_checkpointing=ActivationCheckpointing.LAYER
         if not reference and args.backend.gradient_checkpointing
         else None,
     )
-    if args.backend.context_parallel_size > 1:
-        model.configure_context_parallel()
-    if expert_parallel is not None:
-        model.configure_expert_parallel(expert_parallel, backend="torch")
+    if args.backend.context_parallel_size == 1:
+        model.backbone.set_attn_implementation("eager")
     return model
 
 

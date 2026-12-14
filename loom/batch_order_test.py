@@ -111,9 +111,9 @@ def _worker(rank: int, rendezvous: str) -> None:
     try:
         torch.manual_seed(483)
         baseline = build_test_gpt_oss(
-            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3
+            eager=False,
+            lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 3,
         )
-        baseline.configure_context_parallel()
         with torch.no_grad():
             for p in baseline.parameters():
                 if p.requires_grad:
@@ -203,9 +203,9 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
     from loom.tracing import capture_trace
 
     model = build_test_gpt_oss(
-        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 2
+        eager=False,
+        lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 2,
     )
-    model.configure_context_parallel()
     batches = [
         Microbatch(
             torch.arange(1, 11).unsqueeze(0),

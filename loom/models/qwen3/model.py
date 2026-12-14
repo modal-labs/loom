@@ -9,7 +9,6 @@ import torch
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.kernels.attention import AttentionBackend
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
@@ -63,29 +62,6 @@ class Qwen3(TransformersDecoder):
             or config.expert_compute != DType.BF16
         ):
             raise ValueError("Dense Qwen3 requires EP1 and no expert kernels")
-        cp = config.parallelism.cp > 1 or self.cp_attention_backend is not None
-        attention = config.attention
-        if attention == AttentionBackend.AUTO:
-            weight = self.backbone.embed_tokens.weight
-            accelerated = weight.is_cuda and weight.dtype in (
-                torch.bfloat16,
-                torch.float16,
-            )
-            attention = (
-                AttentionBackend.FA4 if cp or accelerated else AttentionBackend.EAGER
-            )
-        if cp:
-            if attention != AttentionBackend.FA4:
-                raise ValueError("Qwen3 context parallelism requires FA4")
-            self.configure_context_parallel()
-        elif attention == AttentionBackend.FA4:
-            from loom.kernels.attention.fa4 import register_fa4
-
-            self.backbone.set_attn_implementation(register_fa4())
-        elif attention == AttentionBackend.EAGER:
-            self.backbone.set_attn_implementation("eager")
-        else:
-            raise ValueError("Qwen3 attention must be eager or fa4")
         policy = config.activation_checkpointing
         configure_dense(
             self.backbone,
@@ -164,7 +140,6 @@ def load_pretrained(
             use_safetensors=True,
             dtype=dtype,
             device_map={"": str(device)},
-            attn_implementation="eager",
             use_kernels=False,
             output_loading_info=True,
         )
