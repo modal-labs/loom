@@ -112,6 +112,16 @@ python -m loom_miles.train \
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
+With `--use-dynamic-batch-size`, use the largest `--max-tokens-per-gpu` that fits. Small microbatches leave the GPUs waiting on kernel launches, and Loom warns below 16,384. GPT-OSS-20B on two B300s (CP2 EP2, MXFP4 experts, 8,192-token documents):
+
+| Tokens per GPU per microbatch | Peak GiB/GPU | MFU | Tokens/s/GPU |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 23.2 | 8.90% | 11,606 |
+| 8,192 | 29.9 | 17.60% | 22,940 |
+| 16,384 | 43.1 | 29.74% | 38,761 |
+| 32,768 | 69.6 | 35.29% | 46,002 |
+| 65,536 | 122.6 | 37.85% | 49,327 |
+
 ## Run ShareGPT SFT
 
 The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
