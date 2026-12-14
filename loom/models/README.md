@@ -3,6 +3,7 @@
 Pass a preset to `--model` or [`build_model`](factory.py). The SFT example
 defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
+LoRA adapts attention, the MLP and the output head by default.
 
 | Architecture | Presets | Context |
 | --- | --- | ---: |
@@ -37,53 +38,67 @@ The microbatch size bounds the context length, subject to the checkpoint limit.
 
 ### Saved preactivations
 
-These runs used `preact_mxfp8` except GPT-OSS-120B, which saved BF16
-preactivations. Both Qwen3-8B runs left the output head frozen.
+These runs used `preact_mxfp8` (default), which saves attention data and
+MoE/MLP intermediates just before the activation function.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 105.9 | 39.45% | 41,653 |
-| [GPT-OSS-120B][inkling] | 2× B300 | CP2 EP2 | 64K / 8K | 138.7 | 34.89% | 33,306 |
-| [Qwen3-4B][qwen3] | 1× B300 | — | 64K / 8K | 170.9 | 43.25% | 45,635 |
-| [Qwen3-4B FP8][qwen3] | 1× B300 | — | 64K / 8K | 167.5 | 42.23% | 44,554 |
-| [Qwen3-8B][qwen3] | 2× B300 | CP2 FSDP2 | 128K / 8K | 207.0 | 45.34% | 28,668 |
-| [Qwen3-8B FP8][qwen3] | 2× B300 | CP2 FSDP2 | 128K / 8K | 203.4 | 44.61% | 28,206 |
-| [Qwen3.5-4B][hybrid] | 2× B300 | CP2 FSDP2 | 64K / 64K | 101.1 | 30.63% | 26,385 |
-| [Qwen3.5-35B-A3B][hybrid] | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 157.5 | 20.87% | 20,028 |
-| [Qwen4-35B-A3B][runtime] | 2× B300 | CP2 EP2 | 64K / 32K | 209.8 | 17.81% | 26,766 |
-| [Inkling 2 Mini][inkling] | 2× B300 | CP2 EP2 | 72K / 8K | 244.5 | 21.24% | 21,752 |
-| [Inkling 2 Small][inkling] | 8× B300 | CP8 EP8 | 96K / 8K | 199.4 | 28.91% | 8,494 |
+| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 105.9 | 39.36% | 41,563 |
+| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 185.9 | 37.09% | 27,059 |
+| [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 | 44.56% | 27,952 |
+| [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 | 45.22% | 28,370 |
+| [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.5 | 44.14% | 19,801 |
+| [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 215.9 | 45.26% | 20,302 |
+| [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 107.8 | 35.93% | 30,950 |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | — | Pending | — |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | — | Pending | — |
+| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 159.3 | 19.32% | 17,726 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | — | Pending | — |
 
 ### Whole-layer checkpointing
 
 Use `--activation-checkpointing layer` to trade extra computation for longer
-contexts. The 256K Kimi and GLM runs included a single 262,144-token document.
-The original DeepSeek Flash checkpoint used variable-length documents
-with a 256K cap. The launch example below uses the newer `-1017` release.
+contexts.
 
 | Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [DeepSeek V4.1 Flash][deepseek] | 8× B300 | CP8 EP8 | 512K / 256K | 209.8 | 16.37% | 4,782 |
-| [Kimi K3][kimi] | 16× GB200 | CP16 EP16 FSDP16 | 128K / 32K | 145.3 | 16.93% | 896 |
-| [Kimi K3.1 Pro][kimi] | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 160.5 | 18.80% | 1,043 |
-| [GLM-5.3][kimi] | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 246.4 | 15.80% | 1,693 |
-| [GLM-5.3-Flash][kimi] | 8× B300 | CP8 EP8 | 256K / 256K | 166.2 | 15.45% | 4,633 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | — | Pending | — |
+| [Kimi K3](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | — | Pending | — |
+| [Kimi K3.1 Pro](kimi_k3/) | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | — | Pending | — |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | — | Pending | — |
+| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | — | Pending | — |
 
-[qwen3]: https://github.com/modal-labs/loom/pull/3
-[inkling]: https://github.com/modal-labs/loom/pull/4
-[hybrid]: https://github.com/modal-labs/loom/pull/5
-[deepseek]: https://github.com/modal-labs/loom/pull/8
-[runtime]: https://github.com/modal-labs/loom/pull/10
-[kimi]: https://github.com/modal-labs/loom/pull/11
+The whole-layer examples below use `modal_bench` on Blackwell. Set
+`LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
+root. Supply a [token file](../token_file.py) for each preset. For a shorter
+ShareGPT sample, run the following with the same model and CP degree.
 
-## Qwen3
+```bash
+uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
+    --context-length 32768 --cp 8 --output deepseek.npz
+```
 
-LoRA adapts attention, the MLP and the output head by default. To match the
-8B runs above, pass `--no-train-unembed` to the SFT example.
+## GPT-OSS (#1)
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model gpt-oss-20b --cp 2 --ep 2 --expert-compute mxfp4 \
+    --context-length 32768 --microbatch-tokens 131072 --steps 2
+```
+
+Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
+tokenizer and alternate sliding-window and full attention. On Blackwell,
+the runs above used MXFP4 experts and MXFP8 input gradients.
+
+## Qwen3 (#3)
 
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
-    --model qwen3-4b-fp8 --context-length 8192 --microbatch-tokens 65536 --steps 2
+    --model qwen3-4b --context-length 32768 --microbatch-tokens 65536 --steps 2
+
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3-8b --cp 2 --fsdp 2 \
+    --context-length 32768 --microbatch-tokens 131072 --steps 2
 ```
 
 FP8 presets require pretrained weights, BF16 activations and LoRA. Loom
@@ -91,20 +106,7 @@ stores E4M3 weights with one scale per 128×128 block. FSDP shards must align
 to 128 rows. Blackwell decodes each projection to BF16. Hopper uses PyTorch
 `scaled_mm` for FP8 forward and BF16 for input gradients.
 
-## Hybrid Qwen
-
-Qwen3.5 through Qwen4 train LoRA on the frozen BF16 text decoder. Loom skips
-vision and multi-token prediction weights. On MoE models, LoRA covers both
-shared and routed experts. The shared expert stays local and routers stay frozen.
-
-Gated DeltaNet carries state across ranks in document order. It uses FlashQLA
-for 128-wide BF16 heads on Blackwell and FLA otherwise. FlashQLA compiles
-TileLang kernels with NVCC on first use. Both preactivation policies rebuild
-the output gate during backward.
-
-Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
-FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
-of pinned memory per host**. GPUs read only the selected rows.
+## Qwen3.5 (#5)
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -114,13 +116,40 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
     --context-length 65536 --microbatch-tokens 65536 --steps 2
+```
 
+The Qwen3.5, 3.6 and 3.8 presets share a hybrid decoder. Gated DeltaNet
+carries state across ranks in document order. It uses FlashQLA for 128-wide
+BF16 heads on Blackwell and FLA otherwise. FlashQLA compiles TileLang kernels
+with NVCC on first use. Both preactivation policies rebuild the output gate
+during backward.
+
+On MoE models, LoRA covers shared and routed experts. The shared expert
+stays local and routers stay frozen.
+
+## Qwen4 (#5)
+
+```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen4-35b-a3b --cp 2 --ep 2 \
     --context-length 32768 --microbatch-tokens 65536 --steps 2
 ```
 
-## Inkling 2
+Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
+FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
+of pinned memory per host**. GPUs read only the selected rows.
+
+## Inkling 2 (#4)
+
+```bash
+LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
+    --model inkling-2-mini --cp 4 --ep 4 \
+    --context-length 32768 --microbatch-tokens 98304 --steps 2
+
+LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
+    --model inkling-2-small --cp 8 --ep 8 \
+    --context-length 32768 --microbatch-tokens 98304 --steps 2
+```
 
 Mini and Small use BF16 activations and frozen NVFP4/MXFP8 experts. LoRA
 adapts six attention projections and the output head. Keep FSDP at or below EP.
@@ -131,76 +160,56 @@ Both models apply learned relative bias to the most recent 1,024 tokens.
 Blackwell uses FA4 for this window and Hopper uses Triton. Global layers
 use FA4 for older keys and merge the two ranges using their log normalizers.
 
-```bash
-LOOM_GPU=B300 uv run modal run -m modal_train::main \
-    --model inkling-2-mini --context-length 8192 --microbatch-tokens 24576 --steps 2
+## DeepSeek V4.1 Flash (#8)
 
-LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
-    --model inkling-2-small --ep 8 --cp 8 \
-    --context-length 8192 --microbatch-tokens 98304 --steps 2
+```bash
+export LOOM_HF_VOLUME=your-hf-cache
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model deepseek-v4.1-flash --weights pretrained --token-file deepseek.npz \
+    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer \
+    --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For 64K documents on Mini, set both caps to 65536. Use `--cp 2 --ep 2` on
-two B300s or `--activation-checkpointing layer` on one.
-
-## DeepSeek V4.1 Flash
-
-The [text decoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-requires Blackwell and LoRA. Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_b`,
-shared and routed experts, and the output head. The grouped `wo_a` projection,
-compressor, indexer, router, mHC and Engram stay frozen.
+Use the same preset for data preparation and training. The original Flash
+and [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+checkpoints have different chat templates. Both require Blackwell and LoRA.
+Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_b`, shared and routed experts, and
+the output head. The grouped `wo_a` projection, compressor, indexer, router,
+mHC and Engram stay frozen.
 
 Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
 use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
 of pinned memory** for the MXFP8 Engram tables.
 
-Use the same preset for data preparation and training. The two releases
-have different chat templates. Set `LOOM_HF_VOLUME` to a Modal Volume
-with the Hugging Face Hub cache at its root.
+## Kimi K3 and K3.1 Pro (#11)
 
 ```bash
-export LOOM_HF_VOLUME=your-hf-cache
-uv run python -m examples.prepare_data --model deepseek-v4.1-flash-1017 \
-    --context-length 131072 --cp 8 --output batch.npz
-LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
-    --model deepseek-v4.1-flash-1017 --weights pretrained --token-file batch.npz \
-    --ep 8 --cp 8 --microbatch-tokens 262144 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
-```
-
-For 16 GB200s, use `LOOM_GPU=GB200:16`, `--cp 16` in both commands and
-`--ep 16` in the benchmark. Only `modal_bench.py` supports multi-host launches.
-
-## Kimi K3, K3.1 Pro and GLM-5.3
-
-These text decoders require Blackwell and LoRA. K3 uses full gated multi-head
-latent attention (MLA) with FA4. K3.1 Pro and both GLMs use sparse MLA.
-GLM-5.3 reuses sparse selections across groups of layers. CP gathers compact
-KV latents and runs MLA on zigzag queries.
-
-Kimi keeps routed experts in MXFP4 and uses MXFP8 for input gradients.
-Use FSDP to shard dense weights. Both GLMs decode 128×128 FP8 blocks to BF16
-at load time. Whole-layer checkpointing reuses routing decisions, sparse
-indices and the incoming Kimi Delta Attention state where applicable.
-
-Kimi's data preparation runs custom tokenizer code from each
-[pinned revision](kimi_k3/checkpoint.py). Use the same preset in both commands.
-
-```bash
-export LOOM_HF_VOLUME=your-hf-cache
-uv run python -m examples.prepare_data --model kimi-k3.1-pro \
-    --context-length 65536 --cp 16 --output kimi.npz
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
     --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
-    --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 65536 \
+    --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 262144 \
     --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For a single 256K sequence, supply a token file with a document that long.
-ShareGPT may run out of long conversations. Use the parallelism in the
-[whole-layer table](#whole-layer-checkpointing) and set `--microbatch-tokens 262144`.
+K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
+uses sparse MLA. CP gathers compact KV latents and runs MLA on zigzag
+queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
+MXFP8 input gradients. Data preparation runs custom tokenizer code from
+each [pinned revision](kimi_k3/checkpoint.py).
 
-K3.1 Pro ran close to GPU capacity at 256K. When layer inputs exceed 8 GiB
-per GPU, Loom keeps residual block boundaries on the GPU and offloads other
-layer inputs. At 256K, allow at least **19 GiB of pinned host memory per GPU**
-for these inputs, plus allocator overhead.
+When layer inputs exceed 8 GiB per GPU, Loom keeps residual block boundaries
+on the GPU and offloads other layer inputs. At 256K, allow at least
+**19 GiB of pinned host memory per GPU** for K3.1 Pro, plus allocator overhead.
+
+## GLM-5.3 and GLM-5.3-Flash (#11)
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model glm-5.3 --weights pretrained --token-file glm.npz \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
+    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+```
+
+For Flash, use `--model glm-5.3-flash` with its own token file and omit
+`--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
+GLM-5.3 shares sparse MLA selections across groups of four layers after
+the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
