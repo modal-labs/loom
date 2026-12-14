@@ -148,13 +148,11 @@ def miles_forward(
             "Expected CP=1 Miles THD boundaries for whole documents and any tail padding"
         )
     if slots is None:
-        if positions is None or batch.get("cu_seqlens") is None:
-            raise ValueError("Packed Miles input requires position_ids and cu_seqlens")
+        if positions is None:
+            raise ValueError("Packed Miles input requires position_ids")
         # Preserve Miles' alignment tail as a separate masked document.
         widths = (*lengths, padding) if padding else tuple(lengths)
-        packed = PackedDocuments(
-            widths, positions.to(tokens.device), batch["cu_seqlens"].to(tokens.device)
-        )
+        packed = PackedDocuments(widths, positions.to(tokens.device))
         return model(tokens, packed=packed)
 
     # Group whole documents for the adapter kernels, then undo the permutation

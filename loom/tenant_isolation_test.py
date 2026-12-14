@@ -1,0 +1,190 @@
+"""One tenant's data, gradients, and failed loads must stay isolated."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from safetensors.torch import load_file
+from torch import Tensor
+
+from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom.engine import PackedDocuments
+from loom.kernels.attention._testing import reference_attention
+from loom.train import sft_step
+
+
+def _state(trainer: Trainer, slot: int) -> list[Tensor]:
+    return [
+        x.detach().clone()
+        for p in trainer._params[slot]
+        for x in (p, *trainer.optimizer.state.get(p, {}).values())
+    ]
+
+
+def _mixed(b: int = 5) -> Microbatch:
+    return Microbatch(
+        torch.tensor([[1, 2, 3, 4, b, 6, 7, 8]]),
+        # Custom positions need not restart at the document boundary.
+        packed=PackedDocuments((4, 4), torch.arange(8).view(1, -1)),
+        adapter_slots=torch.tensor([0, 1]),
+    )
+
+
+def _scores(t: Trainer, rank: int, cp: int) -> None:
+    # A's last output used to score B's first token despite the SFT mask.
+    a, b = t.forward(_mixed()), t.forward(_mixed(80))
+    w = 4 // cp
+    torch.testing.assert_close(a[0, :w], b[0, :w], atol=0, rtol=0)
+    if cp == 1 or rank == 0:
+        assert a[0, w - 1].item() == 0
+
+    # A prompt mask should preserve scores. Exercise the inverse permutation
+    # and CP-inserted padding by comparing with independently scored rows.
+    ids = torch.arange(1, 11).view(1, -1)
+    widths = (3, 4, 3)
+    slots = torch.tensor([1, 0, 1])
+    packed = Microbatch(
+        ids,
+        loss_mask=torch.zeros_like(ids, dtype=torch.bool),
+        packed=PackedDocuments.from_lengths(widths, "cpu"),
+        adapter_slots=slots,
+    )
+    expected = []
+    for i, row in enumerate(ids.split(widths, dim=1)):
+        scores = t.forward(Microbatch(row, adapter_slots=slots[i : i + 1]))
+        if cp == 1 and i + 1 < len(widths):
+            scores = torch.nn.functional.pad(scores, (0, 1))
+        expected.append(scores)
+    torch.testing.assert_close(t.forward(packed), torch.cat(expected, dim=1))
+
+
+def _updates(t: Trainer, rank: int) -> None:
+    with pytest.raises(ValueError, match="outside model vocabulary"):
+        t.forward_backward(_mixed(700 if rank else 6))
+    assert not t._counts.any()
+
+    buf = torch.tensor([0])
+    batch = Microbatch(torch.tensor([[1, 2, 3, 4]]), adapter_slots=buf)
+    buf[0] = 1
+    t.forward_backward(batch)
+    assert t._counts[0] > 0 and t._counts[1] == 0
+    t.zero_grad()
+    t.forward_backward(_mixed())
+    with pytest.raises(ValueError, match="Inconsistent adapter"):
+        t.optim_step(slot=rank)
+    with pytest.raises(ValueError):
+        t.optim_step(slot=2 if rank else 1)
+    assert t._counts.sum() > 0
+    # Both ranks agreed on the same set, so reduce each slot in canonical order.
+    t.optim_step(slot=(1, 0) if rank else (0, 1))
+    prev = [_state(t, i) for i in (0, 1)]
+    t.forward_backward(_mixed())
+    if rank == 1:
+        grad = next(p.grad for p in t._params[1] if p.grad is not None)
+        grad.fill_(float("nan"))
+    metrics = t.optim_step(max_grad_norm=0.5)
+    assert metrics.skipped_slots == (1,)
+    assert 0 < metrics.grad_norm < float("inf")
+    assert any(
+        not torch.equal(u, v) for u, v in zip(prev[0], _state(t, 0), strict=True)
+    )
+    torch.testing.assert_close(_state(t, 1), prev[1], atol=0, rtol=0)
+    assert not t._counts.any()
+
+    t.forward_backward(_mixed())
+    if rank == 0:
+        grad = next(p.grad for p in t._params[1] if p.grad is not None)
+        grad.fill_(float("inf"))
+    with pytest.raises(FloatingPointError, match="Nonfinite"):
+        t.optim_step(slot=1)
+    assert t._counts[0] > 0 and t._counts[1] == 0
+    torch.testing.assert_close(_state(t, 1), prev[1], atol=0, rtol=0)
+    assert t.optim_step(slot=0).grad_norm > 0
+
+
+def _failed_load(t: Trainer, rank: int, path: Path) -> None:
+    t.save_adapter(path, slot=1, optimizer_state=True)
+    t.forward_backward(Microbatch(torch.tensor([[1, 2, 3, 4]])))
+    targets = t._counts.clone()
+    original = _state(t, 0)
+    grads = [p.grad.clone() for p in t._params[0] if p.grad is not None]
+    with (
+        patch(
+            "safetensors.torch.load_file",
+            side_effect=OSError("injected") if rank else load_file,
+        ),
+        pytest.raises(OSError if rank else RuntimeError),
+    ):
+        t.load_adapter(path, slot=0, optimizer_state=True)
+    with pytest.raises(RuntimeError):
+        t.load_adapter(path, slot=rank, optimizer_state=True)
+    assert getattr(t.model, "lora_adapters")[0] == LoRAConfig(3)
+    torch.testing.assert_close(original, _state(t, 0), atol=0, rtol=0)
+    torch.testing.assert_close(t._counts, targets)
+    torch.testing.assert_close(
+        [p.grad for p in t._params[0] if p.grad is not None],
+        grads,
+        rtol=0,
+        atol=0,
+    )
+
+
+@reference_attention()
+def _faults(rank: int, root: Path) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=(root / "store").as_uri(),
+        timeout=timedelta(seconds=25),
+    )
+    try:
+        for layout in (
+            Parallelism(num_gpus=2),
+            Parallelism(num_gpus=2, ep=2, cp=2, fsdp=2),
+        ):
+            torch.manual_seed(10)
+            model = build_test_gpt_oss(eager=False, max_lora_rank=4, num_adapters=2)
+            model.base_model_name_or_path = "unit-test"
+            config = TrainingConfig(
+                parallelism=layout, head_chunk_size=4, ep_backend="torch"
+            )
+            with Trainer(model, config) as t:
+                with pytest.raises(RuntimeError, match="Inconsistent"):
+                    t.add_adapter(LoRAConfig(3), slot=rank)
+                for slot in (0, 1):
+                    t.add_adapter(LoRAConfig(3 - slot), slot=slot, seed=slot)
+                with pytest.raises(RuntimeError, match="Inconsistent"):
+                    t.remove_adapter(slot=rank)
+                _scores(t, rank, layout.cp)
+                _updates(t, rank)
+                _failed_load(t, rank, root / f"saved-{layout.cp}")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_isolated_faults(tmp_path: Path) -> None:
+    run_cpu_workers(_faults, tmp_path)
+
+
+@reference_attention()
+def test_standalone_step_rejects_bad_gradients() -> None:
+    model = build_test_gpt_oss(eager=False, lora_rank=4)
+    batch = Microbatch(torch.tensor([[1, 2, 3, 4]]))
+    with Trainer(model) as t:
+        p = model.get_parameter("lm_head.lora_B.weight")
+        initial = p.detach().clone()
+        with (
+            p.register_hook(lambda g: torch.full_like(g, float("nan"))),
+            pytest.raises(FloatingPointError),
+        ):
+            sft_step(t, [batch])
+        assert not t.optimizer.state and torch.equal(initial, p)
+        assert sft_step(t, [batch]).grad_norm > 0

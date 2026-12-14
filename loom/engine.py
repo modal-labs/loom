@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -19,6 +20,7 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
+from .multimodal import ImageBatch, ImageFeatures
 from .parallelism import (
     ContextShard,
     ExpertParallel,
@@ -92,6 +94,23 @@ def _synchronize_local_gradients(
 class StepMetrics:
     grad_norm: float
     extra_metrics: dict[str, float] = field(default_factory=dict)
+    skipped_slots: tuple[int, ...] = ()
+
+    @classmethod
+    def from_slot_norms(cls, norms: dict[int, Tensor]) -> StepMetrics:
+        """Read global norms once before Adam updates any state."""
+        if not norms:
+            return cls(0.0)
+        per_slot = torch.stack(list(norms.values())).tolist()
+        skipped = tuple(
+            i for i, n in zip(norms, per_slot, strict=True) if not math.isfinite(n)
+        )
+        if len(skipped) == len(norms):
+            raise FloatingPointError(f"Nonfinite gradients in slots {skipped}")
+        return cls(
+            math.hypot(*(n for n in per_slot if math.isfinite(n))),
+            skipped_slots=skipped,
+        )
 
 
 # PyTorch installs these properties by changing its module class at import time.
@@ -199,10 +218,15 @@ class PackedDocuments:
 
     physical_lengths: tuple[int, ...]
     position_ids: Tensor
-    cu_seqlens: Tensor
-    real_lengths: tuple[int, ...] = ()
+    cu_seqlens: Tensor = field(init=False)
+    real_lengths: tuple[int, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
+        lengths = self.physical_lengths
+        if not lengths or min(lengths) < 1 or sum(lengths) >= 2**31:
+            raise ValueError("Packed document lengths must fit positive int32 offsets")
+        if self.position_ids.shape != (1, sum(lengths)):
+            raise ValueError("Packed positions must span the physical document lengths")
         if not self.real_lengths:
             object.__setattr__(self, "real_lengths", self.physical_lengths)
         if len(self.real_lengths) != len(self.physical_lengths) or any(
@@ -212,11 +236,20 @@ class PackedDocuments:
             raise ValueError(
                 "each packed document needs a real length within its physical width"
             )
+        # One set of document lengths defines attention boundaries, scoring,
+        # adapter routing and CP, regardless of custom position IDs.
+        offsets = torch.tensor(
+            list(accumulate(lengths, initial=0)), dtype=torch.int32, device="cpu"
+        )
+        object.__setattr__(
+            self, "cu_seqlens", offsets.to(self.position_ids.device, non_blocking=True)
+        )
 
     def target_mask(self) -> Tensor:
         """Only predict real tokens with a predecessor in the same document."""
         if self.real_lengths == self.physical_lengths:
-            return self.position_ids.ne(0)
+            mask = torch.ones_like(self.position_ids, dtype=torch.bool)
+            return mask.scatter_(1, self.cu_seqlens[None, :-1], False)
         # RoPE positions may be clipped in padding, so use physical offsets.
         mask = torch.zeros(
             (1, sum(self.physical_lengths)), dtype=torch.bool, device="cpu"
@@ -241,23 +274,32 @@ class PackedDocuments:
                 "packed documents require positive int32 offsets and at least two positions each"
             )
         positions = torch.cat([torch.arange(n, dtype=torch.long) for n in lengths])
-        offsets = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32)
         return cls(
             lengths,
             positions.unsqueeze(0).to(device),
-            offsets.to(device),
-            tuple(real_lengths) if real_lengths is not None else lengths,
+            real_lengths=tuple(real_lengths) if real_lengths is not None else lengths,
         )
 
 
 @dataclass(frozen=True)
 class Microbatch:
-    """Independent rows or one packed row, with an optional adapter slot per document."""
+    """Independent rows or one packed row, with optional per-document adapters and images.
+
+    Image offsets refer to real tokens within a document. Include a None entry
+    for every text-only document in a mixed batch.
+    """
 
     input_ids: Tensor
     loss_mask: Tensor | None = None
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
+    images: tuple[ImageFeatures | None, ...] | None = None
+    _images: ImageBatch | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _score_mask: Tensor | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _slots: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
     _token_slots: Tensor | None = field(
         default=None, init=False, repr=False, compare=False
@@ -283,16 +325,31 @@ class Microbatch:
             raise ValueError(
                 "loss_mask must be boolean and match input_ids shape and device"
             )
+        valid = None
         if self.packed is not None:
             positions = self.packed.position_ids
             if (
                 ids.size(0) != 1
-                or sum(self.packed.physical_lengths) != ids.size(1)
                 or positions.shape != ids.shape
                 or positions.device != ids.device
             ):
                 raise ValueError("packed positions must match the single input row")
             valid = self.packed.target_mask()
+        if self.images is not None:
+            if len(self.images) != (
+                len(self.packed.physical_lengths) if self.packed else len(ids)
+            ):
+                raise ValueError("Expected one image entry per document")
+            if any(doc is not None for doc in self.images):
+                images = ImageBatch.pack(self.images, ids, self.packed)
+                object.__setattr__(self, "_images", images)
+                if valid is None:
+                    valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
+                valid.view(-1).index_fill_(0, images.indices, False)
+        if valid is not None:
+            # Suppress boundaries, padding and image placeholders even for
+            # callers scoring prompts excluded from the training loss.
+            object.__setattr__(self, "_score_mask", valid)
             object.__setattr__(
                 self, "loss_mask", valid if mask is None else valid & mask
             )
@@ -314,7 +371,8 @@ class Microbatch:
             object.__setattr__(self, "_slots", values)
             # Kernels route each token. Documents share a row when packed.
             if widths is None:
-                slots = slots[:, None].expand_as(ids)
+                # Keep the validated routing independent of caller-owned storage.
+                slots = slots.clone()[:, None].expand_as(ids)
             else:
                 slots = slots.repeat_interleave(
                     slots.new_tensor(widths, dtype=torch.long), output_size=ids.numel()
@@ -354,10 +412,10 @@ def _align_packed_batch(
         PackedDocuments(
             aligned,
             packed.position_ids.index_select(1, columns),
-            F.pad(sizes.cumsum(0, dtype=torch.int32), (1, 0)),
-            packed.real_lengths,
+            real_lengths=packed.real_lengths,
         ),
-        batch.adapter_slots,
+        batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
+        images=batch.images,
     )
 
 
@@ -387,11 +445,15 @@ def prepare_microbatch(
         return {
             "input_ids": batch.input_ids,
             "target_ids": batch.input_ids[:, 1:],
+            "score_mask": batch._score_mask[:, 1:]
+            if batch._score_mask is not None
+            else None,
             "target_mask": batch.loss_mask[:, 1:]
             if batch.loss_mask is not None
             else None,
             "packed": batch.packed,
             "adapter_slots": batch._token_slots,
+            "images": batch._images,
             "context_parallel": None,
         }
     cp = dist.get_world_size(context_group)
@@ -410,8 +472,11 @@ def prepare_microbatch(
     columns = _span_columns(spans, ids.device)
     local_columns = columns.clamp_max(length - 1)
     next_columns = (columns + 1).clamp_max(length - 1)
-    valid = (columns + 1 < length).expand(ids.size(0), -1)
-    if batch.loss_mask is not None:
+    score_mask = (columns + 1 < length).expand(ids.size(0), -1)
+    if batch._score_mask is not None:
+        score_mask = score_mask & batch._score_mask.index_select(1, next_columns)
+    valid = score_mask
+    if batch.loss_mask is not None and batch.loss_mask is not batch._score_mask:
         valid = valid & batch.loss_mask.index_select(1, next_columns)
     packed = batch.packed
     if packed is None:
@@ -423,7 +488,9 @@ def prepare_microbatch(
         local_ids.masked_fill_(columns >= length, pad_token_id)
     return {
         "input_ids": local_ids,
+        "images": batch._images.shard(rank, local_columns) if batch._images else None,
         "target_ids": ids.index_select(1, next_columns),
+        "score_mask": score_mask,
         "target_mask": valid,
         "adapter_slots": batch._token_slots.index_select(1, local_columns)
         if batch._token_slots is not None
@@ -586,6 +653,52 @@ def _invalid_adapter_slots(
     )
 
 
+def _validate_inputs(
+    model: nn.Module,
+    batches: Sequence[Microbatch],
+    group: dist.ProcessGroup | None,
+    *,
+    count: Tensor | int = 0,
+    length: int = 0,
+    cap: int | None = None,
+) -> int:
+    """Reject invalid requests on every rank before model collectives or GPU indexing."""
+    adapters = getattr(model, "lora_adapters", ())
+    invalid = (
+        _invalid_adapter_slots(batches, adapters)
+        if adapters
+        else any(b.adapter_slots is not None for b in batches)
+    )
+    vocab = getattr(model, "vocab_size", None)
+    # Piggyback on the standalone step's target-count reduction.
+    status = batches[0].input_ids.new_tensor(
+        [0, invalid, cap is not None and length > cap, 0, 0]
+    )
+    status[0] = count
+    for batch in batches:
+        ids = batch.input_ids
+        if vocab is not None:
+            status[3] += ((ids < 0) | (ids >= vocab)).any()
+        if batch._images is not None:
+            status[4] += batch._images.invalid_for(model, ids)
+    if group is not None:
+        dist.all_reduce(status, group=group)
+    total, invalid, over, bad_ids, bad_images = status.tolist()
+    if invalid:
+        raise ValueError(
+            "A microbatch references an invalid or unloaded LoRA adapter slot"
+        )
+    if over:
+        raise ValueError(
+            f"Microbatch exceeds microbatch_tokens={cap} per CP group after padding"
+        )
+    if bad_ids:
+        raise ValueError("Token ID outside model vocabulary")
+    if bad_images:
+        raise ValueError("Image features do not match model or image placeholders")
+    return total
+
+
 def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
@@ -607,7 +720,12 @@ def _forward_batch(
         kwargs["packed"] = batch["packed"]
     if batch["adapter_slots"] is not None:
         kwargs["adapter_slots"] = batch["adapter_slots"]
-    return model(batch["input_ids"], **kwargs)
+    if batch.get("images") is not None:
+        kwargs["images"] = batch["images"]
+    output = model(batch["input_ids"], **kwargs)
+    if head_chunk_size and loss_scale is None and batch["score_mask"] is not None:
+        output = output.masked_fill(~batch["score_mask"], 0)
+    return output
 
 
 def _sft_objective(
@@ -692,24 +810,7 @@ def train_step(
         else batch["target_ids"].numel()
         for batch in batches
     )
-    if group is not None and getattr(model, "max_lora_rank", None) is not None:
-        # Reject a missing adapter on every rank before any model collectives.
-        # Use the existing token-count reduction and its single host read.
-        invalid = _invalid_adapter_slots(microbatches, getattr(model, "lora_adapters"))
-        totals = torch.empty(2, dtype=torch.int64, device=device)
-        totals[0] = count
-        totals[1] = invalid
-        dist.all_reduce(totals, group=group)
-        target_tokens, invalid_count = totals.tolist()
-        if invalid_count:
-            raise ValueError(
-                "A microbatch references an invalid or unloaded LoRA adapter slot"
-            )
-    else:
-        if group is not None:
-            count = torch.as_tensor(count, dtype=torch.int64, device=device)
-            dist.all_reduce(count, group=group)
-        target_tokens = int(count)
+    target_tokens = _validate_inputs(model, microbatches, group, count=count)
     if target_tokens == 0:
         raise ValueError(
             "an optimizer step needs at least one selected next-token target"
@@ -745,8 +846,10 @@ def train_step(
             if p.requires_grad or p.grad is not None
         ]
         norm = _reduce_and_clip(model, parameters)
-        optimizer.step()
         grad_norm = norm.item() if norm is not None else 0.0
+        if not math.isfinite(grad_norm):
+            raise FloatingPointError("Nonfinite gradients in standalone training step")
+        optimizer.step()
     clock.sync()
     total_ms = (perf_counter() - start) * 1000
     # Metric-only collectives and host logging belong outside the step timing.

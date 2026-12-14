@@ -2,16 +2,39 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from math import sqrt
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from .layers.expert_lora import ExpertLoRA
 from .layers.linear import LoRALinear, _LinearFactors
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
+
+
+def agree_on_adapter(
+    device: torch.device, request: object | None, operation: str
+) -> None:
+    """All ranks must finish preparation and agree before gathering or committing.
+
+    A rank that failed preparation votes with None and keeps its own exception.
+    """
+    digest = (
+        hashlib.sha256(repr((operation, request)).encode()).digest()
+        if request is not None
+        else bytes(32)
+    )
+    vote = torch.tensor(list(digest), dtype=torch.uint8, device=device)
+    votes = vote.new_empty((dist.get_world_size() * vote.numel(),))
+    dist.all_gather_into_tensor(votes, vote)
+    if request is not None and (votes.view(-1, vote.numel()) != vote).any().item():
+        raise RuntimeError(
+            f"Inconsistent adapter {operation} request or preparation failed on another rank"
+        )
 
 
 def _layers(model: Model) -> Iterator[tuple[str, LoRALinear | ExpertLoRA]]:

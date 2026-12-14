@@ -10,6 +10,8 @@ from loom.parallelism import owned_expert_range
 
 from ..base import ModelPreset
 
+IMAGE_TOKEN_ID = 248056
+
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 

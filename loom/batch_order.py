@@ -12,6 +12,7 @@ from torch import Tensor
 
 from .engine import Microbatch, PackedDocuments
 from .kernels.attention.cp_layout import aligned_document_lengths
+from .multimodal import ImageFeatures
 from .token_file import _equalize_calls
 
 
@@ -63,6 +64,7 @@ class _Document:
     stop: int
     slot: int
     real_length: int
+    images: ImageFeatures | None
 
     @property
     def width(self) -> int:
@@ -103,12 +105,14 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         layout = PackedDocuments(
             widths,
             torch.cat(pos).unsqueeze(0),
-            input_ids.new_tensor(
-                list(accumulate(widths, initial=0)), dtype=torch.int32
-            ),
-            tuple(d.real_length for d in docs),
+            real_lengths=tuple(d.real_length for d in docs),
         )
-    return Microbatch(input_ids, mask, layout, adapter_slots)
+    images = (
+        tuple(d.images for d in docs)
+        if any(d.images is not None for d in docs)
+        else None
+    )
+    return Microbatch(input_ids, mask, layout, adapter_slots, images=images)
 
 
 def _split_packs(packs: list[tuple[int, ...]], target: int) -> list[tuple[int, ...]]:
@@ -149,8 +153,9 @@ def order_adapter_microbatches(
         start = 0
         original.append(tuple(range(len(documents), len(documents) + len(widths))))
         real = batch.packed.real_lengths if batch.packed is not None else widths
-        for width, n, slot in zip(widths, real, slots, strict=True):
-            documents.append(_Document(batch, start, start + width, slot, n))
+        images = batch.images or (None,) * len(widths)
+        for width, n, slot, doc in zip(widths, real, slots, images, strict=True):
+            documents.append(_Document(batch, start, start + width, slot, n, doc))
             start += width
 
     packed = any(b.packed is not None for b in batches)
