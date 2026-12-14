@@ -13,7 +13,7 @@ from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
 from ..base import _count_expert_rows, run_layer
-from ..mxfp4 import MXFP4Model
+from ..fp4 import FP4Model
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -92,7 +92,7 @@ class Layer(nn.Module):
         return hc_post(update, residual, post, mix), pre, memory
 
 
-class DeepseekV41(MXFP4Model):
+class DeepseekV41(FP4Model):
     lora_attention_targets = ("attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b")
     lora_mlp_targets = ("shared_experts.w1", "shared_experts.w2", "shared_experts.w3")
     lm_head: Linear | LoRALinear

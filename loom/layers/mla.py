@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol
 
 import torch
@@ -11,6 +13,7 @@ from torch.nn import functional as F
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp_attention import context_parallel_attention
 from ..kernels.attention.cp_gather import GatherKV, query_regions
+from ..kernels.attention.mla_pack import pack_mla_kv
 from ..kernels.attention.sparse_mla.latent_rope import latent_rope
 from ..kernels.attention.sparse_mla.mla_indexer import select_indices
 from ..kernels.attention.sparse_mla.sparse_mla import project_heads, sparse_mla
@@ -50,10 +53,29 @@ def _shared(config: MLAConfig, layer: int) -> bool:
     return kinds is not None and kinds[layer] == "shared"
 
 
-def _rotary(positions: Tensor, width: int, theta: float) -> Tensor:
-    freqs = torch.arange(0, width, 2, device=positions.device, dtype=torch.float32)
-    phase = positions.reshape(-1, 1).float() * (1.0 / theta ** (freqs / width))
-    return torch.stack((phase.cos(), phase.sin()), -1).flatten(1)
+@lru_cache(maxsize=32)
+def _frequencies(
+    device: torch.device,
+    width: int,
+    theta: float,
+    factor: float,
+    original: int,
+    beta_fast: float,
+    beta_slow: float,
+) -> Tensor:
+    pairs = torch.arange(width // 2, device=device, dtype=torch.float32)
+    base = theta ** (2 * pairs / width)
+    if factor == 1:
+        return 1.0 / base
+
+    # YaRN keeps the fastest pairs unchanged and stretches the slowest ones.
+    def boundary(turns: float) -> float:
+        return width * math.log(original / (math.tau * turns)) / (2 * math.log(theta))
+
+    low = max(0, math.floor(boundary(beta_fast)))
+    high = min(width - 1, math.ceil(boundary(beta_slow)))
+    keep = 1 - ((pairs - low) / max(high - low, 0.001)).clamp(0, 1)
+    return (1.0 / (factor * base)) * (1 - keep) + (1.0 / base) * keep
 
 
 def _index_rope(t: Tensor, table: Tensor | None) -> Tensor:
@@ -205,6 +227,8 @@ class MLA(nn.Module):
     the expansion into Q and the output and can reuse the index selection.
     """
 
+    save_values = False
+
     def __init__(
         self,
         config: MLAConfig,
@@ -220,9 +244,18 @@ class MLA(nn.Module):
         self.extra = c.qk_rope_head_dim
         self.value = c.v_head_dim
         self.scale = (self.nope + self.extra) ** -0.5
-        self.theta = None
+        self.rope = None
+        self.rotary_scale = 1.0
         if self.extra and not getattr(c, "mla_use_nope", False):
-            self.theta = getattr(c, "rope_parameters")["rope_theta"]
+            rope = getattr(c, "rope_parameters")
+            self.rope = rope
+            if rope.get("rope_type") == "yarn":
+                # Apply the all-dimension gain once per Q and K via the score
+                # scale. Only the residual gain belongs in the rotary table.
+                gain = 0.1 * math.log(max(1.0, rope["factor"]))
+                all_dims = 1 + gain * rope.get("mscale_all_dim", 0)
+                self.scale *= all_dims**2
+                self.rotary_scale = (1 + gain * rope.get("mscale", 1)) / all_dims
         eps = getattr(c, "mla_norm_eps", 1e-6)
         self.q_a_proj = Linear(c.hidden_size, c.q_lora_rank, bias=False)
         self.q_a_layernorm = nn.RMSNorm(c.q_lora_rank, eps=eps)
@@ -249,10 +282,30 @@ class MLA(nn.Module):
         if device is not None or dtype is not None:
             self.to(device=device, dtype=dtype)
 
+    def _rotary(self, positions: Tensor) -> Tensor:
+        rope = self.rope
+        assert rope is not None
+        freq = _frequencies(
+            positions.device,
+            self.extra,
+            rope["rope_theta"],
+            rope.get("factor", 1.0),
+            rope.get("original_max_position_embeddings", 0),
+            rope.get("beta_fast", 32),
+            rope.get("beta_slow", 1),
+        )
+        phase = positions.reshape(-1, 1).float() * freq
+        table = torch.stack((phase.cos(), phase.sin()), -1).flatten(1)
+        return table if self.rotary_scale == 1 else table * self.rotary_scale
+
     def _expand_kv(self, k: Tensor, extra: Tensor) -> tuple[Tensor, Tensor]:
         kv = self.kv_b_proj(k.squeeze(2)).unflatten(-1, (self.heads, -1))
-        key, value = kv.split((self.nope, self.value), dim=-1)
-        return torch.cat((key, extra.expand(-1, -1, self.heads, -1)), dim=-1), value
+        return pack_mla_kv(
+            kv,
+            extra,
+            self.nope,
+            save_values=self.save_values and torch.is_grad_enabled(),
+        )
 
     def forward(
         self,
@@ -264,14 +317,14 @@ class MLA(nn.Module):
         batch, local, _ = x.shape
         packed = context_documents(x, packed, cp)
         rotary = None
-        if self.theta is not None:
+        if self.rope is not None:
             if cp is not None:
                 pos = cp.position_ids
             elif packed is not None:
                 pos = packed.position_ids
             else:
                 pos = torch.arange(local, device=x.device).expand(batch, -1)
-            rotary = _rotary(pos, self.extra, self.theta)
+            rotary = self._rotary(pos)
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
         q = self.q_b_proj(qr).reshape(-1, self.heads, self.nope + self.extra)
@@ -280,9 +333,7 @@ class MLA(nn.Module):
         k = self.kv_a_layernorm(k)
         if not self.sparse:
             if rotary is not None:
-                q = torch.cat(
-                    (q[..., : self.nope], latent_rope(q[..., self.nope :], rotary)), -1
-                )
+                q = latent_rope(q, rotary)
                 k_extra = latent_rope(k_extra, rotary)
             out = context_parallel_attention(
                 q.view(batch, local, self.heads, -1),
