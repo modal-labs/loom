@@ -53,7 +53,7 @@ Each GPU gets half the tokens and owns 16 experts per GPT-OSS-20B layer. Loom ba
 | Option | What it controls |
 | --- | --- |
 | `--batch-tokens` | Global token cap per step, including CP alignment (default 1,048,576). Unused capacity stays empty. |
-| `--microbatch-tokens` | Token cap per CP group before sharding. Defaults depend on activation checkpointing. |
+| `--microbatch-tokens` | Token cap per CP group before sharding, including padding (default 65,536). |
 | `--context-length` | Maximum tokens per document. Defaults to 32,768 when the batch permits. |
 | `--no-train-attn`, `--no-train-mlp`, `--no-train-unembed` | Disable attention, MLP or output head adapters. Keep at least one enabled. |
 | `--head-chunk-size` | Tokens per chunk (default 4,096). Each rank alternates forward and backward with full-vocabulary FP32 logits. |
@@ -66,15 +66,15 @@ The [packer](loom/token_file.py) keeps documents whole, resets positions and mas
 
 `--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
 
-| Policy | What backward recomputes | Default microbatch target |
-| --- | --- | --- |
-| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates | 65,536 tokens per CP rank |
-| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values | 49,152 tokens per CP rank |
-| `layer` | Entire layer, including attention, CP communication and MoE | 262,144 tokens per CP group |
+| Policy | What backward recomputes |
+| --- | --- |
+| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates |
+| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values |
+| `layer` | Entire layer, including attention, CP communication and MoE |
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
-With CP2, `preact_mxfp8` defaults to 131,072 tokens per microbatch. Loom caps targets at 262,144 per CP group, then adjusts for document length and the batch cap. Use `--microbatch-tokens` to override.
+Every policy uses the same 65,536-token default per CP group. With CP2, each GPU gets up to 32,768 tokens. For longer documents, set `--microbatch-tokens` high enough to fit the longest document including CP padding.
 
 ## Benchmark a fixed batch
 
