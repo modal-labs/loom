@@ -481,12 +481,11 @@ def _check_bf16(dev: torch.device) -> None:
 
 
 def _check_transposed_replicas(dev: torch.device) -> None:
-    """Checkpoints may store [expert, in, out]. Replicate those bytes as stored."""
     from .replicas import ReplicaPool, replicate_experts
     from .torch_mlp import ReloadableWeight
 
     group = dist.group.WORLD
-    assert group is not None and group.size() == 2
+    assert group is not None
     rank = group.rank()
     generator = torch.Generator().manual_seed(613)
     stored = torch.randn(2, 2, 48, 96, generator=generator).to(dev, torch.bfloat16)
@@ -494,15 +493,14 @@ def _check_transposed_replicas(dev: torch.device) -> None:
     ids = torch.tensor([[-1, 3], [-1, 1]], device=dev)
     expected = torch.cat((stored[rank], stored[1 - rank])).mT.clone()
     expected[2] = 0
+    bank = stored[rank].mT
     pool = ReplicaPool(group)
     try:
-        bank, *_ = replicate_experts(
-            ids, group, stored[rank].mT, stored[rank].mT, None, None, None, pool=pool
+        gate, *_ = replicate_experts(
+            ids, group, bank, bank, None, None, None, pool=pool
         )
-        assert isinstance(bank, ReloadableWeight)
-        staged = bank.dequantize()
-        assert staged.shape == (4, 96, 48)
-        # The workspace holds the stored layout. Nothing was transposed.
+        assert isinstance(gate, ReloadableWeight)
+        staged = gate.dequantize()
         assert staged.mT.is_contiguous()
         assert torch.equal(staged, expected)
     finally:

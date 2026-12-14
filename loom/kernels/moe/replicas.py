@@ -152,8 +152,7 @@ class ReplicaPool:
         start = 0
         outputs = []
         for x, size in zip(parts, sizes, strict=True):
-            # Stage a transposed view in its stored layout and transpose the
-            # result, never materializing a transposed bank per layer.
+            # Copy a transposed view as stored, never materializing the transpose.
             transposed = x.ndim > 2 and not x.is_contiguous() and x.mT.is_contiguous()
             if transposed:
                 x = x.mT
