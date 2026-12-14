@@ -188,11 +188,7 @@ class HostFingerprint(TypedDict):
 
 
 def _cpu_model(cpuinfo: str) -> str | None:
-    """Name the first processor in /proc/cpuinfo.
-
-    gVisor reports the model name as unknown. Vendor, family and model number
-    still tell hosts apart, such as AuthenticAMD family 25 model 17.
-    """
+    """gVisor hides the model name. Fall back to vendor, family and model."""
     fields = {}
     for line in cpuinfo.splitlines():
         key, separator, value = line.partition(":")
@@ -208,16 +204,10 @@ def _cpu_model(cpuinfo: str) -> str | None:
 
 
 def host_fingerprint() -> HostFingerprint:
-    """Describe the CPU side of this rank for comparing runs across hosts.
-
-    Kernel launches, batch preparation and host-memory tables run on the CPU.
-    The same GPU can step at different rates on different hosts, and the copy
-    rate drops when ranks on one host contend for memory bandwidth.
-    """
+    """CPU model, usable cores and single-thread memory copy rate."""
     cpuinfo = Path("/proc/cpuinfo")
     model = _cpu_model(cpuinfo.read_text()) if cpuinfo.is_file() else None
-    # One thread copies more than a last-level cache. Write the source first:
-    # untouched pages all map to one zero page and would read from cache.
+    # Untouched pages share one zero page, so fill the source first.
     size = 256 << 20
     source = bytearray(b"\x01") * size
     target = memoryview(bytearray(size))

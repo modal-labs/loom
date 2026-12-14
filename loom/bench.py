@@ -782,7 +782,6 @@ def _benchmark(
             layout = [tuple(real_lengths[i] for i in pack) or (0,) for pack in packs]
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
-    # Ranks on one host measure together, before any timed step.
     host = host_fingerprint()
     for _ in range(args.warmup):
         training.step(batches)
