@@ -480,6 +480,35 @@ def _check_bf16(dev: torch.device) -> None:
         prepared.close()
 
 
+def _check_transposed_replicas(dev: torch.device) -> None:
+    """Checkpoints may store [expert, in, out]. Replicate those bytes as stored."""
+    from .replicas import ReplicaPool, replicate_experts
+    from .torch_mlp import ReloadableWeight
+
+    group = dist.group.WORLD
+    assert group is not None and group.size() == 2
+    rank = group.rank()
+    generator = torch.Generator().manual_seed(613)
+    stored = torch.randn(2, 2, 48, 96, generator=generator).to(dev, torch.bfloat16)
+    # Each rank borrows the other's second expert.
+    ids = torch.tensor([[-1, 3], [-1, 1]], device=dev)
+    expected = torch.cat((stored[rank], stored[1 - rank])).mT.clone()
+    expected[2] = 0
+    pool = ReplicaPool(group)
+    try:
+        bank, *_ = replicate_experts(
+            ids, group, stored[rank].mT, stored[rank].mT, None, None, None, pool=pool
+        )
+        assert isinstance(bank, ReloadableWeight)
+        staged = bank.dequantize()
+        assert staged.shape == (4, 96, 48)
+        # The workspace holds the stored layout. Nothing was transposed.
+        assert staged.mT.is_contiguous()
+        assert torch.equal(staged, expected)
+    finally:
+        pool.close()
+
+
 def _bf16_worker(rank: int, store: str) -> None:
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -487,6 +516,7 @@ def _bf16_worker(rank: int, store: str) -> None:
         "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
     )
     try:
+        _check_transposed_replicas(dev)
         _check_bf16(dev)
     finally:
         dist.destroy_process_group()

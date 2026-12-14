@@ -152,9 +152,15 @@ class ReplicaPool:
         start = 0
         outputs = []
         for x, size in zip(parts, sizes, strict=True):
+            # Stage a transposed view in its stored layout and transpose the
+            # result, never materializing a transposed bank per layer.
+            transposed = x.ndim > 2 and not x.is_contiguous() and x.mT.is_contiguous()
+            if transposed:
+                x = x.mT
             x = x.contiguous()
             out = buf.data[start : start + 2 * x.nbytes].view(x.dtype)
-            outputs.append(out.view(2 * experts, *x.shape[1:]))
+            staged = out.view(2 * experts, *x.shape[1:])
+            outputs.append(staged.mT if transposed else staged)
             aligned = (
                 x.nbytes % (4 * experts) == 0
                 and x.storage_offset() * x.element_size() % 4 == 0
