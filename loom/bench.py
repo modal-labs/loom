@@ -31,7 +31,7 @@ from .engine import (
     context_token_counts,
     prepare_microbatch,
 )
-from .hardware import resolve_peak, training_gpu_family
+from .hardware import host_fingerprint, resolve_peak, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .models import MODEL_NAMES, PRESETS, Model, build_model
 from .models.inkling2.checkpoint import Inkling2Preset
@@ -783,6 +783,7 @@ def _benchmark(
             layout = [tuple(real_lengths[i] for i in pack) or (0,) for pack in packs]
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
+    host = host_fingerprint()
     # Benchmark warmup advances AdamW so timed steps use steady-state buffers.
     for _ in range(args.warmup):
         sft_step(trainer, batches)
@@ -812,6 +813,7 @@ def _benchmark(
         "device": torch.cuda.get_device_name(device)
         if device.type == "cuda"
         else device.type,
+        "host": host,
         "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)
         if device.type == "cuda"
         else None,

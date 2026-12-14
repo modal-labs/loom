@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Literal
+import platform
+from pathlib import Path
+from time import perf_counter
+from typing import Literal, TypedDict
 
 import torch
 
@@ -175,3 +178,47 @@ def resolve_peak(
             tflops_per_gpu=peak, source="NVIDIA", source_url=url, derivation=derivation
         )
     return result
+
+
+class HostFingerprint(TypedDict):
+    cpu: str
+    machine: str
+    usable_cpus: int
+    memory_copy_gb_per_sec: float
+
+
+def _cpu_model(cpuinfo: str) -> str | None:
+    """gVisor hides the model name. Fall back to vendor, family and model."""
+    fields = {}
+    for line in cpuinfo.splitlines():
+        key, separator, value = line.partition(":")
+        if not separator:
+            break
+        fields.setdefault(key.strip(), value.strip())
+    name = fields.get("model name")
+    if name and name != "unknown":
+        return name
+    if {"vendor_id", "cpu family", "model"} <= fields.keys():
+        return f"{fields['vendor_id']} family {fields['cpu family']} model {fields['model']}"
+    return None
+
+
+def host_fingerprint() -> HostFingerprint:
+    """CPU model, usable cores and single-thread memory copy rate."""
+    cpuinfo = Path("/proc/cpuinfo")
+    model = _cpu_model(cpuinfo.read_text()) if cpuinfo.is_file() else None
+    # Untouched pages share one zero page, so fill the source first.
+    size = 256 << 20
+    source = bytearray(b"\x01") * size
+    target = memoryview(bytearray(size))
+    seconds = math.inf
+    for _ in range(3):
+        start = perf_counter()
+        target[:] = source
+        seconds = min(seconds, perf_counter() - start)
+    return {
+        "cpu": model or platform.processor() or platform.machine(),
+        "machine": platform.machine(),
+        "usable_cpus": os.process_cpu_count() or 1,
+        "memory_copy_gb_per_sec": size / seconds / 1e9,
+    }
