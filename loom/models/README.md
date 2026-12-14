@@ -13,7 +13,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`, `qwen3.6-35b-a3b` | 262,144 |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` | 1,048,576 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214` | 1,048,576 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 |
 | [GLM-5.3](glm5/) | `glm-5.3`, `glm-5.3-flash` | 1,048,576 |
@@ -177,9 +177,10 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --lr 1e-4 --warmup 1 --steps 2
 ```
 
-Use the same preset for data preparation and training. The original Flash
-and [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-checkpoints have different chat templates. Both require Blackwell and LoRA.
+Use the same preset for data preparation and training. The original Flash,
+[1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and
+[1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) share
+the text architecture but use different chat templates. All require Blackwell and LoRA.
 Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_b`, shared and routed experts, and
 the output head. The grouped `wo_a` projection, compressor, indexer, router,
 mHC and Engram stay frozen.
