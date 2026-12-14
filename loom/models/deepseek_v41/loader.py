@@ -38,23 +38,6 @@ def _dense(weight: Tensor, scale: Tensor) -> Tensor:
     return tiles.mul_(scale.float()[:, None, :, None]).view(m, n).bfloat16()
 
 
-def _expert_parts(model: DeepseekV41) -> dict[str, Tensor]:
-    parts = {}
-    for i, block in enumerate(model.decoder_layers()):
-        bank = block.ffn.experts
-        for key, weight, rows in (
-            ("w1", bank.gate_up_proj, slice(0, None, 2)),
-            ("w3", bank.gate_up_proj, slice(1, None, 2)),
-            ("w2", bank.down_proj, slice(None)),
-        ):
-            assert isinstance(weight, BlockScaledTensor)
-            for offset, expert in enumerate(range(*bank.expert_range)):
-                name = f"layers.{i}.ffn.experts.{expert}.{key}"
-                parts[name + ".weight"] = weight.blocks[offset, rows].flatten(1)
-                parts[name + ".scale"] = weight.scales[offset, rows]
-    return parts
-
-
 @torch.no_grad()
 def load_weights(model: DeepseekV41, directory: Path, device: torch.device) -> None:
     from safetensors import safe_open
@@ -62,12 +45,16 @@ def load_weights(model: DeepseekV41, directory: Path, device: torch.device) -> N
     index = json.loads((directory / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
-    for block in model.decoder_layers():
-        block.ffn.experts.allocate(device)
+    parts = {}
+    for i, block in enumerate(model.decoder_layers()):
+        bank = block.ffn.experts
+        bank.allocate(device)
+        parts.update(
+            bank.checkpoint_parts(f"layers.{i}.ffn.experts", "weight", "scale")
+        )
         if isinstance(block.engram, Engram):
             block.engram.prepare_host(directory, device)
 
-    parts = _expert_parts(model)
     by_file: dict[str, list[str]] = defaultdict(list)
     for name, param in model.named_parameters():
         if isinstance(param, BlockScaledTensor):

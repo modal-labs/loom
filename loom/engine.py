@@ -19,7 +19,11 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
-from .parallelism import ContextShard, ExpertParallel, expert_shards
+from .parallelism import (
+    ContextShard,
+    ExpertParallel,
+    expert_shards,
+)
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -401,27 +405,6 @@ class Microbatch:
             object.__setattr__(self, "adapter_slots", slots)
 
 
-def context_shard_widths(length: int, cp: int, balance_causal: bool) -> tuple[int, ...]:
-    """Physical token columns owned by each rank after preparing the row."""
-    if balance_causal and cp > 1:
-        # A dense sequence is a single document.
-        width = 2 * ((length + 2 * cp - 1) // (2 * cp))
-        return (width,) * cp
-    # Give every CP rank work, including for an input shorter than the mesh.
-    width, extras = divmod(max(length, cp), cp)
-    return (width + 1,) * extras + (width,) * (cp - extras)
-
-
-def _context_spans(
-    widths: tuple[int, ...], rank: int, balance_causal: bool
-) -> tuple[tuple[int, int], ...]:
-    cp = len(widths)
-    if balance_causal and cp > 1:
-        return document_zigzag_spans((sum(widths),), cp, rank)
-    start = sum(widths[:rank])
-    return ((start, start + widths[rank]),)
-
-
 def _align_packed_batch(
     batch: Microbatch, alignment: int, pad_token_id: int
 ) -> Microbatch:
@@ -478,16 +461,10 @@ def _span_columns(spans: tuple[tuple[int, int], ...], device: torch.device) -> T
     )
 
 
-def balances_causal_shards(model: nn.Module) -> bool:
-    module = model.module if isinstance(model, DistributedDataParallel) else model
-    return getattr(module, "supports_zigzag_cp", False)
-
-
 def prepare_microbatch(
     batch: Microbatch,
     context_group: dist.ProcessGroup | None,
     *,
-    balance_causal: bool = False,
     pad_token_id: int = 0,
 ) -> dict[str, Any]:
     """Align the next-token labels globally, then slice the columns owned by this rank."""
@@ -503,17 +480,18 @@ def prepare_microbatch(
             "context_parallel": None,
         }
     cp = dist.get_world_size(context_group)
-    if batch.packed is not None and balance_causal:
+    if batch.packed is not None:
         batch = _align_packed_batch(batch, 2 * cp, pad_token_id)
     ids = batch.input_ids
     length = ids.size(1)
-    widths = context_shard_widths(length, cp, balance_causal)
     rank = dist.get_rank(context_group)
-    spans = (
-        document_zigzag_spans(batch.packed.physical_lengths, cp, rank)
-        if batch.packed is not None and balance_causal
-        else _context_spans(widths, rank, balance_causal)
+    docs = (
+        batch.packed.physical_lengths
+        if batch.packed
+        else aligned_document_lengths((length,), 2 * cp)
     )
+    spans = document_zigzag_spans(docs, cp, rank)
+    total = sum(docs)
     columns = _span_columns(spans, ids.device)
     local_columns = columns.clamp_max(length - 1)
     next_columns = (columns + 1).clamp_max(length - 1)
@@ -525,19 +503,8 @@ def prepare_microbatch(
         positions = local_columns.expand(ids.size(0), -1)
     else:
         positions = packed.position_ids.index_select(1, local_columns)
-        padding = sum(widths) - length
-        if padding:
-            # A contiguous pack shorter than the CP mesh receives extra
-            # tail positions so every rank can participate in the exchange.
-            lengths = (
-                *packed.physical_lengths[:-1],
-                packed.physical_lengths[-1] + padding,
-            )
-            packed = PackedDocuments.from_lengths(
-                lengths, ids.device, real_lengths=packed.real_lengths
-            )
     local_ids = ids.index_select(1, local_columns)
-    if sum(widths) > length:
+    if total > length:
         local_ids.masked_fill_(columns >= length, pad_token_id)
     return {
         "input_ids": local_ids,
@@ -551,9 +518,8 @@ def prepare_microbatch(
             positions,
             packed,
             spans[0][0],
-            sum(widths),
-            widths,
-            "zigzag" if balance_causal else "contiguous",
+            total,
+            (total // cp,) * cp,
         ),
         "packed": None,
     }
@@ -564,12 +530,10 @@ def context_token_counts(
     lengths: Sequence[int],
     cp: int,
     cp_rank: int,
-    *,
-    balance_causal: bool = False,
 ) -> tuple[int, int, int]:
     """Count physical tokens, real tokens and document starts in this CP shard."""
     rows, length = batch.input_ids.shape
-    if batch.packed is not None and balance_causal and cp > 1:
+    if batch.packed is not None and cp > 1:
         physical = aligned_document_lengths(batch.packed.physical_lengths, 2 * cp)
         spans = iter(document_zigzag_spans(physical, cp, cp_rank))
         starts = accumulate(physical[:-1], initial=0)
@@ -579,9 +543,9 @@ def context_token_counts(
                 real += max(0, min(hi, start + n) - lo)
                 docs += int(n > 0 and lo == start)
         return sum(physical) // cp, real, docs
-    widths = context_shard_widths(length, cp, balance_causal)
-    width = widths[cp_rank]
-    spans = _context_spans(widths, cp_rank, balance_causal)
+    (physical_length,) = aligned_document_lengths((length,), 2 * cp if cp > 1 else 1)
+    width = physical_length // cp
+    spans = document_zigzag_spans((physical_length,), cp, cp_rank)
     starts = (
         accumulate(batch.packed.physical_lengths[:-1], initial=0)
         if batch.packed is not None
@@ -688,7 +652,7 @@ def _order_step_documents(
         from .batch_order import order_adapter_microbatches
 
         cp = dist.get_world_size(context_group) if context_group is not None else 1
-        alignment = 2 * cp if cp > 1 and balances_causal_shards(module) else 1
+        alignment = 2 * cp if cp > 1 else 1
         return order_adapter_microbatches(
             microbatches,
             group=group,
@@ -761,7 +725,6 @@ def train_step(
         prepare_microbatch(
             batch,
             context_group,
-            balance_causal=balances_causal_shards(module),
             pad_token_id=getattr(module, "pad_token_id", 0),
         )
         for batch in microbatches

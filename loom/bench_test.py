@@ -7,8 +7,14 @@ import pytest
 import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
-from loom.bench import summarize
+from loom.bench import _unpacked_capacity, summarize
 from loom.train import ActivationCheckpointing
+
+
+def test_unpacked_capacity_aligns_each_row_for_cp() -> None:
+    rows = [(1026, 1026), (1026,)]
+    assert _unpacked_capacity(rows, 4) == 2 * 1028
+    assert _unpacked_capacity(rows, 1) == 2 * 1026
 
 
 def test_summary_uses_slowest_rank_each_step_before_averaging() -> None:

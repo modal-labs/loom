@@ -5,17 +5,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from importlib import import_module
 from inspect import signature
-from typing import TYPE_CHECKING, Literal, Unpack, overload
 
 import torch
 from torch import nn
-from typing_extensions import TypedDict
 
 from ..flops import require_flop_count
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
-from ..parallelism import Parallelism
+from ..parallelism import Parallelism, SupportsContextParallel
 from .base import Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
@@ -23,15 +21,6 @@ from .inkling2.checkpoint import PRESETS as _inkling2
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
-
-if TYPE_CHECKING:
-    from .deepseek_v41.model import DeepseekV41
-    from .gpt_oss import GptOss
-    from .inkling2 import Inkling2
-    from .qwen3 import Qwen3
-    from .qwen3_5.model import Qwen3_5
-    from .qwen3_5.sparse import Qwen3_5Moe
-    from .qwen4.model import Qwen4Moe
 
 PRESETS: dict[str, ModelPreset] = {
     **_gpt_oss,
@@ -74,67 +63,6 @@ def _custom_model(
     return model
 
 
-class _ModelOptions(TypedDict, total=False, closed=True):
-    device: str | torch.device
-    dtype: torch.dtype | DType
-    lora_rank: int
-    max_lora_rank: int | None
-    num_adapters: int
-    lora_adapters: Sequence[LoRAConfig | dict] | None
-    weights: str
-    expert_weights: str | None
-    numerics: dict[str, ParameterNumerics | dict] | None
-    parallelism: Parallelism | None
-
-
-@overload
-def build_model(
-    name: Literal["gpt-oss-20b", "gpt-oss-120b"], **kwargs: Unpack[_ModelOptions]
-) -> GptOss: ...
-@overload
-def build_model(
-    name: Literal["qwen3-4b", "qwen3-8b", "qwen3-4b-fp8", "qwen3-8b-fp8"],
-    **kwargs: Unpack[_ModelOptions],
-) -> Qwen3: ...
-@overload
-def build_model(
-    name: Literal["inkling-2-mini", "inkling-2-small"], **kwargs: Unpack[_ModelOptions]
-) -> Inkling2: ...
-@overload
-def build_model(
-    name: Literal[
-        "qwen3.5-0.8b",
-        "qwen3.5-2b",
-        "qwen3.5-4b",
-        "qwen3.5-9b",
-        "qwen3.5-9b-base",
-        "qwen3.5-27b",
-        "qwen3.6-27b",
-        "qwen3.8-27b",
-    ],
-    **kwargs: Unpack[_ModelOptions],
-) -> Qwen3_5: ...
-@overload
-def build_model(
-    name: Literal[
-        "qwen3.5-35b-a3b", "qwen3.5-122b-a10b", "qwen3.5-397b-a17b", "qwen3.6-35b-a3b"
-    ],
-    **kwargs: Unpack[_ModelOptions],
-) -> Qwen3_5Moe: ...
-@overload
-def build_model(
-    name: Literal["qwen4-35b-a3b"],
-    **kwargs: Unpack[_ModelOptions],
-) -> Qwen4Moe: ...
-@overload
-def build_model(
-    name: Literal["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"],
-    **kwargs: Unpack[_ModelOptions],
-) -> DeepseekV41: ...
-@overload
-def build_model(name: str, **kwargs: Unpack[_ModelOptions]) -> nn.Module: ...
-
-
 def build_model(
     name: str,
     *,
@@ -160,7 +88,8 @@ def build_model(
     for MFU reporting. It can expose lora_targets to opt in
     to Loom's linear adapters. Only pretrained loads receive a weights keyword.
     Numerics rules use canonical parameter names. Parallelism describes the
-    intended trainer layout; the trainer owns distributed initialization.
+    intended trainer layout. Custom CP models implement configure_context_parallel()
+    and accept a per-document zigzag context_parallel shard in forward.
     """
     if parallelism is not None:
         parallelism.validate_runtime()
@@ -263,7 +192,7 @@ def build_model(
                 "and route their LoRA layers, or inherit from loom.models.Model"
             )
     if parallelism is not None and parallelism.cp > 1:
-        if not getattr(model, "supports_context_parallel", False):
+        if not isinstance(model, SupportsContextParallel):
             raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
         attach = getattr(model, "attach_adapters", None)

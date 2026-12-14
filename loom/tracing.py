@@ -21,7 +21,6 @@ from torch.profiler import ProfilerActivity, profile, supported_activities
 from .engine import (
     Microbatch,
     _order_step_documents,
-    balances_causal_shards,
     context_token_counts,
     train_step,
 )
@@ -227,7 +226,6 @@ def _capture_phases(
             ),
             cp,
             cp_rank,
-            balance_causal=balances_causal_shards(model),
         )
         for i, batch in enumerate(batches)
     ]

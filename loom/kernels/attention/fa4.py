@@ -47,7 +47,9 @@ def fa4_attention_forward(
     ), None
 
 
+# Packed backward saves these offsets even if scoring populated the cache.
 @lru_cache(maxsize=128)
+@torch.inference_mode(False)
 def _offsets(lengths: tuple[int, ...], device: torch.device) -> Tensor:
     return torch.tensor(
         tuple(accumulate(lengths, initial=0)), dtype=torch.int32, device=device

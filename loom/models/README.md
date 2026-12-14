@@ -12,6 +12,11 @@ Pass a preset name to `--model` or [`build_model`](factory.py).
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` | 1,048,576 |
 
+CP always uses per-document zigzag. Loom pads each document to a multiple
+of twice the CP degree and gives each rank an early and a late chunk.
+Decoders that need adjacent tokens restore their order internally with
+variable-size all-to-all. CP works without NVLink.
+
 ## Qwen3
 
 Qwen3 is dense. Leave EP at 1. To adapt the seven attention and MLP projections, freeze the output head.
@@ -29,13 +34,13 @@ Blackwell decodes each projection to BF16 for forward and backward. Hopper uses 
 
 These presets train LoRA adapters on the frozen BF16 text decoder. Vision and multi-token prediction weights are skipped. Use `--weights pretrained` with the benchmark. The SFT example loads the pinned checkpoint automatically.
 
-CP splits the microbatch into contiguous ranges. Gated DeltaNet exchanges recurrent state and convolution history across ranks while keeping documents separate. It uses FlashQLA for 128-wide BF16 heads on Blackwell and FLA otherwise. The first FlashQLA run compiles TileLang kernels with NVCC.
+The decoder keeps the residual stream in document order. Only full attention exchanges its inputs and outputs to run in zigzag order. Gated DeltaNet carries state across ranks within each document. It uses FlashQLA for 128-wide BF16 heads on Blackwell and FLA otherwise. The first FlashQLA run compiles TileLang kernels with NVCC.
 
 Leave EP at 1 for dense models. Both preactivation policies save the SwiGLU inputs and rebuild the Gated DeltaNet output gate. Use `--activation-checkpointing layer` for lower memory use.
 
 On MoE models, EP distributes routed experts. The shared expert stays local. LoRA covers both, with frozen routers and shared outer factors for routed experts.
 
-Qwen4 uses parallel residual streams and indexed attention. Blackwell and Hopper use masked FA4. CP balances the causal attention work by redistributing queries within the group and returning outputs to their original ranks.
+Qwen4 uses parallel residual streams and indexed attention. Blackwell and Hopper use masked FA4. Queries stay on their original ranks. CP gathers the visible key and value prefixes.
 
 Qwen4-35B-A3B shares **38.15 GiB of pinned memory per host** for its frozen BF16 n-gram table. Each GPU reads only the selected rows. FSDP and DDP leave the table on the host.
 
@@ -58,7 +63,7 @@ LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
 
 Both text decoders use pretrained weights, BF16 activations and frozen NVFP4/MXFP8 experts. LoRA targets the six attention projections and the output head. Mini shares the middle 12 layers across three passes.
 
-CP splits a packed microbatch into contiguous token ranges. With CP8, a 131,072-token microbatch uses 16,384 tokens per GPU. Keep FSDP at or below EP.
+Inkling converts to contiguous token ranges once around the decoder for its recurrent controllers. With CP8, a 131,072-token microbatch uses 16,384 tokens per GPU. Keep FSDP at or below EP.
 
 Packed Blackwell runs use FA4 with a learned relative bias for the most recent 1,024 tokens. Hopper uses Triton for this window. Global layers use FA4 for older keys and merge both ranges using their log normalizers.
 
@@ -88,7 +93,8 @@ indexer, router, mHC and Engram stay frozen. Loom skips vision and prediction he
 
 Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts use
 native MXFP4 forward and MXFP8 input gradients. The default `preact_mxfp8` saves
-gate/up preactivations. CP exchanges a sliding-window prefix and gathers shared
+gate/up preactivations. The decoder restores document order once for compression,
+n-grams and sliding windows. CP exchanges a window prefix and gathers shared
 latents. Packed documents keep separate position, index and n-gram histories.
 
 Each host shares one set of pinned MXFP8 Engram tables (189 GiB). Set

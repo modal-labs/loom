@@ -13,6 +13,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from loom.kernels.attention.cp_exchange import left_halo
+from loom.layers.context import contiguous_context
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -99,6 +100,24 @@ class PLE(nn.Module):
         input_ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
+    ) -> Tensor:
+        # The n-gram hash and dilated filter both consume left halos.
+        with contiguous_context(context_parallel) as layout:
+            cp = layout.shard
+            out = self._embed(
+                layout.to_contiguous(hidden),
+                layout.to_contiguous(input_ids),
+                cp.position_ids if cp is not None else positions,
+                cp,
+            )
+            return layout.restore(out)
+
+    def _embed(
+        self,
+        hidden: Tensor,
+        input_ids: Tensor,
+        positions: Tensor,
+        context_parallel: ContextShard | None,
     ) -> Tensor:
         indices = _hash(self.ple_embedding, input_ids, positions, context_parallel)
         table = self.ple_embedding.ngram_embedding

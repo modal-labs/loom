@@ -20,32 +20,20 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
+from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa_select import prepare_index
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
-from .attention import Attention, _query_widths, _runs
+from .attention import Attention, _runs
 from .checkpoint import PRESETS
 from .model import Qwen4Moe
 from .ple import PLE
 from .residual import HyperConnection, inject
 
 
-def test_sparse_cp_partitioning() -> None:
-    widths = (32768, 32768)
-    dense = _query_widths((65536,), widths)
-    sparse = _query_widths((65536,), widths, sparse=True)
-    assert widths[0] < sparse[0] < dense[0]
-    assert sum(sparse) == sum(widths)
-    small = (5120,) * 4
-    assert _query_widths((sum(small),), small, sparse=True) == small
-
-    # Each document resets the cost curve. Identical document groups should
-    # stay with their owners, with only the long document isolated per group.
-    docs = (512, 1024, 16384, 2048)
-    owners = (sum(docs),) * 4
-    assert _query_widths(docs * 4, owners, sparse=True) == owners
-    pairs = tuple((n, n) for n in docs) + ((511, 9001),)
+def test_sparse_cp_runs() -> None:
+    pairs = ((128, 512), (256, 1024), (16384, 16384), (512, 2048), (511, 9001))
     assert list(_runs(pairs, sparse=True)) == [
         pairs[:2],
         pairs[2:3],
@@ -216,13 +204,19 @@ def _packed(rank: int, init: str) -> None:
             ref.load_state_dict(ours.state_dict())
 
         # Split in the middle of a group. EOS resets n-grams even inside a document.
-        docs = (13, 2, 6, 32, 4)
+        docs = (12, 4, 8, 32, 4)
         packed = PackedDocuments.from_lengths(docs, "cpu")
-        widths = (31, sum(docs) - 31)
-        start = sum(widths[:rank])
-        cols = slice(start, start + widths[rank])
+        spans = document_zigzag_spans(docs, 2, rank)
+        cols = torch.cat([torch.arange(lo, hi) for lo, hi in spans])
         pos = packed.position_ids[:, cols]
-        cp = ContextShard(group, pos, packed, start, sum(docs), widths)
+        cp = ContextShard(
+            group,
+            pos,
+            packed,
+            spans[0][0],
+            sum(docs),
+            (cols.numel(),) * 2,
+        )
         x = torch.randn(
             1, sum(docs), cfg.hc_count * cfg.hidden_size, requires_grad=True
         )

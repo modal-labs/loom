@@ -45,12 +45,6 @@ def _cp_attention(
         key.transpose(1, 2),
         value.transpose(1, 2),
         group=loom_context_parallel.group if loom_context_parallel else None,
-        sequence_layout=loom_context_parallel.sequence_layout
-        if loom_context_parallel
-        else "contiguous",
-        sequence_lengths=loom_context_parallel.sequence_lengths
-        if loom_context_parallel
-        else None,
         packed=loom_context_parallel.packed
         if loom_context_parallel
         else loom_packed_documents,
@@ -87,8 +81,6 @@ class TransformersDecoder(Model):
     """HF text decoders with causal attention and canonical model/lm_head keys."""
 
     lm_head: nn.Linear | LoRALinear
-    supports_context_parallel = True
-    supports_zigzag_cp = True
     cp_attention_strategy = "all-gather"
     cp_attention_backend: AttentionBackend | None = None
 

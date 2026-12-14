@@ -146,7 +146,7 @@ class Compressor(nn.Module):
                 value.unsqueeze(-2),
                 gate.unsqueeze(-2),
                 cp.contiguous_lengths,
-                "contiguous",
+                cp.sequence_layout,
                 ((0, cp.global_length),),
                 cp.group,
             )

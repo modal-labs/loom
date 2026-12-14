@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
-from typing import TYPE_CHECKING, Literal
+from enum import StrEnum
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import torch.distributed as dist
     from torch import Tensor, nn
 
     from .engine import PackedDocuments
+    from .kernels.attention import AttentionBackend
 
 
 def expert_shards(model: nn.Module) -> set[nn.Parameter]:
@@ -45,6 +47,22 @@ def default_ep_backend(ep: int) -> str:
     return "peer" if peer_gpu_family(ep) is not None else "torch"
 
 
+class ContextLayout(StrEnum):
+    """Token ownership at a layer boundary inside a context-parallel model."""
+
+    CONTIGUOUS = "contiguous"
+    ZIGZAG = "zigzag"
+
+
+@runtime_checkable
+class SupportsContextParallel(Protocol):
+    """CP models receive per-document zigzags and choose their attention backend."""
+
+    def configure_context_parallel(
+        self, *, backend: AttentionBackend = ...
+    ) -> None: ...
+
+
 @dataclass(frozen=True)
 class ContextShard:
     """Local positions and global document boundaries. Start is the first owned column."""
@@ -55,18 +73,51 @@ class ContextShard:
     start: int
     global_length: int
     sequence_lengths: tuple[int, ...] | None = None
-    sequence_layout: Literal["contiguous", "zigzag"] = "contiguous"
+    sequence_layout: ClassVar[ContextLayout] = ContextLayout.ZIGZAG
 
     @property
     def contiguous_lengths(self) -> tuple[int, ...]:
         """Return each rank's physical width in global token order."""
-        if self.sequence_layout != "contiguous":
+        if self.sequence_layout != ContextLayout.CONTIGUOUS:
             raise ValueError("Expected contiguous context shards")
+        return self.widths
+
+    @property
+    def widths(self) -> tuple[int, ...]:
+        """Number of token columns held by each rank in either layout."""
         if self.sequence_lengths is not None:
             return self.sequence_lengths
-        from .engine import context_shard_widths
+        size = self.group.size()
+        width, extra = divmod(self.global_length, size)
+        return (width + 1,) * extra + (width,) * (size - extra)
 
-        return context_shard_widths(self.global_length, self.group.size(), False)
+
+class ContiguousShard(ContextShard):
+    """An internal sequence-ordered view for convolutions and recurrent scans."""
+
+    sequence_layout: ClassVar[ContextLayout] = ContextLayout.CONTIGUOUS
+
+
+def context_documents(
+    hidden_states: Tensor, packed: PackedDocuments | None, cp: ContextShard | None
+) -> PackedDocuments | None:
+    """Validate packed documents against the complete context."""
+    batch, local, _ = hidden_states.shape
+    if cp is not None:
+        if packed is not None:
+            raise ValueError(
+                "Pass global document boundaries in context_parallel.packed"
+            )
+        packed = cp.packed
+        if cp.widths[cp.group.rank()] != local:
+            raise ValueError("Local token count does not match the context shard")
+    if packed is not None and (
+        batch != 1
+        or sum(packed.physical_lengths) != (cp.global_length if cp else local)
+        or packed.cu_seqlens.device != hidden_states.device
+    ):
+        raise ValueError("Packed offsets must describe the complete sequence")
+    return packed
 
 
 @dataclass(frozen=True)

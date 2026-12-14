@@ -20,8 +20,6 @@ from .engine import (
     Microbatch,
     StepResult,
     _invalid_adapter_slots,
-    balances_causal_shards,
-    context_shard_widths,
     train_step,
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
@@ -30,7 +28,13 @@ from .kernels.attention import AttentionBackend
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .parallelism import ExpertParallel, Parallelism, default_ep_backend, expert_shards
+from .parallelism import (
+    ExpertParallel,
+    Parallelism,
+    SupportsContextParallel,
+    default_ep_backend,
+    expert_shards,
+)
 
 
 class ActivationCheckpointing(StrEnum):
@@ -135,20 +139,13 @@ def prepare_model(
             "model must implement configure_training() for these execution settings"
         )
     if layout.cp > 1:
-        if not getattr(model, "supports_context_parallel", False):
+        if not isinstance(model, SupportsContextParallel):
             raise ValueError("model does not support context parallelism")
-        configure_cp = getattr(model, "configure_context_parallel", None)
-        if configure_cp is None and config.attention != AttentionBackend.AUTO:
-            raise ValueError(
-                "custom model must implement configure_context_parallel() to select a CP attention backend"
-            )
-        if configure_cp is not None and not getattr(
-            model, "cp_attention_backend", None
-        ):
+        if not getattr(model, "cp_attention_backend", None):
             if config.attention == AttentionBackend.AUTO:
-                configure_cp()
+                model.configure_context_parallel()
             else:
-                configure_cp(backend=config.attention)
+                model.configure_context_parallel(backend=config.attention)
 
     tokens = config.microbatch_tokens
     if backend != "torch" and tokens is None and expert_parallel is None:
@@ -461,19 +458,16 @@ def step_utilization(
     invalid = _invalid_adapter_slots(batches, configs) if configs else False
     if rank % layout.cp == 0:
         # CP peers share documents. EP places their experts on the same mesh.
-        zigzag = balances_causal_shards(model) and layout.cp > 1
+        alignment = 2 * layout.cp if layout.cp > 1 else 1
         for batch in batches:
             if batch.packed is None:
                 rows, width = batch.input_ids.shape
                 useful.extend([width] * rows)
-                widths = (sum(context_shard_widths(width, layout.cp, zigzag)),) * rows
+                widths = (width,) * rows
             else:
                 useful.extend(batch.packed.real_lengths)
                 widths = batch.packed.physical_lengths
-                if zigzag:
-                    widths = aligned_document_lengths(widths, 2 * layout.cp)
-                elif sum(widths) < layout.cp:
-                    widths = (*widths[:-1], widths[-1] + layout.cp - sum(widths))
+            widths = aligned_document_lengths(widths, alignment)
             physical.extend(widths)
             for first, last in batch._slot_bounds or ((0, 0),) * len(widths):
                 slots.append(first)

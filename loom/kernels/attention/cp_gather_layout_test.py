@@ -4,22 +4,23 @@ import pytest
 import torch
 from torch import Tensor
 
-from loom.kernels.attention.cp_gather import Layout, arrange_kv, pack_kv, pack_kv_grads
+from loom.kernels.attention.cp_gather import arrange_kv, pack_kv, pack_kv_grads
+from loom.parallelism import ContextLayout
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     ("lengths", "layout", "spans"),
     [
-        ((7, 11, 5), "contiguous", ((3, 19),)),
-        ((12, 12), "contiguous", ((0, 12),)),
-        ((12, 12, 12), "zigzag", ((0, 6), (0, 36))),
-        ((12, 12), "zigzag", ((0, 6), (16, 24))),
+        ((7, 11, 5), ContextLayout.CONTIGUOUS, ((3, 19),)),
+        ((12, 12), ContextLayout.CONTIGUOUS, ((0, 12),)),
+        ((12, 12, 12), ContextLayout.ZIGZAG, ((0, 6), (0, 36))),
+        ((12, 12), ContextLayout.ZIGZAG, ((0, 6), (16, 24))),
     ],
 )
 def test_kv_collective_layouts_match_reference(
     lengths: tuple[int, ...],
-    layout: Layout,
+    layout: ContextLayout,
     spans: tuple[tuple[int, int], ...],
 ) -> None:
     # Noncontiguous inputs, including the dimension consumed by a vector load.
@@ -56,7 +57,7 @@ def test_kv_collective_layouts_match_reference(
 def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
     from loom.kernels.attention.cp_gather import query_regions
 
-    assert query_regions((11,), 0, "zigzag", (3, 7, 1), None) == [
+    assert query_regions((11,), 0, ContextLayout.ZIGZAG, (3, 7, 1), None) == [
         ((0, 11), ((3, 3), (7, 7), (1, 1)))
     ]
 
@@ -96,7 +97,10 @@ def test_fused_document_prefix_gather_and_adjoint(
     wire = full[torch.cat(indices)]
     for rank in range(world):
         spans = tuple(
-            span for span, _ in query_regions(shards, rank, "zigzag", lengths, window)
+            span
+            for span, _ in query_regions(
+                shards, rank, ContextLayout.ZIGZAG, lengths, window
+            )
         )
         forward, adjoint = _document_indices(
             lengths, spans, world, torch.cuda.current_stream(device)

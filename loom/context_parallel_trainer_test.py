@@ -21,6 +21,12 @@ from loom.engine import (
 )
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.adapter_routing import (
+    AdapterRouting,
+    current_adapter_routing,
+    use_adapter_routing,
+)
+from loom.layers.context import contiguous_context
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
@@ -126,6 +132,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
         dp_rank, cp_rank = divmod(rank, mesh.cp)
         assert dist.get_rank(cp_group) == cp_rank
         _check_padded_rows(cp_group, cp_rank)
+        _check_recurrent_exchange(cp_group, torch.device("cpu"))
 
         def new_model() -> GptOss:
             model = build_test_gpt_oss(
@@ -252,40 +259,32 @@ def test_mixed_adapters_cp_by_dp_match_serial_adamw(tmp_path: Path) -> None:
     run_cpu_workers(_compare_updates, tmp_path, nprocs=4)
 
 
-def test_cp_token_report_counts_real_tokens_and_starts_once() -> None:
-    pack = Microbatch(
-        torch.arange(9)[None, :], packed=PackedDocuments.from_lengths([4, 5], "cpu")
-    )
-    assert [context_token_counts(pack, (2, 4), 2, r) for r in range(2)] == [
-        (5, 3, 2),
-        (4, 3, 0),
-    ]
-
-
 def test_cp_zigzag_counts_only_owned_real_tokens_and_starts() -> None:
     batch = Microbatch(
         torch.arange(8)[None], packed=PackedDocuments.from_lengths((3, 5), "cpu")
     )
     # Both ranks own early and late chunks of both independently padded documents.
-    assert [
-        context_token_counts(batch, (3, 3), 2, rank, balance_causal=True)
-        for rank in range(2)
-    ] == [(6, 3, 2), (6, 3, 0)]
+    assert [context_token_counts(batch, (3, 3), 2, rank) for rank in range(2)] == [
+        (6, 3, 2),
+        (6, 3, 0),
+    ]
 
     # A nine-token pack grows to twelve physical positions. Its real document
     # lengths exclude the final padding token in each physical document.
     odd = Microbatch(
         torch.arange(9)[None], packed=PackedDocuments.from_lengths((4, 5), "cpu")
     )
-    assert [
-        context_token_counts(odd, (3, 4), 2, rank, balance_causal=True)
-        for rank in range(2)
-    ] == [(6, 3, 2), (6, 4, 0)]
+    assert [context_token_counts(odd, (3, 4), 2, rank) for rank in range(2)] == [
+        (6, 3, 2),
+        (6, 4, 0),
+    ]
     short = Microbatch(torch.tensor([[9, 6]]))
-    assert [
-        context_token_counts(short, (2,), 4, rank, balance_causal=True)
-        for rank in range(4)
-    ] == [(2, 1, 1), (2, 1, 0), (2, 0, 0), (2, 0, 0)]
+    assert [context_token_counts(short, (2,), 4, rank) for rank in range(4)] == [
+        (2, 1, 1),
+        (2, 1, 0),
+        (2, 0, 0),
+        (2, 0, 0),
+    ]
 
 
 def test_cp1_leaves_odd_packed_row_unpadded() -> None:
@@ -293,7 +292,7 @@ def test_cp1_leaves_odd_packed_row_unpadded() -> None:
         torch.arange(9)[None], packed=PackedDocuments.from_lengths((4, 5), "cpu")
     )
     group = Parallelism(cp=1).create_context_group()
-    prepared = prepare_microbatch(batch, group, balance_causal=True)
+    prepared = prepare_microbatch(batch, group)
     assert prepared["input_ids"] is batch.input_ids
     assert prepared["packed"] is batch.packed
     assert prepared["context_parallel"] is None
@@ -306,7 +305,7 @@ def test_cp1_leaves_odd_packed_row_unpadded() -> None:
         7,
         8,
     ]
-    assert context_token_counts(batch, (4, 5), 1, 0, balance_causal=True) == (9, 9, 2)
+    assert context_token_counts(batch, (4, 5), 1, 0) == (9, 9, 2)
 
 
 def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
@@ -315,7 +314,7 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     batch = Microbatch(
         ids, valid, PackedDocuments.from_lengths((4, 5), "cpu"), torch.tensor([0, 1])
     )
-    packed = prepare_microbatch(batch, group, balance_causal=True, pad_token_id=17)
+    packed = prepare_microbatch(batch, group, pad_token_id=17)
     shard = packed["context_parallel"]
     assert shard.sequence_layout == "zigzag"
     assert shard.global_length == 12 and shard.sequence_lengths == (6, 6)
@@ -341,13 +340,57 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     assert packed["adapter_slots"][0, mask].tolist() == (
         [0, 1, 1] if rank == 0 else [0, 1]
     )
-    dense = prepare_microbatch(
-        Microbatch(ids.expand(2, -1)), group, balance_causal=True
-    )
+    dense = prepare_microbatch(Microbatch(ids.expand(2, -1)), group)
     assert dense["input_ids"].shape == (2, 6)
     assert dense["context_parallel"].sequence_layout == "zigzag"
     for labels, mask in zip(dense["target_ids"], dense["target_mask"], strict=True):
         assert labels[mask].tolist() == ([1, 2, 3] if rank == 0 else [4, 5, 6, 7, 8])
+
+
+def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) -> None:
+    # A contiguous partition cuts the second document. Rank one has no rows
+    # for the first adapter, even though both adapters appear on every zigzag.
+    tokens = torch.arange(24, device=device)[None]
+    batch = Microbatch(
+        tokens,
+        packed=PackedDocuments.from_lengths((8, 16), device),
+        adapter_slots=tokens.ge(8).long(),
+    )
+    local = prepare_microbatch(batch, group)
+    ids = local["input_ids"]
+    cp = local["context_parallel"]
+    routing = AdapterRouting.from_tokens(local["adapter_slots"], ids, 2)
+    owned = tokens.chunk(2, dim=1)[group.rank()]
+    x = ids.unsqueeze(-1).expand(-1, -1, 512).to(torch.bfloat16).requires_grad_()
+    with use_adapter_routing(routing):
+        with contiguous_context(cp) as layout:
+            inner = current_adapter_routing()
+            assert inner is not None
+            torch.testing.assert_close(inner.slots, owned.ge(8).long().flatten())
+            assert inner.spans == (
+                ((0, 0, 8), (1, 8, 12)) if group.rank() == 0 else ((1, 0, 12),)
+            )
+            ordered = layout.to_contiguous(x)
+            torch.testing.assert_close(ordered[..., 0], owned.bfloat16())
+            with layout.attention_input(ordered) as (queries, shard):
+                assert current_adapter_routing() is routing
+                assert shard is cp
+                torch.testing.assert_close(queries, x)
+            assert current_adapter_routing() is inner
+            update = layout.to_contiguous(queries)
+            y = layout.restore(update * (1 + group.rank()))
+            # Only adapter zero trains this projection. Its contiguous
+            # shard still needs gradient contributions from both ranks.
+            projected = ordered.detach().requires_grad_(group.rank() == 0)
+            mixed = layout.restore(projected)
+        assert current_adapter_routing() is routing
+    factor = (1 + ids // 12).unsqueeze(-1)
+    torch.testing.assert_close(y, x * factor)
+    y.backward(x.detach())
+    torch.testing.assert_close(x.grad, x * factor)
+    mixed.backward(x.detach())
+    if group.rank() == 0:
+        torch.testing.assert_close(projected.grad, ordered)
 
 
 def _cuda_update_parity(rank: int, init: str) -> None:
@@ -375,6 +418,8 @@ def _cuda_update_parity(rank: int, init: str) -> None:
                     param.normal_(0, 0.03)
         model = deepcopy(serial)
         group = Parallelism(num_gpus=2, cp=2).create_context_group()
+        assert group is not None
+        _check_recurrent_exchange(group, device)
         runner = DistributedDataParallel(
             model, device_ids=[rank], find_unused_parameters=True
         )

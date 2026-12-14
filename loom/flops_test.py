@@ -10,6 +10,7 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
+from loom.models.gpt_oss import GptOss
 from loom.train import batch_flop_count, prepare_training
 
 
@@ -25,6 +26,7 @@ def visible_pairs(lengths: Sequence[int], window: int | None = None) -> int:
 
 def test_gpt_oss_gqa_window_and_active_experts() -> None:
     model = build_model("gpt-oss-20b", device="meta")
+    assert isinstance(model, GptOss)
     blocks, width, q_heads, kv_heads, head = 24, 2880, 64, 8, 64
     experts, top_k, ff, vocab = 32, 4, 2880, 201088
     lengths = [132, 3]  # Includes a partial sliding window and a saturated one.
@@ -62,6 +64,7 @@ def test_custom_models_must_report_flops(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
     base = build_model("gpt-oss-20b", device="meta")
     mixed = build_model("gpt-oss-20b", device="meta", lora_rank=8, num_adapters=4)
+    assert isinstance(base, GptOss) and isinstance(mixed, GptOss)
     workload = FlopBatch(lengths=(512, 514), lora=LoRAConfig(64, train_unembed=False))
     assert base.flop_count(workload) == mixed.flop_count(workload)
     assert base.flop_count(workload) != base.flop_count(
@@ -82,6 +85,7 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
         dtype=torch.bfloat16,
         lora_adapters=[LoRAConfig(8, train_mlp=False, train_unembed=False)],
     )
+    assert isinstance(model, GptOss)
     dense_count = batch_flop_count(model, [512, 514])
     dense = model.expert_precision("eager", pretrained=True)
     parameters = sum(p.numel() for p in model.parameters())
@@ -110,6 +114,7 @@ def test_packed_backend_switching_and_metadata() -> None:
     from loom.models.gpt_oss.packed import PackedExperts
 
     model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
+    assert isinstance(model, GptOss)
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
     for backend, expected, decode in [

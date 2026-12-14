@@ -57,11 +57,14 @@ def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     import torch
 
     from loom.models import build_model
+    from loom.models.gpt_oss import GptOss
 
     kwargs.setdefault("device", "cpu")
     kwargs.setdefault("dtype", torch.float32)
     with use_small_gpt_oss():
-        return build_model("gpt-oss-20b", **kwargs)
+        model = build_model("gpt-oss-20b", **kwargs)
+    assert isinstance(model, GptOss)
+    return model
 
 
 def build_miles_test_model(

@@ -110,7 +110,6 @@ class Attention(nn.Module):
             v,
             group=cp.group if cp else None,
             packed=cp.packed if cp else packed,
-            sequence_lengths=cp.sequence_lengths if cp else None,
         )
         return self.project_output(output, gate)
 
