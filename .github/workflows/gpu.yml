@@ -1,0 +1,54 @@
+name: GPU CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: GPU tests (${{ matrix.gpu }})
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment:
+      name: gpu-ci
+      deployment: false
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [H100, B200, B300]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - name: Run GPU tests on Modal
+        shell: bash
+        env:
+          MODAL_ENVIRONMENT: loom-ci
+          MODAL_OIDC_TRUST_ID: ${{ vars.MODAL_OIDC_TRUST_ID }}
+          MODAL_OIDC_TOKEN_FILE: ${{ runner.temp }}/modal-oidc-token
+          LOOM_GPU: ${{ matrix.gpu }}:2
+        run: |
+          set -euo pipefail
+          : "${MODAL_OIDC_TRUST_ID:?Set the trust ID in the gpu-ci environment variables}"
+          umask 077
+          trap 'rm -f "$MODAL_OIDC_TOKEN_FILE"' EXIT
+          curl --fail --silent --show-error --get \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --data-urlencode 'audience=https://modal.com/modal-labs' \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+            jq -er '.value // error("Missing GitHub identity token")' > "$MODAL_OIDC_TOKEN_FILE"
+
+          # Loom's pinned Modal 1.7.0 predates OIDC token file support.
+          uvx --python 3.14 --from modal==1.7.1.dev13 modal run modal_test.py \
+            -m gpu -n 6 --maxschedchunk=1 -q -rs
