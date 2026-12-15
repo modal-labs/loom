@@ -315,7 +315,7 @@ Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. 
 
 Local pytest-xdist workers share GPUs by default. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests use devices in local rank order. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
 
-The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Triton tuning results can be reused across CPU feature sets. Omit `-n` and `--maxschedchunk` for serial runs. Builds exclude tests and the two-layer GPT-OSS fixture.
+The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Triton tuning results can be reused across CPU feature sets. Omit `-n` and `--maxschedchunk` for serial runs.
 
 ## License
 
