@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gpu: ["H100:2", "B200:2", "B300:2"]
+        gpu: ["H200:2", "B200:2", "B300:2"]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
