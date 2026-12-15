@@ -52,10 +52,29 @@ def _gpu_order(item: pytest.Item) -> tuple[bool, int]:
 
 
 @pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    # Queue shared work before workers start waiting for dedicated devices.
-    if "PYTEST_XDIST_WORKER" in os.environ:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    # Sort after pytest applies selectors. Each Modal host takes a different
+    # stride through the same list, spreading each GPU group across hosts.
+    shard = os.environ.get("LOOM_TEST_SHARD")
+    if shard or "PYTEST_XDIST_WORKER" in os.environ:
         items.sort(key=_gpu_order)
+    if shard:
+        index, count = map(int, shard.split("/"))
+        if not 0 <= index < count:
+            raise pytest.UsageError(f"Invalid LOOM_TEST_SHARD={shard}")
+        # xdist checks collection consistency within a host. Let the runner
+        # check it across hosts before accepting the combined result.
+        if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+            Path(os.environ["LOOM_TEST_COLLECTION"]).write_text(
+                "\n".join(item.nodeid for item in items)
+            )
+        selected = items[index::count]
+        config.hook.pytest_deselected(
+            items=[item for i, item in enumerate(items) if i % count != index]
+        )
+        items[:] = selected
 
 
 @pytest.fixture(autouse=True)

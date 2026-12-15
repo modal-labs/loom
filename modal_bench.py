@@ -115,11 +115,13 @@ def _copy_tuning(source: Path, destination: Path) -> None:
         target = destination / result.relative_to(source)
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(result, target)
+            # Other shards may already be reading from the shared volume.
+            with TemporaryDirectory(dir=target.parent) as temp:
+                os.replace(shutil.copyfile(result, Path(temp) / target.name), target)
 
 
 @contextmanager
-def kernel_cache() -> Generator[dict[str, str]]:
+def kernel_cache(*, shard: int | None = None) -> Generator[dict[str, str]]:
     """Reuse compiled kernels in a child process and publish its new ones."""
     capability = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
@@ -138,9 +140,13 @@ def kernel_cache() -> Generator[dict[str, str]]:
     # TileLang treats a partially published kernel directory as a hard error.
     # Share a complete snapshot across workers and compile on local disk.
     tilelang = Path(env["TILELANG_CACHE_DIR"])
-    snapshot = directory / "tilelang.tar"
-    if snapshot.exists():
-        shutil.unpack_archive(snapshot, tilelang, filter="data")
+    # Concurrent test shards can compile different kernels. Seed each from
+    # the unsharded cache and publish to separate files to retain both sets.
+    base = directory / "tilelang.tar"
+    snapshot = base if shard is None else directory / f"tilelang-{shard}.tar"
+    source = snapshot if snapshot.exists() else base
+    if source.exists():
+        shutil.unpack_archive(source, tilelang, filter="data")
     try:
         yield env
         if tilelang.is_dir():

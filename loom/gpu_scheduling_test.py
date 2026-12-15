@@ -1,10 +1,57 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from ._testing import reserve_gpus
+
+
+def test_gpu_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from conftest import pytest_collection_modifyitems
+
+    def case(name: str, **kwargs: object) -> pytest.Item:
+        item = Mock(nodeid=name)
+        item.iter_markers.return_value = [pytest.mark.gpu(**kwargs).mark]
+        return item
+
+    items = [
+        case("pair", count=2, dedicated=True),
+        case("a"),
+        case("b"),
+        case("single", dedicated=True),
+        case("shared_pair", count=2),
+    ]
+    path = tmp_path / "collection"
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setenv("LOOM_TEST_COLLECTION", str(path))
+    for i, expected in enumerate((["a", "shared_pair", "pair"], ["b", "single"])):
+        monkeypatch.setenv("LOOM_TEST_SHARD", f"{i}/2")
+        selected = items.copy()
+        pytest_collection_modifyitems(Mock(), selected)
+        assert [item.nodeid for item in selected] == expected
+        assert path.read_text().splitlines() == [
+            "a",
+            "b",
+            "shared_pair",
+            "single",
+            "pair",
+        ]
+
+
+def test_shard_failures() -> None:
+    from modal_test import ShardResult, _summarize
+
+    ok = ShardResult("same", 0.1, 1, 0)
+    empty = ShardResult("same", 0.1, 0, 0)
+    _summarize([ok, empty])
+    with pytest.raises(RuntimeError, match="shard.*failed"):
+        _summarize([ValueError("remote failure"), ok])
+    with pytest.raises(RuntimeError, match="different tests"):
+        _summarize([ok, ShardResult("different", 0.1, 1, 0)])
+    with pytest.raises(RuntimeError, match="No tests"):
+        _summarize([empty, empty])
 
 
 def test_compiled_cache_separates_host_instructions(tmp_path: Path) -> None:
