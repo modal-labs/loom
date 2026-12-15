@@ -426,11 +426,55 @@ def _bias_add(
     tl.store(Out + offset, x.to(tl.float32) + bias.to(tl.float32), h < WIDTH)
 
 
-class _FrozenBias(Function):
+@triton.jit
+def _bias_grad(
+    Grad: tl.tensor,
+    Cu: tl.tensor,
+    Partial: tl.tensor,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+) -> None:
+    block, split, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    start = tl.load(Cu + expert)
+    end = tl.load(Cu + expert + 1)
+    col = block * COLS + tl.arange(0, COLS)
+    acc = tl.full((ROWS, COLS), 0.0, tl.float32)
+    for i in tl.range(start + split * ROWS, end, tl.num_programs(1) * ROWS):
+        row = i + tl.arange(0, ROWS)
+        offset = row[:, None].to(tl.int64) * S0 + col[None, :] * S1
+        mask = (row[:, None] < end) & (col[None, :] < WIDTH)
+        acc += tl.load(Grad + offset, mask, 0).to(tl.float32)
+    pos = (split * tl.num_programs(2) + expert) * WIDTH + col
+    tl.store(Partial + pos, tl.sum(acc, 0), col < WIDTH)
+
+
+def expert_bias_grad(grad: Tensor, cu: Tensor) -> Tensor:
+    """Reduce contiguous expert runs in FP32, including empty and skewed runs."""
+    rows, width = grad.shape
+    experts = cu.numel() - 1
+    splits = min(32, max(1, triton.cdiv(rows, 512)))
+    partial = torch.empty(
+        (splits, experts, width), device=grad.device, dtype=torch.float32
+    )
+    with torch.cuda.device(grad.device):
+        _bias_grad[(triton.cdiv(width, 128), splits, experts)](
+            grad, cu, partial, *grad.stride(), width, 64, 128
+        )
+    return partial.sum(0).to(grad.dtype)
+
+
+class _ExpertBias(Function):
     """Broadcast one BF16 bias per expert without materializing routed copies."""
 
     @staticmethod
-    def forward(ctx: FunctionCtx, x: Tensor, bias: Tensor, ids: Tensor) -> Tensor:
+    def forward(
+        ctx: FunctionCtx, x: Tensor, bias: Tensor, ids: Tensor, cu: Tensor
+    ) -> Tensor:
+        if ctx.needs_input_grad[1]:
+            ctx.save_for_backward(cu)
         rows, width = x.shape
         tile = min(2048, next_power_of_2(width))
         out = torch.empty_like(x)
@@ -441,14 +485,19 @@ class _FrozenBias(Function):
         return out
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, None, None]:
-        return grad, None, None
+    def backward(
+        ctx: FunctionCtx, grad: Tensor
+    ) -> tuple[Tensor, Tensor | None, None, None]:
+        db = (
+            expert_bias_grad(grad, ctx.saved_tensors[0])
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return grad, db, None, None
 
 
-def _add_expert_bias(x: Tensor, bias: Tensor, ids: Tensor) -> Tensor:
-    if bias.requires_grad:
-        return x + bias.index_select(0, ids).to(x.dtype)
-    return _FrozenBias.apply(x.contiguous(), bias.to(x.dtype).contiguous(), ids)
+def _add_expert_bias(x: Tensor, bias: Tensor, ids: Tensor, cu: Tensor) -> Tensor:
+    return _ExpertBias.apply(x.contiguous(), bias.to(x.dtype).contiguous(), ids, cu)
 
 
 def _pointwise_mlp(
@@ -485,7 +534,7 @@ def _pointwise_mlp(
         preactivation = project(rows, gate_up)
     if gate_up_bias is not None:
         assert expert_ids is not None
-        preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids)
+        preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
     if save_preactivation is not None:
         from .recompute import checkpointed_activation
 
@@ -531,7 +580,7 @@ def _pointwise_mlp(
     out = project(act, down)
     if down_bias is not None:
         assert expert_ids is not None
-        out = _add_expert_bias(out, down_bias, expert_ids)
+        out = _add_expert_bias(out, down_bias, expert_ids, cu)
     if down_a is not None:
         assert down_b is not None
         if low is None:

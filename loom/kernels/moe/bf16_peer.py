@@ -9,7 +9,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..autograd import Function, FunctionCtx
-from .cute_mlp import _values
+from .cute_mlp import _values, expert_bias_grad
 from .nvlink import gather_rows
 from .peer_pipeline import project_waves
 
@@ -29,9 +29,7 @@ def weight_grads(
             else grad.new_zeros((cu.numel() - 1, grad.size(1), rows.size(1)))
         )
     if bias_grad:
-        db = torch.ops.aten.segment_reduce.default(
-            grad.float(), "sum", offsets=cu, axis=0, unsafe=True
-        ).to(grad.dtype)
+        db = expert_bias_grad(grad, cu)
     return dw, db
 
 

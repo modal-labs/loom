@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 
 from .kernels.attention.cp_layout import aligned_document_lengths
+from .numerics import DType
 from .parallelism import Parallelism
 from .train import DEFAULT_MICROBATCH_TOKENS, ActivationCheckpointing
 
@@ -73,6 +74,21 @@ def add_microbatch_tokens_argument(
 
 def aligned_document_width(context: int, cp: int) -> int:
     return aligned_document_lengths((context,), 2 * cp if cp > 1 else 1)[0]
+
+
+def add_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--lr",
+        type=float,
+        help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",
+    )
+    parser.add_argument(
+        "--training-precision",
+        type=DType,
+        choices=(DType.BF16, DType.MXFP8),
+        default=DType.BF16,
+        help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
+    )
 
 
 def add_checkpoint_arguments(

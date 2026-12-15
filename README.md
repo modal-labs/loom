@@ -38,12 +38,17 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 
 ### Full fine-tuning
 
-Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on supported models. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on [supported models](loom/models/README.md). Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
 ```
+
+BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
+`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
+projections and routed experts in MXFP8. This setting is independent of
+activation checkpointing and FSDP communication.
 
 Use `--output-dir` with `examples.train` to save a distributed training checkpoint.
 
@@ -222,11 +227,11 @@ With `--fsdp` greater than one, configure each direction independently.
 - `--fsdp-all-gather native` (default) preserves stored formats. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen weights. Rounding can change routing. Packed experts stay intact.
 - `--fsdp-reduce-scatter fp32` is the default and recommended for LoRA. `mxfp8_a2a` uses stochastic rounding, MXFP8 all-to-all and FP32 accumulation. Replica all-reduces stay in FP32.
 
-LoRA and BF16/FP16 full training keep FP32 masters and AdamW moments. LoRA gradients also use FP32.
+LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32.
 
 Benchmarks report the resolved [per-parameter policies](loom/parameter_policy.py) under `numerics`.
 
-For GPT-OSS, `--expert-weights` selects the checkpoint format. `--expert-compute` selects BF16, MXFP8, MXFP4 or NVFP4. Blackwell runs all four natively. Hopper decodes quantized experts to BF16. Benchmarks report requested precision, storage and compute separately.
+For GPT-OSS LoRA, `--expert-weights` selects the checkpoint format. `--expert-compute` selects BF16, MXFP8, MXFP4 or NVFP4. Blackwell runs all four natively. Hopper decodes quantized experts to BF16. Benchmarks report requested precision, storage and compute separately.
 
 Custom models select kernels via `configure_training(config)` and expose blocks via `decoder_layers()`. EP uses `expert_sharded_parameters()` for ownership and `expert_banks()` for expert FSDP.
 

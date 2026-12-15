@@ -16,6 +16,7 @@ from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
+from ..moe import expert_operands
 from .packed import PackedExperts, eager_activation, packed_expert_formats
 
 if TYPE_CHECKING:
@@ -249,7 +250,11 @@ def routed_forward(
     gate_up, down = (
         self.native_projections()
         if isinstance(self, PackedExperts)
-        else (self.gate_up_proj.mT, self.down_proj.mT)
+        else expert_operands(
+            self.gate_up_proj.mT,
+            self.down_proj.mT,
+            getattr(self, "training_grad_rng", None),
+        )
     )
     with torch.autocast(hidden_states.device.type, enabled=False):
         out = run_moe(

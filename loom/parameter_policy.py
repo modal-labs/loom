@@ -42,8 +42,14 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
     declared = getattr(model, "weight_operand_dtypes", {})
     weights = {}
     packed_owners = {}
+    mxfp8_weights = set()
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
+        if getattr(module, "training_grad_rng", None) is not None:
+            if isinstance(module, nn.Linear):
+                mxfp8_weights.add(module.weight)
+            else:
+                mxfp8_weights.update((module.gate_up_proj, module.down_proj))
         if isinstance(module, (Linear, LoRALinear)) and module.bias is None:
             name = f"{prefix}weight"
             operands[name] = (name, module, "weight", module.weight.dtype)
@@ -89,6 +95,10 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                 continue
             storage = DType.MXFP8
             compute = backward = DType.BF16
+        elif param in mxfp8_weights:
+            layer = operand = None
+            storage = DType.from_torch(param.dtype)
+            compute = backward = DType.MXFP8
         elif isinstance(shard, BlockScaledTensor):
             layer = operand = None
             storage = shard.format

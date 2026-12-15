@@ -1,9 +1,9 @@
-"""Blackwell grouped MXFP8 training with FP32 [expert, output, input] master weights.
+"""Blackwell grouped MXFP8 training with [expert, output, input] weights.
 
 Weight codes use one E8M0 scale per 32x32 tile. Forward and dX read these
 same codes in the two GEMM orientations. X and dY use 1x32 scales for forward
 and dX, and independent 32x1 scales, within each expert, for dW. Forward and dX
-return BF16, while the native dW GEMM writes the FP32 master gradient directly.
+return BF16, while dW writes the gradient in the weight's original dtype.
 """
 
 from __future__ import annotations
@@ -16,28 +16,37 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
+from ..mxfp8_wire_cuda import _encode_sr
 from ..triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
+    from ..rounding_rng import SeedGenerator
     from .peer_pipeline import GateWaves
 
 
 @triton.jit
-def _power(maximum: tl.tensor) -> tl.tensor:
-    # The largest E4M3 input that RNE maps to finite 448 is 464.
+def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
+    # RNE maps 464 to 448. Stochastic rounding needs both neighbors finite.
+    limit: tl.constexpr = 0x600000 if STOCHASTIC else 0x680000
     bits = maximum.to(tl.int32, bitcast=True)
-    p = ((bits >> 23) & 255) - 127 - 8 + ((bits & 0x7FFFFF) > 0x680000)
+    p = ((bits >> 23) & 255) - 127 - 8 + ((bits & 0x7FFFFF) > limit)
     return tl.minimum(127, tl.maximum(-127, p))
 
 
 @triton.jit
-def _codes(x: tl.tensor, power: tl.tensor) -> tl.tensor:
-    v = x * tl.exp2((-power).to(tl.float32))
-    return tl.where(
-        tl.abs(x) < float("inf"), tl.clamp(v, -448.0, 448.0), float("nan")
-    ).to(tl.float8e4nv)
+def _codes(
+    x: tl.tensor, power: tl.tensor, state: tl.tensor = None, first: tl.tensor = 0
+) -> tl.tensor:
+    # _power bounds finite values within E4M3's rounding range. Build the
+    # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
+    inv = ((127 - power) << 23).to(tl.float32, bitcast=True)
+    v = tl.where(tl.abs(x) < float("inf"), x * inv, float("nan"))
+    if state is not None:
+        codes = _encode_sr(v, state, first, x.numel)
+        return tl.reshape(codes, x.shape).to(tl.float8e4nv, bitcast=True)
+    return v.to(tl.float8e4nv)
 
 
 @triton.jit
@@ -105,7 +114,7 @@ def _weight_parts(
     qt = torch.empty((e, k, n), dtype=q.dtype, device=q.device) if adjoint else None
     st = _scales((e, sk, sn), master.device) if adjoint else None
     _cast_weight[(n // 32, k // 32, e)](
-        master, q, qt, sf, st, n, k, *master.stride(), adjoint, tiled
+        master, q, qt, sf, st, n, k, *master.stride(), adjoint, tiled, num_warps=1
     )
     return q, sf, qt, st
 
@@ -118,6 +127,7 @@ def _cast_activation(
     SH: tl.tensor,
     QV: tl.tensor,
     SV: tl.tensor,
+    state: tl.tensor,
     K: tl.constexpr,
     X0: tl.constexpr,
     X1: tl.constexpr,
@@ -140,11 +150,13 @@ def _cast_activation(
     x = tl.load(
         X + row[:, None].to(tl.int64) * X0 + col[None, :] * X1, row[:, None] < end, 0
     ).to(tl.float32)
+    # Independent Philox blocks for each 32x32 tile and each orientation.
+    block = (mb.to(tl.int64) * (K // 32) + kb) * (32 * 32 // 16)
     if HORIZONTAL:
-        h = _power(tl.max(tl.abs(x), 1))
+        h = _power(tl.max(tl.abs(x), 1), state is not None)
         tl.store(
             QH + row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(x, h[:, None]),
+            _codes(x, h[:, None], state, block),
             row[:, None] < end,
         )
         hrow = (start // 128 + expert) * 128 + row - start
@@ -154,18 +166,24 @@ def _cast_activation(
             row < end,
         )
     if VERTICAL:
-        v = _power(tl.max(tl.abs(x), 0))
+        if HORIZONTAL:
+            block += tl.num_programs(0).to(tl.int64) * (32 * K // 16)
+        v = _power(tl.max(tl.abs(x), 0), state is not None)
         padded_row = mb * 32 + tl.arange(0, 32)
         tl.store(
             QV + padded_row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(x, v[None, :]),
+            _codes(x, v[None, :], state, block),
         )
         vgroup = (first // 4 + expert) * 4 + mb - first
         tl.store(SV + _scale_index(col, vgroup, V_SCALE_K), (v + 127).to(tl.uint8))
 
 
 def _activation_parts(
-    x: Tensor, cu: Tensor, horizontal: bool, vertical: bool
+    x: Tensor,
+    cu: Tensor,
+    horizontal: bool,
+    vertical: bool,
+    rng: SeedGenerator | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     e = cu.numel() - 1
@@ -187,6 +205,11 @@ def _activation_parts(
         if horizontal
         else None
     )
+    state = None
+    if rng is not None:
+        # Reserve the padded grid, including empty experts, without reading cu.
+        draws = blocks * 32 * k * (horizontal + vertical)
+        state = rng.reserve_rounding(draws).device_state(draws, x.device)
     _cast_activation[(blocks, k // 32)](
         x,
         cu,
@@ -194,6 +217,7 @@ def _activation_parts(
         sh,
         qv,
         sv,
+        state,
         k,
         *x.stride(),
         e,
@@ -201,6 +225,7 @@ def _activation_parts(
         scale_v_k,
         horizontal,
         vertical,
+        num_warps=1,
     )
     return qh, sh, qv, sv
 
@@ -217,6 +242,8 @@ class _ProjectionCtx(
     FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None]
 ):
     weight_shape: tuple[int, ...]
+    weight_dtype: torch.dtype
+    grad_rng: SeedGenerator | None
 
 
 class _Projection(Function):
@@ -227,11 +254,14 @@ class _Projection(Function):
         master: Tensor,
         cu: Tensor,
         waves: GateWaves | None,
+        grad_rng: SeedGenerator | None,
     ) -> Tensor:
         from ..quack import gemm
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         ctx.weight_shape = tuple(master.shape)
+        ctx.weight_dtype = master.dtype
+        ctx.grad_rng = grad_rng
         if not x.size(0):
             ctx.save_for_backward(cu, None, None, None, None)
             return x.new_empty((0, master.size(1)))
@@ -272,7 +302,7 @@ class _Projection(Function):
     @staticmethod
     def backward(
         ctx: _ProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
         from ..quack import gemm
 
         cu, qt, st, vx, vs = ctx.saved_tensors
@@ -280,14 +310,15 @@ class _Projection(Function):
         if not grad.size(0):
             return (
                 grad.new_empty((0, ctx.weight_shape[2])) if need_dx else None,
-                grad.new_zeros(ctx.weight_shape, dtype=torch.float32)
+                grad.new_zeros(ctx.weight_shape, dtype=ctx.weight_dtype)
                 if need_dw
                 else None,
                 None,
                 None,
+                None,
             )
         with torch.cuda.device(grad.device):
-            qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw)
+            qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_rng)
             dx = dw = None
             if need_dx:
                 assert qy is not None and sy is not None
@@ -309,26 +340,35 @@ class _Projection(Function):
                     _operand(vy.T, ys, -1),
                     _operand(vx, vs, -2),
                     cu_seqlens_k=padded,
-                    out_dtype=torch.float32,
+                    out_dtype=ctx.weight_dtype,
                     tuned=False,
                 )
-        return dx, dw, None, None
+        return dx, dw, None, None, None
 
 
 class MXFP8TrainingWeight:
-    """View of an optimizer-owned FP32 expert bank, quantized afresh per projection.
+    """View of an FP32 or BF16 expert bank, quantized afresh per projection.
 
     Pass two such banks to loom.layers.run_moe. The same master can be
     shared across calls, and the returned gradient accumulates on that tensor.
     No quantized state can outlive an optimizer update. Frozen masters skip
     saved vertical X and dW. A forward with dX disabled skips the W transpose.
+    With grad_rng, both dY orientations use independent stochastic rounding.
     """
 
     native_blockscaled = True
 
-    def __init__(self, master: Tensor) -> None:
-        if master.ndim != 3 or master.dtype != torch.float32 or not master.is_cuda:
-            raise ValueError("expected a CUDA FP32 [experts,output,input] master")
+    def __init__(
+        self, master: Tensor, *, grad_rng: SeedGenerator | None = None
+    ) -> None:
+        if (
+            master.ndim != 3
+            or master.dtype not in (torch.float32, torch.bfloat16)
+            or not master.is_cuda
+        ):
+            raise ValueError("expected a CUDA FP32 or BF16 [experts,output,input] bank")
+        if grad_rng is not None and grad_rng.device != master.device:
+            raise ValueError("gradient RNG and expert bank must be on the same device")
         if min(master.shape) < 1 or any(w % 32 for w in master.shape[1:]):
             raise ValueError(
                 "MXFP8 training requires positive dimensions and input/output widths divisible by 32"
@@ -336,6 +376,7 @@ class MXFP8TrainingWeight:
         if torch.cuda.get_device_capability(master.device)[0] != 10:
             raise ValueError("MXFP8 training requires a Blackwell SM100/SM103 GPU")
         self.master = master
+        self.grad_rng = grad_rng
 
     @property
     def shape(self) -> torch.Size:
@@ -361,4 +402,4 @@ class MXFP8TrainingWeight:
             raise ValueError(
                 "expected BF16 rows and contiguous int32 cumulative offsets on the master device"
             )
-        return _Projection.apply(x, self.master, cu, waves)
+        return _Projection.apply(x, self.master, cu, waves, self.grad_rng)

@@ -158,6 +158,27 @@ def test_trainable_expert_weights_and_biases(activation: str, biases: bool) -> N
         assert err < 0.02, err.item()
 
 
+def test_expert_bias_skewed_segments() -> None:
+    from loom.kernels.moe.cute_mlp import _add_expert_bias
+
+    # Empty experts, an unaligned final tile, and a long run where BF16
+    # accumulation would lose most of the unit contributions.
+    counts = [0, 3, 8193, 0, 19]
+    cu = torch.tensor([0, *counts], device="cuda").cumsum(0, dtype=torch.int32)
+    x = torch.randn(sum(counts), 192, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(
+        len(counts), 192, device=x.device, dtype=x.dtype, requires_grad=True
+    )
+    ids = torch.searchsorted(cu[1:], torch.arange(len(x), device=x.device), right=True)
+    y = _add_expert_bias(x.requires_grad_(), bias, ids, cu)
+    torch.testing.assert_close(y, x + bias[ids], rtol=0, atol=0)
+    grad = torch.randint(-5, 6, (192, len(x)), device=x.device).bfloat16().T
+    grad[:, 0] = 1
+    dx, db = torch.autograd.grad(y, (x, bias), grad)
+    expected = torch.stack([g.float().sum(0) for g in grad.split(counts)]).bfloat16()
+    assert torch.equal(dx, grad) and torch.equal(db, expected)
+
+
 def test_local_bf16_lora_matches_expanded_rows() -> None:
     from loom.layers.moe import build_moe_plan, run_moe
 

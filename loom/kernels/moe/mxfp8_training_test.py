@@ -1,5 +1,7 @@
 """Compare native F/dX/dW against independently rounded MXFP8 operands."""
 
+from __future__ import annotations
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -24,10 +26,16 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "requires_x,requires_w", [(True, True), (False, True), (True, False)]
+    "requires_x,requires_w,dtype",
+    [
+        (True, True, torch.float32),
+        (True, True, torch.bfloat16),
+        (False, True, torch.float32),
+        (True, False, torch.float32),
+    ],
 )
 def test_projection_matches_quantized_operands(
-    requires_x: bool, requires_w: bool
+    requires_x: bool, requires_w: bool, dtype: torch.dtype
 ) -> None:
     from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
 
@@ -43,7 +51,7 @@ def test_projection_matches_quantized_operands(
     x[::7] *= 16
     x.requires_grad_(requires_x)
     w = (
-        torch.randn(len(counts), k, n, device="cuda")
+        torch.randn(len(counts), k, n, device="cuda", dtype=dtype)
         .mT.detach()
         .requires_grad_(requires_w)
     )
@@ -69,7 +77,7 @@ def test_projection_matches_quantized_operands(
     if requires_x:
         refs.append(torch.cat(refdx))
     if requires_w:
-        refs.append(torch.stack(refdw))
+        refs.append(torch.stack(refdw).to(dtype))
     for got, want in zip([y, *actual], [wanted, *refs], strict=True):
         assert got.dtype == want.dtype
         delta = (got.float() - want.float()).norm() / want.float().norm()
@@ -80,17 +88,49 @@ def test_projection_matches_quantized_operands(
         )
 
 
-def test_empty_master_gradient_and_updates() -> None:
+def test_stochastic_gradient_casts_replay_independently() -> None:
+    from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.rounding_rng import SeedGenerator
+
+    # Identity weights and inputs expose the two dY casts directly in dX and dW.
+    x = torch.eye(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = x.detach().repeat(2, 1, 1).requires_grad_()
+    cu = torch.tensor([0, 0, len(x)], device=x.device, dtype=torch.int32)
+    rng = SeedGenerator(43, x.device)
+    state = rng.state_dict()
+    y = MXFP8TrainingWeight(w, grad_rng=rng).project(x, cu)
+    assert rng.state_dict() == state
+    # RNE rounds 456 to 448. SR needs a larger scale to also represent 480.
+    dy = torch.full_like(x, 456.0)
+
+    def gradients() -> tuple[torch.Tensor, torch.Tensor]:
+        dx, dw = torch.autograd.grad(y, (x, w), dy, retain_graph=True)
+        assert dw[0].count_nonzero() == 0
+        return dx, dw[1].T
+
+    first = gradients()
+    second = gradients()
+    rng.load_state_dict(state)
+    assert not torch.equal(*first)
+    for a, b, replay in zip(first, second, gradients(), strict=True):
+        assert torch.equal(a, replay) and not torch.equal(a, b)
+        assert torch.all((a == 448) | (a == 480))
+        assert (a == 480).float().mean().item() == pytest.approx(0.25, abs=0.015)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_empty_master_gradient_and_updates(dtype: torch.dtype) -> None:
     from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
 
     pytest.importorskip("quack")
-    w = torch.ones(2, 64, 64, device="cuda", requires_grad=True)
+    w = torch.ones(2, 64, 64, device="cuda", dtype=dtype, requires_grad=True)
     bank = MXFP8TrainingWeight(w)
     x = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     cu = torch.zeros(3, device=x.device, dtype=torch.int32)
     y = bank.project(x, cu)
     gx, gw = torch.autograd.grad(y.sum(), (x, w))
-    assert gx.shape == x.shape and gw.shape == w.shape and gw.count_nonzero() == 0
+    assert gx.shape == x.shape and gw.shape == w.shape and gw.dtype == w.dtype
+    assert gw.count_nonzero() == 0
     # Reuse the descriptor over an optimizer mutation of its master.
     x = torch.ones(12, 64, device=w.device, dtype=torch.bfloat16)
     cu = torch.tensor([0, 0, 12], device=w.device, dtype=torch.int32)
@@ -105,6 +145,7 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
+    w[0, 0, 0], w[0, 0, 32] = 464, -465  # Last RNE midpoint and next scale.
     q, s, qt, st = _weight_parts(w, True)
     assert qt is not None and st is not None
     assert torch.equal(q.view(torch.uint8).mT, qt.view(torch.uint8))

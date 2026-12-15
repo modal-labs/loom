@@ -83,6 +83,7 @@ class TrainingConfig:
 
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
+    training_precision: DType = DType.BF16
     experts: str = "auto"
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
@@ -97,6 +98,16 @@ class TrainingConfig:
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "training_precision", DType(self.training_precision))
+        if self.training_precision not in (DType.BF16, DType.MXFP8):
+            raise ValueError("training_precision must be bf16 or mxfp8")
+        if self.training_precision == DType.MXFP8 and (
+            self.expert_compute != DType.BF16
+            or self.expert_grad_rounding != "stochastic"
+        ):
+            raise ValueError(
+                "MXFP8 training uses stochastic rounding and excludes LoRA expert overrides"
+            )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         if self.activation_checkpointing is not None:
@@ -148,6 +159,11 @@ def prepare_model(
                 raise ValueError("combined head requires a LoRA output projection")
         head.loom_head_backend = config.head_backend
 
+    mxfp8 = config.training_precision == DType.MXFP8
+    if mxfp8 or getattr(model, "mxfp8_training", False):
+        from .models.mxfp8 import configure_mxfp8_training
+
+        configure_mxfp8_training(model, enabled=mxfp8, experts=config.experts)
     configure = getattr(model, "configure_training", None)
     if configure is not None:
         configure(config)
