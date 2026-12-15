@@ -20,7 +20,7 @@ from flash_attn.cute.interface import _flash_attn_bwd
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
-from ..fa4 import _offsets
+from ..fa4 import _offsets, _window_size
 
 
 def _groups(tokens: int, count: int) -> int:
@@ -230,6 +230,7 @@ def relative_fa4_backward(
         registers=Sm100BwdRegisters(reduce=136, compute=152, load=72, mma=72, empty=24),
     )
     score_fn, score_grad = _callbacks(width)
+    left, right = _window_size(width)
     dq, dk, dv = _flash_attn_bwd(
         q[0],
         k[0],
@@ -242,8 +243,8 @@ def relative_fa4_backward(
         max_seqlen_q=max(lengths),
         max_seqlen_k=max(kv_lengths),
         causal=True,
-        window_size_left=width - 1,
-        window_size_right=0,
+        window_size_left=left,
+        window_size_right=right,
         deterministic=True,
         score_mod=score_fn,
         score_mod_bwd=score_grad,

@@ -19,6 +19,11 @@ if TYPE_CHECKING:
     from ...engine import PackedDocuments
 
 
+def _window_size(sliding_window: int | None) -> tuple[int | None, int | None]:
+    """FA4 counts previous positions. Loom's window includes the current token."""
+    return (sliding_window - 1, 0) if sliding_window is not None else (None, None)
+
+
 # Packed backward saves these offsets even if scoring populated the cache.
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
@@ -177,8 +182,7 @@ def fa4_attention(
 
     from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
-    # FA4 counts previous positions; Loom's window includes the current token.
-    window = (sliding_window - 1, 0) if sliding_window is not None else (None, None)
+    window = _window_size(sliding_window)
     common = _AttentionOptions(
         softmax_scale=scaling,
         causal=True,
