@@ -88,6 +88,10 @@ def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
     for layer in model.modules() if scales else ():
         if not isinstance(layer, (LoRALinear, ExpertLoRA)):
             continue
+        # Extra expert slots are themselves ExpertLoRA modules. Only the
+        # parent bank knows which slot each B factor belongs to.
+        if layer.num_adapters != len(configs):
+            continue
         for slot, scale in scales.items():
             factors = layer.adapter_for_slot(slot)
             leaves = (

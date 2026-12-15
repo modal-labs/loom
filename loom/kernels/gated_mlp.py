@@ -71,7 +71,8 @@ def _dense_swiglu_backward(
         tl.store(Replay + idx, gate * up, valid)
 
 
-class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
+class _SwiGLUContext(FunctionCtx):
+    widths: tuple[int, ...]
     compressed: bool
     activation: str
 
@@ -84,10 +85,12 @@ class SwiGLU(Function):
         ctx: _SwiGLUContext,
         gate: Tensor,
         up: Tensor,
-        down_a: Tensor | None,
         save: DType,
         activation: str,
-    ) -> tuple[Tensor, Tensor | None]:
+        widths: tuple[int, ...],
+        *down_a: Tensor,
+    ) -> tuple[Tensor, ...]:
+        ctx.widths = widths
         rows, width = gate.shape
         ctx.activation = activation
         ctx.compressed = save == DType.MXFP8
@@ -97,9 +100,9 @@ class SwiGLU(Function):
                 raise ValueError("MXFP8 saves require a multiple of 16 gate/up pairs")
             values = gate.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn)
             scales = gate.new_empty((rows, width // 16), dtype=torch.uint8)
-            ctx.save_for_backward(values, scales, down_a)
+            ctx.save_for_backward(values, scales, *down_a)
         else:
-            ctx.save_for_backward(gate, up, down_a)
+            ctx.save_for_backward(gate, up, *down_a)
         act = torch.empty_like(gate)
         with torch.cuda.device(gate.device):
             _dense_swiglu[(triton.cdiv(act.numel(), 512),)](
@@ -113,18 +116,24 @@ class SwiGLU(Function):
                 512,
                 num_warps=1 if ctx.compressed else 4,
             )
-        low = act @ down_a.T if down_a is not None else None
-        return act, low
+        if not down_a:
+            return (act,)
+        lows = (x @ a.T for x, a in zip(act.split(widths), down_a, strict=True))
+        return act, *lows
 
     @staticmethod
     def backward(
-        ctx: _SwiGLUContext, grad: Tensor, dlow: Tensor | None
-    ) -> tuple[Tensor, Tensor, Tensor | None, None, None]:
-        first, second, down_a = ctx.saved_tensors
+        ctx: _SwiGLUContext, grad: Tensor, *dlows: Tensor
+    ) -> tuple[Tensor | None, ...]:
+        first, second, *down_a = ctx.saved_tensors
         grad = grad.contiguous()
         dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
-        delta = dlow @ down_a if dlow is not None and down_a is not None else None
-        replay = torch.empty_like(grad) if ctx.needs_input_grad[2] else None
+        delta = None
+        if down_a:
+            delta = torch.empty_like(grad)
+            for part, dl, a in zip(delta.split(ctx.widths), dlows, down_a, strict=True):
+                torch.mm(dl, a, out=part)
+        replay = torch.empty_like(grad) if any(ctx.needs_input_grad[5:]) else None
         with torch.cuda.device(grad.device):
             _dense_swiglu_backward[(triton.cdiv(grad.numel(), 512),)](
                 first,
@@ -139,5 +148,9 @@ class SwiGLU(Function):
                 ctx.activation,
                 512,
             )
-        da = dlow.T @ replay if dlow is not None and replay is not None else None
-        return dgate, dup, da, None, None
+        da = (
+            [dl.T @ x for dl, x in zip(dlows, replay.split(ctx.widths), strict=True)]
+            if replay is not None
+            else [None] * len(down_a)
+        )
+        return dgate, dup, None, None, None, *da

@@ -13,6 +13,7 @@ from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.train import batch_flop_count, sft_step
@@ -139,6 +140,19 @@ def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
             torch.testing.assert_close(p, live[name], atol=0, rtol=0, msg=name)
         with pytest.raises(ValueError, match="Trainer.optim_step"):
             sft_step(trainer, [Microbatch(A)])
+
+
+def test_mixed_alphas_scale_each_expert_and_dense_factor_once() -> None:
+    model = build_test_gpt_oss(
+        eager=False, lora_adapters=[LoRAConfig(4, alpha=16), LoRAConfig(3, alpha=1.5)]
+    )
+    expected = {
+        p: 0.5 if ".extra_adapters.0." in name else 4.0
+        for name, p in model.named_parameters()
+        if name.endswith(("_B", "_B.weight"))
+    }
+    assert set(expected.values()) == {0.5, 4.0}
+    assert scaled_factors(model) == expected
 
 
 def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) -> None:

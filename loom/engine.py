@@ -40,54 +40,59 @@ def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
     return None
 
 
+def _average_gradients(
+    grads: list[Tensor], copies: dist.ProcessGroup | None, world_size: int
+) -> None:
+    if not grads:
+        return
+    if copies is None:
+        # Routed backward already accumulated every source in this EP group.
+        torch._foreach_div_(grads, world_size)
+        return
+    for bucket in torch._utils._take_tensors(grads, 25 * 1024 * 1024):
+        flat = torch._utils._flatten_dense_tensors(bucket)
+        dist.all_reduce(flat, group=copies)
+        flat.div_(world_size)
+        # A large gradient has its own bucket and is reduced in place.
+        if len(bucket) > 1 or not bucket[0].is_contiguous():
+            torch._foreach_copy_(
+                bucket, torch._utils._unflatten_dense_tensors(flat, bucket)
+            )
+        # Free a packed copy before the next bucket allocates its own.
+        del flat
+
+
 def _synchronize_local_gradients(
-    parameters: list[nn.Parameter],
+    slots: list[list[nn.Parameter]],
     sharded: set[nn.Parameter],
     ep: ExpertParallel | None,
-    group: dist.ProcessGroup | None,
+    group: dist.ProcessGroup,
 ) -> None:
-    """Average over the group while summing each expert shard only with its copies."""
-    if not parameters:
+    """Agree on all used leaves in one host round trip before reducing any gradients."""
+    local = [p for params in slots for p in params]
+    if not local:
         return
-    device = parameters[0].device
     active = torch.tensor(
-        [p.grad is not None for p in parameters], dtype=torch.int32, device=device
+        [p.grad is not None for p in local], dtype=torch.int32, device=local[0].device
     )
     dist.all_reduce(active, op=dist.ReduceOp.MAX, group=group)
-    replicated_grads, shard_grads = [], []
-    for parameter, used in zip(parameters, active.tolist(), strict=True):
-        # AdamW must skip a completely inactive adapter. If any rank used this
-        # logical parameter, an empty shard participates with a zero gradient.
-        if not used:
-            continue
-        if parameter.grad is None:
-            parameter.grad = torch.zeros_like(parameter)
-        (shard_grads if parameter in sharded else replicated_grads).append(
-            parameter.grad
-        )
-
+    used = iter(active.tolist())
     world_size = dist.get_world_size(group)
-    for grads, copies in (
-        (replicated_grads, group),
-        (shard_grads, ep.replica_group if ep else None),
-    ):
-        if not grads:
-            continue
-        if copies is None:
-            # Routed backward already accumulated every source in this EP group.
-            torch._foreach_div_(grads, world_size)
-            continue
-        for bucket in torch._utils._take_tensors(grads, 25 * 1024 * 1024):
-            flat = torch._utils._flatten_dense_tensors(bucket)
-            dist.all_reduce(flat, group=copies)
-            flat.div_(world_size)
-            # A large gradient has its own bucket and is reduced in place.
-            if len(bucket) > 1 or not bucket[0].is_contiguous():
-                torch._foreach_copy_(
-                    bucket, torch._utils._unflatten_dense_tensors(flat, bucket)
-                )
-            # Free a packed copy before the next bucket allocates its own.
-            del flat
+    for params in slots:
+        # Keep a slot's bucket boundaries independent of its neighbors.
+        replicated_grads, shard_grads = [], []
+        for parameter in params:
+            # AdamW skips globally inactive leaves. If any rank used this
+            # parameter, an empty shard participates with a zero gradient.
+            if not next(used):
+                continue
+            if parameter.grad is None:
+                parameter.grad = torch.zeros_like(parameter)
+            (shard_grads if parameter in sharded else replicated_grads).append(
+                parameter.grad
+            )
+        _average_gradients(replicated_grads, group, world_size)
+        _average_gradients(shard_grads, ep.replica_group if ep else None, world_size)
 
 
 @dataclass
@@ -150,66 +155,79 @@ def _accumulate_gradients(model: nn.Module) -> Generator[None]:
         yield
 
 
+def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
+    """Batch the many small FP32 adapter norms, keeping FP32 accumulation for BF16."""
+    if all(
+        g.dtype == torch.float32 and not g.is_sparse and g.device == device
+        for g in grads
+    ):
+        return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
+
+    norms = []
+    for grad in grads:
+        if grad.is_sparse:
+            grad = grad.coalesce().values()
+        dtype = torch.promote_types(grad.dtype, torch.float32)
+        norms.append(torch.linalg.vector_norm(grad, dtype=dtype).to(device))
+    return torch.linalg.vector_norm(torch.stack(norms))
+
+
 def _reduce_and_clip(
     model: nn.Module,
-    parameters: list[nn.Parameter],
+    slots: list[list[nn.Parameter]],
+    scales: dict[int, float],
     *,
-    scale: float = 1.0,
     max_grad_norm: float = 0.0,
-) -> Tensor | None:
-    """Synchronize just these leaves, then normalize and clip their logical gradient."""
+) -> dict[int, Tensor]:
+    """Synchronize selected slots together, then normalize and clip each independently."""
     ep = getattr(model, "expert_parallel", None)
     fsdp = isinstance(model, FSDPModule)
     sharded = expert_shards(model) if ep else set()
     replicas = _training_group(model)
     if replicas is not None:
         # FSDP has already reduced its DTensor gradients in backward.
-        local = [p for p in parameters if not isinstance(p, DTensor)]
+        local = [[p for p in slots[i] if not isinstance(p, DTensor)] for i in scales]
         _synchronize_local_gradients(local, sharded, ep, replicas)
-
-    grads = [
-        p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
-        for p in parameters
-        if p.grad is not None
-    ]
-    if grads and scale != 1.0:
-        torch._foreach_mul_(grads, scale)
 
     # Count one copy of every shard. EP groups and FSDP groups may
     # intersect, so use a world reduction when both are present.
     group = dist.group.WORLD if fsdp else ep.group if ep else None
     rank = dist.get_rank(group) if group is not None else 0
     ep_size = ep.group.size() if ep else 1
-    norms = []
-    for p in parameters:
-        grad = p.grad
-        if grad is None:
-            continue
-        if isinstance(grad, DTensor):
-            mesh = grad.device_mesh
-            if mesh.ndim == 2 and mesh.get_local_rank(0) != 0:
+    norms: dict[int, Tensor] = {}
+    to_clip: dict[int, list[Tensor]] = {}
+    for i, scale in scales.items():
+        grads, owned = [], []
+        for p in slots[i]:
+            grad = p.grad
+            if grad is None:
                 continue
-            grad = grad.to_local()
-        elif rank >= (ep_size if p in sharded else 1):
-            continue
-        if grad.is_sparse:
-            grad = grad.coalesce().values()
-        dtype = torch.promote_types(grad.dtype, torch.float32)
-        norm = torch.linalg.vector_norm(grad, dtype=dtype)
-        norms.append(norm.to(parameters[0].device))
-    total_norm = torch.linalg.vector_norm(torch.stack(norms)) if norms else None
-    if group is not None and parameters:
-        square = (
-            total_norm.double().square()
-            if total_norm is not None
-            else torch.zeros((), dtype=torch.float64, device=parameters[0].device)
-        )
-        dist.all_reduce(square, group=group)
-        total_norm = square.sqrt()
-    if max_grad_norm > 0 and total_norm is not None and grads:
-        factor = (max_grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
+            if isinstance(grad, DTensor):
+                mesh = grad.device_mesh
+                count = mesh.ndim != 2 or mesh.get_local_rank(0) == 0
+                grad = grad.to_local()
+            else:
+                count = rank < (ep_size if p in sharded else 1)
+            grads.append(grad)
+            if count:
+                owned.append(grad)
+        if grads and scale != 1.0:
+            torch._foreach_mul_(grads, scale)
+        if owned:
+            norms[i] = _gradient_norm(owned, slots[i][0].device)
+        elif group is not None and slots[i]:
+            norms[i] = torch.zeros((), device=slots[i][0].device)
+        if max_grad_norm > 0 and grads:
+            to_clip[i] = grads
+
+    if group is not None and norms:
+        squares = torch.stack(list(norms.values())).double().square_()
+        dist.all_reduce(squares, group=group)
+        norms = dict(zip(norms, squares.sqrt_().unbind(), strict=True))
+    for i, grads in to_clip.items():
+        factor = (max_grad_norm / (norms[i] + 1e-6)).clamp(max=1.0)
         torch._foreach_mul_(grads, factor)
-    return total_norm
+    return norms
 
 
 @dataclass(frozen=True)
@@ -845,7 +863,7 @@ def train_step(
             for p in g["params"]
             if p.requires_grad or p.grad is not None
         ]
-        norm = _reduce_and_clip(model, parameters)
+        norm = _reduce_and_clip(model, [parameters], {0: 1.0}).get(0)
         grad_norm = norm.item() if norm is not None else 0.0
         if not math.isfinite(grad_norm):
             raise FloatingPointError("Nonfinite gradients in standalone training step")

@@ -42,7 +42,7 @@ def finalize_logits(
 
 
 class CombinedHead:
-    """Share one packed [W, B] across consecutive chunks of the same adapter."""
+    """Share a packed [W, B] across chunks of one vocabulary projection."""
 
     def __init__(
         self,
@@ -50,6 +50,8 @@ class CombinedHead:
         states: Tensor,
         vocab_size: int,
         softcap: float | None,
+        *,
+        reuse_pack: bool = False,
     ) -> None:
         if (
             not isinstance(head, LoRALinear)
@@ -71,8 +73,32 @@ class CombinedHead:
         self.head = head
         self.vocab_size = vocab_size
         self.softcap = softcap
+        self.reuse_pack = reuse_pack
         self.slot: int | None = None
-        self.packed: Tensor
+        self.packed = head.weight[:vocab_size]
+
+    def _pack(self, b: Tensor) -> None:
+        weight = self.head.weight[: self.vocab_size]
+        rank = b.size(1)
+        if self.reuse_pack and rank and self.packed.size(1) == weight.size(1) + rank:
+            # SFT has already consumed the preceding chunk's VJP. Only the
+            # adapter columns change, and padded vocabulary rows stay zero.
+            self.packed[: self.vocab_size, weight.size(1) :].copy_(b.detach())
+            return
+        self.packed = weight
+        if not rank:
+            return
+        # Align the BF16 logit adjoint to 16 bytes for cuBLAS.
+        padding = -self.vocab_size % 8
+        parts = weight, b.detach().bfloat16()
+        if padding:
+            self.packed = weight.new_empty(
+                (self.vocab_size + padding, weight.size(1) + rank)
+            )
+            torch.cat(parts, dim=1, out=self.packed[: self.vocab_size])
+            self.packed[self.vocab_size :].zero_()
+        else:
+            self.packed = torch.cat(parts, dim=1)
 
     def __call__(self, rows: Tensor, labels: Tensor, slot: int) -> Tensor:
         from ..kernels.head import CombinedLogprobs
@@ -81,23 +107,7 @@ class CombinedHead:
         a, b = factors.active_weights()
         b = b[: self.vocab_size]
         if slot != self.slot:
-            # This cache belongs to one invocation of chunked_target_logprobs.
-            # Do not retain a copy on the module across optimizer steps.
-            weight = self.head.weight[: self.vocab_size]
-            self.packed = weight
-            if b.size(1):
-                # Align the BF16 logit adjoint to 16 bytes for cuBLAS. Pad
-                # the shared pack once, ignoring arbitrary checkpoint tail rows.
-                padding = -self.vocab_size % 8
-                parts = weight, b.detach().bfloat16()
-                if padding:
-                    self.packed = weight.new_empty(
-                        (self.vocab_size + padding, weight.size(1) + b.size(1))
-                    )
-                    torch.cat(parts, dim=1, out=self.packed[: self.vocab_size])
-                    self.packed[self.vocab_size :].zero_()
-                else:
-                    self.packed = torch.cat(parts, dim=1)
+            self._pack(b)
             self.slot = slot
         z = rows @ a.bfloat16().T if a.size(0) else rows[:, :0]
         return CombinedLogprobs.apply(
@@ -269,7 +279,11 @@ def chunked_target_logprobs(
     if backend == "combined":
         assert vocab_size is not None
         widths: int | tuple[int, ...] = head_chunk_size
-        project = CombinedHead(lm_head, states, vocab_size, softcap)
+        # Differentiable scoring can replay chunks in backward. Keep its
+        # previously saved weights immutable until the graph is freed.
+        project = CombinedHead(
+            lm_head, states, vocab_size, softcap, reuse_pack=loss_scale is not None
+        )
         # Split on adapter boundaries too, so each VJP needs only one packed weight.
         routes: Iterator[int] = repeat(0)
         if routing is not None:

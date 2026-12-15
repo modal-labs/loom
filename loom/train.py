@@ -530,26 +530,22 @@ class Trainer[Batch = dict]:
 
         settings = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
         settings = {k: v for k, v in settings.items() if v is not None}
-        norms: dict[int, Tensor] = {}
         held: list[tuple[nn.Parameter, Tensor]] = []
         saved = [{k: g[k] for k in settings} for g in optimizer.param_groups]
         scaled = scaled_factors(self.model)
         try:
-            for i, scale in active.items():
-                # A scaled B factor sees a gradient smaller by alpha / rank. Undo that first.
-                for p in self._params[i] if scaled else ():
-                    if (grad := p.grad) is not None and p in scaled:
-                        local = grad.to_local() if isinstance(grad, DTensor) else grad
-                        local.mul_(scaled[p])
-                norm = _reduce_and_clip(
-                    self.model,
-                    self._params[i],
-                    scale=scale,
-                    max_grad_norm=max_grad_norm,
-                )
-                if norm is not None:
-                    norms[i] = norm
-
+            if scaled:
+                # Restore each selected B gradient before reduction and clipping.
+                for i in active:
+                    for p in self._params[i]:
+                        if (grad := p.grad) is not None and p in scaled:
+                            local = (
+                                grad.to_local() if isinstance(grad, DTensor) else grad
+                            )
+                            local.mul_(scaled[p])
+            norms = _reduce_and_clip(
+                self.model, self._params, active, max_grad_norm=max_grad_norm
+            )
             metrics = StepMetrics.from_slot_norms(norms)
             for i in metrics.skipped_slots:
                 del active[i]
