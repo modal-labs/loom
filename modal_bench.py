@@ -69,6 +69,18 @@ kernel_volumes: dict[str | PurePosixPath, modal.Volume | modal.CloudBucketMount]
 }
 
 
+def _compiled_cache_dir(root: Path, cpuinfo: str) -> Path:
+    # FA4 and other JITs persist native host code alongside GPU kernels. Two
+    # x86_64 hosts with the same GPU can differ in AVX-512 support.
+    for line in cpuinfo.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() in {"flags", "Features"} and value.strip():
+            features = " ".join(sorted(value.split()))
+            return root / ("cpu-" + hashlib.sha256(features.encode()).hexdigest()[:16])
+    # Unknown CPU features are safe to reuse only within this container.
+    return Path("/tmp/loom-compiled")
+
+
 def _kernel_cache_env(directory: Path) -> dict[str, str]:
     driver_cache = directory / "cuda"
     driver_cache.mkdir(parents=True, exist_ok=True)
@@ -109,15 +121,19 @@ def _copy_tuning(source: Path, destination: Path) -> None:
 @contextmanager
 def kernel_cache() -> Generator[dict[str, str]]:
     """Reuse compiled kernels in a child process and publish its new ones."""
-    # Compiled objects contain both host code and GPU code.
     capability = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], text=True
     ).splitlines()[0]
     machine = host_platform.machine()
-    directory = Path("/cache") / f"{machine}-sm{capability.replace('.', '')}"
+    root = Path("/cache") / f"{machine}-sm{capability.replace('.', '')}"
+    cpuinfo = Path("/proc/cpuinfo")
+    directory = _compiled_cache_dir(
+        root, cpuinfo.read_text() if cpuinfo.is_file() else ""
+    )
     env = _kernel_cache_env(directory)
     local = Path(env["TRITON_CACHE_DIR"])
-    shared = directory / "triton-tuning"
+    # Triton's tuning decisions contain no host instructions.
+    shared = root / "triton-tuning"
     _copy_tuning(shared, local)
     # TileLang treats a partially published kernel directory as a hard error.
     # Share a complete snapshot across workers and compile on local disk.
