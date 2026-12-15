@@ -6,11 +6,12 @@ See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, the MLP and the output head by default.
 
 | Architecture | Presets | Context | Multimodal | Full fine-tuning |
-| --- | --- | ---: | --- | --- |
-| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | BF16, MXFP8 |
-| [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | BF16, MXFP8 (non-FP8 presets) |
-| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | BF16, MXFP8 |
-| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | BF16, MXFP8 |
+| --- | --- | ---: | --- | :---: |
+| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | ✔️ |
+| [Qwen3](qwen3/) | `qwen3-{4b,8b}` | 40,960 | Text | ✔️ |
+| [Qwen3 FP8](qwen3/) | `qwen3-{4b,8b}-fp8` | 40,960 | Text | — |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | — |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image | — |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image | — |
@@ -19,14 +20,8 @@ LoRA adapts attention, the MLP and the output head by default.
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text | — |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | — |
 
-Use `--lora-rank 0` for full fine-tuning. The vision encoder and projector
-stay frozen. GPT-OSS expands the checkpoint experts to BF16 before training.
-
-On Blackwell, `--training-precision mxfp8` uses 32×32 weight scales and
-separate row and column scales for activations. Backward stochastically
-rounds the incoming gradients for both input and weight GEMMs.
-Routed experts and wide decoder projections use MXFP8. Narrow projections,
-routers, embeddings and the output head keep their original precision.
+On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
+On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
 
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
 pads to a multiple of twice the CP degree and gives each rank an early and a
