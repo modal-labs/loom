@@ -27,15 +27,16 @@ def test_project_heads_preserves_tail_and_token_order() -> None:
 
 
 @pytest.mark.parametrize(
-    "h,d,context,topk",
+    "n,h,d,context,topk",
     [
-        pytest.param(64, 512, 4096, 637, marks=pytest.mark.gpu(sm_min=90)),
-        pytest.param(96, 576, 32768, 2048, marks=pytest.mark.gpu(sm=(100, 103))),
+        pytest.param(301, 64, 512, 4096, 637, marks=pytest.mark.gpu(sm_min=90)),
+        pytest.param(301, 64, 576, 4096, 637, marks=pytest.mark.gpu(sm=(100, 103))),
+        pytest.param(740, 64, 512, 4096, 637, marks=pytest.mark.gpu(sm=(100, 103))),
+        pytest.param(301, 96, 576, 32768, 2048, marks=pytest.mark.gpu(sm=(100, 103))),
     ],
 )
-def test_sparse_mla_gradients(h: int, d: int, context: int, topk: int) -> None:
+def test_sparse_mla_gradients(n: int, h: int, d: int, context: int, topk: int) -> None:
     torch.manual_seed(283)
-    n = 301
     scale = 0.75 * d**-0.5
     with torch.device("cuda"):
         q = torch.randn(n, h, d, dtype=torch.bfloat16, requires_grad=True)

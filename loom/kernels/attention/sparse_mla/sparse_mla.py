@@ -108,11 +108,32 @@ class _SparseMLA(Function):
         from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
 
         q, kv, indices, sinks, out, lse = ctx.saved_tensors
-        # Many queries select the same keys. On Blackwell, recording dKV
-        # contributions avoids serializing those writers in cuDNN's chain.
+        # Many queries select the same keys. On Blackwell, pre-planning
+        # conflict-free 2-parity planes eliminates cuDNN's per-wave setup grids.
         mode = "records"
         if ctx.deterministic:
             sm = torch.cuda.get_device_capability(q.device)[0]
+            if (
+                sm == 10
+                and q.dtype == torch.bfloat16
+                and q.size(1) == 64
+                and q.size(2) in (512, 576)
+                and q.is_contiguous()
+                and kv.is_contiguous()
+                and out.is_contiguous()
+                and dout.is_contiguous()
+                and lse.is_contiguous()
+                and sinks.is_contiguous()
+                and indices.is_contiguous()
+            ):
+                from .preplanned_bwd_sm100 import (
+                    preplanned_sparse_attention_backward_sm100,
+                )
+
+                dq, dkv, d_sink = preplanned_sparse_attention_backward_sm100(
+                    q, kv, out, dout, lse, sinks, indices, ctx.scale
+                )
+                return dq, dkv, None, d_sink, None
             if sm == 9:
                 mode = "shards"
             elif sm == 10 and q.shape[1:] == (96, 576) and kv.size(0) > 16384:
