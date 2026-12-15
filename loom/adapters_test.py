@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -71,6 +72,73 @@ def test_adamw_settings_last_for_one_adapters_update() -> None:
         with pytest.raises(ValueError, match="nonnegative"):
             trainer.optim_step(weight_decay=-1.0)
         assert trainer.optim_step().grad_norm > 0
+
+
+@reference_attention()
+def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
+    torch.manual_seed(43)
+    serial = build_test_gpt_oss(eager=False, lora_adapters=[LoRAConfig(4)])
+    with torch.no_grad():
+        for p in serial.parameters():
+            if p.requires_grad:
+                p.normal_(0, 0.03)
+    model = deepcopy(serial)
+    model.lora_adapters = (LoRAConfig(4, alpha=16),)
+    model.base_model_name_or_path = "fixtures/base"
+    outputs = [
+        n for n, p in serial.named_parameters() if n.endswith(("_B", "_B.weight"))
+    ]
+    with torch.no_grad():
+        for name in outputs:
+            model.get_parameter(name).mul_(4)
+    leaves = [p for p in serial.parameters() if p.requires_grad]
+    adam = torch.optim.AdamW(leaves, lr=1e-3, eps=EPS, weight_decay=0.3)
+    with Trainer(model) as trainer:
+        for group in trainer.optimizer.param_groups:
+            group.update(eps=EPS, weight_decay=0.3)
+        for _ in range(2):
+            trainer.forward_backward(Microbatch(A))
+            metrics = trainer.optim_step(max_grad_norm=0.05)
+            adam.zero_grad(set_to_none=True)
+            scaled = {name: 4 * serial.get_parameter(name) for name in outputs}
+            logits = torch.func.functional_call(serial, scaled, (A,))
+            F.cross_entropy(logits[0, :-1], A[0, 1:]).backward()
+            norm = torch.nn.utils.clip_grad_norm_(leaves, 0.05)
+            adam.step()
+            assert metrics.grad_norm == pytest.approx(norm.item(), rel=1e-5)
+
+        def compare() -> None:
+            for name, p in model.named_parameters():
+                if p.requires_grad:
+                    ref = serial.get_parameter(name) * (4 if name in outputs else 1)
+                    torch.testing.assert_close(p, ref, atol=1e-6, rtol=1e-5, msg=name)
+
+        compare()
+        assert len(outputs) > 1 and norm > 0.05
+        (group,) = trainer.optimizer.param_groups
+        assert (group["lr"], group["weight_decay"]) == (1e-3, 0.3)
+
+        # Files hold PEFT's B and alpha. A power-of-two scale reloads exactly.
+        live = {name: p.detach().clone() for name, p in model.named_parameters()}
+        trainer.save_adapter(tmp_path / "adapter", optimizer_state=True)
+        config = json.loads((tmp_path / "adapter/loom_adapter_config.json").read_text())
+        assert (config["r"], config["lora_alpha"]) == (4, 16)
+        saved = load_file(tmp_path / "adapter/loom_adapter.safetensors")
+        torch.testing.assert_close(
+            saved["lm_head.lora_B.weight"],
+            live["lm_head.lora_B.weight"] / 4,
+            atol=0,
+            rtol=0,
+        )
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.requires_grad:
+                    p.zero_()
+        trainer.load_adapter(tmp_path / "adapter", optimizer_state=True)
+        for name, p in model.named_parameters():
+            torch.testing.assert_close(p, live[name], atol=0, rtol=0, msg=name)
+        with pytest.raises(ValueError, match="Trainer.optim_step"):
+            sft_step(trainer, [Microbatch(A)])
 
 
 def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) -> None:

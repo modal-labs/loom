@@ -284,7 +284,15 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["experts"] == "eager"
     assert (
         baseline["lora_adapters"]
-        == [{"rank": 32, "train_attn": True, "train_mlp": True, "train_unembed": False}]
+        == [
+            dict(
+                rank=32,
+                train_attn=True,
+                train_mlp=True,
+                train_unembed=False,
+                alpha=None,
+            )
+        ]
         * 2
     )
     cfg = small_gpt_oss_config()

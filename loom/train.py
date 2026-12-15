@@ -501,6 +501,8 @@ class Trainer[Batch = dict]:
         Rejected arguments leave gradients pending. Otherwise selected gradients
         are cleared even on failure.
         """
+        from .adapters import scaled_factors
+
         optimizer = self.optimizer
         selected: tuple[int, ...] = ()
         try:
@@ -531,8 +533,14 @@ class Trainer[Batch = dict]:
         norms: dict[int, Tensor] = {}
         held: list[tuple[nn.Parameter, Tensor]] = []
         saved = [{k: g[k] for k in settings} for g in optimizer.param_groups]
+        scaled = scaled_factors(self.model)
         try:
             for i, scale in active.items():
+                # A scaled B factor sees a gradient smaller by alpha / rank. Undo that first.
+                for p in self._params[i] if scaled else ():
+                    if (grad := p.grad) is not None and p in scaled:
+                        local = grad.to_local() if isinstance(grad, DTensor) else grad
+                        local.mul_(scaled[p])
                 norm = _reduce_and_clip(
                     self.model,
                     self._params[i],
@@ -559,7 +567,9 @@ class Trainer[Batch = dict]:
                 p.grad = None
             for group in optimizer.param_groups:
                 group.update(settings)
-            if active:
+            if active and scaled:
+                _step_by_scale(optimizer, scaled)
+            elif active:
                 optimizer.step()
         finally:
             for p, grad in held:
@@ -665,6 +675,28 @@ class Trainer[Batch = dict]:
         _finish_snapshot(self._counts.device, write)
 
 
+def _step_by_scale(
+    optimizer: torch.optim.Optimizer, scaled: dict[Tensor, float]
+) -> None:
+    """Move each scaled B factor at alpha / rank times the learning rate."""
+    groups = optimizer.param_groups
+    grads = {p: p.grad for g in groups for p in g["params"] if p.grad is not None}
+    base = [(g["lr"], g["weight_decay"]) for g in groups]
+    try:
+        for scale in sorted({scaled.get(p, 1.0) for p in grads}):
+            for p, grad in grads.items():
+                p.grad = grad if scaled.get(p, 1.0) == scale else None
+            for group, (lr, decay) in zip(groups, base, strict=True):
+                # The decoupled decay is lr * weight_decay, which stays as it was.
+                group.update(lr=lr * scale, weight_decay=decay / scale)
+            optimizer.step()
+    finally:
+        for p, grad in grads.items():
+            p.grad = grad
+        for group, (lr, decay) in zip(groups, base, strict=True):
+            group.update(lr=lr, weight_decay=decay)
+
+
 def _destroy_process_group() -> None:
     if dist.is_initialized():
         dist.destroy_process_group()
@@ -708,6 +740,9 @@ def _count_targets(batch: dict, slots: int) -> Tensor:
 def sft_step(trainer: Trainer, microbatches: Sequence[Microbatch]) -> StepResult:
     """Time a standalone optimizer step with a single global token mean."""
     _require_idle(trainer)
+    adapters = getattr(trainer.model, "lora_adapters", ())
+    if any(c is not None and c.scale != 1 for c in adapters):
+        raise ValueError("Adapters with alpha != rank step through Trainer.optim_step")
     try:
         return train_step(
             trainer.model,

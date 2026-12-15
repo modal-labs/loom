@@ -89,6 +89,7 @@ def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
     assert isinstance(model, Qwen3_5Moe)
     args = Namespace(
         lora_rank=32,
+        lora_alpha=32,
         experts_shared_outer_loras=True,
         hf_lora_targets=[
             "q_proj",

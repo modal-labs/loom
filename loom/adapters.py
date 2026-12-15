@@ -76,6 +76,30 @@ def _parameters(factors: _LinearFactors | ExpertLoRA) -> Iterator[torch.Tensor]:
         yield factors.lora_B.weight
 
 
+def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
+    """Each B leaf of an adapter with alpha != rank, and the alpha / rank it stores."""
+    configs = getattr(model, "lora_adapters", ())
+    scales = {
+        slot: config.scale
+        for slot, config in enumerate(configs)
+        if config is not None and config.scale != 1
+    }
+    scaled: dict[torch.Tensor, float] = {}
+    for layer in model.modules() if scales else ():
+        if not isinstance(layer, (LoRALinear, ExpertLoRA)):
+            continue
+        for slot, scale in scales.items():
+            factors = layer.adapter_for_slot(slot)
+            leaves = (
+                [factors.get_parameter(n) for n in ("gate_B", "up_B", "down_B")]
+                if isinstance(factors, ExpertLoRA)
+                else [factors.lora_B.weight]
+            )
+            for leaf in leaves:
+                scaled[leaf] = scale
+    return scaled
+
+
 def parameters_by_slot(
     model: nn.Module, optimizer: torch.optim.Optimizer
 ) -> list[list[nn.Parameter]]:
