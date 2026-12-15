@@ -9,7 +9,9 @@ overflow fold and column-unpermuting plane fold.
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
+import os
 import tempfile
 import textwrap
 from functools import lru_cache
@@ -37,11 +39,9 @@ _W4_ENQ_BIT = 0x40000000
 _W4_DUP_BIT = 0x80000000
 _FRESH_FLAG = 1 << 30
 _DEFAULT_PLANES = 8
-# Per-chunk overflow record cap (~16 GiB at D=512 -> 4 chunks for 32K queries with zero retries).
-# If an adversarial input exceeds this in one chunk, the chunk is automatically halved before bwd().
-_MAX_OVF_RECS_CAP = 8_500_000
-_MAX_EVENTS_CAP = 3_500_000
-_TARGET_CHUNK_WAVES = 56
+# Waves executed per overflow-buffer reuse window. All waves are still planned
+# in one parallel all-SM launch; each window reuses the same small ovf_buf.
+_DEFAULT_EXEC_CHUNK_WAVES = 32
 
 
 @cute.jit
@@ -262,17 +262,18 @@ def _warp_alloc_pair(
 @cute.kernel
 def _plan_waves_sm100(
     buf: tuple[cute.Pointer, ...],
-    chunk_q: Int32,
+    total_q: Int32,
     skv: Int32,
     topk: Int32,
-    w_global_base: Int32,
-    chunk_waves: Int32,
+    total_waves: Int32,
+    exec_chunk_waves: Int32,
+    ev_cap_chunk: Int32,
     wave_ctas: Int32,
     n_plan_slots: Int32,
     plane_row_base: Int32,
     num_planes: c.Constexpr,
 ) -> None:
-    """Zero-SMEM parallel wave pre-planner for one contiguous super-wave chunk."""
+    """Zero-SMEM parallel wave pre-planner across all strided waves."""
     (
         idx_ptr,
         row_bits_ptr,
@@ -283,7 +284,7 @@ def _plan_waves_sm100(
         ev_key_wave_ptr,
         ev_meta_ptr,
         first_wave_ptr,
-        global_alloc_i64_ptr,
+        chunk_alloc_i64_ptr,
     ) = buf
     slot, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
@@ -299,9 +300,11 @@ def _plan_waves_sm100(
     ovf_row_base = plane_row_base + Int32(2) * p_rows_one
 
     wl = slot
-    while wl < chunk_waves:
-        pw_global = w_global_base + wl
-        w_par = pw_global & Int32(1)
+    while wl < total_waves:
+        c_idx = wl // exec_chunk_waves
+        ev_chunk_base = Int64(c_idx) * Int64(ev_cap_chunk)
+        alloc_ptr = chunk_alloc_i64_ptr + c_idx
+        w_par = wl & Int32(1)
         par_row_off = w_par * p_rows_one
         if tid == 0:
             _view(touched_cnt_ptr, Int64(slot), 1)[0] = Int32(0)
@@ -311,10 +314,10 @@ def _plan_waves_sm100(
         while ci < total_chunks:
             ord_i = ci // chunks_per_row
             k_slot = (ci - ord_i * chunks_per_row) * 32 + lane
-            q_loc = wl * wave_ctas + ord_i
+            q_loc = ord_i * total_waves + wl
             need_enq = Int32(0)
             enq_kid = Int32(0)
-            if q_loc < chunk_q and k_slot < topk:
+            if q_loc < total_q and k_slot < topk:
                 kid = _view(idx_ptr, Int64(q_loc) * topk + k_slot, 1)[0]
                 if kid >= Int32(0) and kid < skv:
                     w_word = ord_i >> 5
@@ -382,7 +385,7 @@ def _plan_waves_sm100(
                             )
                             & Uint32(1)
                         ) != Uint32(0):
-                            ql_o = wl * wave_ctas + oi
+                            ql_o = oi * total_waves + wl
                             for ks in c.range(topk, unroll=1):
                                 if _view(idx_ptr, Int64(ql_o) * topk + ks, 1)[0] == tk:
                                     total_occ = total_occ + Int32(1)
@@ -396,21 +399,23 @@ def _plan_waves_sm100(
                             + Int64(par_row_off)
                             + Int64(rp) * Int64(skv)
                             + tk,
-                            pw_global,
+                            wl,
                         )
                     if deg > Int32(num_planes):
                         my_recs = deg - Int32(num_planes)
                         my_evs = Int32(1)
                     else:
                         _view(ovf_base_ptr, ob_base + tk, 1)[0] = Int32(-1)
-            rec0, ev_id = _warp_alloc_pair(global_alloc_i64_ptr, my_recs, my_evs, lane)
+            rec0, ev_id = _warp_alloc_pair(alloc_ptr, my_recs, my_evs, lane)
             if my_evs > Int32(0):
                 _view(ovf_base_ptr, ob_base + tk, 1)[0] = rec0
-                _view(ev_key_wave_ptr, Int64(ev_id), 1)[0] = (
-                    Int64(tk) << Int64(16)
-                ) | Int64(wl)
-                _view(ev_meta_ptr, Int64(ev_id) * 2 + 0, 1)[0] = rec0
-                _view(ev_meta_ptr, Int64(ev_id) * 2 + 1, 1)[0] = my_recs
+                if ev_id < ev_cap_chunk:
+                    ev_off = ev_chunk_base + Int64(ev_id)
+                    _view(ev_key_wave_ptr, ev_off, 1)[0] = (
+                        Int64(tk) << Int64(16)
+                    ) | Int64(wl)
+                    _view(ev_meta_ptr, ev_off * 2 + 0, 1)[0] = rec0
+                    _view(ev_meta_ptr, ev_off * 2 + 1, 1)[0] = my_recs
             ti = ti + Int32(512)
 
         cute.arch.sync_threads()
@@ -419,8 +424,8 @@ def _plan_waves_sm100(
         while ci < total_chunks:
             ord_i = ci // chunks_per_row
             k_slot = (ci - ord_i * chunks_per_row) * 32 + lane
-            q_loc = wl * wave_ctas + ord_i
-            if q_loc < chunk_q and k_slot < topk:
+            q_loc = ord_i * total_waves + wl
+            if q_loc < total_q and k_slot < topk:
                 kid = _view(idx_ptr, Int64(q_loc) * topk + k_slot, 1)[0]
                 code = Int32(-1)
                 if kid >= Int32(0) and kid < skv:
@@ -441,7 +446,7 @@ def _plan_waves_sm100(
                                 )
                                 & Uint32(1)
                             ) != Uint32(0):
-                                ql_o = wl * wave_ctas + oi
+                                ql_o = oi * total_waves + wl
                                 for ks in c.range(topk, unroll=1):
                                     if (
                                         _view(idx_ptr, Int64(ql_o) * topk + ks, 1)[0]
@@ -482,11 +487,12 @@ def _plan_waves_sm100(
 @cute.jit
 def _launch_plan_sm100(
     buf: tuple[cute.Pointer, ...],
-    chunk_q: Int32,
+    total_q: Int32,
     skv: Int32,
     topk: Int32,
-    w_global_base: Int32,
-    chunk_waves: Int32,
+    total_waves: Int32,
+    exec_chunk_waves: Int32,
+    ev_cap_chunk: Int32,
     wave_ctas: Int32,
     n_plan_slots: Int32,
     plane_row_base: Int32,
@@ -495,11 +501,12 @@ def _launch_plan_sm100(
 ) -> None:
     _plan_waves_sm100(
         buf,
-        chunk_q,
+        total_q,
         skv,
         topk,
-        w_global_base,
-        chunk_waves,
+        total_waves,
+        exec_chunk_waves,
+        ev_cap_chunk,
         wave_ctas,
         n_plan_slots,
         plane_row_base,
@@ -509,11 +516,12 @@ def _launch_plan_sm100(
 
 @triton.jit
 def _tag_fresh_kernel(
-    DestCode: tl.tensor,
+    DestCodeIn: tl.tensor,
+    DestCodeOut: tl.tensor,
     FirstWave: tl.tensor,
     chunk_q: int,
     w_global_base: int,
-    wave_ctas: int,
+    chunk_waves: int,
     topk: int,
     plane_row_base: int,
     total_plane_rows: int,
@@ -523,14 +531,14 @@ def _tag_fresh_kernel(
     offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     total_slots = chunk_q.to(tl.int64) * topk
     mask = offs < total_slots
-    code = tl.load(DestCode + offs, mask=mask, other=-1)
+    code = tl.load(DestCodeIn + offs, mask=mask, other=-1)
     rel = code - plane_row_base
     is_plane = (rel >= 0) & (rel < total_plane_rows)
     q_loc = offs // topk
-    pw_global = w_global_base + (q_loc // wave_ctas)
+    pw_global = w_global_base + (q_loc % chunk_waves)
     fw = tl.load(FirstWave + tl.where(is_plane, rel, 0), mask=mask & is_plane, other=-1)
     tagged = tl.where(is_plane & (fw == pw_global), code | (1 << 30), code)
-    tl.store(DestCode + offs, tagged, mask=mask & is_plane & (fw == pw_global))
+    tl.store(DestCodeOut + offs, tagged, mask=mask)
 
 
 @triton.jit
@@ -680,6 +688,10 @@ def _preplanned_kernel_classes() -> tuple[type[Any], type[Any]]:
         rank_bits_in_main = False
         finalize_dkv = False
 
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.rank_strided = True
+
         @cute.jit
         def make_dKV_accumulator(
             self, workspace_dKV: cute.Tensor, total_seqlen_KV: Int32, head_dim: Int32
@@ -769,26 +781,99 @@ def _preplanned_kernel_classes() -> tuple[type[Any], type[Any]]:
     class _Sync(_Base):
         pass
 
-    # CuTeDSL requires real source on disk to transform a patched __call__ without PDL.
-    call_src = inspect.getsource(dsa_mod.FlashAttentionDSABackwardSm100.__call__)
-    if "use_pdl=self.rank_shard" not in call_src:
+    # CuTeDSL requires real source on disk to transform a patched __call__.
+    # Patch __call__ to accept a wave window [w_begin, w_end) so all waves share
+    # one full-stride plan while reusing a small bounded overflow buffer per window.
+    call_src = textwrap.dedent(
+        inspect.getsource(dsa_mod.FlashAttentionDSABackwardSm100.__call__)
+    )
+    sig_anchor = "    stream: cuda.CUstream,\n"
+    loop_anchor = "    for q_offset in cutlass.range(0, problem_shape[0], q_wave_size, unroll=1):\n"
+    sum_anchor = (
+        "    if cutlass.const_expr(self.run_sum_odo and not self.rank_chain):\n"
+    )
+    dsink_anchor = (
+        "    if cutlass.const_expr(self.run_dsink):\n"
+        "        self.finalize_dSink(sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream)"
+    )
+    if (
+        "use_pdl=self.rank_shard" not in call_src
+        or sig_anchor not in call_src
+        or loop_anchor not in call_src
+        or sum_anchor not in call_src
+        or dsink_anchor not in call_src
+    ):
         raise RuntimeError(
             "Unexpected cuDNN FlashAttentionDSABackwardSm100.__call__ signature"
         )
-    mod_path = Path(tempfile.gettempdir()) / "loom_preplanned_bwd_sync_call.py"
-    mod_path.write_text(
-        "from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm100 import *\n"
-        + textwrap.dedent(call_src.replace("use_pdl=self.rank_shard", "use_pdl=False"))
+    windowed_src = (
+        call_src.replace(
+            sig_anchor,
+            sig_anchor + "    w_begin: Int32,\n    w_end: Int32,\n",
+            1,
+        )
+        .replace(
+            loop_anchor,
+            "    for q_offset in cutlass.range(w_begin * q_wave_size, w_end * q_wave_size, q_wave_size, unroll=1):\n",
+            1,
+        )
+        .replace(
+            sum_anchor,
+            sum_anchor + "        if w_begin == Int32(0):\n",
+            1,
+        )
+        .replace(
+            "        sum_OdO_grid = self._compute_sum_OdO_grid(problem_shape, self.sum_OdO_block_q)\n",
+            "            sum_OdO_grid = self._compute_sum_OdO_grid(problem_shape, self.sum_OdO_block_q)\n",
+            1,
+        )
+        .replace(
+            "        self.sum_OdO(\n",
+            "            self.sum_OdO(\n",
+            1,
+        )
+        .replace(
+            dsink_anchor,
+            "    if cutlass.const_expr(self.run_dsink):\n"
+            "        if w_begin == Int32(0):\n"
+            "            self.finalize_dSink(sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream)",
+            1,
+        )
     )
-    import importlib.util
+    # Indent the remaining lines of the sum_OdO launch block inside `if w_begin == Int32(0):`.
+    out_lines: list[str] = []
+    in_sum_block = False
+    for line in windowed_src.splitlines():
+        if line == "            self.sum_OdO(":
+            in_sum_block = True
+            out_lines.append(line)
+            continue
+        if in_sum_block:
+            if line == "        )":
+                out_lines.append("            )")
+                in_sum_block = False
+                continue
+            out_lines.append("    " + line if line else line)
+            continue
+        out_lines.append(line)
+    pdl_src = "\n".join(out_lines) + "\n"
+    if not pdl_src.lstrip().startswith("@cute.jit"):
+        pdl_src = "@cute.jit\n" + pdl_src
+    sync_src = pdl_src.replace("use_pdl=self.rank_shard", "use_pdl=False")
 
-    spec = importlib.util.spec_from_file_location(
-        "loom_preplanned_bwd_sync_call", mod_path
-    )
-    assert spec is not None and spec.loader is not None
-    sync_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sync_mod)
-    _Sync.__call__ = sync_mod.__call__
+    header = "from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm100 import *\n"
+
+    def _load_call(name: str, body: str) -> Any:
+        mod_path = Path(tempfile.gettempdir()) / f"{name}_{os.getpid()}.py"
+        mod_path.write_text(header + body)
+        spec = importlib.util.spec_from_file_location(name, mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.__call__
+
+    _PDL.__call__ = _load_call("loom_preplanned_bwd_pdl_call", pdl_src)
+    _Sync.__call__ = _load_call("loom_preplanned_bwd_sync_call", sync_src)
     return _Sync, _PDL
 
 
@@ -801,6 +886,7 @@ def _compiled_plan(num_planes: int, gpu_arch: str) -> Any:
     return cute.compile(
         _launch_plan_sm100,
         p_ptrs,
+        c.Int32(1),
         c.Int32(1),
         c.Int32(1),
         c.Int32(1),
@@ -885,123 +971,73 @@ def _compiled_bwd(
         ws_dkv,
         cutlass.Float32(1.0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        cutlass.Int32(0),
+        cutlass.Int32(1),
         options=compile_options(gpu_arch=gpu_arch),
     )
 
 
-class _Workspace:
-    def __init__(
-        self,
-        skv: int,
-        chunk_q_max: int,
-        topk: int,
-        d: int,
-        num_heads: int,
-        num_planes: int,
-        max_ovf_recs: int,
-        n_plan_slots: int,
-        device: torch.device,
-    ) -> None:
-        self.skv = skv
-        self.chunk_q_max = chunk_q_max
-        self.topk = topk
-        self.d = d
-        self.num_heads = num_heads
-        self.num_planes = num_planes
-        self.max_ovf_recs = max_ovf_recs
-        self.n_plan_slots = n_plan_slots
-
-        self.code_rows = (chunk_q_max * topk + d - 1) // d
-        self.total_plane_rows = 2 * num_planes * skv
-        self.total_ws_rows = self.code_rows + self.total_plane_rows + max_ovf_recs
-        self.ws_dkv_u8 = torch.empty(
-            (1, 1, self.total_ws_rows, d * 4), device=device, dtype=torch.uint8
-        )
-        ws_dkv_f32 = self.ws_dkv_u8.view(torch.float32).view(self.total_ws_rows, d)
-        self.dest_code_flat = self.ws_dkv_u8.view(torch.int32).view(-1)[
-            : chunk_q_max * topk
-        ]
-        self.planes_view = ws_dkv_f32[
-            self.code_rows : self.code_rows + self.total_plane_rows
-        ]
-        self.ovf_buf_view = ws_dkv_f32[
-            self.code_rows + self.total_plane_rows : self.code_rows
-            + self.total_plane_rows
-            + max_ovf_recs
-        ]
-        ws_lse_rows = ((chunk_q_max + 255) // 256) * 256
-        self.ws_lse_u8 = torch.empty(
-            (1, num_heads, ws_lse_rows, 8), device=device, dtype=torch.uint8
-        )
-
-        self.first_wave = torch.empty(
-            (2, num_planes, skv), device=device, dtype=torch.int32
-        )
-        self.ovf_acc = torch.empty((skv, d), device=device, dtype=torch.float32)
-        self.row_bits = torch.zeros(
-            (n_plan_slots, skv, 8), device=device, dtype=torch.uint32
-        )
-        self.touched_keys = torch.empty(
-            (n_plan_slots, skv), device=device, dtype=torch.int32
-        )
-        self.touched_cnt = torch.zeros(
-            (n_plan_slots,), device=device, dtype=torch.int32
-        )
-        self.ovf_base = torch.empty(
-            (n_plan_slots, skv), device=device, dtype=torch.int32
-        )
-        self.ev_key_wave = torch.empty(
-            (_MAX_EVENTS_CAP,), device=device, dtype=torch.int64
-        )
-        self.ev_meta = torch.empty(
-            (_MAX_EVENTS_CAP, 2), device=device, dtype=torch.int32
-        )
-        self.global_alloc_i64 = torch.zeros((1,), device=device, dtype=torch.int64)
-
-
-_WORKSPACE_BY_DEVICE: dict[int, _Workspace] = {}
-
-
-def _get_workspace(
-    skv: int,
-    chunk_q_max: int,
-    topk: int,
+def _fold_overflow(
+    ev_key_wave: Tensor,
+    ev_meta: Tensor,
+    ovf_buf_view: Tensor,
+    ovf_acc: Tensor,
+    n_evs: int,
+    n_recs: int,
     d: int,
-    num_heads: int,
-    num_planes: int,
-    max_ovf_recs: int,
-    n_plan_slots: int,
-    device: torch.device,
-) -> _Workspace:
-    idx = device.index or 0
-    ws = _WORKSPACE_BY_DEVICE.get(idx)
-    if (
-        ws is not None
-        and ws.skv == skv
-        and ws.chunk_q_max >= chunk_q_max
-        and ws.topk == topk
-        and ws.d == d
-        and ws.num_heads == num_heads
-        and ws.num_planes == num_planes
-        and ws.max_ovf_recs >= max_ovf_recs
-        and ws.n_plan_slots >= n_plan_slots
-    ):
-        return ws
-    # Release previous workspace before allocating a larger one.
-    _WORKSPACE_BY_DEVICE.pop(idx, None)
-    ws = _Workspace(
-        skv,
-        chunk_q_max,
-        topk,
-        d,
-        num_heads,
-        num_planes,
-        max_ovf_recs,
-        n_plan_slots,
-        device,
-    )
-    _WORKSPACE_BY_DEVICE[idx] = ws
-    return ws
+    bd: int,
+) -> None:
+    if n_evs <= 0:
+        return
+    device = ovf_acc.device
+    kw_slice = ev_key_wave[:n_evs]
+    sorted_kw, perm = torch.sort(kw_slice)
+    keys_sorted = sorted_kw >> 16
+    diff = torch.ones((n_evs,), device=device, dtype=torch.bool)
+    if n_evs > 1:
+        diff[1:] = keys_sorted[1:] != keys_sorted[:-1]
+    starts = torch.nonzero(diff, as_tuple=False).squeeze(-1).to(torch.int32)
+    ends = torch.empty_like(starts)
+    if starts.numel() > 1:
+        ends[:-1] = starts[1:]
+    ends[-1] = n_evs
+    n_uk = starts.numel()
+    if n_uk < 8192 and n_recs > 500_000:
+        seg_split = 16
+        partials = torch.empty((n_uk, seg_split, d), device=device, dtype=torch.float32)
+        _fold_ovf_seg_kernel[(n_uk, seg_split)](
+            sorted_kw,
+            perm.to(torch.int32),
+            ev_meta,
+            ovf_buf_view,
+            partials,
+            starts,
+            ends,
+            SEG_SPLIT=seg_split,
+            D=d,
+            BLOCK_D=bd,
+        )
+        _fold_ovf_merge_kernel[(n_uk,)](
+            sorted_kw,
+            starts,
+            partials,
+            ovf_acc,
+            SEG_SPLIT=seg_split,
+            D=d,
+            BLOCK_D=bd,
+        )
+    else:
+        _fold_sorted_ovf_kernel[(n_uk,)](
+            sorted_kw,
+            perm.to(torch.int32),
+            ev_meta,
+            ovf_buf_view,
+            ovf_acc,
+            starts,
+            ends,
+            D=d,
+            BLOCK_D=bd,
+        )
 
 
 def preplanned_sparse_attention_backward_sm100(
@@ -1015,8 +1051,9 @@ def preplanned_sparse_attention_backward_sm100(
     scale: float,
     *,
     num_planes: int = _DEFAULT_PLANES,
+    exec_chunk_waves: int = _DEFAULT_EXEC_CHUNK_WAVES,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Deterministic SM100/SM103 Sparse MLA backward using pre-planned 2-parity planes."""
+    """Deterministic SM100/SM103 Sparse MLA backward with decoupled strided pre-planning."""
     from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm100 import (
         _sm100_gpu_arch_flag,
     )
@@ -1034,192 +1071,179 @@ def preplanned_sparse_attention_backward_sm100(
     gpu_arch = _sm100_gpu_arch_flag(cap)
     wave_ctas = RANK_M64_WAVE
     total_waves = (tq + wave_ctas - 1) // wave_ctas
-
-    chunk_waves_cap = min(total_waves, _TARGET_CHUNK_WAVES)
-    chunk_q_max = min(tq, chunk_waves_cap * wave_ctas)
-    max_ovf_recs = min(chunk_q_max * topk, _MAX_OVF_RECS_CAP)
+    exec_cw = min(total_waves, exec_chunk_waves)
+    n_chunks = (total_waves + exec_cw - 1) // exec_cw
+    total_plane_rows = 2 * num_planes * skv
+    code_rows = (tq * topk + d - 1) // d
     n_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    n_plan_slots = min(n_sms, chunk_waves_cap)
+    n_plan_slots = min(n_sms, total_waves)
 
-    ws = _get_workspace(
-        skv, chunk_q_max, topk, d, h, num_planes, max_ovf_recs, n_plan_slots, device
+    ev_cap_chunk = max(
+        65536,
+        (exec_cw * wave_ctas * topk) // (num_planes + 1) + exec_cw * wave_ctas,
     )
-    ws.first_wave.fill_(0x7FFFFFFF)
-    ws.ovf_acc.zero_()
-
-    dq = torch.empty_like(q)
-    dkv = torch.empty_like(kv)
-    d_sink_total = torch.zeros_like(sinks)
-    d_sink_chunk = torch.empty_like(sinks)
 
     p_k = _compiled_plan(num_planes, gpu_arch)
     cu_stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     bd = next_power_of_2(d)
 
-    w_start = 0
-    while w_start < total_waves:
-        cw = min(chunk_waves_cap, total_waves - w_start)
-        while True:
-            q0 = w_start * wave_ctas
-            q1 = min(tq, q0 + cw * wave_ctas)
-            cq = q1 - q0
+    # Plan all strided waves in one all-SM launch using small temporary scratch.
+    dest_code_tmp = torch.empty((tq * topk,), device=device, dtype=torch.int32)
+    first_wave = torch.full(
+        (2, num_planes, skv), 0x7FFFFFFF, device=device, dtype=torch.int32
+    )
+    row_bits = torch.zeros((n_plan_slots, skv, 8), device=device, dtype=torch.uint32)
+    touched_keys = torch.empty((n_plan_slots, skv), device=device, dtype=torch.int32)
+    touched_cnt = torch.zeros((n_plan_slots,), device=device, dtype=torch.int32)
+    ovf_base = torch.empty((n_plan_slots, skv), device=device, dtype=torch.int32)
+    ev_key_wave = torch.empty(
+        (n_chunks, ev_cap_chunk), device=device, dtype=torch.int64
+    )
+    ev_meta = torch.empty((n_chunks, ev_cap_chunk, 2), device=device, dtype=torch.int32)
+    chunk_alloc_i64 = torch.zeros((n_chunks,), device=device, dtype=torch.int64)
 
-            q_c = q[q0:q1]
-            out_c = out[q0:q1]
-            dout_c = dout[q0:q1]
-            lse_c = lse[q0:q1]
-            idx_c = indices[q0:q1]
-            dq_c = dq[q0:q1]
-
-            ws.global_alloc_i64.zero_()
-            dest_code_c = ws.dest_code_flat[: cq * topk]
-            p_tensors = (
-                idx_c,
-                ws.row_bits,
-                ws.touched_keys,
-                ws.touched_cnt,
-                ws.ovf_base,
-                dest_code_c,
-                ws.ev_key_wave,
-                ws.ev_meta,
-                ws.first_wave,
-                ws.global_alloc_i64,
-            )
-            p_ptrs = tuple(
-                make_ptr(
-                    _CUTE_TYPES[t.dtype],
-                    t.data_ptr(),
-                    c.AddressSpace.gmem,
-                    assumed_align=16,
-                )
-                for t in p_tensors
-            )
-            p_k(
-                p_ptrs,
-                c.Int32(cq),
-                c.Int32(skv),
-                c.Int32(topk),
-                c.Int32(w_start),
-                c.Int32(cw),
-                c.Int32(wave_ctas),
-                c.Int32(min(ws.n_plan_slots, cw)),
-                c.Int32(ws.code_rows),
-                cu_stream,
-            )
-            packed = int(ws.global_alloc_i64.item())
-            n_recs = packed & 0xFFFFFFFF
-            n_evs = (packed >> 32) & 0xFFFFFFFF
-            if n_recs <= ws.max_ovf_recs and n_evs <= _MAX_EVENTS_CAP:
-                break
-            if cw == 1:
-                raise RuntimeError(
-                    f"Single-wave overflow ({n_recs} recs, {n_evs} evs) exceeds workspace cap"
-                )
-            cw = max(1, cw // 2)
-
-        _tag_fresh_kernel[(triton.cdiv(cq * topk, 1024),)](
-            dest_code_c,
-            ws.first_wave,
-            cq,
-            w_start,
-            wave_ctas,
-            topk,
-            ws.code_rows,
-            ws.total_plane_rows,
-            BLOCK=1024,
+    p_tensors = (
+        indices,
+        row_bits,
+        touched_keys,
+        touched_cnt,
+        ovf_base,
+        dest_code_tmp,
+        ev_key_wave,
+        ev_meta,
+        first_wave,
+        chunk_alloc_i64,
+    )
+    p_ptrs = tuple(
+        make_ptr(
+            _CUTE_TYPES[t.dtype],
+            t.data_ptr(),
+            c.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        for t in p_tensors
+    )
+    p_k(
+        p_ptrs,
+        c.Int32(tq),
+        c.Int32(skv),
+        c.Int32(topk),
+        c.Int32(total_waves),
+        c.Int32(exec_cw),
+        c.Int32(ev_cap_chunk),
+        c.Int32(wave_ctas),
+        c.Int32(n_plan_slots),
+        c.Int32(code_rows),
+        cu_stream,
+    )
+    packed_list = [int(v) for v in chunk_alloc_i64.tolist()]
+    c_recs = [v & 0xFFFFFFFF for v in packed_list]
+    c_evs = [(v >> 32) & 0xFFFFFFFF for v in packed_list]
+    max_chunk_recs = max(c_recs) if c_recs else 0
+    if max(c_evs, default=0) > ev_cap_chunk:
+        raise RuntimeError(
+            f"Chunk overflow events ({max(c_evs)}) exceeded ev_cap_chunk ({ev_cap_chunk})"
         )
 
-        # PDL overlap is race-free on 2-parity planes whenever every wave fills all 148 SMs.
-        use_pdl = cq >= 4 * wave_ctas
-        bwd_k = _compiled_bwd(d, d_v, h, topk, use_pdl, gpu_arch)
-        problem_shape = (
-            cutlass.Int32(cq),
-            cutlass.Int32(skv),
-            cutlass.Int32(d),
-            (cutlass.Int32(h), cutlass.Int32(1)),
-        )
+    # Free planning scratch before allocating the exact-sized dKV workspace.
+    del row_bits, touched_keys, touched_cnt, ovf_base, chunk_alloc_i64
+
+    total_ws_rows = code_rows + total_plane_rows + max_chunk_recs
+    ws_dkv_u8 = torch.empty(
+        (1, 1, total_ws_rows, d * 4), device=device, dtype=torch.uint8
+    )
+    ws_dkv_f32 = ws_dkv_u8.view(torch.float32).view(total_ws_rows, d)
+    dest_code_dst = ws_dkv_u8.view(torch.int32).view(-1)[: tq * topk]
+    planes_view = ws_dkv_f32[code_rows : code_rows + total_plane_rows]
+    ovf_buf_view = ws_dkv_f32[
+        code_rows + total_plane_rows : code_rows + total_plane_rows + max_chunk_recs
+    ]
+    _tag_fresh_kernel[(triton.cdiv(tq * topk, 1024),)](
+        dest_code_tmp,
+        dest_code_dst,
+        first_wave,
+        tq,
+        0,
+        total_waves,
+        topk,
+        code_rows,
+        total_plane_rows,
+        BLOCK=1024,
+    )
+    del dest_code_tmp
+
+    ws_lse_rows = ((tq + 255) // 256) * 256
+    ws_lse_u8 = torch.empty((1, h, ws_lse_rows, 8), device=device, dtype=torch.uint8)
+    dq = torch.empty_like(q)
+    dkv = torch.empty_like(kv)
+    d_sink = torch.empty_like(sinks)
+    ovf_acc = torch.zeros((skv, d), device=device, dtype=torch.float32)
+
+    use_pdl = tq >= 4 * wave_ctas
+    bwd_k = _compiled_bwd(d, d_v, h, topk, use_pdl, gpu_arch)
+    problem_shape = (
+        cutlass.Int32(tq),
+        cutlass.Int32(skv),
+        cutlass.Int32(d),
+        (cutlass.Int32(h), cutlass.Int32(1)),
+    )
+    q_t = to_cute_tensor(q)
+    kv_t = to_cute_tensor(kv)
+    out_t = to_cute_tensor(out)
+    dout_t = to_cute_tensor(dout)
+    lse_t = to_cute_tensor(lse)
+    sinks_t = to_cute_tensor(sinks)
+    idx_t = to_cute_tensor(indices)
+    dq_t = to_cute_tensor(dq)
+    dkv_t = to_cute_tensor(dkv)
+    dsink_t = to_cute_tensor(d_sink)
+    ws_lse_t = to_cute_tensor(ws_lse_u8)
+    ws_dkv_t = to_cute_tensor(ws_dkv_u8)
+
+    for c_idx in range(n_chunks):
+        w0 = c_idx * exec_cw
+        w1 = min(total_waves, w0 + exec_cw)
         bwd_k(
             problem_shape,
-            to_cute_tensor(q_c),
-            to_cute_tensor(kv),
-            to_cute_tensor(out_c),
-            to_cute_tensor(dout_c),
-            to_cute_tensor(lse_c),
-            to_cute_tensor(sinks),
-            to_cute_tensor(idx_c),
+            q_t,
+            kv_t,
+            out_t,
+            dout_t,
+            lse_t,
+            sinks_t,
+            idx_t,
             None,
-            to_cute_tensor(dq_c),
-            to_cute_tensor(dkv),
-            to_cute_tensor(d_sink_chunk),
-            to_cute_tensor(ws.ws_lse_u8),
-            to_cute_tensor(ws.ws_dkv_u8),
+            dq_t,
+            dkv_t,
+            dsink_t,
+            ws_lse_t,
+            ws_dkv_t,
             cutlass.Float32(scale),
             cu_stream,
+            cutlass.Int32(w0),
+            cutlass.Int32(w1),
         )
-        d_sink_total.add_(d_sink_chunk)
+        _fold_overflow(
+            ev_key_wave[c_idx],
+            ev_meta[c_idx],
+            ovf_buf_view,
+            ovf_acc,
+            c_evs[c_idx],
+            c_recs[c_idx],
+            d,
+            bd,
+        )
 
-        if n_evs > 0:
-            kw_slice = ws.ev_key_wave[:n_evs]
-            sorted_kw, perm = torch.sort(kw_slice)
-            keys_sorted = sorted_kw >> 16
-            diff = torch.ones((n_evs,), device=device, dtype=torch.bool)
-            if n_evs > 1:
-                diff[1:] = keys_sorted[1:] != keys_sorted[:-1]
-            starts = torch.nonzero(diff, as_tuple=False).squeeze(-1).to(torch.int32)
-            ends = torch.empty_like(starts)
-            if starts.numel() > 1:
-                ends[:-1] = starts[1:]
-            ends[-1] = n_evs
-            n_uk = starts.numel()
-            if n_uk < 8192 and n_recs > 500_000:
-                seg_split = 16
-                partials = torch.empty(
-                    (n_uk, seg_split, d), device=device, dtype=torch.float32
-                )
-                _fold_ovf_seg_kernel[(n_uk, seg_split)](
-                    sorted_kw,
-                    perm.to(torch.int32),
-                    ws.ev_meta,
-                    ws.ovf_buf_view,
-                    partials,
-                    starts,
-                    ends,
-                    SEG_SPLIT=seg_split,
-                    D=d,
-                    BLOCK_D=bd,
-                )
-                _fold_ovf_merge_kernel[(n_uk,)](
-                    sorted_kw,
-                    starts,
-                    partials,
-                    ws.ovf_acc,
-                    SEG_SPLIT=seg_split,
-                    D=d,
-                    BLOCK_D=bd,
-                )
-            else:
-                _fold_sorted_ovf_kernel[(n_uk,)](
-                    sorted_kw,
-                    perm.to(torch.int32),
-                    ws.ev_meta,
-                    ws.ovf_buf_view,
-                    ws.ovf_acc,
-                    starts,
-                    ends,
-                    D=d,
-                    BLOCK_D=bd,
-                )
-
-        w_start += cw
+    del ws_lse_u8, ev_key_wave, ev_meta
 
     _final_fold_planes_kernel[(skv,)](
-        ws.planes_view,
-        ws.ovf_acc,
-        ws.first_wave,
+        planes_view,
+        ovf_acc,
+        first_wave,
         dkv,
         skv,
         NUM_PLANES=num_planes,
         D=d,
         BLOCK_D=bd,
     )
-    return dq, dkv, d_sink_total
+    return dq, dkv, d_sink
