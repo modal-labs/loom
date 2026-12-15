@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gpu: [H100, B200, B300]
+        gpu: ["H100:2", "B200:2", "B300:2"]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -37,7 +37,7 @@ jobs:
           MODAL_ENVIRONMENT: loom-ci
           MODAL_OIDC_TRUST_ID: ${{ vars.MODAL_OIDC_TRUST_ID }}
           MODAL_OIDC_TOKEN_FILE: ${{ runner.temp }}/modal-oidc-token
-          LOOM_GPU: ${{ matrix.gpu }}:2
+          LOOM_GPU: ${{ matrix.gpu }}
         run: |
           set -euo pipefail
           : "${MODAL_OIDC_TRUST_ID:?Set the trust ID in the gpu-ci environment variables}"
