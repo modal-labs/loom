@@ -5,6 +5,7 @@ import torch
 
 from loom.engine import _deterministic_training
 
+from .preplanned_bwd_sm100 import preplanned_sparse_attention_backward_sm100
 from .sparse_mla import project_heads, sparse_mla
 
 
@@ -68,4 +69,40 @@ def test_sparse_mla_gradients(n: int, h: int, d: int, context: int, topk: int) -
     for a, b in zip((out, *grads), (ref, *expected), strict=True):
         assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
     for a, b in zip(grads, repeated, strict=True):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("d", [512, 576])
+def test_preplanned_bwd_multi_window_matches_single_window(d: int) -> None:
+    from cudnn.deepseek_sparse_attention import sparse_attention_forward_wrapper
+
+    torch.manual_seed(17)
+    n, h, context, topk = 740, 64, 4096, 637
+    scale = 0.75 * d**-0.5
+    with torch.device("cuda"):
+        q = torch.randn(n, h, d, dtype=torch.bfloat16)
+        kv = torch.randn(context, d, dtype=torch.bfloat16)
+        dy = torch.randn(n, h, 512, dtype=torch.bfloat16)
+        sinks = torch.linspace(-4, 12, h)
+        indices = torch.arange(topk, dtype=torch.int32).expand(n, -1).clone()
+        indices[:, :128] += torch.arange(n, dtype=torch.int32)[:, None]
+        indices[:, 128:] += n
+        indices[2, 1] = indices[2, 0]
+
+    fwd = sparse_attention_forward_wrapper(
+        q, kv, indices, attn_sink=sinks, softmax_scale=scale
+    )
+    single = preplanned_sparse_attention_backward_sm100(
+        q, kv, fwd["out"], dy, fwd["lse"], sinks, indices, scale, exec_chunk_waves=32
+    )
+    multi = preplanned_sparse_attention_backward_sm100(
+        q, kv, fwd["out"], dy, fwd["lse"], sinks, indices, scale, exec_chunk_waves=2
+    )
+    repeated = preplanned_sparse_attention_backward_sm100(
+        q, kv, fwd["out"], dy, fwd["lse"], sinks, indices, scale, exec_chunk_waves=2
+    )
+    for a, b in zip(single, multi, strict=True):
+        assert (a.float() - b.float()).norm() <= 1e-4 * b.float().norm()
+    for a, b in zip(multi, repeated, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
