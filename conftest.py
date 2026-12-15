@@ -34,7 +34,7 @@ class _GPURequirement:
     count: int = 1
     sm: tuple[int, ...] | None = None
     sm_min: int = 0
-    shared: bool = False
+    dedicated: bool = False
 
     def supports(self, sm: int) -> bool:
         return sm >= self.sm_min and (self.sm is None or sm in self.sm)
@@ -80,9 +80,9 @@ def _gpu_access(
 
     # Local xdist workers have separate base directories under one run directory.
     directory = tmp_path_factory.getbasetemp().parent
-    shared = all(r.shared for r in requirements)
+    dedicated = any(r.dedicated for r in requirements)
     with (
-        reserve_gpus(directory, devices, count, shared=shared) as assigned,
+        reserve_gpus(directory, devices, count, dedicated=dedicated) as assigned,
         torch.cuda.device(assigned[0]),
     ):
         try:

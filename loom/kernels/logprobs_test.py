@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-pytestmark = pytest.mark.gpu(shared=True)
+pytestmark = pytest.mark.gpu
 
 
 @pytest.mark.parametrize(("index_dtype", "k"), [(torch.int64, 1), (torch.int32, 3)])

@@ -21,12 +21,12 @@ if TYPE_CHECKING:
 
 @contextmanager
 def reserve_gpus(
-    directory: Path, devices: list[int], count: int, *, shared: bool
+    directory: Path, devices: list[int], count: int, *, dedicated: bool = False
 ) -> Generator[list[int]]:
     """Reserve one compatible GPU or the first `count` local ranks until teardown."""
     import fcntl
 
-    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    mode = fcntl.LOCK_EX if dedicated else fcntl.LOCK_SH
     with ExitStack() as stack:
         locks = {
             i: stack.enter_context((directory / f"gpu-{i}.lock").open("a"))

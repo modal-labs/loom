@@ -27,21 +27,23 @@ def test_gpu_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB)
     )
 
-    with reserve_gpus(tmp_path, [0], 1, shared=True):
-        with reserve_gpus(tmp_path, [0], 1, shared=True) as shared:
-            assert shared == [0]
-        with reserve_gpus(tmp_path, [0, 1], 1, shared=False) as exclusive:
+    with reserve_gpus(tmp_path, [0], 1):
+        with reserve_gpus(tmp_path, [0, 1], 2) as shared:
+            assert shared == [0, 1]
+            with reserve_gpus(tmp_path, [0, 1], 2) as other:
+                assert other == shared
+        with reserve_gpus(tmp_path, [0, 1], 1, dedicated=True) as exclusive:
             assert exclusive == [1]
         with (
             pytest.raises(BlockingIOError),
-            reserve_gpus(tmp_path, [0, 1], 2, shared=False),
+            reserve_gpus(tmp_path, [0, 1], 2, dedicated=True),
         ):
-            pytest.fail("a distributed test overlapped a shared test")
+            pytest.fail("a dedicated test overlapped a shared test")
 
-    with reserve_gpus(tmp_path, [0, 1], 2, shared=False):
+    with reserve_gpus(tmp_path, [0, 1], 2, dedicated=True):
         for i in (0, 1):
             with (
                 pytest.raises(BlockingIOError),
-                reserve_gpus(tmp_path, [i], 1, shared=True),
+                reserve_gpus(tmp_path, [i], 1),
             ):
-                pytest.fail("a shared test overlapped a distributed test")
+                pytest.fail("a shared test overlapped a dedicated test")

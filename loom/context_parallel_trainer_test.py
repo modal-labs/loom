@@ -453,6 +453,6 @@ def _cuda_update_parity(rank: int, init: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm=(90, 100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(90, 100, 103))
 def test_bf16_fa4_cp2_matches_serial_adamw(tmp_path: Path) -> None:
     mp.spawn(_cuda_update_parity, args=((tmp_path / "nccl-init").as_uri(),), nprocs=2)

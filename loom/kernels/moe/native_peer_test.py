@@ -360,7 +360,7 @@ def _worker(rank: int, store: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm=(100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 def test_blockscaled_peer_reuse_matches_native_all_to_all(peer_store: str) -> None:
     torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)
 
@@ -520,6 +520,6 @@ def _bf16_worker(rank: int, store: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm=(90, 100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(90, 100, 103))
 def test_bf16_peer_matches_all_to_all(peer_store: str) -> None:
     torch.multiprocessing.spawn(_bf16_worker, args=(peer_store,), nprocs=2)

@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from .residual import residual_attention
 
 
-@pytest.mark.gpu(sm_min=90, shared=True)
+@pytest.mark.gpu(sm_min=90)
 def test_residual_attention_mixed_blocks() -> None:
     torch.manual_seed(79)
     for n, heads, width in ((3, 1, 2304), (2, 4, 2304), (9, 3, 4608)):
@@ -40,7 +40,7 @@ def test_residual_attention_mixed_blocks() -> None:
             assert (g.float() - ref.float()).norm() < 1e-3 * ref.float().norm()
 
 
-@pytest.mark.gpu(sm_min=90, shared=True)
+@pytest.mark.gpu(sm_min=90)
 def test_residual_attention_raw_values() -> None:
     torch.manual_seed(5)
     width = 7168

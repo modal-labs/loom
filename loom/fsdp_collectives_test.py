@@ -221,7 +221,7 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
                 not dist.is_gloo_available(), reason="requires Gloo"
             ),
         ),
-        pytest.param("nccl", marks=pytest.mark.gpu(count=2)),
+        pytest.param("nccl", marks=pytest.mark.gpu(count=2, dedicated=True)),
     ],
 )
 def test_mixed_mxfp8_wire_format(tmp_path: Path, backend: str) -> None:

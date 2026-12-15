@@ -162,6 +162,6 @@ def _worker(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm_min=90)
+@pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
 def test_packed_kda_uneven_context_parallel(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)

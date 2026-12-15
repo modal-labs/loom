@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-pytestmark = pytest.mark.gpu(sm=(100, 103), shared=True)
+pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:

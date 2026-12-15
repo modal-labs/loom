@@ -313,7 +313,7 @@ uv run ty check
 
 Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
 
-Local pytest-xdist workers reserve GPUs for each test. Single-GPU tests should use `device="cuda"` to follow the assigned device. Distributed tests reserve devices in local rank order. Access is exclusive by default. Small independent tests can opt into `@pytest.mark.gpu(shared=True)` to overlap with other shared tests. Keep NCCL, peer-memory and persistent kernels exclusive.
+Local pytest-xdist workers share GPUs by default. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests use devices in local rank order. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
 
 The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Triton tuning results can be reused across CPU feature sets. Omit `-n` and `--maxschedchunk` for serial runs. Builds exclude tests and the two-layer GPT-OSS fixture.
 
