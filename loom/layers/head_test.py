@@ -106,10 +106,12 @@ def test_combined_head_mixed_adapters_and_updated_weights(
     torch.manual_seed(610)
     base = torch.nn.Linear(64, 2301, bias=False, device="cuda", dtype=torch.bfloat16)
     head = LoRALinear(
-        base.requires_grad_(False), 16, num_adapters=4, slot_ranks=(16, 0, 8, 4)
+        base.requires_grad_(False), 16, num_adapters=5, slot_ranks=(16, 16, 0, 8, 4)
     )
     head.loom_head_backend = "combined"
-    slots = torch.tensor([[0] * 7 + [1] * 2 + [2] * 4], device="cuda")
+    # Reuse the packed base for slots 0 and 1, then handle an omitted head
+    # and a rank change. Slot 4 remains idle.
+    slots = torch.tensor([[0] * 7 + [1] * 4 + [2] * 2 + [3] * 4], device="cuda")
     ids = torch.randint(vocab_size, slots.shape, device="cuda")
     route = AdapterRouting.from_tokens(slots, ids, head.num_adapters)
     mask = torch.arange(ids.numel(), device="cuda").view_as(ids) % 3 != 1

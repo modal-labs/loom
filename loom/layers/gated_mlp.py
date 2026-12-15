@@ -7,7 +7,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..numerics import DType
-from .linear import _project, project_lora_a, single_bf16_adapter
+from .linear import BF16Adapters, bf16_adapters, project_lora_a
 from .moe_config import MoEActivation
 
 
@@ -53,41 +53,43 @@ def gated_mlp(
     rows = x.reshape(-1, x.size(-1))
 
     def project(
-        layer: nn.Module,
-        factors: tuple[Tensor, Tensor, Tensor] | None,
-        low: Tensor | None,
+        layer: nn.Module, factors: BF16Adapters | None, lows: list[Tensor]
     ) -> Tensor:
         if factors is None:
             return layer(x).reshape(rows.size(0), -1).contiguous()
-        weight, a, b = factors
-        if low is None:
-            low = project_lora_a(rows, a)
-        return _project(rows, weight).addmm_(low, b.T)
+        return factors.project(rows, tuple(lows) or factors.project_a(rows))
 
-    gate_factors, up_factors = single_bf16_adapter(gate), single_bf16_adapter(up)
-    gate_low = up_low = None
-    if gate_factors is not None and up_factors is not None:
-        # Share the input read and dX reduction. Keep both BF16 slices 16-byte
-        # aligned so the B GEMMs can use the same cuBLAS epilogues.
-        ga, ua = gate_factors[1], up_factors[1]
-        if ga.size(0) % 8 == ua.size(0) % 8 == 0:
-            low = project_lora_a(rows, torch.cat((ga, ua)))
-            gate_low, up_low = low.split((ga.size(0), ua.size(0)), dim=-1)
+    gate_factors = bf16_adapters(gate, rows.size(0))
+    up_factors = bf16_adapters(up, rows.size(0))
+    gate_low, up_low = [], []
+    if (
+        gate_factors is not None
+        and up_factors is not None
+        and gate_factors.widths == up_factors.widths
+        and all(a.size(0) % 8 == 0 for a in (*gate_factors.a, *up_factors.a))
+    ):
+        # Share the input read and dX reduction for each adapter.
+        for part, ga, ua in zip(
+            rows.split(gate_factors.widths), gate_factors.a, up_factors.a, strict=True
+        ):
+            low = project_lora_a(part, torch.cat((ga, ua)))
+            g, u = low.split((ga.size(0), ua.size(0)), dim=-1)
+            gate_low.append(g)
+            up_low.append(u)
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
         return down(activate(g, u).view(*x.shape[:-1], -1))
-    factors = single_bf16_adapter(down)
-    act, low = SwiGLU.apply(
+    factors = bf16_adapters(down, rows.size(0))
+    act, *lows = SwiGLU.apply(
         g,
         u,
-        factors[1] if factors else None,
         save_preactivation or DType.BF16,
         activation.value,
+        factors.widths if factors else (),
+        *(factors.a if factors else ()),
     )
     del g, u
     if factors is None:
         return down(act.view(*x.shape[:-1], -1))
-    weight, _, b = factors
-    out = _project(act, weight).addmm_(low, b.T)
-    return out.view(*x.shape[:-1], -1)
+    return factors.project(act, tuple(lows)).view(*x.shape[:-1], -1)

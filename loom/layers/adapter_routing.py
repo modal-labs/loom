@@ -6,6 +6,7 @@ from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,12 @@ class AdapterRouting:
 
     slots: Tensor
     spans: tuple[tuple[int, int, int], ...]
+
+    @cached_property
+    def ends(self) -> Tensor:
+        """Share the active span boundaries across grouped projections."""
+        ends = [stop for _, _, stop in self.spans]
+        return self.slots.new_tensor(ends, dtype=torch.int32)
 
     @classmethod
     def from_tokens(

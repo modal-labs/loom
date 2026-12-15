@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import faulthandler
+import math
 import os
 import socket
 import time
@@ -61,7 +62,9 @@ def _compare(rank: int, mesh: Parallelism) -> None:
 
     with Trainer(model, config, lr=0.001) as trainer:
 
-        def step(slot: int, rows: list[Tensor], lr: float, **adamw: Any) -> None:
+        def serial_step(
+            slot: int, rows: list[Tensor], lr: float, **adamw: Any
+        ) -> float:
             # A larger epsilon keeps Adam from amplifying reduction differences.
             settings: dict[str, Any] = {"betas": (0.9, 0.999), "weight_decay": 0.01}
             settings.update(adamw, lr=lr, eps=1e-4)
@@ -73,8 +76,14 @@ def _compare(rank: int, mesh: Parallelism) -> None:
                 (loss / count(rows)).backward()
             norm = torch.nn.utils.clip_grad_norm_(serial.parameters(), 0.05)
             adam.step()
-            actual = trainer.optim_step(slot=slot, max_grad_norm=0.05, **settings)
-            assert actual.grad_norm == pytest.approx(norm.item(), rel=3e-5)
+            return norm.item()
+
+        def step(slot: int, rows: list[Tensor], lr: float, **adamw: Any) -> None:
+            expected = serial_step(slot, rows, lr, **adamw)
+            actual = trainer.optim_step(
+                slot=slot, max_grad_norm=0.05, lr=lr, eps=1e-4, **adamw
+            )
+            assert actual.grad_norm == pytest.approx(expected, rel=3e-5)
 
         # Give A existing moments before B steps in the middle of A's accumulation.
         trainer.forward_backward(Microbatch(a[replica]))
@@ -108,6 +117,13 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             (0.9, 0.999),
             1e-8,
         )
+
+        # The combined reduction must normalize and clip A and B independently,
+        # including when only replica zero contributed to B.
+        trainer.forward_backward(mixed if replica == 0 else Microbatch(a[replica]))
+        expected_norm = math.hypot(serial_step(0, a, 0.002), serial_step(1, [b], 0.002))
+        both = trainer.optim_step(lr=0.002, eps=1e-4, max_grad_norm=0.05)
+        assert both.grad_norm == pytest.approx(expected_norm, rel=3e-5)
 
         sharded = expert_shards(model) if mesh.ep > 1 else set()
         for name, p in model.named_parameters():

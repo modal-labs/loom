@@ -112,6 +112,8 @@ def test_fused_adapter_add_matches_cat_with_strided_adjoint(
 
 @pytest.mark.gpu
 def test_single_active_adapter_uses_stacked_qkv() -> None:
+    from loom.kernels.moe.grouped_linear import grouped_linear
+
     device = torch.device("cuda")
     layers = _projections(device, torch.bfloat16)
     reference = deepcopy(layers)
@@ -121,11 +123,16 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
     other = x.detach().clone().requires_grad_()
     with (
         use_adapter_routing(routing),
-        patch.object(F, "linear", wraps=F.linear) as calls,
+        patch(
+            "loom.kernels.moe.grouped_linear.grouped_linear", wraps=grouped_linear
+        ) as calls,
     ):
         outputs = project_attention_qkv(x, layers)
-        assert calls.call_count == 3 + 1 + 3
-        expected = tuple(layer(other) for layer in reference)
+        assert calls.call_count == 1 + 3
+    expected = tuple(
+        F.linear(other, layer.weight) + layer._update(other, layer.adapter_for_slot(1))
+        for layer in reference
+    )
     probes = [torch.randn_like(y) for y in outputs]
     torch.autograd.backward(outputs, probes)
     torch.autograd.backward(expected, probes)
@@ -140,3 +147,49 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
         else:
             assert "extra_adapters.0" in name
             torch.testing.assert_close(param.grad, ref.grad, rtol=0.03, atol=0.03)
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_many_adapters_group_uneven_spans() -> None:
+    from loom.engine import _deterministic_training
+
+    torch.manual_seed(547)
+    count = 16
+    slots = torch.repeat_interleave(
+        torch.arange(1, count + 1), torch.arange(5, count + 5)
+    ).cuda()
+    route = AdapterRouting.from_tokens(slots, slots, count + 1)
+    layers = []
+    for n in (128, 64, 64):
+        base = nn.Linear(128, n, bias=False, device="cuda", dtype=torch.bfloat16)
+        layer = LoRALinear(base.requires_grad_(False), 8, num_adapters=count + 1)
+        for i in range(count + 1):
+            nn.init.normal_(layer.adapter_for_slot(i).lora_B.weight, std=0.02)
+        layers.append(layer)
+    q, k, v = layers
+    x = torch.randn(
+        1, slots.numel(), 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    inputs = (x, *(p for p in nn.ModuleList(layers).parameters() if p.requires_grad))
+
+    with _deterministic_training(), use_adapter_routing(route):
+        outputs = project_lora_qkv(x, (q, k, v))
+        probes = tuple(torch.randn_like(y) for y in outputs)
+        grads = torch.autograd.grad(outputs, inputs, probes, allow_unused=True)
+        # For each slot use independent GEMMs and its exact local token count.
+        expected = []
+        for layer in layers:
+            parts = []
+            for slot, start, end in route.spans:
+                a, b = layer.adapter_for_slot(slot).active_weights()
+                rows = x[:, start:end]
+                parts.append(F.linear(F.linear(rows, a.bfloat16()), b.bfloat16()))
+            expected.append(F.linear(x, layer.weight) + torch.cat(parts, 1))
+        reference = torch.autograd.grad(expected, inputs, probes, allow_unused=True)
+    assert grads[1:3] == (None, None)
+    for actual, ref in zip((*outputs, *grads), (*expected, *reference), strict=True):
+        if ref is None:
+            assert actual is None
+        else:
+            assert actual is not None
+            assert (actual.float() - ref.float()).norm() < 0.02 * ref.float().norm()

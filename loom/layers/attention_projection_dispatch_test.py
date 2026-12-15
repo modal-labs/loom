@@ -60,7 +60,7 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
 
         with patch.object(linear, "adapter_range", wraps=linear.adapter_range) as spans:
             actual = run()
-            assert spans.call_args_list.count(call("qkv.A")) == 2
+            assert spans.call_args_list.count(call("qkv.A")) == 1
             spans.reset_mock()
             # A hook on any one of the projections must restore nn.Module.__call__.
             hook = Mock(return_value=None)

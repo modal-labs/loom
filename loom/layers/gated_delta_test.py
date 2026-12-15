@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.parallelism import ContiguousShard
 
+from .adapter_routing import AdapterRouting, use_adapter_routing
 from .gated_delta import GatedDeltaNet
 from .linear import LoRALinear
 
@@ -107,11 +108,19 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
     # ten adapter gradients with nonzero updates and gate checkpointing.
     layer.requires_grad_(False)
     for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
-        adapter = LoRALinear(getattr(layer, name), rank=32)
-        torch.nn.init.normal_(adapter.lora_B.weight, std=0.05)
+        ranks = (32,) if group is None else (16, 32)
+        adapter = LoRALinear(
+            getattr(layer, name), rank=32, num_adapters=len(ranks), slot_ranks=ranks
+        )
+        for i in range(len(ranks)):
+            torch.nn.init.normal_(adapter.adapter_for_slot(i).lora_B.weight, std=0.05)
         setattr(layer, name, adapter)
     inputs = (local, *(p for p in layer.parameters() if p.requires_grad))
-    with _deterministic_training():
+    routing = None
+    if group is not None:
+        ids = (torch.arange(local.size(1), device=device) >= 33).long()
+        routing = AdapterRouting.from_tokens(ids, ids, 2)
+    with _deterministic_training(), use_adapter_routing(routing):
         layer.recompute_gate = False
         with layer.in_proj_qkv.register_forward_hook(lambda *_: None):
             ordinary = layer(local, packed=packed, context_parallel=shard)

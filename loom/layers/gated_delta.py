@@ -18,9 +18,16 @@ from ..kernels.attention.cp_exchange import left_halo
 from ..kernels.attention.gated_delta import gated_delta_rule, project_with_delta
 from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
-from .adapter_routing import checkpoint_adapter_context
+from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
 from .context import contiguous_context
-from .linear import Linear, linear_flops, project_lora_a, single_bf16_adapter
+from .linear import (
+    BF16Adapters,
+    Linear,
+    bf16_adapters,
+    linear_flops,
+    project_lora_a,
+    project_lora_qkv,
+)
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -205,6 +212,15 @@ def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Ten
     return gated.flatten(-2)
 
 
+def _project_with_adapters(
+    x: Tensor, factors: BF16Adapters, lows: tuple[Tensor, ...]
+) -> Tensor:
+    if len(lows) == 1:
+        delta = F.linear(lows[0], factors.b[0]).view(*x.shape[:-1], -1)
+        return project_with_delta(x, factors.weight, delta)
+    return factors.project(x.flatten(0, -2), lows).view(*x.shape[:-1], -1)
+
+
 class GatedDeltaNet(nn.Module):
     """Depthwise causal convolution and grouped-value delta rule over complete documents."""
 
@@ -301,22 +317,31 @@ class GatedDeltaNet(nn.Module):
             and x.dtype == torch.bfloat16
             and not torch.is_autocast_enabled("cuda")
         ):
-            qkv = single_bf16_adapter(self.in_proj_qkv)
-            z = single_bf16_adapter(self.in_proj_z)
-            a = single_bf16_adapter(self.in_proj_a)
-            b = single_bf16_adapter(self.in_proj_b)
+            routing = current_adapter_routing()
+            if routing is not None and len(routing.spans) > 1:
+                # Keep each frozen gate as one GEMM over the entire shard, even
+                # for very short spans. Only the low-rank projections are grouped.
+                qkv_out, decay, update, gate = project_lora_qkv(
+                    x,
+                    (self.in_proj_qkv, self.in_proj_a, self.in_proj_b, self.in_proj_z),
+                )
+                return qkv_out, decay, update, gate
+            rows = x.flatten(0, -2)
+            qkv = bf16_adapters(self.in_proj_qkv, rows.size(0))
+            z = bf16_adapters(self.in_proj_z, rows.size(0))
+            a = bf16_adapters(self.in_proj_a, rows.size(0))
+            b = bf16_adapters(self.in_proj_b, rows.size(0))
             if qkv is not None and z is not None and a is not None and b is not None:
-                # The four low-rank factors and two narrow gates read the same
-                # inputs. Stack just these rows so dX is also one GEMM.
-                factors = qkv[1], a[1], b[1], z[1], a[0], b[0]
+                # A contiguous CP shard often sees just one of the adapters.
+                factors = qkv.a[0], a.a[0], b.a[0], z.a[0], a.weight, b.weight
                 uq, ua, ub, uz, decay, update = project_lora_a(
                     x, torch.cat(factors)
                 ).split([w.size(0) for w in factors], -1)
                 return (
-                    project_with_delta(x, qkv[0], F.linear(uq, qkv[2])),
-                    decay + F.linear(ua, a[2]),
-                    update + F.linear(ub, b[2]),
-                    project_with_delta(x, z[0], F.linear(uz, z[2])),
+                    project_with_delta(x, qkv.weight, F.linear(uq, qkv.b[0])),
+                    decay + F.linear(ua, a.b[0]),
+                    update + F.linear(ub, b.b[0]),
+                    project_with_delta(x, z.weight, F.linear(uz, z.b[0])),
                 )
         return self.in_proj_qkv(x), self.in_proj_a(x), self.in_proj_b(x), None
 
@@ -348,18 +373,17 @@ class GatedDeltaNet(nn.Module):
         # Keep the gate preactivation. Only the adapter A gradient needs the
         # normalized, gated tensor, so stop replay before the wide projection.
         if self.recompute_gate and torch.is_grad_enabled():
-            adapter = single_bf16_adapter(self.out_proj)
+            adapter = bf16_adapters(self.out_proj, z.size(0) * z.size(1))
             if adapter is not None:
-                weight, a, b = adapter
 
-                def prepare(out: Tensor, z: Tensor) -> tuple[Tensor, Tensor]:
+                def prepare(out: Tensor, z: Tensor) -> tuple[Tensor, ...]:
                     gated = self._normalize(out, z)
-                    return gated, F.linear(gated, a)
+                    return gated, *adapter.project_a(gated.flatten(0, -2))
 
-                gated, low = checkpoint(
+                gated, *lows = checkpoint(
                     prepare, out, z, use_reentrant=False, preserve_rng_state=False
                 )
-                return project_with_delta(gated, weight, F.linear(low, b))
+                return _project_with_adapters(gated, adapter, tuple(lows))
         return self.out_proj(self._normalize(out, z))
 
     def _gate(self, hidden_states: Tensor, out: Tensor) -> Tensor:
