@@ -40,13 +40,29 @@ class _GPURequirement:
         return sm >= self.sm_min and (self.sm is None or sm in self.sm)
 
 
+def _gpu_requirements(item: pytest.Item) -> list[_GPURequirement]:
+    return [_GPURequirement(*m.args, **m.kwargs) for m in item.iter_markers("gpu")]
+
+
+def _gpu_order(item: pytest.Item) -> tuple[bool, int]:
+    requirements = _gpu_requirements(item)
+    return any(r.dedicated for r in requirements), max(
+        (r.count for r in requirements), default=0
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    # Queue shared work before workers start waiting for dedicated devices.
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        items.sort(key=_gpu_order)
+
+
 @pytest.fixture(autouse=True)
 def _gpu_access(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[None]:
-    requirements = [
-        _GPURequirement(*m.args, **m.kwargs) for m in request.node.iter_markers("gpu")
-    ]
+    requirements = _gpu_requirements(request.node)
     if not requirements:
         yield
         return
