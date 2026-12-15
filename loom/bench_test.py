@@ -203,7 +203,7 @@ def test_pretrained_cli_resolves_resident_expert_format(
     for flags, expected in (
         ([], ("mxfp4", "fused")),
         (["--expert-weights", "bf16"], ("bf16", "grouped")),
-        (["--lora-rank", "0"], ("bf16", "cute")),
+        (["--lora-rank", "0"], ("bf16", "auto")),
         (["--experts", "eager"], ("mxfp4", "eager")),
         (["--experts", "cute"], ("bf16", "cute")),
         (["--experts", "fused-tiles"], ("mxfp4", "fused-tiles")),

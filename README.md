@@ -36,6 +36,17 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
     trainer.save_adapter("adapter")
 ```
 
+### Full fine-tuning
+
+Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on supported models. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
+```
+
+Use `--output-dir` with `examples.train` to save a distributed training checkpoint.
+
 ### Multiple adapters
 
 Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter index per document. Loom groups documents by adapter and returns scores in the original order. Each adapter can step on its own schedule.

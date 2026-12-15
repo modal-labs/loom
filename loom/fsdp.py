@@ -40,6 +40,17 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
+    # FSDP2 requires one original dtype per trainable reduction group. Keep
+    # small FP32 decay and norm vectors replicated beside BF16 projections.
+    if any(
+        p.ndim >= 2 and p.requires_grad and p.dtype == torch.bfloat16
+        for p in model.parameters()
+    ):
+        local.update(
+            p
+            for p in model.parameters()
+            if p.requires_grad and p.ndim == 1 and p.dtype == torch.float32
+        )
     local.update(
         model.get_parameter(name) for name in getattr(model, "host_parameter_names", ())
     )

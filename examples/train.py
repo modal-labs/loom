@@ -1,4 +1,4 @@
-"""Run packed ShareGPT supervised fine-tuning with LoRA."""
+"""Run packed ShareGPT supervised fine-tuning with LoRA or full BF16 weights."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from loom.cli import (
     aligned_document_width,
     parallelism_from_args,
 )
+from loom.engine import Microbatch
 from loom.hardware import resolve_peak
 from loom.layers.lora_config import LoRAConfig
 from loom.models import MODEL_NAMES, PRESETS, Model, build_model
@@ -46,21 +48,24 @@ from .sft_data import sharegpt_batches
 def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -> None:
     torch.manual_seed(args.seed)
     preset = PRESETS[args.model]
+    adapter = None
+    head_backend = "quack"
+    if args.lora_rank:
+        adapter = LoRAConfig(
+            rank=args.lora_rank,
+            train_attn=args.train_attn,
+            train_mlp=args.train_mlp,
+            train_unembed=args.train_unembed,
+        )
+        head_backend = "combined" if adapter.train_unembed else "fused"
     model = build_model(
         args.model,
         device=device,
         dtype=torch.bfloat16,
-        lora_adapters=[
-            LoRAConfig(
-                rank=args.lora_rank,
-                train_attn=args.train_attn,
-                train_mlp=args.train_mlp,
-                train_unembed=args.train_unembed,
-            )
-        ],
+        lora_adapters=[adapter] if adapter else None,
         parallelism=layout,
         weights="pretrained",
-        expert_weights=preset.lora_expert_weights,
+        expert_weights=preset.lora_expert_weights if adapter else None,
     )
     if not isinstance(model, Model):
         raise ValueError("This SFT example requires a loom.models.Model")
@@ -72,11 +77,11 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
-        fuse_dense=preset.supports_fused_dense,
+        fuse_dense=adapter is not None and preset.supports_fused_dense,
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
-        head_backend="combined" if args.train_unembed else "fused",
+        head_backend=head_backend,
         head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
     )
     with Trainer(model, config, lr=args.lr, broadcast_buffers=False) as trainer:
@@ -97,7 +102,7 @@ def _run_steps(
         precision_metrics["ep_backend"] = trainer.ep_backend
     if PRESETS[args.model].lora_expert_weights is not None:
         precision_metrics["requested_expert_compute"] = config.expert_compute
-    runner, optimizer = trainer.model, trainer.optimizer
+    adapter = model.lora_adapters[0] if model.lora_adapters else None
     head_chunk_size = trainer.head_chunk_size
     batches = sharegpt_batches(
         model=args.model,
@@ -128,6 +133,10 @@ def _run_steps(
             )
         if step == 1:
             warmup(trainer, microbatches)
+            # Replay before full AdamW state exists to avoid cloning all its
+            # FP32 masters and moments alongside the trace.
+            if args.trace_dir and not adapter:
+                _trace(args, trainer, microbatches, rank)
             torch.cuda.synchronize(device)
             if dist.is_initialized():
                 dist.barrier()
@@ -143,9 +152,7 @@ def _run_steps(
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
-                        lora=asdict(adapter)
-                        if (adapter := model.lora_adapters[0])
-                        else None,
+                        lora=asdict(adapter) if adapter else None,
                         parallelism=layout.report(),
                         fsdp_all_gather=args.fsdp_all_gather,
                         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -161,40 +168,49 @@ def _run_steps(
                 ),
                 flush=True,
             )
-    if args.output_dir and (layout.ep > 1 or layout.fsdp > 1):
+    if args.output_dir and (not adapter or layout.ep > 1 or layout.fsdp > 1):
         import torch.distributed.checkpoint as dcp
 
         from loom.training_state import TrainingState
 
         dcp.save(
-            {"train": TrainingState(model, optimizer, args.steps)},
+            {"train": TrainingState(model, trainer.optimizer, args.steps)},
             checkpoint_id=args.output_dir,
         )
     elif args.output_dir:
         trainer.save_adapter(slot=0, directory=args.output_dir)
 
-    if args.trace_dir:
-        path = args.trace_dir / f"rank-{rank:04d}.json.gz"
-        with temporary_update(runner, optimizer) as scratch:
-            capture_trace(
-                runner,
-                scratch,
-                microbatches,
-                context_group=trainer.context_group,
-                head_chunk_size=head_chunk_size,
-                activities=args.trace_activities or "cpu,cuda",
-                mode=args.trace_mode,
-                labels=args.trace_labels,
-                with_stack=args.trace_stacks,
-                sequence_lengths=[
-                    batch.packed.real_lengths
-                    if batch.packed
-                    else (batch.input_ids.size(1),) * batch.input_ids.size(0)
-                    for batch in microbatches
-                ],
-                path=path,
-            )
-        print(f"Saved Perfetto trace to {path}", file=sys.stderr, flush=True)
+    if args.trace_dir and adapter:
+        _trace(args, trainer, microbatches, rank)
+
+
+def _trace(
+    args: argparse.Namespace,
+    trainer: Trainer,
+    microbatches: Sequence[Microbatch],
+    rank: int,
+) -> None:
+    path = args.trace_dir / f"rank-{rank:04d}.json.gz"
+    with temporary_update(trainer.model, trainer.optimizer) as scratch:
+        capture_trace(
+            trainer.model,
+            scratch,
+            microbatches,
+            context_group=trainer.context_group,
+            head_chunk_size=trainer.head_chunk_size,
+            activities=args.trace_activities or "cpu,cuda",
+            mode=args.trace_mode,
+            labels=args.trace_labels,
+            with_stack=args.trace_stacks,
+            sequence_lengths=[
+                batch.packed.real_lengths
+                if batch.packed
+                else (batch.input_ids.size(1),) * batch.input_ids.size(0)
+                for batch in microbatches
+            ],
+            path=path,
+        )
+    print(f"Saved Perfetto trace to {path}", file=sys.stderr, flush=True)
 
 
 def main() -> None:
@@ -204,7 +220,7 @@ def main() -> None:
         "--lora-rank",
         type=int,
         default=DEFAULT_LORA_RANK,
-        help="adapter rank (default: %(default)s)",
+        help="adapter rank, or 0 for full BF16 fine-tuning (default: %(default)s)",
     )
     for flag, target in (
         ("attn", "attention projections"),
@@ -214,7 +230,7 @@ def main() -> None:
         parser.add_argument(
             f"--train-{flag}",
             action=argparse.BooleanOptionalAction,
-            default=None if flag == "mlp" else True,
+            default=None,
             help=f"apply LoRA to {target}",
         )
     parser.add_argument(
@@ -252,7 +268,11 @@ def main() -> None:
         help="maximum document length (default up to 32768)",
     )
     add_microbatch_tokens_argument(parser)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--lr",
+        type=float,
+        help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--data",
@@ -262,7 +282,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        help="write a LoRA snapshot, or a distributed training checkpoint with EP or FSDP",
+        help="write a LoRA snapshot, or a training checkpoint for full fine-tuning, EP or FSDP",
     )
     add_trace_arguments(parser, default_dir=Path("traces"))
     args = parser.parse_args()
@@ -281,15 +301,31 @@ def main() -> None:
         layout = parallelism_from_args(args, world)
     except ValueError as error:
         parser.error(str(error))
-    if min(args.lora_rank, args.steps) < 1:
-        parser.error("LoRA rank and steps must be positive")
+    if args.lora_rank < 0 or args.steps < 1:
+        parser.error("LoRA rank must be nonnegative and steps must be positive")
     preset = PRESETS[args.model]
-    if args.train_mlp is None:
-        args.train_mlp = preset.supports_mlp_lora
-    if not (args.train_attn or args.train_mlp or args.train_unembed):
-        parser.error("Enable at least one LoRA target")
-    if args.train_mlp and not preset.supports_mlp_lora:
-        parser.error(f"{args.model} does not support MLP LoRA")
+    if args.lr is None:
+        args.lr = 1e-3 if args.lora_rank else 1e-5
+    if args.lora_rank:
+        args.train_attn = args.train_attn is not False
+        args.train_unembed = args.train_unembed is not False
+        if args.train_mlp is None:
+            args.train_mlp = preset.supports_mlp_lora
+        if not (args.train_attn or args.train_mlp or args.train_unembed):
+            parser.error("Enable at least one LoRA target")
+        if args.train_mlp and not preset.supports_mlp_lora:
+            parser.error(f"{args.model} does not support MLP LoRA")
+    else:
+        if not preset.supports_full_finetuning:
+            parser.error(f"{args.model} requires LoRA")
+        if any(
+            t is not None for t in (args.train_attn, args.train_mlp, args.train_unembed)
+        ):
+            parser.error("LoRA target flags require a positive --lora-rank")
+        if args.expert_compute not in (None, "bf16") or args.expert_grad_rounding:
+            parser.error(
+                "Full fine-tuning requires BF16 expert compute without rounding options"
+            )
     if not preset.has_experts and (
         args.ep > 1
         or args.ep_backend
@@ -297,7 +333,7 @@ def main() -> None:
         or args.expert_grad_rounding
     ):
         parser.error(f"{args.model} has no experts")
-    if args.expert_compute and preset.lora_expert_weights is None:
+    if args.lora_rank and args.expert_compute and preset.lora_expert_weights is None:
         parser.error(f"{args.model} uses the expert formats in the checkpoint")
     args.expert_compute = args.expert_compute or "bf16"
     args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"

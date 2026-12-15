@@ -24,6 +24,7 @@ class GptOssPreset(ModelPreset):
     num_hidden_layers: int
     num_local_experts: int
 
+    supports_full_finetuning = True
     has_experts = True
     supports_fused_dense = True
     lora_expert_weights = DType.MXFP4

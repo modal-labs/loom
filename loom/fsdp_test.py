@@ -34,7 +34,9 @@ class _CustomModel(torch.nn.Module):
         super().__init__()
         self.expert_parallel = ep
         self.bank = torch.nn.Linear(2, 4, bias=False)
-        self.dense = torch.nn.Linear(4, 4, bias=False)
+        self.dense = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        # Qwen3.5 keeps trainable FP32 vectors beside its BF16 matrices.
+        self.gain = torch.nn.Parameter(torch.ones(4))
         torch.nn.init.constant_(self.bank.weight, ep.group.rank() + 1)
         torch.nn.init.eye_(self.dense.weight)
 
@@ -42,7 +44,7 @@ class _CustomModel(torch.nn.Module):
         return tuple(self.bank.parameters())
 
     def forward(self, rows: torch.Tensor) -> torch.Tensor:
-        return self.dense(self.bank(rows))
+        return self.dense(self.bank(rows).bfloat16()).float() * self.gain
 
 
 def _custom_owner(rank: int, root: Path) -> None:
@@ -60,10 +62,12 @@ def _custom_owner(rank: int, root: Path) -> None:
         layout.configure_fsdp(model)
         assert model.bank.weight is owner
         assert isinstance(model.dense.weight, DTensor)
+        assert not isinstance(model.gain, DTensor)
         out = model(torch.ones(1, 2))
         torch.testing.assert_close(out, torch.full_like(out, 2 * (rank + 1)))
         out.sum().backward()
         torch.testing.assert_close(owner.grad, torch.ones_like(owner))
+        torch.testing.assert_close(model.gain.grad, out.detach().squeeze(0))
     finally:
         dist.destroy_process_group()
 

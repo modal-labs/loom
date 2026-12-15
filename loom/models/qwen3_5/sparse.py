@@ -57,6 +57,10 @@ class Qwen3_5Moe(SparseMoESupport, Qwen3_5):
             routed
             + shared
             + batch.gemm(
-                batch.tokens, c.hidden_size, 1, input_grad=input_grad, weight_grad=False
+                batch.tokens,
+                c.hidden_size,
+                1,
+                input_grad=input_grad,
+                weight_grad=batch.train_base,
             )
         )

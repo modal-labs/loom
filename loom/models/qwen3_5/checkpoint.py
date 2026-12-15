@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 class HybridPreset(ModelPreset, ABC):
-    """Frozen BF16 text models with interleaved attention and Gated DeltaNet."""
+    """BF16 text models with interleaved attention and Gated DeltaNet."""
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
@@ -40,6 +40,7 @@ class HybridPreset(ModelPreset, ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5Preset(HybridPreset):
+    supports_full_finetuning = True
     hidden_size: int
     intermediate_size: int
     num_hidden_layers: int
@@ -79,6 +80,7 @@ class Qwen3_5Preset(HybridPreset):
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5MoePreset(HybridPreset):
+    supports_full_finetuning = True
     has_experts = True
     hidden_size: int = 2048
     num_hidden_layers: int = 40

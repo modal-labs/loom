@@ -139,7 +139,7 @@ class GptOss(TransformersDecoder):
                 experts = "fused"
             elif require_training_gpu(weight.device) == "blackwell":
                 experts = "cute"
-            else:
+            elif self.lora_adapters:
                 experts = "grouped"
         configure_gpt_oss_training(
             self,

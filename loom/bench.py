@@ -203,9 +203,15 @@ def parse_args() -> argparse.Namespace:
         preset is not None and preset.has_experts and not configurable_experts
     )
     hybrid = isinstance(preset, HybridPreset)
+    if (
+        preset is not None
+        and not preset.supports_full_finetuning
+        and args.lora_rank == 0
+    ):
+        parser.error(f"{args.model} requires LoRA")
     if fixed_experts or hybrid:
-        if args.weights != "pretrained" or args.lora_rank == 0:
-            parser.error(f"{args.model} requires --weights pretrained and LoRA")
+        if args.weights != "pretrained":
+            parser.error(f"{args.model} requires --weights pretrained")
         if args.dtype not in ("auto", "bf16"):
             parser.error(f"{args.model} requires BF16 activations")
         if isinstance(preset, Inkling2Preset) and args.parallelism.efsdp > 1:
@@ -213,8 +219,8 @@ def parse_args() -> argparse.Namespace:
         if not hybrid and (args.expert_weights or args.expert_compute or args.experts):
             parser.error(f"{args.model} uses its checkpoint's expert formats")
     elif isinstance(preset, Qwen3Preset) and preset.fp8:
-        if args.weights != "pretrained" or args.lora_rank == 0:
-            parser.error("FP8 Qwen3 requires --weights pretrained and LoRA")
+        if args.weights != "pretrained":
+            parser.error("FP8 Qwen3 requires --weights pretrained")
         if args.dtype not in {"auto", "bf16"}:
             parser.error("FP8 Qwen3 requires BF16 activations (--dtype bf16)")
     if (
@@ -302,7 +308,7 @@ def parse_args() -> argparse.Namespace:
         elif preset is not None and preset.has_experts and not configurable_experts:
             args.experts = "auto"
         elif configurable_experts and args.dtype in ("auto", "bf16"):
-            args.experts = "cute" if args.lora_rank == 0 else "grouped"
+            args.experts = "auto" if args.lora_rank == 0 else "grouped"
         else:
             args.experts = "eager"
     if args.activation_checkpointing is not None and preset is None:
@@ -358,7 +364,14 @@ def parse_args() -> argparse.Namespace:
         else args.model in MODEL_NAMES and args.lora_rank > 0
     )
     if args.head_backend is None:
-        if chunked_head and args.head_chunk_size:
+        if (
+            preset is not None
+            and args.lora_rank == 0
+            and args.head_chunk_size
+            and args.dtype in ("auto", "bf16")
+        ):
+            args.head_backend = "quack"
+        elif chunked_head and args.head_chunk_size:
             args.head_backend = "combined" if adapts_head else "fused"
         else:
             args.head_backend = "eager"

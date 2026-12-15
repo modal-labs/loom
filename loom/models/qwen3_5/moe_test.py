@@ -46,14 +46,19 @@ def test_qwen_sparse_checkpoint_and_gradients(tmp_path: Path) -> None:
     for name in ("gate", "shared_expert", "shared_expert_gate"):
         getattr(layer, name).load_state_dict(getattr(reference, name).state_dict())
 
+    reference.requires_grad_(True)
+    layer.requires_grad_(True)
     x = torch.randn(2, 7, config.hidden_size, requires_grad=True)
     expected, actual = reference(x), layer(x)
     torch.testing.assert_close(actual, expected)
     dy = torch.randn_like(x)
-    torch.testing.assert_close(
-        torch.autograd.grad(actual, x, dy), torch.autograd.grad(expected, x, dy)
-    )
-    assert not layer.gate.weight.requires_grad
+    names = list(dict(reference.named_parameters()))
+    want = torch.autograd.grad(expected, (x, *reference.parameters()), dy)
+    got = torch.autograd.grad(actual, (x, *(layer.get_parameter(k) for k in names)), dy)
+    for key, target, grad in zip(["input", *names], want, got, strict=True):
+        if key == "experts.gate_up_proj":
+            target = target.unflatten(1, (2, -1)).transpose(1, 2).flatten(1, 2)
+        torch.testing.assert_close(grad, target, msg=lambda msg: f"{key}: {msg}")
 
 
 def test_shared_and_routed_adapters_round_trip(tmp_path: Path) -> None:
