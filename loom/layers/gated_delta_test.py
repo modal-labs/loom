@@ -45,7 +45,7 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         reference.A_log.uniform_(-4, -2)
         reference.dt_bias.zero_()
     reference.bfloat16()
-    device = torch.device("cuda", rank)
+    device = torch.device("cuda", torch.cuda.current_device())
     layer = GatedDeltaNet(config).to(device, torch.bfloat16)
     layer.load_state_dict(reference.state_dict())
     layer.recompute_gate = group is not None

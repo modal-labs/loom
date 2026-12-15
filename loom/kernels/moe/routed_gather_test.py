@@ -3,7 +3,7 @@ import torch
 
 from loom.kernels.moe.routed_rows import CombineRows, DispatchRows
 
-pytestmark = pytest.mark.gpu
+pytestmark = pytest.mark.gpu(shared=True)
 
 
 @pytest.mark.parametrize(

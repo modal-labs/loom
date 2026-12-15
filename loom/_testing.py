@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -16,6 +17,36 @@ if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.models.gpt_oss import GptOss
+
+
+@contextmanager
+def reserve_gpus(
+    directory: Path, devices: list[int], count: int, *, shared: bool
+) -> Generator[list[int]]:
+    """Reserve one compatible GPU or the first `count` local ranks until teardown."""
+    import fcntl
+
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    with ExitStack() as stack:
+        locks = {
+            i: stack.enter_context((directory / f"gpu-{i}.lock").open("a"))
+            for i in devices
+        }
+        if count == 1:
+            # Spread workers over the devices and try alternatives before waiting.
+            start = os.getpid() % len(devices)
+            devices = devices[start:] + devices[:start]
+            for i in devices:
+                try:
+                    fcntl.flock(locks[i], mode | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield [i]
+                return
+        # Distributed tests map rank i to cuda:i. Always lock in rank order.
+        for i in devices[:count]:
+            fcntl.flock(locks[i], mode)
+        yield devices[:count]
 
 
 def small_gpt_oss_config() -> GptOssConfig:

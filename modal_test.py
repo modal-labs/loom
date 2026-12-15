@@ -1,4 +1,4 @@
-"""Run pytest on one Modal host. Use --gpu-suite for one worker per GPU."""
+"""Run pytest on one Modal host. Example: LOOM_GPU=B300:2 modal run modal_test.py -q."""
 
 from __future__ import annotations
 
@@ -23,45 +23,15 @@ image = (
 )
 
 
-def _gpu_suite() -> tuple[tuple[str, ...], ...]:
-    import torch
-
-    count = torch.cuda.device_count()
-    if not count:
-        raise RuntimeError("The GPU suite requires at least one visible GPU")
-    # Preserve the host's device mapping, including UUIDs and noncontiguous IDs.
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    devices = visible.split(",")[:count] if visible else map(str, range(count))
-    workers = [
-        f"--tx=popen//env:CUDA_VISIBLE_DEVICES={device.strip()}" for device in devices
-    ]
-    parallel = ("--dist=load", "--maxschedchunk=1", *workers)
-    report = ("-q", "-rs", "--durations=5")
-    return (
-        ("-m", "gpu and not multi_gpu", *parallel, *report),
-        ("-m", "multi_gpu", *report),
-    )
-
-
 @app.function(image=image, gpu=gpu, cpu=16, timeout=3600, volumes=kernel_volumes)
 def run_pytest(args: tuple[str, ...]) -> None:
-    batches = _gpu_suite() if args == ("--gpu-suite",) else (args,)
-    failure = None
     with kernel_cache() as cache:
-        for batch in batches:
-            # Wait for all single-GPU workers to exit before using the entire host.
-            result = subprocess.run(
-                [sys.executable, "-m", "pytest", *batch],
-                cwd="/root",
-                env={**os.environ, **cache},
-            )
-            # pytest exits with 1 for test failures. Still run the distributed tests.
-            if result.returncode == 1:
-                failure = result
-            else:
-                result.check_returncode()
-    if failure is not None:
-        failure.check_returncode()
+        subprocess.run(
+            [sys.executable, "-m", "pytest", *args],
+            cwd="/root",
+            env={**os.environ, **cache},
+            check=True,
+        )
 
 
 @app.local_entrypoint()

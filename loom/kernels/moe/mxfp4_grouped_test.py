@@ -42,7 +42,7 @@ def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return ((actual - expected).norm() / expected.norm()).item()
 
 
-@pytest.mark.gpu(sm_min=90)
+@pytest.mark.gpu(sm_min=90, shared=True)
 def test_packed_projection_and_fused_expert_gradients() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("triton")

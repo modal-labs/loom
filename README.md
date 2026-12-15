@@ -305,7 +305,7 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 uv sync --extra dev
 uv run pytest
 uv run pytest -m 'not gpu' -n 4
-LOOM_GPU=B300:2 uv run modal run modal_test.py --gpu-suite
+LOOM_GPU=B300:2 uv run modal run modal_test.py -m gpu -n 6 --maxschedchunk=1 -q -rs
 uv run ruff format
 uv run ruff check
 uv run ty check
@@ -313,9 +313,9 @@ uv run ty check
 
 Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
 
-The [Modal runner](modal_test.py) runs `--gpu-suite` in two phases. Each single-GPU worker sees one distinct device. Once those workers exit, tests marked with `gpu(count=2)` or higher run one at a time with all devices visible. For targeted runs, pass ordinary pytest arguments in place of `--gpu-suite`.
+Local pytest-xdist workers reserve GPUs for each test. Single-GPU tests should use `device="cuda"` to follow the assigned device. Distributed tests reserve devices in local rank order. Access is exclusive by default. Small independent tests can opt into `@pytest.mark.gpu(shared=True)` to overlap with other shared tests. Keep NCCL, peer-memory and persistent kernels exclusive.
 
-The runner shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py` in the same environment. Builds exclude tests and the two-layer GPT-OSS fixture.
+The [Modal runner](modal_test.py) forwards pytest arguments and shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Omit `-n` and `--maxschedchunk` for serial runs. Builds exclude tests and the two-layer GPT-OSS fixture.
 
 ## License
 

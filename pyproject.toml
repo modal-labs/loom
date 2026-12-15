@@ -84,6 +84,5 @@ source-exclude = ["*_test.py", "_testing.py"]
 [tool.pytest.ini_options]
 testpaths = ["loom", "loom_miles", "examples"]
 markers = [
-    "gpu(count=1, sm=None, sm_min=0): require local CUDA GPUs with an exact SM from a tuple or a minimum SM",
-    "multi_gpu: automatically selected for GPU tests requiring more than one device",
+    "gpu(count=1, sm=None, sm_min=0, shared=False): reserve compatible CUDA devices, exclusively by default",
 ]

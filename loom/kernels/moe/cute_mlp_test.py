@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
 
 
-pytestmark = pytest.mark.gpu(sm=(100, 103))
+pytestmark = pytest.mark.gpu(sm=(100, 103), shared=True)
 
 
 def _gate(g: torch.Tensor, u: torch.Tensor, activation: str) -> torch.Tensor:

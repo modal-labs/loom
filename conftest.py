@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -27,19 +29,35 @@ def pytest_make_collect_report(collector: pytest.Collector) -> None:
         preload_cpu_workers()
 
 
-def pytest_itemcollected(item: pytest.Item) -> None:
-    for marker in item.iter_markers("gpu"):
-        count = marker.args[0] if marker.args else marker.kwargs.get("count", 1)
-        if count > 1:
-            item.add_marker(pytest.mark.multi_gpu)
-            break
+@dataclass
+class _GPURequirement:
+    count: int = 1
+    sm: tuple[int, ...] | None = None
+    sm_min: int = 0
+    shared: bool = False
+
+    def supports(self, sm: int) -> bool:
+        return sm >= self.sm_min and (self.sm is None or sm in self.sm)
 
 
-def _require_gpu(
-    *, count: int = 1, sm: tuple[int, ...] | None = None, sm_min: int = 0
-) -> None:
+@pytest.fixture(autouse=True)
+def _gpu_access(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    requirements = [
+        _GPURequirement(*m.args, **m.kwargs) for m in request.node.iter_markers("gpu")
+    ]
+    if not requirements:
+        yield
+        return
+
     import torch
 
+    from loom._testing import reserve_gpus
+
+    count = max(r.count for r in requirements)
+    if any(r.count < 1 for r in requirements):
+        pytest.fail("gpu(count=...) must be positive")
     available = torch.cuda.device_count() if torch.cuda.is_available() else 0
     if available < count:
         pytest.skip(
@@ -47,20 +65,32 @@ def _require_gpu(
         )
     if count > 1 and not torch.distributed.is_nccl_available():
         pytest.skip("multi-GPU tests require NCCL")
-    for i in range(count):
+    devices = []
+    for i in range(available if count == 1 else count):
         major, minor = torch.cuda.get_device_capability(i)
-        actual = 10 * major + minor
-        if sm is not None and actual not in sm:
-            supported = " or ".join(f"SM{arch}" for arch in sm)
-            pytest.skip(f"requires {supported}, GPU {i} is SM{actual}")
-        if actual < sm_min:
-            pytest.skip(f"requires SM{sm_min} or newer, GPU {i} is SM{actual}")
+        if all(r.supports(10 * major + minor) for r in requirements):
+            devices.append(i)
+    if len(devices) < count:
+        pytest.skip(f"GPU compute capability does not match {requirements}")
 
+    if "PYTEST_XDIST_WORKER" not in os.environ:
+        with torch.cuda.device(devices[0]):
+            yield
+        return
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item: pytest.Item) -> None:
-    for marker in item.iter_markers("gpu"):
-        _require_gpu(*marker.args, **marker.kwargs)
+    # Local xdist workers have separate base directories under one run directory.
+    directory = tmp_path_factory.getbasetemp().parent
+    shared = all(r.shared for r in requirements)
+    with (
+        reserve_gpus(directory, devices, count, shared=shared) as assigned,
+        torch.cuda.device(assigned[0]),
+    ):
+        try:
+            yield
+        finally:
+            for i in assigned:
+                torch.cuda.synchronize(i)
+            torch.cuda.empty_cache()
 
 
 @pytest.fixture
