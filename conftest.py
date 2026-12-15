@@ -27,6 +27,14 @@ def pytest_make_collect_report(collector: pytest.Collector) -> None:
         preload_cpu_workers()
 
 
+def pytest_itemcollected(item: pytest.Item) -> None:
+    for marker in item.iter_markers("gpu"):
+        count = marker.args[0] if marker.args else marker.kwargs.get("count", 1)
+        if count > 1:
+            item.add_marker(pytest.mark.multi_gpu)
+            break
+
+
 def _require_gpu(
     *, count: int = 1, sm: tuple[int, ...] | None = None, sm_min: int = 0
 ) -> None:
