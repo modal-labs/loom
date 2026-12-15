@@ -157,6 +157,26 @@ def test_microbatch_token_limit_without_global_budget(
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
 
 
+def test_moe_cuda_graphs_cli_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.bench import parse_args
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    base = [
+        "loom.bench",
+        *"--model gpt-oss-20b --weights pretrained --expert-compute mxfp4".split(),
+        *"--ep 2 --cp 2 --ep-backend peer --experts cute".split(),
+    ]
+    monkeypatch.setattr(sys, "argv", base)
+    assert parse_args().moe_cuda_graphs is False
+    monkeypatch.setattr(sys, "argv", [*base, "--moe-cuda-graphs"])
+    assert parse_args().moe_cuda_graphs is True
+    monkeypatch.setattr(
+        sys, "argv", ["loom.bench", "--model", "qwen3-4b", "--moe-cuda-graphs"]
+    )
+    with pytest.raises(SystemExit):
+        parse_args()
+
+
 def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     from loom.bench import parse_args
 
@@ -281,6 +301,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
     assert baseline["activation_checkpointing"] == "preact_mxfp8"
+    assert baseline["moe_cuda_graphs"] is False
     assert baseline["experts"] == "eager"
     assert (
         baseline["lora_adapters"]

@@ -81,6 +81,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         activation_checkpointing=args.activation_checkpointing,
         fuse_dense=adapter is not None and preset.supports_fused_dense,
         ep_backend=args.ep_backend,
+        moe_cuda_graphs=args.moe_cuda_graphs,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_backend=head_backend,
@@ -165,6 +166,7 @@ def _run_steps(
                         microbatches_per_rank=len(microbatches),
                         head_chunk_size=head_chunk_size,
                         head_backend=config.head_backend,
+                        moe_cuda_graphs=config.moe_cuda_graphs,
                         activation_checkpointing=args.activation_checkpointing,
                         **precision_metrics,
                         **metrics,
@@ -332,6 +334,7 @@ def main() -> None:
     if not preset.has_experts and (
         args.ep > 1
         or args.ep_backend
+        or args.moe_cuda_graphs
         or args.expert_compute
         or args.expert_grad_rounding
     ):

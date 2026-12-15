@@ -13,6 +13,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
+from ...layers.adapter_routing import ExpertGraphBuffers
 from ...layers.moe import _project_source
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
@@ -85,6 +86,7 @@ class NativePeerPlan:
     save_preactivation: DType | None = None
     replay_down: bool = True
     _owns_workspace: bool = True
+    graph: ExpertGraphBuffers | None = None
 
     @property
     def route(self) -> PeerPlan:
@@ -92,7 +94,9 @@ class NativePeerPlan:
             raise RuntimeError("the native peer plan has been closed")
         return self._route
 
-    def for_tokens(self, tokens: int) -> NativePeerPlan:
+    def for_tokens(
+        self, tokens: int, *, graph: ExpertGraphBuffers | None = None
+    ) -> NativePeerPlan:
         """Borrow the workspace for one forward and its eventual backward.
 
         The source count can differ across ranks. All ranks keep the same
@@ -109,16 +113,21 @@ class NativePeerPlan:
         # peer allocations when a subsequent layer or microbatch changes shape.
         view = copy(self)
         view.tokens = tokens
+        view.graph = graph
         view._owns_workspace = False
         view._route = copy(route)
         return view
 
     def reserve_activation_grad(self, num_values: int) -> RoundingReservation | None:
         """Allocate draws in backward so forward checkpoint recomputation is RNG-free."""
-        return (
-            self.rounding_rng.reserve_rounding(num_values)
-            if self.stochastic_rounding
-            else None
+        if not self.stochastic_rounding:
+            return None
+        if self.graph is None:
+            return self.rounding_rng.reserve_rounding(num_values)
+        # Every executor gets exactly topk routes per live source token.
+        # The remaining rows receive zero upstream gradient and are discarded.
+        return self.rounding_rng.reserve_rounding_prefix(
+            num_values, self.tokens, self.graph.live_tokens
         )
 
     def close(self) -> None:
@@ -332,7 +341,10 @@ def _return_gate_grad(
         )
     if not dlow.size(1):
         return dx, dlow.new_empty((plan.tokens, 0))
-    return dx, _sum_peer_rows(low_pointers, dest, dlow.size(1), plan)
+    grad = _sum_peer_rows(low_pointers, dest, dlow.size(1), plan)
+    if plan.graph is not None:
+        plan.graph.gate_up_grad[: plan.tokens].copy_(grad)
+    return dx, grad
 
 
 class _PeerGateUpCtx(
@@ -548,7 +560,13 @@ def _replay_down_grad(
     residual = None
     if down_b is not None:
         assert reduced is not None
-        if down_b.ndim == 2:
+        if plan.graph is not None:
+            # _gather_and_dot overwrites the residual with its gradient.
+            # Leave it in shared scratch for the exact-length LoRA reduction.
+            rows = reduced.size(0)
+            plan.graph.down_input[:rows].copy_(reduced)
+            residual = torch.mm(reduced, down_b.T, out=plan.graph.down_grad[:rows])
+        elif down_b.ndim == 2:
             residual = F.linear(reduced, down_b)
         elif torch.cuda.get_device_capability(grad.device)[0] != 10:
             assert lora_cu is not None

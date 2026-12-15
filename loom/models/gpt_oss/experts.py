@@ -17,6 +17,7 @@ from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
 from ..moe import expert_operands
+from .graphs import current_graph
 from .packed import PackedExperts, eager_activation, packed_expert_formats
 
 if TYPE_CHECKING:
@@ -85,8 +86,11 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
         yield getattr(module, name)
 
 
-def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
+def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor | None]:
     """Route inside the bank, after its FSDP all-gather."""
+    if (graph := current_graph(mlp)) is not None:
+        # The decoder only consumes the first output during training.
+        return graph(hidden_states), None
     rows = hidden_states.reshape(-1, mlp.experts.hidden_size)
     _, scores, indices = mlp.router(rows)
     return mlp.experts(rows, indices, scores).reshape_as(hidden_states), scores

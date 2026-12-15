@@ -1,4 +1,4 @@
-"""Benchmark eager AdamW updates over a fixed set of microbatches."""
+"""Benchmark AdamW updates over a fixed set of microbatches."""
 
 from __future__ import annotations
 
@@ -230,6 +230,7 @@ def parse_args() -> argparse.Namespace:
         and (
             args.ep > 1
             or args.ep_backend
+            or args.moe_cuda_graphs
             or args.experts
             or args.routing
             or args.expert_compute
@@ -673,6 +674,7 @@ def _benchmark(
         activation_checkpointing=args.activation_checkpointing,
         fuse_dense=args.fuse_dense,
         ep_backend=args.ep_backend,
+        moe_cuda_graphs=args.moe_cuda_graphs,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_backend=args.head_backend,
@@ -983,6 +985,7 @@ def _benchmark(
         "expert_precision": None,
         **precision,
         "ep_backend": ep_backend,
+        "moe_cuda_graphs": args.moe_cuda_graphs,
         "activation_checkpointing": args.activation_checkpointing,
         "fuse_dense": args.fuse_dense,
         "optimizer": "AdamW",

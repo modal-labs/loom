@@ -89,6 +89,11 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         default=DType.BF16,
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
+    parser.add_argument(
+        "--moe-cuda-graphs",
+        action="store_true",
+        help="capture MoE forward and backward with CUDA graphs for GPT-OSS LoRA training with peer EP",
+    )
 
 
 def add_checkpoint_arguments(

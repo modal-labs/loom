@@ -26,6 +26,7 @@ from .engine import (
     _deterministic_training,
     _forward_batch,
     _invalid_adapter_slots,
+    _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
     _sft_objective,
@@ -87,6 +88,7 @@ class TrainingConfig:
     experts: str = "auto"
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
+    moe_cuda_graphs: bool = False
     ep_backend: str | None = None
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
@@ -140,6 +142,18 @@ def prepare_model(
         # Expert kernel selection needs the resolved transport, including when
         # the host runtime supplies the EP group and defers workspace sizing.
         config = replace(config, ep_backend=backend)
+    tokens = config.microbatch_tokens
+    tokens_per_rank = (
+        (tokens + layout.cp - 1) // layout.cp
+        if tokens is not None and backend != "torch"
+        else None
+    )
+    if config.moe_cuda_graphs:
+        from .models.gpt_oss.graphs import graph_capacity, validate_graph_config
+
+        validate_graph_config(model, config)
+        if tokens_per_rank is not None:
+            tokens_per_rank = graph_capacity(tokens_per_rank)
     if config.head_backend != "eager":
         head = getattr(model, "lm_head", None)
         if head is None or not config.head_chunk_size:
@@ -187,15 +201,12 @@ def prepare_model(
         elif not isinstance(model, Model):
             raise ValueError("model does not support context parallelism")
 
-    tokens = config.microbatch_tokens
     if backend != "torch" and tokens is None and expert_parallel is None:
         raise ValueError("peer training requires microbatch_tokens per context group")
     ep_backend = layout.configure_experts(
         model,
         backend=backend,
-        tokens_per_rank=(tokens + layout.cp - 1) // layout.cp
-        if tokens is not None and backend != "torch"
-        else None,
+        tokens_per_rank=tokens_per_rank,
         expert_parallel=expert_parallel,
     )
     return ep_backend
@@ -249,6 +260,8 @@ class Trainer[Batch = dict]:
             raise RuntimeError("Trainer already initialized")
         model, config = self.model, self.config
         require_flop_count(model)
+        if config.moe_cuda_graphs and self.forward_fn is not None:
+            raise ValueError("MoE CUDA graphs require the native training forward")
         layout = config.parallelism
         device = next(model.parameters()).device
         if device.type == "cuda":
@@ -284,6 +297,12 @@ class Trainer[Batch = dict]:
                 broadcast_buffers=self._broadcast_buffers,
             )
             self._bind(optimizer)
+            if config.moe_cuda_graphs:
+                from .models.gpt_oss import GptOss
+                from .models.gpt_oss.graphs import MoEGraphs
+
+                assert isinstance(model, GptOss)
+                model._moe_graphs = MoEGraphs(model)
         except BaseException:
             self._close(failed=True)
             raise
@@ -412,17 +431,17 @@ class Trainer[Batch = dict]:
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
-        counts = None
         # Local gradients wait for their slot's update. FSDP reduces its
         # DTensor parameters in backward.
         if self.forward_fn is not None:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            result = loss_fn(self.forward_fn(self.model, inputs), inputs)
-        else:
-            batch, _ = self._prepare_batch(microbatch)
-            counts = _count_targets(batch, len(self._params))
+            return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
+
+        batch, _ = self._prepare_batch(microbatch)
+        counts = _count_targets(batch, len(self._params))
+        with _moe_replay(self.model, batch):
             if loss_fn is None:
                 loss, value = _sft_objective(
                     self.model, batch, self.head_chunk_size, 1.0
@@ -431,12 +450,8 @@ class Trainer[Batch = dict]:
             else:
                 output = _forward_batch(self.model, batch, self.head_chunk_size)
                 result = loss_fn(output, cast(Batch, batch))
-        loss, log = (
-            result if isinstance(result, tuple) else (result, {"loss": result.detach()})
-        )
-        loss.backward()
-        if counts is not None:
-            self._counts.add_(counts)
+            log = _backward(result)
+        self._counts.add_(counts)
         return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
@@ -669,6 +684,14 @@ class Trainer[Batch = dict]:
             collective=dist.is_initialized(),
         )
         _finish_snapshot(self._counts.device, write)
+
+
+def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:
+    loss, log = (
+        result if isinstance(result, tuple) else (result, {"loss": result.detach()})
+    )
+    loss.backward()
+    return log
 
 
 def _step_by_scale(
