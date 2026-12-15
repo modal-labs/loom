@@ -77,3 +77,15 @@ def test_hybrid_checkpoint_and_adapters(tmp_path: Path) -> None:
     )
     assert model.backbone.checkpointing and not recurrent.linear_attn.recompute_gate
     assert attention.mlp.save_preactivation is None
+
+
+def test_full_finetuning_owns_the_entire_decoder() -> None:
+    from loom.models import build_model
+
+    for name in ("qwen3.5-4b", "qwen3.5-35b-a3b"):
+        model = build_model(name, device="meta", weights="pretrained", lora_rank=0)
+        assert isinstance(model, Qwen3_5)
+        assert all(p.requires_grad for p in model.parameters())
+        model.attach_adapters((LoRAConfig(rank=16),))
+        for key, param in model.named_parameters():
+            assert param.requires_grad == ("lora" in key), key

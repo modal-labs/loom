@@ -168,7 +168,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
     prepared = prepare_microbatch(batch, None)
     with (
         reference_attention(),
-        patch("loom.models.qwen3_5.attention.frozen_rms_norm", _norm),
+        patch("loom.models.qwen3_5.attention.rms_norm", _norm),
     ):
         actual = model(ids, packed=batch.packed, images=prepared["images"])
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-4)

@@ -24,6 +24,10 @@ class Qwen3Preset(ModelPreset):
     tie_word_embeddings: bool
     fp8: bool = False
 
+    @property
+    def supports_full_finetuning(self) -> bool:
+        return not self.fp8
+
     def config(self) -> Qwen3Config:
         from transformers import Qwen3Config
 

@@ -80,6 +80,10 @@ class ModelPreset:
     lora_expert_weights: ClassVar[DType | None] = None
 
     @property
+    def supports_full_finetuning(self) -> bool:
+        return False
+
+    @property
     def tokenizer_source(self) -> tuple[str, str]:
         return self.checkpoint, self.revision
 

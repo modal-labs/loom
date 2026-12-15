@@ -144,31 +144,31 @@ def build_model(
     if expert_weights == "mxfp4" and not lora_rank:
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
+    preset = PRESETS.get(name)
+    if (
+        preset is not None
+        and not preset.supports_full_finetuning
+        and not lora_rank
+        and device.type != "meta"
+    ):
+        raise ValueError(f"{name} uses a frozen base and requires LoRA")
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
     elif name in _kimi_k2:
         from .kimi_k2.loader import build_kimi_k2
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("Kimi K2.6 uses a frozen base and requires LoRA")
         model = build_kimi_k2(_kimi_k2[name], device, dtype, weights, parallelism)
     elif name in _kimi_k3:
         from .kimi_k3.loader import build_kimi
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("Kimi K3 models use a frozen base and require LoRA")
         model = build_kimi(_kimi_k3[name], device, dtype, weights, parallelism)
     elif name in _glm5:
         from .glm5.loader import build_glm5
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("GLM-5.3 uses a frozen base and requires LoRA")
         model = build_glm5(_glm5[name], device, dtype, weights, parallelism)
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("DeepSeek V4.1 uses a frozen base and requires LoRA")
         model = build_deepseek(_deepseek_v41[name], device, dtype, weights, parallelism)
     elif name in _gpt_oss:
         from .gpt_oss import build_gpt_oss
@@ -184,8 +184,6 @@ def build_model(
     elif name in _inkling2:
         from .inkling2 import build_inkling2
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("Inkling 2 uses a frozen base and requires LoRA")
         if not configs and lora_rank:
             configs = (LoRAConfig(lora_rank, train_mlp=False),) * num_adapters
         if any(c.train_mlp for c in configs):
@@ -194,14 +192,12 @@ def build_model(
     elif hybrid := _qwen3_5.get(name) or _qwen4.get(name):
         from .qwen3_5.loader import build_hybrid
 
-        if not lora_rank and device.type != "meta":
-            raise ValueError("Hybrid Qwen uses a frozen base and requires LoRA")
         model = build_hybrid(hybrid, device, dtype, weights, parallelism=parallelism)
+        if not lora_rank and hybrid.supports_full_finetuning:
+            model.requires_grad_(True)
     elif name in _qwen3:
         from .qwen3 import build_qwen3
 
-        if _qwen3[name].fp8 and not lora_rank and device.type != "meta":
-            raise ValueError("Qwen3 FP8 uses a frozen base and requires LoRA")
         if parallelism is not None and parallelism.ep > 1:
             raise ValueError(f"{name} has no experts and requires EP1")
         model = build_qwen3(name, device, dtype, weights)

@@ -25,9 +25,9 @@ if TYPE_CHECKING:
 
 
 def _norm(self: Qwen3RMSNorm, hidden_states: Tensor) -> Tensor:
-    from loom.kernels.attention.rms_rope import frozen_rms_norm
+    from loom.kernels.attention.rms_rope import rms_norm
 
-    return frozen_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+    return rms_norm(hidden_states, self.weight, self.variance_epsilon)
 
 
 def _attention(
@@ -37,7 +37,7 @@ def _attention(
     attention_mask: Tensor | None = None,
     **kwargs: Any,
 ) -> tuple[Tensor, Tensor | None]:
-    from loom.kernels.attention.rms_rope import frozen_rms_norm
+    from loom.kernels.attention.rms_rope import rms_norm
 
     if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None:
         return getattr(self, "_loom_original_forward")(
@@ -45,13 +45,13 @@ def _attention(
         )
     q, k, v = project_lora_qkv(hidden_states, (self.q_proj, self.k_proj, self.v_proj))
     shape = (*hidden_states.shape[:-1], -1, self.head_dim)
-    q = frozen_rms_norm(
+    q = rms_norm(
         q.view(shape),
         self.q_norm.weight,
         self.q_norm.variance_epsilon,
         rotary=position_embeddings,
     )
-    k = frozen_rms_norm(
+    k = rms_norm(
         k.view(shape),
         self.k_norm.weight,
         self.k_norm.variance_epsilon,

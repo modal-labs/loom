@@ -3,19 +3,20 @@ from __future__ import annotations
 import pytest
 import torch
 
-from .rms_rope import frozen_rms_norm
+from .rms_rope import rms_norm
 
 
 @pytest.mark.gpu(sm_min=90)
-def test_partial_rotary_zero_centered_rms() -> None:
+@pytest.mark.parametrize("train_gain", [False, True])
+def test_partial_rotary_zero_centered_rms(train_gain: bool) -> None:
     torch.manual_seed(123)
     # Gated queries are strided, with only the first 64 channels rotated.
     x = torch.randn(2, 11, 9, 512, device="cuda", dtype=torch.bfloat16)[..., :256]
     x.requires_grad_()
-    gain = torch.randn(256, device=x.device)
+    gain = torch.randn(256, device=x.device, requires_grad=train_gain)
     angles = torch.randn(2, 11, 32, device=x.device).repeat(1, 1, 2)
     cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
-    actual = frozen_rms_norm(x, gain, 1e-6, rotary=(cos, sin), zero_centered=True)
+    actual = rms_norm(x, gain, 1e-6, rotary=(cos, sin), zero_centered=True)
     fp32 = x.float()
     normalized = fp32 * torch.rsqrt(fp32.square().mean(-1, keepdim=True) + 1e-6)
     y = (normalized * (1 + gain)).to(x.dtype)
@@ -25,13 +26,34 @@ def test_partial_rotary_zero_centered_rms() -> None:
     )
     expected = torch.cat((rotated, y[..., 64:]), -1)
     dy = torch.randn_like(actual)
-    for result, reference in (
-        (actual, expected),
-        (
-            torch.autograd.grad(actual, x, dy)[0],
-            torch.autograd.grad(expected, x, dy)[0],
-        ),
+    inputs = (x, gain) if train_gain else (x,)
+    actual_grads = torch.autograd.grad(actual, inputs, dy)
+    expected_grads = torch.autograd.grad(expected, inputs, dy)
+    for result, reference in zip(
+        (actual, *actual_grads), (expected, *expected_grads), strict=True
     ):
         # BF16 product rounding near cancellation can dominate the local error.
         diff = (result.float() - reference.float()).norm()
         assert diff < 0.001 * reference.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("zero_centered", [False, True])
+def test_rms_gain_reduction(zero_centered: bool) -> None:
+    torch.manual_seed(123)
+    # A non-power-of-two residual width and an uneven final reduction tile.
+    x = torch.randn(
+        1, 2051, 2560, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    gain = torch.randn(2560, device=x.device, dtype=x.dtype, requires_grad=True)
+    actual = rms_norm(x, gain, 1e-6, zero_centered=zero_centered)
+    dy = torch.randn_like(actual)
+    (dg,) = torch.autograd.grad(actual, gain, dy, retain_graph=True)
+    (repeat,) = torch.autograd.grad(actual, gain, dy)
+    assert torch.equal(dg, repeat)
+    y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    expected = (
+        (y * (1 + gain.float())).to(x.dtype) if zero_centered else y.to(x.dtype) * gain
+    )
+    (reference,) = torch.autograd.grad(expected, gain, dy)
+    assert (dg.float() - reference.float()).norm() < 0.001 * reference.float().norm()

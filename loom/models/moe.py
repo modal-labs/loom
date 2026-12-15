@@ -335,10 +335,11 @@ class RoutedModel(Model):
             self.peer_tokens_per_rank = 0
 
     def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
+        bank = self.expert_banks()[0]
         return {
             "resident_dtype": DType.BF16,
             "forward_arithmetic": DType.BF16,
             "input_gradient_arithmetic": DType.BF16,
-            "experts_per_rank": self.expert_banks()[0].num_experts,
-            "expert_projection_weight_gradients": False,
+            "experts_per_rank": bank.num_experts,
+            "expert_projection_weight_gradients": bank.gate_up_proj.requires_grad,
         }

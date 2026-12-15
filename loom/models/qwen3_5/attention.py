@@ -9,7 +9,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention.cp_attention import context_parallel_attention
-from loom.kernels.attention.rms_rope import frozen_rms_norm
+from loom.kernels.attention.rms_rope import rms_norm
 from loom.layers.linear import Linear, project_lora_qkv
 from loom.layers.transformer import attention_flops
 
@@ -30,9 +30,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: Tensor, rotary: tuple[Tensor, Tensor] | None = None) -> Tensor:
-        return frozen_rms_norm(
-            x, self.weight, self.eps, rotary=rotary, zero_centered=True
-        )
+        return rms_norm(x, self.weight, self.eps, rotary=rotary, zero_centered=True)
 
 
 def rotary_tables(
