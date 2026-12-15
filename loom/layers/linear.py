@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
@@ -21,6 +21,9 @@ from ..numerics import DType
 from ..tracing import adapter_range
 from .adapter_routing import current_adapter_routing
 from .lora_config import LoRAConfig
+
+if TYPE_CHECKING:
+    from ..kernels.rounding_rng import SeedGenerator
 
 
 @dataclass
@@ -173,6 +176,27 @@ class Linear(nn.Linear):
         return _project(
             input, self.weight, self.bias, self.compute_dtypes.get("weight")
         )
+
+
+class MXFP8Linear(Linear):
+    """Use block-scaled GEMMs while keeping BF16 parameters and gradients."""
+
+    def __init__(self, source: nn.Linear, rng: SeedGenerator) -> None:
+        super().__init__(
+            source.in_features, source.out_features, bias=False, device="meta"
+        )
+        self.weight = source.weight
+        self.bias = source.bias
+        self.training = source.training
+        self.training_grad_rng: SeedGenerator | None = rng
+
+    def forward(self, input: Tensor) -> Tensor:
+        if self.training_grad_rng is None:
+            return super().forward(input)
+        from ..kernels.mxfp8_linear import mxfp8_linear
+
+        out = mxfp8_linear(input, self.weight, grad_rng=self.training_grad_rng)
+        return out if self.bias is None else out + self.bias
 
 
 class FP8BlockLinear(BlockScaledModule, Linear):

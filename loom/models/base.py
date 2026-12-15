@@ -26,6 +26,7 @@ from ..train import ActivationCheckpointing
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
     from loom.models.vision import ImageTower, VisionCheckpoint
@@ -102,6 +103,8 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
+    rounding_rng: SeedGenerator | None = None
+    mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
     base_model_name_or_path: str

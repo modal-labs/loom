@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     )
 
     from loom.engine import PackedDocuments
-    from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
@@ -72,7 +71,6 @@ class GptOss(TransformersDecoder):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    rounding_rng: SeedGenerator | None = None
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
@@ -199,6 +197,7 @@ class GptOss(TransformersDecoder):
         bank = self.backbone.layers[0].mlp.experts
         self.close_expert_parallel()
         adapter = getattr(bank, "expert_lora", None)
+        training_rng = getattr(bank, "training_grad_rng", None)
         rank = (
             max(
                 (
@@ -219,8 +218,10 @@ class GptOss(TransformersDecoder):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=rank,
-                compute=getattr(bank, "forward_dtype", DType.BF16),
-                rounding_rng=getattr(bank, "grad_rng", None),
+                compute=DType.MXFP8
+                if training_rng is not None
+                else getattr(bank, "forward_dtype", DType.BF16),
+                rounding_rng=training_rng or getattr(bank, "grad_rng", None),
             ),
         )
         self.peer_tokens_per_rank = tokens_per_rank

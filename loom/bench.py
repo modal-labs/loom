@@ -23,6 +23,7 @@ from .cli import (
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
+    add_training_arguments,
     aligned_document_width,
     parallelism_from_args,
 )
@@ -82,7 +83,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        help="GPT-OSS expert format (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
+        help="GPT-OSS LoRA expert format (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     parser.add_argument(
         "--expert-grad-rounding",
@@ -95,6 +96,7 @@ def parse_args() -> argparse.Namespace:
         help="format to load from the released GPT-OSS expert projections",
     )
     add_parallelism_arguments(parser)
+    add_training_arguments(parser)
     parser.add_argument(
         "--dtype", choices=["auto", "fp32", "fp16", "bf16"], default="auto"
     )
@@ -181,7 +183,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="enable fused dense operations on supported LoRA presets",
     )
-    parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--routing",
@@ -345,6 +346,19 @@ def parse_args() -> argparse.Namespace:
         args.lora_rank = max(slot.rank for slot in slots)
     if args.lora_rank is None:
         args.lora_rank = DEFAULT_LORA_RANK if args.model in MODEL_NAMES else 0
+    if args.lr is None:
+        args.lr = 1e-3 if args.lora_rank else 1e-5
+    if args.training_precision == DType.MXFP8 and (
+        args.lora_rank or preset is None or args.dtype not in ("auto", "bf16")
+    ):
+        parser.error("MXFP8 training requires a BF16 preset and --lora-rank 0")
+    if (
+        args.training_precision == DType.MXFP8
+        and preset is not None
+        and preset.has_experts
+        and args.experts not in ("auto", "cute")
+    ):
+        parser.error("MXFP8 training requires auto or cute experts")
     if args.num_adapters < 1 or (args.num_adapters > 1 and not args.lora_rank):
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
     if args.fuse_dense and (
@@ -653,6 +667,7 @@ def _benchmark(
         parallelism=args.parallelism,
         microbatch_tokens=capacity,
         experts=args.experts,
+        training_precision=args.training_precision,
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
@@ -936,6 +951,9 @@ def _benchmark(
         "weights": args.weights,
         "seed": args.seed,
         "base_dtype": str(dtype),
+        "training_precision": config.training_precision
+        if not args.lora_rank and dtype == torch.bfloat16
+        else None,
         "numerics": numerics,
         "fsdp_all_gather": args.fsdp_all_gather,
         "fsdp_reduce_scatter": args.fsdp_reduce_scatter,
@@ -959,7 +977,7 @@ def _benchmark(
         "expert_weights": args.expert_weights,
         "expert_compute": args.expert_compute if configurable_experts else None,
         "requested_expert_compute": args.expert_compute
-        if configurable_experts
+        if args.lora_rank and configurable_experts
         else None,
         "expert_grad_rounding": None,
         "expert_precision": None,

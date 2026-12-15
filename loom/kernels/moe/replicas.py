@@ -303,7 +303,9 @@ class _Replicas:
         if isinstance(bank, _NativeWeight):
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
-            return MXFP8TrainingWeight(self.parameter(bank.master))
+            return MXFP8TrainingWeight(
+                self.parameter(bank.master), grad_rng=bank.grad_rng
+            )
         if isinstance(bank, Tensor) and (
             bank.requires_grad or not bank.is_cuda or not reload_frozen
         ):

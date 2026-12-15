@@ -1,0 +1,183 @@
+"""Blackwell MXFP8 dense training with 32×32 weights and bidirectional activations."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch import Tensor
+
+from ..hardware import training_gpu_family
+from .autograd import Function, FunctionCtx
+from .moe.mxfp8_training import _codes, _operand, _power, _scale_index, _weight_parts
+from .rounding_rng import SeedGenerator
+
+
+@triton.jit
+def _cast_dense_mxfp8(
+    X: tl.tensor,
+    H: tl.tensor,
+    SH: tl.tensor,
+    V: tl.tensor,
+    SV: tl.tensor,
+    State: tl.tensor,
+    m: tl.tensor,
+    K: tl.constexpr,
+    SX0: tl.constexpr,
+    SX1: tl.constexpr,
+    C: tl.constexpr,
+) -> None:
+    # One load feeds 1×32 blocks for forward/dX and 32×1 blocks for dW.
+    # Both code matrices stay row-major. QuACK accepts strided reduction axes.
+    mb, cb = tl.program_id(0), tl.program_id(1)
+    rows = mb * 32 + tl.arange(0, 32)
+    cols = cb * C + tl.arange(0, C)
+    offsets = rows[:, None].to(tl.int64) * SX0 + cols[None, :] * SX1
+    x = tl.load(X + offsets, rows[:, None] < m, 0).to(tl.float32)
+    out = rows[:, None].to(tl.int64) * K + cols[None, :]
+    first = (mb.to(tl.int64) * (K // C) + cb) * (32 * C // 16)
+    if H is not None:
+        groups = cb * (C // 32) + tl.arange(0, C // 32)
+        xh = tl.reshape(x, (32, C // 32, 32))
+        ph = _power(tl.max(tl.abs(xh), 2), State is not None)
+        qh = _codes(xh, ph[:, :, None], State, first)
+        tl.store(H + out, tl.reshape(qh, (32, C)))
+        tl.store(
+            SH + _scale_index(rows[:, None], groups[None, :], tl.cdiv(K, 128)), ph + 127
+        )
+    if V is not None:
+        if H is not None:
+            first += tl.num_programs(0).to(tl.int64) * (32 * K // 16)
+        pv = _power(tl.max(tl.abs(x), 0), State is not None)
+        qv = _codes(x, pv[None, :], State, first)
+        tl.store(V + out, qv)
+        tl.store(SV + _scale_index(cols, mb, tl.cdiv(m, 128)), pv + 127)
+
+
+def _cast(
+    x: Tensor, horizontal: bool, vertical: bool, rng: SeedGenerator | None = None
+) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+    m, k = x.shape
+    padded = triton.cdiv(m, 32) * 32
+    state = None
+    if rng is not None:
+        count = padded * k * (horizontal + vertical)
+        state = rng.reserve_rounding(count).device_state(count, x.device)
+
+    def buffers(rows: int, cols: int) -> tuple[Tensor, Tensor]:
+        q = torch.empty((padded, k), device=x.device, dtype=torch.float8_e4m3fn)
+        # A partial scale tile may still be read by the last MMA.
+        allocate = torch.zeros if rows % 128 or cols % 128 else torch.empty
+        s = allocate(
+            (triton.cdiv(rows, 128), triton.cdiv(cols, 128), 32, 4, 4),
+            device=x.device,
+            dtype=torch.uint8,
+        )
+        return q, s
+
+    h, sh = buffers(padded, k) if horizontal else (None, None)
+    v, sv = buffers(k, padded) if vertical else (None, None)
+    tile = 128 if k % 128 == 0 else 32
+    _cast_dense_mxfp8[(padded // 32, k // tile)](
+        x,
+        h,
+        sh,
+        v,
+        sv,
+        state,
+        m,
+        k,
+        *x.stride(),
+        tile,
+        num_warps=2 if tile == 128 else 1,
+    )
+    return h, sh, v, sv
+
+
+class _LinearCtx(
+    FunctionCtx[Tensor | None, Tensor | None, Tensor | None, Tensor | None]
+):
+    weight_dtype: torch.dtype
+    grad_rng: SeedGenerator | None
+
+
+class _Linear(Function):
+    @staticmethod
+    def forward(
+        ctx: _LinearCtx, x: Tensor, weight: Tensor, grad_rng: SeedGenerator | None
+    ) -> Tensor:
+        from .quack import gemm
+
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        with torch.cuda.device(x.device):
+            qw, sw, wt, st = _weight_parts(weight[None], need_dx)
+            qx, sx, vx, sv = _cast(x, True, need_dw)
+            assert qx is not None and sx is not None
+            y = gemm(_operand(qx, sx, -1), _operand(qw[0].T, sw, -2), tuned=False)
+        ctx.weight_dtype = weight.dtype
+        ctx.grad_rng = grad_rng
+        ctx.save_for_backward(wt, st, vx, sv)
+        # Trim the padded rows without returning a view from a custom Function.
+        return y.resize_(x.size(0), weight.size(0))
+
+    @staticmethod
+    def backward(
+        ctx: _LinearCtx, dy: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, None]:
+        from .quack import gemm
+
+        wt, st, vx, sv = ctx.saved_tensors
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        dx = dw = None
+        with torch.cuda.device(dy.device):
+            qy, sy, vy, ys = _cast(dy, need_dx, need_dw, ctx.grad_rng)
+            if need_dx:
+                assert qy is not None and sy is not None
+                assert wt is not None and st is not None
+                dx = gemm(_operand(qy, sy, -1), _operand(wt[0].T, st, -2), tuned=False)[
+                    : dy.size(0)
+                ]
+            if need_dw:
+                assert vy is not None and ys is not None
+                assert vx is not None and sv is not None
+                dw = gemm(
+                    _operand(vy.T, ys, -1),
+                    _operand(vx, sv, -2),
+                    out_dtype=ctx.weight_dtype,
+                    tuned=False,
+                )
+        return dx, dw, None
+
+
+def mxfp8_linear(
+    input: Tensor, weight: Tensor, *, grad_rng: SeedGenerator | None = None
+) -> Tensor:
+    """Project BF16 rows using a trainable BF16 or FP32 [out, in] weight.
+
+    A generator enables independent stochastic rounding of dY for dX and dW.
+    Token counts may be ragged. Padded rows contribute zero to dW.
+    """
+    if (
+        weight.ndim != 2
+        or input.ndim == 0
+        or input.size(-1) != weight.size(1)
+        or any(d < 1 or d % 32 for d in weight.shape)
+    ):
+        raise ValueError("MXFP8 linear needs matching widths divisible by 32")
+    if input.dtype != torch.bfloat16 or weight.dtype not in (
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("MXFP8 linear needs BF16 input and BF16 or FP32 weight")
+    if (
+        input.device != weight.device
+        or training_gpu_family(input.device) != "blackwell"
+    ):
+        raise ValueError("MXFP8 linear requires a shared Blackwell GPU")
+    if not input.numel():
+        return torch.nn.functional.linear(input, weight.to(input.dtype))
+    if not torch.is_grad_enabled():
+        # FunctionCtx.needs_input_grad only checks requires_grad on its inputs.
+        input, weight = input.detach(), weight.detach()
+    y = _Linear.apply(input.reshape(-1, weight.size(1)), weight, grad_rng)
+    return y.reshape(*input.shape[:-1], weight.size(0))

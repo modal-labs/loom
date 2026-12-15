@@ -1,4 +1,4 @@
-"""Run packed ShareGPT supervised fine-tuning with LoRA or full BF16 weights."""
+"""Run packed ShareGPT supervised fine-tuning with LoRA or full weights."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from loom.cli import (
     add_checkpoint_arguments,
     add_microbatch_tokens_argument,
     add_parallelism_arguments,
+    add_training_arguments,
     aligned_document_width,
     parallelism_from_args,
 )
@@ -74,6 +75,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     config = TrainingConfig(
         parallelism=layout,
         microbatch_tokens=args.pack_tokens,
+        training_precision=args.training_precision,
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
@@ -100,7 +102,7 @@ def _run_steps(
     precision_metrics = model.precision_metrics(config, pretrained=True)
     if precision_metrics.pop("expert_precision", None) is not None:
         precision_metrics["ep_backend"] = trainer.ep_backend
-    if PRESETS[args.model].lora_expert_weights is not None:
+    if args.lora_rank and PRESETS[args.model].lora_expert_weights is not None:
         precision_metrics["requested_expert_compute"] = config.expert_compute
     adapter = model.lora_adapters[0] if model.lora_adapters else None
     head_chunk_size = trainer.head_chunk_size
@@ -152,6 +154,9 @@ def _run_steps(
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
+                        training_precision=config.training_precision
+                        if not args.lora_rank
+                        else None,
                         lora=asdict(adapter) if adapter else None,
                         parallelism=layout.report(),
                         fsdp_all_gather=args.fsdp_all_gather,
@@ -220,7 +225,7 @@ def main() -> None:
         "--lora-rank",
         type=int,
         default=DEFAULT_LORA_RANK,
-        help="adapter rank, or 0 for full BF16 fine-tuning (default: %(default)s)",
+        help="adapter rank, or 0 for full fine-tuning (default: %(default)s)",
     )
     for flag, target in (
         ("attn", "attention projections"),
@@ -239,10 +244,11 @@ def main() -> None:
         help="local GPU workers (default: one, or the local torchrun worker count)",
     )
     add_parallelism_arguments(parser)
+    add_training_arguments(parser)
     parser.add_argument(
         "--expert-compute",
         choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        help="Override the expert format when supported (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
+        help="Override the LoRA expert format when supported (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
     )
     add_checkpoint_arguments(parser)
     parser.add_argument(
@@ -268,11 +274,6 @@ def main() -> None:
         help="maximum document length (default up to 32768)",
     )
     add_microbatch_tokens_argument(parser)
-    parser.add_argument(
-        "--lr",
-        type=float,
-        help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",
-    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--data",
@@ -304,6 +305,8 @@ def main() -> None:
     if args.lora_rank < 0 or args.steps < 1:
         parser.error("LoRA rank must be nonnegative and steps must be positive")
     preset = PRESETS[args.model]
+    if args.training_precision == DType.MXFP8 and args.lora_rank:
+        parser.error("MXFP8 training requires --lora-rank 0")
     if args.lr is None:
         args.lr = 1e-3 if args.lora_rank else 1e-5
     if args.lora_rank:
@@ -324,7 +327,7 @@ def main() -> None:
             parser.error("LoRA target flags require a positive --lora-rank")
         if args.expert_compute not in (None, "bf16") or args.expert_grad_rounding:
             parser.error(
-                "Full fine-tuning requires BF16 expert compute without rounding options"
+                "Use --training-precision for full fine-tuning instead of LoRA expert options"
             )
     if not preset.has_experts and (
         args.ep > 1

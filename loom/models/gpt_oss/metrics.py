@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from torch.distributed.tensor import DTensor
 
 from loom.hardware import training_gpu_family
+from loom.numerics import DType
 
 from .packed import PackedExperts
 
@@ -45,6 +46,14 @@ def expert_precision(model: GptOss, backend: str, pretrained: bool) -> dict[str,
             "input_gradient_arithmetic": dtype,
             "projection_backend": backend,
         }
+        if getattr(banks[0], "training_grad_rng", None) is not None:
+            metadata.update(
+                resident_dtype=DType.BF16,
+                forward_arithmetic=DType.MXFP8,
+                input_gradient_arithmetic=DType.MXFP8,
+                weight_gradient_arithmetic=DType.MXFP8,
+                projection_backend="cute_blockscaled_grouped_mm",
+            )
     ep = model.expert_parallel
     if (
         model.ep_backend == "peer"

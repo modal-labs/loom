@@ -94,10 +94,25 @@ class SigmoidRouter(nn.Module):
         return chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * self.scale, ids
 
 
+def expert_operands(
+    gate_up: Tensor, down: Tensor, grad_rng: SeedGenerator | None
+) -> tuple[Operand, Operand]:
+    """Wrap trainable [expert, output, input] projections after FSDP unshards them."""
+    if grad_rng is None:
+        return gate_up, down
+    from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
+
+    return (
+        MXFP8TrainingWeight(gate_up, grad_rng=grad_rng),
+        MXFP8TrainingWeight(down, grad_rng=grad_rng),
+    )
+
+
 class ExpertBank(BlockScaledModule):
     """Local gate/up and down parameters with an optional expert adapter."""
 
     activation = MoEActivation.SWIGLU
+    training_grad_rng: SeedGenerator | None = None
     gate_up_proj: nn.Parameter
     down_proj: nn.Parameter
 
@@ -124,7 +139,9 @@ class ExpertBank(BlockScaledModule):
         return self.down_proj.size(0)
 
     def operands(self) -> tuple[Operand, Operand]:
-        return self.gate_up_proj, self.down_proj
+        return expert_operands(
+            self.gate_up_proj, self.down_proj, self.training_grad_rng
+        )
 
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
         yield self, "gate_up_proj"
@@ -196,7 +213,6 @@ class RoutedModel(Model):
     _save_preactivation: DType | None = None
     _ordered_sum = False
     _top_k: int
-    rounding_rng: SeedGenerator | None = None
 
     def expert_banks(self) -> tuple[ExpertBank, ...]:
         return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
@@ -318,8 +334,10 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
-                compute=self._compute,
-                rounding_rng=self.rounding_rng,
+                compute=DType.MXFP8
+                if bank.training_grad_rng is not None
+                else self._compute,
+                rounding_rng=bank.training_grad_rng or self.rounding_rng,
             )
         )
         self.peer_tokens_per_rank = tokens_per_rank
@@ -336,10 +354,14 @@ class RoutedModel(Model):
 
     def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
         bank = self.expert_banks()[0]
+        compute = DType.MXFP8 if bank.training_grad_rng is not None else DType.BF16
         return {
             "resident_dtype": DType.BF16,
-            "forward_arithmetic": DType.BF16,
-            "input_gradient_arithmetic": DType.BF16,
+            "forward_arithmetic": compute,
+            "input_gradient_arithmetic": compute,
+            "weight_gradient_arithmetic": compute
+            if bank.gate_up_proj.requires_grad
+            else None,
             "experts_per_rank": bank.num_experts,
             "expert_projection_weight_gradients": bank.gate_up_proj.requires_grad,
         }
