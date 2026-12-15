@@ -6,7 +6,7 @@ See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, the MLP and the output head by default.
 
 | Architecture | Presets | Context | Multimodal | Full fine-tuning |
-| --- | --- | ---: | --- | :---: |
+| --- | --- | ---: | --- | :--- |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | ✔️ |
 | [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
