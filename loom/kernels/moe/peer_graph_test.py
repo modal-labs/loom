@@ -102,7 +102,7 @@ def _worker(rank: int, store: str) -> None:
     dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm=(100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 def test_dynamic_peer_routes_cuda_graph(peer_store: str) -> None:
     pytest.importorskip("quack")
     torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)

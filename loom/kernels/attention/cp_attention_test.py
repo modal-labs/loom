@@ -230,7 +230,7 @@ def test_context_parallel_attention_gloo(tmp_path: Path) -> None:
     run_cpu_workers(_gloo_worker, (tmp_path / "gloo").as_uri())
 
 
-@pytest.mark.gpu(count=2, sm=(90, 100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(90, 100, 103))
 def test_context_parallel_attention_fa4_nccl(tmp_path: Path) -> None:
     pytest.importorskip("flash_attn.cute")
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), True), nprocs=2)

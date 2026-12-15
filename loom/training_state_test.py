@@ -63,7 +63,7 @@ def _shared_table(rank: int, root: Path) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm_min=90)
+@pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
 def test_dcp_shared_table_single_writer(tmp_path: Path) -> None:
     torch.multiprocessing.spawn(_shared_table, args=(tmp_path,), nprocs=2)
 

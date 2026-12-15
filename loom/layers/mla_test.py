@@ -53,7 +53,7 @@ def test_pooled_indices_include_visible_tail() -> None:
         assert row[row >= 0].tolist() == list(range(lo, hi))
 
 
-@pytest.mark.gpu(count=2, sm=(100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 def test_absorbed_attention_matches_expanded_kv(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)
 

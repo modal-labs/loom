@@ -23,7 +23,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gpu: ["H100:2", "B200:2", "B300:2"]
+        include:
+          - gpu: "H200:2"
+            shards: 2
+          - gpu: "B300:2"
+            shards: 4
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -38,6 +42,7 @@ jobs:
           MODAL_OIDC_TRUST_ID: ${{ vars.MODAL_OIDC_TRUST_ID }}
           MODAL_OIDC_TOKEN_FILE: ${{ runner.temp }}/modal-oidc-token
           LOOM_GPU: ${{ matrix.gpu }}
+          SHARDS: ${{ matrix.shards }}
         run: |
           set -euo pipefail
           : "${MODAL_OIDC_TRUST_ID:?Set the trust ID in the gpu-ci environment variables}"
@@ -51,4 +56,4 @@ jobs:
 
           # Loom's pinned Modal 1.7.0 predates OIDC token file support.
           uvx --python 3.14 --from modal==1.7.1.dev13 modal run modal_test.py \
-            -m gpu -n 6 --maxschedchunk=1 -q -rs
+            --shards "$SHARDS" -m gpu -n 6 --maxschedchunk=1 -q -rs --durations=5

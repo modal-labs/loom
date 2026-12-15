@@ -207,7 +207,7 @@ def test_checkpoint_replays_discrete_routes_with_score_gradients() -> None:
     torch.testing.assert_close(dx, ref)
 
 
-@pytest.mark.gpu(count=2, sm=(100, 103))
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 def test_packed_shared_latent_gradients(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)
 

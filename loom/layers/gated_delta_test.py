@@ -45,7 +45,7 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         reference.A_log.uniform_(-4, -2)
         reference.dt_bias.zero_()
     reference.bfloat16()
-    device = torch.device("cuda", rank)
+    device = torch.device("cuda", torch.cuda.current_device())
     layer = GatedDeltaNet(config).to(device, torch.bfloat16)
     layer.load_state_dict(reference.state_dict())
     layer.recompute_gate = group is not None
@@ -138,6 +138,6 @@ def _worker(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.gpu(count=2, sm_min=90)
+@pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
 def test_gated_delta_uneven_context_parallel(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)

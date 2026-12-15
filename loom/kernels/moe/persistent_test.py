@@ -27,7 +27,7 @@ def test_persistent_rejects_unsupported_gpt_oss() -> None:
         )
 
 
-@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.gpu(sm=(100, 103), dedicated=True)
 @pytest.mark.skipif(not dist.is_nccl_available(), reason="requires NCCL")
 @pytest.mark.parametrize(
     "activation", [MoEActivation.SWIGLU, MoEActivation.SOFTCAPPED_SWIGLU]
