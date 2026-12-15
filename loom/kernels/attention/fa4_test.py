@@ -6,12 +6,65 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import _deterministic_training, train_step
-from loom.kernels.attention.fa4 import fa4_attention
+from loom.engine import PackedDocuments, _deterministic_training, train_step
+from loom.kernels.attention.fa4 import _window_size, fa4_attention
+from loom.kernels.attention.relative.relative import relative_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches
 from loom.train import ActivationCheckpointing
+
+
+def test_fa4_window_includes_current_token() -> None:
+    assert _window_size(1) == (0, 0)
+    assert _window_size(1024) == (1023, 0)
+    assert _window_size(None) == (None, None)
+
+
+@pytest.mark.gpu(sm=(90, 100, 103))
+@pytest.mark.parametrize(
+    ("path", "window"),
+    [("dense", 1), ("dense", 1024), ("packed", 1024), ("relative", 1024)],
+)
+def test_fa4_sliding_window_boundary(path: str, window: int) -> None:
+    pytest.importorskip("flash_attn.cute")
+    lengths = (3, window + 1) if path != "dense" else (window + 1,)
+    packed = PackedDocuments.from_lengths(lengths, "cuda") if path != "dense" else None
+    q = torch.zeros(1, sum(lengths), 2, 128, device="cuda", dtype=torch.bfloat16)
+    k = q.new_zeros(1, sum(lengths), 1, 128)
+    v = torch.zeros_like(k)
+    # Uniform scores. Mark the first excluded and oldest included keys in
+    # separate channels so even a single extra key changes the output by ~1.
+    v[:, -window - 1, :, 0] = window
+    v[:, -window, :, 1] = window
+    v.requires_grad_()
+
+    def attend() -> torch.Tensor:
+        if path == "relative":
+            assert packed is not None
+            rows = q.new_zeros(*q.shape[:-1], 16)
+            bank = q.new_zeros(16, window)
+            return relative_attention(
+                q,
+                k,
+                v,
+                rows,
+                bank,
+                packed.position_ids,
+                window=window,
+                documents=lengths,
+            )[0]
+        return fa4_attention(q, k, v, 128**-0.5, window, None, packed)
+
+    expected = q.new_tensor([0, 1])
+    with torch.inference_mode():
+        torch.testing.assert_close(attend()[0, -1, 0, :2], expected)
+    out = attend()
+    torch.testing.assert_close(out[0, -1, 0, :2], expected)
+    (dv,) = torch.autograd.grad(out[0, -1, 0, 0], v)
+    weights = v.new_zeros(sum(lengths))
+    weights[-window:] = 1 / window
+    torch.testing.assert_close(dv[0, :, 0, 0], weights)
 
 
 @pytest.mark.gpu(sm=(100, 103))

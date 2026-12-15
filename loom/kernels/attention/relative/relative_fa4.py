@@ -11,7 +11,7 @@ from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
 from ...triton_utils import next_power_of_2
-from ..fa4 import _offsets
+from ..fa4 import _offsets, _window_size
 
 
 @triton.jit
@@ -112,7 +112,7 @@ def relative_fa4_forward(
         max_seqlen_q=max(lengths),
         max_seqlen_k=max(kv_lengths),
         causal=True,
-        window_size=(width - 1, 0),
+        window_size=_window_size(width),
         pack_gqa=False,
         num_splits=1,
         score_mod=_relative_score,
