@@ -107,6 +107,8 @@ def _adapter(
         requested = requested or getattr(model, "lora_adapters")[slot]
         if requested is None:
             raise ValueError(f"Adapter slot {slot} is unloaded")
+    adapters = getattr(model, "lora_adapters", ())
+    spec = requested or (adapters[slot] if slot < len(adapters) else None)
     if requested is None:
         active_dense = {
             path: layer
@@ -158,7 +160,7 @@ def _adapter(
         "base_model_name_or_path": base,
         "revision": known_revision or revision,
         "r": rank,
-        "lora_alpha": rank,
+        "lora_alpha": rank if spec is None or spec.alpha is None else spec.alpha,
         "target_modules": targets,
     }
     weights = _slot_weights(active_dense, active_experts, slot)
@@ -227,6 +229,7 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
         train_attn="train_attn" in enabled,
         train_mlp="train_mlp" in enabled or names[0] == _EXPERT_FILES[0],
         train_unembed="train_unembed" in enabled,
+        alpha=config.get("lora_alpha"),
     )
     slot.validate(spec)
     return spec
@@ -494,6 +497,11 @@ def _write_snapshot(
     from safetensors.torch import save_file
 
     config_name, weights_name = names
+    scale = config["lora_alpha"] / config["r"]
+    for key, value in tensors.items():
+        if scale != 1 and key.endswith(".lora_B.weight"):
+            # Files hold PEFT's B. The live factor is alpha / rank times it.
+            value.div_(scale)
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory.parent) as tmp:
         staging = Path(tmp)
@@ -600,6 +608,8 @@ def _stage_adapter(
         for name, target in entries.items():
             view = _logical_view(key, target, config["r"], rows)
             value = _owned_rows(name, state[name], view, owner)
+            if name.endswith(".lora_B.weight") and config["lora_alpha"] != config["r"]:
+                value = value * (config["lora_alpha"] / config["r"])
             if not target.ndim:
                 # Judge every saved row, so all ranks accept or all refuse.
                 saved, step = state[name], value[0]

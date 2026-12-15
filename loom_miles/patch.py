@@ -36,13 +36,9 @@ def _validate_lora(args: argparse.Namespace) -> None:
         return
     if args.lora_alpha is None:
         args.lora_alpha = args.lora_rank
-    if (
-        args.lora_alpha != args.lora_rank
-        or args.lora_type != "canonical_lora"
-        or args.lora_dropout
-    ):
+    if args.lora_alpha <= 0 or args.lora_type != "canonical_lora" or args.lora_dropout:
         raise ValueError(
-            "Loom requires canonical_lora, alpha equal to rank and zero dropout"
+            "Loom requires canonical_lora, positive alpha and zero dropout"
         )
     if args.lora_train_only or args.check_weight_update_equal:
         raise ValueError("Loom LoRA requires adapter-only weight updates")

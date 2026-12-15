@@ -192,4 +192,5 @@ def lora_config(args: Any, model: Qwen3_5) -> LoRAConfig:
         train_attn=bool(attention),
         train_mlp=bool(selected & mlp),
         train_unembed="lm_head" in (args.hf_lora_targets or ()),
+        alpha=args.lora_alpha,
     )

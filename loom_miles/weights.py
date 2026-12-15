@@ -20,7 +20,7 @@ from loom.layers.expert_lora import ExpertLoRA
 
 class LoomWeightIterator(HfWeightIteratorBase):
     def _units(
-        self, tensors: Mapping[str, Tensor], *, materialize: bool
+        self, tensors: Mapping[str, Tensor], *, materialize: bool, scale: float = 1.0
     ) -> Iterator[list[tuple[str, Tensor]]]:
         ep = getattr(self.model, "expert_parallel", None)
         shards = set(self.model.expert_sharded_parameters()) if ep else set()
@@ -28,6 +28,9 @@ class LoomWeightIterator(HfWeightIteratorBase):
             # Reassemble each owner's FSDP shards before concatenating the
             # expert intervals in checkpoint order. Non-senders join both.
             value = parameter.detach()
+            if scale != 1 and name.endswith(".lora_B.weight"):
+                # SGLang applies alpha / rank itself, so send PEFT's B.
+                value = value / scale
             if isinstance(value, DTensor):
                 value = cast(DTensor, value.bfloat16()).full_tensor()
             if ep and parameter in shards:
@@ -75,7 +78,9 @@ class LoomWeightIterator(HfWeightIteratorBase):
         for name, value in tensors.items():
             if ".experts." in name and value.ndim == 2:
                 tensors[name] = value.unsqueeze(0)
-        for unit in self._units(tensors, materialize=materialize):
+        config = self.model.lora_adapters[0]
+        scale = config.scale if config else 1.0
+        for unit in self._units(tensors, materialize=materialize, scale=scale):
             ((name, value),) = unit
             if ".linear_attn.in_proj_qkv." not in name:
                 yield unit

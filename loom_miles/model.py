@@ -140,8 +140,6 @@ def _load(
 
 
 def _lora(args: Any, model: Policy) -> LoRAConfig:
-    if args.lora_alpha != args.lora_rank:
-        raise ValueError("Loom requires --lora-alpha equal to --lora-rank")
     if args.lora_type != "canonical_lora" or args.lora_dropout:
         raise ValueError("Loom requires canonical_lora with zero dropout")
 
@@ -157,6 +155,7 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
             train_attn=targets.issuperset(inkling2.ATTENTION),
             train_mlp=False,
             train_unembed=inkling2.UNEMBED in targets,
+            alpha=args.lora_alpha,
         )
 
     # Miles expands groups into HF paths, but accepts explicit leaves as well.
@@ -190,6 +189,7 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
         train_attn=bool(selected),
         train_mlp=bool(mlp),
         train_unembed="lm_head" in targets,
+        alpha=args.lora_alpha,
     )
 
 

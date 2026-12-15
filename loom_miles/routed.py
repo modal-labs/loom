@@ -159,4 +159,5 @@ def lora_config(args: Any, model: Routed) -> LoRAConfig:
         train_attn=use["attn"],
         train_mlp=use["mlp"],
         train_unembed=use["unembed"],
+        alpha=args.lora_alpha,
     )
