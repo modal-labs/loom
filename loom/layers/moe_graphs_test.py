@@ -10,7 +10,8 @@ from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingCo
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.train import ActivationCheckpointing
 
-from .moe_graphs import _same_operand, graph_capacity
+from .moe_graph_weights import _same_operand
+from .moe_graphs import graph_capacity
 
 
 def test_graph_capacities() -> None:
@@ -42,51 +43,46 @@ def test_frozen_operand_identity() -> None:
     assert not _same_operand(gate, make_packed(cfg).native_projections()[0])
 
 
-def test_graph_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataclasses import replace
-    from types import SimpleNamespace
-
-    model = build_test_gpt_oss(lora_rank=8)
-    model.peer_tokens_per_rank = 32768
-    config = TrainingConfig(parallelism=Parallelism(num_gpus=2, cp=2, ep=2))
-    trainer = Trainer(model, config)
-    monkeypatch.setattr("loom.train.training_gpu_family", lambda _: "blackwell")
-    assert trainer.moe_cuda_graph_max_tokens == 0
-    trainer.ep_backend = "peer"
-    assert trainer.moe_cuda_graph_max_tokens == 16384
-    with monkeypatch.context() as patch:
-        patch.setattr(model, "_moe_graphs", SimpleNamespace(max_tokens=8192))
-        assert trainer.moe_cuda_graph_max_tokens == 8192
-    for limit in (0, 1800, 32768, 65536):
-        trainer.config = replace(config, moe_cuda_graph_max_tokens=limit)
-        assert trainer.moe_cuda_graph_max_tokens == min(limit, 32768)
-    trainer.config = replace(
-        config, activation_checkpointing=ActivationCheckpointing.LAYER
-    )
-    assert trainer.moe_cuda_graph_max_tokens == 0
-    trainer.config = config
-    trainer.forward_fn = lambda m, batch: m(batch)
-    assert trainer.moe_cuda_graph_max_tokens == 0
-    trainer.forward_fn = None
-    monkeypatch.setattr("loom.train.training_gpu_family", lambda _: "hopper")
-    assert trainer.moe_cuda_graph_max_tokens == 0
-
-
 @pytest.mark.parametrize(
     "adapters",
-    [dict(lora_rank=8, num_adapters=2), dict(max_lora_rank=8), dict(lora_rank=0)],
+    [
+        dict(lora_rank=8),
+        dict(lora_rank=8, num_adapters=2),
+        dict(max_lora_rank=8),
+        dict(lora_rank=0),
+    ],
 )
-def test_variable_adapters_and_full_training_stay_eager(
-    adapters: dict[str, int],
-    monkeypatch: pytest.MonkeyPatch,
+def test_graph_eligibility(
+    adapters: dict[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("loom.train.training_gpu_family", lambda _: "blackwell")
+    from dataclasses import replace
+
+    from loom.train import _prepare_moe_graphs
+
     model = build_test_gpt_oss(**adapters)
-    model.peer_tokens_per_rank = 1024
-    trainer = Trainer(
-        model, TrainingConfig(parallelism=Parallelism(num_gpus=2, cp=2, ep=2))
+    model.peer_tokens_per_rank = 32768
+    config = TrainingConfig(
+        parallelism=Parallelism(num_gpus=2, cp=1, ep=2, fsdp=2), microbatch_tokens=32768
     )
-    trainer.ep_backend = "peer"
+    trainer = Trainer(model, config, forward_fn=lambda m, b: m(b))
+    monkeypatch.setattr("loom.train.training_gpu_family", lambda _: "blackwell")
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    assert trainer.moe_cuda_graph_max_tokens == 0
+    for limit in (0, 1800, 32768, 65536):
+        for policy in (None, *ActivationCheckpointing):
+            model._moe_graphs = None
+            _prepare_moe_graphs(
+                model,
+                replace(
+                    config,
+                    moe_cuda_graph_max_tokens=limit,
+                    activation_checkpointing=policy,
+                ),
+            )
+            assert trainer.moe_cuda_graph_max_tokens == (min(limit, 32768))
+    model._moe_graphs = None
+    monkeypatch.setattr("loom.train.training_gpu_family", lambda _: None)
+    _prepare_moe_graphs(model, config)
     assert trainer.moe_cuda_graph_max_tokens == 0
 
 
@@ -146,7 +142,7 @@ def _worker(rank: int, store: str) -> None:
         assert torch.equal(torch.get_rng_state(), cpu_rng)
         assert torch.equal(torch.cuda.get_rng_state(), cuda_rng)
         trainer.zero_grad()
-        assert sorted(graphs.buckets) == [1024, 1032]
+        assert sorted(b.tokens for b in graphs.buckets) == [1024, 1032]
         state.load_state_dict(saved)
         assert not graphs.buckets and rng.state_dict() == cursor
         trainer.forward(batches[0])
@@ -157,17 +153,19 @@ def _worker(rank: int, store: str) -> None:
 
         with pytest.raises(ValueError, match="rejected loss"):
             trainer.forward_backward(batches[0], reject)
-        assert graphs.tokens is None and not graphs.buckets
+        assert not graphs.active and not graphs.buckets
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
-        assert sorted(graphs.buckets) == [1024, 1032]
+        assert sorted(b.tokens for b in graphs.buckets) == [1024, 1032]
         # A larger workspace replaces all peer pointers, even for small batches.
         original = graphs.plan
         model.reserve_peer_workspace(1100)
         assert original is not None and not original.uses_peer
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
-        assert graphs.plan is not original and sorted(graphs.buckets) == [1024, 1032]
+        assert graphs.plan is not original and sorted(
+            b.tokens for b in graphs.buckets
+        ) == [1024, 1032]
         cursor = rng.state_dict()
 
         def step() -> tuple[list[torch.Tensor], dict[str, int]]:

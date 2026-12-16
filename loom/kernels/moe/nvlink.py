@@ -418,13 +418,18 @@ def _write_source(
     Dest: tl.tensor,
     Ptrs: tl.tensor,
     N: tl.tensor,
+    SkipStart: tl.tensor,
+    SkipEnd: tl.tensor,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     slot = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    d = tl.load(Dest + slot, slot < N, 0)
+    publish = slot < N
+    if SkipStart is not None:
+        publish = publish & ((slot < tl.load(SkipStart)) | (slot >= tl.load(SkipEnd)))
+    d = tl.load(Dest + slot, publish, 0)
     ptr = tl.load(Ptrs + (d >> 32)).to(tl.pointer_type(tl.int64))
-    tl.store(ptr + (d & 0xFFFFFFFF), slot.to(tl.int64) + (RANK * 4294967296), slot < N)
+    tl.store(ptr + (d & 0xFFFFFFFF), slot.to(tl.int64) + (RANK * 4294967296), publish)
 
 
 def peer_routes(
@@ -438,8 +443,15 @@ def peer_routes(
     source.fill_(-1)
     plan.synchronize()
     if ids.numel():
+        start, end = placement.unpublished or (None, None)
         _write_source[(triton.cdiv(ids.numel(), 256),)](
-            placement.dest, plan.route_pointers, ids.numel(), plan.group.rank(), 256
+            placement.dest,
+            plan.route_pointers,
+            ids.numel(),
+            start,
+            end,
+            plan.group.rank(),
+            256,
         )
     plan.synchronize()
     # The shared table is overwritten by the next layer. Autograd owns a snapshot.

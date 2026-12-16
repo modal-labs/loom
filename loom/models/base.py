@@ -190,6 +190,7 @@ class Model(nn.Module, ABC):
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
         with context, ExitStack() as stack:
+            graphs = self._moe_graphs
             if self.expert_parallel is not None:
                 group = self.expert_parallel.group
                 same_pack = (
@@ -202,10 +203,19 @@ class Model(nn.Module, ABC):
                     input_ids.numel(),
                     num_adapters=self.num_adapters,
                     same_pack=same_pack,
+                    exact=graphs is not None and graphs.active and graphs.exact,
                 )
-                if self._moe_graphs is not None:
-                    batch = self._moe_graphs.bind(batch)
-                stack.enter_context(use_expert_batch(batch))
+                stack.enter_context(
+                    use_expert_batch(
+                        graphs.bind(batch) if graphs is not None else batch
+                    )
+                )
+            elif graphs is not None and graphs.active:
+                stack.enter_context(
+                    use_expert_batch(
+                        graphs.bind(ExpertBatch(None, input_ids.numel(), (0,)))
+                    )
+                )
             hidden = self.forward_hidden(
                 input_ids,
                 packed=packed,

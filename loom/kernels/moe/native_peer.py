@@ -107,7 +107,7 @@ class NativePeerPlan:
             return None
         if self.capture is not None:
             return self.rounding_rng.reserve_rounding_prefix(
-                num_values, self.tokens, self.capture.live_tokens
+                num_values, self.tokens, self.capture.max_tokens
             )
         return self.rounding_rng.reserve_rounding(num_values)
 
@@ -1038,7 +1038,8 @@ def native_peer_moe(
             if adapter_slots is None
             else factor(reduced, down_b)
         )
-        if plan.capture is not None:
+        # Mixed LoRA uses grouped reductions with explicit span boundaries.
+        if plan.capture is not None and adapter_slots is None:
             plan.capture.defer_shared_gradients(low, reduced, residual)
         if replay_bf16:
             replay = (reduced, down_b, lora_cu, act)

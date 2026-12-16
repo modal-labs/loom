@@ -717,15 +717,12 @@ def _validate_inputs(
     return total
 
 
-def _moe_replay(
-    model: nn.Module, batch: dict[str, Any]
-) -> AbstractContextManager[None]:
+def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
     """Lease the shared graph pool for one complete training microbatch."""
     graphs = getattr(model, "_moe_graphs", None)
-    shard = batch["context_parallel"]
-    if graphs is None or not model.training or shard is None:
+    if graphs is None or not model.training:
         return nullcontext()
-    return graphs.activate(batch["input_ids"].numel())
+    return graphs.activate()
 
 
 def _forward_batch(
@@ -859,7 +856,7 @@ def train_step(
         last = i + 1 == len(batches)
         with (
             nullcontext() if last else _accumulate_gradients(model),
-            _moe_replay(model, batch),
+            _moe_replay(model),
         ):
             with measure("forward"):
                 loss, value = _sft_objective(model, batch, head_chunk_size, scale)

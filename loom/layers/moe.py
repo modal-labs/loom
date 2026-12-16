@@ -353,22 +353,30 @@ def run_moe(
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
+    batch = expert_batch(plan.group)
+    if batch is not None and batch.replay is not None and torch.is_grad_enabled():
+        if events is not None:
+            raise ValueError("MoE replay requires layer profiling to be disabled")
+        output = batch.replay.run(
+            plan,
+            states,
+            expert_ids,
+            scores,
+            adapter_slots,
+            batch,
+            gate_up,
+            down,
+            gate_up_bias,
+            down_bias,
+            lora,
+        )
+        if output is not None:
+            return output
     placement = None
     if plan.group is not None:
         from ..kernels.moe.placement import place_routes
         from ..kernels.moe.replicas import replicate_experts
 
-        batch = expert_batch(plan.group)
-        if batch is not None and batch.replay is not None and torch.is_grad_enabled():
-            if events is not None or adapter_slots is not None:
-                raise ValueError(
-                    "MoE replay requires fixed adapters and no layer profiling"
-                )
-            layer = batch.replay.next_layer(
-                plan, states.size(0), gate_up, down, gate_up_bias, down_bias, lora
-            )
-            if layer is not None:
-                return layer(states, expert_ids, scores)
         if batch is not None:
             max_routes = batch.max_tokens * expert_ids.size(1)
         elif plan._peer is not None:
@@ -393,6 +401,7 @@ def run_moe(
             adapters=adapters,
             alignment=128 if plan._peer and plan._peer.align_experts else 1,
             live_tokens=capture.live_tokens if capture is not None else None,
+            max_tokens=capture.max_tokens if capture is not None else None,
         )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,

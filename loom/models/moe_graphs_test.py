@@ -87,7 +87,9 @@ def _random_model(compute: DType) -> Qwen3_5Moe | KimiK2:
     return model
 
 
-def _worker(rank: int, store: str, compute: DType) -> None:
+def _worker(
+    rank: int, store: str, compute: DType, policy: ActivationCheckpointing
+) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -103,7 +105,7 @@ def _worker(rank: int, store: str, compute: DType) -> None:
         parallelism=Parallelism(num_gpus=2, cp=2, ep=2),
         ep_backend="peer",
         expert_compute=compute,
-        activation_checkpointing=ActivationCheckpointing.PREACT_MXFP8,
+        activation_checkpointing=policy,
         microbatch_tokens=2048,
     )
     with Trainer(model, config) as trainer:
@@ -111,7 +113,7 @@ def _worker(rank: int, store: str, compute: DType) -> None:
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
         graphs = model._moe_graphs
-        assert graphs is not None and list(graphs.buckets) == [1024]
+        assert graphs is not None and [b.tokens for b in graphs.buckets] == [1024]
         rng = model.rounding_rng
         cursor = rng.state_dict() if rng is not None else None
         (bank,) = model.expert_banks()
@@ -128,7 +130,9 @@ def _worker(rank: int, store: str, compute: DType) -> None:
             with bank.register_forward_pre_hook(retain_scores):
                 for i, batch in enumerate(batches):
                     result[f"loss_{i}"] = trainer.forward_backward(batch)["loss_sum"]
-                    grad = scores.pop().grad
+                    # Checkpoint recomputation can invoke the hook a second time.
+                    grad = scores[0].grad
+                    scores.clear()
                     assert grad is not None and grad.any()
                     result[f"scores_{i}"] = grad.clone()
             for name, p in model.named_parameters():
@@ -158,10 +162,20 @@ def _worker(rank: int, store: str, compute: DType) -> None:
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
-@pytest.mark.parametrize("compute", (DType.BF16, DType.NVFP4), ids=("qwen", "kimi"))
-def test_peer_graphs_match_eager(peer_store: str, compute: DType) -> None:
+@pytest.mark.parametrize(
+    ("compute", "policy"),
+    [
+        (DType.BF16, ActivationCheckpointing.PREACT_MXFP8),
+        (DType.NVFP4, ActivationCheckpointing.PREACT_MXFP8),
+        (DType.NVFP4, ActivationCheckpointing.LAYER),
+    ],
+    ids=("qwen", "kimi", "kimi-layer"),
+)
+def test_peer_graphs_match_eager(
+    peer_store: str, compute: DType, policy: ActivationCheckpointing
+) -> None:
     pytest.importorskip("quack")
-    torch.multiprocessing.spawn(_worker, args=(peer_store, compute), nprocs=2)
+    torch.multiprocessing.spawn(_worker, args=(peer_store, compute, policy), nprocs=2)
 
 
 def _recurrent_worker(rank: int, store: str) -> None:
@@ -234,9 +248,9 @@ def _recurrent_worker(rank: int, store: str) -> None:
             end = rng.state_dict()
             rng.load_state_dict(cursor)
             batch = ExpertBatch(group, n, (0,), replay=graphs)
-            with graphs.activate(n), use_expert_batch(batch):
+            with graphs.activate(), use_expert_batch(batch):
                 actual = run(x, dy)
-            assert len(graphs.buckets[1024]) == 3
+            assert len(graphs.buckets[graphs.key]) == 3
             assert rng.state_dict() == end, (rng.state_dict(), end)
             for a, b in zip(actual, reference, strict=True):
                 assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))

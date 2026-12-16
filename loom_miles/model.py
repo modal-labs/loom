@@ -31,6 +31,7 @@ from loom.models.qwen3_5.moe import Experts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
+    DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
     ActivationCheckpointing,
     TrainingConfig,
     prepare_model,
@@ -286,6 +287,13 @@ def build_model(
         TrainingConfig(
             parallelism=layout,
             microbatch_tokens=None,
+            moe_cuda_graph_max_tokens=0
+            if reference
+            else getattr(
+                args.backend,
+                "moe_cuda_graph_max_tokens",
+                DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
+            ),
             expert_compute=DType.MXFP4
             if packed and family == "blackwell"
             else DType.BF16,

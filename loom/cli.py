@@ -100,6 +100,10 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         default=DType.BF16,
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
+    add_moe_graph_argument(parser)
+
+
+def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--moe-cuda-graph-max-tokens",
         metavar="TOKENS",

@@ -201,6 +201,8 @@ def patch_miles() -> None:
     ) -> argparse.Namespace:
         if extra_args_provider is None or not loom_selected():
             return load(extra_args_provider)
+        from loom.cli import add_moe_graph_argument
+
         from . import inkling2, qwen
 
         inkling2.register_configs()
@@ -208,6 +210,7 @@ def patch_miles() -> None:
         # Register EP before Miles captures which fields belong to config.backend.
         parser = fsdp_args.build_fsdp_parser()
         parser.prog = "Loom training (Miles)"
+        add_moe_graph_argument(parser)
         cp = parser._option_string_actions["--context-parallel-size"]
         cp.help = (
             "Ranks sharing each document via zigzag context parallelism (default 1)."

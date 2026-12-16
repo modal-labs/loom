@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -104,11 +104,12 @@ class AdapterRouting:
 class ExpertBatch:
     """EP input geometry, determined before any model-dependent routing."""
 
-    group: dist.ProcessGroup
+    group: dist.ProcessGroup | None
     max_tokens: int
     adapters: tuple[int, ...]
     slot_map: Tensor | None = None
     replay: MoEGraphs | None = None
+    source_lengths: tuple[int, ...] = ()
 
     @classmethod
     def prepare(
@@ -119,11 +120,13 @@ class ExpertBatch:
         *,
         num_adapters: int = 1,
         same_pack: bool = False,
+        exact: bool = False,
     ) -> ExpertBatch:
         # CP shards of the same pack have equal physical lengths. For EP
         # spanning packs, negotiate the maximum once, before the first layer.
+        lengths = (tokens,) * group.size() if exact and same_pack else ()
         if same_pack and num_adapters <= 1:
-            return cls(group, tokens, (0,))
+            return cls(group, tokens, (0,), source_lengths=lengths)
         routing = current_adapter_routing()
         slots = {slot for slot, _, _ in routing.spans} if routing is not None else {0}
         mask = (
@@ -132,12 +135,24 @@ class ExpertBatch:
             else []
         )
         sizes = rows.new_tensor([tokens, *mask], dtype=torch.int32)
-        dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
-        maximum, *mask = sizes.tolist()
+        if exact and not same_pack:
+            # Exact-size graphs must agree on the whole tuple, even if only
+            # one rank changes length. Gather it together with the slot masks.
+            world = group.size()
+            gathered = sizes.new_empty(world, sizes.numel())
+            dist.all_gather_single(gathered.flatten(), sizes, group=group)
+            used_slots = gathered[:, 1:].amax(0)
+            values = torch.cat((gathered[:, 0], used_slots)).tolist()
+            lengths, mask = tuple(values[:world]), values[world:]
+            maximum = max(lengths)
+        else:
+            dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
+            maximum, *mask = sizes.tolist()
+            used_slots = sizes[1:]
         active = tuple(i for i, used in enumerate(mask) if used) or (0,)
         # Reuse the device mask. No per-layer host copy of the active IDs.
-        slot_map = sizes[1:].cumsum(0) - 1 if len(active) > 1 else None
-        return cls(group, maximum, active, slot_map)
+        slot_map = used_slots.cumsum(0) - 1 if len(active) > 1 else None
+        return cls(group, maximum, active, slot_map, source_lengths=lengths)
 
 
 type _Layout = tuple[AdapterRouting | None, ExpertBatch | None]
@@ -149,7 +164,7 @@ def current_adapter_routing() -> AdapterRouting | None:
     return _routing.get()[0]
 
 
-def expert_batch(group: dist.ProcessGroup) -> ExpertBatch | None:
+def expert_batch(group: dist.ProcessGroup | None) -> ExpertBatch | None:
     batch = _routing.get()[1]
     return batch if batch is not None and batch.group is group else None
 
@@ -210,9 +225,15 @@ class _ReplayRouting(AbstractContextManager[None]):
     """A retained autograd graph can enter its recomputation context repeatedly."""
 
     routing: _Layout
+    index: int
 
     def __enter__(self) -> None:
-        _recompute_tokens.set((*_recompute_tokens.get(), _routing.set(self.routing)))
+        routing, batch = self.routing
+        if batch is not None and batch.replay is not None:
+            batch = replace(batch, replay=batch.replay.for_recompute(self.index))
+        _recompute_tokens.set(
+            (*_recompute_tokens.get(), _routing.set((routing, batch)))
+        )
 
     def __exit__(self, *exc_info: object) -> None:
         *previous, token = _recompute_tokens.get()
@@ -224,4 +245,7 @@ def checkpoint_adapter_context() -> tuple[
     AbstractContextManager, AbstractContextManager
 ]:
     """Capture the current forward's slots for non-reentrant decoder recomputation."""
-    return nullcontext(), _ReplayRouting(_routing.get())
+    routing = _routing.get()
+    batch = routing[1]
+    index = batch.replay.index if batch is not None and batch.replay is not None else 0
+    return nullcontext(), _ReplayRouting(routing, index)
