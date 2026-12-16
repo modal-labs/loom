@@ -181,6 +181,16 @@ class Glm5(RoutedModel):
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.backbone.layers)
 
+    def train_text_parameters(self) -> None:
+        """Train every parameter except the discrete selections, which get no gradient."""
+        self.requires_grad_(True)
+        for layer in self.decoder_layers():
+            indexer = getattr(layer.self_attn, "indexer", None)
+            if indexer is not None:
+                indexer.requires_grad_(False)
+            if isinstance(layer.mlp, MoE):
+                layer.mlp.gate.e_score_correction_bias.requires_grad_(False)
+
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
@@ -273,7 +283,7 @@ class Glm5(RoutedModel):
                 n * h,
                 n * (n + 2),
                 input_grad=input_grad,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             ) + batch.gemm(
                 batch.tokens * h, n, n, input_grad=input_grad, weight_grad=False
             )

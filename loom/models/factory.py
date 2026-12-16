@@ -166,6 +166,8 @@ def build_model(
         from .glm5.loader import build_glm5
 
         model = build_glm5(_glm5[name], device, dtype, weights, parallelism)
+        if not lora_rank and _glm5[name].supports_full_finetuning:
+            model.train_text_parameters()
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
 

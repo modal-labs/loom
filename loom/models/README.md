@@ -17,7 +17,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
-| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image |  |
+| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -246,3 +246,9 @@ For Flash, use `--model glm-5.3-flash` with its own token file and omit
 `--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
+
+Flash also takes `--lora-rank 0`. Add `--fsdp 8` to shard its dense optimizer
+state. The sparse MLA indexers and each router's score correction bias only
+choose keys and experts, receive no gradient and stay frozen. BF16 weights and
+gradients, FP32 masters and AdamW moments take 16 bytes per parameter, or 4.6
+TiB for all 313B parameters, which is more than 8× B300 or 16× GB200 hold.

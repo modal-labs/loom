@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import save_file
+from torch import Tensor
+from torch.nn import functional as F
 
 from loom.flops import FlopBatch
 from loom.layers.expert_lora import ExpertLoRA
@@ -13,6 +15,7 @@ from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA
+from loom.layers.moe_config import MoEActivation
 from loom.models import build_model
 from loom.models.moe import LayerRouting
 
@@ -118,3 +121,85 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     torch.testing.assert_close(replay, scores)
     (dx,) = torch.autograd.grad(replay[0, 0], x)
     assert dx[0, 0] != 0
+
+
+def _selection(name: str) -> bool:
+    return ".indexer." in name or name.endswith("e_score_correction_bias")
+
+
+def test_flash_full_finetuning_freezes_only_discrete_selections() -> None:
+    model = build_model("glm-5.3-flash", device="meta", lora_rank=0)
+    assert isinstance(model, Glm5)
+    frozen = [k for k, p in model.named_parameters() if not p.requires_grad]
+    assert len(frozen) == 11 * 7 + 42 and all(map(_selection, frozen))
+    lengths = (2003, 3073)
+    lora = model.flop_count(FlopBatch(lengths=lengths, lora=LoRAConfig(rank=17)))
+    full = model.flop_count(FlopBatch(lengths=lengths))
+    assert full.backward_weight > lora.backward_weight
+    base = build_model("glm-5.3", device="meta", lora_rank=0)
+    assert not any(p.requires_grad for p in base.parameters())
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_flash_full_finetuning_gradients() -> None:
+    from loom.engine import PackedDocuments, _deterministic_training
+
+    layers = 8
+    c = Glm5Config(
+        hidden_size=256,
+        vocab_size=512,
+        num_hidden_layers=layers,
+        first_k_dense_replace=1,
+        intermediate_size=512,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        q_lora_rank=128,
+        qk_nope_head_dim=256,
+        qk_rope_head_dim=0,
+        rope_parameters={},
+        index_topk=256,
+        index_kpool=4,
+        activation=MoEActivation.CLAMPED_SWIGLU,
+        hc_mult=4,
+        linear_attn_config={
+            "num_heads": 2,
+            "head_dim": 128,
+            "gate_lower_bound": -5.0,
+            "short_conv_kernel_size": 4,
+            "kda_layers": tuple(i for i in range(layers) if i % 4 != 3),
+        },
+    )
+    previous = torch.get_default_dtype()
+    try:
+        # As in the loader, norms follow BF16 and the explicit FP32 vectors stay FP32.
+        torch.set_default_dtype(torch.bfloat16)
+        model = Glm5(c).cuda()
+    finally:
+        torch.set_default_dtype(previous)
+    torch.manual_seed(5)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" in name and p.ndim == 1:
+                p.fill_(1)
+            else:
+                wide = "conv1d" in name or name.endswith("_base")
+                p.copy_(torch.randn(p.shape, device=p.device) * (0.5 if wide else 0.05))
+    docs = (700, 324)
+    ids = torch.randint(0, c.vocab_size, (1, sum(docs)), device="cuda")
+    packed = PackedDocuments.from_lengths(docs, ids.device)
+
+    def step() -> dict[str, Tensor | None]:
+        model.zero_grad(set_to_none=True)
+        logits = model(ids, packed=packed)
+        F.cross_entropy(logits.float()[0, :-1], ids[0, 1:]).backward()
+        return {k: p.grad for k, p in model.named_parameters() if p.requires_grad}
+
+    model.train_text_parameters()
+    with _deterministic_training():
+        grads, replay = step(), step()
+    assert all(_selection(k) != p.requires_grad for k, p in model.named_parameters())
+    for (name, grad), again in zip(grads.items(), replay.values(), strict=True):
+        assert grad is not None and again is not None, name
+        assert grad.isfinite().all() and grad.count_nonzero(), name
+        assert torch.equal(grad, again), name

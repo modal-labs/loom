@@ -50,7 +50,9 @@ def _reference(m: KDA, x: Tensor) -> Tensor:
     return m.o_proj(m.o_norm(out).flatten(-2) * z.sigmoid())
 
 
-def _compare(rank: int, group: dist.ProcessGroup, full_gate: bool) -> None:
+def _compare(
+    rank: int, group: dist.ProcessGroup, full_gate: bool, train_base: bool = False
+) -> None:
     torch.manual_seed(17)
     config = SimpleNamespace(
         hidden_size=128,
@@ -71,7 +73,9 @@ def _compare(rank: int, group: dist.ProcessGroup, full_gate: bool) -> None:
     # Give the state a long enough memory to expose boundary errors.
     layer.dt_bias.fill_(-4)
     layer.A_log[2:].fill_(float("nan"))
-    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+    # Full fine-tuning also trains the taps, decay and gates the fused kernels freeze.
+    layer.requires_grad_(train_base)
+    for name in () if train_base else ("q_proj", "k_proj", "v_proj", "o_proj"):
         adapter = LoRALinear(getattr(layer, name), rank=8)
         torch.nn.init.normal_(adapter.lora_B.weight, std=0.05)
         setattr(layer, name, adapter)
@@ -158,6 +162,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         assert dist.group.WORLD is not None
         for full_gate in (False, True):
             _compare(rank, dist.group.WORLD, full_gate)
+        _compare(rank, dist.group.WORLD, False, train_base=True)
     finally:
         dist.destroy_process_group()
 
