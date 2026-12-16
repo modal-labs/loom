@@ -7,11 +7,14 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, TypedDict
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from loom.hardware import require_training_gpu
 
 from ..autograd import Function, FunctionCtx
+from ..triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from flash_attn.cute.config import BwdConfig
@@ -68,6 +71,37 @@ def _grouped_backward_config(
     return config if config.pack_factor == group else None
 
 
+@triton.jit
+def _vector_dots(
+    a: tl.tensor,
+    b: tl.tensor,
+    out: tl.tensor,
+    vectors: tl.int64,
+    DIM: tl.constexpr,
+    TILE: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    vector = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    col = tl.arange(0, TILE)
+    offsets = vector[:, None] * DIM + col[None, :]
+    mask = (vector[:, None] < vectors) & (col[None, :] < DIM)
+    x = tl.load(a + offsets, mask, 0.0).to(tl.float32)
+    y = tl.load(b + offsets, mask, 0.0).to(tl.float32)
+    tl.store(out + vector, tl.sum(x * y, 1), vector < vectors)
+
+
+def _sink_gradient(sinks: Tensor, lse: Tensor, out: Tensor, dout: Tensor) -> Tensor:
+    """Each row leaves exp(sink - LSE) of its probability mass on the sink."""
+    dots = torch.empty(out.shape[:-1], dtype=torch.float32, device=out.device)
+    dim, block = out.size(-1), 32
+    with torch.cuda.device(out.device):
+        _vector_dots[(triton.cdiv(dots.numel(), block),)](
+            dout.contiguous(), out, dots, dots.numel(), dim, next_power_of_2(dim), block
+        )
+    mass = torch.exp(sinks.float() - lse.transpose(-1, -2))
+    return -(mass * dots).flatten(0, -2).sum(0).to(sinks.dtype)
+
+
 class _AttentionOptions(TypedDict):
     softmax_scale: float
     causal: bool
@@ -79,13 +113,24 @@ class _VarlenOptions(_AttentionOptions):
     max_seqlen_k: int
 
 
-class _GroupedQueryAttentionCtx(FunctionCtx):
+class _GroupedQueryAttentionCtx(
+    FunctionCtx[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor | None,
+        Tensor,
+        Tensor,
+        Tensor | None,
+        Tensor | None,
+    ]
+):
     window: tuple[int | None, int | None]
-    options: _VarlenOptions
+    options: _AttentionOptions | _VarlenOptions
 
 
 class _GroupedQueryAttention(Function):
-    """Use the saved softmax statistics for backward, including any frozen sink."""
+    """Run backward from the saved softmax statistics so FA4 can pack query heads."""
 
     @staticmethod
     def forward(
@@ -94,25 +139,36 @@ class _GroupedQueryAttention(Function):
         k: Tensor,
         v: Tensor,
         sinks: Tensor | None,
-        q_cu: Tensor,
-        k_cu: Tensor,
+        q_cu: Tensor | None,
+        k_cu: Tensor | None,
         window: tuple[int | None, int | None],
-        options: _VarlenOptions,
+        options: _AttentionOptions | _VarlenOptions,
     ) -> Tensor:
-        from flash_attn.cute import flash_attn_varlen_func
+        from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
-        out, lse = flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q=q_cu,
-            cu_seqlens_k=k_cu,
-            learnable_sink=sinks,
-            window_size=window,
-            return_lse=True,
-            **options,
-        )
-        ctx.save_for_backward(q, k, v, out, lse, q_cu, k_cu)
+        if q_cu is None:
+            out, lse = flash_attn_func(
+                q,
+                k,
+                v,
+                learnable_sink=sinks,
+                window_size=window,
+                return_lse=True,
+                **options,
+            )
+        else:
+            out, lse = flash_attn_varlen_func(
+                q,
+                k,
+                v,
+                cu_seqlens_q=q_cu,
+                cu_seqlens_k=k_cu,
+                learnable_sink=sinks,
+                window_size=window,
+                return_lse=True,
+                **options,
+            )
+        ctx.save_for_backward(q, k, v, sinks, out, lse, q_cu, k_cu)
         ctx.window, ctx.options = window, options
         return out
 
@@ -124,11 +180,18 @@ class _GroupedQueryAttention(Function):
 
         # O and LSE already include the sink. FA4 only needs the sink itself
         # to compute dSink, and requesting dSink disables GQA packing.
-        q, k, v, out, lse, q_cu, k_cu = ctx.saved_tensors
+        q, k, v, sinks, out, lse, q_cu, k_cu = ctx.saved_tensors
         left, right = ctx.window
-        config = _grouped_backward_config(
-            q, k, v, q_cu.numel() - 1, left is not None, ctx.options["deterministic"]
-        )
+        config = None
+        if q_cu is not None:
+            config = _grouped_backward_config(
+                q,
+                k,
+                v,
+                q_cu.numel() - 1,
+                left is not None,
+                ctx.options["deterministic"],
+            )
         dq, dk, dv = _flash_attn_bwd(
             q,
             k,
@@ -143,7 +206,10 @@ class _GroupedQueryAttention(Function):
             config=config,
             **ctx.options,
         )
-        return dq, dk, dv, None, None, None, None, None
+        dsinks = None
+        if sinks is not None and ctx.needs_input_grad[3]:
+            dsinks = _sink_gradient(sinks, lse, out, dout)
+        return dq, dk, dv, dsinks, None, None, None, None
 
 
 def fa4_attention(
@@ -196,15 +262,15 @@ def fa4_attention(
         q_cu = k_cu = packed.cu_seqlens
         max_q = max_k = max(packed.physical_lengths)
     else:
+        if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
+            return _GroupedQueryAttention.apply(
+                q, k, v, sinks, None, None, window, common
+            )
         return flash_attn_func(
             q, k, v, window_size=window, learnable_sink=sinks, **common
         )[0]
     options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
-    if (
-        torch.is_grad_enabled()
-        and q.size(-2) > k.size(-2)
-        and (sinks is None or not sinks.requires_grad)
-    ):
+    if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
         return _GroupedQueryAttention.apply(
             q[0], k[0], v[0], sinks, q_cu, k_cu, window, options
         ).unsqueeze(0)

@@ -94,6 +94,43 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))
+@pytest.mark.parametrize("lengths", [(191,), (150, 41)])
+def test_fa4_trainable_sink_gradients_match_flash_attn(
+    lengths: tuple[int, ...],
+) -> None:
+    pytest.importorskip("flash_attn.cute")
+    from flash_attn.cute import flash_attn_varlen_func
+
+    torch.manual_seed(79)
+    packed = PackedDocuments.from_lengths(lengths, "cuda")
+    q, k, v = (
+        torch.randn(
+            1, sum(lengths), h, 64, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_()
+        for h in (8, 2, 2)
+    )
+    sinks = torch.linspace(-2, 3, 8, device="cuda", dtype=q.dtype).requires_grad_()
+    inputs, dy = (q, k, v, sinks), torch.randn_like(q)
+    out = fa4_attention(q, k, v, 0.125, None, sinks, packed)
+    expected, _ = flash_attn_varlen_func(
+        q[0],
+        k[0],
+        v[0],
+        cu_seqlens_q=packed.cu_seqlens,
+        cu_seqlens_k=packed.cu_seqlens,
+        softmax_scale=0.125,
+        causal=True,
+        learnable_sink=sinks,
+    )
+    for grad, ref in zip(
+        torch.autograd.grad(out, inputs, dy),
+        torch.autograd.grad(expected[None], inputs, dy),
+        strict=True,
+    ):
+        assert (grad.float() - ref.float()).norm() / ref.float().norm() < 0.02
+
+
+@pytest.mark.gpu(sm=(90, 100, 103))
 def test_gpt_oss_fa4_forward_and_backward() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
