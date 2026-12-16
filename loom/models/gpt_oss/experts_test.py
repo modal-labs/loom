@@ -84,6 +84,11 @@ def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
         for name, p in base.named_parameters():
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
+    # Exercise sparse top-k in layer 0. In layer 1 a BF16 near-tie can
+    # change expert membership after the two different layer-0 GEMMs.
+    # Keep its softmax differentiable over a common set for gradient parity.
+    router = base.decoder_layers()[-1].mlp.router
+    router.top_k = router.num_experts
     routed = deepcopy(base)
     configure_gpt_oss_training(routed)
     expected_backend = (
@@ -94,7 +99,7 @@ def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
         == expected_backend
     )
     assert all(bank.save_preactivation == DType.MXFP8 for bank in routed.expert_banks())
-    base.set_layer_checkpointing(ActivationCheckpointing.LAYER)
+    base.checkpointing = ActivationCheckpointing.LAYER
     assert routed.state_dict().keys() == base.state_dict().keys()
     ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
 
@@ -192,3 +197,41 @@ def test_growing_peer_workspace_preserves_activation_replay() -> None:
     assert all(layer.mlp.experts.moe_plan is second for layer in model.backbone.layers)
     model.close_expert_parallel()
     second.close.assert_called_once()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_router_matches_stock_at_bf16_topk_boundary(device: str) -> None:
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssTopKRouter
+
+    from loom._testing import small_gpt_oss_config
+
+    from .experts import Router
+
+    config = small_gpt_oss_config()
+    router = Router(config, torch.bfloat16).to(device)
+    reference = GptOssTopKRouter(config).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        router.weight.zero_()
+        router.weight[:, :4].copy_(torch.eye(4))
+        router.bias.zero_()
+    reference.load_state_dict(router.state_dict())
+    x = torch.zeros(
+        3, config.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True
+    )
+    with torch.no_grad():
+        x[:, :4] = x.new_tensor(
+            [
+                [0.0938, -0.0074, 0.0425, 0.0420],
+                [0.0938, -0.0070, 0.0417, 0.0435],
+                [0.0938, -0.0070, 0.0420, 0.0420],
+            ]
+        )
+    actual = router(x)
+    expected = reference(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual[1][:, 0].sum().backward()
+    expected[1][:, 0].sum().backward()
+    torch.testing.assert_close(
+        router.weight.grad, reference.weight.grad, rtol=0, atol=0
+    )
+    torch.testing.assert_close(router.bias.grad, reference.bias.grad, rtol=0, atol=0)

@@ -1,115 +1,74 @@
-"""Install fast Qwen3 training operations without changing checkpoint keys."""
+"""Qwen3 rounds normalized activations before applying the gain and RoPE."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import partial
-from types import MethodType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-from transformers.models.qwen3.modeling_qwen3 import (
-    Qwen3Attention,
-    Qwen3MLP,
-    Qwen3RMSNorm,
-)
 
-from loom.layers.linear import project_lora_qkv
-from loom.numerics import DType
+from loom.layers.gated_mlp import gated_mlp
+from loom.layers.linear import Linear, project_lora_qkv
 
-from ..transformers import can_fuse_dense, transformers_attention
+from ..decoder import Attention, Rotary, rotate
 
 if TYPE_CHECKING:
-    from .model import Backbone
+    from transformers import Qwen3Config
+
+    from loom.numerics import DType
 
 
-def _norm(self: Qwen3RMSNorm, hidden_states: Tensor) -> Tensor:
-    from loom.kernels.attention.rms_rope import rms_norm
+class RMSNorm(nn.Module):
+    def __init__(self, width: int, eps: float, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width, dtype=dtype))
+        self.eps = eps
 
-    return rms_norm(hidden_states, self.weight, self.variance_epsilon)
+    def forward(self, x: Tensor, tables: Rotary | None = None) -> Tensor:
+        if x.is_cuda and x.dtype == torch.bfloat16:
+            from loom.kernels.attention.rms_rope import rms_norm
+
+            return rms_norm(x, self.weight, self.eps, rotary=tables)
+        y = x.float()
+        y = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + self.eps)).to(
+            x.dtype
+        ) * self.weight
+        return rotate(y, tables) if tables is not None else y
 
 
-def _attention(
-    self: Qwen3Attention,
-    hidden_states: Tensor,
-    position_embeddings: tuple[Tensor, Tensor],
-    attention_mask: Tensor | None = None,
-    **kwargs: Any,
-) -> tuple[Tensor, Tensor | None]:
-    from loom.kernels.attention.rms_rope import rms_norm
+class Qwen3Attention(Attention):
+    def __init__(self, config: Qwen3Config, index: int, dtype: torch.dtype) -> None:
+        super().__init__(config, index, dtype)
+        self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype)
+        self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps, dtype)
 
-    if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None:
-        return getattr(self, "_loom_original_forward")(
-            hidden_states, position_embeddings, attention_mask, **kwargs
+    def project(self, x: Tensor, tables: Rotary) -> tuple[Tensor, Tensor, Tensor]:
+        shape = (*x.shape[:-1], -1, self.head_dim)
+        q, k, v = project_lora_qkv(x, (self.q_proj, self.k_proj, self.v_proj))
+        return (
+            self.q_norm(q.view(shape), tables),
+            self.k_norm(k.view(shape), tables),
+            v.view(shape),
         )
-    q, k, v = project_lora_qkv(hidden_states, (self.q_proj, self.k_proj, self.v_proj))
-    shape = (*hidden_states.shape[:-1], -1, self.head_dim)
-    q = rms_norm(
-        q.view(shape),
-        self.q_norm.weight,
-        self.q_norm.variance_epsilon,
-        rotary=position_embeddings,
-    )
-    k = rms_norm(
-        k.view(shape),
-        self.k_norm.weight,
-        self.k_norm.variance_epsilon,
-        rotary=position_embeddings,
-    )
-    out, weights = transformers_attention(
-        self,
-        q.transpose(1, 2),
-        k.transpose(1, 2),
-        v.view(shape).transpose(1, 2),
-        attention_mask,
-        scaling=self.scaling,
-        sliding_window=self.sliding_window,
-        dropout=self.attention_dropout if self.training else 0.0,
-        **kwargs,
-    )
-    return self.o_proj(out.flatten(-2)), weights
 
 
-def _mlp(self: Qwen3MLP, x: Tensor, *, save_preactivation: DType) -> Tensor:
-    from loom.layers.gated_mlp import gated_mlp
+class MLP(nn.Module):
+    save_preactivation: DType | None = None
 
-    return gated_mlp(
-        x,
-        self.gate_proj,
-        self.up_proj,
-        self.down_proj,
-        save_preactivation=save_preactivation,
-    )
+    def __init__(self, config: Qwen3Config, dtype: torch.dtype) -> None:
+        super().__init__()
+        if config.hidden_act != "silu":
+            raise ValueError("Dense Qwen3 requires SiLU")
+        h, i = config.hidden_size, config.intermediate_size
+        self.gate_proj = Linear(h, i, bias=False, dtype=dtype)
+        self.up_proj = Linear(h, i, bias=False, dtype=dtype)
+        self.down_proj = Linear(i, h, bias=False, dtype=dtype)
 
-
-def _install(module: nn.Module, implementation: Callable[..., Any] | None) -> None:
-    if implementation is not None:
-        if not hasattr(module, "_loom_original_forward"):
-            setattr(module, "_loom_original_forward", module.forward)
-        module.forward = MethodType(implementation, module)
-    elif hasattr(module, "_loom_original_forward"):
-        module.forward = getattr(module, "_loom_original_forward")
-        del module._loom_original_forward
-
-
-def configure_dense(backbone: Backbone, *, save_preactivation: DType | None) -> None:
-    norm = backbone.norm.weight
-    accelerated = norm.is_cuda and norm.dtype == torch.bfloat16
-    enabled = can_fuse_dense(
-        backbone,
-        (m.weight for m in backbone.modules() if isinstance(m, Qwen3RMSNorm)),
-    )
-    mlp = (
-        partial(_mlp, save_preactivation=save_preactivation)
-        if accelerated
-        and save_preactivation is not None
-        and backbone.config.hidden_act == "silu"
-        else None
-    )
-    _install(backbone.norm, _norm if enabled else None)
-    for layer in backbone.layers:
-        _install(layer.input_layernorm, _norm if enabled else None)
-        _install(layer.post_attention_layernorm, _norm if enabled else None)
-        _install(layer.self_attn, _attention if enabled else None)
-        _install(layer.mlp, mlp)
+    def forward(self, x: Tensor) -> Tensor:
+        return gated_mlp(
+            x,
+            self.gate_proj,
+            self.up_proj,
+            self.down_proj,
+            save_preactivation=self.save_preactivation,
+        )

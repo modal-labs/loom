@@ -56,7 +56,7 @@ def reference_forward(
 @pytest.mark.parametrize("packed", [False, True])
 def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
     transformers = pytest.importorskip("transformers")
-    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+    from .experts import DenseExperts
 
     torch.manual_seed(17)
     config = transformers.GptOssConfig(
@@ -67,7 +67,7 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
 
         bank = make_packed(config)
     else:
-        bank = GptOssExperts(config).requires_grad_(False)
+        bank = DenseExperts(config, torch.float32).requires_grad_(False)
         for p in bank.parameters():
             p.normal_(std=0.05)
     dtype = bank.down_proj_bias.dtype

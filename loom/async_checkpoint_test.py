@@ -28,7 +28,7 @@ def _save_distributed(rank: int, root: Path) -> None:
         timeout=timedelta(seconds=30),
     )
     torch.manual_seed(71)
-    model = build_test_gpt_oss(eager=False, max_lora_rank=4, num_adapters=2)
+    model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
     model.base_model_name_or_path = "fixtures/base"
     cfg = TrainingConfig(
         parallelism=Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2),

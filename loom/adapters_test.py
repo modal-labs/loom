@@ -27,9 +27,7 @@ EPS = 1e-4
 @reference_attention()
 def test_adamw_settings_last_for_one_adapters_update() -> None:
     torch.manual_seed(41)
-    serial = build_test_gpt_oss(
-        eager=False, lora_adapters=[LoRAConfig(4), LoRAConfig(3)]
-    )
+    serial = build_test_gpt_oss(lora_adapters=[LoRAConfig(4), LoRAConfig(3)])
     with torch.no_grad():
         for p in serial.parameters():
             if p.requires_grad:
@@ -78,7 +76,7 @@ def test_adamw_settings_last_for_one_adapters_update() -> None:
 @reference_attention()
 def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
     torch.manual_seed(43)
-    serial = build_test_gpt_oss(eager=False, lora_adapters=[LoRAConfig(4)])
+    serial = build_test_gpt_oss(lora_adapters=[LoRAConfig(4)])
     with torch.no_grad():
         for p in serial.parameters():
             if p.requires_grad:
@@ -144,7 +142,7 @@ def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
 
 def test_mixed_alphas_scale_each_expert_and_dense_factor_once() -> None:
     model = build_test_gpt_oss(
-        eager=False, lora_adapters=[LoRAConfig(4, alpha=16), LoRAConfig(3, alpha=1.5)]
+        lora_adapters=[LoRAConfig(4, alpha=16), LoRAConfig(3, alpha=1.5)]
     )
     expected = {
         p: 0.5 if ".extra_adapters.0." in name else 4.0

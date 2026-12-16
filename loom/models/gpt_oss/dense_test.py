@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from copy import deepcopy
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedModel
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -39,18 +42,19 @@ def test_split_half_rotary_matches_bf16_forward_and_backward() -> None:
 
 
 def test_replay_normalized_lora_inputs() -> None:
-    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+    from transformers import GptOssConfig
 
     from loom.layers.linear import (
         LoRALinear,
-        normalized_input,
         project_attention_qkv,
         replay_lora_inputs,
     )
     from loom.layers.moe import _project_source
 
+    from .dense import RMSNorm
+
     torch.manual_seed(48)
-    norm = GptOssRMSNorm(16).bfloat16().requires_grad_(False)
+    norm = RMSNorm(GptOssConfig(hidden_size=16), torch.bfloat16).requires_grad_(False)
     x = torch.randn(2, 11, 16, dtype=torch.bfloat16, requires_grad=True)
     q_proj, k_proj, v_proj = (
         LoRALinear(torch.nn.Linear(16, 16).bfloat16().requires_grad_(False), 3)
@@ -78,10 +82,10 @@ def test_replay_normalized_lora_inputs() -> None:
             torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t),
             replay_lora_inputs() if replay else nullcontext(),
         ):
-            attn = normalized_input(x, norm)
+            attn = norm(x)
             q, k, v = project_attention_qkv(attn, qkv)
             residual = x + q + k + v
-            mlp = normalized_input(residual, norm)
+            mlp = norm(residual)
             out = _project_source(mlp.flatten(0, 1), (gate, gate, up, up, gate, up))
         for t in (attn, mlp):
             assert (t.data_ptr() in saved) == (not replay)
@@ -93,7 +97,10 @@ def test_replay_normalized_lora_inputs() -> None:
 
 
 def compare_dense() -> dict[str, float]:
-    from transformers import AutoModelForCausalLM, GptOssConfig
+    from transformers import GptOssConfig
+
+    from loom._testing import hf_lora_reference
+    from loom.layers.head import chunked_target_logprobs
 
     torch.manual_seed(47)
     config = GptOssConfig(
@@ -110,26 +117,23 @@ def compare_dense() -> dict[str, float]:
         pad_token_id=None,
         use_cache=False,
     )
-    with torch.device("cuda"):
-        hf = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
-    eager = GptOss(hf).train()
-    eager.attach_adapters((LoRAConfig(8, train_mlp=False, train_unembed=False),))
+    fused = GptOss(config, device="cuda", dtype=torch.bfloat16)
+    fused.attach_adapters((LoRAConfig(8, train_mlp=False, train_unembed=False),))
     with torch.no_grad():
-        for name, p in eager.named_parameters():
+        for name, p in fused.named_parameters():
             if ".lora_B.weight" in name:
                 p.normal_(std=0.01)
-    fused = deepcopy(eager)
-    eager.backbone.norm.weight.requires_grad_(True)
-    configure_gpt_oss_training(eager, activation_checkpointing=None)
-    eager.backbone.norm.weight.requires_grad_(False)
-    assert not hasattr(eager.backbone.norm, "_loom_original_forward")
+            if "norm.weight" in name:
+                p.normal_(mean=1, std=0.1)
+        # Keep routing continuous when comparing FA4 against eager BF16 attention.
+        for layer in fused.decoder_layers():
+            layer.mlp.router.bias[:2].add_(3)
+    eager = hf_lora_reference(fused)
     configure_gpt_oss_training(fused, activation_checkpointing=None)
-    assert hasattr(fused.backbone.norm, "_loom_original_forward")
-    assert eager.state_dict().keys() == fused.state_dict().keys()
     ids = torch.randint(512, (1, 513), device="cuda")
 
     def run(
-        model: GptOss,
+        model: GptOss | PreTrainedModel,
     ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
         routes = []
 
@@ -142,16 +146,20 @@ def compare_dense() -> dict[str, float]:
 
         hooks = [
             layer.mlp.router.register_forward_hook(observe)
-            for layer in model.backbone.layers
+            for layer in model.model.layers
         ]
         try:
-            values = model(ids, head_chunk_size=128)
+            if isinstance(model, GptOss):
+                values = model(ids, head_chunk_size=128)
+            else:
+                hidden = model.model(ids).last_hidden_state
+                values = chunked_target_logprobs(hidden, model.lm_head, ids, 128)
             values.mean().backward()
         finally:
             for h in hooks:
                 h.remove()
         gradients = []
-        for p in model.parameters():
+        for _, p in sorted(model.named_parameters()):
             if p.requires_grad:
                 assert p.grad is not None
                 gradients.append(p.grad.detach())
@@ -164,17 +172,11 @@ def compare_dense() -> dict[str, float]:
         ((a - b).norm() / b.norm()).item()
         for a, b in zip(grads, ref_grads, strict=True)
     ]
-    fused.backbone.norm.weight.requires_grad_(True)
-    configure_gpt_oss_training(fused, activation_checkpointing=None)
-    assert all(not hasattr(m, "_loom_original_forward") for m in fused.modules())
-    with torch.no_grad():
-        restored = fused(ids, head_chunk_size=128)
     return {
         "max_logprob_abs": error.max().item(),
         "logprob_relative_l2": (error.norm() / wanted.norm()).item(),
         "route_sets_changed": (ref_routes != routes).any(dim=-1).sum().item(),
         "max_lora_grad_relative_l2": max(grad_errors),
-        "restored_max_logprob_abs": (restored - wanted).abs().max().item(),
     }
 
 
@@ -184,4 +186,32 @@ def test_fused_gpt_oss_dense_parity() -> None:
     result = compare_dense()
     assert result["logprob_relative_l2"] < 0.001
     assert result["max_lora_grad_relative_l2"] < 0.05
-    assert result["restored_max_logprob_abs"] == 0
+    assert result["route_sets_changed"] == 0
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_quack_rmsnorm_matches_gpt_oss_gradients() -> None:
+    from transformers import GptOssConfig
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+
+    from .dense import RMSNorm
+
+    torch.manual_seed(481)
+    config = GptOssConfig(hidden_size=2880)
+    native = RMSNorm(config, torch.bfloat16).cuda()
+    torch.nn.init.normal_(native.weight, mean=1, std=0.1)
+    ref = GptOssRMSNorm(config.hidden_size, eps=config.rms_norm_eps).bfloat16().cuda()
+    ref.load_state_dict(native.state_dict())
+    x = torch.randn(
+        2, 257, 2880, dtype=torch.bfloat16, device="cuda", requires_grad=True
+    )
+    dy = torch.randn_like(x)
+
+    def evaluate(norm: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+        out = norm(x)
+        return out, *torch.autograd.grad(out, (x, norm.get_parameter("weight")), dy)
+
+    for actual, expected in zip(evaluate(native), evaluate(ref), strict=True):
+        assert (
+            actual.float() - expected.float()
+        ).norm() / expected.float().norm() < 0.005

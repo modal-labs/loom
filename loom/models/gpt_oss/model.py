@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
+from transformers import GptOssConfig
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
@@ -18,32 +19,25 @@ from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
 from ..base import _count_expert_rows
-from ..transformers import TransformersDecoder, random_hf_model
+from ..decoder import Decoder
+from .dense import GptOssAttention, RMSNorm
+from .experts import MLP
 
 if TYPE_CHECKING:
-    from transformers import GptOssConfig
-    from transformers.models.gpt_oss.modeling_gpt_oss import (
-        GptOssDecoderLayer,
-        GptOssModel,
-    )
-
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
+    from ..decoder import Backbone as DecoderBackbone
     from .experts import DenseExperts
     from .packed import PackedExperts
 
-    # nn.ModuleList erases the element type of Hugging Face's decoder stack.
-    class Backbone(GptOssModel):
-        layers: Sequence[GptOssDecoderLayer]
+    type Backbone = DecoderBackbone[GptOssConfig, MLP]
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
-    from transformers import GptOssConfig
-
     from .checkpoint import PRESETS
 
     if (preset := PRESETS.get(name)) is None:
@@ -66,7 +60,7 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOss(TransformersDecoder):
+class GptOss(Decoder[GptOssConfig, MLP]):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
@@ -75,12 +69,17 @@ class GptOss(TransformersDecoder):
     # installer attaches the shared-outer factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
 
-    @property
-    def backbone(self) -> Backbone:
-        return self.model
-
-    def decoder_layers(self) -> Sequence[GptOssDecoderLayer]:
-        return self.backbone.layers
+    def __init__(
+        self, config: GptOssConfig, *, device: torch.device | str, dtype: torch.dtype
+    ) -> None:
+        super().__init__(
+            config,
+            lambda i: GptOssAttention(config, i, dtype),
+            lambda: MLP(config, dtype),
+            lambda: RMSNorm(config, dtype),
+            device=device,
+            dtype=dtype,
+        )
 
     def expert_banks(self) -> tuple[DenseExperts | PackedExperts, ...]:
         return tuple(layer.mlp.experts for layer in self.decoder_layers())
@@ -143,7 +142,7 @@ class GptOss(TransformersDecoder):
         tokens_per_rank: int | None = None,
     ) -> None:
         """Give each owner a contiguous interval of checkpoint experts."""
-        from .experts import routed_forward, shard_experts
+        from .experts import shard_experts
 
         if self.expert_parallel is not None:
             raise ValueError("GPT-OSS expert parallelism is already configured")
@@ -151,7 +150,7 @@ class GptOss(TransformersDecoder):
             raise ValueError("GPT-OSS expert parallelism requires torch or peer")
         if backend != "torch":
             bank = self.backbone.layers[0].mlp.experts
-            if getattr(bank.forward, "__func__", None) is not routed_forward:
+            if bank.moe_plan is None:
                 raise ValueError("peer EP requires routed BF16 or block-scaled experts")
             if tokens_per_rank is not None and tokens_per_rank < 1:
                 raise ValueError("peer EP needs a positive token capacity per rank")
@@ -207,9 +206,11 @@ class GptOss(TransformersDecoder):
     def close_expert_parallel(self) -> None:
         """Collectively release the peer workspace after all updates and tracing."""
         if self.peer_tokens_per_rank:
-            self.backbone.layers[0].mlp.experts.moe_plan.close()
+            plan = self.backbone.layers[0].mlp.experts.moe_plan
+            assert plan is not None
+            plan.close()
             for layer in self.backbone.layers:
-                del layer.mlp.experts.moe_plan
+                layer.mlp.experts.moe_plan = None
             self.peer_tokens_per_rank = 0
 
     def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
@@ -238,10 +239,9 @@ class GptOss(TransformersDecoder):
         if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
-            getattr(self.backbone.layers[0].mlp.experts, "save_preactivation", None)
-            is not None
+            self.backbone.layers[0].mlp.experts.save_preactivation is not None
             and torch.is_grad_enabled()
-            and not self.backbone.gradient_checkpointing
+            and not (self.checkpointing and self.checkpointing.whole_layer)
         )
         with replay_lora_inputs() if replay else nullcontext():
             return super().forward_hidden(
@@ -324,7 +324,6 @@ def configure_gpt_oss_training(
     """Configure GPT-OSS expert execution and decoder recomputation."""
     if not isinstance(model, GptOss) or model.backbone.config.model_type != "gpt_oss":
         raise ValueError("expected a GPT-OSS model")
-    from .dense import configure_dense
     from .experts import configure_experts
 
     if expert_grad_rounding not in {"nearest", "stochastic"}:
@@ -353,8 +352,7 @@ def configure_gpt_oss_training(
             model.rounding_rng = rng
     for layer in model.backbone.layers:
         layer.mlp.experts.grad_rng = rng
-    configure_dense(model.backbone)
-    model.set_layer_checkpointing(activation_checkpointing)
+    model.checkpointing = activation_checkpointing
 
 
 def build_gpt_oss(
@@ -374,15 +372,14 @@ def build_gpt_oss(
         from .checkpoint import PRESETS, load_pretrained
 
         preset = PRESETS[name]
-        hf_model = load_pretrained(
+        model = load_pretrained(
             preset,
             device,
             dtype,
             expert_weights=expert_weights or "bf16",
             parallelism=parallelism,
         )
-        model = GptOss(hf_model)
         model.base_model_name_or_path = preset.checkpoint
         model.base_model_revision = preset.revision
         return model
-    return GptOss(random_hf_model(config, device, dtype))
+    return GptOss(config, device=device, dtype=dtype)

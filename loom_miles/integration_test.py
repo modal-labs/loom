@@ -12,9 +12,8 @@ from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from loom._testing import build_miles_test_model as build_model
-from loom._testing import run_cpu_workers, small_gpt_oss_config
+from loom._testing import random_hf_model, run_cpu_workers, small_gpt_oss_config
 from loom.kernels.attention._testing import reference_attention
-from loom.models.transformers import random_hf_model
 from loom_miles import patch_miles
 from loom_miles.parallel import initialize_parallelism, parallelism
 from loom_miles.runner import PolicyRunner

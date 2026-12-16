@@ -153,7 +153,7 @@ def _faults(rank: int, root: Path) -> None:
             Parallelism(num_gpus=2, ep=2, cp=2, fsdp=2),
         ):
             torch.manual_seed(10)
-            model = build_test_gpt_oss(eager=False, max_lora_rank=4, num_adapters=2)
+            model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
             model.base_model_name_or_path = "unit-test"
             config = TrainingConfig(
                 parallelism=layout, head_chunk_size=4, ep_backend="torch"
@@ -179,7 +179,7 @@ def test_isolated_faults(tmp_path: Path) -> None:
 
 @reference_attention()
 def test_standalone_step_rejects_bad_gradients() -> None:
-    model = build_test_gpt_oss(eager=False, lora_rank=4)
+    model = build_test_gpt_oss(lora_rank=4)
     batch = Microbatch(torch.tensor([[1, 2, 3, 4]]))
     with Trainer(model) as t:
         p = model.get_parameter("lm_head.lora_B.weight")

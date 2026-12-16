@@ -144,7 +144,6 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
 def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("accelerate")
     transformers = pytest.importorskip("transformers")
     safe = pytest.importorskip("safetensors.torch")
     config = small_gpt_oss_config()
@@ -170,7 +169,21 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     for k, v in loaded.state_dict().items():
         torch.testing.assert_close(original[k], v, atol=0, rtol=0)
     ids = torch.tensor([[1, 3, 5]])
-    torch.testing.assert_close(model(ids).logits, loaded(ids).logits, atol=0, rtol=0)
+    torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
+    from .checkpoint import _dequantize_experts
+
+    _dequantize_experts(loaded)
+    for layer, original_layer in zip(
+        loaded.decoder_layers(), model.model.layers, strict=True
+    ):
+        dense = layer.mlp.experts
+        assert all(param.requires_grad for param in dense.parameters())
+        for name in ("gate_up_proj", "down_proj"):
+            packed = getattr(original_layer.mlp.experts, name)
+            torch.testing.assert_close(
+                getattr(dense, name), decode_weight(*packed.parts).mT, rtol=0, atol=0
+            )
+    torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
     # Rank one of EP2 reads its two expert slices directly from this checkpoint.
     start, end = 2, config.num_local_experts
     local = load_packed_snapshot(tmp_path, "cpu", expert_range=(start, end))

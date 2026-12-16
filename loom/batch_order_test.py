@@ -91,7 +91,6 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
     from loom.tracing import capture_trace
 
     model = build_test_gpt_oss(
-        eager=False,
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)] * 2,
     )
     batches = [

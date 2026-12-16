@@ -18,6 +18,8 @@ from ..base import ModelPreset
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
 
+    from .model import GptOss
+
 
 @dataclass(frozen=True)
 class GptOssPreset(ModelPreset):
@@ -56,19 +58,18 @@ def load_packed_snapshot(
     device: torch.device | str,
     *,
     expert_range: tuple[int, int] | None = None,
-) -> nn.Module:
+) -> GptOss:
     """Stream released tensors into a meta-initialized decoder, preserving the raw expert bytes."""
-    from accelerate import init_empty_weights
     from safetensors import safe_open
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import GptOssConfig
 
+    from .model import GptOss
     from .packed import PackedExperts
 
     directory = Path(directory)
-    config = AutoConfig.from_pretrained(directory, local_files_only=True)
+    config = GptOssConfig.from_pretrained(directory, local_files_only=True)
     config.use_cache = False
-    with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    model = GptOss(config, device="meta", dtype=torch.bfloat16)
     for layer in model.model.layers:
         layer.mlp.experts = PackedExperts(
             config, device="meta", expert_range=expert_range
@@ -119,37 +120,48 @@ def load_pretrained(
     *,
     expert_weights: str | None = "bf16",
     parallelism: Parallelism | None = None,
-) -> torch.nn.Module:
+) -> GptOss:
     if dtype != torch.bfloat16:
         raise ValueError(
             "Pretrained GPT-OSS uses BF16 parameters. Select --dtype bf16."
         )
-    if expert_weights == "mxfp4":
-        from huggingface_hub import snapshot_download
-
-        owned = owned_expert_range(preset.num_local_experts, parallelism)
-        directory = snapshot_download(
-            preset.checkpoint,
-            revision=preset.revision,
-            allow_patterns=[
-                "config.json",
-                "model.safetensors.index.json",
-                "model-*.safetensors",
-            ],
-        )
-        return load_packed_snapshot(directory, device, expert_range=owned)
-    if expert_weights not in (None, "bf16"):
+    if expert_weights not in (None, "bf16", "mxfp4"):
         raise ValueError("GPT-OSS expert weights must be mxfp4 or bf16")
+    from huggingface_hub import snapshot_download
 
-    from transformers import AutoModelForCausalLM
-    from transformers.utils.quantization_config import Mxfp4Config
-
-    return AutoModelForCausalLM.from_pretrained(
+    directory = snapshot_download(
         preset.checkpoint,
         revision=preset.revision,
-        use_safetensors=True,
-        quantization_config=Mxfp4Config(dequantize=True),
-        dtype=dtype,
-        device_map={"": str(device)},
-        use_cache=False,
+        allow_patterns=[
+            "config.json",
+            "model.safetensors.index.json",
+            "model-*.safetensors",
+        ],
     )
+    if expert_weights == "mxfp4":
+        owned = owned_expert_range(preset.num_local_experts, parallelism)
+        return load_packed_snapshot(directory, device, expert_range=owned)
+    model = load_packed_snapshot(directory, device)
+    _dequantize_experts(model)
+    return model
+
+
+def _dequantize_experts(model: GptOss) -> None:
+    """Convert one bank at a time from released [E,N,K] to trainable [E,K,N]."""
+    from loom.kernels.moe.mxfp4_reference import decode_weight
+
+    from .experts import DenseExperts
+    from .packed import PackedExperts
+
+    for layer in model.decoder_layers():
+        packed = layer.mlp.experts
+        assert isinstance(packed, PackedExperts)
+        with torch.device("meta"):
+            dense = DenseExperts(model.backbone.config, torch.bfloat16)
+        for name in ("gate_up_proj", "down_proj"):
+            value = decode_weight(*getattr(packed, name).parts)
+            setattr(dense, name, nn.Parameter(value.mT.contiguous()))
+            setattr(
+                dense, name + "_bias", nn.Parameter(getattr(packed, name + "_bias"))
+            )
+        layer.mlp.experts = dense
