@@ -11,7 +11,7 @@ LoRA adapts attention, the MLP and the output head by default.
 | [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
-| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image |  |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ (BF16) |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
@@ -151,6 +151,9 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
 Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
 FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
 of pinned memory per host**. GPUs read only the selected rows.
+
+Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
+indexer selects key groups with a hard top-k, which gives it no gradient.
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
 

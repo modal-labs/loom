@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -86,6 +86,16 @@ class Qwen4Moe(Qwen3_5Moe):
             for name, module in self.named_modules()
             if isinstance(module, PLE)
         )
+
+    def requires_grad_(self, requires_grad: bool = True) -> Self:
+        super().requires_grad_(requires_grad)
+        # Hard group selection has no adjoint, and the n-gram table stays on the host.
+        for module in self.modules():
+            if isinstance(module, Attention):
+                module.indexer.requires_grad_(False)
+        for name in self.host_parameter_names:
+            self.get_parameter(name).requires_grad_(False)
+        return self
 
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         # Load all shards straight into the final host allocation. Each GPU
@@ -191,7 +201,7 @@ class Qwen4Moe(Qwen3_5Moe):
         work = reads * read + (reads - 1) * write
         # With Q/K/V/O alone the first trainable update may be several
         # layers into the decoder. Only later stream reads have an adjoint.
-        frozen = reads
+        frozen = 0 if batch.train_base else reads
         if batch.lora and not batch.forward_only:
             if batch.lora.train_mlp:
                 frozen = 2
@@ -204,6 +214,7 @@ class Qwen4Moe(Qwen3_5Moe):
         count += FlopCount(
             forward=work,
             backward_activation=work - frozen * (read + write) if frozen < reads else 0,
+            backward_weight=work if batch.train_base else 0,
         )
         if c.ple_layer_ids and c.ple_embed_dim:
             rows = batch.tokens * len(c.ple_layer_ids)
@@ -212,13 +223,13 @@ class Qwen4Moe(Qwen3_5Moe):
                 c.ple_embed_dim,
                 width + c.hidden_size,
                 input_grad=False,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
             count += batch.gemm(
                 rows,
                 width,
                 c.ple_conv_kernel_size,
                 input_grad=2 * (c.ple_layer_ids[0] - 1) >= frozen,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
         return count

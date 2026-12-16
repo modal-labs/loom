@@ -106,7 +106,8 @@ def test_index_preparation() -> None:
 
 
 @pytest.mark.gpu(sm_min=90)
-def test_hyper_connection_replay() -> None:
+@pytest.mark.parametrize("trainable", [False, True])
+def test_hyper_connection_replay(trainable: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
     layer = HyperConnection(config).cuda().bfloat16().requires_grad_(False)
@@ -114,6 +115,8 @@ def test_hyper_connection_replay() -> None:
     layer.hc_norm.weight.normal_(std=0.3)
     ref = Qwen4ExpTextGatedResidual(config).cuda().bfloat16().requires_grad_(False)
     ref.load_state_dict(layer.state_dict())
+    layer.requires_grad_(trainable)
+    ref.requires_grad_(trainable)
     hidden = torch.randn(
         1,
         97,
@@ -132,15 +135,18 @@ def test_hyper_connection_replay() -> None:
         else:
             mixed, residual, gates = ref(hidden)
             out = residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
-        grads = torch.autograd.grad((mixed, out), (hidden, update), (dm, dy))
+        weights = (layer if fast else ref).parameters() if trainable else ()
+        grads = torch.autograd.grad((mixed, out), (hidden, update, *weights), (dm, dy))
         return mixed, out, *grads
 
     actual = run(True)
     torch.testing.assert_close(actual, run(True), rtol=0, atol=0)
-    for value, expected in zip(actual, run(False), strict=True):
+    for i, (value, expected) in enumerate(zip(actual, run(False), strict=True)):
+        # Compiled weight gradients round BF16 intermediates differently.
+        tolerance = 0.003 if i < 4 else 0.006
         assert (
             value.float() - expected.float()
-        ).norm() < 0.003 * expected.float().norm()
+        ).norm() < tolerance * expected.float().norm()
 
 
 def _select(q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int) -> None:
@@ -199,8 +205,15 @@ def _packed(rank: int, init: str) -> None:
         hc.recompute_read = True
         ple, ref_ple = PLE(cfg), Qwen4ExpTextPLELayer(cfg, 1, 0)
         rope = Qwen4ExpTextRotaryEmbedding(cfg)
-        for ours, ref in ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn)):
+        pairs = ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn))
+        for ours, ref in pairs:
             ref.load_state_dict(ours.state_dict())
+        keys = [
+            (i, k) for i, (m, _) in enumerate(pairs) for k, _ in m.named_parameters()
+        ]
+        weights, ref_weights = (
+            [pairs[i][side].get_parameter(k) for i, k in keys] for side in (0, 1)
+        )
 
         # Split in the middle of a group. EOS resets n-grams even inside a document.
         docs = (12, 4, 8, 32, 4)
@@ -249,7 +262,9 @@ def _packed(rank: int, init: str) -> None:
                 residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
             )
         expected = torch.cat(outputs, dim=1)
-        expected_grad = torch.autograd.grad(expected, x, dy)[0]
+        expected_grad, *expected_weights = torch.autograd.grad(
+            expected, (x, *ref_weights), dy, allow_unused=True
+        )
 
         local = x[:, cols].detach().requires_grad_()
         h = local + ple(local, ids[:, cols], pos, cp)
@@ -264,12 +279,34 @@ def _packed(rank: int, init: str) -> None:
                 q, rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype), None, cp, coords
             )
         actual = inject(h, delta, gates)
-        grad = torch.autograd.grad(actual, local, dy[:, cols])[0]
+        grad, *weight_grads = torch.autograd.grad(
+            actual, (local, *weights), dy[:, cols], allow_unused=True
+        )
         torch.testing.assert_close(actual, expected[:, cols])
         torch.testing.assert_close(grad, expected_grad[:, cols])
+        # Full fine-tuning sums each rank's weight gradients. The indexer has none.
+        for (_, key), got, want in zip(
+            keys, weight_grads, expected_weights, strict=True
+        ):
+            assert (got is None) == (want is None) == ("indexer" in key), key
+            if got is not None:
+                dist.all_reduce(got, group=group)
+                torch.testing.assert_close(got, want, msg=lambda m: f"{key}: {m}")
     finally:
         dist.destroy_process_group()
 
 
 def test_packed_qwen4_update(tmp_path: Path) -> None:
     run_cpu_workers(_packed, (tmp_path / "store").as_uri())
+
+
+def test_full_finetuning_freezes_the_indexer_and_host_table() -> None:
+    from loom.models import build_model
+
+    model = build_model(
+        "qwen4-35b-a3b", device="meta", weights="pretrained", lora_rank=0
+    )
+    assert isinstance(model, Qwen4Moe)
+    for key, param in model.named_parameters():
+        frozen = ".indexer." in key or key in model.host_parameter_names
+        assert param.requires_grad != frozen, key
