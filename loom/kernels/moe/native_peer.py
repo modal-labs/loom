@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -22,8 +22,6 @@ from ..triton_utils import next_power_of_2
 from .activation import _GatedNVFP4, gated_activation
 from .bf16_peer import BF16GateUp, weight_grads
 from .blockscaled import (
-    NativeMXFP4Weight,
-    NativeMXFP8Weight,
     NativeNVFP4Weight,
     NativePeerWeight,
     _project,
@@ -31,24 +29,18 @@ from .blockscaled import (
 from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
 from .inkling_quant import InklingPackedWeight
-from .nvfp4_peer_gather import (
-    gather_gate_up,
-    publish_mxfp4_rows,
-    publish_mxfp8_rows,
-    publish_nvfp4_rows,
-)
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
     _dots,
     _grid,
-    _pull,
     _pull_sum,
     _pull_weighted_dy,
     peer_routes,
     prepare_peer_plan,
 )
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS
+from .peer_rows import pack_source_rows
 from .peer_slots import PeerSlots
 from .placement import Placement, row_bound
 from .scatter_gemm import scatter_bf16
@@ -75,16 +67,8 @@ class NativePeerPlan:
     rounding_rng: SeedGenerator
     compute: DType | None = None
     stochastic_rounding: bool = True
-    cache_tiles: bool | None = None
-    use_tma_gather: bool = False
-    gate_up_backend: Literal["peer", "staged"] = "staged"
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
-    scatter_dx: bool = True
-    gather_dy: bool = True
-    push_dy: bool = False
-    fuse_activation_cast: bool = True
     align_experts: bool = False
-    fuse_gate_grad_cast: bool = False
     save_preactivation: DType | None = None
     replay_down: bool = True
     _owns_workspace: bool = True
@@ -222,15 +206,11 @@ def _dispatch_gate_up(
     events: dict[str, torch.cuda.Event] | None,
     bias: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
+    from .peer_gate import gather_gate_up
+
     route = plan.route
     route.synchronize()
-    peer_slots = plan.slots if plan.use_tma_gather else None
-    if isinstance(bank, NativeMXFP4Weight):
-        publish_mxfp4_rows(x.contiguous(), route)
-    elif isinstance(bank, NativeMXFP8Weight):
-        publish_mxfp8_rows(x.contiguous(), route)
-    else:
-        publish_nvfp4_rows(x.contiguous(), route, peer_slots=peer_slots)
+    pack_source_rows(x.contiguous(), bank.weight_format, route)
     if low.size(1):
         main = torch.cuda.current_stream(x.device)
         main.wait_stream(plan.projection_stream)
@@ -242,41 +222,17 @@ def _dispatch_gate_up(
         events["gate_up_start"] = torch.cuda.Event(enable_timing=True)
         events["gate_up_start"].record()
     local_low = low.new_empty((source.numel(), low.size(1)))
-    if plan.gate_up_backend == "staged":
-        from .peer_gate import gather_gate_up as staged_gate_up
-
-        pre = staged_gate_up(
-            source,
-            cu,
-            bank,
-            route,
-            plan.topk,
-            local_low=local_low if low.size(1) else None,
-            bias=bias,
-            gather_stream=plan.projection_stream,
-            chunk_rows=plan.gate_chunk_rows,
-        )
-    else:
-        assert isinstance(bank, NativeNVFP4Weight)
-        pre = gather_gate_up(
-            source,
-            cu,
-            bank,
-            route,
-            plan.topk,
-            cache_tiles=plan.cache_tiles,
-            peer_slots=peer_slots,
-        )
-        if low.size(1):
-            tile = min(2048, next_power_of_2(low.size(1)))
-            _pull[(source.numel(), triton.cdiv(low.size(1), tile))](
-                route.pointers + offset * x.element_size(),
-                source,
-                local_low,
-                low.size(1),
-                plan.topk,
-                tile,
-            )
+    pre = gather_gate_up(
+        source,
+        cu,
+        bank,
+        route,
+        plan.topk,
+        local_low=local_low if low.size(1) else None,
+        bias=bias,
+        gather_stream=plan.projection_stream,
+        chunk_rows=plan.gate_chunk_rows,
+    )
     if events is not None:
         events["gate_up_end"] = torch.cuda.Event(enable_timing=True)
         events["gate_up_end"].record()
@@ -289,61 +245,43 @@ def _return_gate_grad(
     dlow: Tensor,
     cu: Tensor,
     dest: Tensor,
-    slots: Tensor | None,
+    slots: Tensor,
     bank: NativePeerWeight | Tensor,
     plan: NativePeerPlan,
 ) -> tuple[Tensor, Tensor]:
+    from .mxfp8_peer_scatter import scatter_input_grad
+
     route = plan.route
     rounding = (
         plan.reserve_activation_grad(grad.numel())
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
-    if plan.scatter_dx:
-        from .mxfp8_peer_scatter import scatter_input_grad
-
-        assert slots is not None
-        table, _ = plan.slots.buffers()
-        route.synchronize()
-        if isinstance(bank, Tensor):
-            scatter_bf16(grad, cu, bank.mT, slots, table)
-        else:
-            scatter_input_grad(
-                grad,
-                cu,
-                bank,
-                slots,
-                table,
-                scales=scales,
-                rounding=rounding,
-                weight_rng=plan.rounding_rng,
-            )
-        route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
-        route.synchronize()
-        dx = dlow.new_empty((plan.tokens, plan.hidden))
-        _consume_slots(plan, dx)
-        low_pointers = route.pointers
+    table, _ = plan.slots.buffers()
+    route.synchronize()
+    if isinstance(bank, Tensor):
+        scatter_bf16(grad, cu, bank.mT, slots, table)
     else:
-        assert not isinstance(bank, Tensor)
-        wide = _project(
+        scatter_input_grad(
             grad,
             cu,
-            bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
+            bank,
+            slots,
+            table,
+            scales=scales,
             rounding=rounding,
+            weight_rng=plan.rounding_rng,
         )
-        route.stage(wide, extra=dlow.contiguous())
-        dx = _sum_peer_rows(route.pointers, dest, plan.hidden, plan)
-        low_pointers = (
-            route.pointers + wide.element_size() * route.max_rows * plan.hidden
-        )
+    route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
+    route.synchronize()
+    dx = dlow.new_empty((plan.tokens, plan.hidden))
+    _consume_slots(plan, dx)
     if not dlow.size(1):
         return dx, dlow.new_empty((plan.tokens, 0))
-    return dx, _sum_peer_rows(low_pointers, dest, dlow.size(1), plan)
+    return dx, _sum_peer_rows(route.pointers, dest, dlow.size(1), plan)
 
 
-class _PeerGateUpCtx(
-    FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
-):
+class _PeerGateUpCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
     load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
     activation: str | None
@@ -375,9 +313,7 @@ class _PeerGateUp(Function):
             pre, saved, scales = activate_and_save(
                 pre, None, None, activation, plan.save_preactivation
             )
-        ctx.save_for_backward(
-            cu, dest, slots if plan.scatter_dx else None, saved, scales
-        )
+        ctx.save_for_backward(cu, dest, slots, saved, scales)
         ctx.load_bank, ctx.plan = bank.for_backward(), plan
         return pre, local_low
 
@@ -397,15 +333,7 @@ class _PeerGateUp(Function):
             assert ctx.activation is not None
             rounding = ctx.plan.reserve_activation_grad(saved.numel())
             dpre, scales = _launch_gated_backward(
-                saved,
-                None,
-                None,
-                dpre,
-                cu,
-                ctx.activation,
-                None,
-                rounding,
-                saved_scales,
+                saved, saved_scales, dpre, cu, ctx.activation, rounding
             )
         with torch.profiler.record_function("Gate/up projection backward"):
             dx, dshared = _return_gate_grad(
@@ -628,7 +556,6 @@ class _PeerDownCtx(
     FunctionCtx[
         Tensor,
         Tensor,
-        Tensor | None,
         Tensor,
         Tensor | None,
         Tensor | None,
@@ -650,7 +577,6 @@ class _PeerDown(Function):
         residual: Tensor | None,
         scores: Tensor,
         source: Tensor,
-        dest: Tensor,
         slots: Tensor,
         cu: Tensor,
         bank: PeerBank,
@@ -661,10 +587,6 @@ class _PeerDown(Function):
         activation: str,
         replay: tuple[Tensor | None, ...],
     ) -> Tensor:
-        if plan.use_tma_gather:
-            # The W13 gather and W2 scatter share these VMM mappings. All peers
-            # must finish reading this rank's source tokens before we reuse them.
-            plan.route.synchronize()
         table, owner = plan.slots.buffers()
         if isinstance(bank, NativePeerWeight):
             packed = scatter_down(
@@ -699,7 +621,6 @@ class _PeerDown(Function):
             and isinstance(bank, NativePeerWeight)
             and plan.save_preactivation == DType.MXFP8
             and plan.replay_down
-            and not plan.push_dy
         ):
             # A frozen expert needs only the original packed input for dScores.
             # Empty owners have no packed operand but must join the same exchanges.
@@ -736,11 +657,10 @@ class _PeerDown(Function):
         ctx.save_for_backward(
             scores,
             source,
-            dest if plan.push_dy else None,
             cu,
             saved,
             bank if isinstance(bank, Tensor) else None,
-            act if ctx.needs_input_grad[7] else None,
+            act if ctx.needs_input_grad[6] else None,
             *replay,
         )
         ctx.activation = activation
@@ -750,8 +670,8 @@ class _PeerDown(Function):
     @staticmethod
     def backward(ctx: _PeerDownCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
         tensors = ctx.saved_tensors
-        scores, source, dest, cu, saved, weight, rows = tensors[:7]
-        replay = tensors[7:]
+        scores, source, cu, saved, weight, rows = tensors[:6]
+        replay = tensors[6:]
         with torch.profiler.record_function("Down projection backward"):
             plan = ctx.plan
             residual_grad = ctx.needs_input_grad[1]
@@ -775,24 +695,6 @@ class _PeerDown(Function):
                     ctx.activation,
                     *cast(_DownReplay, replay),
                 )
-            elif plan.push_dy:
-                from .mxfp8_peer_gather import push_down_grad
-
-                assert dest is not None and isinstance(bank, NativePeerWeight)
-                da, dy, ds = push_down_grad(
-                    grad,
-                    scores,
-                    saved,
-                    source,
-                    dest,
-                    cu,
-                    bank,
-                    plan.route,
-                    plan.topk,
-                    rounding=rounding,
-                    weight_rng=plan.rounding_rng,
-                )
-                return (da, dy if residual_grad else None, ds) + (None,) * 11
             else:
                 plan.route.stage(grad, scores)
                 ds = None
@@ -807,7 +709,7 @@ class _PeerDown(Function):
                         next_power_of_2(plan.hidden),
                         ctx.ordered,
                     )
-                if plan.gather_dy and isinstance(bank, NativePeerWeight):
+                if isinstance(bank, NativePeerWeight):
                     from .mxfp8_peer_gather import gather_down_grad
 
                     da, dy = gather_down_grad(
@@ -819,7 +721,7 @@ class _PeerDown(Function):
                         rounding=rounding,
                         weight_rng=plan.rounding_rng,
                     )
-                    return (da, dy if residual_grad else None, ds) + (None,) * 11
+                    return (da, dy if residual_grad else None, ds) + (None,) * 10
                 dy = grad.new_empty((source.numel(), plan.hidden))
                 tile = min(8192, next_power_of_2(plan.hidden))
                 _pull_weighted_dy[(source.numel(), triton.cdiv(plan.hidden, tile))](
@@ -837,12 +739,11 @@ class _PeerDown(Function):
                     if dy.size(0)
                     else dy.new_empty((0, bank.size(-1)))
                 )
-                dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[10])
+                dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[9])
                 return (
                     da,
                     dy if residual_grad else None,
                     ds,
-                    None,
                     None,
                     None,
                     None,
@@ -860,7 +761,7 @@ class _PeerDown(Function):
                 bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
                 rounding=rounding,
             )
-            return (da, dy if residual_grad else None, ds) + (None,) * 11
+            return (da, dy if residual_grad else None, ds) + (None,) * 10
 
 
 def native_peer_moe(
@@ -883,12 +784,7 @@ def native_peer_moe(
     """Run one routed layer. All ranks participate in each forward and backward."""
     if plan.slots.owner is None:
         raise RuntimeError("the native peer plan has been closed")
-    if plan.gate_up_backend not in ("peer", "staged"):
-        raise ValueError("gate_up_backend must be 'peer' or 'staged'")
-    if plan.use_tma_gather and plan.gate_up_backend != "peer":
-        raise ValueError("TMA gather4 requires gate_up_backend='peer'")
     native = isinstance(gate_up, NativePeerWeight)
-    nvfp4 = isinstance(down, NativeNVFP4Weight)
     if native or isinstance(down, NativePeerWeight):
         if type(gate_up) is not type(down):
             raise ValueError("native block-scaled routing requires matching banks")
@@ -911,37 +807,9 @@ def native_peer_moe(
             raise ValueError(
                 f"peer plan expects {plan.compute} arithmetic, received {arithmetic} operands"
             )
-    if not native and (not plan.scatter_dx or plan.push_dy):
-        raise ValueError("BF16 peer routing requires scattered dX and gathered dY")
-    if (
-        not plan.scatter_dx or plan.push_dy
-    ) and plan.route.max_rows < plan.route.route_buffer.numel():
-        raise ValueError("pushing dY or staging dX requires compact=False")
     recompute = native and plan.save_preactivation is not None and lora is not None
-    if recompute and (
-        not plan.scatter_dx or plan.save_preactivation not in (DType.BF16, DType.MXFP8)
-    ):
-        raise ValueError(
-            "activation replay requires LoRA, dX scatter and BF16 or MXFP8 saves"
-        )
-    if (not nvfp4 or gate_up_bias is not None) and plan.gate_up_backend != "staged":
-        raise ValueError("the single-kernel gather requires bias-free NVFP4")
-    if (
-        plan.fuse_gate_grad_cast
-        and not recompute
-        and (
-            not nvfp4
-            or gate_up_bias is not None
-            or lora is None
-            or not plan.scatter_dx
-            or not plan.fuse_activation_cast
-        )
-    ):
-        raise ValueError(
-            "fused gate backward requires a bias-free NVFP4 projection with LoRA"
-        )
-    if ordered_bf16_sum and plan.push_dy:
-        raise ValueError("ordered BF16 routing requires the gathered gradient schedule")
+    if recompute and plan.save_preactivation not in (DType.BF16, DType.MXFP8):
+        raise ValueError("activation replay requires BF16 or MXFP8 saves")
     e, h = 2 * plan.experts_per_rank, plan.hidden
     i = down.shape[-1]
     for bias, width in ((gate_up_bias, 2 * i), (down_bias, h)):
@@ -1042,7 +910,7 @@ def native_peer_moe(
     )
     if lora is None:
         args = x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
-        if native and plan.scatter_dx and plan.save_preactivation is not None:
+        if native and plan.save_preactivation is not None:
             act, _ = _PeerGateUp.apply(*args, MoEActivation(activation).value)
         else:
             pre, _ = gate_op.apply(*args)
@@ -1063,7 +931,6 @@ def native_peer_moe(
             None,
             scores.contiguous(),
             source,
-            dest,
             slots,
             cu,
             down,
@@ -1104,13 +971,13 @@ def native_peer_moe(
 
         return grouped_linear(rows, weight, lora_cu[1:])
 
-    reduced = None
+    reduced = packed = None
     replay = ()
     down_b = down_b.to(x.dtype)
-    if recompute or plan.fuse_gate_grad_cast:
+    if recompute:
         from .peer_gate_activation import PeerGateActivation
 
-        outputs = PeerGateActivation.apply(
+        act, reduced, mixed = PeerGateActivation.apply(
             x,
             low,
             gate_b.to(x.dtype),
@@ -1121,21 +988,14 @@ def native_peer_moe(
             cu,
             lora_cu,
             gate_up,
-            down.expert_scales if isinstance(down, NativeNVFP4Weight) else None,
             plan,
             MoEActivation(activation).value,
             events,
             gate_up_bias,
-            down_a.to(x.dtype) if recompute else None,
+            down_a.to(x.dtype),
         )
-        if recompute:
-            act, reduced, mixed = outputs
-            if plan.replay_down and not plan.push_dy:
-                replay = (reduced, down_b, lora_cu, mixed)
-            packed = None
-        else:
-            act, lora_act, q, scales, outer = outputs
-            packed = q, scales, outer
+        if plan.replay_down:
+            replay = (reduced, down_b, lora_cu, mixed)
     else:
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = gate_op.apply(
@@ -1145,8 +1005,7 @@ def native_peer_moe(
             gate = factor(gate_r, gate_b)
             up = factor(up_r, up_b)
         with torch.profiler.record_function("Expert activation"):
-            packed = None
-            if plan.fuse_activation_cast and isinstance(down, NativeNVFP4Weight):
+            if isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
                     pre,
                     gate,
@@ -1171,10 +1030,9 @@ def native_peer_moe(
                 )
             else:
                 act = gated_activation(pre, gate, up, activation=activation)
-        lora_act = act
     with torch.profiler.record_function("Down projection"):
         if reduced is None:
-            reduced = factor(lora_act, down_a)
+            reduced = factor(act, down_a)
         residual = (
             F.linear(reduced, down_b)
             if adapter_slots is None
@@ -1189,7 +1047,6 @@ def native_peer_moe(
             residual,
             scores.contiguous(),
             source,
-            dest,
             slots,
             cu,
             down,
