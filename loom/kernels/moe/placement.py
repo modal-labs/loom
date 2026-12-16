@@ -30,7 +30,9 @@ class Placement:
     ends: Tensor  # local inclusive cumulative counts, expert then adapter
     replicas: Tensor  # [rank, local expert], global expert or -1
     rows: int
-    unpublished: tuple[Tensor, Tensor] | None = None  # source slot interval [lo, hi)
+    # The exchange skips gaps between unequal senders. Local gathers
+    # still need an in-bounds address for every physical slot in dest.
+    published: Tensor | None = None
 
 
 def row_bound(max_routes: int, local_experts: int, alignment: int = 1) -> int:
@@ -424,7 +426,6 @@ def place_routes(
     counts = starts.diff()
     hist = counts.new_empty(world, counts.numel())
     dist.all_gather_single(hist.flatten(), counts, group=group)
-    unpublished = None
     if live_tokens is None:
         valid = starts[-1] == ids.numel()
     elif max_tokens is None:
@@ -432,7 +433,6 @@ def place_routes(
     else:
         bound = max_tokens.long() * ids.size(1)
         valid = (starts[-1] == live_routes) & (hist.sum(1).max() == bound)
-        unpublished = live_routes, bound
     torch._assert_async(
         (starts[0] == 0) & valid,
         "Invalid route, unequal live prefixes or incorrect maximum",
@@ -445,4 +445,7 @@ def place_routes(
     # beyond it owns an unused local row. Earlier gaps may overlap live rows,
     # so give them in-bounds gather addresses but never publish to them.
     dest = torch.where(live, plan.dest, slots + (rank << 32))
-    return replace(plan, dest=dest, unpublished=unpublished)
+    published = None
+    if max_tokens is not None:
+        published = torch.where(live | (slots >= bound), dest, -1)
+    return replace(plan, dest=dest, published=published)

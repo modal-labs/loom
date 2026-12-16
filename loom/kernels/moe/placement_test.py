@@ -115,15 +115,28 @@ def _check_prefix(
         local = torch.arange(keys.numel(), device=keys.device) + (group.rank() << 32)
         assert torch.equal(plan.dest[rows:], local[rows:])
         if unequal:
-            assert plan.unpublished is not None
-            start, end = plan.unpublished
-            assert start == rows and end == bound
+            assert plan.published is not None
+            published = plan.dest.clone()
+            published[rows:bound] = -1
+            assert torch.equal(plan.published, published)
         else:
-            assert plan.unpublished is None
+            assert plan.published is None
         if peer is not None:
             assert source is not None
-            expected, _ = peer_routes(ref, peer, keys[:n])
-            assert torch.equal(source[:bound], expected)
+            # Check both executions against an independent inverse. Comparing
+            # only to eager would miss the same dropped peer in both paths.
+            eager, _ = peer_routes(ref, peer, keys[:n])
+            sent = plan.dest.new_empty(group.size(), keys.numel())
+            dist.all_gather_single(sent.flatten(), plan.dest, group=group)
+            expected = [-1] * bound
+            for sender, destinations in enumerate(sent.tolist()):
+                for slot, dest in enumerate(
+                    destinations[: lengths[sender] * keys.size(1)]
+                ):
+                    if dest >> 32 == group.rank():
+                        expected[dest & 0xFFFFFFFF] = (sender << 32) | slot
+            assert eager.tolist() == expected
+            assert source[:bound].tolist() == expected
             assert torch.equal(source[bound:], local[bound:])
     if graph is not None:
         graph.reset()
