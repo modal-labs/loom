@@ -1194,6 +1194,16 @@ def native_peer_moe(
         )
         if replay_bf16:
             replay = (reduced, down_b, lora_cu, act)
+        if plan.graph is not None and not replay:
+            # The saved-output path skips _replay_down_grad. Export the
+            # same operands from the linear edge during backward capture.
+            buffers = plan.graph
+
+            def stage_down(grad: Tensor) -> None:
+                buffers.down_input[: grad.size(0)].copy_(reduced)
+                buffers.down_grad[: grad.size(0)].copy_(grad)
+
+            residual.register_hook(stage_down)
         return _PeerDown.apply(
             act,
             residual,

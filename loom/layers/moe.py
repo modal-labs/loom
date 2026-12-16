@@ -357,7 +357,25 @@ def run_moe(
         batch = expert_batch(plan.group)
         if batch is not None:
             max_routes = batch.max_tokens * expert_ids.size(1)
-            graph = batch.graph
+            if batch.replay is not None and torch.is_grad_enabled():
+                if events is not None or adapter_slots is not None:
+                    raise ValueError(
+                        "MoE CUDA graphs require fixed adapters and no layer profiling"
+                    )
+                replay = batch.replay.run(
+                    plan,
+                    states,
+                    expert_ids,
+                    scores,
+                    gate_up,
+                    down,
+                    gate_up_bias,
+                    down_bias,
+                    lora,
+                )
+                if replay is not None:
+                    return replay
+            graph = batch.capture
             if graph is not None and plan._peer is None:
                 raise ValueError("a live token prefix requires peer expert routing")
         elif plan._peer is not None:

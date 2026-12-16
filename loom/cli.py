@@ -92,7 +92,7 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--moe-cuda-graphs",
         action="store_true",
-        help="capture MoE forward and backward with CUDA graphs for GPT-OSS LoRA training with peer EP",
+        help="capture expert forward and backward with CUDA graphs for LoRA training with peer EP",
     )
 
 

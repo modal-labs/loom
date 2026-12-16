@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.layers.moe_graphs import MoEGraphs
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
@@ -103,6 +104,7 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
+    _moe_graphs: MoEGraphs | None = None
     rounding_rng: SeedGenerator | None = None
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
@@ -204,6 +206,11 @@ class Model(nn.Module, ABC):
                     num_adapters=self.num_adapters,
                     same_pack=same_pack,
                 )
+                # A custom loss may run another model forward. Only the first
+                # forward of a training microbatch owns the graph pool.
+                graphs = self._moe_graphs
+                if graphs is not None and graphs.pending and graphs.index == 0:
+                    batch = replace(batch, replay=graphs)
                 stack.enter_context(use_expert_batch(batch))
             hidden = self.forward_hidden(
                 input_ids,

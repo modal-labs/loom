@@ -269,6 +269,6 @@ class TrainingState:
                 )
             generator.load_state_dict(rngs[str(rank)])
         # Restoring frozen expert weights invalidates the prepared operands
-        # referenced by captured kernels. Rebuild on every peer after loading.
+        # referenced by captured kernels. Discover them again on the next step.
         if (graphs := getattr(model, "_moe_graphs", None)) is not None:
-            graphs.capture(model)
+            graphs.close()

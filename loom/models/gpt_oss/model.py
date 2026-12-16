@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from loom.train import TrainingConfig
 
     from .experts import DenseExperts
-    from .graphs import MoEGraphs
     from .packed import PackedExperts
 
     # nn.ModuleList erases the element type of Hugging Face's decoder stack.
@@ -72,7 +71,6 @@ class GptOss(TransformersDecoder):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    _moe_graphs: MoEGraphs | None = None
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
@@ -230,9 +228,6 @@ class GptOss(TransformersDecoder):
 
     def close_expert_parallel(self) -> None:
         """Collectively release the peer workspace after all updates and tracing."""
-        if self._moe_graphs is not None:
-            self._moe_graphs.close()
-            self._moe_graphs = None
         if self.peer_tokens_per_rank:
             self.backbone.layers[0].mlp.experts.moe_plan.close()
             for layer in self.backbone.layers:

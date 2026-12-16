@@ -149,7 +149,7 @@ def prepare_model(
         else None
     )
     if config.moe_cuda_graphs:
-        from .models.gpt_oss.graphs import graph_capacity, validate_graph_config
+        from .layers.moe_graphs import graph_capacity, validate_graph_config
 
         validate_graph_config(model, config)
         if tokens_per_rank is not None:
@@ -298,11 +298,11 @@ class Trainer[Batch = dict]:
             )
             self._bind(optimizer)
             if config.moe_cuda_graphs:
-                from .models.gpt_oss import GptOss
-                from .models.gpt_oss.graphs import MoEGraphs
+                from .layers.moe_graphs import MoEGraphs
+                from .models.base import Model
 
-                assert isinstance(model, GptOss)
-                model._moe_graphs = MoEGraphs(model)
+                assert isinstance(model, Model)
+                model._moe_graphs = MoEGraphs()
         except BaseException:
             self._close(failed=True)
             raise
@@ -333,6 +333,9 @@ class Trainer[Batch = dict]:
         if failed:
             atexit.unregister(_destroy_process_group)
         elif self.config.parallelism.ep > 1 and close is not None:
+            if (graphs := getattr(self.model, "_moe_graphs", None)) is not None:
+                graphs.close()
+                delattr(self.model, "_moe_graphs")
             close()
 
     @classmethod

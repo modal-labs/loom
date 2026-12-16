@@ -7,10 +7,14 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from .moe_graphs import MoEGraphs
 
 
 @dataclass(frozen=True)
@@ -118,7 +122,8 @@ class ExpertBatch:
     max_tokens: int
     adapters: tuple[int, ...]
     slot_map: Tensor | None = None
-    graph: ExpertGraphBuffers | None = None
+    capture: ExpertGraphBuffers | None = None
+    replay: MoEGraphs | None = None
 
     @classmethod
     def prepare(

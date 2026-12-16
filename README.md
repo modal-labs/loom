@@ -214,23 +214,23 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 ### MoE CUDA graphs
 
-To reduce CPU launch overhead in the standalone Trainer, set `moe_cuda_graphs=True` in `TrainingConfig` or pass `--moe-cuda-graphs` to the benchmark or SFT example. This option supports GPT-OSS on Blackwell with one fixed LoRA that trains the experts. Use MXFP4 expert compute, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1.
+Set `moe_cuda_graphs=True` in `TrainingConfig` or pass `--moe-cuda-graphs` to the standalone benchmark or SFT example. This option targets routed models using Loom’s shared [MoE layer](loom/layers/moe.py) on Blackwell. Use one fixed LoRA, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1. The expert weights can be frozen or adapted with LoRA.
 
-At startup and after a full checkpoint restore, the trainer captures the router and expert forward and backward passes at multiples of 1,024 tokens per GPU. All sizes share one memory pool. Capture stops at the first size covering the configured microbatch limit or at 16,384 tokens per GPU, whichever comes first. Larger microbatches and scoring run eagerly.
+The first eligible training microbatch runs eagerly. Loom records the order of expert calls, then captures their forward and backward passes in a shared pool. The expert calls must stay in the same order across microbatches. Capture covers multiples of 1,024 tokens per GPU up to the configured microbatch limit rounded up, capped at 16,384. A full checkpoint restore clears the pool. Scoring and larger microbatches run eagerly.
 
-Only the MoE rounds up to the next size. Extra rows cost compute but leave live routes and stochastic rounding counters unchanged. Two shared LoRA weight-gradient reductions run eagerly at the original length to preserve BF16 reduction order. Attention also runs eagerly, so document counts and lengths can vary between microbatches.
+Routers, shared experts and attention stay eager. Each replay uses fresh hidden states, expert IDs and scores, so document counts, lengths and routing decisions can vary. Only the routed experts round up to the next bucket. Extra rows cost compute but leave live routes and stochastic rounding counters unchanged. Two LoRA weight-gradient reductions run at the original length to preserve BF16 reduction order.
 
 The standalone [benchmark](loom/bench.py) used GPT-OSS-20B on two Modal B300s with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic documents of 8,192 tokens per step. Replay helps most when the CPU cannot keep up with kernel launches. The gain varies across hosts.
 
 | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | ---: | :--- | ---: | ---: | ---: | ---: |
-| 4,096 | Graph | 29.2 | 21.84% | 28,465 | 13,398 |
-| 8,192 | Graph | 33.0 | 28.45% | 37,085 | 27,164 |
-| 16,384 | Graph | 40.6 | 33.37% | 43,491 | 41,322 |
-| 32,768 | Eager | 78.8 | 35.96% | 46,868 | — |
-| 65,536 | Eager | 131.8 | 37.91% | 49,412 | — |
+| 4,096 | Graph | 29.2 | 21.88% | 28,516 | 21,850 |
+| 8,192 | Graph | 33.0 | 28.57% | 37,243 | 35,342 |
+| 16,384 | Graph | 40.7 | 33.46% | 43,613 | 43,556 |
+| 32,768 | Eager | 78.8 | 36.34% | 47,366 | — |
+| 65,536 | Eager | 131.8 | 38.14% | 49,710 | — |
 
-Each row averages four warmed steps. The eager comparison started from the same weights, optimizer state and rounding cursor on the same GPUs. All 16 sizes stayed resident throughout the sweep, including during eager fallback. Capture took 29.5 seconds including kernel warmup. PyTorch reserved 33.8 GiB on rank 0 after capture, including the model. Peak allocated memory excludes unused blocks reserved in the graph pool.
+Each row averages four warmed steps. The eager comparison started from the same weights, optimizer state and rounding cursor on the same GPUs. All 16 buckets stayed resident, including during eager fallback. Capture after the first eager microbatch took 7.8 seconds. PyTorch reserved 34.8 GiB on rank 0 after capture, including the model. Peak allocated memory excludes unused blocks reserved in the graph pool.
 
 ## Configuration
 

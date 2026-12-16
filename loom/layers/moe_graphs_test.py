@@ -9,7 +9,7 @@ import torch.distributed as dist
 from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 
-from .graphs import graph_capacity, validate_graph_config
+from .moe_graphs import _same_operand, graph_capacity, validate_graph_config
 
 
 def test_graph_capacities() -> None:
@@ -22,6 +22,22 @@ def test_graph_capacities() -> None:
     ]
 
 
+def test_frozen_operand_identity() -> None:
+    from loom.models.gpt_oss.packed_test import make_packed
+
+    # Both transposes and packed BF16 loaders are recreated on every forward.
+    weight = torch.empty(4, 32, 64)
+    assert _same_operand(weight.mT, weight.mT)
+    assert not _same_operand(weight.mT, weight.clone().mT)
+    assert not _same_operand(weight[:2], weight[2:])
+    cfg = small_gpt_oss_config()
+    bank = make_packed(cfg)
+    gate, down = bank.native_projections()
+    assert _same_operand(gate, bank.native_projections()[0])
+    assert not _same_operand(gate, down)
+    assert not _same_operand(gate, make_packed(cfg).native_projections()[0])
+
+
 @pytest.mark.parametrize(
     "adapters", [dict(lora_rank=8, num_adapters=2), dict(max_lora_rank=8)]
 )
@@ -32,16 +48,15 @@ def test_graphs_reject_variable_adapters(adapters: dict[str, int]) -> None:
         expert_compute=DType.MXFP4,
         moe_cuda_graphs=True,
     )
-    with pytest.raises(ValueError, match="one fixed expert LoRA"):
+    with pytest.raises(ValueError, match="one fixed LoRA"):
         validate_graph_config(model, config)
 
 
 def _worker(rank: int, store: str) -> None:
+    from loom.models.gpt_oss.model import GptOss
+    from loom.models.gpt_oss.packed_test import make_packed
     from loom.models.transformers import random_hf_model
     from loom.training_state import TrainingState
-
-    from .model import GptOss
-    from .packed_test import make_packed
 
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -79,15 +94,18 @@ def _worker(rank: int, store: str) -> None:
         graphs = model._moe_graphs
         rng = model.rounding_rng
         assert graphs is not None and rng is not None
-        assert sorted(graphs.buckets) == [1024, 2048]
+        assert not graphs.buckets
         assert rng.state_dict()["block_offset"] == 0
         rng.reserve(17)
         cursor = rng.state_dict()
         state = TrainingState(model, trainer.optimizer)
         saved = state.state_dict()
         rng.reserve(35)
+        trainer.forward_backward(batches[0])
+        trainer.zero_grad()
+        assert sorted(graphs.buckets) == [1024, 2048]
         state.load_state_dict(saved)
-        assert rng.state_dict() == cursor
+        assert not graphs.buckets and rng.state_dict() == cursor
         trainer.forward(batches[0])
         assert all(p.grad is None for p in params)
 
@@ -96,7 +114,11 @@ def _worker(rank: int, store: str) -> None:
 
         with pytest.raises(ValueError, match="rejected loss"):
             trainer.forward_backward(batches[0], reject)
-        assert not graphs.pending
+        assert not graphs.pending and not graphs.buckets
+        trainer.forward_backward(batches[0])
+        trainer.zero_grad()
+        assert sorted(graphs.buckets) == [1024, 2048]
+        cursor = rng.state_dict()
 
         def step() -> tuple[list[torch.Tensor], dict[str, int]]:
             losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
