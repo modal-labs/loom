@@ -89,6 +89,7 @@ class TrainingConfig:
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
     moe_cuda_graphs: bool = False
+    moe_cuda_graph_max_tokens: int = 8192
     ep_backend: str | None = None
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
@@ -112,6 +113,8 @@ class TrainingConfig:
             )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
+        if self.moe_cuda_graph_max_tokens < 1:
+            raise ValueError("moe_cuda_graph_max_tokens must be positive")
         if self.activation_checkpointing is not None:
             object.__setattr__(
                 self,
@@ -153,7 +156,9 @@ def prepare_model(
 
         validate_graph_config(model, config)
         if tokens_per_rank is not None:
-            tokens_per_rank = graph_capacity(tokens_per_rank)
+            tokens_per_rank = graph_capacity(
+                tokens_per_rank, config.moe_cuda_graph_max_tokens
+            )
     if config.head_backend != "eager":
         head = getattr(model, "lm_head", None)
         if head is None or not config.head_chunk_size:
@@ -302,7 +307,7 @@ class Trainer[Batch = dict]:
                 from .models.base import Model
 
                 assert isinstance(model, Model)
-                model._moe_graphs = MoEGraphs()
+                model._moe_graphs = MoEGraphs(config.moe_cuda_graph_max_tokens)
         except BaseException:
             self._close(failed=True)
             raise

@@ -30,15 +30,10 @@ _MASK64 = (1 << 64) - 1
 if triton is not None:
 
     @triton.jit
-    def _reserve(
-        State: tl.tensor, Reservation: tl.tensor, blocks: tl.tensor, Rows: tl.tensor
-    ) -> None:
+    def _reserve(State: tl.tensor, Reservation: tl.tensor, blocks: tl.tensor) -> None:
         # One atomic transaction gives every caller a disjoint range, including
         # when independent graphs and streams reserve on the same generator.
-        count = tl.cast(blocks, tl.uint64)
-        if Rows is not None:
-            count *= tl.load(Rows).to(tl.uint64)
-        start = tl.atomic_add(State + 1, count, sem="relaxed")
+        start = tl.atomic_add(State + 1, blocks.to(tl.uint64), sem="relaxed")
         tl.store(Reservation, tl.load(State))
         tl.store(Reservation + 1, start)
 
@@ -216,36 +211,8 @@ class SeedGenerator:
         """Reserve one 32-bit random operand per four FP8 values."""
         return self._reserve_blocks(num_values, 16)
 
-    def reserve_rounding_prefix(
-        self, num_values: int, capacity: int, live_rows: Tensor
-    ) -> RoundingReservation:
-        """Advance only for the live prefix of a fixed-size FP8 cast.
-
-        The reservation describes the physical kernel input. Consumers must
-        discard padded outputs, whose counters can overlap the next cast.
-        Each row must consume an integral number of Philox blocks.
-        """
-        if (
-            capacity <= 0
-            or num_values % (16 * capacity)
-            or live_rows.ndim != 0
-            or live_rows.dtype not in (torch.int32, torch.int64)
-            or live_rows.device != self.device
-        ):
-            raise ValueError(
-                "expected a device integer scalar and rows of complete Philox blocks"
-            )
-        torch._assert_async(
-            (live_rows >= 0) & (live_rows <= capacity), "live prefix outside capacity"
-        )
-        return self._reserve_blocks(num_values, 16, capacity, live_rows)
-
     def _reserve_blocks(
-        self,
-        num_values: SupportsIndex,
-        values_per_block: int,
-        capacity: int = 1,
-        live_rows: Tensor | None = None,
+        self, num_values: SupportsIndex, values_per_block: int
     ) -> RoundingReservation:
         num_values = index(num_values)
         if not 0 <= num_values <= values_per_block * _MASK64:
@@ -254,19 +221,14 @@ class SeedGenerator:
         with self._lock:
             if not self._state.is_cuda:
                 token = self._state.clone()
-                advance = blocks
-                if live_rows is not None:
-                    advance = int(live_rows.item()) * (blocks // capacity)
-                next_block = (int(token[1].item()) + advance) & _MASK64
+                next_block = (int(token[1].item()) + blocks) & _MASK64
                 self._state[1].copy_(
                     torch.tensor(next_block, dtype=torch.uint64, device="cpu")
                 )
             else:
                 token = torch.empty_like(self._state)
                 with torch.cuda.device(self.device):
-                    _reserve[(1,)](
-                        self._state, token, blocks // capacity, live_rows, num_warps=1
-                    )
+                    _reserve[(1,)](self._state, token, blocks, num_warps=1)
                 self._state.record_stream(torch.cuda.current_stream(self.device))
         return RoundingReservation(token, num_values, blocks)
 

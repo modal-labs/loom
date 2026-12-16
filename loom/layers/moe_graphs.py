@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,22 +15,18 @@ from torch import Tensor, nn
 from ..hardware import training_gpu_family
 from ..kernels.autograd import Function, FunctionCtx
 from ..kernels.moe.torch_mlp import ReloadableWeight
-from .adapter_routing import ExpertBatch, ExpertGraphBuffers, use_expert_batch
+from .adapter_routing import ExpertBatch, use_expert_batch
 from .moe import MoEPlan, run_moe
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
     from ..train import TrainingConfig
 
-_SPACING = 1024
-_MAX_TOKENS = 16384
 
-
-def graph_capacity(tokens: int) -> int:
-    """Round the per-rank workspace up only for sizes that use graphs."""
-    if tokens > _MAX_TOKENS:
+def graph_capacity(tokens: int, limit: int) -> int:
+    if tokens > limit:
         return tokens
-    return (tokens + _SPACING - 1) // _SPACING * _SPACING
+    return min(limit, max(4096, 1 << (tokens - 1).bit_length()))
 
 
 def validate_graph_config(model: nn.Module, config: TrainingConfig) -> None:
@@ -111,8 +108,32 @@ def _stage(dest: Tensor, src: Tensor) -> None:
         dest[n:].zero_()
 
 
+class _Capture:
+    def __init__(
+        self,
+        experts: _Experts,
+        tokens: int,
+        device: torch.device,
+        topk: int,
+        total_experts: int,
+    ) -> None:
+        self.forward = torch.cuda.CUDAGraph()
+        self.backward = torch.cuda.CUDAGraph()
+        self.y: Tensor
+        self.grads: tuple[Tensor, ...]
+        self.x = torch.randn(
+            tokens, experts.down.shape[1], device=device, dtype=torch.bfloat16
+        ).requires_grad_()
+        self.dy = torch.randn_like(self.x)
+        self.ids = torch.randint(total_experts, (tokens, topk), device=device)
+        self.scores = torch.rand(
+            tokens, topk, device=device, dtype=torch.float32
+        ).requires_grad_()
+
+
 class _ReplayCtx(FunctionCtx):
-    layer: _Layer
+    capture: _Capture
+    params: tuple[Tensor, ...]
     tokens: int
 
 
@@ -120,137 +141,48 @@ class _Replay(Function):
     @staticmethod
     def forward(
         ctx: _ReplayCtx,
-        layer: _Layer,
+        capture: _Capture,
         x: Tensor,
         ids: Tensor,
         scores: Tensor,
         *params: Tensor,
     ) -> Tensor:
-        ctx.layer = layer
-        ctx.tokens = x.size(0)
-        _stage(layer.x, x)
-        _stage(layer.ids, ids)
-        _stage(layer.scores, scores)
-        layer.forward.replay()
-        return layer.y[: ctx.tokens]
+        ctx.capture, ctx.params, ctx.tokens = capture, params, x.size(0)
+        for dest, src in zip(
+            (capture.x, capture.ids, capture.scores), (x, ids, scores)
+        ):
+            _stage(dest, src)
+        capture.forward.replay()
+        return capture.y[: ctx.tokens]
 
     @staticmethod
     def backward(
         ctx: _ReplayCtx, dy: Tensor
     ) -> tuple[None, Tensor, None, Tensor, *tuple[Tensor, ...]]:
-        layer = ctx.layer
-        _stage(layer.dy, dy)
-        layer.backward.replay()
-        dx, ds, *dw = layer.grads
-        # AccumulateGrad can adopt the first incoming tensor as p.grad. Keep
-        # those accumulators outside the storage overwritten by every replay.
+        capture, n = ctx.capture, ctx.tokens
+        _stage(capture.dy, dy)
+        capture.backward.replay()
+        dx, ds, *dw = capture.grads
+        # AccumulateGrad can adopt the first incoming tensor as p.grad.
         grads = tuple(
             g.clone() if p.grad is None else g
-            for p, g in zip(layer.inner, dw, strict=True)
+            for p, g in zip(ctx.params, dw, strict=True)
         )
-        n = ctx.tokens
-        return None, dx[:n], None, ds[:n], *grads, *layer.shared_gradients(n)
-
-
-class _Layer:
-    def __init__(
-        self,
-        experts: _Experts,
-        tokens: int,
-        buffers: ExpertGraphBuffers,
-        storage: _Layer | None,
-    ) -> None:
-        self.inner: tuple[Tensor, ...] = ()
-        self.outer: tuple[Tensor, ...] = ()
-        if experts.lora is not None:
-            ga, gb, ua, ub, da, db = experts.lora
-            self.inner = gb, ub, da
-            self.outer = ga, ua, db
-        # The discovery pass can still own autograd nodes on the default
-        # stream. Fresh leaves isolate capture while aliasing optimizer storage.
-        self.factors = (
-            tuple(p.detach().requires_grad_() for p in experts.lora)
-            if experts.lora is not None
-            else None
-        )
-        self.buffers = buffers
-        self.forward = torch.cuda.CUDAGraph()
-        self.backward = torch.cuda.CUDAGraph()
-        self.y: Tensor
-        self.grads: tuple[Tensor, ...]
-        if storage is None:
-            device = buffers.live_tokens.device
-            self.x = torch.randn(
-                tokens, experts.down.shape[1], device=device, dtype=torch.bfloat16
-            )
-            self.dy = torch.randn_like(self.x)
-        else:
-            self.x = storage.x.detach()[:tokens]
-            self.dy = storage.dy[:tokens]
-        self.x.requires_grad_()
-
-    def prepare_routes(
-        self, topk: int, total_experts: int, storage: _Layer | None
-    ) -> None:
-        n = self.x.size(0)
-        if storage is None:
-            self.ids = torch.randint(total_experts, (n, topk), device=self.x.device)
-            self.scores = torch.rand(n, topk, device=self.x.device, dtype=torch.float32)
-        else:
-            self.ids = storage.ids[:n]
-            self.scores = storage.scores.detach()[:n]
-        self.scores.requires_grad_()
-
-    def apply(self, plan: MoEPlan, weights: _Experts) -> Tensor:
-        # Establish the input's autograd edge on the capture stream before
-        # the source LoRA projection forks to its own stream.
-        return run_moe(
-            plan,
-            self.x.view_as(self.x),
-            self.ids,
-            self.scores,
-            weights.gate_up,
-            weights.down,
-            gate_up_bias=weights.gate_up_bias,
-            down_bias=weights.down_bias,
-            lora=self.factors,
-        )
-
-    def grad(self, y: Tensor) -> tuple[Tensor, ...]:
-        f = self.factors
-        inner = (f[1], f[3], f[4]) if f is not None else ()
-        return torch.autograd.grad(y, (self.x, self.scores, *inner), self.dy)
-
-    def shared_gradients(self, n: int) -> tuple[Tensor, ...]:
-        # A longer K can change the cuBLAS split-K reduction even when all
-        # extra rows are zero. Keep these two GEMMs at the eager dimensions.
-        if not self.outer:
-            return ()
-        rank = self.outer[0].size(0)
-        buf = self.buffers
-        low = buf.gate_up_grad[:n].view(n, 2, -1)[:, :, :rank]
-        gate, up = (low.reshape(n, -1).T @ self.x[:n]).float().chunk(2)
-        rows = n * self.ids.size(1)
-        down = buf.down_grad[:rows].T @ buf.down_input[:rows]
-        return gate, up, down[:, :rank].float()
+        return None, dx[:n], None, ds[:n], *grads
 
 
 class MoEGraphs:
-    """Learn the order of run_moe calls on the first eligible training pass.
+    """Capture each bucket after its first eager microbatch."""
 
-    Capture sizes largest first, sharing the pool and retained tensors. Each
-    occurrence gets a separate activation even when a decoder reuses weights.
-    Replay all forwards, then backwards in reverse before switching sizes.
-    """
-
-    def __init__(self) -> None:
-        self.buckets: dict[int, list[_Layer]] = {}
+    def __init__(self, limit: int = 8192) -> None:
+        self.limit = limit
+        self.buckets: dict[int, list[_Capture]] = {}
         self.calls: list[_Experts] = []
         self.plan: MoEPlan | None = None
-        self.pending = False
-        self.index = 0
+        self.index: int | None = None
         self.done = torch.cuda.Event()
-        self.live: Tensor
+        self.live: Tensor | None = None
+        self.capture_seconds = 0.0
 
     def run(
         self,
@@ -272,7 +204,8 @@ class MoEGraphs:
                 "MoE graph replay requires one peer plan and consistent local token counts"
             )
         i = self.index
-        self.index += 1
+        assert i is not None
+        self.index = i + 1
         if not self.buckets:
             if any(
                 isinstance(w, Tensor) and w.requires_grad
@@ -285,8 +218,27 @@ class MoEGraphs:
             raise RuntimeError(
                 "Expert weights or call order changed after MoE graph capture"
             )
-        layer = self.buckets[graph_capacity(self.tokens)][i]
-        return _Replay.apply(layer, x, ids, scores, *layer.inner, *layer.outer)
+        layers = self.buckets.get(self.capacity)
+        if layers is None:
+            return None
+        return _Replay.apply(layers[i], x, ids, scores, *(weights.lora or ()))
+
+    @staticmethod
+    def _forward(
+        plan: MoEPlan, weights: _Experts, layer: _Capture, factors: tuple[Tensor, ...]
+    ) -> Tensor:
+        # Establish the autograd edge before the source projection forks streams.
+        return run_moe(
+            plan,
+            layer.x.view_as(layer.x),
+            layer.ids,
+            layer.scores,
+            weights.gate_up,
+            weights.down,
+            gate_up_bias=weights.gate_up_bias,
+            down_bias=weights.down_bias,
+            lora=factors or None,
+        )
 
     @torch.enable_grad()
     def capture(self) -> None:
@@ -294,104 +246,87 @@ class MoEGraphs:
         if plan is None or plan._peer is None or plan.group is None:
             raise ValueError("MoE CUDA graphs require the shared peer expert backend")
         peer = plan._peer
-        largest = min(peer.tokens, _MAX_TOKENS)
+        start = perf_counter()
+        n = self.capacity
         rng = peer.rounding_rng
         device = rng.device
-        self.live = torch.empty((), device=device, dtype=torch.long)
+        if self.live is None:
+            self.live = torch.empty((), device=device, dtype=torch.long)
         stream = torch.cuda.Stream(device=device)
         pool = torch.cuda.graph_pool_handle()
-        buckets = {}
         cursor = rng.state_dict()
         stream.wait_stream(torch.cuda.current_stream(device))
         try:
             with torch.cuda.stream(stream), torch.random.fork_rng(devices=[device]):
-                rows = (
-                    largest * peer.topk if any(call.lora for call in self.calls) else 0
-                )
-                buffers = ExpertGraphBuffers(
-                    self.live,
-                    torch.empty(
-                        largest, 2 * peer.rank, device=device, dtype=torch.bfloat16
-                    ),
-                    torch.empty(rows, peer.rank, device=device, dtype=torch.bfloat16),
-                    torch.empty(rows, peer.hidden, device=device, dtype=torch.bfloat16),
-                )
-                storage = None
-                for n in range(largest, 0, -_SPACING):
-                    self.live.fill_(n)
-                    batch = ExpertBatch(plan.group, n, (0,), capture=buffers)
-                    with use_expert_batch(batch):
-                        layers = self._capture(plan, n, buffers, storage, pool, stream)
-                    buckets[n] = layers
-                    if storage is None:
-                        storage = layers
-                self.live.fill_(self.tokens)
+                self.live.fill_(n)
+                batch = ExpertBatch(plan.group, n, (0,), live_tokens=self.live)
+                with use_expert_batch(batch):
+                    layers = self._capture(plan, n, pool, stream)
             stream.synchronize()
         finally:
             rng.load_state_dict(cursor)
-        self.buckets = buckets
+        self.buckets[n] = layers
+        self.capture_seconds += perf_counter() - start
 
     def _capture(
         self,
         plan: MoEPlan,
         n: int,
-        buffers: ExpertGraphBuffers,
-        storage: list[_Layer] | None,
         pool: torch.cuda._POOL_HANDLE,
         stream: torch.cuda.Stream,
-    ) -> list[_Layer]:
+    ) -> list[_Capture]:
         peer = plan._peer
         assert peer is not None and plan.group is not None
-        layers: list[_Layer] = []
-        for i, weights in enumerate(self.calls):
-            base = storage[i] if storage is not None else None
-            layer = _Layer(weights, n, buffers, base)
-            layer.prepare_routes(
-                peer.topk, peer.experts_per_rank * plan.group.size(), base
+        layers = []
+        factors = []
+        for weights in self.calls:
+            layer = _Capture(
+                weights,
+                n,
+                peer.rounding_rng.device,
+                peer.topk,
+                peer.experts_per_rank * plan.group.size(),
             )
             layers.append(layer)
+            # Fresh leaves isolate capture from eager autograd, not the optimizer's storage.
+            params = tuple(p.detach().requires_grad_() for p in weights.lora or ())
+            factors.append(params)
             # Compile the shape and grow any peer scratch before capture.
-            layer.grad(layer.apply(plan, weights))
+            y = self._forward(plan, weights, layer, params)
+            torch.autograd.grad(y, (layer.x, layer.scores, *params), layer.dy)
+        del y
 
-        for i, layer in enumerate(layers):
+        for weights, layer, params in zip(self.calls, layers, factors, strict=True):
             with torch.cuda.graph(layer.forward, pool=pool, stream=stream):
-                layer.y = layer.apply(plan, self.calls[i])
-                if storage is not None:
-                    storage[i].y[:n].copy_(layer.y.detach())
+                layer.y = self._forward(plan, weights, layer, params)
 
-        for i in reversed(range(len(layers))):
-            layer = layers[i]
+        for layer, params in zip(reversed(layers), reversed(factors), strict=True):
             with torch.cuda.graph(layer.backward, pool=pool, stream=stream):
-                layer.grads = layer.grad(layer.y)
-                if storage is not None:
-                    dx, ds, *dw = storage[i].grads
-                    shared = (dx[:n], ds[:n], *dw)
-                    for dst, src in zip(shared, layer.grads, strict=True):
-                        dst.copy_(src)
-                    layer.grads = shared
-            layer.factors = None
-            layer.y = layer.y.detach() if storage is None else storage[i].y[:n]
+                layer.grads = torch.autograd.grad(
+                    layer.y, (layer.x, layer.scores, *params), layer.dy
+                )
+            layer.y = layer.y.detach()
         return layers
 
     @contextmanager
     def activate(self, tokens: int) -> Generator[None]:
-        if tokens > _MAX_TOKENS:
-            yield
-            return
-        if self.pending:
+        if self.index is not None:
             raise RuntimeError("Complete MoE backward before the next graphed forward")
         self.done.wait()
-        self.tokens = tokens
-        self.index = 0
-        if self.buckets:
-            self.live.fill_(tokens)
-        self.pending = True
         try:
+            if tokens > self.limit:
+                yield
+                return
+            self.tokens = tokens
+            self.capacity = graph_capacity(tokens, self.limit)
+            self.index = 0
+            if self.live is not None:
+                self.live.fill_(tokens)
             yield
-            if not self.buckets:
-                self.capture()
-            elif self.index != len(self.calls):
+            if self.index != len(self.calls):
                 raise RuntimeError("MoE call count changed after capture")
+            if self.calls and self.capacity not in self.buckets:
+                self.capture()
         except BaseException:
             if not self.buckets:
                 self.calls.clear()
@@ -399,10 +334,11 @@ class MoEGraphs:
             raise
         finally:
             self.done.record()
-            self.pending = False
+            self.index = None
 
     def close(self) -> None:
         if self.buckets:
+            assert self.live is not None
             torch.cuda.synchronize(self.live.device)
         for layers in self.buckets.values():
             for layer in layers:
@@ -411,3 +347,4 @@ class MoEGraphs:
         self.buckets.clear()
         self.calls.clear()
         self.plan = None
+        self.live = None

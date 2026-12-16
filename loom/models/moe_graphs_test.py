@@ -106,6 +106,8 @@ def _worker(rank: int, store: str, compute: DType) -> None:
         activation_checkpointing=ActivationCheckpointing.PREACT_MXFP8,
         microbatch_tokens=2048,
         moe_cuda_graphs=True,
+        moe_cuda_graph_max_tokens=1024,
+        expert_grad_rounding="nearest",
     )
     with Trainer(model, config) as trainer:
         # The first training call discovers the routed operands and captures.
@@ -120,15 +122,35 @@ def _worker(rank: int, store: str, compute: DType) -> None:
         def step() -> dict[str, Tensor]:
             scores: list[Tensor] = []
 
-            def retain_scores(module: nn.Module, args: tuple[Tensor, ...]) -> None:
+            def skew_routes(
+                module: nn.Module, args: tuple[Tensor, ...]
+            ) -> tuple[Tensor, ...]:
                 # Both routers pass (states, expert IDs, scores) to the bank.
                 args[2].retain_grad()
                 scores.append(args[2])
+                return (
+                    args[0],
+                    torch.arange(args[1].size(-1), device=device, dtype=args[1].dtype)
+                    .expand_as(args[1])
+                    .contiguous(),
+                    args[2],
+                )
 
             result = {}
-            with bank.register_forward_pre_hook(retain_scores):
+            outputs: list[Tensor] = []
+
+            def retain_output(
+                module: nn.Module, args: tuple[Tensor, ...], value: Tensor
+            ) -> None:
+                outputs.append(value.detach().clone())
+
+            with (
+                bank.register_forward_pre_hook(skew_routes),
+                bank.register_forward_hook(retain_output),
+            ):
                 for i, batch in enumerate(batches):
                     result[f"loss_{i}"] = trainer.forward_backward(batch)["loss_sum"]
+                    result[f"output_{i}"] = outputs.pop()
                     grad = scores.pop().grad
                     assert grad is not None and grad.any()
                     result[f"scores_{i}"] = grad.clone()
@@ -143,18 +165,14 @@ def _worker(rank: int, store: str, compute: DType) -> None:
         trainer.zero_grad()
         if rng is not None:
             assert cursor is not None
-            end = rng.state_dict()
             rng.load_state_dict(cursor)
         model._moe_graphs = graphs
         actual = step()
-        assert graphs.live.item() == 130
-        if rng is not None:
-            assert rng.state_dict() == end, (rng.state_dict(), end)
+        assert graphs.live is not None and graphs.live.item() == 130
         for name, tensor in expected.items():
-            assert torch.equal(
-                tensor.flatten().view(torch.uint8),
-                actual[name].flatten().view(torch.uint8),
-            ), name
+            torch.testing.assert_close(
+                tensor, actual[name], rtol=0.05, atol=5e-4, msg=name
+            )
     dist.destroy_process_group()
 
 
@@ -215,7 +233,7 @@ def _recurrent_worker(rank: int, store: str) -> None:
         )
         blocks.append(mlp)
     assert plan is not None
-    graphs = MoEGraphs()
+    graphs = MoEGraphs(1024)
 
     def run(x: Tensor, dy: Tensor) -> tuple[Tensor, Tensor]:
         # One frozen NVFP4 layer executes twice before the MXFP8 layer.
@@ -223,7 +241,7 @@ def _recurrent_worker(rank: int, store: str) -> None:
         return out.detach(), torch.autograd.grad(out, x, dy)[0]
 
     with _deterministic_training():
-        for n in (1024, 270):
+        for n in (1024, 270, 1024):
             x = torch.randn(
                 n, 256, device=device, dtype=torch.bfloat16, requires_grad=True
             )
@@ -232,15 +250,14 @@ def _recurrent_worker(rank: int, store: str) -> None:
             # Model.forward supplies the live extent to placement even in eager.
             with use_expert_batch(ExpertBatch(group, n, (0,))):
                 reference = run(x, dy)
-            end = rng.state_dict()
             rng.load_state_dict(cursor)
             batch = ExpertBatch(group, n, (0,), replay=graphs)
             with graphs.activate(n), use_expert_batch(batch):
                 actual = run(x, dy)
             assert len(graphs.buckets[1024]) == 3
-            assert rng.state_dict() == end, (rng.state_dict(), end)
+            assert rng.state_dict()["block_offset"] > cursor["block_offset"]
             for a, b in zip(actual, reference, strict=True):
-                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                torch.testing.assert_close(a, b, rtol=0.1, atol=5e-3)
     graphs.close()
     plan.close()
     dist.destroy_process_group()

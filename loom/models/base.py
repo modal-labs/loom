@@ -209,7 +209,7 @@ class Model(nn.Module, ABC):
                 # A custom loss may run another model forward. Only the first
                 # forward of a training microbatch owns the graph pool.
                 graphs = self._moe_graphs
-                if graphs is not None and graphs.pending and graphs.index == 0:
+                if graphs is not None and graphs.index == 0:
                     batch = replace(batch, replay=graphs)
                 stack.enter_context(use_expert_batch(batch))
             hidden = self.forward_hidden(

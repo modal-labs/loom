@@ -82,6 +82,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         fuse_dense=adapter is not None and preset.supports_fused_dense,
         ep_backend=args.ep_backend,
         moe_cuda_graphs=args.moe_cuda_graphs,
+        moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_backend=head_backend,

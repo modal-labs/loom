@@ -101,20 +101,6 @@ class AdapterRouting:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpertGraphBuffers:
-    """One live token count and shared LoRA scratch for serial peer replay.
-
-    Only the leading live rows participate in the shared weight gradients.
-    The count is equal across peers and fixed through the matching backward.
-    """
-
-    live_tokens: Tensor
-    gate_up_grad: Tensor
-    down_input: Tensor
-    down_grad: Tensor
-
-
-@dataclass(frozen=True, slots=True)
 class ExpertBatch:
     """EP input geometry, determined before any model-dependent routing."""
 
@@ -122,7 +108,7 @@ class ExpertBatch:
     max_tokens: int
     adapters: tuple[int, ...]
     slot_map: Tensor | None = None
-    capture: ExpertGraphBuffers | None = None
+    live_tokens: Tensor | None = None
     replay: MoEGraphs | None = None
 
     @classmethod

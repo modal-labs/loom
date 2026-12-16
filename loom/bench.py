@@ -675,6 +675,7 @@ def _benchmark(
         fuse_dense=args.fuse_dense,
         ep_backend=args.ep_backend,
         moe_cuda_graphs=args.moe_cuda_graphs,
+        moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_backend=args.head_backend,
@@ -850,6 +851,9 @@ def _benchmark(
         "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)
         if device.type == "cuda"
         else None,
+        "moe_cuda_graph_capture_seconds": getattr(
+            getattr(model, "_moe_graphs", None), "capture_seconds", 0.0
+        ),
         "steps": results,
         "real_input_tokens_per_step": real_tokens,
         "physical_input_tokens_per_step": physical_tokens,
@@ -986,6 +990,7 @@ def _benchmark(
         **precision,
         "ep_backend": ep_backend,
         "moe_cuda_graphs": args.moe_cuda_graphs,
+        "moe_cuda_graph_max_tokens": args.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,
         "fuse_dense": args.fuse_dense,
         "optimizer": "AdamW",

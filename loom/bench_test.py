@@ -168,8 +168,15 @@ def test_moe_cuda_graphs_cli_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     monkeypatch.setattr(sys, "argv", base)
     assert parse_args().moe_cuda_graphs is False
-    monkeypatch.setattr(sys, "argv", [*base, "--moe-cuda-graphs"])
-    assert parse_args().moe_cuda_graphs is True
+    assert parse_args().moe_cuda_graph_max_tokens == 8192
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*base, "--moe-cuda-graphs", "--moe-cuda-graph-max-tokens", "16384"],
+    )
+    args = parse_args()
+    assert args.moe_cuda_graphs is True
+    assert args.moe_cuda_graph_max_tokens == 16384
     monkeypatch.setattr(
         sys, "argv", ["loom.bench", "--model", "qwen3-4b", "--moe-cuda-graphs"]
     )

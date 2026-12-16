@@ -349,7 +349,7 @@ def run_moe(
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
     placement = None
-    graph = None
+    live_tokens = None
     if plan.group is not None:
         from ..kernels.moe.placement import place_routes
         from ..kernels.moe.replicas import replicate_experts
@@ -375,8 +375,8 @@ def run_moe(
                 )
                 if replay is not None:
                     return replay
-            graph = batch.capture
-            if graph is not None and plan._peer is None:
+            live_tokens = batch.live_tokens
+            if live_tokens is not None and plan._peer is None:
                 raise ValueError("a live token prefix requires peer expert routing")
         elif plan._peer is not None:
             max_routes = plan._peer.route.max_slots
@@ -398,7 +398,7 @@ def run_moe(
             max_routes,
             adapters=adapters,
             alignment=128 if plan._peer and plan._peer.align_experts else 1,
-            live_tokens=graph.live_tokens if graph is not None else None,
+            live_tokens=live_tokens,
         )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,
@@ -416,7 +416,7 @@ def run_moe(
         from ..kernels.moe.native_peer import PeerBank, native_peer_moe
 
         assert placement is not None
-        view = plan._peer.for_tokens(states.size(0), graph=graph)
+        view = plan._peer.for_tokens(states.size(0))
         view.save_preactivation = (
             plan.save_preactivation if torch.is_grad_enabled() else None
         )

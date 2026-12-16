@@ -216,11 +216,11 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 Set `moe_cuda_graphs=True` in `TrainingConfig` or pass `--moe-cuda-graphs` to the standalone benchmark or SFT example. This option targets routed models using Loom’s shared [MoE layer](loom/layers/moe.py) on Blackwell. Use one fixed LoRA, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1. The expert weights can be frozen or adapted with LoRA.
 
-The first eligible training microbatch runs eagerly. Loom records the order of expert calls, then captures their forward and backward passes in a shared pool. The expert calls must stay in the same order across microbatches. Capture covers multiples of 1,024 tokens per GPU up to the configured microbatch limit rounded up, capped at 16,384. A full checkpoint restore clears the pool. Scoring and larger microbatches run eagerly.
+The first microbatch for each bucket runs eagerly, then Loom captures the expert calls' forward and backward passes. The calls must stay in the same order across microbatches. The default buckets are 4,096 and 8,192 tokens per GPU; change the upper limit with `--moe-cuda-graph-max-tokens`. A full checkpoint restore clears the captures. Scoring and batches above the limit run eagerly.
 
-Routers, shared experts and attention stay eager. Each replay uses fresh hidden states, expert IDs and scores, so document counts, lengths and routing decisions can vary. Only the routed experts round up to the next bucket. Extra rows cost compute but leave live routes and stochastic rounding counters unchanged. Two LoRA weight-gradient reductions run at the original length to preserve BF16 reduction order.
+Routers, shared experts and attention stay eager. Each replay uses fresh hidden states, expert IDs and scores, so document counts, lengths and routing decisions can vary. Only the routed experts round up to the next bucket. Extra rows do not contribute to the routing histogram or loss, but can affect stochastic rounding counters and the BF16 accumulation order.
 
-The standalone [benchmark](loom/bench.py) used GPT-OSS-20B on two Modal B300s with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic documents of 8,192 tokens per step. Replay helps most when the CPU cannot keep up with kernel launches. The gain varies across hosts.
+The original 16-bucket implementation was [benchmarked](loom/bench.py) with GPT-OSS-20B on two Modal B300s with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic documents of 8,192 tokens per step. Replay helps most when the CPU cannot keep up with kernel launches. The gain varies across hosts.
 
 | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | ---: | :--- | ---: | ---: | ---: | ---: |

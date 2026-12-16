@@ -94,6 +94,12 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="capture expert forward and backward with CUDA graphs for LoRA training with peer EP",
     )
+    parser.add_argument(
+        "--moe-cuda-graph-max-tokens",
+        type=int,
+        default=8192,
+        help="maximum tokens per GPU eligible for MoE CUDA graph replay",
+    )
 
 
 def add_checkpoint_arguments(

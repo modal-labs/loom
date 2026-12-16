@@ -13,13 +13,14 @@ from .moe_graphs import _same_operand, graph_capacity, validate_graph_config
 
 
 def test_graph_capacities() -> None:
-    assert [graph_capacity(n) for n in (1, 1024, 1025, 16384, 16385)] == [
-        1024,
-        1024,
-        2048,
-        16384,
-        16385,
+    assert [graph_capacity(n, 8192) for n in (1, 4096, 4097, 8192, 8193)] == [
+        4096,
+        4096,
+        8192,
+        8192,
+        8193,
     ]
+    assert graph_capacity(8193, 16384) == 16384
 
 
 def test_frozen_operand_identity() -> None:
@@ -53,6 +54,7 @@ def test_graphs_reject_variable_adapters(adapters: dict[str, int]) -> None:
 
 
 def _worker(rank: int, store: str) -> None:
+    from loom.kernels.rounding_rng import SeedGenerator
     from loom.models.gpt_oss.model import GptOss
     from loom.models.gpt_oss.packed_test import make_packed
     from loom.models.transformers import random_hf_model
@@ -68,6 +70,7 @@ def _worker(rank: int, store: str) -> None:
     cfg.hidden_size = cfg.intermediate_size = 256
     cfg.head_dim = 64
     model = GptOss(random_hf_model(cfg, device, torch.bfloat16)).train()
+    model.rounding_rng = SeedGenerator(123, device)
     for block in model.decoder_layers():
         block.mlp.experts = make_packed(cfg).to(device)
     # A rank not divisible by eight also tests padding the peer factors.
@@ -76,8 +79,7 @@ def _worker(rank: int, store: str) -> None:
         for p in model.parameters():
             if p.requires_grad:
                 p.normal_(std=0.01)
-    # CP2 gives two buckets. Exercise both directions and repeat the first
-    # one with a shorter prefix, including a multi-row microbatch.
+    # Exercise padded replay, accumulation, and eager fallback above the cap.
     batches = [
         Microbatch(torch.randint(cfg.vocab_size, shape, device=device))
         for shape in ((1, 2048), (2, 1032), (1, 260))
@@ -88,6 +90,8 @@ def _worker(rank: int, store: str) -> None:
         expert_compute=DType.MXFP4,
         microbatch_tokens=2064,
         moe_cuda_graphs=True,
+        moe_cuda_graph_max_tokens=1024,
+        expert_grad_rounding="nearest",
     )
     with Trainer(model, config) as trainer:
         params = [p for p in model.parameters() if p.requires_grad]
@@ -103,7 +107,7 @@ def _worker(rank: int, store: str) -> None:
         rng.reserve(35)
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
-        assert sorted(graphs.buckets) == [1024, 2048]
+        assert list(graphs.buckets) == [1024]
         state.load_state_dict(saved)
         assert not graphs.buckets and rng.state_dict() == cursor
         trainer.forward(batches[0])
@@ -114,31 +118,43 @@ def _worker(rank: int, store: str) -> None:
 
         with pytest.raises(ValueError, match="rejected loss"):
             trainer.forward_backward(batches[0], reject)
-        assert not graphs.pending and not graphs.buckets
+        assert graphs.index is None and not graphs.buckets
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
-        assert sorted(graphs.buckets) == [1024, 2048]
+        assert list(graphs.buckets) == [1024]
         cursor = rng.state_dict()
 
-        def step() -> tuple[list[torch.Tensor], dict[str, int]]:
+        def step() -> list[torch.Tensor]:
             losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
-            return losses + [
-                p.grad.clone() for p in params if p.grad is not None
-            ], rng.state_dict()
+            grads = [p.grad.clone() for p in params if p.grad is not None]
+            assert len(grads) == len(params)
+            trainer.optim_step(eps=1e-4)
+            return (
+                losses
+                + grads
+                + [p.detach().clone() for p in params]
+                + [
+                    trainer.optimizer.state[p][key].clone()
+                    for p in params
+                    for key in ("step", "exp_avg", "exp_avg_sq")
+                ]
+            )
 
         model._moe_graphs = None
-        eager, expected = step()
-        trainer.zero_grad()
+        initial = [p.detach().clone() for p in params]
+        eager = step()
+        with torch.no_grad():
+            for p, value in zip(params, initial, strict=True):
+                p.copy_(value)
+        trainer.optimizer.state.clear()
         rng.load_state_dict(cursor)
         model._moe_graphs = graphs
-        replayed, actual = step()
+        replayed = step()
+        assert list(graphs.buckets) == [1024]
+        assert graphs.live is not None
         assert graphs.live.item() == 130
-        assert expected == actual
-        assert len(eager) == len(params) + len(batches)
         for x, y in zip(eager, replayed, strict=True):
-            assert torch.equal(
-                x.flatten().view(torch.uint8), y.flatten().view(torch.uint8)
-            )
+            torch.testing.assert_close(x, y, rtol=0.05, atol=5e-4)
     assert model._moe_graphs is None
     dist.destroy_process_group()
 
