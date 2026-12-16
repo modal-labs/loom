@@ -224,40 +224,22 @@ def test_pretrained_cli_resolves_resident_expert_format(
 
 
 @use_small_gpt_oss()
-def test_head_backend_defaults_and_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_head_chunk_size_for_full_and_adapter_training(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from loom import bench
 
-    monkeypatch.setattr(
-        sys, "argv", ["loom.bench", "--model", "gpt-oss-20b", "--head-chunk-size", "4"]
-    )
-    assert bench.parse_args().head_backend == "eager"
-    base = ["loom.bench", "--head-backend", "fused"]
+    base = ["loom.bench", "--model", "gpt-oss-20b", "--head-chunk-size"]
     for flags in (
-        ["--model", "custom:factory", "--lora-rank", "2", "--head-chunk-size", "4"],
-        ["--model", "gpt-oss-20b"],
-        ["--model", "gpt-oss-20b", "--head-chunk-size", "4", "--lora-rank", "0"],
-        ["--model", "gpt-oss-20b", "--head-chunk-size", "4"],
+        [],
+        ["--lora-rank", "0"],
+        ["--lora-adapters", json.dumps([{"rank": 32, "train_unembed": False}])],
     ):
-        monkeypatch.setattr(sys, "argv", [*base, *flags])
-        with pytest.raises(SystemExit):
-            bench.parse_args()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            *base,
-            "--model",
-            "gpt-oss-20b",
-            "--head-chunk-size",
-            "4",
-            "--lora-adapters",
-            json.dumps([{"rank": 32, "train_unembed": False}]),
-            "--dtype",
-            "fp32",
-        ],
-    )
-    with pytest.raises(ValueError, match="--head-backend fused requires BF16"):
-        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+        monkeypatch.setattr(sys, "argv", [*base, "4", *flags])
+        assert bench.parse_args().head_chunk_size == 4
+    monkeypatch.setattr(sys, "argv", [*base, "-1"])
+    with pytest.raises(SystemExit):
+        bench.parse_args()
 
 
 @use_small_gpt_oss()

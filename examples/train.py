@@ -50,7 +50,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
     torch.manual_seed(args.seed)
     preset = PRESETS[args.model]
     adapter = None
-    head_backend = "quack"
     if args.lora_rank:
         adapter = LoRAConfig(
             rank=args.lora_rank,
@@ -58,7 +57,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
             train_mlp=args.train_mlp,
             train_unembed=args.train_unembed,
         )
-        head_backend = "combined" if adapter.train_unembed else "fused"
     model = build_model(
         args.model,
         device=device,
@@ -83,7 +81,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
-        head_backend=head_backend,
         head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
     )
     with Trainer(model, config, lr=args.lr, broadcast_buffers=False) as trainer:
@@ -164,7 +161,6 @@ def _run_steps(
                         microbatch_tokens=args.pack_tokens,
                         microbatches_per_rank=len(microbatches),
                         head_chunk_size=head_chunk_size,
-                        head_backend=config.head_backend,
                         activation_checkpointing=args.activation_checkpointing,
                         **precision_metrics,
                         **metrics,

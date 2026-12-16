@@ -115,7 +115,7 @@ def _logprobs_extract_backward(
     ).to(tl.float32)
     p = tl.exp(z - peak) * inv
     if K == 1:
-        g = 1.0 if upstream is None else tl.load(upstream + row)
+        g = tl.load(upstream + row)
         target = tl.load(targets + row)
         complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
         dx = tl.where(target == -100, 0.0, tl.where(col == target, complement, -p) * g)
@@ -222,7 +222,7 @@ def _adjoint(
     logits: Tensor,
     labels: Tensor,
     stats: Tensor,
-    upstream: Tensor | None,
+    upstream: Tensor,
     grad: Tensor,
     *,
     softcap: float | None = None,

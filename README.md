@@ -113,9 +113,9 @@ Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for te
 
 `forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all). The output is next-token log probabilities with a positive `head_chunk_size`, otherwise full logits.
 
-For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.
+The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
 
-The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Use `combined` for BF16 LoRA with FP32 logits or `fused` for a frozen head with one target per row.
+For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.
 
 ### Checkpoints
 
@@ -200,7 +200,7 @@ uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
     --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 131072 \
-    --fuse-dense --head-backend combined --head-chunk-size 4096 \
+    --fuse-dense --head-chunk-size 4096 \
     --warmup 1 --steps 2 --output result.json
 ```
 

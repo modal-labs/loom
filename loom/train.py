@@ -92,7 +92,6 @@ class TrainingConfig:
         ActivationCheckpointing.PREACT_MXFP8
     )
     fuse_dense: bool = False
-    head_backend: str = "eager"
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
@@ -118,8 +117,6 @@ class TrainingConfig:
             )
         if self.head_chunk_size is not None and self.head_chunk_size < 0:
             raise ValueError("head_chunk_size must be nonnegative")
-        if self.head_backend not in {"eager", "fused", "combined", "quack"}:
-            raise ValueError(f"unknown output head backend {self.head_backend!r}")
 
 
 def prepare_model(
@@ -140,25 +137,6 @@ def prepare_model(
         # Expert kernel selection needs the resolved transport, including when
         # the host runtime supplies the EP group and defers workspace sizing.
         config = replace(config, ep_backend=backend)
-    if config.head_backend != "eager":
-        head = getattr(model, "lm_head", None)
-        if head is None or not config.head_chunk_size:
-            raise ValueError(
-                "accelerated output heads require lm_head and positive head_chunk_size"
-            )
-        if config.head_backend == "fused" and (
-            not isinstance(head, nn.Linear) or head.weight.requires_grad
-        ):
-            raise ValueError(
-                "--head-backend fused requires a frozen linear output head"
-            )
-        if config.head_backend == "combined":
-            from .layers import LoRALinear
-
-            if not isinstance(head, LoRALinear):
-                raise ValueError("combined head requires a LoRA output projection")
-        head.loom_head_backend = config.head_backend
-
     mxfp8 = config.training_precision == DType.MXFP8
     if mxfp8 or getattr(model, "mxfp8_training", False):
         from .models.mxfp8 import configure_mxfp8_training
