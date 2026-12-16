@@ -81,3 +81,38 @@ def test_dense_swiglu_lora_replay(sizes: tuple[int, ...]) -> None:
             else:
                 assert got is not None
                 assert (got - ref).float().norm() < tolerance * ref.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_dense_swiglu_replays_trainable_down_input() -> None:
+    torch.manual_seed(31)
+    width, inner, rows = 128, 288, 137
+    gate, up, down = (
+        nn.Linear(k, n, bias=False, device="cuda", dtype=torch.bfloat16)
+        for k, n in ((width, inner), (width, inner), (inner, width))
+    )
+    x = torch.randn(
+        1, rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    dy = torch.randn_like(x)
+    params = (x, gate.weight, up.weight, down.weight)
+    expected = down(F.silu(gate(x)) * up(x))
+    grads = torch.autograd.grad(expected, params, dy)
+    saved = []
+
+    def record(value: Tensor) -> Tensor:
+        saved.append((value.shape[-2:], value.dtype))
+        return value
+
+    for dtype in (DType.BF16, DType.MXFP8):
+        saved.clear()
+        with torch.autograd.graph.saved_tensors_hooks(record, lambda x: x):
+            out = gated_mlp(x, gate, up, down, save_preactivation=dtype)
+        # Only gate and up may keep a wide BF16 save.
+        assert saved.count(((rows, inner), torch.bfloat16)) == (
+            2 if dtype == DType.BF16 else 0
+        )
+        assert (out - expected).float().norm() < 0.01 * expected.float().norm()
+        tolerance = 0.015 if dtype == DType.BF16 else 0.065
+        for got, ref in zip(torch.autograd.grad(out, params, dy), grads, strict=True):
+            assert (got - ref).float().norm() < tolerance * ref.float().norm()

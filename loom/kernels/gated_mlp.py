@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from torch.nn import functional as F
 
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
@@ -71,14 +72,14 @@ def _dense_swiglu_backward(
         tl.store(Replay + idx, gate * up, valid)
 
 
-class _SwiGLUContext(FunctionCtx):
+class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None, *tuple[Tensor, ...]]):
     widths: tuple[int, ...]
     compressed: bool
     activation: str
 
 
 class SwiGLU(Function):
-    """Include the down adapter's A projection so only its narrow output survives."""
+    """Fuse the down projection or its adapter's A so backward replays their input."""
 
     @staticmethod
     def forward(
@@ -88,6 +89,7 @@ class SwiGLU(Function):
         save: DType,
         activation: str,
         widths: tuple[int, ...],
+        down: Tensor | None,
         *down_a: Tensor,
     ) -> tuple[Tensor, ...]:
         ctx.widths = widths
@@ -100,9 +102,9 @@ class SwiGLU(Function):
                 raise ValueError("MXFP8 saves require a multiple of 16 gate/up pairs")
             values = gate.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn)
             scales = gate.new_empty((rows, width // 16), dtype=torch.uint8)
-            ctx.save_for_backward(values, scales, *down_a)
+            ctx.save_for_backward(values, scales, down, *down_a)
         else:
-            ctx.save_for_backward(gate, up, *down_a)
+            ctx.save_for_backward(gate, up, down, *down_a)
         act = torch.empty_like(gate)
         with torch.cuda.device(gate.device):
             _dense_swiglu[(triton.cdiv(act.numel(), 512),)](
@@ -116,6 +118,8 @@ class SwiGLU(Function):
                 512,
                 num_warps=1 if ctx.compressed else 4,
             )
+        if down is not None:
+            return (F.linear(act, down),)
         if not down_a:
             return (act,)
         lows = (x @ a.T for x, a in zip(act.split(widths), down_a, strict=True))
@@ -125,8 +129,8 @@ class SwiGLU(Function):
     def backward(
         ctx: _SwiGLUContext, grad: Tensor, *dlows: Tensor
     ) -> tuple[Tensor | None, ...]:
-        first, second, *down_a = ctx.saved_tensors
-        grad = grad.contiguous()
+        first, second, down, *down_a = ctx.saved_tensors
+        dy, grad = grad, (grad if down is None else grad @ down).contiguous()
         dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
         delta = None
         if down_a:
@@ -148,9 +152,9 @@ class SwiGLU(Function):
                 ctx.activation,
                 512,
             )
-        da = (
-            [dl.T @ x for dl, x in zip(dlows, replay.split(ctx.widths), strict=True)]
-            if replay is not None
-            else [None] * len(down_a)
-        )
-        return dgate, dup, None, None, None, *da
+        if replay is None:
+            return dgate, dup, None, None, None, None, *[None] * len(down_a)
+        if down is not None:
+            return dgate, dup, None, None, None, dy.T @ replay
+        da = [dl.T @ x for dl, x in zip(dlows, replay.split(ctx.widths), strict=True)]
+        return dgate, dup, None, None, None, None, *da
