@@ -204,30 +204,24 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 ### MoE CUDA graphs
 
-Loom replays the routed experts in the [shared MoE layer](loom/layers/moe.py) by default up to **16,384 tokens per GPU**. Set `--moe-cuda-graph-max-tokens` in the benchmark or SFT example, or `TrainingConfig(moe_cuda_graph_max_tokens=...)` in Python. Set it to `0` to disable capture, for example on short runs.
+Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
 
-Replay requires the native Trainer on Blackwell, one fixed LoRA, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1. The experts can be frozen or adapted. Dense models, multi-LoRA, custom training forwards, scoring and microbatches above the limit run eagerly.
-
-The first eligible training microbatch runs eagerly to discover the expert calls. Loom then captures forward and backward in one memory pool at 1,024-token intervals, ending exactly at the smaller of the configured limit and the per-GPU peer workspace. Expert calls must stay in the same order. Restoring a training checkpoint or replacing the peer workspace clears the graphs.
-
-Document counts, lengths and routing decisions can vary. Attention, routers and shared experts stay eager. Only routed experts pad to the next graph size. Padding costs compute but stays out of route placement and stochastic rounding counters. Two LoRA weight gradients use the original token count to preserve BF16 reduction order.
-
-We measured pretrained GPT-OSS-20B on Modal with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic 8,192-token documents per optimizer step. The benefit depends on how much time the GPU spends waiting for CPU launches.
+We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 
 | GPUs | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 27.2 | 21.52% | 28,051 | 13,816 |
-| 2× B300 | 8,192 | Graph | 31.0 | 28.44% | 37,066 | 26,644 |
-| 2× B300 | 16,384 | Graph | 38.7 | 33.12% | 43,161 | 40,466 |
-| 2× B300 | 32,768 | Eager fallback | 76.8 | 36.78% | 47,937 | 47,601 |
-| 2× B300 | 65,536 | Eager fallback | 129.4 | 38.52% | 50,204 | 50,272 |
-| 2× GB200 | 4,096 | Graph | 27.2 | 17.50% | 25,341 | 11,050 |
-| 2× GB200 | 8,192 | Graph | 31.0 | 25.24% | 36,556 | 21,931 |
-| 2× GB200 | 16,384 | Graph | 38.7 | 29.84% | 43,209 | 36,305 |
-| 2× GB200 | 32,768 | Eager fallback | 76.8 | 33.06% | 47,878 | 48,036 |
-| 2× GB200 | 65,536 | Eager fallback | 129.4 | 35.54% | 51,465 | 51,558 |
+| 2× B300 | 4,096 | Graph | 26.8 | 21.65% | 28,224 | 22,179 |
+| 2× B300 | 8,192 | Graph | 30.7 | 28.25% | 36,822 | 35,343 |
+| 2× B300 | 16,384 | Graph | 38.3 | 32.98% | 42,990 | 40,962 |
+| 2× B300 | 32,768 | Eager fallback | 76.4 | 36.38% | 47,411 | 45,833 |
+| 2× B300 | 65,536 | Eager fallback | 129.0 | 38.38% | 50,023 | 49,948 |
+| 2× GB200 | 4,096 | Graph | 26.8 | 13.44% | 19,458 | 8,468 |
+| 2× GB200 | 8,192 | Graph | 30.7 | 25.13% | 36,386 | 18,535 |
+| 2× GB200 | 16,384 | Graph | 38.3 | 29.85% | 43,225 | 34,499 |
+| 2× GB200 | 32,768 | Eager fallback | 76.4 | 32.38% | 46,899 | 47,087 |
+| 2× GB200 | 65,536 | Eager fallback | 129.0 | 35.54% | 51,466 | 51,633 |
 
-Each comparison used the same GPUs, weights, optimizer state and rounding cursor. We interleaved execution modes and averaged four warmed optimizer steps per mode through 16,384 tokens and two per mode above it. All 16 graph sizes stayed resident, including during eager comparisons. Capturing them added 11.6 seconds on B300 and 11.9 seconds on GB200 after warmup. After capture, PyTorch reserved 34.4 GiB on rank 0 on both systems, including the model. Peak allocated memory excludes unused reserved blocks.
+Each pair used the same host and training state with graphs resident. Capturing all 16 sizes took 9.2 s on B300 and 12.4 s on GB200 after warmup.
 
 ## Configuration
 
