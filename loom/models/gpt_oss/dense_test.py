@@ -119,8 +119,12 @@ def compare_dense() -> dict[str, float]:
             if ".lora_B.weight" in name:
                 p.normal_(std=0.01)
     fused = deepcopy(eager)
+    eager.backbone.norm.weight.requires_grad_(True)
     configure_gpt_oss_training(eager, activation_checkpointing=None)
-    configure_gpt_oss_training(fused, activation_checkpointing=None, fuse_dense=True)
+    eager.backbone.norm.weight.requires_grad_(False)
+    assert not hasattr(eager.backbone.norm, "_loom_original_forward")
+    configure_gpt_oss_training(fused, activation_checkpointing=None)
+    assert hasattr(fused.backbone.norm, "_loom_original_forward")
     assert eager.state_dict().keys() == fused.state_dict().keys()
     ids = torch.randint(512, (1, 513), device="cuda")
 
@@ -160,7 +164,8 @@ def compare_dense() -> dict[str, float]:
         ((a - b).norm() / b.norm()).item()
         for a, b in zip(grads, ref_grads, strict=True)
     ]
-    configure_gpt_oss_training(fused, activation_checkpointing=None, fuse_dense=False)
+    fused.backbone.norm.weight.requires_grad_(True)
+    configure_gpt_oss_training(fused, activation_checkpointing=None)
     assert all(not hasattr(m, "_loom_original_forward") for m in fused.modules())
     with torch.no_grad():
         restored = fused(ids, head_chunk_size=128)

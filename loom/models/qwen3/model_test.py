@@ -226,12 +226,9 @@ def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
     params = (x, *(p for p in model.parameters() if p.requires_grad))
 
     def evaluate(fused: bool) -> tuple[torch.Tensor, ...]:
-        model.configure_training(
-            TrainingConfig(
-                fuse_dense=fused,
-                activation_checkpointing=None,
-            )
-        )
+        model.backbone.norm.weight.requires_grad_(not fused)
+        model.configure_training(TrainingConfig(activation_checkpointing=None))
+        assert hasattr(layer.self_attn, "_loom_original_forward") == fused
         output, _ = layer.self_attn(
             layer.input_layernorm(x), position_embeddings=tables, attention_mask=None
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +20,18 @@ if TYPE_CHECKING:
     from loom.layers.linear import LoRALinear
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
+
+
+def can_fuse_dense(backbone: PreTrainedModel, weights: Iterable[Tensor]) -> bool:
+    """Respect alternative attention implementations and trainable base weights."""
+    return (
+        backbone.config._attn_implementation == "loom_fa4"
+        and not backbone.config.attention_dropout
+        and all(
+            w.is_cuda and w.dtype == torch.bfloat16 and not w.requires_grad
+            for w in weights
+        )
+    )
 
 
 def transformers_attention(

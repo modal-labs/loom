@@ -173,11 +173,6 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="target rows per head chunk (default 4096 for CP or Inkling 2, otherwise full logits)",
     )
-    parser.add_argument(
-        "--fuse-dense",
-        action="store_true",
-        help="enable fused dense operations on supported LoRA presets",
-    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--routing",
@@ -356,10 +351,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("MXFP8 training requires auto or cute experts")
     if args.num_adapters < 1 or (args.num_adapters > 1 and not args.lora_rank):
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
-    if args.fuse_dense and (
-        preset is None or not preset.supports_fused_dense or args.lora_rank < 1
-    ):
-        parser.error("--fuse-dense requires a supported LoRA preset")
     chunked_head = fixed_experts or hybrid
     if args.head_chunk_size is None:
         args.head_chunk_size = (
@@ -596,8 +587,6 @@ def _benchmark(
     if args.model in PRESETS and device.type == "cuda" and dtype == torch.float32:
         raise ValueError("Loom attention requires BF16 or FP16 activations")
     if dtype != torch.bfloat16:
-        if args.fuse_dense:
-            raise ValueError("--fuse-dense requires BF16")
         if args.experts in {"auto", "grouped", "cute"}:
             raise ValueError(f"--experts {args.experts} requires BF16")
         if args.expert_weights == "mxfp4":
@@ -629,7 +618,6 @@ def _benchmark(
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
-        fuse_dense=args.fuse_dense,
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -940,7 +928,6 @@ def _benchmark(
         **precision,
         "ep_backend": ep_backend,
         "activation_checkpointing": args.activation_checkpointing,
-        "fuse_dense": args.fuse_dense,
         "optimizer": "AdamW",
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,

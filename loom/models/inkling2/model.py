@@ -85,7 +85,6 @@ class Inkling2(Model):
             raise ValueError("Inkling 2 requires unsharded local expert banks")
         if (
             config.experts not in ("auto", "eager")
-            or config.fuse_dense
             or config.expert_compute != DType.BF16
         ):
             raise ValueError("Inkling 2 selects expert kernels by checkpoint layer")

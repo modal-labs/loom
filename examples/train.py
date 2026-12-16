@@ -77,7 +77,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
-        fuse_dense=adapter is not None and preset.supports_fused_dense,
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,

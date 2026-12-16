@@ -303,9 +303,6 @@ def build_model(
             if packed and family == "blackwell"
             else DType.BF16,
             activation_checkpointing=checkpointing,
-            fuse_dense=bool(args.lora_rank)
-            and not isinstance(model, Inkling2)
-            and (not reference or isinstance(model, GptOss)),
         ),
         expert_parallel=expert_parallel,
     )
