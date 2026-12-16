@@ -10,6 +10,8 @@ from torch.distributed.tensor import DTensor
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.layers.lora_config import LoRAConfig
+from loom.numerics import DType
+from loom.optimizer import adam_state
 from loom.parallelism import Parallelism
 from loom.train import Trainer, sft_step, training_optimizer
 from loom.training_state import TrainingState
@@ -302,12 +304,18 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
 def _check_master_resharding(root: Path) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
-    def state(fsdp: int) -> TrainingState:
+    def state(fsdp: int, moments: DType = DType.FP32) -> TrainingState:
         model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16)
         torch.nn.init.ones_(model.weight)
         layout = Parallelism(num_gpus=2, fsdp=fsdp)
         return TrainingState(
-            *training_optimizer(model, torch.device("cpu"), 1e-3, parallelism=layout)
+            *training_optimizer(
+                model,
+                torch.device("cpu"),
+                1e-3,
+                parallelism=layout,
+                moments=moments,
+            )
         )
 
     def update(job: TrainingState) -> None:
@@ -337,6 +345,23 @@ def _check_master_resharding(root: Path) -> None:
         update(resumed)
         torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
         assert torch.all(full(resumed)["weight"] < 1)
+        source = resumed
+
+    # BF16 moments keep their dtype and values. Their update itself needs CUDA.
+    source = state(1, DType.BF16)
+    p = next(source.model.parameters())
+    entry = adam_state(p, source.optimizer.param_groups[0], master=True)
+    entry["step"] += 1
+    for name in ("exp_avg", "exp_avg_sq"):
+        entry[name].copy_(torch.arange(15).view(5, 3) / 64)
+    source.optimizer.state[p] = entry
+    for degree in (2, 1):
+        path = root / f"moments-fsdp-{degree}"
+        dcp.save({"train": source}, checkpoint_id=path)
+        resumed = state(degree, DType.BF16)
+        dcp.load({"train": resumed}, checkpoint_id=path)
+        assert full(resumed)["exp_avg_sq"].dtype == torch.bfloat16
+        torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
         source = resumed
 
 

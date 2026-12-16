@@ -93,9 +93,11 @@ class TrainingConfig:
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
+    optimizer_moments: DType = DType.FP32
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
+        object.__setattr__(self, "optimizer_moments", DType(self.optimizer_moments))
         if self.training_precision not in (DType.BF16, DType.MXFP8):
             raise ValueError("training_precision must be bf16 or mxfp8")
         if self.training_precision == DType.MXFP8 and (
@@ -253,6 +255,7 @@ class Trainer[Batch = dict]:
                 self._lr,
                 parallelism=layout,
                 broadcast_buffers=self._broadcast_buffers,
+                moments=config.optimizer_moments,
             )
             self._bind(optimizer)
         except BaseException:
@@ -783,8 +786,9 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
+    moments: DType = DType.FP32,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
-    """Shard or register replicas, keeping AdamW masters and moments in FP32."""
+    """Shard or register replicas, keeping AdamW masters in FP32."""
     from .fsdp import local_parameters
     from .optimizer.adam import MasterAdamW
 
@@ -823,13 +827,16 @@ def training_optimizer(
         )
         if group
     ]
-    optimizer_cls = (
-        MasterAdamW
-        if any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
-        else torch.optim.AdamW
-    )
-    optimizer = optimizer_cls(groups, lr=lr, fused=device.type == "cuda", foreach=False)
-    return model, optimizer
+    fused = device.type == "cuda"
+    if any(p.dtype in (torch.float16, torch.bfloat16) for p in params):
+        return model, MasterAdamW(
+            groups, lr=lr, fused=fused, foreach=False, moments=moments
+        )
+    if moments != DType.FP32:
+        raise ValueError(
+            "BF16 optimizer moments require BF16 or FP16 trainable weights"
+        )
+    return model, torch.optim.AdamW(groups, lr=lr, fused=fused, foreach=False)
 
 
 def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:

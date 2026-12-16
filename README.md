@@ -227,7 +227,7 @@ With `--fsdp` greater than one, configure each direction independently.
 - `--fsdp-all-gather native` (default) preserves stored formats. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen weights. Rounding can change routing. Packed experts stay intact.
 - `--fsdp-reduce-scatter fp32` is the default and recommended for LoRA. `mxfp8_a2a` uses stochastic rounding, MXFP8 all-to-all and FP32 accumulation. Replica all-reduces stay in FP32.
 
-LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32.
+LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32. For full fine-tuning, `--optimizer-moments bf16` or `TrainingConfig(optimizer_moments=DType.BF16)` stores both moments in BF16 with stochastic rounding, which saves 4 bytes per trained weight.
 
 Benchmarks report the resolved [per-parameter policies](loom/parameter_policy.py) under `numerics`.
 

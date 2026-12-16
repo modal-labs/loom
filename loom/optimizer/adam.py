@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import overload
+from typing import Any, overload
 
 import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim.adamw import adamw
+from torch.optim.optimizer import ParamsT
+
+from ..numerics import DType
 
 
 def adam_state(
@@ -31,6 +34,7 @@ def adam_state(
             (), 0 if staging is None else -1, dtype=step_dtype, device=step_device
         )
     }
+    moments = None
     if master and param.dtype in (torch.float16, torch.bfloat16):
         param = (
             param.detach().float()
@@ -38,8 +42,9 @@ def adam_state(
             else torch.zeros_like(param, device=device, dtype=torch.float32)
         )
         state["master"] = param
-    state["exp_avg"] = torch.zeros_like(param, device=device)
-    state["exp_avg_sq"] = torch.zeros_like(param, device=device)
+        moments = torch.bfloat16 if group.get("bf16_moments") else None
+    state["exp_avg"] = torch.zeros_like(param, device=device, dtype=moments)
+    state["exp_avg_sq"] = torch.zeros_like(param, device=device, dtype=moments)
     if group["amsgrad"]:
         state["max_exp_avg_sq"] = torch.zeros_like(param, device=device)
     return state
@@ -54,7 +59,20 @@ class MasterAdamW(torch.optim.AdamW):
 
     AdamW updates a private FP32 master on the same mesh as each BF16/FP16
     leaf. Parameters without a gradient keep their previous state untouched.
+    BF16 moments halve those two buffers and are rounded stochastically.
     """
+
+    def __init__(
+        self, params: ParamsT, *, moments: DType = DType.FP32, **options: Any
+    ) -> None:
+        moments = DType(moments)
+        if moments not in (DType.FP32, DType.BF16):
+            raise ValueError("AdamW moments must be fp32 or bf16")
+        super().__init__(params, **options)
+        if moments == DType.BF16:
+            # FP32 optimizers keep the checkpoint schema they always had.
+            for group in self.param_groups:
+                group["bf16_moments"] = True
 
     @overload
     def step(self, closure: None = None) -> None: ...
@@ -67,6 +85,7 @@ class MasterAdamW(torch.optim.AdamW):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        self._drawn = 0
         for group in self.param_groups:
             if group["differentiable"]:
                 raise ValueError("MasterAdamW does not support differentiable updates")
@@ -86,7 +105,7 @@ class MasterAdamW(torch.optim.AdamW):
             if not self.state.get(p):
                 self.state[p] = adam_state(p, group, master=True)
             states.append(self.state[p])
-            grads.append(_local(grad).to(states[-1]["exp_avg"].dtype))
+            grads.append(_local(grad))
 
         # All arithmetic is pointwise on the local shard. Keep DTensors in
         # optimizer.state so DCP can redistribute the master and both moments.
@@ -94,6 +113,11 @@ class MasterAdamW(torch.optim.AdamW):
         weights = (
             [_local(s["master"]) for s in states] if "master" in states[0] else leaves
         )
+        if weights is not leaves and states[0]["exp_avg"].dtype == torch.bfloat16:
+            self._update_rounded(group, weights, grads, states)
+            torch._foreach_copy_(leaves, weights)
+            return
+        grads = [g.to(s["exp_avg"].dtype) for g, s in zip(grads, states, strict=True)]
         beta1, beta2 = group["betas"]
         adamw(
             weights,
@@ -118,6 +142,33 @@ class MasterAdamW(torch.optim.AdamW):
         if weights is not leaves:
             torch._foreach_copy_(leaves, weights)
 
+    def _update_rounded(
+        self, group: dict, weights: list[Tensor], grads: list[Tensor], states: list
+    ) -> None:
+        from ..kernels.adam import adamw_bf16_moments
+
+        if group["amsgrad"] or group["maximize"] or not weights[0].is_cuda:
+            raise ValueError("BF16 moments need CUDA, without amsgrad or maximize")
+        steps = [s["step"] for s in states]
+        torch._foreach_add_(steps, 1)
+        for weight, grad, state, step in zip(
+            weights, grads, states, torch.stack(steps).tolist(), strict=True
+        ):
+            adamw_bf16_moments(
+                weight,
+                grad,
+                _local(state["exp_avg"]),
+                _local(state["exp_avg_sq"]),
+                lr=float(group["lr"]),
+                betas=group["betas"],
+                eps=group["eps"],
+                weight_decay=group["weight_decay"],
+                step=int(step),
+                seed=torch.initial_seed(),
+                offset=self._drawn,
+            )
+            self._drawn += weight.numel()
+
     def load_state_dict(self, state_dict: dict) -> None:
         # Optimizer.load_state_dict casts all tensors except step to the leaf
         # dtype. Give it just the steps for low-precision leaves, then install
@@ -137,7 +188,10 @@ class MasterAdamW(torch.optim.AdamW):
                     )
                 saved[key] = {"step": entry["step"]}
                 restored[p] = {
-                    name: value.to(device=p.device, dtype=torch.float32)
+                    name: value.to(
+                        device=p.device,
+                        dtype=torch.float32 if name == "master" else None,
+                    )
                     for name, value in entry.items()
                     if name != "step"
                 }
