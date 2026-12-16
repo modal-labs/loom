@@ -91,8 +91,10 @@ def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     from loom.models import build_model
     from loom.models.gpt_oss import GptOss
 
-    kwargs.setdefault("device", "cpu")
-    kwargs.setdefault("dtype", torch.float32)
+    device = torch.device(kwargs.setdefault("device", "cpu"))
+    kwargs.setdefault(
+        "dtype", torch.bfloat16 if device.type == "cuda" else torch.float32
+    )
     with use_small_gpt_oss():
         model = build_model("gpt-oss-20b", **kwargs)
     assert isinstance(model, GptOss)
