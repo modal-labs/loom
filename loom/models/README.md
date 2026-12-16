@@ -22,7 +22,7 @@ Hugging Face revision.
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
-| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image |  |
+| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -41,7 +41,9 @@ assignments so routing skew doesn't increase saved preactivation memory.
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
 rank-32 LoRA and about a million input tokens per step. Timing includes
 forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
-against dense BF16 peak.
+against dense BF16 peak. These runs kept AdamW moments on the GPU
+(`--offload-optimizer-state false`) and used `--offload-activations none`
+except where marked.
 
 Document lengths are roughly uniform in `[512, context]`. Kimi and GLM use
 Project Gutenberg excerpts. The other models use ShareGPT.
@@ -84,7 +86,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.28% | 1,852 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 17.47% | 5,241 |
 
-_† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
+_† These runs offloaded layer inputs with `--offload-activations layer`._
 
 The whole-layer examples below use `modal_bench` on Blackwell. Set
 `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
@@ -223,7 +225,7 @@ computes input gradients in MXFP8.
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
     --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
     --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
 ```
 
 K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
@@ -232,11 +234,11 @@ queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
 MXFP8 input gradients. Data preparation runs custom tokenizer code from
 each [pinned revision](kimi_k3/checkpoint.py).
 
-At 256K with CP16, `layer_offload` keeps 8 residual block inputs on the GPU
+At 256K with CP16, `--offload-activations layer` keeps 8 residual block inputs on the GPU
 and offloads the other 85 (18.6 GiB per GPU in BF16). Budget **32 GiB of
 pinned host memory per GPU** for this batch. PyTorch reserved 31.9 GiB
 across its different microbatch sizes in a checkpoint storage test.
-With `layer`, K3 ran out of memory and K3.1 Pro used 18.2 GiB more GPU memory.
+With `--offload-activations none`, K3 ran out of memory and K3.1 Pro used 18.2 GiB more GPU memory.
 
 ## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 
@@ -247,7 +249,23 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For Flash, use `--model glm-5.3-flash` with its own token file and omit
+For Flash LoRA, use `--model glm-5.3-flash` with its own token file and omit
 `--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
+
+Full fine-tuning on Flash updates the router weights. The sparse attention
+indexer and expert selection biases stay frozen because they only choose
+discrete indices. To benchmark BF16 on 32 GB200s, use a Flash token file
+with documents up to 64K tokens.
+
+```bash
+LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
+    --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
+    --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 65536 \
+    --activation-checkpointing layer --warmup 2 --steps 2
+```
+
+With 32 GPUs, the two FP32 AdamW moments alone use about 73 GiB of host
+memory per GPU. Allow additional room for layer inputs, allocator overhead
+and model loading.

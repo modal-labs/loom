@@ -217,8 +217,6 @@ def build_model(
         model = build_hybrid(
             hybrid, device, dtype, weights, parallelism=parallelism, directory=directory
         )
-        if not lora_rank and hybrid.supports_full_finetuning:
-            model.requires_grad_(True)
     elif name in _qwen3:
         from .qwen3 import build_qwen3
 
@@ -229,6 +227,11 @@ def build_model(
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
+    if not lora_rank and preset is not None and preset.supports_full_finetuning:
+        assert isinstance(model, Model)
+        excluded = model.full_finetuning_exclusions()
+        for param in model.parameters():
+            param.requires_grad_(param not in excluded)
     if num_adapters > 1 and not isinstance(model, Model):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(

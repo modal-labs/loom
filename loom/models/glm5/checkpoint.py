@@ -61,6 +61,10 @@ class Glm5Preset(ModelPreset):
     has_experts = True
     flash: bool = False
 
+    @property
+    def supports_full_finetuning(self) -> bool:
+        return self.flash
+
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower | None:

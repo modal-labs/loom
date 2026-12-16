@@ -12,6 +12,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
+from ..activation_offload import offload_layer_inputs, save_layer_input
 from ..hardware import training_gpu_family
 from ..layers.adapter_routing import (
     AdapterRouting,
@@ -22,7 +23,7 @@ from ..layers.adapter_routing import (
 )
 from ..layers.head import chunked_target_logprobs, finalize_logits
 from ..numerics import DType
-from ..train import ActivationCheckpointing
+from ..train import ActivationCheckpointing, ActivationOffload
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -50,16 +51,8 @@ def run_layer(
     ):
         return layer(hidden, *args)
 
-    # The outer hook sees direct tensor inputs. Non-reentrant checkpointing
-    # handles intermediate saves itself. Shared residual blocks stay resident.
-    offload = (
-        policy is ActivationCheckpointing.LAYER_OFFLOAD
-        and hidden.is_cuda
-        and not keep_input
-    )
-    with (
-        torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else nullcontext()
-    ):
+    # Non-reentrant checkpointing handles all intermediate saves itself.
+    with save_layer_input(hidden, checkpoint=True, keep_input=keep_input):
         return checkpoint(
             layer,
             hidden,
@@ -99,6 +92,8 @@ class ModelPreset:
 class Model(nn.Module, ABC):
     vocab_size: int
     max_seq_len: int
+    checkpointing: ActivationCheckpointing | None = None
+    offload_activations: tuple[ActivationOffload, ...] = ()
     if TYPE_CHECKING:
 
         @property
@@ -120,6 +115,10 @@ class Model(nn.Module, ABC):
     cp_head_chunk_size = 4096
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
+
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        """Checkpoint parameters outside the differentiable language model."""
+        return set()
 
     def precision_metrics(
         self, config: TrainingConfig, *, pretrained: bool
@@ -225,6 +224,17 @@ class Model(nn.Module, ABC):
                 stack.enter_context(
                     use_expert_batch(
                         graphs.bind(batch) if graphs is not None else batch
+                    )
+                )
+            if (
+                ActivationOffload.LAYER in self.offload_activations
+                and self.training
+                and torch.is_grad_enabled()
+                and input_ids.is_cuda
+            ):
+                stack.enter_context(
+                    offload_layer_inputs(
+                        whole_layer=self.checkpointing is ActivationCheckpointing.LAYER
                     )
                 )
             hidden = self.forward_hidden(

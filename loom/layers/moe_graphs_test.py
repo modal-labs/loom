@@ -205,7 +205,7 @@ def test_moe_replay(
         training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
         microbatch_tokens=2080 if case == "buckets" else 1024,
         moe_cuda_graph_max_tokens=1032 if case == "buckets" else 16384,
-        activation_checkpointing=ActivationCheckpointing.LAYER_OFFLOAD
+        activation_checkpointing=ActivationCheckpointing.LAYER
         if case == "miles"
         else ActivationCheckpointing.PREACT_MXFP8,
     )

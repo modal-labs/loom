@@ -1,4 +1,4 @@
-"""Four-stream manifold-constrained hyper-connections with frozen FP32 coefficients."""
+"""Four-stream manifold-constrained hyper-connections with FP32 mixing."""
 
 from __future__ import annotations
 
@@ -185,6 +185,7 @@ def _hc_sinkhorn(
     Comb: tl.tensor,
     DProjected: tl.tensor,
     Correction: tl.tensor,
+    Partials: tl.tensor,
     N: int,
     WIDTH: tl.constexpr,
     ITERS: tl.constexpr,
@@ -238,9 +239,26 @@ def _hc_sinkhorn(
             mat = mat * weights[step]
         dp = tl.load(Pre + gate, t[:, None] < N, 0.0)
         du = tl.load(Post + gate, t[:, None] < N, 0.0)
-        da = (dp * p * (1 - p) * sa) * inv[:, None]
-        db = (du * 2 * u * (1 - u) * sb) * inv[:, None]
-        dc = (prob * (g - tl.sum(prob * g, 2)[:, :, None]) * sc) * inv[:, None, None]
+        da = dp * p * (1 - p)
+        db = du * 2 * u * (1 - u)
+        dc = prob * (g - tl.sum(prob * g, 2)[:, :, None])
+        if Partials is not None:
+            # Per-token bias and gain derivatives, before multiplying by
+            # potentially zero gains. Reduce across tokens in a fixed order.
+            off = t * 27
+            tl.store(Partials + off[:, None] + col[None, :], da, t[:, None] < N)
+            tl.store(Partials + off[:, None] + 4 + col[None, :], db, t[:, None] < N)
+            tl.store(
+                Partials + off[:, None, None] + 8 + k[None, :, :],
+                dc,
+                t[:, None, None] < N,
+            )
+            tl.store(Partials + off + 24, tl.sum(da * a, 1) * inv, t < N)
+            tl.store(Partials + off + 25, tl.sum(db * b, 1) * inv, t < N)
+            tl.store(Partials + off + 26, tl.sum(tl.sum(dc * c, 2), 1) * inv, t < N)
+        da = (da * sa) * inv[:, None]
+        db = (db * sb) * inv[:, None]
+        dc = (dc * sc) * inv[:, None, None]
         tl.store(DProjected + i, da, t[:, None] < N)
         tl.store(DProjected + i + 4, db, t[:, None] < N)
         tl.store(DProjected + j, dc, t[:, None, None] < N)
@@ -264,7 +282,7 @@ def _hc_read_grad(
     B: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    # Multiply the narrow mixing gradients by frozen coefficients and
+    # Multiply the narrow mixing gradients by the coefficients and
     # accumulate projection, RMSNorm, pre-mix and residual before one store.
     t = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     s = tl.program_id(1)
@@ -370,6 +388,7 @@ class Read(Function):
             comb,
             None,
             None,
+            None,
             n,
             x.size(-1),
             iters,
@@ -393,7 +412,16 @@ class Read(Function):
         dp: Tensor,
         du: Tensor,
         dc: Tensor,
-    ) -> tuple[Tensor, Tensor | None, None, None, None, None, None, None]:
+    ) -> tuple[
+        Tensor,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        None,
+        None,
+        None,
+    ]:
         x, pre_mix, fn, scale, base, projected, inv = ctx.saved_tensors
         n = inv.numel()
         width = x.size(-1)
@@ -416,6 +444,7 @@ class Read(Function):
             dp = local.add_(dp)
         grad = torch.empty_like(projected)
         correction = torch.empty_like(inv)
+        partials = inv.new_empty((n, 27)) if any(ctx.needs_input_grad[3:5]) else None
         _hc_sinkhorn[(triton.cdiv(n, 2),)](
             projected,
             inv,
@@ -426,6 +455,7 @@ class Read(Function):
             dc.contiguous(),
             grad,
             correction,
+            partials,
             n,
             x.size(-1),
             ctx.iters,
@@ -453,4 +483,10 @@ class Read(Function):
             num_warps=1,
         )
         dpre = parts.sum(-1) if parts is not None else None
-        return dx, dpre, None, None, None, None, None, None
+        dbase = dscale = dfn = None
+        if partials is not None:
+            dbase, dscale = partials.sum(0).split([24, 3])
+        if ctx.needs_input_grad[2]:
+            # Split the narrow gradient instead of expanding the wide input to FP32.
+            dfn = _project(x.view(n, -1).T, grad.T.contiguous()).T.contiguous()
+        return dx, dpre, dfn, dscale, dbase, None, None, None

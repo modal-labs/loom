@@ -93,7 +93,6 @@ class _Buffer:
     data: Tensor
     handle: _SymmetricMemory
     pointers: Tensor
-    flag: Tensor
 
 
 class ReplicaPool:
@@ -138,10 +137,10 @@ class ReplicaPool:
             pointers = torch.tensor(
                 handle.buffer_ptrs, device=device, dtype=torch.int64
             )
-            buf = _Buffer(data, handle, pointers, torch.zeros(1, device=device))
+            buf = _Buffer(data, handle, pointers)
             self._buffers[key] = buf
         # Fence the previous readers before overwriting their bytes.
-        dist.all_reduce(buf.flag, group=self.group)
+        buf.handle.barrier()
         return buf
 
     def _stage(self, key: str, parts: list[Tensor], ids: Tensor) -> list[Tensor]:
@@ -186,7 +185,7 @@ class ReplicaPool:
                 tile,
             )
             start += size
-        dist.all_reduce(buf.flag, group=self.group)
+        buf.handle.barrier()
         return outputs
 
 
@@ -211,7 +210,7 @@ class _Replica(Function):
         home = home.contiguous()
         buf = pool._reserve("parameters", guest.nbytes, guest.device)
         buf.data[: guest.nbytes].view(guest.dtype).view_as(guest).copy_(guest)
-        dist.all_reduce(buf.flag, group=pool.group)
+        buf.handle.barrier()
         world, experts = ids.shape
         n = home.numel() // experts
         tile = min(1024, next_power_of_2(n))

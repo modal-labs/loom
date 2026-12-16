@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
 
 from ..base import run_layer
@@ -182,11 +183,12 @@ class _Layer(nn.Module):
         message_queries: Tensor | None,
     ) -> tuple[Tensor, ...]:
         positions, context_parallel = sequence.positions, sequence.context_parallel
-        inputs = (
-            (partial,)
-            if attn_query is None
-            else _read((*completed, partial), attn_query)
-        )
+        with save_layer_input(partial, keep_input=self.starts_block):
+            inputs = (
+                (partial,)
+                if attn_query is None
+                else _read((*completed, partial), attn_query)
+            )
         q, k, v = inputs * 3 if len(inputs) == 1 else inputs
         if message_queries is not None:
             mq, mk, mv, mlp_message = _read(previous, message_queries)

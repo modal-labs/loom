@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.layers.linear import Linear
 
 from .base import Model, run_layer
@@ -152,7 +153,9 @@ class DecoderLayer[M: nn.Module](nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), tables, packed, cp)
+        # GPT-OSS also saves the residual for LoRA in the Q/K/V projections.
+        with save_layer_input(x):
+            x = x + self.self_attn(self.input_layernorm(x), tables, packed, cp)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 

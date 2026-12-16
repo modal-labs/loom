@@ -124,7 +124,9 @@ def _validate_config(config: Any) -> None:
     if backend.save and (backend.async_save or backend.no_save_optim):
         raise ValueError("Loom uses synchronous Miles checkpoints with optimizer state")
     if config.offload_train or backend.optimizer_cpu_offload:
-        raise ValueError("Loom requires GPU-resident training state")
+        raise ValueError(
+            "Loom manages its own offload. Disable Miles training and CPU optimizer offload."
+        )
     if (
         config.lora_rank
         and config.colocate

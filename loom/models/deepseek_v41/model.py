@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.layers.context import contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mhc import hc_post, hc_pre, hc_read
@@ -82,12 +83,15 @@ class Layer(nn.Module):
         memory: Memory | None,
         routing: LayerRouting | None = None,
     ) -> tuple[Tensor, Tensor, Memory | None]:
-        if self.engram is not None:
-            x = self.engram(x, seq.ids, seq.positions, seq.cp, seq.image_mask)
-        # The pre-mix predicted at each sublayer is consumed by the next one.
-        hidden, residual, pre, post, mix = self._read(x, pre, "attn")
+        inputs = save_layer_input(x)
+        with inputs:
+            if self.engram is not None:
+                x = self.engram(x, seq.ids, seq.positions, seq.cp, seq.image_mask)
+            # The pre-mix predicted at each sublayer is consumed by the next one.
+            hidden, residual, pre, post, mix = self._read(x, pre, "attn")
         update, memory = self.attn(self.attn_norm(hidden), seq, memory, routing)
-        x = hc_post(update, residual, post, mix)
+        with inputs:
+            x = hc_post(update, residual, post, mix)
         hidden, residual, pre, post, mix = self._read(x, pre, "ffn")
         update = self.ffn(self.ffn_norm(hidden), routing, seq.image_mask)
         return hc_post(update, residual, post, mix), pre, memory

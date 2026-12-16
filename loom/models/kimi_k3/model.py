@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.kernels.attention.residual import residual_attention
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
@@ -102,9 +103,15 @@ class Layer(nn.Module):
         layout: DecoderContext,
         routes: LayerRouting,
     ) -> Tensor:
-        hidden = self.input_layernorm(
-            _read(blocks, x, self.self_attention_res_proj, self.self_attention_res_norm)
-        )
+        with save_layer_input(x, keep_input=self.new_block):
+            hidden = self.input_layernorm(
+                _read(
+                    blocks,
+                    x,
+                    self.self_attention_res_proj,
+                    self.self_attention_res_norm,
+                )
+            )
         if isinstance(self.self_attn, KDA):
             update = self.self_attn(
                 hidden,

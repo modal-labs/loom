@@ -38,7 +38,7 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 
 ### Full fine-tuning
 
-Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on [supported models](loom/models/README.md). Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -254,18 +254,22 @@ Custom models select kernels via `configure_training(config)` and expose blocks 
 
 ### Activation checkpointing
 
-`--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
+`--activation-checkpointing` controls what backward recomputes in each decoder layer.
 
-| Policy | What backward recomputes |
+| Mode | What backward recomputes |
 | --- | --- |
-| `preact_mxfp8` | SwiGLU from MXFP8 gate/up values, including LoRA updates |
-| `preact_bf16` | SwiGLU from uncompressed BF16 gate/up values |
+| `preact_mxfp8` (default) | SwiGLU from MXFP8 gate/up values, including LoRA updates |
+| `preact_bf16` | SwiGLU from BF16 gate/up values |
 | `layer` | Entire layer, including attention, CP communication and MoE |
-| `layer_offload` | Same replay as `layer`, with inputs saved in pinned host memory |
 
-`layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
+Both `preact` modes keep attention state and routing metadata. MXFP8 compression can change SwiGLU gradients.
 
-Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
+Two independent settings trade pinned host memory and transfer bandwidth for GPU memory. Both apply to LoRA and full fine-tuning.
+
+- `--offload-activations layer` (default) moves saved layer inputs to the host. Shared residual boundaries and gate/up values stay on the GPU. Use `none` to keep all activations on the GPU.
+- `--offload-optimizer-state true` (default) keeps AdamW moments on the host between updates. The GPU keeps the master weights and updates the moments in batches. Use `false` to keep them on the GPU.
+
+`TrainingConfig.offload_activations` defaults to `(ActivationOffload.LAYER,)`. Use `()` to disable it. In JSON these are `["layer"]` and `[]`.
 
 ### Mixture of experts
 

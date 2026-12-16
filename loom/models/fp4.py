@@ -158,6 +158,7 @@ class FP4Model(RoutedModel):
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         policy = config.activation_checkpointing
+        self.offload_activations = config.offload_activations
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding == "stochastic":

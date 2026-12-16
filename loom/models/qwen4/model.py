@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
 from loom.layers.gated_delta import GatedDeltaNet
@@ -44,9 +45,11 @@ class Layer(nn.Module):
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
         cp = inputs.layout.shard
-        if self.ple is not None:
-            hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
-        x, hidden, gates = self.attn_hyper_connection(hidden)
+        saved = save_layer_input(hidden)
+        with saved:
+            if self.ple is not None:
+                hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
+            x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
@@ -55,7 +58,8 @@ class Layer(nn.Module):
                     rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
                 )
             update = inputs.layout.to_contiguous(update)
-        hidden = inject(hidden, update, gates)
+        with saved:
+            hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
         return inject(hidden, self.mlp(x), gates)
 

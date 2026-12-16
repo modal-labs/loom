@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA, kda_flops
@@ -106,8 +107,10 @@ class Layer(nn.Module):
         layout: DecoderContext,
         routing: LayerRouting,
     ) -> Tensor:
-        hidden, hc = self._read(x, "attn")
-        hidden = self.input_layernorm(hidden)
+        inputs = save_layer_input(x)
+        with inputs:
+            hidden, hc = self._read(x, "attn")
+            hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
             update = self.self_attn(
                 hidden,
@@ -121,7 +124,8 @@ class Layer(nn.Module):
                     rows, packed, cp, routing.attention
                 )
             update = layout.to_contiguous(update)
-        x = hc_post(update, *hc) if hc else x + update
+        with inputs:
+            x = hc_post(update, *hc) if hc else x + update
         hidden, hc = self._read(x, "ffn")
         hidden = self.post_attention_layernorm(hidden)
         update = (
@@ -181,6 +185,18 @@ class Glm5(RoutedModel):
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.backbone.layers)
 
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # These affect only discrete top-k IDs. The mixture scores still
+        # differentiate through the router projection.
+        excluded: set[nn.Parameter] = set()
+        for layer in self.decoder_layers():
+            attn = layer.self_attn
+            if isinstance(attn, MLA) and attn.indexer is not None:
+                excluded.update(attn.indexer.parameters())
+            if isinstance(layer.mlp, MoE):
+                excluded.add(layer.mlp.gate.e_score_correction_bias)
+        return excluded
+
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
@@ -189,6 +205,7 @@ class Glm5(RoutedModel):
         if config.expert_compute != DType.BF16:
             raise ValueError("GLM-5.3 uses BF16 experts")
         policy = config.activation_checkpointing
+        self.offload_activations = config.offload_activations
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
         for module in self.modules():
@@ -273,7 +290,7 @@ class Glm5(RoutedModel):
                 n * h,
                 n * (n + 2),
                 input_grad=input_grad,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             ) + batch.gemm(
                 batch.tokens * h, n, n, input_grad=input_grad, weight_grad=False
             )

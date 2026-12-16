@@ -11,6 +11,8 @@ from .train import (
     DEFAULT_MICROBATCH_TOKENS,
     DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
     ActivationCheckpointing,
+    ActivationOffload,
+    TrainingConfig,
 )
 
 DEFAULT_LORA_RANK = 32
@@ -87,6 +89,13 @@ def _nonnegative_int(value: str) -> int:
     return number
 
 
+def _boolean(value: str) -> bool:
+    value = value.lower()
+    if value not in ("true", "false"):
+        raise argparse.ArgumentTypeError("expected true or false")
+    return value == "true"
+
+
 def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--lr",
@@ -101,6 +110,31 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
     add_moe_graph_argument(parser)
+    optimizer = parser.add_mutually_exclusive_group()
+    optimizer.add_argument(
+        "--offload-optimizer-state",
+        type=_boolean,
+        nargs="?",
+        const=True,
+        default=True,
+        metavar="{true,false}",
+        help="store AdamW moments in pinned host memory (default: true)",
+    )
+    optimizer.add_argument(
+        "--no-offload-optimizer-state",
+        dest="offload_optimizer_state",
+        action="store_false",
+        help="keep AdamW moments on the GPU",
+    )
+
+
+def _offload_targets(value: str) -> tuple[ActivationOffload, ...]:
+    if value == "none":
+        return ()
+    try:
+        return ActivationOffload.normalize(value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
@@ -127,8 +161,14 @@ def add_checkpoint_arguments(
         choices=list(ActivationCheckpointing),
         default=default,
         help=(
-            "replay layers from GPU inputs (layer) or pinned CPU inputs "
-            "(layer_offload), or replay SwiGLU from BF16 or MXFP8 gate/up "
-            "preactivations (default: preact_mxfp8)"
+            "replay whole layers (layer) or SwiGLU from saved gate/up values "
+            "(preact_bf16 or preact_mxfp8, the default)"
         ),
+    )
+    parser.add_argument(
+        "--offload-activations",
+        type=_offload_targets,
+        metavar="{layer,none}",
+        default=TrainingConfig.offload_activations,
+        help="move saved layer inputs to pinned host memory (layer, the default) or keep them on the GPU (none)",
     )

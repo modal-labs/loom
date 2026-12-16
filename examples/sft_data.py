@@ -14,7 +14,7 @@ import torch
 
 from loom.engine import Microbatch
 from loom.parallelism import Parallelism
-from loom.token_file import RaggedRows, file_microbatches, pack_file_rows
+from loom.token_file import RaggedRows, file_microbatches, plan_packed_batches
 
 from .prepare_data import (
     DATASET,
@@ -201,7 +201,7 @@ def sharegpt_batches(
             lengths = sample_lengths(
                 context_length, batch_tokens, seed + step, cp=parallelism.cp
             )
-            layout, widths, (start, _) = pack_file_rows(
+            layout, widths, (start, _), order = plan_packed_batches(
                 lengths,
                 lengths,
                 pack_tokens,
@@ -241,4 +241,5 @@ def sharegpt_batches(
                 pad_token_id=tokenizer.pad_token_id,
                 packed_widths=widths,
                 position_limit=context_length,
+                document_order=order,
             )

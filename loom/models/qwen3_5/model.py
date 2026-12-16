@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
@@ -67,7 +68,8 @@ class Layer(nn.Module):
         self.mlp = mlp
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
-        x = self.input_layernorm(hidden)
+        with save_layer_input(hidden):
+            x = self.input_layernorm(hidden)
         if hasattr(self, "linear_attn"):
             delta = self.linear_attn(
                 x, packed=inputs.packed, context_parallel=inputs.layout.shard
@@ -196,7 +198,8 @@ class Qwen3_5(Model):
 
     def configure_training(self, config: TrainingConfig) -> None:
         policy = config.activation_checkpointing
-        self.backbone.checkpointing = policy
+        self.offload_activations = config.offload_activations
+        self.checkpointing = self.backbone.checkpointing = policy
         replay = policy is not None and not policy.whole_layer
         for module in self.backbone.modules():
             if isinstance(module, GatedDeltaNet):

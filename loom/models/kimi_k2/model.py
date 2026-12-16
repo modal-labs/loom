@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
+from loom.activation_offload import save_layer_input
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.layers.mla import MLA, mla_flops
@@ -63,7 +64,9 @@ class Layer(nn.Module):
         cp: ContextShard | None,
         routing: LayerRouting,
     ) -> Tensor:
-        update, _ = self.self_attn(self.input_layernorm(x), packed, cp)
+        with save_layer_input(x):
+            hidden = self.input_layernorm(x)
+        update, _ = self.self_attn(hidden, packed, cp)
         x = x + update
         hidden = self.post_attention_layernorm(x)
         update = (
