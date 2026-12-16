@@ -37,9 +37,16 @@ def _offsets(lengths: tuple[int, ...], device: torch.device) -> Tensor:
 
 
 def _grouped_backward_config(
-    q: Tensor, k: Tensor, v: Tensor, sequences: int, local: bool, deterministic: bool
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    sequences: int,
+    longest: int,
+    varlen: bool,
+    local: bool,
+    deterministic: bool,
 ) -> BwdConfig | None:
-    """Prefer one KV gradient writer per tile when there is enough parallelism."""
+    """Prefer one KV gradient writer per tile where FA4's own pack is slower."""
     from flash_attn.cute.config import BwdHeuristicInputs, select_bwd_config
 
     # The pinned FA4 accepts even a 128-head pack, but it failed a B300
@@ -47,10 +54,19 @@ def _grouped_backward_config(
     group = q.size(-2) // k.size(-2)
     if not deterministic or group > 16:
         return None
+    # CP key prefixes favor the full group, past FA4's 24-tile hdim-256 head loop.
+    prefix = (
+        sequences > 1
+        and not local
+        and k.size(-3) >= 2 * q.size(-3)
+        and (q.size(-1) < 256 or longest > 3072)
+    )
     # Ordered dQ reductions form one chain per sequence and packed head.
     # Let FA4 choose a smaller pack if full groups would leave SMs idle.
     gpu = torch.cuda.get_device_properties(q.device)
-    if sequences * k.size(-2) < gpu.multi_processor_count:
+    if not prefix and (
+        not varlen or sequences * k.size(-2) < gpu.multi_processor_count
+    ):
         return None
     config = select_bwd_config(
         BwdHeuristicInputs(
@@ -63,7 +79,7 @@ def _grouped_backward_config(
             causal=not local,
             local=local,
             deterministic=deterministic,
-            has_cu_seqlens=True,
+            has_cu_seqlens=varlen,
             requested_pack_gqa=group,
         )
     )
@@ -127,6 +143,7 @@ class _GroupedQueryAttentionCtx(
 ):
     window: tuple[int | None, int | None]
     options: _AttentionOptions | _VarlenOptions
+    longest: int
 
 
 class _GroupedQueryAttention(Function):
@@ -143,6 +160,7 @@ class _GroupedQueryAttention(Function):
         k_cu: Tensor | None,
         window: tuple[int | None, int | None],
         options: _AttentionOptions | _VarlenOptions,
+        longest: int,
     ) -> Tensor:
         from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
@@ -169,7 +187,7 @@ class _GroupedQueryAttention(Function):
                 **options,
             )
         ctx.save_for_backward(q, k, v, sinks, out, lse, q_cu, k_cu)
-        ctx.window, ctx.options = window, options
+        ctx.window, ctx.options, ctx.longest = window, options, longest
         return out
 
     @staticmethod
@@ -182,16 +200,16 @@ class _GroupedQueryAttention(Function):
         # to compute dSink, and requesting dSink disables GQA packing.
         q, k, v, sinks, out, lse, q_cu, k_cu = ctx.saved_tensors
         left, right = ctx.window
-        config = None
-        if q_cu is not None:
-            config = _grouped_backward_config(
-                q,
-                k,
-                v,
-                q_cu.numel() - 1,
-                left is not None,
-                ctx.options["deterministic"],
-            )
+        config = _grouped_backward_config(
+            q,
+            k,
+            v,
+            q.size(0) if q_cu is None else q_cu.numel() - 1,
+            ctx.longest,
+            q_cu is not None,
+            left is not None,
+            ctx.options["deterministic"],
+        )
         dq, dk, dv = _flash_attn_bwd(
             q,
             k,
@@ -209,7 +227,7 @@ class _GroupedQueryAttention(Function):
         dsinks = None
         if sinks is not None and ctx.needs_input_grad[3]:
             dsinks = _sink_gradient(sinks, lse, out, dout)
-        return dq, dk, dv, dsinks, None, None, None, None
+        return dq, dk, dv, dsinks, None, None, None, None, None
 
 
 def fa4_attention(
@@ -264,7 +282,7 @@ def fa4_attention(
     else:
         if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
             return _GroupedQueryAttention.apply(
-                q, k, v, sinks, None, None, window, common
+                q, k, v, sinks, None, None, window, common, q.size(1)
             )
         return flash_attn_func(
             q, k, v, window_size=window, learnable_sink=sinks, **common
@@ -272,7 +290,7 @@ def fa4_attention(
     options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
     if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
         return _GroupedQueryAttention.apply(
-            q[0], k[0], v[0], sinks, q_cu, k_cu, window, options
+            q[0], k[0], v[0], sinks, q_cu, k_cu, window, options, max_q
         ).unsqueeze(0)
     out, _ = flash_attn_varlen_func(
         q[0],

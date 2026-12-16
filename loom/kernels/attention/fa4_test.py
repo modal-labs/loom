@@ -93,6 +93,35 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
             assert torch.equal(first, second)
 
 
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("pairs", [None, ((256, 768), (256, 1280))])
+def test_fa4_key_prefix_backward_is_repeatable(
+    pairs: tuple[tuple[int, int], ...] | None,
+) -> None:
+    pytest.importorskip("flash_attn.cute")
+    torch.manual_seed(79)
+    # Two key prefixes are too few chains for the SM rule to pack full groups.
+    rows, queries, keys = (2, 256, 768) if pairs is None else (1, 512, 2048)
+    q, k, v = (
+        torch.randn(
+            rows, n, h, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        for n, h in ((queries, 8), (keys, 2), (keys, 2))
+    )
+    dy = torch.randn_like(q)
+
+    def backward() -> tuple[torch.Tensor, ...]:
+        y = fa4_attention(q, k, v, 0.125, None, None, None, query_key_lengths=pairs)
+        return torch.autograd.grad(y, (q, k, v), dy)
+
+    reference = backward()
+    with _deterministic_training():
+        first, second = backward(), backward()
+    for ref, a, b in zip(reference, first, second, strict=True):
+        assert torch.equal(a, b)
+        assert (a.float() - ref.float()).norm() / ref.float().norm() < 0.02
+
+
 @pytest.mark.gpu(sm=(90, 100, 103))
 @pytest.mark.parametrize("lengths", [(191,), (150, 41)])
 def test_fa4_trainable_sink_gradients_match_flash_attn(
