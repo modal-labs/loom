@@ -7,7 +7,12 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..numerics import DType
-from .linear import BF16Adapters, bf16_adapters, project_lora_a
+from .linear import (
+    BF16Adapters,
+    bf16_adapters,
+    project_lora_a,
+    trainable_bf16_weight,
+)
 from .moe_config import MoEActivation
 
 
@@ -23,7 +28,8 @@ def gated_mlp(
     """Apply three independent dense projections around a fused SwiGLU.
 
     On the frozen path, accumulate the adapter B GEMM directly into each
-    base result. The down-A gradient uses SwiGLU replayed from gate/up.
+    base result. Down-A and trainable down weight gradients use SwiGLU
+    replayed from gate/up.
     """
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
@@ -81,15 +87,19 @@ def gated_mlp(
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
         return down(activate(g, u).view(*x.shape[:-1], -1))
     factors = bf16_adapters(down, rows.size(0))
+    weight = None if factors else trainable_bf16_weight(down)
     act, *lows = SwiGLU.apply(
         g,
         u,
         save_preactivation or DType.BF16,
         activation.value,
         factors.widths if factors else (),
+        weight,
         *(factors.a if factors else ()),
     )
     del g, u
+    if weight is not None:
+        return act.view(*x.shape[:-1], -1)
     if factors is None:
         return down(act.view(*x.shape[:-1], -1))
     return factors.project(act, tuple(lows)).view(*x.shape[:-1], -1)

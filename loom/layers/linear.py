@@ -400,16 +400,13 @@ class BF16Adapters:
         return ProjectLoRASegments.apply(rows, self.weight, self.widths, *lows, *self.b)
 
 
-def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
-    """Only bypass plain frozen projections with default operand precision."""
+def _plain_bf16(layer: nn.Linear | LoRALinear) -> bool:
     hooks = nn.modules.module
-    if (
-        type(layer) is not LoRALinear
-        or layer.weight.requires_grad
-        or layer.weight.dtype != torch.bfloat16
+    return not (
+        layer.weight.dtype != torch.bfloat16
         or isinstance(layer.weight, BlockScaledTensor)
         or layer.bias is not None
-        or layer.compute_dtypes
+        or getattr(layer, "compute_dtypes", None)
         or "forward" in vars(layer)
         or layer._forward_hooks
         or layer._forward_pre_hooks
@@ -419,6 +416,22 @@ def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
         or hooks._global_forward_pre_hooks
         or hooks._global_backward_hooks
         or hooks._global_backward_pre_hooks
+    )
+
+
+def trainable_bf16_weight(layer: nn.Module) -> Tensor | None:
+    """Only bypass plain trainable projections with default operand precision."""
+    if not isinstance(layer, nn.Linear) or type(layer) not in (nn.Linear, Linear):
+        return None
+    return layer.weight if layer.weight.requires_grad and _plain_bf16(layer) else None
+
+
+def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
+    """Only bypass plain frozen projections with default operand precision."""
+    if (
+        type(layer) is not LoRALinear
+        or layer.weight.requires_grad
+        or not _plain_bf16(layer)
     ):
         return None
     routing = current_adapter_routing() if layer.num_adapters > 1 else None
