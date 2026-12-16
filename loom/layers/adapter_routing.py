@@ -89,16 +89,6 @@ class AdapterRouting:
             )
             yield AdapterRouting(self.slots[start:stop], spans)
 
-    def expert_groups(
-        self, token_ids: Tensor, ends: Tensor
-    ) -> Iterator[tuple[int, slice, Tensor, Tensor]]:
-        routed_slots = self.slots.index_select(0, token_ids)
-        for slot, lo, hi in self.spans:
-            mask = routed_slots == slot
-            rows = mask.nonzero().flatten()
-            prefix = torch.nn.functional.pad(mask.cumsum(0, dtype=torch.int32), (1, 0))
-            yield slot, slice(lo, hi), rows, prefix.index_select(0, ends.long())
-
 
 @dataclass(frozen=True, slots=True)
 class ExpertBatch:

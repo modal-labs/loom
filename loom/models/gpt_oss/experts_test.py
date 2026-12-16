@@ -156,25 +156,6 @@ def test_gpt_oss_model_forward_backward() -> None:
             assert diff["relative_l2"] < 0.06, (name, diff)
 
 
-def test_routed_rejects_expert_factor_override_before_kernel_launch() -> None:
-
-    pytest.importorskip("transformers")
-    model = build_test_gpt_oss(
-        dtype=torch.bfloat16,
-        lora_rank=8,
-        numerics={"*experts.gate_proj.lora_B.weight": {"forward": "fp32"}},
-    )
-    bank = model.backbone.layers[0].mlp.experts
-    bank.moe_plan = build_moe_plan("cpu")
-    with pytest.raises(ValueError, match="BF16 operand compute"):
-        routed_forward(
-            bank,
-            torch.empty(1, 64),
-            torch.empty(1, 2, dtype=torch.int64),
-            torch.empty(1, 2),
-        )
-
-
 def test_growing_peer_workspace_preserves_activation_replay() -> None:
     model = build_test_gpt_oss(lora_rank=5)
     bank = model.backbone.layers[0].mlp.experts

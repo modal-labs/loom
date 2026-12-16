@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from math import sqrt
 from typing import cast
 
@@ -11,12 +10,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import grouped_linear
-from ..numerics import DType
-from ..tracing import adapter_range
 from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
-
-ExpertGroups = tuple[tuple[int, slice, Tensor, Tensor], ...]
 
 
 class ExpertLoRA(nn.Module):
@@ -42,7 +36,6 @@ class ExpertLoRA(nn.Module):
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
         rank = ranks[0]
         self.rank = rank
-        self.compute_dtypes: dict[str, torch.dtype] = {}
 
         def factor(*shape: int, zero: bool = False) -> nn.Parameter:
             allocate = torch.zeros if zero else torch.empty
@@ -87,7 +80,7 @@ class ExpertLoRA(nn.Module):
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
     ) -> tuple[tuple[Tensor, ...] | None, Tensor | None]:
-        """Select active adapters and align heterogeneous ranks for grouped BF16 GEMMs."""
+        """Select active adapters and align heterogeneous ranks for grouped GEMMs."""
         routing = current_adapter_routing() if self.num_adapters > 1 else None
         active = [slot for slot, _, _ in routing.spans] if routing is not None else [0]
         slot_map = None
@@ -100,13 +93,7 @@ class ExpertLoRA(nn.Module):
             active = list(batch.adapters)
             slot_map = batch.slot_map
         banks = [self.adapter_for_slot(slot) for slot in active]
-        if any(
-            dtype != torch.bfloat16
-            for bank in banks
-            for dtype in bank.compute_dtypes.values()
-        ):
-            raise ValueError("CuTe expert LoRA requires BF16 operand compute")
-        rank = max(bank.rank for bank in banks)
+        rank = max((bank.rank for bank in banks), default=0)
         if rank == 0:
             return None, None
         names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
@@ -138,160 +125,3 @@ class ExpertLoRA(nn.Module):
             else torch.searchsorted(source.new_tensor(active), source)
         )
         return tuple(stacked(name) for name in names), slots
-
-    def route_rows(
-        self, token_ids: Tensor, ends: Tensor
-    ) -> tuple[ExpertLoRA, ExpertGroups | None]:
-        routing = current_adapter_routing() if self.num_adapters > 1 else None
-        if routing is None:
-            return self, None
-        if len(routing.spans) == 1:
-            return self.adapter_for_slot(routing.spans[0][0]), None
-        return self, tuple(routing.expert_groups(token_ids, ends))
-
-    def _shared_gate_up(self, states: Tensor) -> Tensor:
-        ga = self.compute_dtypes.get("gate_A", states.dtype)
-        ua = self.compute_dtypes.get("up_A", states.dtype)
-        gate_a, up_a = self._factor("gate_A"), self._factor("up_A")
-        if ga == ua:
-            outer = torch.cat((gate_a, up_a)).to(ga)
-            return F.linear(states.to(ga), outer)
-        gate = F.linear(states.to(ga), gate_a.to(ga))
-        up = F.linear(states.to(ua), up_a.to(ua))
-        return torch.cat((gate, up), dim=1)
-
-    def gate_up(
-        self,
-        states: Tensor,
-        token_ids: Tensor,
-        ends: Tensor,
-        groups: ExpertGroups | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        if groups is None:
-            return self._gate_up(states, token_ids, ends)
-        gates, ups, routed = [], [], []
-        for slot, source, rows, offsets in groups:
-            factors = self.adapter_for_slot(slot)
-            local_tokens = token_ids.index_select(0, rows) - source.start
-            gate, up = factors._gate_up(states[source], local_tokens, offsets)
-            gates.append(gate)
-            ups.append(up)
-            routed.append(rows)
-        order = torch.cat(routed)
-        gate, up = torch.cat(gates), torch.cat(ups)
-        return torch.empty_like(gate).index_copy_(0, order, gate), torch.empty_like(
-            up
-        ).index_copy_(0, order, up)
-
-    def _gate_up(
-        self,
-        states: Tensor,
-        token_ids: Tensor,
-        ends: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        if not self.rank:
-            zeros = states.new_zeros((token_ids.numel(), self.gate_B.size(1)))
-            return zeros, zeros
-        overrides = self.compute_dtypes
-        with (
-            adapter_range("expert_gate_up"),
-            torch.autocast(states.device.type, enabled=False)
-            if overrides
-            else nullcontext(),
-        ):
-            projected = self._shared_gate_up(states)
-            gate, up = projected.index_select(0, token_ids).chunk(2, dim=1)
-            if overrides:
-                gate = gate.to(overrides.get("gate_B", states.dtype))
-                up = up.to(overrides.get("up_B", states.dtype))
-            gate = grouped_linear(gate, self._factor("gate_B"), ends)
-            up = grouped_linear(up, self._factor("up_B"), ends)
-            if overrides:
-                return gate.to(states.dtype), up.to(states.dtype)
-            return gate, up
-
-    def down(
-        self, activated: Tensor, ends: Tensor, groups: ExpertGroups | None = None
-    ) -> Tensor:
-        if groups is None:
-            return self._down(activated, ends)
-        parts = [
-            self.adapter_for_slot(slot)._down(activated.index_select(0, rows), offsets)
-            for slot, _, rows, offsets in groups
-        ]
-        combined = torch.cat(parts)
-        return torch.empty_like(combined).index_copy_(
-            0, torch.cat([rows for _, _, rows, _ in groups]), combined
-        )
-
-    def checkpointed_down(
-        self,
-        pre: Tensor,
-        gate: Tensor,
-        up: Tensor,
-        ends: Tensor,
-        groups: ExpertGroups | None,
-        activation: str,
-        dtype: DType,
-    ) -> tuple[Tensor, Tensor]:
-        """Save the combined gate/up and replay the input of each down-A factor."""
-        from ..kernels.moe.recompute import checkpointed_activation
-
-        if groups is not None:
-            parts = [
-                self.adapter_for_slot(slot).checkpointed_down(
-                    pre.index_select(0, rows),
-                    gate.index_select(0, rows),
-                    up.index_select(0, rows),
-                    offsets,
-                    None,
-                    activation,
-                    dtype,
-                )
-                for slot, _, rows, offsets in groups
-            ]
-            order = torch.cat([rows for _, _, rows, _ in groups])
-
-            def restore(column: int) -> Tensor:
-                values = torch.cat([part[column] for part in parts])
-                return torch.empty_like(values).index_copy_(0, order, values)
-
-            return restore(0), restore(1)
-
-        # Explicit down-A compute overrides retain their original projection.
-        project = (
-            self.rank and self.compute_dtypes.get("down_A", pre.dtype) == pre.dtype
-        )
-        act, reduced = checkpointed_activation(
-            pre,
-            gate,
-            up,
-            activation,
-            dtype,
-            down_a=self._factor("down_A") if project else None,
-            ends=ends,
-        )
-        return act, self._down(act, ends, reduced)
-
-    def _down(
-        self, activated: Tensor, ends: Tensor, reduced: Tensor | None = None
-    ) -> Tensor:
-        if not self.rank:
-            return activated.new_zeros((len(activated), self.down_B.size(0)))
-        overrides = self.compute_dtypes
-        with (
-            adapter_range("expert_down"),
-            torch.autocast(activated.device.type, enabled=False)
-            if overrides
-            else nullcontext(),
-        ):
-            a_dtype = overrides.get("down_A", activated.dtype)
-            b_dtype = overrides.get("down_B", activated.dtype)
-            if reduced is None:
-                reduced = grouped_linear(
-                    activated.to(a_dtype), self._factor("down_A"), ends
-                )
-            if overrides:
-                reduced = reduced.to(b_dtype)
-            delta = F.linear(reduced, self._factor("down_B").to(b_dtype))
-            return delta.to(activated.dtype) if overrides else delta

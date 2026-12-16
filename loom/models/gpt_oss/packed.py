@@ -13,7 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import TrainingGPU
-from loom.kernels.moe.mxfp4_reference import decode_weight, reference_projection
+from loom.kernels.moe.mxfp4_reference import decode_weight
 from loom.numerics import DType
 
 if TYPE_CHECKING:
@@ -29,11 +29,13 @@ if TYPE_CHECKING:
     from loom.layers.expert_lora import ExpertLoRA
     from loom.layers.moe import MoEPlan
 
-    from .experts import DenseExperts
 
-
-def packed_expert_formats(requested: DType, family: TrainingGPU) -> tuple[DType, DType]:
+def packed_expert_formats(
+    requested: DType, family: TrainingGPU | None
+) -> tuple[DType, DType]:
     """Resolve resident storage and GEMM arithmetic for an MXFP4 checkpoint."""
+    if family is None and requested != DType.BF16:
+        raise ValueError("block-scaled experts require CUDA with BF16 operands")
     if requested == DType.FP8_BLOCK:
         raise ValueError("GPT-OSS checkpoints do not provide 128x128 scales")
     if family == "hopper" and requested.is_block_scaled:
@@ -41,45 +43,8 @@ def packed_expert_formats(requested: DType, family: TrainingGPU) -> tuple[DType,
     return DType.MXFP4, requested
 
 
-def eager_activation(
-    bank: DenseExperts | PackedExperts,
-    pre: Tensor,
-    states: Tensor,
-    tokens: Tensor,
-    ends: Tensor,
-) -> tuple[Tensor, Tensor | None]:
-    """Activation and down adapter for the GPT-OSS reference path."""
-    adapter = getattr(bank, "expert_lora", None)
-    gate_delta = up_delta = groups = None
-    if adapter is not None:
-        adapter, groups = adapter.route_rows(tokens, ends)
-        gate_delta, up_delta = adapter.gate_up(states, tokens, ends, groups)
-    save = bank.save_preactivation
-    if save is not None and pre.is_cuda:
-        from loom.kernels.moe.recompute import checkpointed_activation
-
-        if (bank.alpha, bank.limit) != (1.702, 7):
-            raise ValueError(
-                "GPT-OSS activation replay requires alpha=1.702 and limit=7"
-            )
-        if adapter is None:
-            return checkpointed_activation(pre, None, None, "clipped_swiglu", save)
-        assert gate_delta is not None and up_delta is not None
-        return adapter.checkpointed_down(
-            pre, gate_delta, up_delta, ends, groups, "clipped_swiglu", save
-        )
-    gate, up = pre[:, ::2], pre[:, 1::2]
-    if gate_delta is not None and up_delta is not None:
-        gate, up = gate + gate_delta, up + up_delta
-    gate = gate.clamp(max=bank.limit)
-    up = up.clamp(min=-bank.limit, max=bank.limit)
-    activated = (up + 1) * (gate * torch.sigmoid(gate * bank.alpha))
-    delta = adapter.down(activated, ends, groups) if adapter is not None else None
-    return activated, delta
-
-
 class PackedExperts(BlockScaledModule):
-    """HF checkpoint names and raw storage, with a differentiable grouped reference."""
+    """GPT-OSS checkpoint storage with transient or cached expert operands."""
 
     expert_lora: ExpertLoRA
     moe_plan: MoEPlan | None = None
@@ -294,14 +259,14 @@ class PackedExperts(BlockScaledModule):
     @property
     def precision_metadata(self) -> dict[str, Any]:
         plan = self.moe_plan
-        if plan is None:
-            backend = "triton_decode_bf16_grouped_mm"
-        elif self.forward_dtype != DType.BF16:
+        if self.forward_dtype != DType.BF16:
             backend = "cute_blockscaled_grouped_mm"
-        elif plan.backend == "cute":
+        elif plan is not None and plan.backend == "cute":
             backend = "cute_transient_bf16_grouped_mm"
-        else:
+        elif plan is not None:
             backend = "hopper_transient_bf16"
+        else:
+            backend = "torch_transient_bf16"
         return {
             "resident_format": {
                 DType.MXFP4: "mxfp4_e2m1_e8m0",
@@ -320,34 +285,6 @@ class PackedExperts(BlockScaledModule):
         router_indices: Tensor,
         routing_weights: Tensor,
     ) -> Tensor:
-        if self.moe_plan is not None:
-            from .experts import routed_forward
+        from .experts import routed_forward
 
-            return routed_forward(self, hidden_states, router_indices, routing_weights)
-        states = hidden_states.reshape(-1, self.hidden_size)
-        top_k = router_indices.shape[-1]
-        ordered, choices = router_indices.sort(dim=-1)
-        experts, permutation = ordered.flatten().sort()
-        tokens = permutation // top_k
-        ends = torch.searchsorted(
-            experts, torch.arange(1, self.num_experts + 1, device=experts.device)
-        ).int()
-        x = states.index_select(0, tokens)
-        gate_up = reference_projection(x, ends, *self.gate_up_proj.parts)
-        gate_up = gate_up + self.gate_up_proj_bias.index_select(0, experts)
-        activated, down_delta = eager_activation(self, gate_up, states, tokens, ends)
-        out = reference_projection(activated, ends, *self.down_proj.parts)
-        out = out + self.down_proj_bias.index_select(0, experts)
-        if down_delta is not None:
-            out = out + down_delta
-        scores = routing_weights.gather(1, choices).flatten()
-        out = (out * scores[permutation, None]).to(states.dtype)
-        ordered = (
-            torch.empty_like(out)
-            .index_copy_(0, permutation, out)
-            .view(-1, top_k, self.hidden_size)
-        )
-        summed = ordered[:, 0]
-        for i in range(1, top_k):
-            summed = summed + ordered[:, i]
-        return summed.reshape_as(hidden_states)
+        return routed_forward(self, hidden_states, router_indices, routing_weights)

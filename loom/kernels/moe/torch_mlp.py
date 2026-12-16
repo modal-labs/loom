@@ -69,7 +69,9 @@ def _activation(
     if delta_gate is not None:
         assert delta_up is not None
         g, u = g + delta_gate, u + delta_up
-    g, u = g.float(), u.float()
+    # CPU clipped SwiGLU rounds each operation in the activation dtype.
+    if gu.is_cuda or activation != "clipped_swiglu":
+        g, u = g.float(), u.float()
     if activation == "swiglu":
         return (F.silu(g) * u).to(gu.dtype)
     if activation == "clamped_swiglu":
@@ -99,6 +101,11 @@ def _reference_projection(
     return grouped_linear(rows, weight.dequantize(), ends)
 
 
+def _bias_rows(bias: Tensor, ids: Tensor) -> Tensor:
+    # On CPU, index_select backward rounds repeated BF16 bias gradients differently.
+    return bias.index_select(0, ids) if bias.is_cuda else bias[ids]
+
+
 def torch_mlp(
     x: Tensor,
     ends: Tensor,
@@ -121,7 +128,7 @@ def torch_mlp(
         )
     gu = _reference_projection(x, gate_up, ends)
     if gate_up_bias is not None:
-        gu = gu + gate_up_bias.index_select(0, ids).to(gu.dtype)
+        gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     dg = du = None
     if lora is not None:
         ga, gb, ua, ub, da, db = lora
@@ -151,7 +158,7 @@ def torch_mlp(
         act = gate_fn(gu, dg, du, activation)
     y = _reference_projection(act, down, ends)
     if down_bias is not None:
-        y = y + down_bias.index_select(0, ids).to(y.dtype)
+        y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if lora is not None:
         if z is None:
             z = grouped_linear(act, da, ends)

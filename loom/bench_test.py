@@ -8,7 +8,7 @@ import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import _unpacked_capacity, summarize
-from loom.train import DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS, ActivationCheckpointing
+from loom.train import ActivationCheckpointing
 
 
 def test_unpacked_capacity_aligns_each_row_for_cp() -> None:
@@ -155,30 +155,8 @@ def test_microbatch_token_limit_without_global_budget(
     )
     args = parse_args()
     assert args.pack_tokens == 1024
+    assert args.moe_cuda_graph_max_tokens == 16_384
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-
-
-def test_moe_cuda_graph_limit_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    from loom.bench import parse_args
-
-    monkeypatch.setenv("WORLD_SIZE", "2")
-    base = [
-        "loom.bench",
-        *"--model gpt-oss-20b --weights pretrained --expert-compute mxfp4".split(),
-        *"--ep 2 --cp 2 --ep-backend peer".split(),
-    ]
-    monkeypatch.setattr(sys, "argv", base)
-    assert parse_args().moe_cuda_graph_max_tokens == DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS
-    flag = "--moe-cuda-graph-max-tokens"
-    for limit in (0, 1537):
-        monkeypatch.setattr(sys, "argv", [*base, flag, str(limit)])
-        assert parse_args().moe_cuda_graph_max_tokens == limit
-
-    # Dense models accept the same options and fall back to eager execution.
-    monkeypatch.setattr(
-        sys, "argv", ["loom.bench", "--model", "qwen3-4b", flag, "4096"]
-    )
-    assert parse_args().moe_cuda_graph_max_tokens == 4096
 
 
 def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,7 +244,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
     assert baseline["activation_checkpointing"] == "preact_mxfp8"
-    assert baseline["expert_precision"]["projection_backend"] == "eager"
+    assert baseline["expert_precision"]["projection_backend"] == "torch"
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
     assert (
