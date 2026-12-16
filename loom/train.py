@@ -358,6 +358,9 @@ class Trainer[Batch = dict]:
             or training_gpu_family(next(model.parameters()).device) != "blackwell"
         ):
             return 0
+        # Growing the workspace leaves the Trainer's microbatch limit unchanged.
+        if model._moe_graphs is not None:
+            return model._moe_graphs.max_tokens
         return min(
             config.moe_cuda_graph_max_tokens, getattr(model, "peer_tokens_per_rank", 0)
         )

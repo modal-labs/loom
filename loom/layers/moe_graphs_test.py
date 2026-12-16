@@ -44,6 +44,7 @@ def test_frozen_operand_identity() -> None:
 
 def test_graph_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
     from dataclasses import replace
+    from types import SimpleNamespace
 
     model = build_test_gpt_oss(lora_rank=8)
     model.peer_tokens_per_rank = 32768
@@ -53,6 +54,9 @@ def test_graph_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
     assert trainer.moe_cuda_graph_max_tokens == 0
     trainer.ep_backend = "peer"
     assert trainer.moe_cuda_graph_max_tokens == 16384
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "_moe_graphs", SimpleNamespace(max_tokens=8192))
+        assert trainer.moe_cuda_graph_max_tokens == 8192
     for limit in (0, 1800, 32768, 65536):
         trainer.config = replace(config, moe_cuda_graph_max_tokens=limit)
         assert trainer.moe_cuda_graph_max_tokens == min(limit, 32768)
@@ -157,6 +161,13 @@ def _worker(rank: int, store: str) -> None:
         trainer.forward_backward(batches[0])
         trainer.zero_grad()
         assert sorted(graphs.buckets) == [1024, 1032]
+        # A larger workspace replaces all peer pointers, even for small batches.
+        original = graphs.plan
+        model.reserve_peer_workspace(1100)
+        assert original is not None and not original.uses_peer
+        trainer.forward_backward(batches[0])
+        trainer.zero_grad()
+        assert graphs.plan is not original and sorted(graphs.buckets) == [1024, 1032]
         cursor = rng.state_dict()
 
         def step() -> tuple[list[torch.Tensor], dict[str, int]]:

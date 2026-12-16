@@ -357,6 +357,10 @@ class MoEGraphs:
     def activate(self, tokens: int) -> Generator[None]:
         if self.tokens is not None:
             raise RuntimeError("Complete MoE backward before the next graphed forward")
+        # Growing the model's workspace closes its old plan between batches.
+        # Never launch kernels bound to the previous peer mappings.
+        if self.plan is not None and not self.plan.uses_peer:
+            self.close()
         if tokens > self.max_tokens:
             yield
             return
