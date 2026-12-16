@@ -201,6 +201,10 @@ class _Replica(Function):
     def backward(ctx: _ReplicaCtx, grad: Tensor) -> tuple[Tensor, None, None]:
         (ids,) = ctx.saved_tensors
         pool = ctx.pool
+        # Reduce a transposed bank's gradient in its own storage order.
+        flip = grad.ndim > 2 and not grad.is_contiguous() and grad.mT.is_contiguous()
+        if flip:
+            grad = grad.mT
         home, guest = grad.chunk(2)
         home = home.contiguous()
         buf = pool._reserve("parameters", guest.nbytes, guest.device)
@@ -213,7 +217,7 @@ class _Replica(Function):
         _reduce[(triton.cdiv(n, tile) * experts,)](
             home, out, ids, buf.pointers, pool.group.rank(), world, experts, n, tile
         )
-        return out, None, None
+        return out.mT if flip else out, None, None
 
 
 @dataclass(frozen=True, slots=True)

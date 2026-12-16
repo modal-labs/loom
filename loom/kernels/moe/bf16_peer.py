@@ -19,15 +19,17 @@ if TYPE_CHECKING:
 
 
 def weight_grads(
-    grad: Tensor, rows: Tensor | None, cu: Tensor, bias_grad: bool
+    grad: Tensor, rows: Tensor | None, cu: Tensor, bias_grad: bool, bank: Tensor | None
 ) -> tuple[Tensor | None, Tensor | None]:
     dw = db = None
     if rows is not None:
-        dw = (
-            F.grouped_mm(grad.T, rows, offs=cu[1:])
-            if rows.size(0)
-            else grad.new_zeros((cu.numel() - 1, grad.size(1), rows.size(1)))
-        )
+        if not rows.size(0):
+            dw = grad.new_zeros((cu.numel() - 1, grad.size(1), rows.size(1)))
+        elif bank is not None and bank.mT.is_contiguous():
+            # Match a transposed bank's storage so dW accumulates contiguously.
+            dw = F.grouped_mm(rows.T, grad, offs=cu[1:]).mT
+        else:
+            dw = F.grouped_mm(grad.T, rows, offs=cu[1:])
     if bias_grad:
         db = expert_bias_grad(grad, cu)
     return dw, db
@@ -109,5 +111,5 @@ class BF16GateUp(Function):
         dx, dshared = _return_gate_grad(
             grad, None, dlow, cu, dest, slots, _values(bank), ctx.plan
         )
-        dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[9])
+        dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[9], weight)
         return dx, dshared, None, None, None, None, dw, None, None, db

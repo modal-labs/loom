@@ -481,7 +481,7 @@ def _check_bf16(dev: torch.device) -> None:
 
 
 def _check_transposed_replicas(dev: torch.device) -> None:
-    from .replicas import ReplicaPool, replicate_experts
+    from .replicas import ReplicaPool, _Replica, replicate_experts
     from .torch_mlp import ReloadableWeight
 
     group = dist.group.WORLD
@@ -503,6 +503,21 @@ def _check_transposed_replicas(dev: torch.device) -> None:
         staged = gate.dequantize()
         assert staged.mT.is_contiguous()
         assert torch.equal(staged, expected)
+        # The reduced gradient stays in the bank's storage order.
+        grads = [
+            torch.randn(4, 48, 96, generator=generator.manual_seed(617 + r))
+            .to(dev, torch.bfloat16)
+            .mT
+            for r in range(2)
+        ]
+        leaf = bank.detach().requires_grad_()
+        (grad,) = torch.autograd.grad(
+            _Replica.apply(leaf, ids, pool), leaf, grads[rank]
+        )
+        wanted = grads[rank][:2].clone()
+        wanted[1] += grads[1 - rank][3]
+        assert grad.mT.is_contiguous()
+        assert torch.equal(grad, wanted)
     finally:
         pool.close()
 

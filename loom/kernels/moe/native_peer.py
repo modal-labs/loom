@@ -831,7 +831,7 @@ class _PeerDown(Function):
                     if dy.size(0)
                     else dy.new_empty((0, bank.size(-1)))
                 )
-                dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[10])
+                dw, db = weight_grads(dy, rows, cu, ctx.needs_input_grad[10], bank)
                 return (
                     da,
                     dy if residual_grad else None,
