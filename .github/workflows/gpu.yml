@@ -17,7 +17,7 @@ jobs:
   test:
     name: GPU tests (${{ matrix.gpu }})
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: modal-ubuntu-latest
     environment:
       name: gpu-ci
       deployment: false
