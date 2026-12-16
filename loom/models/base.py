@@ -121,7 +121,7 @@ class Model(nn.Module, ABC):
         self, config: TrainingConfig, *, pretrained: bool
     ) -> dict[str, object]:
         """Report effective arithmetic after the model has selected its kernels."""
-        experts = self.expert_precision(config.experts, pretrained=pretrained)
+        experts = self.expert_precision(pretrained=pretrained)
         if experts is None:
             return {}
         if "resident_dtype" not in experts:
@@ -135,9 +135,7 @@ class Model(nn.Module, ABC):
             else None,
         }
 
-    def expert_precision(
-        self, backend: str, pretrained: bool
-    ) -> dict[str, object] | None:
+    def expert_precision(self, pretrained: bool) -> dict[str, object] | None:
         return None
 
     @abstractmethod

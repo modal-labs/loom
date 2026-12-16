@@ -50,7 +50,7 @@ def test_hopper_routed_experts_use_transient_bf16(
         expected = InklingPackedWeight.quantize(expected, requested).dequantize()
 
     # Exercise the storage policy and routed forward on CPU without launching CUDA.
-    monkeypatch.setattr(experts, "require_training_gpu", lambda device: "hopper")
+    monkeypatch.setattr(experts, "training_gpu_family", lambda device: "hopper")
     model.configure_training(
         TrainingConfig(ep_backend="peer", expert_compute=requested)
     )
@@ -68,7 +68,7 @@ def test_hopper_routed_experts_use_transient_bf16(
     out = bank(states, ids, torch.full_like(ids, 0.5, dtype=torch.bfloat16))
     out.sum().backward()
     assert states.grad is not None and states.grad.isfinite().all()
-    precision = model.expert_precision("auto", pretrained=True)
+    precision = model.expert_precision(pretrained=True)
     assert precision["resident_dtype"] == expected_storage
     assert (
         precision["forward_arithmetic"]
@@ -76,6 +76,7 @@ def test_hopper_routed_experts_use_transient_bf16(
         == "bf16"
     )
     assert precision["weight_decode"] == "temporary_bf16_projection"
+    assert precision["projection_backend"] == "hopper_transient_bf16"
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

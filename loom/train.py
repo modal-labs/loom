@@ -84,7 +84,6 @@ class TrainingConfig:
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
     training_precision: DType = DType.BF16
-    experts: str = "auto"
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
     ep_backend: str | None = None
@@ -140,18 +139,14 @@ def prepare_model(
     if mxfp8 or getattr(model, "mxfp8_training", False):
         from .models.mxfp8 import configure_mxfp8_training
 
-        configure_mxfp8_training(model, enabled=mxfp8, experts=config.experts)
+        configure_mxfp8_training(model, enabled=mxfp8)
     configure = getattr(model, "configure_training", None)
     if configure is not None:
         configure(config)
     elif (
-        (
-            config.activation_checkpointing is not None
-            and config.activation_checkpointing.whole_layer
-        )
-        or config.experts not in ("auto", "eager")
-        or config.expert_compute != DType.BF16
-    ):
+        config.activation_checkpointing is not None
+        and config.activation_checkpointing.whole_layer
+    ) or config.expert_compute != DType.BF16:
         raise ValueError(
             "model must implement configure_training() for these execution settings"
         )

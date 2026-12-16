@@ -172,26 +172,6 @@ def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
         parse_args()
 
 
-@use_small_gpt_oss()
-def test_grouped_experts_require_gpt_oss_bf16(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from loom import bench
-
-    base = ["loom.bench", "--experts", "grouped", "--model"]
-    monkeypatch.setattr(sys, "argv", [*base, "custom:factory"])
-    with pytest.raises(SystemExit):
-        bench.parse_args()
-    assert "GPT-OSS preset" in capsys.readouterr().err
-    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--lora-rank", "0"])
-    with pytest.raises(SystemExit):
-        bench.parse_args()
-    assert "frozen expert weights" in capsys.readouterr().err
-    monkeypatch.setattr(sys, "argv", [*base, "gpt-oss-20b", "--dtype", "fp32"])
-    with pytest.raises(ValueError, match="BF16"):
-        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
-
-
 @pytest.mark.parametrize("model", ["gpt-oss-20b", "gpt-oss-120b"])
 def test_pretrained_cli_resolves_resident_expert_format(
     model: str,
@@ -201,22 +181,19 @@ def test_pretrained_cli_resolves_resident_expert_format(
 
     base = ["loom.bench", "--model", model, "--weights", "pretrained"]
     for flags, expected in (
-        ([], ("mxfp4", "fused")),
-        (["--expert-weights", "bf16"], ("bf16", "grouped")),
-        (["--lora-rank", "0"], ("bf16", "auto")),
-        (["--experts", "eager"], ("mxfp4", "eager")),
-        (["--experts", "cute"], ("bf16", "cute")),
-        (["--experts", "fused-tiles"], ("mxfp4", "fused-tiles")),
+        ([], "mxfp4"),
+        (["--expert-weights", "bf16"], "bf16"),
+        (["--lora-rank", "0"], "bf16"),
+        (["--expert-compute", "mxfp8"], "mxfp4"),
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         args = parse_args()
-        assert (args.expert_weights, args.experts) == expected
+        assert args.expert_weights == expected
         assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
     for flags in (
-        ["--expert-weights", "mxfp4", "--experts", "grouped"],
-        ["--expert-weights", "mxfp4", "--experts", "cute"],
         ["--expert-weights", "mxfp4", "--lora-rank", "0"],
-        ["--expert-weights", "bf16", "--experts", "fused"],
+        ["--expert-weights", "bf16", "--expert-compute", "mxfp4"],
+        ["--expert-compute", "mxfp4", "--lora-rank", "0"],
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         with pytest.raises(SystemExit):
@@ -263,7 +240,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
     assert baseline["activation_checkpointing"] == "preact_mxfp8"
-    assert baseline["experts"] == "eager"
+    assert baseline["expert_precision"]["projection_backend"] == "eager"
     assert (
         baseline["lora_adapters"]
         == [
@@ -298,7 +275,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch.setattr(
         sys,
         "argv",
-        [*command, "--activation-checkpointing", "layer", "--experts", "eager"],
+        [*command, "--activation-checkpointing", "layer"],
     )
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     checkpointed = json.loads(output.read_text())

@@ -87,11 +87,11 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
     )
     assert isinstance(model, GptOss)
     dense_count = batch_flop_count(model, [512, 514])
-    dense = model.expert_precision("eager", pretrained=True)
+    dense = model.expert_precision(pretrained=True)
     parameters = sum(p.numel() for p in model.parameters())
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
-    packed = model.expert_precision("eager", pretrained=True)
+    packed = model.expert_precision(pretrained=True)
     assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
     logical = packed["logical_projection_elements"]
@@ -107,9 +107,7 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
     )
 
 
-def test_packed_backend_switching_and_metadata() -> None:
-    pytest.importorskip("triton")
-    from loom.kernels.moe.mxfp4_mlp import fused_forward, tile_fused_forward
+def test_packed_reference_metadata() -> None:
     from loom.models.gpt_oss.experts import configure_experts
     from loom.models.gpt_oss.packed import PackedExperts
 
@@ -117,12 +115,11 @@ def test_packed_backend_switching_and_metadata() -> None:
     assert isinstance(model, GptOss)
     for layer in model.backbone.layers:
         layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
-    for backend, expected, decode in [
-        ("fused-tiles", tile_fused_forward, "inside_gemm_tile"),
-        ("fused", fused_forward, "temporary_bf16_projection"),
-        ("eager", PackedExperts.forward, "temporary_bf16_projection"),
-    ]:
-        configure_experts(model.backbone, backend)
-        assert model.backbone.layers[0].mlp.experts.forward.__func__ is expected
-        metadata = model.expert_precision(backend, pretrained=True)
-        assert metadata["weight_decode"] == decode
+    configure_experts(model.backbone)
+    assert (
+        model.backbone.layers[0].mlp.experts.forward.__func__ is PackedExperts.forward
+    )
+    assert (
+        model.expert_precision(pretrained=True)["weight_decode"]
+        == "temporary_bf16_projection"
+    )

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from loom.kernels.moe.cute_mlp import ExpertBank
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.expert_lora import ExpertLoRA
+    from loom.layers.moe import MoEPlan
 
     from .experts import DenseExperts
 
@@ -48,7 +49,7 @@ def eager_activation(
     ends: Tensor,
     source_lora: Tensor | None,
 ) -> tuple[Tensor, Tensor | None]:
-    """Activation and down adapter shared by eager and grouped GPT-OSS experts."""
+    """Activation and down adapter for the GPT-OSS reference path."""
     adapter = getattr(bank, "expert_lora", None)
     gate_delta = up_delta = groups = None
     if adapter is not None:
@@ -58,10 +59,17 @@ def eager_activation(
         )
     save = getattr(bank, "save_preactivation", None)
     if save is not None and pre.is_cuda:
-        from loom.kernels.moe.mxfp4_mlp import checkpointed_swiglu
+        from loom.kernels.moe.recompute import checkpointed_activation
 
-        return checkpointed_swiglu(
-            bank, pre, adapter, gate_delta, up_delta, ends, groups, save
+        if (bank.alpha, bank.limit) != (1.702, 7):
+            raise ValueError(
+                "GPT-OSS activation replay requires alpha=1.702 and limit=7"
+            )
+        if adapter is None:
+            return checkpointed_activation(pre, None, None, "clipped_swiglu", save)
+        assert gate_delta is not None and up_delta is not None
+        return adapter.checkpointed_down(
+            pre, gate_delta, up_delta, ends, groups, "clipped_swiglu", save
         )
     gate, up = pre[:, ::2], pre[:, 1::2]
     if gate_delta is not None and up_delta is not None:
@@ -77,6 +85,7 @@ class PackedExperts(BlockScaledModule):
     """HF checkpoint names and raw storage, with a differentiable grouped reference."""
 
     expert_lora: ExpertLoRA
+    moe_plan: MoEPlan
     gate_up_proj: BlockScaledTensor
     down_proj: BlockScaledTensor
     gate_up_proj_bias: nn.Parameter
@@ -85,7 +94,6 @@ class PackedExperts(BlockScaledModule):
     forward_dtype = DType.BF16
     _sharded = False
     grad_rng: SeedGenerator | None = None
-    projection_backend = "triton_decode_bf16_grouped_mm"
 
     def __init__(
         self,
@@ -287,6 +295,15 @@ class PackedExperts(BlockScaledModule):
 
     @property
     def precision_metadata(self) -> dict[str, Any]:
+        plan = getattr(self, "moe_plan", None)
+        if plan is None:
+            backend = "triton_decode_bf16_grouped_mm"
+        elif self.forward_dtype != DType.BF16:
+            backend = "cute_blockscaled_grouped_mm"
+        elif plan.backend == "cute":
+            backend = "cute_transient_bf16_grouped_mm"
+        else:
+            backend = "hopper_transient_bf16"
         return {
             "resident_format": {
                 DType.MXFP4: "mxfp4_e2m1_e8m0",
@@ -296,7 +313,7 @@ class PackedExperts(BlockScaledModule):
             "resident_dtype": self.storage_dtype.value,
             "forward_arithmetic": self.forward_dtype.value,
             "input_gradient_arithmetic": self.backward_dtype.value,
-            "projection_backend": self.projection_backend,
+            "projection_backend": backend,
         }
 
     def forward(

@@ -154,6 +154,11 @@ class MoEPlan:
     _replicas: ReplicaPool | None = None
 
     @property
+    def backend(self) -> str:
+        """Resolved local expert implementation."""
+        return self._backend
+
+    @property
     def uses_peer(self) -> bool:
         return self._peer is not None
 

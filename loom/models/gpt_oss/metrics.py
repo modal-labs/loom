@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from .model import GptOss
 
 
-def expert_precision(model: GptOss, backend: str, pretrained: bool) -> dict[str, Any]:
+def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
     banks = model.expert_banks()
     projection_tensors = [
         w for bank in banks for w in (bank.gate_up_proj, bank.down_proj)
@@ -29,8 +29,6 @@ def expert_precision(model: GptOss, backend: str, pretrained: bool) -> dict[str,
         metadata["weight_decode"] = (
             "native_blockscaled_mma"
             if packed[0].forward_dtype != "bf16"
-            else "inside_gemm_tile"
-            if backend == "fused-tiles"
             else "temporary_bf16_projection"
         )
         resident_bytes = sum(bank.resident_projection_bytes for bank in packed)
@@ -40,11 +38,12 @@ def expert_precision(model: GptOss, backend: str, pretrained: bool) -> dict[str,
             for w in projection_tensors
         )
         dtype = str(projection_tensors[0].dtype).removeprefix("torch.")
+        plan = getattr(banks[0], "moe_plan", None)
         metadata = {
             "resident_format": dtype,
             "forward_arithmetic": dtype,
             "input_gradient_arithmetic": dtype,
-            "projection_backend": backend,
+            "projection_backend": plan.backend if plan is not None else "eager",
         }
         if getattr(banks[0], "training_grad_rng", None) is not None:
             metadata.update(

@@ -141,12 +141,6 @@ class SparseMoESupport(RoutedModel):
     def configure_moe(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:
             raise ValueError("Qwen supports BF16 experts")
-        backend = {"eager": "torch", "grouped": "torch"}.get(
-            config.experts, config.experts
-        )
-        if backend not in {"auto", "torch", "cute"}:
-            raise ValueError(f"unknown Qwen expert backend {config.experts!r}")
-        self._expert_backend = backend
         policy = config.activation_checkpointing
         blocks = self._moe_blocks()
         self._save_preactivation = policy.preactivation if policy else None

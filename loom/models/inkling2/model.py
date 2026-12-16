@@ -83,10 +83,7 @@ class Inkling2(Model):
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
             raise ValueError("Inkling 2 requires unsharded local expert banks")
-        if (
-            config.experts not in ("auto", "eager")
-            or config.expert_compute != DType.BF16
-        ):
+        if config.expert_compute != DType.BF16:
             raise ValueError("Inkling 2 selects expert kernels by checkpoint layer")
         policy = config.activation_checkpointing
         cp = config.parallelism.cp
@@ -153,7 +150,7 @@ class Inkling2(Model):
             self.moe_plan = None
         self.peer_tokens_per_rank = 0
 
-    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
         banks = [layer.mlp.experts for layer in self.decoder_layers()]
         return {
             "resident_dtype": tuple(dict.fromkeys(b.w13_weight.format for b in banks)),
