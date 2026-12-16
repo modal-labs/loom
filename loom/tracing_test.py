@@ -50,7 +50,9 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> N
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90))]
+)
 def test_default_trace_labels_layers_head_chunks_and_optimizer(
     tmp_path: Path,
     device: str,
@@ -108,8 +110,8 @@ def _check_trace_labels(tmp_path: Path, device: str) -> None:
     "activities",
     [
         "cpu",
-        pytest.param("cuda", marks=pytest.mark.gpu),
-        pytest.param("cpu,cuda", marks=pytest.mark.gpu),
+        pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90)),
+        pytest.param("cpu,cuda", marks=pytest.mark.gpu(sm_min=90)),
     ],
 )
 @reference_attention()

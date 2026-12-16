@@ -160,7 +160,7 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
 @pytest.mark.parametrize("active", [(), (0, 0, 2)])
 @pytest.mark.parametrize(
     "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)],
+    ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90))],
 )
 def test_dcp_restores_lazy_adamw_slots(
     tmp_path: Path, active: tuple[int, ...], device: str
