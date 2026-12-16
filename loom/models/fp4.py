@@ -150,7 +150,7 @@ class FP4Model(RoutedModel):
     _compute = DType.MXFP4
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.experts not in ("auto", "cute") or config.expert_compute not in (
+        if config.expert_compute not in (
             DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
             self._compute,
         ):
@@ -160,7 +160,6 @@ class FP4Model(RoutedModel):
         policy = config.activation_checkpointing
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
-        self._expert_backend = "cute"
         if config.expert_grad_rounding == "stochastic":
             from loom.kernels.rounding_rng import SeedGenerator
 
@@ -185,9 +184,9 @@ class FP4Model(RoutedModel):
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
-    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
         return {
-            **super().expert_precision(backend, pretrained),
+            **super().expert_precision(pretrained),
             "resident_dtype": self._compute,
             "forward_arithmetic": self._compute,
             "input_gradient_arithmetic": DType.MXFP8,

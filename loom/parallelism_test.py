@@ -85,10 +85,9 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     assert bench.parse_args().head_chunk_size == 0
 
 
-@pytest.mark.parametrize(("major", "backend"), [(9, "auto"), (10, "cute")])
+@pytest.mark.parametrize("major", [9, 10])
 def test_peer_default_requires_a_local_supported_fabric(
     major: int,
-    backend: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
@@ -112,20 +111,15 @@ def test_peer_default_requires_a_local_supported_fabric(
     for dtype in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
         monkeypatch.setattr(sys, "argv", [*argv, dtype])
         args = bench.parse_args()
-        assert (args.ep_backend, args.experts) == ("peer", backend)
+        assert args.ep_backend == "peer"
         assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-        if major == 9:
-            assert args.expert_weights == "mxfp4"
+        assert args.expert_weights == "mxfp4"
     monkeypatch.setattr(
         sys, "argv", [*argv, "bf16", "--cp", "2", "--expert-weights", "bf16"]
     )
     args = bench.parse_args()
     assert args.parallelism == Parallelism(num_gpus=2, ep=2, cp=2)
-    assert (args.ep_backend, args.experts, args.expert_weights) == (
-        "peer",
-        backend,
-        "bf16",
-    )
+    assert (args.ep_backend, args.expert_weights) == ("peer", "bf16")
     monkeypatch.setattr(sys, "argv", [*argv, "bf16", "--ep-backend", "torch"])
     args = bench.parse_args()
     assert args.ep_backend == "torch"

@@ -206,7 +206,6 @@ class RoutedModel(Model):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    _expert_backend = "auto"
     _expert_lora_capacity = 0
 
     _compute = DType.BF16
@@ -275,7 +274,7 @@ class RoutedModel(Model):
         plan = build_moe_plan(
             bank.down_proj.device,
             group=group,
-            backend=self._expert_backend,
+            backend="cute" if self._compute.is_block_scaled else "auto",
             ordered_bf16_sum=self._ordered_sum,
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
@@ -303,8 +302,6 @@ class RoutedModel(Model):
             raise ValueError("expert parallelism is already configured")
         if backend not in {"torch", "peer"}:
             raise ValueError("EP requires torch or peer")
-        if backend == "peer" and self._expert_backend == "torch":
-            raise ValueError("peer EP requires the auto or cute expert backend")
         banks = self.expert_banks()
         count, remainder = divmod(banks[0].total_experts, ep.group.size())
         if remainder:
@@ -352,7 +349,7 @@ class RoutedModel(Model):
                 bank.moe_plan = None
             self.peer_tokens_per_rank = 0
 
-    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, object]:
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
         bank = self.expert_banks()[0]
         compute = DType.MXFP8 if bank.training_grad_rng is not None else DType.BF16
         return {

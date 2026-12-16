@@ -12,7 +12,7 @@ from ..layers.linear import Linear, MXFP8Linear
 from .base import Model
 
 
-def configure_mxfp8_training(model: nn.Module, *, enabled: bool, experts: str) -> None:
+def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
     """Bind one checkpointed Philox cursor per rank before EP and FSDP setup."""
     layers = getattr(model, "decoder_layers", None)
     if not isinstance(model, Model) or layers is None:
@@ -24,8 +24,6 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool, experts: str) -
             raise ValueError(
                 "MXFP8 training requires a fully trainable decoder without LoRA"
             )
-        if banks and experts not in ("auto", "cute"):
-            raise ValueError("MXFP8 training requires auto or cute experts")
         head = model.lm_head
         if not isinstance(head, nn.Linear) or head.weight.dtype != torch.bfloat16:
             raise ValueError("MXFP8 training requires BF16 model weights")

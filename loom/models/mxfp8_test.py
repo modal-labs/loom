@@ -27,10 +27,10 @@ def test_training_precision_is_independent_of_storage_and_transport(
     assert isinstance(model, Qwen3_5Moe)
     original = dict(model.named_parameters())
     with pytest.raises(ValueError, match="Blackwell"):
-        configure_mxfp8_training(model, enabled=True, experts="auto")
+        configure_mxfp8_training(model, enabled=True)
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
     model.rounding_rng = SeedGenerator(42)
-    configure_mxfp8_training(model, enabled=True, experts="auto")
+    configure_mxfp8_training(model, enabled=True)
     assert dict(model.named_parameters()) == original
     assert all(
         bank.training_grad_rng is model.rounding_rng for bank in model.expert_banks()
@@ -55,7 +55,7 @@ def test_training_precision_is_independent_of_storage_and_transport(
         prefix + "linear_attn.in_proj_a.weight",
     ):
         assert policies[name].forward == DType.BF16
-    configure_mxfp8_training(model, enabled=False, experts="auto")
+    configure_mxfp8_training(model, enabled=False)
     assert all(
         p.forward != DType.MXFP8 for p in configure_parameter_numerics(model).values()
     )
@@ -64,6 +64,6 @@ def test_training_precision_is_independent_of_storage_and_transport(
 def test_mxfp8_requires_full_training() -> None:
     model = build_model("qwen3.5-4b", device="meta", weights="pretrained", lora_rank=8)
     with pytest.raises(ValueError, match="without LoRA"):
-        configure_mxfp8_training(model, enabled=True, experts="auto")
+        configure_mxfp8_training(model, enabled=True)
     with pytest.raises(ValueError, match="training_precision"):
         TrainingConfig(training_precision=DType.NVFP4)

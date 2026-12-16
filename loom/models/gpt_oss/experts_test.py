@@ -10,7 +10,7 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.layers import build_moe_plan
 from loom.models.gpt_oss import configure_gpt_oss_training
-from loom.models.gpt_oss.experts import grouped_forward
+from loom.models.gpt_oss.experts import routed_forward
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel
 from loom.train import ActivationCheckpointing
@@ -61,7 +61,13 @@ def compare_expert_bank(
     grad = torch.randn_like(x)
     expected = experts(x, routes, scores)
     wanted = torch.autograd.grad(expected, (x, scores), grad)
-    actual = grouped_forward(experts, x, routes, scores)
+    experts.moe_plan = build_moe_plan(
+        device,
+        activation="clipped_swiglu",
+        ordered_bf16_sum=dtype == torch.bfloat16,
+        save_preactivation=None,
+    )
+    actual = routed_forward(experts, x, routes, scores)
     observed = torch.autograd.grad(actual, (x, scores), grad)
     return {
         "expert_rows": torch.bincount(routes.flatten(), minlength=6).tolist(),
@@ -71,22 +77,25 @@ def compare_expert_bank(
     }
 
 
-def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterErrors:
+def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
     torch.manual_seed(29)
     base = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=rank)
     with torch.no_grad():
         for name, p in base.named_parameters():
             if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
                 p.normal_(std=0.01)
-    grouped = deepcopy(base)
-    configure_gpt_oss_training(grouped, experts=backend)
-    configure_gpt_oss_training(
-        base, activation_checkpointing=ActivationCheckpointing.LAYER
+    routed = deepcopy(base)
+    configure_gpt_oss_training(routed)
+    expected_backend = (
+        "cute" if torch.cuda.get_device_capability()[0] == 10 else "torch"
     )
-    assert all(
-        bank.save_preactivation == DType.MXFP8 for bank in grouped.expert_banks()
+    assert (
+        routed.expert_precision(pretrained=False)["projection_backend"]
+        == expected_backend
     )
-    assert grouped.state_dict().keys() == base.state_dict().keys()
+    assert all(bank.save_preactivation == DType.MXFP8 for bank in routed.expert_banks())
+    base.set_layer_checkpointing(ActivationCheckpointing.LAYER)
+    assert routed.state_dict().keys() == base.state_dict().keys()
     ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
 
     def evaluate(
@@ -102,7 +111,7 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterEr
         return vals, gradients
 
     expected, wanted = evaluate(base)
-    actual, observed = evaluate(grouped)
+    actual, observed = evaluate(routed)
     assert observed.keys() == wanted.keys()
     return {
         "logprobs": relative_error(actual, expected),
@@ -112,55 +121,37 @@ def compare_adapter_model(backend: str = "grouped", rank: int = 8) -> _AdapterEr
     }
 
 
-def test_grouped_dispatch_matches_eager_with_empty_and_uneven_experts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("transformers")
-
-    # Test routing and autograd independently of a CUDA-specific grouped kernel.
-    def grouped_mm(
-        x: torch.Tensor, w: torch.Tensor, *, offs: torch.Tensor
-    ) -> torch.Tensor:
-        chunks = x.tensor_split(offs[:-1].tolist())
-        return torch.cat(
-            [rows @ matrix for rows, matrix in zip(chunks, w, strict=True)]
-        )
-
-    monkeypatch.setattr(torch.nn.functional, "grouped_mm", grouped_mm, raising=False)
+def test_routed_dispatch_matches_eager_with_empty_and_uneven_experts() -> None:
     errors = compare_expert_bank("cpu", torch.float32, 64)
     assert errors["expert_rows"][-1] == 0
     for k in ("output", "hidden_gradient", "routing_score_gradient"):
         assert errors[k]["relative_l2"] < 1e-5
 
 
-@pytest.mark.gpu
-def test_native_grouped_bf16_cuda() -> None:
+@pytest.mark.gpu(sm_min=90)
+def test_routed_bf16_cuda() -> None:
     if not hasattr(torch.nn.functional, "grouped_mm"):
         pytest.skip("requires torch.nn.functional.grouped_mm")
     pytest.importorskip("transformers")
     bank = compare_expert_bank("cuda", torch.bfloat16, 2880)
     for k in ("output", "hidden_gradient", "routing_score_gradient"):
         assert bank[k]["relative_l2"] < 0.02
-    model = compare_adapter_model()
-    assert model["logprobs"]["relative_l2"] < 0.005
-    assert max(x["relative_l2"] for x in model["adapter_gradients"].values()) < 0.05
 
 
-@pytest.mark.gpu(sm=(100, 103))
-def test_cute_gpt_oss_model_forward_backward() -> None:
+@pytest.mark.gpu(sm_min=90)
+def test_gpt_oss_model_forward_backward() -> None:
     pytest.importorskip("quack")
     pytest.importorskip("transformers")
     # Full training checks both checkpoint-native base matrices and the two
     # trainable expert biases. Rank 8 additionally checks all six LoRA factors.
     for rank in (0, 8):
-        model = compare_adapter_model("cute", rank=rank)
+        model = compare_adapter_model(rank=rank)
         assert model["logprobs"]["relative_l2"] < 0.005
         for name, diff in model["adapter_gradients"].items():
             assert diff["relative_l2"] < 0.06, (name, diff)
 
 
 def test_routed_rejects_expert_factor_override_before_kernel_launch() -> None:
-    from loom.models.gpt_oss.experts import routed_forward
 
     pytest.importorskip("transformers")
     model = build_test_gpt_oss(

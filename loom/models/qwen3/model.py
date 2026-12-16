@@ -54,11 +54,7 @@ class Qwen3(TransformersDecoder):
     def configure_training(self, config: TrainingConfig) -> None:
         from .dense import configure_dense
 
-        if (
-            config.parallelism.ep > 1
-            or config.experts not in {"auto", "eager"}
-            or config.expert_compute != DType.BF16
-        ):
+        if config.parallelism.ep > 1 or config.expert_compute != DType.BF16:
             raise ValueError("Dense Qwen3 requires EP1 and no expert kernels")
         policy = config.activation_checkpointing
         configure_dense(

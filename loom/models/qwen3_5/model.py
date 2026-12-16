@@ -204,11 +204,7 @@ class Qwen3_5(Model):
         self._configure_mlp(config)
 
     def _configure_mlp(self, config: TrainingConfig) -> None:
-        if (
-            config.parallelism.ep != 1
-            or config.expert_compute != DType.BF16
-            or config.experts not in ("auto", "eager")
-        ):
+        if config.parallelism.ep != 1 or config.expert_compute != DType.BF16:
             raise ValueError("Dense Qwen has no experts and requires EP1")
         policy = config.activation_checkpointing
         for layer in self.backbone.layers:

@@ -188,9 +188,6 @@ class Glm5(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:
             raise ValueError("GLM-5.3 uses BF16 experts")
-        if config.experts not in ("auto", "torch", "cute"):
-            raise ValueError(f"Unknown GLM expert backend {config.experts!r}")
-        self._expert_backend = config.experts
         policy = config.activation_checkpointing
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None

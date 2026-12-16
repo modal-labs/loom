@@ -119,28 +119,8 @@ class GptOss(TransformersDecoder):
             raise ValueError("Attention LoRA requires all Q/K/V/O projections")
 
     def configure_training(self, config: TrainingConfig) -> None:
-        from .packed import PackedExperts
-
-        weight = self.backbone.embed_tokens.weight
-        accelerated = weight.is_cuda and weight.dtype == torch.bfloat16
-        experts = config.experts
-        # Peer routing selects the family-specific expert kernel in the MoE plan.
-        if (
-            experts == "auto"
-            and config.ep_backend != "peer"
-            and config.expert_compute == DType.BF16
-        ):
-            if not accelerated:
-                experts = "eager"
-            elif isinstance(self.expert_banks()[0], PackedExperts):
-                experts = "fused"
-            elif require_training_gpu(weight.device) == "blackwell":
-                experts = "cute"
-            elif self.lora_adapters:
-                experts = "grouped"
         configure_gpt_oss_training(
             self,
-            experts=experts,
             expert_compute=config.expert_compute,
             expert_grad_rounding=config.expert_grad_rounding,
             activation_checkpointing=config.activation_checkpointing,
@@ -172,7 +152,7 @@ class GptOss(TransformersDecoder):
         if backend != "torch":
             bank = self.backbone.layers[0].mlp.experts
             if getattr(bank.forward, "__func__", None) is not routed_forward:
-                raise ValueError("peer EP requires the auto or cute expert backend")
+                raise ValueError("peer EP requires routed BF16 or block-scaled experts")
             if tokens_per_rank is not None and tokens_per_rank < 1:
                 raise ValueError("peer EP needs a positive token capacity per rank")
         shard_experts(self.backbone, ep.group)
@@ -308,10 +288,10 @@ class GptOss(TransformersDecoder):
             rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
         )
 
-    def expert_precision(self, backend: str, pretrained: bool) -> dict[str, Any]:
+    def expert_precision(self, pretrained: bool) -> dict[str, Any]:
         from .metrics import expert_precision
 
-        return expert_precision(self, backend, pretrained)
+        return expert_precision(self, pretrained)
 
     def expert_row_counts(
         self,
@@ -338,7 +318,6 @@ def configure_gpt_oss_training(
     *,
     activation_checkpointing: ActivationCheckpointing
     | None = ActivationCheckpointing.PREACT_MXFP8,
-    experts: str = "eager",
     expert_compute: DType = DType.BF16,
     expert_grad_rounding: str = "stochastic",
 ) -> None:
@@ -355,7 +334,7 @@ def configure_gpt_oss_training(
     save = activation_checkpointing.preactivation if activation_checkpointing else None
     for bank in model.expert_banks():
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
-    expert_compute = configure_experts(model.backbone, experts, compute=expert_compute)
+    expert_compute = configure_experts(model.backbone, compute=expert_compute)
     rng = None
     if (
         expert_compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8)

@@ -231,9 +231,9 @@ LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients al
 
 Benchmarks report the resolved [per-parameter policies](loom/parameter_policy.py) under `numerics`.
 
-GPT-OSS and Qwen3 automatically fuse compatible frozen BF16 attention and normalization layers on CUDA.
+Loom selects expert kernels from the GPU and weight format when preparing the model. GPT-OSS and Qwen3 automatically fuse compatible frozen BF16 attention and normalization layers on CUDA.
 
-For GPT-OSS LoRA, `--expert-weights` selects the checkpoint format. `--expert-compute` selects BF16, MXFP8, MXFP4 or NVFP4. Blackwell runs all four natively. Hopper decodes quantized experts to BF16. Benchmarks report requested precision, storage and compute separately.
+For GPT-OSS LoRA, `--expert-weights` selects the resident weight format (MXFP4 by default). `--expert-compute` selects BF16, MXFP8, MXFP4 or NVFP4. Blackwell runs all four natively. Hopper decodes quantized experts to BF16. Benchmarks report requested precision, storage and compute separately.
 
 Custom models select kernels via `configure_training(config)` and expose blocks via `decoder_layers()`. EP uses `expert_sharded_parameters()` for ownership and `expert_banks()` for expert FSDP.
 
