@@ -127,7 +127,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))
-def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
+def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     np = pytest.importorskip("numpy")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
@@ -144,7 +144,6 @@ def test_packed_fa4_separates_chats_and_matches_fused_head_gradients() -> None:
     configure_gpt_oss_training(
         model, activation_checkpointing=ActivationCheckpointing.LAYER
     )
-    setattr(model.lm_head, "loom_head_backend", "fused")
     separate = deepcopy(model)
     lengths = [139, 25, 57]
     physical = [143, 25, 62]

@@ -76,7 +76,6 @@ def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
             torch.nn.init.normal_(param, std=0.02)
     config = TrainingConfig(
         experts="cute",
-        head_backend="combined",
         head_chunk_size=32,
     )
     ids = torch.randint(exact.vocab_size, (2, 49), device="cuda")

@@ -749,11 +749,7 @@ def _forward_batch(
 def _sft_objective(
     model: nn.Module, batch: dict[str, Any], head_chunk_size: int, scale: float
 ) -> tuple[Tensor, Tensor]:
-    chunked_sft = (
-        head_chunk_size > 0
-        and getattr(model, "supports_chunked_sft", False)
-        and getattr(model.lm_head, "loom_head_backend", "eager") != "fused"
-    )
+    chunked_sft = head_chunk_size > 0 and getattr(model, "supports_chunked_sft", False)
 
     output = _forward_batch(
         model, batch, head_chunk_size, loss_scale=scale if chunked_sft else None

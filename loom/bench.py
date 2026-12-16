@@ -174,11 +174,6 @@ def parse_args() -> argparse.Namespace:
         help="target rows per head chunk (default 4096 for CP or Inkling 2, otherwise full logits)",
     )
     parser.add_argument(
-        "--head-backend",
-        choices=["eager", "fused", "quack", "combined"],
-        help="chunked vocabulary loss (combined for BF16 LoRA with FP32 logits, quack for trainable heads, fused for frozen weights)",
-    )
-    parser.add_argument(
         "--fuse-dense",
         action="store_true",
         help="enable fused dense operations on supported LoRA presets",
@@ -371,41 +366,6 @@ def parse_args() -> argparse.Namespace:
             Model.cp_head_chunk_size
             if (args.cp > 1 and args.model in MODEL_NAMES) or chunked_head
             else 0
-        )
-    adapts_head = (
-        any(slot["train_unembed"] for slot in args.lora_adapters)
-        if args.lora_adapters is not None
-        else args.model in MODEL_NAMES and args.lora_rank > 0
-    )
-    if args.head_backend is None:
-        if (
-            preset is not None
-            and args.lora_rank == 0
-            and args.head_chunk_size
-            and args.dtype in ("auto", "bf16")
-        ):
-            args.head_backend = "quack"
-        elif chunked_head and args.head_chunk_size:
-            args.head_backend = "combined" if adapts_head else "fused"
-        else:
-            args.head_backend = "eager"
-    if args.head_backend in {"quack", "combined"} and (
-        args.head_chunk_size <= 0 or args.model not in MODEL_NAMES
-    ):
-        parser.error(
-            f"--head-backend {args.head_backend} requires a preset and positive --head-chunk-size"
-        )
-    if args.head_backend == "combined" and not adapts_head:
-        parser.error("--head-backend combined requires LoRA on the output head")
-    if args.head_backend == "fused" and adapts_head:
-        parser.error(
-            "--head-backend fused requires a frozen head. Set train_unembed to false for every adapter in --lora-adapters"
-        )
-    if args.head_backend == "fused" and (
-        args.model not in PRESETS or not args.lora_rank or args.head_chunk_size <= 0
-    ):
-        parser.error(
-            "--head-backend fused requires a LoRA preset and positive --head-chunk-size"
         )
     if args.experts in {"fused", "fused-tiles"} and args.expert_weights != "mxfp4":
         parser.error(f"--experts {args.experts} requires --expert-weights mxfp4")
@@ -638,8 +598,6 @@ def _benchmark(
     if dtype != torch.bfloat16:
         if args.fuse_dense:
             raise ValueError("--fuse-dense requires BF16")
-        if args.head_backend in {"fused", "quack", "combined"}:
-            raise ValueError(f"--head-backend {args.head_backend} requires BF16")
         if args.experts in {"auto", "grouped", "cute"}:
             raise ValueError(f"--experts {args.experts} requires BF16")
         if args.expert_weights == "mxfp4":
@@ -675,7 +633,6 @@ def _benchmark(
         ep_backend=args.ep_backend,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
-        head_backend=args.head_backend,
         head_chunk_size=args.head_chunk_size,
     )
     trainer = stack.enter_context(
@@ -968,7 +925,6 @@ def _benchmark(
         else args.lora_adapters,
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
-        "head_backend": args.head_backend,
         "cp_layout": ContextLayout.ZIGZAG if cp > 1 else None,
         "cp_attention_strategy": getattr(model, "cp_attention_strategy", None)
         if cp > 1
@@ -1030,10 +986,6 @@ def _benchmark(
             )
     if args.weights == "pretrained" and preset is not None:
         report.update(checkpoint=preset.checkpoint, revision=preset.revision)
-    if args.head_backend == "fused":
-        report["head_gradient_schedule"] = (
-            "Each chunk computes its per-target hidden-state adjoint during forward. Backward scales it by the upstream loss gradient."
-        )
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

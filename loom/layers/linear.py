@@ -242,7 +242,6 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
     bias: nn.Parameter | None
-    loom_head_backend: str
     lora_target: str | None = None
 
     def __init__(
