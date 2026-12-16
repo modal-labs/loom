@@ -103,10 +103,6 @@ Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
 tokenizer and alternate sliding-window and full attention. On Blackwell,
 the runs above used MXFP4 experts and MXFP8 input gradients.
 
-The [native decoder](decoder.py) uses QuACK RMSNorm to apply the GPT-OSS
-gain in FP32 before rounding to BF16. Attention uses per-head sinks and
-rotates Q and K together.
-
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
 ```bash
@@ -117,10 +113,6 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3-8b --cp 2 --fsdp 2 \
     --context-length 32768 --microbatch-tokens 131072 --steps 2
 ```
-
-Dense Qwen3 shares the [native decoder](decoder.py) with GPT-OSS. Its
-RMSNorm rounds to BF16 before applying the gain. Loom fuses Q/K
-normalization with rotary embedding and uses the shared gated MLP.
 
 FP8 presets require pretrained weights, BF16 activations and LoRA. Loom
 stores E4M3 weights with one scale per 128×128 block. FSDP shards must align
