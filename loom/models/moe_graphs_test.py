@@ -40,7 +40,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
             hidden_size=256,
             vocab_size=128,
             pad_token_id=127,
-            num_hidden_layers=2 if case == "recurrent" else 1,
+            num_hidden_layers=2 if case in ("kimi-layer", "recurrent") else 1,
             num_experts_per_tok=2,
             first_k_dense_replace=0,
             n_routed_experts=4,
@@ -89,12 +89,12 @@ def _worker(rank: int, store: str, case: str) -> None:
         microbatch_tokens=2048,
     )
     with loom.Trainer(model.to(device), config) as trainer:
-        trainer.forward_backward(
-            loom.Microbatch(torch.randint(128, (1, 2048), device=device))
-        )
+        warmup = torch.randint(128, (1, 2048), device=device)
+        trainer.forward_backward(loom.Microbatch(warmup))
         trainer.zero_grad()
-        batch = loom.Microbatch(torch.randint(128, (1, 260), device=device))
-        check_moe_replay(trainer, lambda: trainer.forward_backward(batch)["loss_sum"])
+        mb = loom.Microbatch(torch.randint(128, (1, 260), device=device))
+        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb)["loss_sum"])
+        assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()
 
 
