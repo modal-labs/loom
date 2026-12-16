@@ -94,24 +94,36 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("pairs", [None, ((256, 768), (256, 1280))])
+@pytest.mark.parametrize(
+    ("dim", "heads", "rows", "queries", "keys", "pairs"),
+    [
+        # Two key prefixes are too few chains for the SM rule to pack full groups.
+        (64, 8, 2, 256, 768, None),
+        (64, 8, 1, 512, 2048, ((256, 768), (256, 1280))),
+        # One hdim-256 row of 48 query tiles takes pack 4.
+        (256, 16, 1, 6144, 12288, None),
+    ],
+)
 def test_fa4_key_prefix_backward_is_repeatable(
+    dim: int,
+    heads: int,
+    rows: int,
+    queries: int,
+    keys: int,
     pairs: tuple[tuple[int, int], ...] | None,
 ) -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(79)
-    # Two key prefixes are too few chains for the SM rule to pack full groups.
-    rows, queries, keys = (2, 256, 768) if pairs is None else (1, 512, 2048)
     q, k, v = (
         torch.randn(
-            rows, n, h, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            rows, n, h, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
-        for n, h in ((queries, 8), (keys, 2), (keys, 2))
+        for n, h in ((queries, heads), (keys, 2), (keys, 2))
     )
     dy = torch.randn_like(q)
 
     def backward() -> tuple[torch.Tensor, ...]:
-        y = fa4_attention(q, k, v, 0.125, None, None, None, query_key_lengths=pairs)
+        y = fa4_attention(q, k, v, dim**-0.5, None, None, None, query_key_lengths=pairs)
         return torch.autograd.grad(y, (q, k, v), dy)
 
     reference = backward()

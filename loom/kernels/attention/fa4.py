@@ -54,13 +54,14 @@ def _grouped_backward_config(
     group = q.size(-2) // k.size(-2)
     if not deterministic or group > 16:
         return None
-    # CP key prefixes favor the full group, past FA4's 24-tile hdim-256 head loop.
-    prefix = (
-        sequences > 1
-        and not local
-        and k.size(-3) >= 2 * q.size(-3)
-        and (q.size(-1) < 256 or longest > 3072)
-    )
+    # CP key prefixes favor the full group; hdim 256 wants pack 4 from 48 query tiles.
+    prefix = not local and k.size(-3) >= 2 * q.size(-3)
+    wide = prefix and q.size(-1) >= 256 and longest >= 6144
+    if wide:
+        prefix = sequences > 1 or longest < 10240
+    else:
+        prefix = prefix and sequences > 1 and (q.size(-1) < 256 or longest > 3072)
+    pack = min(group, 4) if wide else group
     # Ordered dQ reductions form one chain per sequence and packed head.
     # Let FA4 choose a smaller pack if full groups would leave SMs idle.
     gpu = torch.cuda.get_device_properties(q.device)
@@ -80,11 +81,11 @@ def _grouped_backward_config(
             local=local,
             deterministic=deterministic,
             has_cu_seqlens=varlen,
-            requested_pack_gqa=group,
+            requested_pack_gqa=pack,
         )
     )
-    # FA4 checks the architecture and whether the group divides the tile.
-    return config if config.pack_factor == group else None
+    # FA4 checks the architecture and whether the pack divides the tile.
+    return config if config.pack_factor == pack else None
 
 
 @triton.jit
