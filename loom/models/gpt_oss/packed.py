@@ -47,16 +47,13 @@ def eager_activation(
     states: Tensor,
     tokens: Tensor,
     ends: Tensor,
-    source_lora: Tensor | None,
 ) -> tuple[Tensor, Tensor | None]:
     """Activation and down adapter for the GPT-OSS reference path."""
     adapter = getattr(bank, "expert_lora", None)
     gate_delta = up_delta = groups = None
     if adapter is not None:
         adapter, groups = adapter.route_rows(tokens, ends)
-        gate_delta, up_delta = adapter.gate_up(
-            states, tokens, ends, groups, source_lora
-        )
+        gate_delta, up_delta = adapter.gate_up(states, tokens, ends, groups)
     save = bank.save_preactivation
     if save is not None and pre.is_cuda:
         from loom.kernels.moe.recompute import checkpointed_activation
@@ -322,7 +319,6 @@ class PackedExperts(BlockScaledModule):
         hidden_states: Tensor,
         router_indices: Tensor,
         routing_weights: Tensor,
-        source_lora: Tensor | None = None,
     ) -> Tensor:
         if self.moe_plan is not None:
             from .experts import routed_forward
@@ -339,9 +335,7 @@ class PackedExperts(BlockScaledModule):
         x = states.index_select(0, tokens)
         gate_up = reference_projection(x, ends, *self.gate_up_proj.parts)
         gate_up = gate_up + self.gate_up_proj_bias.index_select(0, experts)
-        activated, down_delta = eager_activation(
-            self, gate_up, states, tokens, ends, source_lora
-        )
+        activated, down_delta = eager_activation(self, gate_up, states, tokens, ends)
         out = reference_projection(activated, ends, *self.down_proj.parts)
         out = out + self.down_proj_bias.index_select(0, experts)
         if down_delta is not None:

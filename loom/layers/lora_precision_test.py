@@ -66,10 +66,8 @@ def test_default_dense_path_inherits_ambient_autocast() -> None:
 
 
 @pytest.mark.parametrize("same_shared_dtype", [True, False])
-@pytest.mark.parametrize("source_projection", [False, True])
 def test_expert_factor_precision_matches_individual_gemms(
     same_shared_dtype: bool,
-    source_projection: bool,
 ) -> None:
     torch.manual_seed(107)
     adapter = ExpertLoRA(hidden=19, intermediate=17, experts=3, rank=5, device="cpu")
@@ -119,8 +117,7 @@ def test_expert_factor_precision_matches_individual_gemms(
     reference_grads = torch.autograd.grad(expected, (x, activated, *params), probes)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         with patch.object(F, "linear", wraps=F.linear) as linear:
-            shared = adapter.source_gate_up(x) if source_projection else None
-            gate, up = adapter.gate_up(x, tokens, ends, source_lora=shared)
+            gate, up = adapter.gate_up(x, tokens, ends)
         assert linear.call_count == (1 if same_shared_dtype else 2)
         result = (gate, up, adapter.down(activated, ends))
     for actual, wanted in zip(result, expected, strict=True):

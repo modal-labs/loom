@@ -53,13 +53,10 @@ class DenseExperts(nn.Module):
         hidden_states: Tensor,
         router_indices: Tensor,
         routing_weights: Tensor,
-        source_lora: Tensor | None = None,
     ) -> Tensor:
         if self.moe_plan is not None:
             return routed_forward(self, hidden_states, router_indices, routing_weights)
-        return eager_forward(
-            self, hidden_states, router_indices, routing_weights, source_lora
-        )
+        return eager_forward(self, hidden_states, router_indices, routing_weights)
 
 
 class Router(nn.Module):
@@ -197,7 +194,6 @@ def eager_forward(
     hidden_states: Tensor,
     router_indices: Tensor,
     routing_weights: Tensor,
-    source_lora: Tensor | None = None,
 ) -> Tensor:
     """Use the original [expert, in, out] parameters and the HF top-k router scores."""
     from loom.kernels.moe.grouped_linear import split_mm
@@ -214,9 +210,7 @@ def eager_forward(
     x = states.index_select(0, token_ids)
     gate_up = split_mm(x, self.gate_up_proj, offs=offsets)
     gate_up = gate_up + self.gate_up_proj_bias[expert_ids]
-    activated, down_delta = eager_activation(
-        self, gate_up, states, token_ids, offsets, source_lora
-    )
+    activated, down_delta = eager_activation(self, gate_up, states, token_ids, offsets)
     y = split_mm(activated, self.down_proj, offs=offsets)
     y = y + self.down_proj_bias[expert_ids]
     if down_delta is not None:

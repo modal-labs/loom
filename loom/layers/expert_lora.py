@@ -160,62 +160,20 @@ class ExpertLoRA(nn.Module):
         up = F.linear(states.to(ua), up_a.to(ua))
         return torch.cat((gate, up), dim=1)
 
-    def source_gate_up(self, states: Tensor) -> Tensor:
-        """Project each source token once, before its top-k copies go to expert owners."""
-        if self.num_adapters == 1 and self.rank and not self.compute_dtypes:
-            return self._shared_gate_up(states)
-        banks = [self.adapter_for_slot(i) for i in range(self.num_adapters)]
-        rank = max(bank.rank for bank in banks)
-        dtype = states.dtype
-        # All ranks need the same wire width and type, including inactive adapter slots.
-        for bank in banks:
-            for name in ("gate_A", "up_A"):
-                dtype = torch.promote_types(
-                    dtype, bank.compute_dtypes.get(name, states.dtype)
-                )
-        routing = current_adapter_routing() if self.num_adapters > 1 else None
-        spans = routing.spans if routing is not None else ((0, 0, len(states)),)
-        parts = []
-        for slot, start, stop in spans:
-            bank = banks[slot]
-            if not bank.rank:
-                parts.append(states.new_zeros((stop - start, 2 * rank), dtype=dtype))
-                continue
-            with (
-                torch.autocast(states.device.type, enabled=False)
-                if bank.compute_dtypes
-                else nullcontext()
-            ):
-                projected = bank._shared_gate_up(states[start:stop])
-            if bank.rank < rank:
-                projected = F.pad(
-                    projected.unflatten(1, (2, bank.rank)), (0, rank - bank.rank)
-                ).flatten(1)
-            parts.append(projected.to(dtype))
-        if not parts:
-            return states.new_empty((0, 2 * rank), dtype=dtype)
-        return parts[0] if len(parts) == 1 else torch.cat(parts)
-
     def gate_up(
         self,
         states: Tensor,
         token_ids: Tensor,
         ends: Tensor,
         groups: ExpertGroups | None = None,
-        source_lora: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         if groups is None:
-            return self._gate_up(states, token_ids, ends, source_lora)
+            return self._gate_up(states, token_ids, ends)
         gates, ups, routed = [], [], []
         for slot, source, rows, offsets in groups:
             factors = self.adapter_for_slot(slot)
             local_tokens = token_ids.index_select(0, rows) - source.start
-            gate, up = factors._gate_up(
-                states[source],
-                local_tokens,
-                offsets,
-                source_lora[source] if source_lora is not None else None,
-            )
+            gate, up = factors._gate_up(states[source], local_tokens, offsets)
             gates.append(gate)
             ups.append(up)
             routed.append(rows)
@@ -230,7 +188,6 @@ class ExpertLoRA(nn.Module):
         states: Tensor,
         token_ids: Tensor,
         ends: Tensor,
-        source_lora: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
         if not self.rank:
             zeros = states.new_zeros((token_ids.numel(), self.gate_B.size(1)))
@@ -242,22 +199,11 @@ class ExpertLoRA(nn.Module):
             if overrides
             else nullcontext(),
         ):
-            projected = (
-                self._shared_gate_up(states) if source_lora is None else source_lora
-            )
+            projected = self._shared_gate_up(states)
             gate, up = projected.index_select(0, token_ids).chunk(2, dim=1)
-            gate, up = gate[:, : self.rank], up[:, : self.rank]
             if overrides:
                 gate = gate.to(overrides.get("gate_B", states.dtype))
                 up = up.to(overrides.get("up_B", states.dtype))
-            elif source_lora is not None:
-                # Other adapter slots can widen the common transport dtype.
-                dtype = (
-                    torch.get_autocast_dtype(states.device.type)
-                    if torch.is_autocast_enabled(states.device.type)
-                    else states.dtype
-                )
-                gate, up = gate.to(dtype), up.to(dtype)
             gate = grouped_linear(gate, self._factor("gate_B"), ends)
             up = grouped_linear(up, self._factor("up_B"), ends)
             if overrides:
