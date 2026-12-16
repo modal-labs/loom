@@ -221,7 +221,7 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and s
 | 2× GB200 | 32,768 | Eager fallback | 76.4 | 33.34% | 48,279 | 48,575 |
 | 2× GB200 | 65,536 | Eager fallback | 129.0 | 35.85% | 51,911 | 51,829 |
 
-Each pair used the same host and training state with graphs resident. Capturing all 16 sizes took 11.4 s on B300 and 11.8 s on GB200 after warmup.
+Each pair used the same host and training state with graphs resident.
 
 ## Configuration
 

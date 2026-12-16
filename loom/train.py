@@ -205,7 +205,6 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
             exact=not peer or not model.lora_adapters,
             sharded=config.parallelism.efsdp > 1
             and bool(getattr(model, "expert_banks", None)),
-            rng=model.rounding_rng,
         )
 
 

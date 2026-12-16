@@ -1,6 +1,6 @@
 """Replay the shared MoE with fresh routes from each model's router.
 
-The first training microbatch records expert operands in execution order.
+The first eager training microbatch warms the experts and records their operands.
 Each call owns one set of buffers shared across sizes, including when the
 same weights appear twice. Each size has its own forward/backward graph
 pair per call. Only one microbatch at a time may use the pool.
@@ -25,7 +25,6 @@ from .moe_graph_weights import ExpertStaging, ExpertWeights
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
-    from ..kernels.rounding_rng import SeedGenerator
 
 _SPACING = 1024
 # Variable ranks and exact source lengths can generate arbitrarily many
@@ -61,7 +60,7 @@ class MoECapture:
         self.tape_owner: torch.cuda.CUDAGraph | None = None
         self.live_tokens = torch.empty((), device=device, dtype=torch.long)
         self.max_tokens = torch.empty_like(self.live_tokens)
-        self.dy = torch.ones(tokens, hidden, device=device, dtype=torch.bfloat16)
+        self.dy = torch.empty(tokens, hidden, device=device, dtype=torch.bfloat16)
         self.topk = topk
         if rank:
             rows = tokens * topk
@@ -86,7 +85,6 @@ class MoECapture:
 
     def lora_gradients(self, x: Tensor, rank: int, maximum: int) -> tuple[Tensor, ...]:
         # Padding the reduction dimension can change cuBLAS's split-K order.
-        # Only these two weight gradients need the original dimensions.
         n = x.size(0)
         low = self.dlow[:n].view(n, 2, -1)[:, :, :rank]
         gate, up = (low.reshape(n, -1).T @ x).float().chunk(2)
@@ -113,7 +111,7 @@ class _Factors:
         self.mixed = bool(lora and lora[0].ndim == 3)
         self.deferred = bool(lora) and not self.mixed and not exact
         self.values = tuple(
-            torch.zeros_like(p, memory_format=torch.contiguous_format)
+            torch.empty_like(p, memory_format=torch.contiguous_format)
             if variable
             else p.detach()
             for p in lora
@@ -144,21 +142,21 @@ class _LayerBuffers:
         self,
         weights: ExpertWeights,
         capture: MoECapture,
-        experts: int,
         base_grads: tuple[Tensor, ...],
     ) -> None:
         self.weights = weights
         self.capture = capture
         device = capture.live_tokens.device
         self.base_grads = base_grads
-        n, hidden = capture.dy.shape
-        self.x = torch.randn(n, hidden, device=device, dtype=torch.bfloat16)
-        self.ids = torch.randint(experts, (n, capture.topk), device=device)
-        self.scores = torch.rand(n, capture.topk, device=device, dtype=torch.float32)
+        # Capture records addresses. Replay stages every input, including padding.
+        n = capture.dy.size(0)
+        self.x = torch.empty_like(capture.dy)
+        self.ids = torch.empty(n, capture.topk, device=device, dtype=torch.long)
+        self.scores = torch.empty_like(self.ids, dtype=torch.float32)
         self.y = torch.empty_like(self.x)
         self.dx = torch.empty_like(self.x)
         self.ds = torch.empty_like(self.scores)
-        self.slots = torch.zeros(n, device=device, dtype=torch.long)
+        self.slots = self.ids.new_empty(n)
 
     def forward(
         self, plan: MoEPlan, n: int, factors: _Factors
@@ -295,13 +293,6 @@ def _capture_bucket(
     Copying into layer buffers here lets the pool recycle those allocations.
     """
     graphs = [_GraphPair(layer, n, f) for layer, f in zip(layers, factors, strict=True)]
-    # torch.cuda.graph empties the allocator cache on entry. Warm all layers
-    # together so their eager temporaries can reuse the same allocations.
-    for pair in graphs:
-        y, inputs = pair.layer.forward(plan, n, pair.factors)
-        torch.autograd.grad(y, inputs, pair.layer.capture.dy[:n])
-    del y, inputs
-
     if layers[0].capture.recompute:
         # Checkpointed layers share one tape, so capture each backward
         # immediately after its forward.
@@ -357,11 +348,9 @@ class MoEGraphs:
         recompute: bool = False,
         exact: bool = False,
         sharded: bool = False,
-        rng: SeedGenerator | None = None,
     ) -> None:
         self.max_tokens = max_tokens
         self.exact = exact
-        self.rng = rng
         self.recompute = recompute
         self.variable = variable or sharded
         self.sharded = sharded
@@ -443,9 +432,6 @@ class MoEGraphs:
                 states.size(-1),
                 ids.size(1),
             )
-            self.experts = gate_up.shape[0] * (
-                plan.group.size() if plan.group is not None else 1
-            )
             self.limit = (
                 min(plan._peer.tokens, self.max_tokens)
                 if plan._peer is not None
@@ -505,7 +491,6 @@ class MoEGraphs:
         self._check_storage(plan)
         self.staging = staging
         peer = plan._peer
-        rng = peer.rounding_rng if peer is not None else self.rng
         if self.capture is None:
             rank = (
                 peer.rank
@@ -526,56 +511,43 @@ class MoEGraphs:
             view.capture = capture
             borrowed = replace(plan, _peer=view)
         stream = torch.cuda.Stream(device=self.device)
-        cursor = rng.state_dict() if rng is not None else None
         stream.wait_stream(torch.cuda.current_stream(self.device))
-        try:
-            with (
-                torch.cuda.stream(stream),
-                torch.random.fork_rng(devices=[self.device]),
-            ):
-                if not self.layers:
-                    # One weight-gradient scratch per projection, copied out
-                    # before a subsequent layer overwrites it.
-                    base_grads = tuple(
-                        torch.empty_like(p) for p in self.pending[0][0].parameters()
+        with torch.cuda.stream(stream):
+            if not self.layers:
+                # One weight-gradient scratch per projection, copied out
+                # before a subsequent layer overwrites it.
+                base_grads = tuple(
+                    torch.empty_like(p) for p in self.pending[0][0].parameters()
+                )
+                for w, _ in self.pending:
+                    if self.recompute and self.layers:
+                        layer = copy(self.layers[0])
+                        layer.weights = w
+                    else:
+                        layer = _LayerBuffers(w, capture, base_grads)
+                    self.layers.append(layer)
+            factors = [f for _, f in self.pending]
+            # Do not pre-capture the Cartesian product of all possible
+            # adapter counts, ranks and token sizes.
+            if self.variable or self.exact:
+                sizes = [self.key.tokens]
+                if len(self.buckets) >= _MAX_DYNAMIC_BUCKETS:
+                    self.done.synchronize()
+                    self.buckets.popitem(last=False)
+            else:
+                sizes = [*range(_SPACING, self.limit, _SPACING), self.limit]
+            for n in reversed(sizes):
+                with use_expert_batch(
+                    ExpertBatch(plan.group, self.maximum if self.exact else n, (0,))
+                ):
+                    self.buckets[replace(self.key, tokens=n)] = _capture_bucket(
+                        borrowed, self.layers, factors, n, self.pool, stream
                     )
-                    for w, _ in self.pending:
-                        if self.recompute and self.layers:
-                            layer = copy(self.layers[0])
-                            layer.weights = w
-                        else:
-                            layer = _LayerBuffers(w, capture, self.experts, base_grads)
-                        self.layers.append(layer)
-                # A previous layout can have more slots or shorter spans.
-                for layer in self.layers:
-                    layer.slots.zero_()
-                factors = [f for _, f in self.pending]
-                # Do not pre-capture the Cartesian product of all possible
-                # adapter counts, ranks and token sizes.
-                if self.variable or self.exact:
-                    sizes = [self.key.tokens]
-                    if len(self.buckets) >= _MAX_DYNAMIC_BUCKETS:
-                        self.done.synchronize()
-                        self.buckets.popitem(last=False)
-                else:
-                    sizes = [*range(_SPACING, self.limit, _SPACING), self.limit]
-                for n in reversed(sizes):
-                    capture.live_tokens.fill_(n)
-                    capture.max_tokens.fill_(n)
-                    with use_expert_batch(
-                        ExpertBatch(plan.group, self.maximum if self.exact else n, (0,))
-                    ):
-                        self.buckets[replace(self.key, tokens=n)] = _capture_bucket(
-                            borrowed, self.layers, factors, n, self.pool, stream
-                        )
-            stream.synchronize()
-            if plan._replicas is not None:
-                # A second, eager forward can grow the pool before the captured
-                # backward has used the original pointers.
-                self.replica_buffers = plan._replicas.buffers()
-        finally:
-            if rng is not None and cursor is not None:
-                rng.load_state_dict(cursor)
+        stream.synchronize()
+        if plan._replicas is not None:
+            # A second, eager forward can grow the pool before the captured
+            # backward has used the original pointers.
+            self.replica_buffers = plan._replicas.buffers()
 
     @contextmanager
     def activate(self) -> Generator[None]:
