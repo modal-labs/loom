@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import warnings
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
 _ACTOR = "loom_miles.actor.LoomTrainRayActor"
 _ArgsProvider = Callable[[argparse.ArgumentParser], argparse.ArgumentParser]
-# Smaller expert-parallel microbatches spend most of each step launching kernels.
-_MIN_MICROBATCH_TOKENS = 16384
 
 
 def _validate_lora(args: argparse.Namespace) -> None:
@@ -98,16 +95,6 @@ def _scoring_pass_blockers(
         return [f"--skip-actor-forward-only could not be checked for Loom: {missing}"]
 
 
-def _warn_small_microbatch(config: Any, ep: int) -> None:
-    tokens = config.max_tokens_per_gpu
-    if ep > 1 and config.use_dynamic_batch_size and tokens < _MIN_MICROBATCH_TOKENS:
-        warnings.warn(
-            f"--max-tokens-per-gpu {tokens} keeps the GPUs waiting on kernel "
-            f"launches. Use {_MIN_MICROBATCH_TOKENS} or more if memory allows.",
-            stacklevel=2,
-        )
-
-
 def _validate_config(config: Any) -> None:
     """Check resolved options, including the offload defaults chosen by Miles."""
     from .parallel import parallelism
@@ -169,7 +156,6 @@ def _validate_config(config: Any) -> None:
         raise ValueError(
             "Loom supports a policy actor with an optional fixed reference"
         )
-    _warn_small_microbatch(config, layout.ep)
 
 
 def patch_miles() -> None:
