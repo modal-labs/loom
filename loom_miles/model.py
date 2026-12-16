@@ -79,7 +79,7 @@ def _load(
     if preset := routed.local_preset(Path(checkpoint)):
         return routed.build(preset, device, layout, Path(checkpoint))
 
-    from transformers import AutoConfig, GptOssForCausalLM
+    from transformers import AutoConfig
 
     inkling2.register_configs()
     qwen.register_config()
@@ -118,23 +118,10 @@ def _load(
         if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
             raise ValueError("Packed MXFP4 requires an indexed safetensors checkpoint")
         owned = owned_expert_range(config.num_local_experts, layout)
-        hf_model = load_packed_snapshot(checkpoint, device, expert_range=owned)
+        model = load_packed_snapshot(checkpoint, device, expert_range=owned)
     else:
-        loaded = GptOssForCausalLM.from_pretrained(
-            checkpoint,
-            config=config,
-            local_files_only=True,
-            use_safetensors=True,
-            dtype=torch.bfloat16,
-            device_map={"": str(device)},
-            output_loading_info=True,
-        )
-        if not isinstance(loaded, tuple):
-            raise RuntimeError("Transformers did not return checkpoint loading info")
-        hf_model, info = loaded
-        if info["missing_keys"] or info["unexpected_keys"]:
-            raise ValueError(f"GPT-OSS checkpoint does not match its config: {info}")
-    model = GptOss(hf_model)
+        model = GptOss(config, device="meta", dtype=torch.bfloat16)
+        model.load_safetensors(checkpoint, device)
     model.base_model_name_or_path = str(checkpoint)
     return model
 

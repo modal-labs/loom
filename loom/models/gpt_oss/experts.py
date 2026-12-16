@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,23 +18,81 @@ from ..moe import expert_operands
 from .packed import PackedExperts, eager_activation, packed_expert_formats
 
 if TYPE_CHECKING:
-    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
+    from transformers import GptOssConfig
+
+    from loom.kernels.rounding_rng import SeedGenerator
 
     from .model import Backbone
 
-    # GptOssExperts is decorated at runtime and Transformers exposes it as a Module.
-    class DenseExperts(nn.Module):
-        hidden_size: int
-        intermediate_size: int
-        num_experts: int
-        alpha: float
-        limit: float
-        gate_up_proj: nn.Parameter
-        gate_up_proj_bias: nn.Parameter
-        down_proj: nn.Parameter
-        down_proj_bias: nn.Parameter
-        expert_lora: ExpertLoRA
-        save_preactivation: DType | None
+
+class DenseExperts(nn.Module):
+    """Checkpoint tensors use [expert, input, output] with interleaved gate and up."""
+
+    expert_lora: ExpertLoRA
+    moe_plan: MoEPlan | None = None
+    expert_group: dist.ProcessGroup | None = None
+    grad_rng: SeedGenerator | None = None
+    save_preactivation: DType | None = None
+
+    def __init__(self, config: GptOssConfig, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.num_experts = e = config.num_local_experts
+        self.hidden_size = h = config.hidden_size
+        self.intermediate_size = i = config.intermediate_size
+        self.alpha = config.swiglu_alpha
+        self.limit = config.swiglu_limit
+        self.gate_up_proj = nn.Parameter(torch.empty(e, h, 2 * i, dtype=dtype))
+        self.gate_up_proj_bias = nn.Parameter(torch.zeros(e, 2 * i, dtype=dtype))
+        self.down_proj = nn.Parameter(torch.empty(e, i, h, dtype=dtype))
+        self.down_proj_bias = nn.Parameter(torch.zeros(e, h, dtype=dtype))
+        nn.init.normal_(self.gate_up_proj, std=config.initializer_range)
+        nn.init.normal_(self.down_proj, std=config.initializer_range)
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        router_indices: Tensor,
+        routing_weights: Tensor,
+        source_lora: Tensor | None = None,
+    ) -> Tensor:
+        if self.moe_plan is not None:
+            return routed_forward(self, hidden_states, router_indices, routing_weights)
+        return eager_forward(
+            self, hidden_states, router_indices, routing_weights, source_lora
+        )
+
+
+class Router(nn.Module):
+    def __init__(self, config: GptOssConfig, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.num_experts = config.num_local_experts
+        self.weight = nn.Parameter(
+            torch.empty(config.num_local_experts, config.hidden_size, dtype=dtype)
+        )
+        self.bias = nn.Parameter(torch.empty(config.num_local_experts, dtype=dtype))
+        nn.init.normal_(self.weight, std=config.initializer_range)
+        nn.init.normal_(self.bias, std=config.initializer_range)
+
+    def forward(self, rows: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        logits = torch.nn.functional.linear(rows, self.weight, self.bias)
+        scores, indices = logits.topk(self.top_k, dim=-1)
+        return logits, scores.softmax(-1), indices
+
+
+class MLP(nn.Module):
+    experts: DenseExperts | PackedExperts
+
+    def __init__(self, config: GptOssConfig, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.router = Router(config, dtype)
+        self.experts = DenseExperts(config, dtype)
+
+    def forward(self, x: Tensor) -> Tensor:
+        rows = x.reshape(-1, x.size(-1))
+        _, scores, indices = self.router(rows)
+        # Dispatch inside the expert bank, after its FSDP all-gather.
+        return self.experts(rows, indices, scores).reshape_as(x)
 
 
 def attach_expert_lora(
@@ -61,10 +118,6 @@ def attach_expert_lora(
         num_adapters=num_adapters,
         slot_ranks=slot_ranks,
     )
-    # PackedExperts' native forward already handles the adapter. Transformers'
-    # reference bank stores raw Parameters, so install our adapter-aware forward.
-    if not isinstance(bank, PackedExperts) and "forward" not in vars(bank):
-        bank.forward = MethodType(eager_forward, bank)
 
 
 def _expert_leaves(bank: nn.Module) -> Iterator[tuple[nn.Module, str]]:
@@ -82,13 +135,6 @@ def _expert_leaves(bank: nn.Module) -> Iterator[tuple[nn.Module, str]]:
 def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
     for module, name in _expert_leaves(bank):
         yield getattr(module, name)
-
-
-def _routed_mlp(mlp: GptOssMLP, hidden_states: Tensor) -> tuple[Tensor, Tensor]:
-    """Route inside the bank, after its FSDP all-gather."""
-    rows = hidden_states.reshape(-1, mlp.experts.hidden_size)
-    _, scores, indices = mlp.router(rows)
-    return mlp.experts(rows, indices, scores).reshape_as(hidden_states), scores
 
 
 @torch.no_grad()
@@ -121,7 +167,7 @@ def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
         if isinstance(bank, PackedExperts):
             bank.clear_native_operands()
         bank.expert_group = group
-    _configure_routing(backbone)
+    prepare_expert_plan(backbone, group)
 
 
 def prepare_expert_plan(
@@ -138,28 +184,12 @@ def prepare_expert_plan(
         backend="auto",
         activation="clipped_swiglu",
         ordered_bf16_sum=bank.down_proj_bias.dtype == torch.bfloat16,
-        save_preactivation=getattr(bank, "save_preactivation", None),
+        save_preactivation=bank.save_preactivation,
         peer=peer,
     )
     for layer in backbone.layers:
         layer.mlp.experts.moe_plan = plan
     return plan
-
-
-def _configure_routing(backbone: Backbone) -> None:
-    """Resolve dispatch when either the expert backend or the EP mesh changes."""
-    bank = backbone.layers[0].mlp.experts
-    group = getattr(bank, "expert_group", None)
-    # Distributed banks always enter the common planner inside the FSDP unit.
-    if group is not None:
-        for layer in backbone.layers:
-            layer.mlp.forward = MethodType(_routed_mlp, layer.mlp)
-            layer.mlp.experts.forward = MethodType(routed_forward, layer.mlp.experts)
-    if group is not None or getattr(bank.forward, "__func__", None) is routed_forward:
-        prepare_expert_plan(backbone, group)
-    else:
-        for layer in backbone.layers:
-            layer.mlp.experts.__dict__.pop("moe_plan", None)
 
 
 def eager_forward(
@@ -183,12 +213,12 @@ def eager_forward(
     offsets = torch.searchsorted(expert_ids, boundaries).int()
     x = states.index_select(0, token_ids)
     gate_up = split_mm(x, self.gate_up_proj, offs=offsets)
-    gate_up = gate_up + self.gate_up_proj_bias.index_select(0, expert_ids)
+    gate_up = gate_up + self.gate_up_proj_bias[expert_ids]
     activated, down_delta = eager_activation(
         self, gate_up, states, token_ids, offsets, source_lora
     )
     y = split_mm(activated, self.down_proj, offs=offsets)
-    y = y + self.down_proj_bias.index_select(0, expert_ids)
+    y = y + self.down_proj_bias[expert_ids]
     if down_delta is not None:
         y = y + down_delta
     scores = routing_weights.gather(1, choices).flatten()
@@ -210,7 +240,8 @@ def routed_forward(
     router_indices: Tensor,
     routing_weights: Tensor,
 ) -> Tensor:
-    plan: MoEPlan = getattr(self, "moe_plan")
+    plan = self.moe_plan
+    assert plan is not None
     adapter = getattr(self, "expert_lora", None)
     factors, slots = (
         adapter.routed_factors(router_indices, plan.group)
@@ -251,7 +282,7 @@ def configure_experts(backbone: Backbone, *, compute: DType = DType.BF16) -> DTy
     """Configure resident projections and return their actual GEMM arithmetic."""
     compute = DType(compute)
     banks = [layer.mlp.experts for layer in backbone.layers]
-    plan: MoEPlan | None = getattr(banks[0], "moe_plan", None)
+    plan = banks[0].moe_plan
     if plan is not None and plan.uses_peer:
         raise ValueError("close the peer workspace before changing expert kernels")
     first = banks[0]
@@ -298,14 +329,10 @@ def configure_experts(backbone: Backbone, *, compute: DType = DType.BF16) -> DTy
             if bank.forward_dtype != compute:
                 bank.clear_native_operands()
             bank.forward_dtype = compute
-        if routed:
-            bank.forward = MethodType(routed_forward, bank)
-        elif not isinstance(bank, PackedExperts) and (
-            hasattr(bank, "expert_lora")
-            or getattr(bank, "save_preactivation", None) is not None
-        ):
-            bank.forward = MethodType(eager_forward, bank)
-        else:
-            bank.__dict__.pop("forward", None)
-    _configure_routing(backbone)
+    group = first.expert_group
+    if routed or group is not None:
+        prepare_expert_plan(backbone, group)
+    else:
+        for bank in banks:
+            bank.moe_plan = None
     return compute

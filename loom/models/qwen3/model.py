@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from transformers import Qwen3Config
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
@@ -13,29 +14,30 @@ from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 
-from ..transformers import TransformersDecoder, random_hf_model
+from ..decoder import Decoder
 from .checkpoint import PRESETS, fp8_model
+from .dense import MLP, Qwen3Attention, RMSNorm
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3Model
-
     from loom.layers.lora_config import LoRAConfig
     from loom.train import TrainingConfig
 
-    # nn.ModuleList erases the element type of the decoder stack.
-    class Backbone(Qwen3Model):
-        layers: Sequence[Qwen3DecoderLayer]
 
-
-class Qwen3(TransformersDecoder):
+class Qwen3(Decoder[Qwen3Config, MLP]):
     lora_attention_targets = ("q_proj", "k_proj", "v_proj", "o_proj")
     lora_mlp_targets = ("gate_proj", "up_proj", "down_proj")
 
-    @property
-    def backbone(self) -> Backbone:
-        return self.model
+    def __init__(
+        self, config: Qwen3Config, *, device: torch.device | str, dtype: torch.dtype
+    ) -> None:
+        super().__init__(
+            config,
+            lambda i: Qwen3Attention(config, i, dtype),
+            lambda: MLP(config, dtype),
+            lambda: RMSNorm(config.hidden_size, config.rms_norm_eps, dtype),
+            device=device,
+            dtype=dtype,
+        )
 
     @property
     def fp8(self) -> bool:
@@ -52,16 +54,12 @@ class Qwen3(TransformersDecoder):
         attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        from .dense import configure_dense
-
         if config.parallelism.ep > 1 or config.expert_compute != DType.BF16:
             raise ValueError("Dense Qwen3 requires EP1 and no expert kernels")
         policy = config.activation_checkpointing
-        configure_dense(
-            self.backbone,
-            save_preactivation=policy.preactivation if policy else None,
-        )
-        self.set_layer_checkpointing(policy)
+        self.checkpointing = policy
+        for layer in self.decoder_layers():
+            layer.mlp.save_preactivation = policy.preactivation if policy else None
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         config = self.backbone.config
@@ -108,7 +106,7 @@ def load_pretrained(
     revision: str | None = None,
 ) -> Qwen3:
     """Load a local safetensors checkpoint or a pinned Hub revision."""
-    from transformers import AutoConfig, AutoModelForCausalLM, Qwen3Config
+    from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(
         str(checkpoint),
@@ -123,25 +121,10 @@ def load_pretrained(
             raise ValueError("Qwen3 only supports FP8 checkpoint quantization")
         if dtype != torch.bfloat16:
             raise ValueError("Qwen3 FP8 requires BF16 activations")
-        hf_model = fp8_model(config, torch.device(device), checkpoint, revision)
+        model = fp8_model(config, torch.device(device), checkpoint, revision)
     else:
-        loaded = AutoModelForCausalLM.from_pretrained(
-            str(checkpoint),
-            config=config,
-            revision=revision,
-            local_files_only=revision is None,
-            use_safetensors=True,
-            dtype=dtype,
-            device_map={"": str(device)},
-            use_kernels=False,
-            output_loading_info=True,
-        )
-        if not isinstance(loaded, tuple):
-            raise RuntimeError("Transformers did not return checkpoint loading info")
-        hf_model, info = loaded
-        if info["missing_keys"] or info["unexpected_keys"]:
-            raise ValueError(f"Qwen3 checkpoint does not match its config: {info}")
-    model = Qwen3(hf_model)
+        model = Qwen3(config, device="meta", dtype=dtype)
+        model.load_safetensors(checkpoint, torch.device(device), revision=revision)
     model.base_model_name_or_path = str(checkpoint)
     if revision is not None:
         model.base_model_revision = revision
@@ -160,7 +143,7 @@ def build_qwen3(
         if dtype != torch.bfloat16:
             raise ValueError("Qwen3 FP8 requires BF16 activations")
         if device.type == "meta":
-            return Qwen3(fp8_model(preset.config(), device, preset.checkpoint))
+            return fp8_model(preset.config(), device, preset.checkpoint)
         if weights != "pretrained":
             raise ValueError("Qwen3 FP8 requires pretrained weights")
     if device.type != "meta":
@@ -169,4 +152,4 @@ def build_qwen3(
         return load_pretrained(
             preset.checkpoint, device, dtype, revision=preset.revision
         )
-    return Qwen3(random_hf_model(preset.config(), device, dtype))
+    return Qwen3(preset.config(), device=device, dtype=dtype)

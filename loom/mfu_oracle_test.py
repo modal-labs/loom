@@ -23,22 +23,10 @@ from loom.layers.lora_config import LoRAConfig
 def test_useful_flops_match_native_eager_trace(config: LoRAConfig | None) -> None:
     torch.manual_seed(17)
     model = build_test_gpt_oss(lora_adapters=[config] if config else None)
-    # FlopCounterMode counts per-expert mm calls but misses HF's grouped_mm.
-    model.model.set_experts_implementation("eager")
     ids = torch.randint(model.vocab_size, (2, 7))
-    masked_pairs = []
-
-    def inspect_mask(
-        module: torch.nn.Module,
-        args: tuple[torch.Tensor, ...],
-        kwargs: dict[str, object],
-    ) -> None:
-        mask = kwargs["attention_mask"]
-        assert isinstance(mask, torch.Tensor)
-        masked_pairs.append((torch.count_nonzero(mask).item(), mask.numel()))
-
-    for layer in model.model.layers:
-        layer.self_attn.register_forward_pre_hook(inspect_mask, with_kwargs=True)
+    # A length-7 causal mask hides 21 future pairs. A three-token window
+    # masks another 1+2+3+4 pairs in the first layer.
+    masked_pairs = [(31, 49), (21, 49)]
     # Exercise both sliding-window and full attention with short sequences.
     model.model.config.sliding_window = 3
     model.model.layers[0].self_attn.sliding_window = 3
@@ -63,8 +51,7 @@ def test_useful_flops_match_native_eager_trace(config: LoRAConfig | None) -> Non
                 # experts use mm/addmm. Only attention contractions use bmm.
                 idx = int(path[-1])
                 masked, total = masked_pairs[idx]
-                # Native eager forms dense attention GEMMs. Use the actual HF
-                # mask passed to that layer to remove its masked pairs.
+                # Remove masked pairs from the dense reference GEMMs.
                 assert (bmm * masked) % total == 0
                 work -= bmm * masked // total
                 accounted_bmm += bmm

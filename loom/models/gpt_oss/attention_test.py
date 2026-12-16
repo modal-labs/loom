@@ -15,12 +15,13 @@ from loom.train import ActivationCheckpointing
 def test_gpt_oss_checkpointed_attention_matches_reference() -> None:
     pytest.importorskip("transformers")
     torch.manual_seed(21)
-    model = build_test_gpt_oss(eager=False, lora_rank=2)
+    model = build_test_gpt_oss(lora_rank=2)
     model.backbone.config.sliding_window = 3
     for layer in model.backbone.layers:
         if layer.self_attn.layer_type == "sliding_attention":
             layer.self_attn.sliding_window = 3
         sinks = layer.self_attn.sinks
+        assert sinks is not None
         with torch.no_grad():
             sinks.copy_(sinks.new_tensor([-1.0, 0.5, 1.5, 3.0]))
         sinks.requires_grad_(True)
@@ -30,14 +31,12 @@ def test_gpt_oss_checkpointed_attention_matches_reference() -> None:
                 param.normal_(std=0.05)
 
     checkpointed = deepcopy(model)
-    model.backbone.set_attn_implementation("eager")
     configure_gpt_oss_training(
         checkpointed,
         activation_checkpointing=ActivationCheckpointing.LAYER,
     )
     assert checkpointed.state_dict().keys() == model.state_dict().keys()
-    assert all(layer.gradient_checkpointing for layer in checkpointed.backbone.layers)
-    assert checkpointed.backbone.is_gradient_checkpointing
+    assert checkpointed.checkpointing is ActivationCheckpointing.LAYER
     assert not checkpointed.backbone.embed_tokens.weight.requires_grad
     assert [layer.self_attn.layer_type for layer in model.backbone.layers] == [
         "sliding_attention",

@@ -14,9 +14,10 @@ from unittest.mock import patch
 if TYPE_CHECKING:
     import torch
     from torch import nn
-    from transformers import GptOssConfig
+    from transformers import GptOssConfig, PretrainedConfig, PreTrainedModel
 
     from loom.models.gpt_oss import GptOss
+    from loom.models.qwen3 import Qwen3
 
 
 @contextmanager
@@ -73,20 +74,18 @@ def small_gpt_oss_config() -> GptOssConfig:
 def use_small_gpt_oss() -> Generator[None]:
     from loom.kernels.attention._testing import reference_attention
     from loom.models.gpt_oss import GptOss
-    from loom.models.transformers import random_hf_model
 
     def build(
         name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
     ) -> GptOss:
         assert name == "gpt-oss-20b" and weights == "random"
-        return GptOss(random_hf_model(small_gpt_oss_config(), device, dtype))
+        return GptOss(small_gpt_oss_config(), device=device, dtype=dtype)
 
     with patch("loom.models.gpt_oss.build_gpt_oss", build), reference_attention():
         yield
 
 
-def build_test_gpt_oss(*, eager: bool = True, **kwargs: Any) -> GptOss:
-    """Use HF eager attention unless the test exercises Loom attention."""
+def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     import torch
 
     from loom.models import build_model
@@ -97,8 +96,6 @@ def build_test_gpt_oss(*, eager: bool = True, **kwargs: Any) -> GptOss:
     with use_small_gpt_oss():
         model = build_model("gpt-oss-20b", **kwargs)
     assert isinstance(model, GptOss)
-    if eager:
-        model.backbone.set_attn_implementation("eager")
     return model
 
 
@@ -122,8 +119,6 @@ def build_miles_test_model(
         if not reference and args.backend.gradient_checkpointing
         else None,
     )
-    if args.backend.context_parallel_size == 1:
-        model.backbone.set_attn_implementation("eager")
     return model
 
 
@@ -169,3 +164,33 @@ def run_cpu_workers(
     preload_cpu_workers()
     method = "forkserver" if sys.platform == "linux" else "spawn"
     mp.start_processes(_cpu_worker, (worker, args), nprocs=nprocs, start_method=method)
+
+
+def random_hf_model(
+    config: PretrainedConfig, device: torch.device | str, dtype: torch.dtype
+) -> PreTrainedModel:
+    """Independent reference for native decoders and checkpoint fixtures."""
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    with torch.device(device):
+        return AutoModelForCausalLM.from_config(
+            config, dtype=dtype, attn_implementation="eager"
+        )
+
+
+def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
+    """Use the same projection adapters in an independent eager HF decoder."""
+    from copy import deepcopy
+
+    from loom.layers.linear import LoRALinear
+
+    embedding = native.model.embed_tokens.weight
+    reference = random_hf_model(
+        native.model.config, embedding.device, embedding.dtype
+    ).requires_grad_(False)
+    for name, layer in native.named_modules():
+        if isinstance(layer, LoRALinear):
+            reference.set_submodule(name, deepcopy(layer))
+    reference.load_state_dict(native.state_dict(), strict=True)
+    return reference

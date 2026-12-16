@@ -120,7 +120,6 @@ def _compare_updates(rank: int, directory: Path) -> None:
 
         def new_model() -> GptOss:
             return build_test_gpt_oss(
-                eager=False,
                 lora_adapters=[*_ADAPTERS, LoRAConfig(rank=4)],
             )
 
@@ -383,7 +382,6 @@ def _cuda_update_parity(rank: int, init: str) -> None:
     try:
         torch.manual_seed(7295)
         serial = build_test_gpt_oss(
-            eager=False,
             dtype=torch.bfloat16,
             device=device,
             lora_adapters=[{"rank": 8}, {"rank": 4}, {"rank": 2}],

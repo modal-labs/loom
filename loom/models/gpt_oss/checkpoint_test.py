@@ -6,19 +6,19 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from loom._testing import build_test_gpt_oss, small_gpt_oss_config
+from loom._testing import small_gpt_oss_config
 from loom.models import build_model
 
 
 def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> None:
-    transformers = pytest.importorskip("transformers")
-    from loom.models.gpt_oss import checkpoint
-    from loom.models.transformers import random_hf_model
+    from loom.models.gpt_oss import GptOss, checkpoint
 
-    base = random_hf_model(small_gpt_oss_config(), "meta", torch.bfloat16)
-    with patch.object(
-        transformers.AutoModelForCausalLM, "from_pretrained", return_value=base
-    ) as load:
+    base = GptOss(small_gpt_oss_config(), device="meta", dtype=torch.bfloat16)
+    with (
+        patch("huggingface_hub.snapshot_download", return_value="snapshot") as load,
+        patch.object(checkpoint, "load_packed_snapshot", return_value=base),
+        patch.object(checkpoint, "_dequantize_experts") as dequantize,
+    ):
         model = build_model("gpt-oss-20b", device="meta", weights="pretrained")
     assert (
         load.call_args.args
@@ -30,7 +30,7 @@ def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> Non
         == model.base_model_revision
         == "6cee5e81ee83917806bbde320786a8fb61efebee"
     )
-    assert load.call_args.kwargs["quantization_config"].dequantize
+    dequantize.assert_called_once_with(model)
 
     with (
         patch("huggingface_hub.snapshot_download", return_value="snapshot") as fetch,
@@ -58,7 +58,11 @@ def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> Non
 
 def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     transformers = pytest.importorskip("transformers")
-    loom = build_test_gpt_oss(dtype=torch.bfloat16)
+    from .model import GptOss
+
+    config = small_gpt_oss_config()
+    config.sliding_window = 3
+    loom = GptOss(config, device="cpu", dtype=torch.bfloat16)
     stock = transformers.AutoModelForCausalLM.from_config(
         loom.backbone.config, dtype=torch.bfloat16, attn_implementation="eager"
     )
@@ -67,6 +71,14 @@ def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) ->
     loom.load_state_dict(torch.load(path, weights_only=True), strict=True)
     assert set(loom.state_dict()) == set(stock.state_dict())
     ids = torch.tensor([[12, 4, 3, 8]])
+    positions = torch.tensor([[0, 4095, 4096, 131071]])
+    x = loom.backbone.embed_tokens(ids)
+    torch.testing.assert_close(
+        loom.backbone.rotary_emb(x, positions),
+        stock.model.rotary_emb(x, positions),
+        atol=0,
+        rtol=0,
+    )
     actual = loom(ids)
     expected = stock(ids, use_cache=False).logits
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

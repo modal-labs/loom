@@ -38,7 +38,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             for w in projection_tensors
         )
         dtype = str(projection_tensors[0].dtype).removeprefix("torch.")
-        plan = getattr(banks[0], "moe_plan", None)
+        plan = banks[0].moe_plan
         metadata = {
             "resident_format": dtype,
             "forward_arithmetic": dtype,

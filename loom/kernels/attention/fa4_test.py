@@ -98,16 +98,18 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
     pytest.importorskip("transformers")
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(71)
-    model = build_test_gpt_oss(eager=False, device="cuda", dtype=torch.bfloat16)
+    model = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         for layer in model.backbone.layers:
+            assert layer.self_attn.sinks is not None
             layer.self_attn.sinks.copy_(torch.linspace(-2, 3, 4, device="cuda"))
-    reference = deepcopy(model)
-    reference.backbone.set_attn_implementation("eager")
+    from loom._testing import random_hf_model
+
+    reference = random_hf_model(model.backbone.config, "cuda", torch.bfloat16)
+    reference.load_state_dict(model.state_dict())
     configure_gpt_oss_training(model, activation_checkpointing=None)
-    assert model.backbone.config._attn_implementation == "loom_fa4"
     ids = torch.randint(model.vocab_size, (1, 181), device="cuda")
-    expected, output = reference(ids), model(ids)
+    expected, output = reference(ids).logits, model(ids)
     adjoint = torch.randn_like(expected)
     expected.backward(adjoint)
     output.backward(adjoint)
@@ -116,9 +118,7 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
         return (value.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-8)
 
     assert relative_l2(output, expected) < 0.04
-    for left, right in zip(
-        model.backbone.layers, reference.backbone.layers, strict=True
-    ):
+    for left, right in zip(model.backbone.layers, reference.model.layers, strict=True):
         for name in ("sinks", "q_proj.weight", "k_proj.weight", "v_proj.weight"):
             grad = left.self_attn.get_parameter(name).grad
             baseline = right.self_attn.get_parameter(name).grad
@@ -132,7 +132,6 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(83)
     model = build_test_gpt_oss(
-        eager=False,
         device="cuda",
         dtype=torch.bfloat16,
         lora_adapters=[LoRAConfig(2, train_unembed=False)],

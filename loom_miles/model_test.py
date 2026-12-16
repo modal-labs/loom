@@ -7,10 +7,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from loom._testing import build_miles_test_model, small_gpt_oss_config
+from loom._testing import build_miles_test_model, random_hf_model, small_gpt_oss_config
 from loom.flops import FlopBatch
 from loom.layers.lora_config import LoRAConfig
-from loom.models.transformers import random_hf_model
 from loom_miles.model import build_model, policy_tflops
 
 
@@ -50,10 +49,7 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
 
     args.lora_rank = 4
     frozen = build_miles_test_model(args, device, reference=True)
-    assert (
-        full.backbone.is_gradient_checkpointing
-        and not frozen.backbone.is_gradient_checkpointing
-    )
+    assert full.checkpointing is not None and frozen.checkpointing is None
     assert not frozen.training and not any(p.requires_grad for p in frozen.parameters())
     torch.testing.assert_close(frozen(ids), ref(ids).logits, rtol=0, atol=0)
     with pytest.raises(ValueError, match="all Q/K/V/O"):
@@ -145,8 +141,6 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     ids = torch.tensor([[1, 2, 3, 4]])
     reference = _load_policy(args, device, reference=True)
     assert isinstance(reference, Qwen3)
-    model.backbone.set_attn_implementation("eager")
-    reference.backbone.set_attn_implementation("eager")
     torch.testing.assert_close(model(ids), reference(ids), rtol=0, atol=0)
     args.hf_lora_targets = targets[:-1]
     with pytest.raises(ValueError, match="gate, up and down"):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,7 +11,9 @@ import torch
 from ..base import ModelPreset
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedModel, Qwen3Config
+    from transformers import Qwen3Config
+
+    from .model import Qwen3
 
 
 @dataclass(frozen=True)
@@ -88,62 +89,20 @@ PRESETS = {
 }
 
 
-def _load_fp8_state(
-    model: PreTrainedModel, directory: Path, device: torch.device
-) -> None:
-    from safetensors import safe_open
-
-    index = directory / "model.safetensors.index.json"
-    shards = json.loads(index.read_text())["weight_map"] if index.exists() else None
-    files = set(shards.values()) if shards is not None else {"model.safetensors"}
-    schema = model.state_dict()
-    state = {}
-    tied = model.config.tie_word_embeddings
-    for shard in sorted(files):
-        if Path(shard).name != shard:
-            raise ValueError(f"Invalid Qwen3 shard name: {shard}")
-        with safe_open(directory / shard, framework="pt", device="cpu") as reader:
-            for key in reader.keys():
-                if key not in schema or (
-                    shards is not None and shards.get(key) != shard
-                ):
-                    raise ValueError(f"Unexpected Qwen3 tensor {key} in {shard}")
-                value = reader.get_tensor(key)
-                expected = schema[key]
-                # Official releases use BF16 scales. Loom stores them in FP32.
-                if key.endswith(".weight_scale_inv") and value.dtype == torch.bfloat16:
-                    value = value.float()
-                if value.shape != expected.shape or value.dtype != expected.dtype:
-                    raise ValueError(
-                        f"Invalid Qwen3 tensor {key}: {value.dtype} {value.shape}, "
-                        f"expected {expected.dtype} {expected.shape}"
-                    )
-                if tied and key == "lm_head.weight":
-                    continue
-                state[key] = value.to(device)
-    # The 4B release includes both keys. Local HF saves may omit the tied head.
-    if tied and "model.embed_tokens.weight" in state:
-        state["lm_head.weight"] = state["model.embed_tokens.weight"]
-    if missing := schema.keys() - state.keys():
-        raise ValueError(f"Missing Qwen3 checkpoint tensors: {sorted(missing)}")
-    model.load_state_dict(state, strict=True, assign=True)
-
-
 def fp8_model(
     config: Qwen3Config,
     device: torch.device,
     checkpoint: str | Path,
     revision: str | None = None,
-) -> PreTrainedModel:
+) -> Qwen3:
     """Install packed linears on a meta decoder before reading any weights."""
-    from accelerate import init_empty_weights
-    from huggingface_hub import snapshot_download
     from torch import nn
-    from transformers import AutoModelForCausalLM
 
     from loom.block_scaled_tensor import BlockScaledTensor
     from loom.layers.linear import FP8BlockLinear
     from loom.numerics import DType
+
+    from .model import Qwen3
 
     quant = config.quantization_config
     if (
@@ -152,9 +111,7 @@ def fp8_model(
         or quant.get("activation_scheme", "dynamic") != "dynamic"
     ):
         raise ValueError("Qwen3 FP8 requires dynamic E4M3 with 128x128 weight blocks")
-    # Keep rotary frequencies materialized. Every parameter starts on meta.
-    with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    model = Qwen3(config, device="meta", dtype=torch.bfloat16)
     for name, layer in tuple(model.named_modules()):
         if not isinstance(layer, nn.Linear) or name == "lm_head":
             continue
@@ -169,12 +126,5 @@ def fp8_model(
         model.set_submodule(name, FP8BlockLinear(weight))
     model.requires_grad_(False)
     if device.type != "meta":
-        if revision is not None:
-            checkpoint = snapshot_download(
-                str(checkpoint),
-                revision=revision,
-                allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-            )
-        _load_fp8_state(model, Path(checkpoint), device)
-    model.tie_weights()
-    return model.to(device)
+        model.load_safetensors(checkpoint, device, revision=revision, strict_dtype=True)
+    return model

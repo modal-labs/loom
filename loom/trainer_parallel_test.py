@@ -35,7 +35,7 @@ from loom.train import Trainer, TrainingConfig, sft_step
 
 def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:
     torch.manual_seed(41)
-    serial = build_test_gpt_oss(eager=False, **adapters)
+    serial = build_test_gpt_oss(**adapters)
     with torch.no_grad():
         for p in serial.parameters():
             if p.requires_grad:

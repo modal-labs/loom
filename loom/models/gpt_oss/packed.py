@@ -57,7 +57,7 @@ def eager_activation(
         gate_delta, up_delta = adapter.gate_up(
             states, tokens, ends, groups, source_lora
         )
-    save = getattr(bank, "save_preactivation", None)
+    save = bank.save_preactivation
     if save is not None and pre.is_cuda:
         from loom.kernels.moe.recompute import checkpointed_activation
 
@@ -85,7 +85,8 @@ class PackedExperts(BlockScaledModule):
     """HF checkpoint names and raw storage, with a differentiable grouped reference."""
 
     expert_lora: ExpertLoRA
-    moe_plan: MoEPlan
+    moe_plan: MoEPlan | None = None
+    expert_group: torch.distributed.ProcessGroup | None = None
     gate_up_proj: BlockScaledTensor
     down_proj: BlockScaledTensor
     gate_up_proj_bias: nn.Parameter
@@ -295,7 +296,7 @@ class PackedExperts(BlockScaledModule):
 
     @property
     def precision_metadata(self) -> dict[str, Any]:
-        plan = getattr(self, "moe_plan", None)
+        plan = self.moe_plan
         if plan is None:
             backend = "triton_decode_bf16_grouped_mm"
         elif self.forward_dtype != DType.BF16:
@@ -323,6 +324,10 @@ class PackedExperts(BlockScaledModule):
         routing_weights: Tensor,
         source_lora: Tensor | None = None,
     ) -> Tensor:
+        if self.moe_plan is not None:
+            from .experts import routed_forward
+
+            return routed_forward(self, hidden_states, router_indices, routing_weights)
         states = hidden_states.reshape(-1, self.hidden_size)
         top_k = router_indices.shape[-1]
         ordered, choices = router_indices.sort(dim=-1)

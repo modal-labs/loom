@@ -174,7 +174,7 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     model.configure_training(
         TrainingConfig(activation_checkpointing=ActivationCheckpointing.LAYER)
     )
-    assert model.backbone.is_gradient_checkpointing
+    assert model.checkpointing is ActivationCheckpointing.LAYER
     actual = model(
         ids,
         adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1, 1]]),
@@ -188,10 +188,10 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
 
 @pytest.mark.gpu(sm_min=90)
 @_deterministic_training()
-def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
+def test_fused_attention_matches_qwen3() -> None:
     from transformers import Qwen3Config
 
-    from loom.models.transformers import random_hf_model
+    from loom._testing import hf_lora_reference
 
     torch.manual_seed(43)
     config = Qwen3Config(
@@ -204,7 +204,7 @@ def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
         vocab_size=256,
         use_cache=False,
     )
-    model = Qwen3(random_hf_model(config, "cuda", torch.bfloat16))
+    model = Qwen3(config, device="cuda", dtype=torch.bfloat16)
     model.attach_adapters((LoRAConfig(32, train_mlp=False, train_unembed=False),))
     for name, p in model.named_parameters():
         if name.endswith("lora_B.weight"):
@@ -223,21 +223,66 @@ def test_fused_attention_matches_qwen3_and_restores_forward() -> None:
     positions = torch.arange(x.size(1), device=x.device)[None, :]
     tables = model.backbone.rotary_emb(x, positions)
     dy = torch.randn_like(x)
-    params = (x, *(p for p in model.parameters() if p.requires_grad))
+    model.configure_training(TrainingConfig(activation_checkpointing=None))
+    reference = hf_lora_reference(model).model
+    ref = reference.layers[0]
+    stock_tables = reference.rotary_emb(x, positions)
+    torch.testing.assert_close(tables, stock_tables, atol=0, rtol=0)
+    mask = x.new_full((x.size(1), x.size(1)), -torch.inf).triu(1)
+    output, _ = ref.self_attn(
+        ref.input_layernorm(x),
+        position_embeddings=stock_tables,
+        attention_mask=mask,
+    )
+    fused = layer.self_attn(layer.input_layernorm(x), tables, None, None)
 
-    def evaluate(fused: bool) -> tuple[torch.Tensor, ...]:
-        model.backbone.norm.weight.requires_grad_(not fused)
-        model.configure_training(TrainingConfig(activation_checkpointing=None))
-        assert hasattr(layer.self_attn, "_loom_original_forward") == fused
-        output, _ = layer.self_attn(
-            layer.input_layernorm(x), position_embeddings=tables, attention_mask=None
+    def gradients(
+        output: torch.Tensor, layer: torch.nn.Module
+    ) -> tuple[torch.Tensor, ...]:
+        params = (
+            x,
+            *(p for _, p in sorted(layer.named_parameters()) if p.requires_grad),
         )
         return output, *torch.autograd.grad(output, params, dy)
 
-    expected = evaluate(False)
-    actual = evaluate(True)
+    expected = gradients(output, ref)
+    actual = gradients(fused, layer)
     for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
-        # Stacked Q/K/V adjoints change the order of BF16 accumulation.
-        tolerance = 0.002 if i == 0 else 0.015
+        # FA4 and stacked Q/K/V adjoints change the order of BF16 accumulation.
+        tolerance = 0.01 if i == 0 else 0.015
         assert (a.float() - b.float()).norm() / b.float().norm() < tolerance
-    torch.testing.assert_close(evaluate(False), expected, atol=0, rtol=0)
+
+
+def test_bf16_qwen3_matches_stock_forward_and_gradients() -> None:
+    from transformers import Qwen3Config
+
+    from loom._testing import random_hf_model
+
+    torch.manual_seed(305)
+    config = Qwen3Config(
+        hidden_size=64,
+        intermediate_size=96,
+        head_dim=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        use_cache=False,
+    )
+    native = Qwen3(config, device="cpu", dtype=torch.bfloat16)
+    reference = random_hf_model(config, "cpu", torch.bfloat16)
+    for name, param in reference.named_parameters():
+        if "norm.weight" in name:
+            torch.nn.init.normal_(param, mean=1, std=0.1)
+    native.load_state_dict(reference.state_dict(), strict=True)
+    ids = torch.randint(config.vocab_size, (2, 17))
+    actual = native(ids)
+    expected = reference(ids).logits
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    dy = torch.randn_like(expected)
+    actual.backward(dy)
+    expected.backward(dy)
+    for name, param in reference.named_parameters():
+        torch.testing.assert_close(
+            native.get_parameter(name).grad, param.grad, atol=0, rtol=0, msg=name
+        )

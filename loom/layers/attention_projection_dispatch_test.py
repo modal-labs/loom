@@ -21,7 +21,6 @@ from loom.parallelism import ContextShard
 def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
     torch.manual_seed(381)
     model = build_test_gpt_oss(
-        eager=False,
         device="cuda",
         dtype=torch.bfloat16,
         lora_rank=8,
@@ -51,11 +50,7 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
 
         def run() -> tuple[Tensor, ...]:
             with use_adapter_routing(routing):
-                y, _ = attention(
-                    x,
-                    position_embeddings=model.backbone.rotary_emb(x, pos),
-                    loom_context_parallel=shard,
-                )
+                y = attention(x, model.backbone.rotary_emb(x, pos), None, shard)
             return (y.detach(), *torch.autograd.grad(y, (x, *params), probe))
 
         with patch.object(linear, "adapter_range", wraps=linear.adapter_range) as spans:
