@@ -142,8 +142,8 @@ class _GroupedQueryAttentionCtx(
     ]
 ):
     window: tuple[int | None, int | None]
-    options: _AttentionOptions | _VarlenOptions
-    longest: int
+    options: _AttentionOptions
+    longest: tuple[int | None, int | None]
 
 
 class _GroupedQueryAttention(Function):
@@ -159,8 +159,8 @@ class _GroupedQueryAttention(Function):
         q_cu: Tensor | None,
         k_cu: Tensor | None,
         window: tuple[int | None, int | None],
-        options: _AttentionOptions | _VarlenOptions,
-        longest: int,
+        options: _AttentionOptions,
+        longest: tuple[int | None, int | None],
     ) -> Tensor:
         from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
@@ -181,6 +181,8 @@ class _GroupedQueryAttention(Function):
                 v,
                 cu_seqlens_q=q_cu,
                 cu_seqlens_k=k_cu,
+                max_seqlen_q=longest[0],
+                max_seqlen_k=longest[1],
                 learnable_sink=sinks,
                 window_size=window,
                 return_lse=True,
@@ -205,7 +207,7 @@ class _GroupedQueryAttention(Function):
             k,
             v,
             q.size(0) if q_cu is None else q_cu.numel() - 1,
-            ctx.longest,
+            ctx.longest[0] or q.size(-3),
             q_cu is not None,
             left is not None,
             ctx.options["deterministic"],
@@ -219,6 +221,8 @@ class _GroupedQueryAttention(Function):
             lse,
             cu_seqlens_q=q_cu,
             cu_seqlens_k=k_cu,
+            max_seqlen_q=ctx.longest[0],
+            max_seqlen_k=ctx.longest[1],
             window_size_left=left,
             window_size_right=right,
             config=config,
@@ -282,16 +286,16 @@ def fa4_attention(
     else:
         if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
             return _GroupedQueryAttention.apply(
-                q, k, v, sinks, None, None, window, common, q.size(1)
+                q, k, v, sinks, None, None, window, common, (None, None)
             )
         return flash_attn_func(
             q, k, v, window_size=window, learnable_sink=sinks, **common
         )[0]
-    options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
     if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
         return _GroupedQueryAttention.apply(
-            q[0], k[0], v[0], sinks, q_cu, k_cu, window, options, max_q
+            q[0], k[0], v[0], sinks, q_cu, k_cu, window, common, (max_q, max_k)
         ).unsqueeze(0)
+    options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
     out, _ = flash_attn_varlen_func(
         q[0],
         k[0],
