@@ -210,18 +210,18 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and s
 
 | GPUs | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 26.8 | 21.65% | 28,224 | 22,179 |
-| 2× B300 | 8,192 | Graph | 30.7 | 28.25% | 36,822 | 35,343 |
-| 2× B300 | 16,384 | Graph | 38.3 | 32.98% | 42,990 | 40,962 |
-| 2× B300 | 32,768 | Eager fallback | 76.4 | 36.38% | 47,411 | 45,833 |
-| 2× B300 | 65,536 | Eager fallback | 129.0 | 38.38% | 50,023 | 49,948 |
-| 2× GB200 | 4,096 | Graph | 26.8 | 13.44% | 19,458 | 8,468 |
-| 2× GB200 | 8,192 | Graph | 30.7 | 25.13% | 36,386 | 18,535 |
-| 2× GB200 | 16,384 | Graph | 38.3 | 29.85% | 43,225 | 34,499 |
-| 2× GB200 | 32,768 | Eager fallback | 76.4 | 32.38% | 46,899 | 47,087 |
-| 2× GB200 | 65,536 | Eager fallback | 129.0 | 35.54% | 51,466 | 51,633 |
+| 2× B300 | 4,096 | Graph | 26.8 | 21.58% | 28,130 | 13,811 |
+| 2× B300 | 8,192 | Graph | 30.7 | 28.37% | 36,983 | 27,188 |
+| 2× B300 | 16,384 | Graph | 38.3 | 33.09% | 43,123 | 40,680 |
+| 2× B300 | 32,768 | Eager fallback | 76.4 | 37.07% | 48,316 | 48,093 |
+| 2× B300 | 65,536 | Eager fallback | 129.0 | 38.90% | 50,698 | 50,650 |
+| 2× GB200 | 4,096 | Graph | 26.8 | 17.13% | 24,811 | 11,065 |
+| 2× GB200 | 8,192 | Graph | 30.7 | 25.45% | 36,860 | 21,642 |
+| 2× GB200 | 16,384 | Graph | 38.3 | 30.11% | 43,606 | 37,034 |
+| 2× GB200 | 32,768 | Eager fallback | 76.4 | 33.34% | 48,279 | 48,575 |
+| 2× GB200 | 65,536 | Eager fallback | 129.0 | 35.85% | 51,911 | 51,829 |
 
-Each pair used the same host and training state with graphs resident. Capturing all 16 sizes took 9.2 s on B300 and 12.4 s on GB200 after warmup.
+Each pair used the same host and training state with graphs resident. Capturing all 16 sizes took 11.4 s on B300 and 11.8 s on GB200 after warmup.
 
 ## Configuration
 
