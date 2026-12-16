@@ -104,7 +104,6 @@ def _kernel_cache_env(directory: Path) -> dict[str, str]:
         "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",
         "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": str(directory / "fa4"),
         "CUTE_DSL_CACHE_DIR": str(directory / "cute"),
-        "MOK_CUTEDSL_CACHE_DIR": str(directory / "mok"),
     }
 
 
