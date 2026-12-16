@@ -18,7 +18,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from loom.layers.linear import project_lora_qkv
 from loom.numerics import DType
 
-from ..transformers import transformers_attention
+from ..transformers import can_fuse_dense, transformers_attention
 
 if TYPE_CHECKING:
     from .model import Backbone
@@ -93,22 +93,13 @@ def _install(module: nn.Module, implementation: Callable[..., Any] | None) -> No
         del module._loom_original_forward
 
 
-def configure_dense(
-    backbone: Backbone, *, enabled: bool, save_preactivation: DType | None
-) -> None:
+def configure_dense(backbone: Backbone, *, save_preactivation: DType | None) -> None:
     norm = backbone.norm.weight
     accelerated = norm.is_cuda and norm.dtype == torch.bfloat16
-    if enabled and (
-        not accelerated
-        or any(
-            m.weight.requires_grad
-            for m in backbone.modules()
-            if isinstance(m, Qwen3RMSNorm)
-        )
-    ):
-        raise ValueError(
-            "Fused Qwen3 attention requires CUDA BF16 with frozen RMSNorm gains"
-        )
+    enabled = can_fuse_dense(
+        backbone,
+        (m.weight for m in backbone.modules() if isinstance(m, Qwen3RMSNorm)),
+    )
     mlp = (
         partial(_mlp, save_preactivation=save_preactivation)
         if accelerated

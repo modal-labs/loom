@@ -67,7 +67,6 @@ def gpt_oss_config(name: str) -> GptOssConfig:
 
 
 class GptOss(TransformersDecoder):
-    loom_fuse_dense = False
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
@@ -145,7 +144,6 @@ class GptOss(TransformersDecoder):
             expert_compute=config.expert_compute,
             expert_grad_rounding=config.expert_grad_rounding,
             activation_checkpointing=config.activation_checkpointing,
-            fuse_dense=config.fuse_dense,
         )
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
@@ -343,11 +341,11 @@ def configure_gpt_oss_training(
     experts: str = "eager",
     expert_compute: DType = DType.BF16,
     expert_grad_rounding: str = "stochastic",
-    fuse_dense: bool = False,
 ) -> None:
     """Configure GPT-OSS expert execution and decoder recomputation."""
     if not isinstance(model, GptOss) or model.backbone.config.model_type != "gpt_oss":
         raise ValueError("expected a GPT-OSS model")
+    from .dense import configure_dense
     from .experts import configure_experts
 
     if expert_grad_rounding not in {"nearest", "stochastic"}:
@@ -376,11 +374,7 @@ def configure_gpt_oss_training(
             model.rounding_rng = rng
     for layer in model.backbone.layers:
         layer.mlp.experts.grad_rng = rng
-    if fuse_dense or getattr(model, "loom_fuse_dense", False):
-        from .dense import configure_dense
-
-        configure_dense(model.backbone, fuse_dense)
-        model.loom_fuse_dense = fuse_dense
+    configure_dense(model.backbone)
     model.set_layer_checkpointing(activation_checkpointing)
 
 

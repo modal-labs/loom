@@ -17,8 +17,6 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Qwen3Preset(ModelPreset):
-    supports_fused_dense = True
-
     hidden_size: int
     intermediate_size: int
     tie_word_embeddings: bool

@@ -26,7 +26,6 @@ class GptOssPreset(ModelPreset):
 
     supports_full_finetuning = True
     has_experts = True
-    supports_fused_dense = True
     lora_expert_weights = DType.MXFP4
 
     @property

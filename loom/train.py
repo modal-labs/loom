@@ -91,7 +91,6 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    fuse_dense: bool = False
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
@@ -150,7 +149,6 @@ def prepare_model(
             config.activation_checkpointing is not None
             and config.activation_checkpointing.whole_layer
         )
-        or config.fuse_dense
         or config.experts not in ("auto", "eager")
         or config.expert_compute != DType.BF16
     ):

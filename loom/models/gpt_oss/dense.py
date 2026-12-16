@@ -16,7 +16,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import (
 
 from loom.layers.linear import normalized_input, project_attention_qkv
 
-from ..transformers import transformers_attention
+from ..transformers import can_fuse_dense, transformers_attention
 
 if TYPE_CHECKING:
     from transformers import Cache
@@ -86,21 +86,15 @@ def _attention(
     return self.o_proj(out.reshape(*hidden_states.shape[:-1], -1).contiguous()), weights
 
 
-def configure_dense(backbone: Backbone, enabled: bool) -> None:
+def configure_dense(backbone: Backbone) -> None:
     norms = [backbone.norm]
     attention = []
     for layer in backbone.layers:
         norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
         attention.append(layer.self_attn)
-    if enabled and (
-        backbone.norm.weight.device.type != "cuda"
-        or backbone.norm.weight.dtype != torch.bfloat16
-        or any(n.weight.requires_grad for n in norms)
-        or any(a.q_proj.weight.requires_grad for a in attention)
-    ):
-        raise ValueError(
-            "fused GPT-OSS dense operations require CUDA BF16 with frozen-base LoRA"
-        )
+    enabled = can_fuse_dense(backbone, (n.weight for n in norms)) and all(
+        not a.q_proj.weight.requires_grad for a in attention
+    )
     for modules, implementation in ((norms, _rms), (attention, _attention)):
         for module in modules:
             if enabled and not hasattr(module, "_loom_original_forward"):

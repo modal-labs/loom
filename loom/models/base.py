@@ -77,7 +77,6 @@ class ModelPreset:
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
-    supports_fused_dense: ClassVar[bool] = False
     lora_expert_weights: ClassVar[DType | None] = None
 
     @property

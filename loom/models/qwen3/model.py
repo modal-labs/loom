@@ -63,7 +63,6 @@ class Qwen3(TransformersDecoder):
         policy = config.activation_checkpointing
         configure_dense(
             self.backbone,
-            enabled=config.fuse_dense,
             save_preactivation=policy.preactivation if policy else None,
         )
         self.set_layer_checkpointing(policy)
