@@ -218,21 +218,26 @@ Loom replays the routed experts in the [shared MoE layer](loom/layers/moe.py) by
 
 Replay requires the native Trainer on Blackwell, one fixed LoRA, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1. The experts can be frozen or adapted. Dense models, multi-LoRA, custom training forwards, scoring and microbatches above the limit run eagerly.
 
-The first eligible training microbatch runs eagerly to discover the expert calls. Loom then captures forward and backward in one memory pool at 1,024-token intervals, ending exactly at the smaller of the configured limit and the per-GPU peer workspace. Expert calls must stay in the same order. Restoring a training checkpoint clears the graphs.
+The first eligible training microbatch runs eagerly to discover the expert calls. Loom then captures forward and backward in one memory pool at 1,024-token intervals, ending exactly at the smaller of the configured limit and the per-GPU peer workspace. Expert calls must stay in the same order. Restoring a training checkpoint or replacing the peer workspace clears the graphs.
 
 Document counts, lengths and routing decisions can vary. Attention, routers and shared experts stay eager. Only routed experts pad to the next graph size. Padding costs compute but stays out of route placement and stochastic rounding counters. Two LoRA weight gradients use the original token count to preserve BF16 reduction order.
 
-We measured pretrained GPT-OSS-20B on two Modal B300s with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic 8,192-token documents per step. The benefit depends on how much time the GPU spends waiting for CPU launches.
+We measured pretrained GPT-OSS-20B on Modal with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic 8,192-token documents per optimizer step. The benefit depends on how much time the GPU spends waiting for CPU launches.
 
-| Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
-| ---: | :--- | ---: | ---: | ---: | ---: |
-| 4,096 | Graph | 27.2 | 21.88% | 28,524 | 24,310 |
-| 8,192 | Graph | 31.0 | 28.35% | 36,957 | 36,933 |
-| 16,384 | Graph | 38.7 | 33.21% | 43,285 | 43,572 |
-| 32,768 | Eager fallback | 76.8 | 36.63% | 47,743 | 47,657 |
-| 65,536 | Eager fallback | 129.8 | 38.44% | 50,103 | 50,019 |
+| GPUs | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| 2× B300 | 4,096 | Graph | 27.2 | 21.52% | 28,051 | 13,816 |
+| 2× B300 | 8,192 | Graph | 31.0 | 28.44% | 37,066 | 26,644 |
+| 2× B300 | 16,384 | Graph | 38.7 | 33.12% | 43,161 | 40,466 |
+| 2× B300 | 32,768 | Eager fallback | 76.8 | 36.78% | 47,937 | 47,601 |
+| 2× B300 | 65,536 | Eager fallback | 129.4 | 38.52% | 50,204 | 50,272 |
+| 2× GB200 | 4,096 | Graph | 27.2 | 17.50% | 25,341 | 11,050 |
+| 2× GB200 | 8,192 | Graph | 31.0 | 25.24% | 36,556 | 21,931 |
+| 2× GB200 | 16,384 | Graph | 38.7 | 29.84% | 43,209 | 36,305 |
+| 2× GB200 | 32,768 | Eager fallback | 76.8 | 33.06% | 47,878 | 48,036 |
+| 2× GB200 | 65,536 | Eager fallback | 129.4 | 35.54% | 51,465 | 51,558 |
 
-Each result averages four warmed optimizer steps. The eager comparison used the same GPUs, weights, optimizer state and rounding cursor. All 16 graph sizes stayed resident throughout the sweep, including the eager comparisons and fallback. Capturing them added 8.3 seconds to the first eligible step after warmup. PyTorch reserved 34.5 GiB on rank 0 immediately after capture, including the model. Peak allocated memory excludes unused reserved blocks.
+Each comparison used the same GPUs, weights, optimizer state and rounding cursor. We interleaved execution modes and averaged four warmed optimizer steps per mode through 16,384 tokens and two per mode above it. All 16 graph sizes stayed resident, including during eager comparisons. Capturing them added 11.6 seconds on B300 and 11.9 seconds on GB200 after warmup. After capture, PyTorch reserved 34.4 GiB on rank 0 on both systems, including the model. Peak allocated memory excludes unused reserved blocks.
 
 ## Configuration
 
