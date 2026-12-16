@@ -7,7 +7,7 @@ https://github.com/MoonshotAI/MoonEP/blob/d86fda40329de4002e0cade6817df7b4b5512e
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.distributed as dist
@@ -362,12 +362,16 @@ def place_routes(
     max_routes: int,
     adapters: int = 1,
     alignment: int = 1,
+    *,
+    live_tokens: Tensor | None = None,
 ) -> Placement:
     """Balance flattened keys (expert * adapters + adapter) over an EP group.
 
     max_routes is the shared upper bound on source rows in this microbatch.
     Every rank executes floor(N / world) or ceil(N / world) of N real routes.
     Alignment rounds up expert spans once, even with multiple adapters.
+    For a captured peer batch, live_tokens gives the same prefix length on
+    every rank. Extra source slots stay on their own rank after the real rows.
     """
     world = group.size()
     if max_routes < ids.numel():
@@ -379,7 +383,29 @@ def place_routes(
     rows = row_bound(max_routes, experts // world, alignment)
     if max(rows * world, world * experts * adapters) >= 2**31:
         raise ValueError("EP offsets must fit signed int32")
-    keys, order = ids.flatten().sort(stable=True)
+    keys = ids.flatten()
+    if live_tokens is not None:
+        if (
+            adapters != 1
+            or alignment != 1
+            or ids.ndim != 2
+            or ids.size(1) == 0
+            or ids.numel() != max_routes
+            or live_tokens.ndim != 0
+            or live_tokens.dtype not in (torch.int32, torch.int64)
+            or live_tokens.device != ids.device
+        ):
+            raise ValueError(
+                "a live prefix requires a device integer scalar, one adapter, "
+                "alignment=1 and [capacity, topk] routes"
+            )
+        # Sort padding past the final search boundary to keep it out of the
+        # expert histogram, load balancing and within-expert permutation.
+        slots = torch.arange(max_routes, device=ids.device)
+        live_routes = live_tokens.long() * ids.size(1)
+        live = slots < live_routes
+        keys = torch.where(live, keys, experts)
+    keys, order = keys.sort(stable=True)
     starts = torch.searchsorted(
         keys,
         torch.arange(experts * adapters + 1, device=ids.device, dtype=ids.dtype),
@@ -388,5 +414,18 @@ def place_routes(
     counts = starts.diff()
     hist = counts.new_empty(world, counts.numel())
     dist.all_gather_single(hist.flatten(), counts, group=group)
-    torch._assert_async((starts[0] == 0) & (starts[-1] == ids.numel()), "Invalid route")
-    return _place(keys, order, starts, hist, group.rank(), rows, adapters, alignment)
+    valid = (
+        starts[-1] == ids.numel()
+        if live_tokens is None
+        else (hist.sum(1) == live_routes).all()
+    )
+    torch._assert_async(
+        (starts[0] == 0) & valid, "Invalid route or unequal live prefixes"
+    )
+    rank = group.rank()
+    plan = _place(keys, order, starts, hist, rank, rows, adapters, alignment)
+    if live_tokens is None:
+        return plan
+    # Equal loads and no alignment leave exactly the same tail on every
+    # executor. Give each dummy route its own unused local return address.
+    return replace(plan, dest=torch.where(live, plan.dest, slots + (rank << 32)))

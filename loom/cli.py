@@ -7,7 +7,11 @@ import argparse
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .numerics import DType
 from .parallelism import Parallelism
-from .train import DEFAULT_MICROBATCH_TOKENS, ActivationCheckpointing
+from .train import (
+    DEFAULT_MICROBATCH_TOKENS,
+    DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
+    ActivationCheckpointing,
+)
 
 DEFAULT_LORA_RANK = 32
 
@@ -76,6 +80,13 @@ def aligned_document_width(context: int, cp: int) -> int:
     return aligned_document_lengths((context,), 2 * cp if cp > 1 else 1)[0]
 
 
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
+
+
 def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--lr",
@@ -88,6 +99,16 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         choices=(DType.BF16, DType.MXFP8),
         default=DType.BF16,
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
+    )
+    parser.add_argument(
+        "--moe-cuda-graph-max-tokens",
+        metavar="TOKENS",
+        type=_nonnegative_int,
+        default=DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
+        help=(
+            "maximum tokens per GPU for MoE CUDA graphs (default %(default)s, "
+            "0 disables). Larger microbatches and unsupported models run eagerly."
+        ),
     )
 
 

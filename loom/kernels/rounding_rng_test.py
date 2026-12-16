@@ -59,6 +59,43 @@ def test_packed_rounding_and_full_word_draws_share_disjoint_blocks() -> None:
         gen.reserve_rounding(16 * ((1 << 64) - 1) + 1)
 
 
+def test_rounding_prefix_matches_unpadded_cast_offsets() -> None:
+    gen, ref = SeedGenerator(13), SeedGenerator(13)
+    live = torch.tensor(0)
+    for n in (8, 2, 0, 5, 8):
+        live.fill_(n)
+        for width in (4 * 2880, 4 * 5760):
+            token = gen.reserve_rounding_prefix(8 * width, 8, live)
+            assert token.num_values == 8 * width
+            assert token.block_offset == ref.reserve_rounding(n * width).block_offset
+        assert gen.state_dict() == ref.state_dict()
+    with pytest.raises(ValueError, match="complete Philox blocks"):
+        gen.reserve_rounding_prefix(8 * 17, 8, live)
+    for bad in (-1, 9):
+        with pytest.raises(RuntimeError, match="outside capacity"):
+            gen.reserve_rounding_prefix(8 * 16, 8, live.fill_(bad))
+    assert gen.state_dict() == ref.state_dict()
+
+
+@pytest.mark.gpu
+def test_cuda_graph_rounding_prefix_reads_each_replay() -> None:
+    gen, ref = SeedGenerator(13, "cuda"), SeedGenerator(13)
+    live = torch.tensor(8, device="cuda")
+    gen.reserve_rounding_prefix(8 * 32, 8, live)
+    gen.load_state_dict(ref.state_dict())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        token = gen.reserve_rounding_prefix(8 * 32, 8, live)
+    for n in (8, 2, 0, 5, 8):
+        live.fill_(n)
+        graph.replay()
+        assert (
+            token.block_offset.item()
+            == ref.reserve_rounding(n * 32).block_offset.item()
+        )
+        assert gen.state_dict() == ref.state_dict()
+
+
 @pytest.mark.gpu
 def test_cuda_graph_reservation_advances_and_checkpoint_replays_exactly() -> None:
     device = torch.device("cuda", torch.cuda.current_device())

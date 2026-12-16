@@ -26,6 +26,7 @@ from .engine import (
     _deterministic_training,
     _forward_batch,
     _invalid_adapter_slots,
+    _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
     _sft_objective,
@@ -35,7 +36,7 @@ from .engine import (
     train_step,
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
-from .hardware import require_training_gpu
+from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
+DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
 class ActivationCheckpointing(StrEnum):
@@ -86,6 +88,7 @@ class TrainingConfig:
     training_precision: DType = DType.BF16
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
+    moe_cuda_graph_max_tokens: int = DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS
     ep_backend: str | None = None
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
@@ -113,6 +116,8 @@ class TrainingConfig:
                 "activation_checkpointing",
                 ActivationCheckpointing(self.activation_checkpointing),
             )
+        if self.moe_cuda_graph_max_tokens < 0:
+            raise ValueError("moe_cuda_graph_max_tokens must be nonnegative")
         if self.head_chunk_size is not None and self.head_chunk_size < 0:
             raise ValueError("head_chunk_size must be nonnegative")
 
@@ -255,6 +260,12 @@ class Trainer[Batch = dict]:
                 broadcast_buffers=self._broadcast_buffers,
             )
             self._bind(optimizer)
+            if limit := self.moe_cuda_graph_max_tokens:
+                from .layers.moe_graphs import MoEGraphs
+                from .models.base import Model
+
+                assert isinstance(model, Model)
+                model._moe_graphs = MoEGraphs(limit)
         except BaseException:
             self._close(failed=True)
             raise
@@ -285,6 +296,9 @@ class Trainer[Batch = dict]:
         if failed:
             atexit.unregister(_destroy_process_group)
         elif self.config.parallelism.ep > 1 and close is not None:
+            if (graphs := getattr(self.model, "_moe_graphs", None)) is not None:
+                graphs.close()
+                delattr(self.model, "_moe_graphs")
             close()
 
     @classmethod
@@ -322,6 +336,31 @@ class Trainer[Batch = dict]:
                 "An active training context with an optimizer is required"
             )
         return self._optimizer
+
+    @property
+    def moe_cuda_graph_max_tokens(self) -> int:
+        """Effective per-GPU limit for a prepared model. Zero means eager."""
+        from .models.base import Model
+
+        model, config = self.model, self.config
+        layout = config.parallelism
+        if (
+            not config.moe_cuda_graph_max_tokens
+            or self.ep_backend != "peer"
+            or self.forward_fn is not None
+            or layout.cp != layout.ep
+            or layout.fsdp != 1
+            or config.activation_checkpointing != ActivationCheckpointing.PREACT_MXFP8
+            or not isinstance(model, Model)
+            or len(model.lora_adapters) != 1
+            or model.lora_adapters[0] is None
+            or model.max_lora_rank is not None
+            or training_gpu_family(next(model.parameters()).device) != "blackwell"
+        ):
+            return 0
+        return min(
+            config.moe_cuda_graph_max_tokens, getattr(model, "peer_tokens_per_rank", 0)
+        )
 
     @property
     def head_chunk_size(self) -> int:
@@ -383,17 +422,17 @@ class Trainer[Batch = dict]:
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
-        counts = None
         # Local gradients wait for their slot's update. FSDP reduces its
         # DTensor parameters in backward.
         if self.forward_fn is not None:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            result = loss_fn(self.forward_fn(self.model, inputs), inputs)
-        else:
-            batch, _ = self._prepare_batch(microbatch)
-            counts = _count_targets(batch, len(self._params))
+            return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
+
+        batch, _ = self._prepare_batch(microbatch)
+        counts = _count_targets(batch, len(self._params))
+        with _moe_replay(self.model, batch):
             if loss_fn is None:
                 loss, value = _sft_objective(
                     self.model, batch, self.head_chunk_size, 1.0
@@ -402,12 +441,8 @@ class Trainer[Batch = dict]:
             else:
                 output = _forward_batch(self.model, batch, self.head_chunk_size)
                 result = loss_fn(output, cast(Batch, batch))
-        loss, log = (
-            result if isinstance(result, tuple) else (result, {"loss": result.detach()})
-        )
-        loss.backward()
-        if counts is not None:
-            self._counts.add_(counts)
+            log = _backward(result)
+        self._counts.add_(counts)
         return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
@@ -640,6 +675,14 @@ class Trainer[Batch = dict]:
             collective=dist.is_initialized(),
         )
         _finish_snapshot(self._counts.device, write)
+
+
+def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:
+    loss, log = (
+        result if isinstance(result, tuple) else (result, {"loss": result.detach()})
+    )
+    loss.backward()
+    return log
 
 
 def _step_by_scale(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -54,6 +54,9 @@ from .placement import Placement, row_bound
 from .scatter_gemm import scatter_bf16
 from .torch_mlp import ReloadableWeight
 
+if TYPE_CHECKING:
+    from ...layers.moe_graphs import MoECapture
+
 PeerBank = (
     Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight | NativePeerWeight
 )
@@ -85,6 +88,7 @@ class NativePeerPlan:
     save_preactivation: DType | None = None
     replay_down: bool = True
     _owns_workspace: bool = True
+    capture: MoECapture | None = None
 
     @property
     def route(self) -> PeerPlan:
@@ -115,11 +119,13 @@ class NativePeerPlan:
 
     def reserve_activation_grad(self, num_values: int) -> RoundingReservation | None:
         """Allocate draws in backward so forward checkpoint recomputation is RNG-free."""
-        return (
-            self.rounding_rng.reserve_rounding(num_values)
-            if self.stochastic_rounding
-            else None
-        )
+        if not self.stochastic_rounding:
+            return None
+        if self.capture is not None:
+            return self.rounding_rng.reserve_rounding_prefix(
+                num_values, self.tokens, self.capture.live_tokens
+            )
+        return self.rounding_rng.reserve_rounding(num_values)
 
     def close(self) -> None:
         """Release peer memory collectively after all backwards and graph replays."""
@@ -1174,6 +1180,8 @@ def native_peer_moe(
             if adapter_slots is None
             else factor(reduced, down_b)
         )
+        if plan.capture is not None:
+            plan.capture.defer_shared_gradients(low, reduced, residual)
         if replay_bf16:
             replay = (reduced, down_b, lora_cu, act)
         return _PeerDown.apply(

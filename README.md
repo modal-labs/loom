@@ -176,6 +176,8 @@ With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-t
 | 32,768 | 69.6 | 35.29% | 46,002 |
 | 65,536 | 122.6 | 37.85% | 49,327 |
 
+See the [standalone Trainer measurements with MoE CUDA graphs](#moe-cuda-graphs) for the same document lengths and parallelism.
+
 ## Run ShareGPT SFT
 
 The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
@@ -209,6 +211,28 @@ Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. Fo
 The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
 Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head.
+
+### MoE CUDA graphs
+
+Loom replays the routed experts in the [shared MoE layer](loom/layers/moe.py) by default up to **16,384 tokens per GPU**. Set `--moe-cuda-graph-max-tokens` in the benchmark or SFT example, or `TrainingConfig(moe_cuda_graph_max_tokens=...)` in Python. Set it to `0` to disable capture, for example on short runs.
+
+Replay requires the native Trainer on Blackwell, one fixed LoRA, `preact_mxfp8`, matching CP and peer EP groups, and FSDP1. The experts can be frozen or adapted. Dense models, multi-LoRA, custom training forwards, scoring and microbatches above the limit run eagerly.
+
+The first eligible training microbatch runs eagerly to discover the expert calls. Loom then captures forward and backward in one memory pool at 1,024-token intervals, ending exactly at the smaller of the configured limit and the per-GPU peer workspace. Expert calls must stay in the same order. Restoring a training checkpoint clears the graphs.
+
+Document counts, lengths and routing decisions can vary. Attention, routers and shared experts stay eager. Only routed experts pad to the next graph size. Padding costs compute but stays out of route placement and stochastic rounding counters. Two LoRA weight gradients use the original token count to preserve BF16 reduction order.
+
+We measured pretrained GPT-OSS-20B on two Modal B300s with PyTorch 2.15.0+cu132, CP2 EP2, MXFP4 experts, rank-32 LoRA and 16 synthetic 8,192-token documents per step. The benefit depends on how much time the GPU spends waiting for CPU launches.
+
+| Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 4,096 | Graph | 27.2 | 21.88% | 28,524 | 24,310 |
+| 8,192 | Graph | 31.0 | 28.35% | 36,957 | 36,933 |
+| 16,384 | Graph | 38.7 | 33.21% | 43,285 | 43,572 |
+| 32,768 | Eager fallback | 76.8 | 36.63% | 47,743 | 47,657 |
+| 65,536 | Eager fallback | 129.8 | 38.44% | 50,103 | 50,019 |
+
+Each result averages four warmed optimizer steps. The eager comparison used the same GPUs, weights, optimizer state and rounding cursor. All 16 graph sizes stayed resident throughout the sweep, including the eager comparisons and fallback. Capturing them added 8.3 seconds to the first eligible step after warmup. PyTorch reserved 34.5 GiB on rank 0 immediately after capture, including the model. Peak allocated memory excludes unused reserved blocks.
 
 ## Configuration
 

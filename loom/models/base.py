@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.layers.moe_graphs import MoEGraphs
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
@@ -102,6 +103,7 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
+    _moe_graphs: MoEGraphs | None = None
     rounding_rng: SeedGenerator | None = None
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
@@ -201,6 +203,8 @@ class Model(nn.Module, ABC):
                     num_adapters=self.num_adapters,
                     same_pack=same_pack,
                 )
+                if self._moe_graphs is not None:
+                    batch = self._moe_graphs.bind(batch)
                 stack.enter_context(use_expert_batch(batch))
             hidden = self.forward_hidden(
                 input_ids,
