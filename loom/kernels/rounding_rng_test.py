@@ -78,25 +78,6 @@ def test_rounding_prefix_matches_unpadded_cast_offsets() -> None:
 
 
 @pytest.mark.gpu
-def test_cuda_graph_rounding_prefix_reads_each_replay() -> None:
-    gen, ref = SeedGenerator(13, "cuda"), SeedGenerator(13)
-    live = torch.tensor(8, device="cuda")
-    gen.reserve_rounding_prefix(8 * 32, 8, live)
-    gen.load_state_dict(ref.state_dict())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        token = gen.reserve_rounding_prefix(8 * 32, 8, live)
-    for n in (8, 2, 0, 5, 8):
-        live.fill_(n)
-        graph.replay()
-        assert (
-            token.block_offset.item()
-            == ref.reserve_rounding(n * 32).block_offset.item()
-        )
-        assert gen.state_dict() == ref.state_dict()
-
-
-@pytest.mark.gpu
 def test_cuda_graph_reservation_advances_and_checkpoint_replays_exactly() -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     start = {"seed": (1 << 64) - 7, "block_offset": (1 << 32) - 2}

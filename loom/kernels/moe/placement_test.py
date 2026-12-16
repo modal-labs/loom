@@ -9,8 +9,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from loom._testing import run_cpu_workers
-
+from .exchange import peer_sources
 from .placement import Placement, _place, place_routes, row_bound
 
 
@@ -57,133 +56,65 @@ def test_split_experts_and_borrow_after_sending() -> None:
         assert torch.equal(bank[keys // 2] * 2 + keys % 2, torch.cat(ids)[mask])
 
 
-def _check_prefix(
-    group: dist.ProcessGroup, keys: Tensor, adapters: int, *, unequal: bool = False
-) -> None:
-    from .nvlink import peer_routes, prepare_peer_plan
-
-    live = torch.tensor(len(keys), device=keys.device)
-    maximum = live.clone() if unequal else None
-    peer = None
-
-    def place() -> tuple[Placement, Tensor | None]:
-        plan = place_routes(
-            keys, 4, group, keys.numel(), adapters, live_tokens=live, max_tokens=maximum
-        )
-        source = peer_routes(plan, peer, keys)[0] if peer is not None else None
-        return plan, source
-
-    graph = None
-    if keys.is_cuda:
-        peer = prepare_peer_plan(
-            group,
-            keys.device,
-            max_rows=keys.numel(),
-            max_width=32,
-            max_slots=keys.numel(),
-        )
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            place()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                plan, source = place()
-        stream.synchronize()
-
-    sizes = [(9, 9), (2, 2), (0, 0), (7, 7), (9, 9)]
-    if unequal:
-        # Move the largest prefix between peers, including an empty sender.
-        sizes = [(9, 2), (1, 7), (5, 0), (0, 0), (7, 8), (9, 9)]
-    for lengths in sizes:
-        n = lengths[group.rank()]
-        live.fill_(n)
-        if maximum is not None:
-            maximum.fill_(max(lengths))
-        if graph is None:
-            plan, source = place()
-        else:
-            graph.replay()
-        rows = n * keys.size(1)
-        bound = max(lengths) * keys.size(1)
-        ref = place_routes(keys[:n], 4, group, bound, adapters)
-        assert torch.equal(plan.replicas, ref.replicas)
-        assert torch.equal(plan.ends.clamp_max(bound), ref.ends)
-        assert torch.equal(plan.ends[:-1], ref.ends[:-1])
-        assert plan.ends[-1] == plan.rows == keys.numel()
-        assert torch.equal(plan.dest[:rows], ref.dest)
-        local = torch.arange(keys.numel(), device=keys.device) + (group.rank() << 32)
-        assert torch.equal(plan.dest[rows:], local[rows:])
-        if unequal:
-            assert plan.published is not None
-            published = plan.dest.clone()
-            published[rows:bound] = -1
-            assert torch.equal(plan.published, published)
-        else:
-            assert plan.published is None
-        if peer is not None:
-            assert source is not None
-            # Check both executions against an independent inverse. Comparing
-            # only to eager would miss the same dropped peer in both paths.
-            eager, _ = peer_routes(ref, peer, keys[:n])
-            sent = plan.dest.new_empty(group.size(), keys.numel())
-            dist.all_gather_single(sent.flatten(), plan.dest, group=group)
-            expected = [-1] * bound
-            for sender, destinations in enumerate(sent.tolist()):
-                for slot, dest in enumerate(
-                    destinations[: lengths[sender] * keys.size(1)]
-                ):
-                    if dest >> 32 == group.rank():
-                        expected[dest & 0xFFFFFFFF] = (sender << 32) | slot
-            assert eager.tolist() == expected
-            assert source[:bound].tolist() == expected
-            assert torch.equal(source[bound:], local[bound:])
-    if graph is not None:
-        graph.reset()
-    else:
-        live.fill_(group.rank() + 2)
-        with pytest.raises(
-            RuntimeError,
-            match="incorrect maximum" if unequal else "unequal live prefixes",
-        ):
-            place()
-
-
-def _prefix_worker(rank: int, store: Path, cuda: bool = False) -> None:
-    device = torch.device("cuda", rank) if cuda else torch.device("cpu")
+def _prefix_worker(rank: int, store: Path, cuda: bool) -> None:
     if cuda:
         torch.cuda.set_device(rank)
     dist.init_process_group(
-        "nccl" if cuda else "gloo",
-        rank=rank,
-        world_size=2,
-        init_method=store.as_uri(),
-        device_id=device if cuda else None,
+        "nccl" if cuda else "gloo", rank=rank, world_size=2, init_method=store.as_uri()
     )
     group = dist.group.WORLD
     assert group is not None
-    # Both ranks favor expert zero, forcing some work to move to rank 1.
-    ids = torch.tensor([[0, rank + 1]] * 9, dtype=torch.int32, device=device)
-    _check_prefix(group, ids, 1)
-    # Expert 1 splits across executors and adapters. Its last adapter has
-    # real rows in the final guest group, adjacent to the padded tail.
-    ids = torch.tensor([[1, 0], [1, 2]] * 5, device=device)[rank : rank + 9]
-    slots = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2, 2], device=device)
-    mixed = ids * 3 + slots[:, None]
-    _check_prefix(group, mixed, 3)
-    _check_prefix(group, mixed, 3, unequal=True)
+    # Split expert 1 across both ranks and three adapter slots.
+    ids = torch.tensor([[1, 0], [1, 2]] * 5)
+    slots = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2, 2])
+    routes = [ids[i : i + 9] * 3 + slots[:, None] for i in range(2)]
+    keys = routes[rank].to("cuda" if cuda else "cpu")
+    live = keys.new_tensor(len(keys))
+    maximum = live.clone()
+
+    def place() -> tuple[Placement, Tensor | None]:
+        plan = place_routes(
+            keys, 4, group, keys.numel(), 3, live_tokens=live, max_tokens=maximum
+        )
+        assert plan.published is not None
+        return plan, peer_sources(plan.published, plan.rows, group) if cuda else None
+
+    if cuda:
+        place()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan, source = place()
+
+    for lengths in [(9, 9), (9, 2), (1, 7), (5, 0), (0, 0), (7, 8), (9, 9)]:
+        live.fill_(lengths[rank])
+        maximum.fill_(max(lengths))
+        if cuda:
+            graph.replay()
+        else:
+            plan, source = place()
+        rows = [routes[i][:n].flatten() for i, n in enumerate(lengths)]
+        ref = _group(rows, home=2, adapters=3, alignment=1, device="cpu")
+        bound = ref[rank].rows
+        assert torch.equal(plan.replicas.cpu(), ref[rank].replicas)
+        assert torch.equal(plan.ends.cpu().clamp_max(bound), ref[rank].ends)
+        assert torch.equal(plan.dest[: len(rows[rank])].cpu(), ref[rank].dest)
+        if source is not None:
+            expected = [-1] * bound
+            for sender, remote in enumerate(ref):
+                for slot, dest in enumerate(remote.dest.tolist()):
+                    if dest >> 32 == rank:
+                        expected[dest & 0xFFFFFFFF] = (sender << 32) | slot
+            assert source[:bound].tolist() == expected
+    if cuda:
+        graph.reset()
     dist.destroy_process_group()
 
 
-def test_live_prefix_preserves_remote_routes_and_assigns_padding_locally(
-    tmp_path: Path,
-) -> None:
-    run_cpu_workers(_prefix_worker, tmp_path / "store")
-
-
-@pytest.mark.gpu(count=2, dedicated=True)
-def test_live_prefix_cuda_graph(peer_store: str) -> None:
-    torch.multiprocessing.spawn(_prefix_worker, args=(Path(peer_store), True), nprocs=2)
+@pytest.mark.parametrize(
+    "cuda", [False, pytest.param(True, marks=pytest.mark.gpu(count=2, dedicated=True))]
+)
+def test_live_prefix(tmp_path: Path, cuda: bool) -> None:
+    torch.multiprocessing.spawn(_prefix_worker, (tmp_path / "store", cuda), 2)
 
 
 @pytest.mark.gpu

@@ -358,11 +358,6 @@ class MoEGraphs:
         self.pool: torch.cuda._POOL_HANDLE
         self.pending: list[tuple[ExpertWeights, _Factors]] = []
 
-    @property
-    def live(self) -> Tensor:
-        assert self.capture is not None
-        return self.capture.live_tokens
-
     def bind(self, batch: ExpertBatch) -> ExpertBatch:
         # Only the first training forward can own this microbatch's tape.
         if self.active and self.index == 0 and batch.max_tokens <= self.max_tokens:
