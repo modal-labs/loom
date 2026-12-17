@@ -13,7 +13,7 @@ from torch import nn
 from .checkpoint import _finish_snapshot, _stage_snapshot
 
 
-def _persist(ready: torch.cuda.Event | None, write: Callable[[], None]) -> None:
+def _persist(ready: torch.cuda.Event | None, write: Callable[[], object]) -> None:
     if ready is not None:
         ready.synchronize()
     write()

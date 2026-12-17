@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from pathlib import Path
 from threading import Event
@@ -11,11 +12,28 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import load_file
 
-from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import (
+    AdapterSnapshot,
+    LoRAConfig,
+    Microbatch,
+    Parallelism,
+    Trainer,
+    TrainingConfig,
+)
 from loom._testing import build_test_gpt_oss, run_cpu_workers
-from loom.checkpoint import _write_snapshot
+from loom.checkpoint import _finalize_snapshot
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
+
+
+def test_missing_save_path_cannot_silently_discard_a_snapshot() -> None:
+    model = build_test_gpt_oss(lora_rank=2)
+    model.base_model_name_or_path = "fixtures/base"
+    directory: Any = None
+    with Trainer(model) as trainer:
+        for save in (trainer.save_adapter, trainer.save_adapter_async):
+            with pytest.raises(TypeError):
+                save(directory)
 
 
 @reference_attention()
@@ -49,15 +67,19 @@ def _save_distributed(rank: int, root: Path) -> None:
         t.optim_step(slot=0)
         pending = [p.grad.clone() for p in t._params[1] if p.grad is not None]
         assert pending
+        with pytest.raises(RuntimeError, match="Inconsistent"):
+            t.capture_adapter(slot=rank)
+        captured = t.capture_adapter(optimizer_state=True)
+        assert (captured is None) == (rank != 0)
         t.save_adapter(root / "sync", optimizer_state=True)
         release = Event()
 
         def delay(*args: Any) -> None:
             assert release.wait(15)
-            _write_snapshot(*args)
+            _finalize_snapshot(*args)
 
         try:
-            with patch("loom.checkpoint._write_snapshot", delay):
+            with patch("loom.checkpoint._finalize_snapshot", delay):
                 save = t.save_adapter_async(root / "async", optimizer_state=True)
             t.remove_adapter(slot=0)
             t.add_adapter(LoRAConfig(1, train_mlp=False), slot=0)
@@ -75,6 +97,23 @@ def _save_distributed(rank: int, root: Path) -> None:
         finally:
             release.set()
         save.wait()
+        if captured is not None:
+            # The old slot has been removed and reused since capture.
+            assert isinstance(captured, AdapterSnapshot)
+            assert captured.config == json.loads(
+                (root / "sync/loom_adapter_config.json").read_text()
+            )
+            for data, filename in (
+                (captured.weights, "loom_adapter.safetensors"),
+                (captured.optimizer_state, "loom_optimizer.safetensors"),
+            ):
+                torch.testing.assert_close(
+                    data, load_file(root / "sync" / filename), rtol=0, atol=0
+                )
+            serving = captured.sglang_weights()
+            prefix = "model.layers.0.mlp.experts.gate_proj"
+            assert serving[f"{prefix}.lora_A.weight"].shape == (1, 3, 64)
+            assert serving[f"{prefix}.lora_B.weight"].shape == (4, 64, 3)
         for path in (root / "sync").iterdir():
             copy = root / "async" / path.name
             if path.suffix == ".json":
@@ -95,7 +134,9 @@ def _save_distributed(rank: int, root: Path) -> None:
                 export(root / "mismatch", optimizer_state=bool(rank))
             with pytest.raises(ValueError if rank else RuntimeError):
                 export(root / "invalid", slot=2 if rank else 0)
-        with patch("loom.checkpoint._write_snapshot", side_effect=OSError("injected")):
+        with patch(
+            "loom.checkpoint._finalize_snapshot", side_effect=OSError("injected")
+        ):
             bad = t.save_adapter_async(root / "error")
         with pytest.raises(RuntimeError if rank else OSError):
             bad.wait()
@@ -121,5 +162,7 @@ def test_new_save_and_close_drain_outstanding_writes(tmp_path: Path) -> None:
         assert (tmp_path / "head/adapter_model.safetensors").is_file()
     assert not (tmp_path / "head/loom_optimizer.safetensors").exists()
     with pytest.raises(OSError, match="injected"), Trainer(model) as t:
-        with patch("loom.checkpoint._write_snapshot", side_effect=OSError("injected")):
+        with patch(
+            "loom.checkpoint._finalize_snapshot", side_effect=OSError("injected")
+        ):
             t.save_adapter_async(tmp_path / "error")

@@ -49,6 +49,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
+    from .checkpoint import AdapterSnapshot
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
 
@@ -634,6 +635,29 @@ class Trainer[Batch = dict]:
                 agree_on_adapter(self._counts.device, request, "load")
         commit()
         self._reset_counts(slot)
+
+    def capture_adapter(
+        self, *, slot: int = 0, optimizer_state: bool = False
+    ) -> AdapterSnapshot | None:
+        """Collect one slot on rank zero as detached CPU tensors.
+
+        All ranks call in order. Other ranks return None. As with save_adapter,
+        the optional AdamW state excludes pending gradients.
+        """
+        from .checkpoint import _finish_snapshot, _InMemory, _stage_snapshot
+
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before capturing")
+        if self._writer is not None:
+            self._writer.flush()
+        capture = _stage_snapshot(
+            self.model,
+            _InMemory(),
+            slot,
+            self.optimizer if optimizer_state else None,
+            collective=dist.is_initialized(),
+        )
+        return _finish_snapshot(self._counts.device, capture)
 
     def save_adapter_async(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False

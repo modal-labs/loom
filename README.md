@@ -121,6 +121,10 @@ For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `f
 
 ### Checkpoints
 
+Use `trainer.capture_adapter(slot=0, optimizer_state=True)` to separate capture from publishing. All ranks call together. Rank zero gets an `AdapterSnapshot` with detached CPU copies of `config`, `weights` and optional AdamW state. Other ranks receive `None`. Once captured, you can reuse the slot and save the snapshot elsewhere with `snapshot.save(directory)`. No further collectives are needed.
+
+For serving, `snapshot.sglang_weights()` returns bare Hugging Face names, split GDN Q/K/V projections and a leading singleton axis on shared expert factors. It preserves the snapshot dtype and may share storage with `snapshot.weights`. Use the snapshot's LoRA alpha and rank when serving.
+
 `save_adapter_async()` snapshots a single slot. Each rank calls save and wait in the same order. Pass `optimizer_state=True` on save and load to resume AdamW. Pending gradients are excluded.
 
 ```python

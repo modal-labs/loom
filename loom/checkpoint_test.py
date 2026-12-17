@@ -5,8 +5,10 @@ from typing import TypedDict
 import pytest
 import torch
 
+from loom import Trainer
 from loom._testing import build_test_gpt_oss
 from loom.checkpoint import load_adapter, save_adapter
+from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
 
@@ -345,8 +347,6 @@ def test_export_flexible_slots_and_restore_into_independent_gpt_oss_models(
 
 
 def test_peft_export_disambiguates_numeric_module_names(tmp_path: Path) -> None:
-    from loom.layers import LoRALinear
-
     # A bare "0" would match the parent block too.
     projection = LoRALinear(torch.nn.Linear(4, 4), rank=2)
     model = torch.nn.Sequential(torch.nn.Sequential(projection))
@@ -382,3 +382,77 @@ def test_peft_loads_flexible_attention_and_unembedding_without_expert_slot(
         torch.testing.assert_close(
             loaded(ids).logits, model(ids, adapter_slots=torch.zeros_like(ids))
         )
+
+
+def test_capture_adapter_unscales_once_and_can_be_saved_after_close(
+    tmp_path: Path,
+) -> None:
+    model = build_test_gpt_oss(max_lora_rank=8, num_adapters=2)
+    model.base_model_name_or_path = BASE["base_model_name_or_path"]
+    with Trainer(model) as trainer:
+        trainer.add_adapter(LoRAConfig(2, train_mlp=False, alpha=8), slot=1)
+        assert isinstance(model.lm_head, LoRALinear)
+        b = model.lm_head.adapter_for_slot(1).lora_B.weight
+        with torch.no_grad():
+            b.fill_(8)
+        snapshot = trainer.capture_adapter(slot=1)
+        assert snapshot is not None and snapshot.optimizer_state is None
+        assert snapshot.config["r"] == 2 and snapshot.config["lora_alpha"] == 8
+        assert (b == 8).all()
+        trainer.remove_adapter(slot=1)
+    key = "lm_head.lora_B.weight"
+    exported = snapshot.weights[f"base_model.model.{key}"]
+    assert exported.device.type == "cpu" and not exported.requires_grad
+    expected = torch.full((model.vocab_size, 2), 2.0)
+    assert torch.equal(snapshot.sglang_weights()[key], expected)
+    for _ in range(2):
+        snapshot.save(tmp_path)
+        saved = safetensors.load_file(tmp_path / "adapter_model.safetensors")
+        assert torch.equal(saved[f"base_model.model.{key}"], expected)
+
+
+def test_capture_adapter_unpacks_gated_delta_for_serving() -> None:
+    from transformers import Qwen3_5TextConfig
+
+    from loom.models.qwen3_5.model import Qwen3_5
+
+    model = Qwen3_5.dense(
+        Qwen3_5TextConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            head_dim=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+            },
+        )
+    )
+    model.base_model_name_or_path = BASE["base_model_name_or_path"]
+    model.attach_adapters((LoRAConfig(3),))
+    prefix = "model.language_model.layers.0.linear_attn.in_proj_"
+    with Trainer(model) as trainer:
+        with torch.no_grad():
+            model.get_parameter(f"{prefix}qkv.lora_B.weight").normal_()
+        snapshot = trainer.capture_adapter()
+        assert snapshot is not None
+    serving = snapshot.sglang_weights()
+    packed = f"base_model.model.{prefix}qkv"
+    for part in "qkv":
+        assert torch.equal(
+            serving[f"{prefix}{part}.lora_A.weight"],
+            snapshot.weights[f"{packed}.lora_A.weight"],
+        )
+    chunks = [serving[f"{prefix}{part}.lora_B.weight"] for part in "qkv"]
+    assert [len(t) for t in chunks] == [64, 64, 128]
+    assert torch.equal(torch.cat(chunks), snapshot.weights[f"{packed}.lora_B.weight"])
+    assert all("in_proj_qkv" not in key for key in serving)

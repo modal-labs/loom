@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import json
 from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -185,10 +187,9 @@ def _adapter(
             )
         config.update(
             format=getattr(model, "expert_adapter_format", _EXPERT_FORMAT),
-            expert_axis=_EXPERT_AXES,
+            expert_axis=deepcopy(_EXPERT_AXES),
             target_modules=targets + [f"experts.{p}" for p in _EXPERT_AXES],
         )
-        files = _EXPERT_FILES
     else:
         weights = {f"base_model.model.{key}": value for key, value in weights.items()}
         config.update(
@@ -199,10 +200,13 @@ def _adapter(
             fan_in_fan_out=False,
             inference_mode=True,
         )
-        files = _PEFT_FILES
     if any(param.is_meta for param in weights.values()):
         raise ValueError("Materialize the adapter parameters before checkpoint I/O")
-    return config, weights, files
+    return config, weights, _snapshot_files(config)
+
+
+def _snapshot_files(config: dict[str, Any]) -> tuple[str, str]:
+    return _EXPERT_FILES if "expert_axis" in config else _PEFT_FILES
 
 
 def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
@@ -350,12 +354,13 @@ def _check_config(actual: dict[str, Any], expected: dict[str, Any]) -> None:
         raise ValueError("Unsupported adapter init_lora_weights for an unchanged base")
 
 
-def _finish_snapshot(device: torch.device, write: Callable[[], None] | None) -> None:
+def _finish_snapshot[T](
+    device: torch.device, write: Callable[[], T] | None
+) -> T | None:
     """Publish or join the writer, propagating failure to the other ranks."""
     success = False
     try:
-        if write is not None:
-            write()
+        result = write() if write is not None else None
         success = True
     finally:
         if dist.is_initialized():
@@ -364,6 +369,7 @@ def _finish_snapshot(device: torch.device, write: Callable[[], None] | None) -> 
             success = bool(status.item())
     if not success:
         raise RuntimeError("Another rank failed to export the adapter")
+    return result
 
 
 def save_adapter(
@@ -398,10 +404,14 @@ def save_adapter(
         write()
 
 
+class _InMemory:
+    """Explicit capture request, distinct from an invalid save path."""
+
+
 @torch.no_grad()
 def _stage_snapshot(
     model: nn.Module,
-    directory: str | Path,
+    destination: str | Path | _InMemory,
     slot: int,
     optimizer: torch.optim.Optimizer | None,
     *,
@@ -409,7 +419,7 @@ def _stage_snapshot(
     stream: torch.cuda.Stream | None = None,
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
-) -> Callable[[], None] | None:
+) -> Callable[[], AdapterSnapshot] | None:
     """Schedule copies in collective order. Only the writer keeps host tensors."""
     ep = getattr(model, "expert_parallel", None)
     device = next(model.parameters()).device
@@ -422,7 +432,9 @@ def _stage_snapshot(
     pin_budget = 4 << 30 if stream is not None else 0
     request = None
     try:
-        config, params, names = _adapter(model, base_model_name_or_path, revision, slot)
+        directory = None if isinstance(destination, _InMemory) else Path(destination)
+        config, params, _ = _adapter(model, base_model_name_or_path, revision, slot)
+        widths = _gdn_widths(model) if writer and directory is None else {}
         experts = _expert_leaves(model)
         states = (
             {} if optimizer is None else _adam_states(optimizer, params, empty=False)
@@ -453,7 +465,8 @@ def _stage_snapshot(
                     (tensors if name == key else moments)[name] = dst
                 if writer or gather:
                     copies.append((value, dst, gather))
-        request = (slot, config, optimizer is not None, str(directory), layout)
+        path = None if directory is None else str(directory)
+        request = (slot, config, optimizer is not None, path, layout)
     finally:
         if collective:
             # Every rank must finish validation and host allocation before the
@@ -478,50 +491,112 @@ def _stage_snapshot(
     if not writer:
         return None
     return partial(
-        _write_snapshot,
-        Path(directory),
+        _finalize_snapshot,
+        directory,
         config,
-        names,
         tensors,
         None if optimizer is None else moments,
+        widths,
     )
 
 
-def _write_snapshot(
-    directory: Path,
+def _finalize_snapshot(
+    directory: str | Path | None,
     config: dict[str, Any],
-    names: tuple[str, str],
     tensors: dict[str, Tensor],
     moments: dict[str, Tensor] | None,
-) -> None:
-    from safetensors.torch import save_file
-
-    config_name, weights_name = names
+    widths: dict[str, tuple[int, int, int]],
+) -> AdapterSnapshot:
+    # Copies are now complete. Restore PEFT's B once, before export or reuse.
     scale = config["lora_alpha"] / config["r"]
-    for key, value in tensors.items():
-        if scale != 1 and key.endswith(".lora_B.weight"):
-            # Files hold PEFT's B. The live factor is alpha / rank times it.
-            value.div_(scale)
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=directory.parent) as tmp:
-        staging = Path(tmp)
-        (staging / config_name).write_text(json.dumps(config, indent=2) + "\n")
-        save_file(tensors, staging / weights_name, metadata={"format": "pt"})
-        if moments is not None:
-            save_file(moments, staging / _OPTIMIZER_FILE, metadata={"format": "pt"})
-        try:
-            staging.rename(directory)
-        except OSError as error:
-            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                raise
-            # Readers of an existing snapshot see either complete set of weights.
-            current = json.loads((directory / config_name).read_text())
-            _check_config(current, config)
-            # An interrupted save never leaves moments beside other weights.
-            (directory / _OPTIMIZER_FILE).unlink(missing_ok=True)
-            (staging / weights_name).replace(directory / weights_name)
+    if scale != 1:
+        for key, value in tensors.items():
+            if key.endswith(".lora_B.weight"):
+                value.div_(scale)
+    snapshot = AdapterSnapshot(config, tensors, moments, widths)
+    if directory is not None:
+        snapshot.save(directory)
+    return snapshot
+
+
+def _gdn_widths(model: nn.Module) -> dict[str, tuple[int, int, int]]:
+    from .layers.gated_delta import GatedDeltaNet
+
+    return {
+        f"{path}.in_proj_qkv": layer.widths
+        for path, layer in model.named_modules()
+        if isinstance(layer, GatedDeltaNet)
+    }
+
+
+def _sglang_factor(
+    name: str, value: Tensor, widths: dict[str, tuple[int, int, int]]
+) -> list[tuple[str, Tensor]]:
+    """Use a singleton expert axis on shared factors and unpack GDN Q/K/V."""
+    if ".experts." in name and value.ndim == 2:
+        value = value.unsqueeze(0)
+    module, factor, _ = name.rsplit(".", 2)
+    if module not in widths:
+        return [(name, value)]
+    # The three projections share their input factor. Each output factor
+    # owns consecutive rows of B, with V potentially wider than Q and K.
+    pieces = (
+        (value, value.clone(), value.clone())
+        if factor == "lora_A"
+        else value.split(widths[module])
+    )
+    return [
+        (name.replace("in_proj_qkv", f"in_proj_{part}"), piece)
+        for part, piece in zip("qkv", pieces, strict=True)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterSnapshot:
+    """Independent CPU copies in the same format as a saved adapter directory."""
+
+    config: dict[str, Any]
+    weights: dict[str, Tensor]
+    optimizer_state: dict[str, Tensor] | None
+    _widths: dict[str, tuple[int, int, int]] = field(repr=False)
+
+    def sglang_weights(self) -> dict[str, Tensor]:
+        """Return bare HF keys in serving layout, sharing storage where possible."""
+        return {
+            name: value
+            for key, tensor in self.weights.items()
+            for name, value in _sglang_factor(
+                key.removeprefix("base_model.model."), tensor, self._widths
+            )
+        }
+
+    def save(self, directory: str | Path) -> None:
+        """Write the captured adapter locally without any rank synchronization."""
+        from safetensors.torch import save_file
+
+        directory = Path(directory)
+        config, tensors, moments = self.config, self.weights, self.optimizer_state
+        config_name, weights_name = _snapshot_files(config)
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory.parent) as tmp:
+            staging = Path(tmp)
+            (staging / config_name).write_text(json.dumps(config, indent=2) + "\n")
+            save_file(tensors, staging / weights_name, metadata={"format": "pt"})
             if moments is not None:
-                (staging / _OPTIMIZER_FILE).replace(directory / _OPTIMIZER_FILE)
+                save_file(moments, staging / _OPTIMIZER_FILE, metadata={"format": "pt"})
+            try:
+                staging.rename(directory)
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                # Readers of an existing snapshot see either complete set of weights.
+                current = json.loads((directory / config_name).read_text())
+                _check_config(current, config)
+                # An interrupted save never leaves moments beside other weights.
+                (directory / _OPTIMIZER_FILE).unlink(missing_ok=True)
+                (staging / weights_name).replace(directory / weights_name)
+                if moments is not None:
+                    (staging / _OPTIMIZER_FILE).replace(directory / _OPTIMIZER_FILE)
 
 
 @torch.no_grad()

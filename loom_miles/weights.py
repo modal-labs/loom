@@ -13,7 +13,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import (
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from loom.checkpoint import _slot_weights
+from loom.checkpoint import _gdn_widths, _sglang_factor, _slot_weights
 from loom.layers import LoRALinear
 from loom.layers.expert_lora import ExpertLoRA
 
@@ -72,30 +72,10 @@ class LoomWeightIterator(HfWeightIteratorBase):
             self.args, "sglang_experts_shared_outer_loras", True
         ):
             raise ValueError("SGLang must enable shared outer expert LoRAs")
-        # Miles adds the adapter name to bare HF keys. SGLang stacks the
-        # separate gate/up branches and expects one expert on shared factors.
         tensors = _slot_weights(layers, experts, 0)
-        for name, value in tensors.items():
-            if ".experts." in name and value.ndim == 2:
-                tensors[name] = value.unsqueeze(0)
+        widths = _gdn_widths(self.model)
         config = self.model.lora_adapters[0]
         scale = config.scale if config else 1.0
         for unit in self._units(tensors, materialize=materialize, scale=scale):
             ((name, value),) = unit
-            if ".linear_attn.in_proj_qkv." not in name:
-                yield unit
-                continue
-            # Miles serves GDN's three projections separately. Loom's packed
-            # update has a shared input factor and consecutive Q/K/V output rows.
-            config = self.model.backbone.config
-            qk = config.linear_num_key_heads * config.linear_key_head_dim
-            v = config.linear_num_value_heads * config.linear_value_head_dim
-            pieces = (
-                (value, value.clone(), value.clone())
-                if name.endswith(".lora_A.weight")
-                else value.split((qk, qk, v))
-            )
-            yield [
-                (name.replace("in_proj_qkv", f"in_proj_{part}"), piece)
-                for part, piece in zip("qkv", pieces, strict=True)
-            ]
+            yield _sglang_factor(name, value, widths)
