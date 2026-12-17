@@ -11,7 +11,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import accumulate, repeat
 from time import perf_counter
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -22,14 +22,16 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
-from .layers.adapter_routing import AdapterRouting, ExpertDocuments
-from .layers.expert_gradients import ExpertGradients
 from .multimodal import ImageBatch, ImageFeatures
 from .parallelism import (
     ContextShard,
     ExpertParallel,
     expert_shards,
 )
+
+if TYPE_CHECKING:
+    from .layers.adapter_routing import AdapterRouting
+    from .layers.expert_gradients import ExpertGradients
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -779,6 +781,8 @@ def _document_routing(
     """Build one schedule for the whole decoder, including the expert peers."""
     if not getattr(module, "document_lora", False):
         return None
+    from .layers.adapter_routing import AdapterRouting, ExpertDocuments
+
     degree = context_group.size() if context_group is not None else 1
     ids = prepared["input_ids"]
     cp = prepared["context_parallel"]
@@ -845,6 +849,7 @@ class _DocumentGradients:
         self.params = params
         self.experts: ExpertGradients | None = None
         if getattr(model, "document_lora", False) and cp % ep:
+            from .layers.expert_gradients import ExpertGradients
             from .layers.expert_lora import ExpertLoRA
 
             # EP spans independent data sources. Expert owners also see
