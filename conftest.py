@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,8 @@ import pytest
 
 # The distributed tests launch up to four CPU workers on the same host.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+# Keep Triton 3.9's fusion default for numerical comparisons.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 
 def pytest_make_collect_report(collector: pytest.Collector) -> None:
@@ -77,13 +80,24 @@ def pytest_collection_modifyitems(
         items[:] = selected
 
 
+def _visible_devices(assigned: list[int]) -> str:
+    # Spawned ranks see cuda:0..N-1. Preserve a host mask of indices or UUIDs.
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return ",".join(map(str, assigned))
+    visible = mask.split(",")
+    return ",".join(visible[i] for i in assigned)
+
+
 @pytest.fixture(autouse=True)
 def _gpu_access(
-    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[None]:
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[int]]:
     requirements = _gpu_requirements(request.node)
     if not requirements:
-        yield
+        yield []
         return
 
     import torch
@@ -101,41 +115,45 @@ def _gpu_access(
     if count > 1 and not torch.distributed.is_nccl_available():
         pytest.skip("multi-GPU tests require NCCL")
     devices = []
-    for i in range(available if count == 1 else count):
+    for i in range(available):
         major, minor = torch.cuda.get_device_capability(i)
         if all(r.supports(10 * major + minor) for r in requirements):
             devices.append(i)
     if len(devices) < count:
         pytest.skip(f"GPU compute capability does not match {requirements}")
 
-    if "PYTEST_XDIST_WORKER" not in os.environ:
-        with torch.cuda.device(devices[0]):
-            yield
-        return
+    parallel = "PYTEST_XDIST_WORKER" in os.environ
+    if parallel:
+        # Local xdist workers have separate base directories under one run directory.
+        directory = tmp_path_factory.getbasetemp().parent
+        reservation = reserve_gpus(
+            directory, devices, count, dedicated=any(r.dedicated for r in requirements)
+        )
+    else:
+        reservation = nullcontext(devices[:count])
 
-    # Local xdist workers have separate base directories under one run directory.
-    directory = tmp_path_factory.getbasetemp().parent
-    dedicated = any(r.dedicated for r in requirements)
-    with (
-        reserve_gpus(directory, devices, count, dedicated=dedicated) as assigned,
-        torch.cuda.device(assigned[0]),
-    ):
+    with reservation as assigned, torch.cuda.device(assigned[0]):
+        # CUDA is already initialized here. Only fresh spawn workers see the mask.
+        if count > 1:
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _visible_devices(assigned))
         try:
-            yield
+            yield assigned
         finally:
-            for i in assigned:
-                torch.cuda.synchronize(i)
-            torch.cuda.empty_cache()
+            if parallel:
+                for i in assigned:
+                    torch.cuda.synchronize(i)
+                torch.cuda.empty_cache()
 
 
 @pytest.fixture
-def peer_store(tmp_path: Path) -> str:
+def peer_store(tmp_path: Path, _gpu_access: list[int]) -> str:
     """Rendezvous file for tests that exchange memory directly between two GPUs."""
     import torch
 
+    a, b = _gpu_access[:2]
     if not (
-        torch.cuda.can_device_access_peer(0, 1)
-        and torch.cuda.can_device_access_peer(1, 0)
+        torch.cuda.can_device_access_peer(a, b)
+        and torch.cuda.can_device_access_peer(b, a)
     ):
         pytest.skip("requires bidirectional CUDA peer access")
     return str(tmp_path / "store")

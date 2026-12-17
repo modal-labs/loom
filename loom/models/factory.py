@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from importlib import import_module
 from inspect import signature
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -79,6 +80,7 @@ def build_model(
     num_adapters: int = 1,
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
+    directory: str | Path | None = None,
     expert_weights: str | None = None,
     numerics: dict[str, ParameterNumerics | dict] | None = None,
     parallelism: Parallelism | None = None,
@@ -88,6 +90,9 @@ def build_model(
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
     Set max_lora_rank to reserve num_adapters empty, reusable indices instead.
+
+    For a pretrained preset, pass directory to load a local snapshot of the
+    checkpoint. Without it, Loom downloads the preset's pinned revision.
 
     A factory returns a PyTorch module with a positive int vocab_size and forward(ids)
     producing [batch, sequence, vocab] logits. It must implement flop_count(batch)
@@ -135,6 +140,14 @@ def build_model(
         dtype = dtype.as_torch()
     if weights not in ("random", "pretrained"):
         raise ValueError("weights must be random or pretrained")
+    if directory is not None:
+        if weights != "pretrained":
+            raise ValueError("directory requires weights='pretrained'")
+        if ":" in name:
+            raise ValueError("directory is supported only for model presets")
+        directory = Path(directory)
+        if not directory.is_dir():
+            raise ValueError(f"Expected a local checkpoint directory: {directory}")
     if expert_weights is not None and (
         name not in _gpt_oss
         or weights != "pretrained"
@@ -157,19 +170,25 @@ def build_model(
     elif name in _kimi_k2:
         from .kimi_k2.loader import build_kimi_k2
 
-        model = build_kimi_k2(_kimi_k2[name], device, dtype, weights, parallelism)
+        model = build_kimi_k2(
+            _kimi_k2[name], device, dtype, weights, parallelism, directory
+        )
     elif name in _kimi_k3:
         from .kimi_k3.loader import build_kimi
 
-        model = build_kimi(_kimi_k3[name], device, dtype, weights, parallelism)
+        model = build_kimi(
+            _kimi_k3[name], device, dtype, weights, parallelism, directory
+        )
     elif name in _glm5:
         from .glm5.loader import build_glm5
 
-        model = build_glm5(_glm5[name], device, dtype, weights, parallelism)
+        model = build_glm5(_glm5[name], device, dtype, weights, parallelism, directory)
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
 
-        model = build_deepseek(_deepseek_v41[name], device, dtype, weights, parallelism)
+        model = build_deepseek(
+            _deepseek_v41[name], device, dtype, weights, parallelism, directory
+        )
     elif name in _gpt_oss:
         from .gpt_oss import build_gpt_oss
 
@@ -180,6 +199,7 @@ def build_model(
             weights,
             expert_weights=expert_weights,
             parallelism=parallelism,
+            directory=directory,
         )
     elif name in _inkling2:
         from .inkling2 import build_inkling2
@@ -188,23 +208,30 @@ def build_model(
             configs = (LoRAConfig(lora_rank, train_mlp=False),) * num_adapters
         if any(c.train_mlp for c in configs):
             raise ValueError("Inkling 2 LoRA supports attention and unembed only")
-        model = build_inkling2(name, device, dtype, weights, parallelism=parallelism)
+        model = build_inkling2(
+            name, device, dtype, weights, parallelism=parallelism, directory=directory
+        )
     elif hybrid := _qwen3_5.get(name) or _qwen4.get(name):
         from .qwen3_5.loader import build_hybrid
 
-        model = build_hybrid(hybrid, device, dtype, weights, parallelism=parallelism)
-        if not lora_rank and hybrid.supports_full_finetuning:
-            model.requires_grad_(True)
+        model = build_hybrid(
+            hybrid, device, dtype, weights, parallelism=parallelism, directory=directory
+        )
     elif name in _qwen3:
         from .qwen3 import build_qwen3
 
         if parallelism is not None and parallelism.ep > 1:
             raise ValueError(f"{name} has no experts and requires EP1")
-        model = build_qwen3(name, device, dtype, weights)
+        model = build_qwen3(name, device, dtype, weights, directory=directory)
     else:
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
+    if not lora_rank and preset is not None and preset.supports_full_finetuning:
+        assert isinstance(model, Model)
+        excluded = model.full_finetuning_exclusions()
+        for param in model.parameters():
+            param.requires_grad_(param not in excluded)
     if num_adapters > 1 and not isinstance(model, Model):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(

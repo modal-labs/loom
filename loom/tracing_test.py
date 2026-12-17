@@ -10,6 +10,7 @@ from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.tracing import capture_trace
+from loom.train import training_optimizer
 
 
 def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> None:
@@ -49,17 +50,35 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> N
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90))]
+)
 def test_default_trace_labels_layers_head_chunks_and_optimizer(
     tmp_path: Path,
     device: str,
 ) -> None:
+    if device == "cuda":
+        # Kineto can stay CPU-only after the first CPU trace in a process.
+        torch.multiprocessing.spawn(
+            _cuda_trace, args=(torch.cuda.current_device(), tmp_path), nprocs=1
+        )
+    else:
+        _check_trace_labels(tmp_path, device)
+
+
+def _cuda_trace(rank: int, index: int, tmp_path: Path) -> None:
+    with torch.cuda.device(index):
+        _check_trace_labels(tmp_path, "cuda")
+
+
+def _check_trace_labels(tmp_path: Path, device: str) -> None:
     model = build_test_gpt_oss(device=device, lora_rank=2)
+    _, optimizer = training_optimizer(model, torch.device(device), 1e-3)
     batch = Microbatch(torch.arange(1, 7, device=device).view(1, -1))
     path = tmp_path / "trace.json.gz"
     capture_trace(
         model,
-        torch.optim.AdamW(model.parameters()),
+        optimizer,
         [batch],
         path=path,
         head_chunk_size=2,
@@ -73,7 +92,7 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
         *(["loom.head.forward", "loom.head.backward"] * 3),
         "loom.layer.1.backward",
         "loom.layer.0.backward",
-        "Optimizer.step#AdamW.step",
+        f"Optimizer.step#{type(optimizer).__name__}.step",
     ]
     for cat in (
         ["user_annotation", "gpu_user_annotation"]
@@ -91,8 +110,8 @@ def test_default_trace_labels_layers_head_chunks_and_optimizer(
     "activities",
     [
         "cpu",
-        pytest.param("cuda", marks=pytest.mark.gpu),
-        pytest.param("cpu,cuda", marks=pytest.mark.gpu),
+        pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90)),
+        pytest.param("cpu,cuda", marks=pytest.mark.gpu(sm_min=90)),
     ],
 )
 @reference_attention()

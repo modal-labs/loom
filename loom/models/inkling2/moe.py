@@ -88,12 +88,12 @@ class _Experts(BlockScaledModule):
         if self.forward_dtype == DType.BF16:
             return packed
 
-        from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
-
         if weight.format == DType.NVFP4:
-            return NativeNVFP4Weight.prepare(
-                packed, adjoint_mode="dynamic-rne", grad_rng=grad_rng
-            )
+            from ..fp4 import nvfp4_operand
+
+            return nvfp4_operand(packed, grad_rng)
+        from loom.kernels.moe.blockscaled import NativeMXFP8Weight
+
         return NativeMXFP8Weight.prepare(packed, grad_rng=grad_rng)
 
 

@@ -7,6 +7,7 @@ import json
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from heapq import heapreplace
 from itertools import accumulate, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -329,9 +330,7 @@ def _pack_boundaries(offsets: list[int], cap: int, world_size: int) -> list[int]
     count = len(earliest) - 1
     count += -count % world_size
     if count > docs:
-        raise ValueError(
-            "packed rank shards cannot provide equal nonempty backward-call counts within the budget; change --microbatch-tokens or world size"
-        )
+        return []
 
     # Cut near equal token intervals. Bound each cut so the current pack
     # fits and the suffix can still supply exactly the remaining calls.
@@ -349,20 +348,14 @@ def _pack_boundaries(offsets: list[int], cap: int, world_size: int) -> list[int]
     return [*cuts, docs]
 
 
-def pack_file_rows(
+def _pack_sizes(
     lengths: Sequence[int],
     widths: Sequence[int],
     cap: int,
     world_size: int,
     rank: int,
-    *,
-    alignment: int = 1,
-) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]], tuple[int, int]]:
-    """Pack the ordered batch globally, then give each DP rank contiguous packs.
-
-    Align every document before forming packs so that each CP rank owns two
-    equal chunks of every document. Widths include any requested row padding.
-    """
+    alignment: int,
+) -> tuple[int, ...]:
     if (
         len(lengths) == 0
         or len(lengths) != len(widths)
@@ -384,8 +377,26 @@ def pack_file_rows(
         raise ValueError(
             "packing requires at least one document per data-parallel rank"
         )
+    return sizes
+
+
+def pack_file_rows(
+    lengths: Sequence[int],
+    widths: Sequence[int],
+    cap: int,
+    world_size: int,
+    rank: int,
+    *,
+    alignment: int = 1,
+) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]], tuple[int, int]]:
+    """Pack the ordered batch globally, then give each DP rank contiguous packs."""
+    sizes = _pack_sizes(lengths, widths, cap, world_size, rank, alignment)
     offsets = list(accumulate(sizes, initial=0))
     cuts = _pack_boundaries(offsets, cap, world_size)
+    if not cuts:
+        raise ValueError(
+            "packed rank shards cannot provide equal nonempty backward-call counts within the budget; change --microbatch-tokens or world size"
+        )
     calls = (len(cuts) - 1) // world_size
     start = rank * calls
     bounds = cuts[start : start + calls + 1]
@@ -395,3 +406,80 @@ def pack_file_rows(
         [tuple(sizes[a:b]) for a, b in spans],
         (bounds[0], bounds[-1]),
     )
+
+
+def _balanced_packs(
+    sizes: tuple[int, ...], cap: int, world_size: int
+) -> list[list[int]] | None:
+    # Never increase the call count or the sum of concurrent peak widths
+    # relative to the existing ordered partition.
+    offsets = list(accumulate(sizes, initial=0))
+    cuts = _pack_boundaries(offsets, cap, world_size)
+    hi = len(sizes) // world_size
+    cost = (offsets[-1], hi + 1)
+    if cuts:
+        loads = [offsets[b] - offsets[a] for a, b in pairwise(cuts)]
+        hi = len(loads) // world_size
+        cost = (sum(max(loads[i::hi]) for i in range(hi)), hi)
+
+    # Try the smallest number of calls allowed by the token budget first.
+    # More calls may be needed because documents are indivisible.
+    order = sorted(range(len(sizes)), key=sizes.__getitem__, reverse=True)
+    budget = cap * world_size
+    lo = (offsets[-1] + budget - 1) // budget
+    calls = lo
+    best = None
+    while lo <= hi:
+        packs: list[list[int]] = [[] for _ in range(calls * world_size)]
+        heap = [(0, i) for i in range(len(packs))]
+        for doc in order:
+            # Longest first, always into the lightest pack.
+            load, i = heap[0]
+            load += sizes[doc]
+            if load > cap:
+                lo = calls + 1
+                break
+            packs[i].append(doc)
+            heapreplace(heap, (load, i))
+        else:
+            # Adjacent packs have similar widths and run at the same time.
+            concurrent = sorted(heap, reverse=True)
+            peak = sum(load for load, _ in concurrent[::world_size])
+            # Preserve source order on ties, avoiding unnecessary gathers.
+            if (peak, calls) < cost:
+                cost = (peak, calls)
+                best = [packs[i] for _, i in concurrent]
+            hi = calls - 1
+        calls = (lo + hi) // 2
+    return best
+
+
+def plan_packed_batches(
+    lengths: Sequence[int],
+    widths: Sequence[int],
+    cap: int,
+    world_size: int,
+    rank: int,
+    *,
+    alignment: int = 1,
+    document_order: Sequence[int] | None = None,
+) -> tuple[
+    list[tuple[int, ...]], list[tuple[int, ...]], tuple[int, int], Sequence[int] | None
+]:
+    """Balance simultaneous packs unless an explicit adapter order was supplied."""
+    if world_size > 1 and document_order is None:
+        sizes = _pack_sizes(lengths, widths, cap, world_size, rank, alignment)
+        packs = _balanced_packs(sizes, cap - cap % alignment, world_size)
+        if packs is not None:
+            local = packs[rank::world_size]
+            order = [i for pack in local for i in pack]
+            return (
+                [tuple(lengths[i] for i in pack) for pack in local],
+                [tuple(sizes[i] for i in pack) for pack in local],
+                (0, len(order)),
+                order,
+            )
+    layout, physical, bounds = pack_file_rows(
+        lengths, widths, cap, world_size, rank, alignment=alignment
+    )
+    return layout, physical, bounds, document_order

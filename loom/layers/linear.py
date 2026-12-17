@@ -7,7 +7,6 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -283,8 +282,6 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             self.backward_dtype = base.backward_dtype
         self.register_parameter("bias", base.bias)
         self.projection = projection
-        self.overlap_lora = False
-        self.fuse_lora_add = False
         if isinstance(base, Linear):
             self.compute_dtypes.update(base.compute_dtypes)
         self.num_adapters = num_adapters
@@ -337,7 +334,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
 
     def forward(self, x: Tensor) -> Tensor:
         routing = current_adapter_routing() if self.num_adapters > 1 else None
-        if x.is_cuda and (self.overlap_lora or routing is not None):
+        if x.is_cuda and routing is not None:
             result = _contiguous_projections(x, (self,))
             if result is not None:
                 return result[0]
@@ -374,7 +371,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         updates = [
             self._update(chunk, f) for chunk, f in zip(chunks, factors, strict=True)
         ]
-        return _add_adapter_updates(base, updates, self.fuse_lora_add)
+        return _add_adapter_updates(base, updates)
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,23 +393,27 @@ class BF16Adapters:
 
     def project(self, rows: Tensor, lows: tuple[Tensor, ...]) -> Tensor:
         """Accumulate each B projection directly into its slice of the base GEMM."""
+        out = _project(rows, self.weight)
         if len(lows) == 1:
-            return F.linear(rows, self.weight).addmm_(lows[0], self.b[0].T)
-        from ..kernels.lora_add import ProjectLoRASegments
+            return out.addmm_(lows[0], self.b[0].T)
+        from ..kernels.lora_add import AddLoRASegments
 
-        return ProjectLoRASegments.apply(rows, self.weight, self.widths, *lows, *self.b)
+        return AddLoRASegments.apply(out, self.widths, *lows, *self.b)
 
 
-def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
-    """Only bypass plain frozen projections with default operand precision."""
+def _plain_bf16(
+    layer: nn.Linear | LoRALinear, *, allow_fp8_block: bool = False
+) -> bool:
+    # Callers that combine base weights directly require dense BF16.
+    if isinstance(layer.weight, BlockScaledTensor) and (
+        not allow_fp8_block or layer.weight.format != DType.FP8_BLOCK
+    ):
+        return False
     hooks = nn.modules.module
-    if (
-        type(layer) is not LoRALinear
-        or layer.weight.requires_grad
-        or layer.weight.dtype != torch.bfloat16
-        or isinstance(layer.weight, BlockScaledTensor)
+    return not (
+        layer.weight.dtype != torch.bfloat16
         or layer.bias is not None
-        or layer.compute_dtypes
+        or getattr(layer, "compute_dtypes", None)
         or "forward" in vars(layer)
         or layer._forward_hooks
         or layer._forward_pre_hooks
@@ -422,6 +423,24 @@ def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
         or hooks._global_forward_pre_hooks
         or hooks._global_backward_hooks
         or hooks._global_backward_pre_hooks
+    )
+
+
+def trainable_bf16_weight(layer: nn.Module) -> Tensor | None:
+    """Only bypass plain trainable projections with default operand precision."""
+    if not isinstance(layer, nn.Linear) or type(layer) not in (nn.Linear, Linear):
+        return None
+    return layer.weight if layer.weight.requires_grad and _plain_bf16(layer) else None
+
+
+def bf16_adapters(
+    layer: nn.Module, rows: int, *, allow_fp8_block: bool = False
+) -> BF16Adapters | None:
+    """Only bypass plain frozen projections with default operand precision."""
+    if (
+        type(layer) is not LoRALinear
+        or layer.weight.requires_grad
+        or not _plain_bf16(layer, allow_fp8_block=allow_fp8_block)
     ):
         return None
     routing = current_adapter_routing() if layer.num_adapters > 1 else None
@@ -444,26 +463,9 @@ def bf16_adapters(layer: nn.Module, rows: int) -> BF16Adapters | None:
     return BF16Adapters(layer.weight, tuple(widths), tuple(a), tuple(b))
 
 
-def _add_adapter_updates(base: Tensor, updates: list[Tensor], fused: bool) -> Tensor:
-    if len(updates) == 1:
-        return base + updates[0].reshape_as(base)
-    if (
-        fused
-        and base.is_cuda
-        and base.is_contiguous()
-        and len(updates) <= 4
-        and base.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and all(u.is_contiguous() and u.dtype == base.dtype for u in updates)
-    ):
-        from ..kernels.lora_add import AddLoRASegments
-
-        return AddLoRASegments.apply(base, *updates)
-    return base + torch.cat(updates).reshape_as(base)
-
-
-@lru_cache(maxsize=None)
-def _projection_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device)
+def _add_adapter_updates(base: Tensor, updates: list[Tensor]) -> Tensor:
+    delta = updates[0] if len(updates) == 1 else torch.cat(updates)
+    return base + delta.reshape_as(base)
 
 
 def _grouped_updates(
@@ -530,12 +532,6 @@ def _contiguous_projections(
     ):
         return None
 
-    side = None
-    if x.is_cuda and all(layer.overlap_lora for layer in layers):
-        caller = torch.cuda.current_stream(x.device)
-        side = _projection_stream(x.device)
-        # Fork before enqueueing the independent frozen weights on the caller.
-        side.wait_stream(caller)
     bases = tuple(
         _project(x, layer.weight, layer.bias, layer.compute_dtypes.get("weight"))
         for layer in layers
@@ -543,8 +539,7 @@ def _contiguous_projections(
     # Use the same grouped reduction even for a single active span. cuBLAS
     # may otherwise change the reduction order with the number of rows.
     if (
-        side is None
-        and routing is not None
+        routing is not None
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and not torch.is_autocast_enabled("cuda")
@@ -559,48 +554,29 @@ def _contiguous_projections(
             base + delta.view_as(base)
             for base, delta in zip(bases, deltas, strict=True)
         )
-    with torch.cuda.stream(side) if side is not None else nullcontext():
-        if side is not None:
-            x.record_stream(side)
-            for group in factors:
-                for f in group:
-                    f.lora_A.weight.record_stream(side)
-                    f.lora_B.weight.record_stream(side)
-        widths = [end - start for _, start, end in spans]
-        chunks = x.reshape(nrows, x.shape[-1]).split(widths)
-        outputs: list[list[Tensor]] = [[] for _ in layers]
-        for chunk, group in zip(chunks, factors, strict=True):
-            if len(layers) == 1:
-                outputs[0].append(layers[0]._update(chunk, group[0]))
-                continue
-            with adapter_range("qkv.A"):
-                # Materialize only the narrow factors. Checkpoints and FP32 masters
-                # remain separate, so autograd routes each dA to the original parameter.
-                weights = [f.active_weights() for f in group]
-                weight = torch.cat([a.to(x.dtype) for a, _ in weights])
-                reduced = project_lora_a(chunk, weight).split(
-                    [f.rank for f in group], dim=-1
-                )
-            for i, (layer, low, (_, b)) in enumerate(
-                zip(layers, reduced, weights, strict=True)
-            ):
-                with adapter_range(f"{layer.projection}.B"):
-                    outputs[i].append(F.linear(low, b.to(x.dtype)))
-        # With fusion the caller reads each span directly. Otherwise pack on
-        # the producer stream so the copy can overlap the frozen projection.
-        for i, (layer, parts) in enumerate(zip(layers, outputs, strict=True)):
-            if not layer.fuse_lora_add and len(parts) > 1:
-                outputs[i] = [torch.cat(parts)]
-    if side is not None:
-        # Each autograd node inherits its forward stream. The addition on the
-        # caller joins the branches, and autograd orders their adjoints in backward.
-        caller.wait_stream(side)
-        for parts in outputs:
-            for delta in parts:
-                delta.record_stream(caller)
+    widths = [end - start for _, start, end in spans]
+    chunks = x.reshape(nrows, x.shape[-1]).split(widths)
+    outputs: list[list[Tensor]] = [[] for _ in layers]
+    for chunk, group in zip(chunks, factors, strict=True):
+        if len(layers) == 1:
+            outputs[0].append(layers[0]._update(chunk, group[0]))
+            continue
+        with adapter_range("qkv.A"):
+            # Materialize only the narrow factors. Checkpoints and FP32 masters
+            # remain separate, so autograd routes each dA to the original parameter.
+            weights = [f.active_weights() for f in group]
+            weight = torch.cat([a.to(x.dtype) for a, _ in weights])
+            reduced = project_lora_a(chunk, weight).split(
+                [f.rank for f in group], dim=-1
+            )
+        for i, (layer, low, (_, b)) in enumerate(
+            zip(layers, reduced, weights, strict=True)
+        ):
+            with adapter_range(f"{layer.projection}.B"):
+                outputs[i].append(F.linear(low, b.to(x.dtype)))
     return tuple(
-        _add_adapter_updates(base, parts, layer.fuse_lora_add)
-        for base, parts, layer in zip(bases, outputs, layers, strict=True)
+        _add_adapter_updates(base, parts)
+        for base, parts in zip(bases, outputs, strict=True)
     )
 
 

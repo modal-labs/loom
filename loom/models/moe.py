@@ -203,10 +203,7 @@ class RoutedModel(Model):
 
     checkpointing: ActivationCheckpointing | None = None
     expert_adapter_format = "loom.expert_lora.v1"
-    expert_parallel: ExpertParallel | None = None
-    ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    _expert_lora_capacity = 0
 
     _compute = DType.BF16
     _save_preactivation: DType | None = None
@@ -296,12 +293,10 @@ class RoutedModel(Model):
             bank.moe_plan = plan
 
     def configure_expert_parallel(
-        self, ep: ExpertParallel, *, backend: str, tokens_per_rank: int | None = None
+        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
     ) -> None:
         if self.expert_parallel is not None:
             raise ValueError("expert parallelism is already configured")
-        if backend not in {"torch", "peer"}:
-            raise ValueError("EP requires torch or peer")
         banks = self.expert_banks()
         count, remainder = divmod(banks[0].total_experts, ep.group.size())
         if remainder:
@@ -311,14 +306,11 @@ class RoutedModel(Model):
             bank.shard(start, start + count)
             bank.moe_plan = None
         self.expert_parallel = ep
-        self.ep_backend = backend
-        if backend == "torch":
-            self._prepare_experts()
-        elif tokens_per_rank is not None:
+        if tokens_per_rank is not None:
             self.reserve_peer_workspace(tokens_per_rank)
 
     def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
-        if self.ep_backend != "peer" or tokens_per_rank < 1:
+        if self.expert_parallel is None or tokens_per_rank < 1:
             raise ValueError("a positive capacity and peer EP are required")
         if tokens_per_rank <= self.peer_tokens_per_rank:
             return

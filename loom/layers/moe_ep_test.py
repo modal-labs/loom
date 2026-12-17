@@ -1,13 +1,18 @@
-"""Compare actual all-to-all forward and backward to an independent per-token oracle."""
+"""Check the distributed EP reference against an independent per-token calculation."""
+
+from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 from torch import distributed as dist
 from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
-from loom.layers.moe import build_moe_plan, reduce_shared_lora_grads, run_moe
+from loom.layers.moe import build_moe_plan, reduce_shared_lora_grads
+
+from ..kernels.moe._testing import reference_moe
 
 
 def _one(
@@ -42,6 +47,8 @@ def _worker(rank: int, path: str) -> None:
         "gloo", init_method=f"file://{path}", rank=rank, world_size=2
     )
     try:
+        group = dist.group.WORLD
+        assert group is not None
         torch.manual_seed(17)
         e, h, i, r = 4, 8, 6, 2
 
@@ -59,14 +66,8 @@ def _worker(rank: int, path: str) -> None:
             return t.detach().clone().requires_grad_()
 
         sl = slice(2 * rank, 2 * rank + 2)
-        for adapters, schedule, one_destination in [
-            (False, "serial", False),
-            (True, "serial", False),
-            (True, "serial", True),
-            (True, "packed", False),
-            (True, "packed", True),
-        ]:
-            routes = ids % 2 if one_destination else ids
+        plan = build_moe_plan(x.device, activation="softcapped_swiglu")
+        for adapters, routes in ((False, ids), (True, ids), (True, ids % 2)):
             y = torch.stack(
                 [
                     torch.stack(
@@ -99,16 +100,12 @@ def _worker(rank: int, path: str) -> None:
                 if adapters
                 else None
             )
-            plan = build_moe_plan(
-                xx.device,
-                group=dist.group.WORLD,
-                activation="softcapped_swiglu",
-                schedule=schedule,
+            got = reference_moe(
+                plan, xx, routes[rank], ss, gg, ww, group=group, lora=ff
             )
-            got = run_moe(plan, xx, routes[rank], ss, gg, ww, lora=ff)
             got.backward(dy[rank])
             if ff:
-                reduce_shared_lora_grads(ff, dist.group.WORLD)
+                reduce_shared_lora_grads(ff, group)
             torch.testing.assert_close(got, y[rank])
             for a, b in zip(
                 (xx.grad, ss.grad, gg.grad, ww.grad),
@@ -124,3 +121,8 @@ def _worker(rank: int, path: str) -> None:
 
 def test_two_rank_routes_match_unsharded_forward_and_grads(tmp_path: Path) -> None:
     run_cpu_workers(_worker, str(tmp_path / "store"))
+
+
+def test_ep_requires_peer_workspace() -> None:
+    with pytest.raises(ValueError, match="peer workspace"):
+        build_moe_plan("cpu", group=dist.ProcessGroup(0, 2))

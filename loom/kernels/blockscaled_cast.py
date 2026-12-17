@@ -351,7 +351,6 @@ def _cast_mxfp8(
     width: c.Constexpr,
     experts: c.Constexpr,
     topk: c.Constexpr,
-    local_copy: c.Constexpr,
     stochastic: c.Constexpr,
     v: c.Constexpr,
     tx: c.Constexpr,
@@ -401,12 +400,6 @@ def _cast_mxfp8(
                         vals = loadvec(ptr, Int64(slot // topk) * width + col, v)
                         for j in c.range_constexpr(v):
                             f[j] = c.BFloat16(Float32(vals[j]) * weight)
-                    cute.autovec_copy(f, view(xout, idx, v))
-                elif c.const_expr(local_copy):
-                    # Peers only populate active slots in the published BF16 buffer.
-                    f.fill(c.BFloat16(0))
-                    if view(src, row, 1)[0] >= 0:
-                        cute.autovec_copy(view(srcptr, idx, v), f)
                     cute.autovec_copy(f, view(xout, idx, v))
                 else:
                     cute.autovec_copy(view(xout, idx, v), f)
@@ -481,7 +474,6 @@ def _launch_mxfp8(
     width: c.Constexpr,
     experts: c.Constexpr,
     topk: c.Constexpr,
-    local_copy: c.Constexpr,
     stochastic: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
@@ -496,7 +488,6 @@ def _launch_mxfp8(
         width,
         experts,
         topk,
-        local_copy,
         stochastic,
         values,
         lanes,
@@ -635,24 +626,17 @@ def cast_mxfp8_rows(
     cu: Tensor,
     *,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
-    local_rows: tuple[Tensor, Tensor] | None = None,
     rounding: RoundingReservation | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Encode BF16 rows, consuming one reserved stochastic draw per element if supplied.
 
-    A peer gather or local copy writes its BF16 gradients into x during the cast.
+    A peer gather writes its BF16 gradients into x during the cast.
     """
     scales = _scale_buffer(x, cu, 32)
     m, width = x.shape
     src = data = weights = None
     topk = 0
-    if local_rows is not None:
-        data, src = local_rows
-        if gather is not None or data.dtype != x.dtype or data.numel() < x.numel():
-            raise ValueError(
-                "Expected a single published BF16 row buffer covering the output"
-            )
-    elif gather is not None:
+    if gather is not None:
         data, weights, src, topk = gather
         if (
             topk <= 0
@@ -673,12 +657,6 @@ def cast_mxfp8_rows(
         _launch_mxfp8,
         x,
         (x, q, scales, cu, src, data, weights, rng),
-        (
-            width,
-            cu.numel() - 1,
-            topk,
-            local_rows is not None,
-            rounding is not None,
-        ),
+        (width, cu.numel() - 1, topk, rounding is not None),
     )
     return q, scales.view(torch.float8_e8m0fnu)

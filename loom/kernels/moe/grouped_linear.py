@@ -65,7 +65,7 @@ def grouped_linear(
             w = F.pad(w, (0, pad_in, 0, pad_out))
         if pad_in:
             x = F.pad(x, (0, pad_in))
-        if use_cute and torch.cuda.get_device_capability(x.device)[0] == 10:
+        if use_cute:
             from .cute_mlp import _FactorProjection
 
             return _FactorProjection.apply(

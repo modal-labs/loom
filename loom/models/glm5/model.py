@@ -181,6 +181,18 @@ class Glm5(RoutedModel):
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.backbone.layers)
 
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # These affect only discrete top-k IDs. The mixture scores still
+        # differentiate through the router projection.
+        excluded: set[nn.Parameter] = set()
+        for layer in self.decoder_layers():
+            attn = layer.self_attn
+            if isinstance(attn, MLA) and attn.indexer is not None:
+                excluded.update(attn.indexer.parameters())
+            if isinstance(layer.mlp, MoE):
+                excluded.add(layer.mlp.gate.e_score_correction_bias)
+        return excluded
+
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
@@ -273,7 +285,7 @@ class Glm5(RoutedModel):
                 n * h,
                 n * (n + 2),
                 input_grad=input_grad,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             ) + batch.gemm(
                 batch.tokens * h, n, n, input_grad=input_grad, weight_grad=False
             )

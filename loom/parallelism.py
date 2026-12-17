@@ -47,13 +47,6 @@ def owned_expert_range(
     return start, start + local
 
 
-def default_ep_backend(ep: int) -> str:
-    """Use direct peer communication on a supported NVLink fabric."""
-    from .hardware import peer_gpu_family
-
-    return "peer" if peer_gpu_family(ep) is not None else "torch"
-
-
 class ContextLayout(StrEnum):
     """Token ownership at a layer boundary inside a context-parallel model."""
 
@@ -211,7 +204,7 @@ class Parallelism:
         return layout
 
     def validate_runtime(self, world_size: int | None = None) -> None:
-        """Check backend support and, when supplied, the launcher's rank count."""
+        """Check the launcher's rank count when supplied."""
         if world_size is None:
             return
         if type(world_size) is not int or world_size < 1:
@@ -264,30 +257,21 @@ class Parallelism:
         self,
         model: nn.Module,
         *,
-        backend: str = "torch",
         tokens_per_rank: int | None = None,
         expert_parallel: ExpertParallel | None = None,
-    ) -> str | None:
+    ) -> None:
         """Shard a supported model before constructing its optimizer, on all ranks."""
+        from .hardware import require_peer_access
+
         if expert_parallel is not None and expert_parallel.group.size() != self.ep:
             raise ValueError("expert group does not match the requested EP size")
         if self.ep == 1:
-            if backend != "torch":
-                raise ValueError("an expert-parallel backend requires ep > 1")
-            return None
-        if backend not in {"torch", "peer"}:
-            raise ValueError("EP backend must be torch or peer")
-        if backend != "torch" and default_ep_backend(self.ep) != "peer":
-            raise ValueError(
-                "peer EP requires Hopper or Blackwell GPUs with mutual P2P access "
-                "on one host or one NVLink fabric"
-            )
+            return
+        require_peer_access(self.ep)
         configure = getattr(model, "configure_expert_parallel", None)
         if configure is None:
             raise ValueError("this model does not implement expert parallelism")
         configure(
             expert_parallel or self.create_expert_groups(),
-            backend=backend,
             tokens_per_rank=tokens_per_rank,
         )
-        return backend

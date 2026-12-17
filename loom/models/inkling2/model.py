@@ -23,6 +23,7 @@ from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..base import Model, _count_expert_rows
+from ..snapshot import prepare_snapshot
 from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
 from .decoder import Decoder, _Layer
 from .moe import MoE
@@ -41,8 +42,6 @@ class Inkling2(Model):
     image_token_id = IMAGE_TOKEN_ID
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
-    expert_parallel: ExpertParallel | None = None
-    ep_backend: str | None = None
     peer_tokens_per_rank = 0
     rounding_rng: SeedGenerator | None = None
     _grad_rng: SeedGenerator | None = None
@@ -106,16 +105,13 @@ class Inkling2(Model):
                 self.rounding_rng = SeedGenerator(torch.initial_seed() ^ rank, device)
             self._grad_rng = self.rounding_rng
         if config.parallelism.ep == 1:
-            self._prepare_experts(None, None)
+            self._prepare_experts()
 
-    def _prepare_experts(
-        self, ep: ExpertParallel | None, peer_tokens: int | None
-    ) -> None:
+    def _prepare_experts(self, peer_tokens: int | None = None) -> None:
         self.close_expert_parallel()
-        self.expert_parallel = ep
         for layer in self.decoder_layers():
             self.moe_plan = layer.mlp.prepare(
-                ep,
+                self.expert_parallel,
                 peer_tokens=peer_tokens,
                 plan=self.moe_plan,
                 save_preactivation=self.save_preactivation,
@@ -123,25 +119,20 @@ class Inkling2(Model):
             )
 
     def configure_expert_parallel(
-        self, ep: ExpertParallel, *, backend: str, tokens_per_rank: int | None = None
+        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
     ) -> None:
-        self.ep_backend = backend
+        if self.expert_parallel is not None:
+            raise ValueError("expert parallelism is already configured")
         self.expert_parallel = ep
-        if backend == "torch":
-            self._prepare_experts(ep, None)
-        elif tokens_per_rank is not None:
+        if tokens_per_rank is not None:
             self.reserve_peer_workspace(tokens_per_rank)
 
     def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
         """Grow the shared peer workspace collectively between batches."""
-        if (
-            self.ep_backend != "peer"
-            or self.expert_parallel is None
-            or tokens_per_rank < 1
-        ):
+        if self.expert_parallel is None or tokens_per_rank < 1:
             raise ValueError("a positive capacity and peer EP are required")
         if tokens_per_rank > self.peer_tokens_per_rank:
-            self._prepare_experts(self.expert_parallel, tokens_per_rank)
+            self._prepare_experts(tokens_per_rank)
             self.peer_tokens_per_rank = tokens_per_rank
 
     def close_expert_parallel(self) -> None:
@@ -176,7 +167,7 @@ class Inkling2(Model):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
+        if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         if context_parallel is not None:
             # All controllers need adjacent token halos. Switch once around the stack.
@@ -349,21 +340,7 @@ def build_inkling2(
             model = Inkling2(preset.config, expert_range=interval)
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = str(directory) if directory else preset.checkpoint
-    if directory is None:
-        model.base_model_revision = preset.revision
-    if device.type == "meta":
-        return model
-    if directory is None:
-        from huggingface_hub import snapshot_download
-
-        directory = Path(
-            snapshot_download(
-                preset.checkpoint,
-                revision=preset.revision,
-                allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-            )
-        )
-    model.to_empty(device=device)
-    load_weights(model, directory)
+    if snapshot := prepare_snapshot(model, preset, device, directory):
+        model.to_empty(device=device)
+        load_weights(model, snapshot)
     return model

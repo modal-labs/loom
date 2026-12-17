@@ -5,19 +5,32 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.gated_mlp import gated_mlp
-from loom.layers.linear import LoRALinear
+from loom.layers.linear import FP8BlockLinear, LoRALinear
 from loom.numerics import DType
 
 
 @pytest.mark.gpu(sm_min=90)
-@pytest.mark.parametrize("sizes", [(), (137,), (93, 44), (44, 23, 70)])
-def test_dense_swiglu_lora_replay(sizes: tuple[int, ...]) -> None:
-    """Compare compressed and BF16 replay with eager LoRA, including skipped targets."""
+@pytest.mark.parametrize(
+    "ranks,sizes,fp8",
+    [
+        pytest.param((), (), False, id="full"),
+        pytest.param((32,), (), False, id="lora"),
+        pytest.param((32,), (), True, id="lora-fp8"),
+        pytest.param((0, 8, 32), (137,), False, id="one-local"),
+        pytest.param((0, 8, 32), (93, 44), False, id="mixed"),
+        pytest.param((0, 8, 32), (44, 23, 70), False, id="mixed-disabled"),
+        pytest.param((0, 8, 32), (44, 23, 70), True, id="mixed-disabled-fp8"),
+    ],
+)
+def test_dense_swiglu_replay(
+    ranks: tuple[int, ...], sizes: tuple[int, ...], fp8: bool
+) -> None:
+    """Check saved activations and gradients for full tuning and LoRA."""
     torch.manual_seed(29)
-    width, inner, rows = 128, 288, 137
-    ranks = (0, 8, 32) if sizes else (32,)
+    width, inner, rows = 128, 256 if fp8 else 288, 137
     routing = None
     if sizes:
         # CP can see just the last adapter, or a mix of different ranks.
@@ -29,8 +42,17 @@ def test_dense_swiglu_lora_replay(sizes: tuple[int, ...]) -> None:
         )
         routing = AdapterRouting.from_tokens(ids, ids, len(ranks))
 
-    def projection(k: int, n: int) -> LoRALinear:
-        base = nn.Linear(k, n, bias=False, device="cuda", dtype=torch.bfloat16)
+    def projection(k: int, n: int) -> nn.Linear | LoRALinear:
+        if fp8:
+            values = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+            scales = torch.full((n // 128, k // 128), 0.04, device="cuda")
+            base = FP8BlockLinear(
+                BlockScaledTensor(values, scales, format=DType.FP8_BLOCK)
+            )
+        else:
+            base = nn.Linear(k, n, bias=False, device="cuda", dtype=torch.bfloat16)
+        if not ranks:
+            return base
         layer = LoRALinear(base.requires_grad_(False), rank=32, num_adapters=len(ranks))
         for slot, rank in enumerate(ranks):
             factors = layer.adapter_for_slot(slot)
@@ -49,12 +71,13 @@ def test_dense_swiglu_lora_replay(sizes: tuple[int, ...]) -> None:
         *(p for p in nn.ModuleList([gate, up, down]).parameters() if p.requires_grad),
     )
     with use_adapter_routing(routing):
-        expected = down(F.silu(gate(x)) * up(x))
+        # Match the fused SwiGLU's single rounding before the down projection.
+        expected = down((F.silu(gate(x).float()) * up(x)).to(x.dtype))
     grads = torch.autograd.grad(expected, params, dy, allow_unused=True)
     saved = []
 
     def record(value: Tensor) -> Tensor:
-        saved.append((value.shape, value.dtype))
+        saved.append((value.shape[-2:], value.dtype))
         return value
 
     for dtype in (DType.BF16, DType.MXFP8):

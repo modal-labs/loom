@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import argparse
-import warnings
 
-import pytest
-
-from loom_miles.patch import _scoring_pass_blockers, _warn_small_microbatch
+from loom_miles.patch import _scoring_pass_blockers
 
 
 def _megatron_blockers(args: argparse.Namespace) -> list[str]:
@@ -31,12 +28,3 @@ def test_unclassified_option_keeps_the_scoring_pass() -> None:
         argparse.Namespace(), lambda args: [args.stochastic_depth]
     )
     assert "stochastic_depth" in blocker
-
-
-def test_small_token_budget_warns_with_expert_parallelism() -> None:
-    config = argparse.Namespace(use_dynamic_batch_size=True, max_tokens_per_gpu=8192)
-    with pytest.warns(UserWarning, match="--max-tokens-per-gpu 8192"):
-        _warn_small_microbatch(config, ep=2)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        _warn_small_microbatch(config, ep=1)

@@ -31,9 +31,9 @@ from ..quack import round_bf16
 from ..triton_utils import next_power_of_2
 from .blockscaled import NativePeerWeight
 from .mxfp8_training import _scale_index
-from .nvfp4_peer_gather import _record_layout
 from .nvlink import PeerPlan
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+from .peer_rows import pack_source_rows, record_layout
 
 
 @triton.jit
@@ -195,7 +195,7 @@ def _stage(
 ) -> _Operands:
     m = source.numel()
     e, _, k = bank.shape
-    codes, sf_vec, stride = _record_layout(k, bank.weight_format)
+    codes, sf_vec, stride = record_layout(k, bank.weight_format)
     q = torch.empty((m, codes), device=source.device, dtype=torch.uint8)
     scales = torch.empty(
         (1, triton.cdiv(m, 128) + e - 1, triton.cdiv(k // sf_vec, 4), 32, 4, 4),
@@ -244,26 +244,7 @@ def local_gate_up(
     topk: int,
 ) -> torch.Tensor:
     """Encode once per token and gather compressed rows in expert order."""
-    from .nvfp4_peer_gather import _pack_mxfp8_rows, _pack_source_rows
-
-    m, k = x.shape
-    _, _, stride = _record_layout(k, bank.weight_format)
-    records = x.new_empty((m, stride), dtype=torch.uint8)
-    if bank.weight_format == DType.NVFP4:
-        _pack_source_rows[(m,)](
-            x,
-            records,
-            k,
-            stride,
-            next_power_of_2(k),
-            num_warps=8,
-            enable_fp_fusion=False,
-        )
-    else:
-        tile = min(2048, next_power_of_2(k))
-        _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
-            x, records, k, stride, tile, num_warps=2
-        )
+    records = pack_source_rows(x, bank.weight_format)
     operands = _stage(order, cu, bank, records, topk, local=True)
     out = x.new_empty((order.numel(), bank.shape[1]))
     _gate_up(operands, cu, bank, out)

@@ -24,6 +24,8 @@ from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
@@ -61,8 +63,6 @@ def gpt_oss_config(name: str) -> GptOssConfig:
 
 
 class GptOss(Decoder[GptOssConfig, MLP]):
-    expert_parallel: ExpertParallel | None = None
-    ep_backend: str | None = None
     peer_tokens_per_rank = 0
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
@@ -92,9 +92,13 @@ class GptOss(Decoder[GptOssConfig, MLP]):
         attach_configured_lora(self, configs, expert_bank=True)
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
         if any(ranks):
+            self._expert_lora_capacity = max(ranks)
             for bank in self.expert_banks():
                 attach_expert_lora(
-                    bank, max(ranks), num_adapters=len(ranks), slot_ranks=ranks
+                    bank,
+                    self._expert_lora_capacity,
+                    num_adapters=len(ranks),
+                    slot_ranks=ranks,
                 )
             self.lora_targets += (
                 "experts.gate_proj",
@@ -128,36 +132,25 @@ class GptOss(Decoder[GptOssConfig, MLP]):
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse)
         if self.rounding_rng is not None:
-            # All layers and TrainingState share this cursor, even across backend switches.
+            # All layers and TrainingState share this cursor.
             device = self.backbone.embed_tokens.weight.device
             if device.type != "meta":
                 self.rounding_rng.to(device)
         return self
 
     def configure_expert_parallel(
-        self,
-        ep: ExpertParallel,
-        *,
-        backend: str,
-        tokens_per_rank: int | None = None,
+        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
     ) -> None:
         """Give each owner a contiguous interval of checkpoint experts."""
         from .experts import shard_experts
 
         if self.expert_parallel is not None:
             raise ValueError("GPT-OSS expert parallelism is already configured")
-        if backend not in {"torch", "peer"}:
-            raise ValueError("GPT-OSS expert parallelism requires torch or peer")
-        if backend != "torch":
-            bank = self.backbone.layers[0].mlp.experts
-            if bank.moe_plan is None:
-                raise ValueError("peer EP requires routed BF16 or block-scaled experts")
-            if tokens_per_rank is not None and tokens_per_rank < 1:
-                raise ValueError("peer EP needs a positive token capacity per rank")
+        if tokens_per_rank is not None and tokens_per_rank < 1:
+            raise ValueError("peer EP needs a positive token capacity per rank")
         shard_experts(self.backbone, ep.group)
         self.expert_parallel = ep
-        self.ep_backend = backend
-        if backend != "torch" and tokens_per_rank is not None:
+        if tokens_per_rank is not None:
             self.reserve_peer_workspace(tokens_per_rank)
 
     def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
@@ -166,35 +159,21 @@ class GptOss(Decoder[GptOssConfig, MLP]):
 
         from .experts import prepare_expert_plan
 
-        ep = self.expert_parallel
-        if ep is None or self.ep_backend == "torch" or tokens_per_rank < 1:
+        if self.expert_parallel is None or tokens_per_rank < 1:
             raise ValueError("a positive capacity and peer EP are required")
         if tokens_per_rank <= self.peer_tokens_per_rank:
             return
         bank = self.backbone.layers[0].mlp.experts
         self.close_expert_parallel()
-        adapter = getattr(bank, "expert_lora", None)
         training_rng = getattr(bank, "training_grad_rng", None)
-        rank = (
-            max(
-                (
-                    adapter.adapter_for_slot(i).gate_A.size(0)
-                    for i in range(adapter.num_adapters)
-                ),
-                default=0,
-            )
-            if adapter is not None
-            else 0
-        )
         prepare_expert_plan(
             self.backbone,
-            ep.group,
             peer=MoEWorkspace(
                 tokens_per_rank=tokens_per_rank,
                 topk=self.backbone.config.num_experts_per_tok,
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
-                lora_rank=rank,
+                lora_rank=self._expert_lora_capacity,
                 compute=DType.MXFP8
                 if training_rng is not None
                 else getattr(bank, "forward_dtype", DType.BF16),
@@ -236,7 +215,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             raise ValueError(
                 "configure the expert mesh before forwarding a sharded GPT-OSS checkpoint"
             )
-        if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
+        if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
             self.backbone.layers[0].mlp.experts.save_preactivation is not None
@@ -363,6 +342,7 @@ def build_gpt_oss(
     *,
     expert_weights: str | None = None,
     parallelism: Parallelism | None = None,
+    directory: Path | None = None,
 ) -> GptOss:
     device = torch.device(device)
     if device.type != "meta":
@@ -378,8 +358,12 @@ def build_gpt_oss(
             dtype,
             expert_weights=expert_weights or "bf16",
             parallelism=parallelism,
+            directory=directory,
         )
-        model.base_model_name_or_path = preset.checkpoint
-        model.base_model_revision = preset.revision
+        model.base_model_name_or_path = (
+            str(directory) if directory else preset.checkpoint
+        )
+        if directory is None:
+            model.base_model_revision = preset.revision
         return model
     return GptOss(config, device=device, dtype=dtype)

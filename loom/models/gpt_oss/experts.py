@@ -1,4 +1,4 @@
-"""Training backends for the GPT-OSS expert bank and its checkpoint layout."""
+"""GPT-OSS expert layout and routing through the shared MoE layer."""
 
 from __future__ import annotations
 
@@ -10,12 +10,13 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.hardware import training_gpu_family
+from loom.kernels.moe.router import gather_scores
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
 from ..moe import expert_operands
-from .packed import PackedExperts, eager_activation, packed_expert_formats
+from .packed import PackedExperts, packed_expert_formats
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -53,13 +54,8 @@ class DenseExperts(nn.Module):
         hidden_states: Tensor,
         router_indices: Tensor,
         routing_weights: Tensor,
-        source_lora: Tensor | None = None,
     ) -> Tensor:
-        if self.moe_plan is not None:
-            return routed_forward(self, hidden_states, router_indices, routing_weights)
-        return eager_forward(
-            self, hidden_states, router_indices, routing_weights, source_lora
-        )
+        return routed_forward(self, hidden_states, router_indices, routing_weights)
 
 
 class Router(nn.Module):
@@ -76,7 +72,13 @@ class Router(nn.Module):
 
     def forward(self, rows: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         logits = torch.nn.functional.linear(rows, self.weight, self.bias)
-        scores, indices = logits.topk(self.top_k, dim=-1)
+        if logits.is_cuda and logits.requires_grad and logits.ndim == 2:
+            # Preserve topk's tie order. Distinct IDs let backward scatter
+            # gradients directly without sorting them first.
+            indices = logits.detach().topk(self.top_k, dim=-1).indices
+            scores = gather_scores(logits, indices)
+        else:
+            scores, indices = logits.topk(self.top_k, dim=-1)
         return logits, scores.softmax(-1), indices
 
 
@@ -139,7 +141,7 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
 
 @torch.no_grad()
 def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
-    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    world, rank = group.size(), group.rank()
     total = backbone.config.num_local_experts
     if total % world:
         raise ValueError(
@@ -167,71 +169,37 @@ def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
         if isinstance(bank, PackedExperts):
             bank.clear_native_operands()
         bank.expert_group = group
-    prepare_expert_plan(backbone, group)
+        bank.moe_plan = None
+
+
+def _expert_plan(
+    bank: DenseExperts | PackedExperts,
+    peer: MoEWorkspace | None = None,
+) -> MoEPlan:
+    if (bank.alpha, bank.limit) != (1.702, 7):
+        raise ValueError("GPT-OSS activation requires alpha=1.702 and limit=7")
+    bf16 = bank.down_proj_bias.dtype == torch.bfloat16
+    return build_moe_plan(
+        bank.down_proj_bias.device,
+        group=bank.expert_group if peer is not None else None,
+        backend="auto" if peer or bf16 else "torch",
+        activation="clipped_swiglu",
+        ordered_bf16_sum=bf16,
+        save_preactivation=bank.save_preactivation,
+        peer=peer,
+    )
 
 
 def prepare_expert_plan(
     backbone: Backbone,
-    group: dist.ProcessGroup | None,
     *,
     peer: MoEWorkspace | None = None,
 ) -> MoEPlan:
     """All decoder layers share one workspace and the checkpoint's gating rules."""
-    bank = backbone.layers[0].mlp.experts
-    plan = build_moe_plan(
-        bank.down_proj_bias.device,
-        group=group,
-        backend="auto",
-        activation="clipped_swiglu",
-        ordered_bf16_sum=bank.down_proj_bias.dtype == torch.bfloat16,
-        save_preactivation=bank.save_preactivation,
-        peer=peer,
-    )
+    plan = _expert_plan(backbone.layers[0].mlp.experts, peer)
     for layer in backbone.layers:
         layer.mlp.experts.moe_plan = plan
     return plan
-
-
-def eager_forward(
-    self: DenseExperts,
-    hidden_states: Tensor,
-    router_indices: Tensor,
-    routing_weights: Tensor,
-    source_lora: Tensor | None = None,
-) -> Tensor:
-    """Use the original [expert, in, out] parameters and the HF top-k router scores."""
-    from loom.kernels.moe.grouped_linear import split_mm
-
-    states = hidden_states.reshape(-1, self.hidden_size)
-    top_k = router_indices.size(1)
-    # HF accumulates into BF16 in ascending expert order. Keep that order per
-    # token, then sort the assignments globally to form contiguous expert groups.
-    ordered, choices = router_indices.sort(dim=1)
-    expert_ids, permutation = ordered.flatten().sort()
-    token_ids = permutation // top_k
-    boundaries = torch.arange(1, self.num_experts + 1, device=states.device)
-    offsets = torch.searchsorted(expert_ids, boundaries).int()
-    x = states.index_select(0, token_ids)
-    gate_up = split_mm(x, self.gate_up_proj, offs=offsets)
-    gate_up = gate_up + self.gate_up_proj_bias[expert_ids]
-    activated, down_delta = eager_activation(
-        self, gate_up, states, token_ids, offsets, source_lora
-    )
-    y = split_mm(activated, self.down_proj, offs=offsets)
-    y = y + self.down_proj_bias[expert_ids]
-    if down_delta is not None:
-        y = y + down_delta
-    scores = routing_weights.gather(1, choices).flatten()
-    y = (y * scores[permutation, None]).to(states.dtype)
-    by_token = (
-        torch.empty_like(y)
-        .index_copy_(0, permutation, y)
-        .view(-1, top_k, self.hidden_size)
-    )
-    result = by_token[:, 0]
-    for slot in range(1, top_k):
-        result = result + by_token[:, slot]
-    return result.reshape_as(hidden_states)
 
 
 def routed_forward(
@@ -241,7 +209,12 @@ def routed_forward(
     routing_weights: Tensor,
 ) -> Tensor:
     plan = self.moe_plan
-    assert plan is not None
+    if plan is None:
+        if self.expert_group is not None:
+            raise RuntimeError(
+                "reserve the peer workspace before using sharded experts"
+            )
+        plan = _expert_plan(self)
     adapter = getattr(self, "expert_lora", None)
     factors, slots = (
         adapter.routed_factors(router_indices, plan.group)
@@ -251,7 +224,7 @@ def routed_forward(
     # HF returns the scores in top-k order. Keep each score paired with
     # its expert when sorting assignments for ordered BF16 accumulation.
     router_indices, choices = router_indices.sort(dim=1)
-    active_scores = routing_weights.gather(1, choices)
+    active_scores = gather_scores(routing_weights, choices)
     gate_up, down = (
         self.native_projections()
         if isinstance(self, PackedExperts)
@@ -294,45 +267,16 @@ def configure_experts(backbone: Backbone, *, compute: DType = DType.BF16) -> DTy
     if compute != DType.BF16 and not packed:
         raise ValueError("block-scaled experts require packed checkpoint weights")
 
-    # Both local and distributed execution use the same MoE planner. The
-    # reference implementation also supports explicit adapter precision overrides.
     family = training_gpu_family(first.down_proj_bias.device)
-    routed = (
-        family is not None
-        and first.down_proj_bias.dtype == torch.bfloat16
-        and all(
-            dtype == torch.bfloat16
-            for bank in banks
-            if hasattr(bank, "expert_lora")
-            for i in range(bank.expert_lora.num_adapters)
-            for dtype in bank.expert_lora.adapter_for_slot(i).compute_dtypes.values()
-        )
-    )
-    if not routed and compute != DType.BF16:
-        raise ValueError("block-scaled experts require CUDA with BF16 operands")
-    storage = DType.MXFP4
-    if routed:
-        assert family is not None
-        for bank in banks:
-            if (bank.alpha, bank.limit) != (1.702, 7):
-                raise ValueError(
-                    "routed GPT-OSS activation requires alpha=1.702 and limit=7"
-                )
-            if not isinstance(bank, PackedExperts) and any(
-                w.dtype != torch.bfloat16 for w in (bank.gate_up_proj, bank.down_proj)
-            ):
-                raise ValueError("routed GPT-OSS experts require BF16 weights")
+    if packed:
         storage, compute = packed_expert_formats(compute, family)
-    for bank in banks:
-        if isinstance(bank, PackedExperts):
+        for bank in banks:
+            assert isinstance(bank, PackedExperts)
             bank.prepare_storage(storage)
             if bank.forward_dtype != compute:
                 bank.clear_native_operands()
             bank.forward_dtype = compute
-    group = first.expert_group
-    if routed or group is not None:
-        prepare_expert_plan(backbone, group)
-    else:
-        for bank in banks:
-            bank.moe_plan = None
+    # CPU reference models may still change dtype after loading.
+    if family is not None and first.expert_group is None:
+        prepare_expert_plan(backbone)
     return compute

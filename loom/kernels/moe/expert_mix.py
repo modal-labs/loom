@@ -16,13 +16,10 @@ def _mix_forward(
     Values: tl.tensor,
     Weights: tl.tensor,
     Inverse: tl.tensor,
-    Bias: tl.tensor,
-    Experts: tl.tensor,
     Out: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     WIDTH: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
     SNAPSHOT: tl.tensor = None,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
@@ -34,10 +31,6 @@ def _mix_forward(
         value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
         if SNAPSHOT is not None:
             tl.store(SNAPSHOT + offset * H + h, value, h < H)
-        if HAS_BIAS:
-            expert = tl.load(Experts + offset)
-            bias = tl.load(Bias + expert * H + h, h < H, 0).to(tl.float32)
-            value = (value + bias).to(tl.bfloat16).to(tl.float32)
         weight = tl.load(Weights + offset).to(tl.float32)
         term = (weight * value).to(tl.bfloat16).to(tl.float32)
         combined = (combined + term).to(tl.bfloat16).to(tl.float32)
@@ -50,8 +43,6 @@ def _mix_backward(
     Values: tl.tensor,
     Weights: tl.tensor,
     Permutation: tl.tensor,
-    Bias: tl.tensor,
-    Experts: tl.tensor,
     DValues: tl.tensor,
     DWeights: tl.tensor,
     GRAD_ROW_STRIDE: tl.tensor,
@@ -59,7 +50,6 @@ def _mix_backward(
     H: tl.constexpr,
     K: tl.constexpr,
     WIDTH: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     h = tl.arange(0, WIDTH)
@@ -69,10 +59,6 @@ def _mix_backward(
         tl.float32
     )
     value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
-    if HAS_BIAS:
-        expert = tl.load(Experts + slot)
-        bias = tl.load(Bias + expert * H + h, h < H, 0).to(tl.float32)
-        value = (value + bias).to(tl.bfloat16).to(tl.float32)
     weight = tl.load(Weights + slot).to(tl.float32)
     tl.store(DValues + row * H + h, dy * weight, h < H)
     dot = tl.sum((dy * value).to(tl.bfloat16).to(tl.float32), axis=0)
@@ -82,31 +68,26 @@ def _mix_backward(
 class MixExperts(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None],
+        ctx: FunctionCtx[Tensor, Tensor, Tensor],
         values: Tensor,
         weights: Tensor,
         permutation: Tensor,
         inverse: Tensor,
-        bias: Tensor | None,
-        experts: Tensor | None,
     ) -> Tensor:
         tokens, top_k = weights.shape
         hidden = values.size(1)
         out = values.new_empty(tokens, hidden)
-        ctx.save_for_backward(values, weights, permutation, bias, experts)
+        ctx.save_for_backward(values, weights, permutation)
         if not tokens:
             return out
         _mix_forward[(tokens,)](
             values,
             weights,
             inverse,
-            bias,
-            experts,
             out,
             hidden,
             top_k,
             WIDTH=next_power_of_2(hidden),
-            HAS_BIAS=bias is not None,
             # HF rounds each weighted expert contribution before adding it.
             # BF16 FMA contraction changes top-k choices in downstream layers.
             enable_fp_fusion=False,
@@ -115,14 +96,12 @@ class MixExperts(Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None],
+        ctx: FunctionCtx[Tensor, Tensor, Tensor],
         grad: Tensor,
-    ) -> tuple[Tensor | None, Tensor | None, None, None, None, None]:
-        values, weights, permutation, bias, experts = ctx.saved_tensors
-        dvalues, dweights = ordered_adjoint(
-            grad, values, permutation, weights, bias, experts
-        )
-        return dvalues, dweights, None, None, None, None
+    ) -> tuple[Tensor | None, Tensor | None, None, None]:
+        values, weights, permutation = ctx.saved_tensors
+        dvalues, dweights = ordered_adjoint(grad, values, permutation, weights)
+        return dvalues, dweights, None, None
 
 
 def ordered_adjoint(
@@ -130,8 +109,6 @@ def ordered_adjoint(
     values: Tensor,
     permutation: Tensor,
     weights: Tensor,
-    bias: Tensor | None = None,
-    experts: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compute value gradients and BF16-rounded score dot products."""
     rows, hidden = values.shape
@@ -144,15 +121,12 @@ def ordered_adjoint(
         values,
         weights,
         permutation,
-        bias,
-        experts,
         dvalues,
         dweights,
         *grad.stride(),
         hidden,
         weights.size(1),
         WIDTH=next_power_of_2(hidden),
-        HAS_BIAS=bias is not None,
     )
     return dvalues, dweights
 
@@ -160,9 +134,7 @@ def ordered_adjoint(
 def ordered_sum(rows: Tensor, scores: Tensor, order: Tensor, inverse: Tensor) -> Tensor:
     """Round weighted contributions and each addition to BF16 in top-k order."""
     if rows.is_cuda:
-        return MixExperts.apply(
-            rows.contiguous(), scores.contiguous(), order, inverse, None, None
-        )
+        return MixExperts.apply(rows.contiguous(), scores.contiguous(), order, inverse)
     values = rows.index_select(0, inverse).view(*scores.shape, rows.size(-1))
     terms = (values * scores.unsqueeze(-1)).to(torch.bfloat16)
     out = terms[:, 0]

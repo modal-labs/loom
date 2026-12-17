@@ -172,7 +172,7 @@ def kda_flops(
     total = linear_flops(batch, hidden, heads, input_grad=input_grad)
     for _ in range(3):
         total += linear_flops(batch, hidden, width, input_grad=input_grad, rank=rank)
-    # Q/K/V and the output projection receive adapters. The gates stay frozen.
+    # LoRA targets Q/K/V and the output projection. Full training also updates the gates.
     factorized = linear_flops(batch, hidden, dim, input_grad=input_grad)
     factorized += linear_flops(
         batch, dim, width, input_grad=input_grad or batch.train_base

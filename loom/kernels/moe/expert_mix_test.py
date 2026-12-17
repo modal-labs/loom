@@ -22,7 +22,7 @@ def test_fused_mixture_preserves_order_and_weight_gradients() -> None:
     reference = weighted[:, 0]
     for slot in range(1, top_k):
         reference = reference + weighted[:, slot]
-    fused = MixExperts.apply(values, weights, permutation, inverse, None, None)
+    fused = MixExperts.apply(values, weights, permutation, inverse)
     torch.testing.assert_close(fused, reference, atol=0, rtol=0)
     # Some callers supply a strided or expanded gradient.
     upstream = torch.randn(hidden, tokens, device=device, dtype=values.dtype).T

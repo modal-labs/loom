@@ -6,11 +6,21 @@ import pytest
 import torch
 from torch import nn
 
+from loom.optimizer import MasterAdamW
 from loom.train import temporary_update, training_optimizer
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_master_adamw_matches_fp32_and_isolates_temporary_updates(device: str) -> None:
+@pytest.mark.parametrize(
+    ("device", "offload"),
+    [
+        ("cpu", False),
+        pytest.param("cuda", False, marks=pytest.mark.gpu),
+        pytest.param("cuda", True, marks=pytest.mark.gpu),
+    ],
+)
+def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
+    device: str, offload: bool
+) -> None:
     # Include a native FP32 leaf and a never-active parameter in the same group.
     model = nn.ParameterList(
         [
@@ -19,10 +29,13 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(device: str) -
         ]
     )
     reference = deepcopy(model).float()
-    runner, opt = training_optimizer(model, torch.device(device), 1e-3)
+    runner, opt = training_optimizer(
+        model, torch.device(device), 1e-3, offload_optimizer_state=offload
+    )
     ref = torch.optim.AdamW(
         reference.parameters(), lr=1e-3, fused=device == "cuda", foreach=False
     )
+    assert isinstance(opt, MasterAdamW)
     for optimizer in (opt, ref):
         optimizer.param_groups[0]["amsgrad"] = True
     for i in range(5):
@@ -33,6 +46,7 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(device: str) -
             q.grad = p.grad.float()
         opt.step()
         ref.step()
+        opt.synchronize_offload()
         for p, q in zip(model, reference, strict=True):
             torch.testing.assert_close(p, q.to(p.dtype), rtol=0, atol=0)
             if p is model[-1]:
@@ -41,7 +55,13 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(device: str) -
             state = dict(opt.state[p])
             if p.dtype != torch.float32:
                 torch.testing.assert_close(state.pop("master"), q, rtol=0, atol=0)
-            torch.testing.assert_close(state, ref.state[q], rtol=0, atol=0)
+            assert state["step"].device == q.device
+            for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                assert state[name].device.type == ("cpu" if offload else device)
+                assert state[name].is_pinned() == offload
+            torch.testing.assert_close(
+                state, ref.state[q], rtol=0, atol=0, check_device=False
+            )
     before = deepcopy(opt.state_dict())
     with temporary_update(runner, opt) as scratch:
         torch.testing.assert_close(scratch.state_dict(), before, rtol=0, atol=0)

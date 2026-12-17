@@ -15,6 +15,7 @@ from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
 from ..moe import ExpertBank
+from ..snapshot import prepare_snapshot
 from .checkpoint import KimiK2Config
 
 if TYPE_CHECKING:
@@ -104,6 +105,7 @@ def build_kimi_k2(
     dtype: torch.dtype,
     weights: str,
     parallelism: Parallelism | None,
+    directory: Path | None = None,
 ) -> KimiK2:
     from .model import KimiK2
 
@@ -122,15 +124,6 @@ def build_kimi_k2(
             model = KimiK2(c, owned_expert_range(c.n_routed_experts, parallelism))
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = preset.checkpoint
-    model.base_model_revision = preset.revision
-    if device.type != "meta":
-        from huggingface_hub import snapshot_download
-
-        path = snapshot_download(
-            preset.checkpoint,
-            revision=preset.revision,
-            allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-        )
-        load_weights(model, Path(path), device)
+    if snapshot := prepare_snapshot(model, preset, device, directory):
+        load_weights(model, snapshot, device)
     return model.requires_grad_(False)
