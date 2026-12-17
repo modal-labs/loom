@@ -265,3 +265,17 @@ LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
 
 With EP32 and FSDP32, `--offload-optimizer-state` moves about 73 GiB of
 FP32 AdamW moments per GPU to pinned host memory between updates.
+
+The routed experts hold 97% of Flash's weights. Add `--freeze-experts` to
+train the other 8.8B parameters on 8 B300s. At one 262,144-token microbatch
+of 32K ShareGPT documents this peaks at 156 GiB per GPU with 19.7% MFU and
+5,016 tokens/s per GPU. Rank-32 LoRA at the same shape uses 159 GiB and
+runs at 5,561 tokens/s per GPU.
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
+    --lora-rank 0 --freeze-experts --cp 8 --ep 8 --fsdp 8 \
+    --microbatch-tokens 262144 --activation-checkpointing layer \
+    --warmup 2 --steps 3
+```

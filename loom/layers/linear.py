@@ -127,11 +127,14 @@ def linear_flops(
     input_grad: bool,
     rank: int = 0,
     rows: int | None = None,
+    weight_grad: bool | None = None,
 ) -> FlopCount:
     """A base projection and optional rank-R update on the same input."""
     rows = batch.tokens if rows is None else rows
+    if weight_grad is None:
+        weight_grad = batch.train_base
     base = batch.gemm(
-        rows, inputs, outputs, input_grad=input_grad, weight_grad=batch.train_base
+        rows, inputs, outputs, input_grad=input_grad, weight_grad=weight_grad
     )
     if not rank:
         return base

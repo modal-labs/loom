@@ -64,6 +64,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         parallelism=layout,
         weights="pretrained",
         expert_weights=preset.lora_expert_weights if adapter else None,
+        freeze_experts=args.freeze_experts,
     )
     if not isinstance(model, Model):
         raise ValueError("This SFT example requires a loom.models.Model")
@@ -305,6 +306,8 @@ def main() -> None:
     preset = PRESETS[args.model]
     if args.training_precision == DType.MXFP8 and args.lora_rank:
         parser.error("MXFP8 training requires --lora-rank 0")
+    if args.freeze_experts and (args.lora_rank or not preset.has_experts):
+        parser.error("--freeze-experts requires --lora-rank 0 and routed experts")
     if args.lr is None:
         args.lr = 1e-3 if args.lora_rank else 1e-5
     if args.lora_rank:

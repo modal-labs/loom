@@ -55,6 +55,7 @@ class FlopBatch:
     lengths: tuple[int, ...]
     lora: LoRAConfig | None = None
     forward_only: bool = False
+    freeze_experts: bool = False
 
     def __post_init__(self) -> None:
         if not self.lengths or any(type(n) is not int or n < 2 for n in self.lengths):
@@ -67,6 +68,10 @@ class FlopBatch:
     @property
     def train_base(self) -> bool:
         return self.lora is None and not self.forward_only
+
+    @property
+    def train_experts(self) -> bool:
+        return self.train_base and not self.freeze_experts
 
     def gemm(
         self,

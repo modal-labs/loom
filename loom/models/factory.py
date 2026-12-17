@@ -14,7 +14,7 @@ from ..flops import require_flop_count
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
-from ..parallelism import Parallelism, SupportsContextParallel
+from ..parallelism import Parallelism, SupportsContextParallel, expert_shards
 from .base import Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
 from .glm5.checkpoint import PRESETS as _glm5
@@ -82,6 +82,7 @@ def build_model(
     weights: str = "random",
     directory: str | Path | None = None,
     expert_weights: str | None = None,
+    freeze_experts: bool = False,
     numerics: dict[str, ParameterNumerics | dict] | None = None,
     parallelism: Parallelism | None = None,
 ) -> nn.Module:
@@ -90,6 +91,7 @@ def build_model(
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
     Set max_lora_rank to reserve num_adapters empty, reusable indices instead.
+    With lora_rank=0, freeze_experts trains everything except the routed experts.
 
     For a pretrained preset, pass directory to load a local snapshot of the
     checkpoint. Without it, Loom downloads the preset's pinned revision.
@@ -158,6 +160,10 @@ def build_model(
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
     preset = PRESETS.get(name)
+    if freeze_experts and (lora_rank or preset is None or not preset.has_experts):
+        raise ValueError(
+            "freeze_experts requires full fine-tuning of a preset with routed experts"
+        )
     if (
         preset is not None
         and not preset.supports_full_finetuning
@@ -230,6 +236,9 @@ def build_model(
     if not lora_rank and preset is not None and preset.supports_full_finetuning:
         assert isinstance(model, Model)
         excluded = model.full_finetuning_exclusions()
+        if freeze_experts:
+            excluded |= expert_shards(model)
+            model.freeze_experts = True
         for param in model.parameters():
             param.requires_grad_(param not in excluded)
     if num_adapters > 1 and not isinstance(model, Model):

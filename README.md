@@ -50,6 +50,11 @@ BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
 projections and routed experts in MXFP8. This setting is independent of
 activation checkpointing and FSDP communication.
 
+Add `--freeze-experts` or `build_model(..., freeze_experts=True)` to train
+everything except the routed expert projections. Routers, shared experts,
+attention and the head still train. The frozen experts need no gradients,
+FP32 masters or AdamW moments.
+
 Use `--output-dir` with `examples.train` to save a distributed training checkpoint.
 
 ### Multiple adapters

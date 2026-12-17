@@ -50,7 +50,7 @@ def gated_moe_flops(
         width,
         2 * intermediate,
         input_grad=input_grad,
-        weight_grad=batch.train_base,
+        weight_grad=batch.train_experts,
     )
     rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
     if rank:
@@ -69,6 +69,7 @@ def gated_moe_flops(
         rows=routes,
         rank=rank,
         input_grad=bool(gate_up.backward),
+        weight_grad=batch.train_experts,
     )
     return router + gate_up + down
 

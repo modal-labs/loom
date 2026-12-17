@@ -108,6 +108,11 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         default=TrainingConfig.offload_optimizer_state,
         help="keep AdamW moments in pinned host memory between updates (default: off)",
     )
+    parser.add_argument(
+        "--freeze-experts",
+        action="store_true",
+        help="with --lora-rank 0, train everything except the routed experts",
+    )
     add_moe_graph_argument(parser)
 
 

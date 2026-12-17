@@ -120,6 +120,7 @@ class Model(nn.Module, ABC):
     cp_head_chunk_size = 4096
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
+    freeze_experts = False
 
     def full_finetuning_exclusions(self) -> set[nn.Parameter]:
         """Checkpoint parameters outside the differentiable language model."""
