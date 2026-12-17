@@ -13,6 +13,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.hyper_connection import (
     gain_grad,
+    gate_grad,
     mix,
     normalize,
     stream_grad,
@@ -62,17 +63,17 @@ def _read(
 
 def _fused_read(
     layer: HyperConnection, hidden: Tensor
-) -> tuple[Tensor, Tensor | None, Tensor]:
+) -> tuple[Tensor, Tensor | None, Tensor, Tensor]:
     """The same read with the full-width passes in fused kernels."""
     streams = layer.streams
     rank = layer.input_mix_weight_down.out_features
-    x, _ = normalize(hidden, layer.hc_norm.weight, streams, layer.hc_norm.eps)
+    x, inv = normalize(hidden, layer.hc_norm.weight, streams, layer.hc_norm.eps)
     pre = F.linear(x, _down_weight(layer)) / streams
     logits = layer.input_mix_weight_up(F.silu(pre[..., :rank]))
     inject = None
     if layer.block_inject_weight is not None:
         inject = pre[..., rank : rank + streams].sigmoid() * 2
-    return mix(x, logits, streams), inject, pre
+    return mix(x, logits, streams), inject, pre, inv
 
 
 _compiled_read = torch.compile(
@@ -80,7 +81,7 @@ _compiled_read = torch.compile(
 )
 
 
-class _ReadCtx(FunctionCtx[Tensor, Tensor]):
+class _ReadCtx(FunctionCtx[Tensor, Tensor, Tensor]):
     layer: HyperConnection
 
 
@@ -89,9 +90,9 @@ class _Read(Function):
     def forward(
         ctx: _ReadCtx, layer: HyperConnection, hidden: Tensor, *weights: Tensor
     ) -> tuple[Tensor, ...]:
-        mixed, gates, pre = _fused_read(layer, hidden)
+        mixed, gates, pre, inv = _fused_read(layer, hidden)
         ctx.layer = layer
-        ctx.save_for_backward(hidden, pre)
+        ctx.save_for_backward(hidden, pre, inv)
         # Returning the residual through this node lets backward add its
         # gradient while writing the RMSNorm gradient.
         return (mixed, hidden) if gates is None else (mixed, hidden, gates)
@@ -101,7 +102,7 @@ class _Read(Function):
         ctx: _ReadCtx, dm: Tensor, residual: Tensor, di: Tensor | None = None
     ) -> tuple[Tensor | None, ...]:
         """Rebuild the wide mixing logits from the saved low-rank projection."""
-        hidden, pre = ctx.saved_tensors
+        hidden, pre, inv = ctx.saved_tensors
         layer, streams = ctx.layer, ctx.layer.streams
         rank = layer.input_mix_weight_down.out_features
         gain, up = layer.hc_norm.weight, layer.input_mix_weight_up.weight
@@ -109,8 +110,8 @@ class _Read(Function):
         low = pre[..., :rank]
         act = F.silu(low)
         logits = F.linear(act, up)
-        x, inv = normalize(hidden, gain, streams, layer.hc_norm.eps)
-        dlogits = mix(x, logits, streams, dm)
+        train = any(ctx.needs_input_grad[2:])
+        dlogits, x = gate_grad(hidden, gain, inv, logits, dm, keep_normalized=train)
         dpre = torch.ops.aten.silu_backward.default(dlogits @ up, low)
         if di is not None:
             gates = pre[..., rank : rank + streams].sigmoid()
@@ -121,7 +122,7 @@ class _Read(Function):
         dh = None
         if ctx.needs_input_grad[1]:
             dh = stream_grad(hidden, gain, inv, logits, projected, dm, residual)
-        if not any(ctx.needs_input_grad[2:]):
+        if x is None:
             return None, dh, *(None,) * (len(ctx.needs_input_grad) - 2)
         dgain = gain_grad(hidden, inv, logits, projected, dm).to(gain.dtype)
         ddown = dpre.flatten(0, -2).T @ x.flatten(0, -2)
@@ -156,7 +157,7 @@ class HyperConnection(nn.Module):
                 # Parameter order: norm gain, down, up, then the optional inject.
                 mixed, hidden, *gates = _Read.apply(self, hidden.contiguous(), *weights)
                 return mixed, hidden, gates[0] if gates else None
-            mixed, gates, _ = _fused_read(self, hidden.contiguous())
+            mixed, gates, _, _ = _fused_read(self, hidden.contiguous())
             return mixed, hidden, gates
         read = _compiled_read if hidden.is_cuda else _read
         if self.recompute_read and torch.is_grad_enabled() and hidden.requires_grad:

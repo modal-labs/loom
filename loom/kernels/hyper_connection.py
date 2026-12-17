@@ -201,7 +201,6 @@ def normalize(
 def _mix(
     x: tl.tensor,
     logits: tl.tensor,
-    mixed: tl.tensor,
     out: tl.tensor,
     S: tl.constexpr,
     D: tl.constexpr,
@@ -209,31 +208,77 @@ def _mix(
     token = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, D)
     idx = (token * S + tl.arange(0, S))[:, None] * D + col[None, :]
-    values = tl.load(x + idx).to(tl.float32)
+    gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
+    # Round each gated stream to BF16 before averaging.
+    y = (tl.load(x + idx).to(tl.float32) * gate.to(tl.float32)).to(tl.bfloat16)
+    tl.store(out + token * D + col, (tl.sum(y.to(tl.float32), 0) / S).to(tl.bfloat16))
+
+
+def mix(x: Tensor, logits: Tensor, streams: int) -> Tensor:
+    """Average the streams, each gated by the sigmoid of its logits."""
+    d = x.size(-1) // streams
+    out = x.new_empty((*x.shape[:-1], d))
+    _mix[(out.numel() // d,)](x, logits, out, streams, d, enable_fp_fusion=False)
+    return out
+
+
+@triton.jit
+def _gate_grad(
+    hidden: tl.tensor,
+    gain: tl.tensor,
+    inv: tl.tensor,
+    logits: tl.tensor,
+    mixed: tl.tensor,
+    out: tl.tensor,
+    normalized: tl.tensor,
+    S: tl.constexpr,
+    D: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    stream = tl.arange(0, S)
+    col = tl.arange(0, D)
+    rows = token * S + stream
+    idx = rows[:, None] * D + col[None, :]
+    # Rebuild the normalized streams with the forward pass's rounding.
+    w = tl.load(gain + stream[:, None] * D + col[None, :]).to(tl.float32) + 1.0
+    x = tl.load(hidden + idx).to(tl.float32) * tl.load(inv + rows)[:, None]
+    x = (x * w).to(tl.bfloat16)
+    if normalized is not None:
+        tl.store(normalized + idx, x)
     gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
     gate = gate.to(tl.float32)
-    if mixed is None:
-        # Round each gated stream to BF16 before averaging.
-        y = tl.sum((values * gate).to(tl.bfloat16).to(tl.float32), 0) / S
-        tl.store(out + token * D + col, y.to(tl.bfloat16))
-    else:
-        dy = (tl.load(mixed + token * D + col).to(tl.float32) / S).to(tl.bfloat16)
-        dg = (dy.to(tl.float32)[None, :] * values).to(tl.bfloat16).to(tl.float32)
-        slope = ((1.0 - gate).to(tl.bfloat16).to(tl.float32) * gate).to(tl.bfloat16)
-        tl.store(out + idx, (dg * slope.to(tl.float32)).to(tl.bfloat16))
+    dy = (tl.load(mixed + token * D + col).to(tl.float32) / S).to(tl.bfloat16)
+    dg = (dy.to(tl.float32)[None, :] * x.to(tl.float32)).to(tl.bfloat16)
+    slope = ((1.0 - gate).to(tl.bfloat16).to(tl.float32) * gate).to(tl.bfloat16)
+    tl.store(out + idx, (dg.to(tl.float32) * slope.to(tl.float32)).to(tl.bfloat16))
 
 
-def mix(x: Tensor, logits: Tensor, streams: int, grad: Tensor | None = None) -> Tensor:
-    """Average sigmoid-gated streams, or return the logit gradient of that mean."""
-    d = x.size(-1) // streams
-    if grad is None:
-        out = x.new_empty((*x.shape[:-1], d))
-    else:
-        grad, out = grad.contiguous(), torch.empty_like(x)
-    _mix[(x.numel() // x.size(-1),)](
-        x, logits, grad, out, streams, d, enable_fp_fusion=False
+def gate_grad(
+    hidden: Tensor,
+    gain: Tensor,
+    inv: Tensor,
+    logits: Tensor,
+    mixed: Tensor,
+    *,
+    keep_normalized: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Differentiate mix with respect to its logits from the unnormalized streams."""
+    d = mixed.size(-1)
+    out = torch.empty_like(hidden)
+    normalized = torch.empty_like(hidden) if keep_normalized else None
+    _gate_grad[(mixed.numel() // d,)](
+        hidden,
+        gain.contiguous(),
+        inv,
+        logits,
+        mixed.contiguous(),
+        out,
+        normalized,
+        hidden.size(-1) // d,
+        d,
+        enable_fp_fusion=False,
     )
-    return out
+    return out, normalized
 
 
 @triton.jit
