@@ -47,10 +47,13 @@ def _gpu_requirements(item: pytest.Item) -> list[_GPURequirement]:
     return [_GPURequirement(*m.args, **m.kwargs) for m in item.iter_markers("gpu")]
 
 
-def _gpu_order(item: pytest.Item) -> tuple[bool, int]:
+def _gpu_order(item: pytest.Item) -> tuple[bool, int, int]:
     requirements = _gpu_requirements(item)
-    return any(r.dedicated for r in requirements), max(
-        (r.count for r in requirements), default=0
+    # Keep Blackwell-only cases together so striding spreads the H200 skips too.
+    return (
+        any(r.dedicated for r in requirements),
+        max((r.count for r in requirements), default=0),
+        max((min(r.sm) if r.sm else r.sm_min for r in requirements), default=0),
     )
 
 

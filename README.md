@@ -337,11 +337,11 @@ uv run ruff check
 uv run ty check
 ```
 
-Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
+Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Mark GPU tests with `@pytest.mark.gpu` and specify hardware requirements as needed, e.g. `count=2`, `sm=(100, 103)` or `sm_min=90`. Pytest skips tests on unsupported hardware. The `peer_store` fixture checks peer access.
 
-Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests can reserve any free set of compatible devices. Use `torch.multiprocessing.spawn` so each rank sees the reserved GPUs numbered from zero. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
+Pytest workers share GPUs by default. Use `device="cuda"` to follow the assigned GPU. For NCCL, peer memory or persistent kernels, request exclusive access with `dedicated=True`. Launch ranks with `torch.multiprocessing.spawn` so they see the reserved GPUs numbered from zero.
 
-The [Modal runner](modal_test.py) defaults to one shard. Each shard requests its own `LOOM_GPU` allocation and runs the forwarded pytest arguments. The example above can use eight GPUs. Shards take turns picking tests from the sorted collection. The runner checks that all shards collected the same list and reports the slowest pytest time. GPU CI uses two `H200:2` shards and two `B300:4` shards. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
+The [Modal runner](modal_test.py) distributes tests round-robin across hosts (`--shards`, default 1). Each host requests its own `LOOM_GPU` allocation and runs `-n` pytest workers. See the [GPU CI workflow](.github/workflows/gpu.yml) for current allocations and shard counts. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
 
 The runner shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Each shard publishes a separate TileLang snapshot. Triton tuning results can be reused across CPU feature sets.
 

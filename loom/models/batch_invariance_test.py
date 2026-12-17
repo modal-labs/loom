@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -20,29 +19,29 @@ from loom.kernels.attention.cp_layout import (
 
 from ._testing_batch_invariance import make_model
 
-type _Check = Callable[[str, Parallelism], None]
 
-
-def _worker(rank: int, url: str, layout: Parallelism, name: str, check: _Check) -> None:
+def _worker(rank: int, url: str, layout: Parallelism, name: str, prefix: bool) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl", rank=rank, world_size=layout.num_gpus, init_method=url
     )
     try:
-        check(name, layout)
+        _check_packing(name, layout, prefix=prefix)
     finally:
         dist.destroy_process_group()
 
 
-def _distributed(tmp_path: Path, layout: Parallelism, name: str, check: _Check) -> None:
+def _distributed(
+    tmp_path: Path, layout: Parallelism, name: str, *, prefix: bool = False
+) -> None:
     mp.spawn(
         _worker,
-        args=((tmp_path / "nccl").as_uri(), layout, name, check),
+        args=((tmp_path / "nccl").as_uri(), layout, name, prefix),
         nprocs=layout.num_gpus,
     )
 
 
-def _check_packing(name: str, layout: Parallelism) -> None:
+def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     source = dist.get_rank() // layout.cp if dist.is_initialized() else 0
     single = name == "gpt-oss-single"
@@ -99,6 +98,32 @@ def _check_packing(name: str, layout: Parallelism) -> None:
         last = scores((0, 75), b)[1] if source else scores(b, other)[0]
         torch.testing.assert_close((first, last), expected, rtol=0, atol=0)
 
+        if prefix:
+            _check_prefix(trainer, device)
+
+
+def _check_prefix(trainer: Trainer, device: torch.device) -> None:
+    rank = dist.get_rank()
+
+    def scores(n: int) -> Tensor:
+        ids = ((torch.arange(n, device=device) * 19 + 13) % 1024)[None]
+        batch = Microbatch(ids, adapter_slots=ids.new_tensor([1]))
+        output = trainer.forward(batch)
+        lengths = aligned_document_lengths((n,), 4)
+        spans = document_zigzag_spans(lengths, 2, rank)
+        owned = torch.cat([torch.arange(i, j, device=device) for i, j in spans])
+        full = output.new_zeros(sum(lengths))
+        full[owned] = output[0]
+        dist.all_reduce(full)
+        return full[: n - 1]
+
+    # Vary the cut inside a recurrent chunk, across an attention
+    # tile and past the sliding window. Compare real predictions.
+    expected = scores(1545)
+    assert expected.isfinite().all() and expected.count_nonzero()
+    for n in (65, 127, 129, 273, 513, 1031, 1438):
+        torch.testing.assert_close(scores(n), expected[: n - 1], atol=0, rtol=0)
+
 
 _CP2 = Parallelism(num_gpus=2, cp=2, fsdp=2)
 _EP2 = Parallelism(num_gpus=2, ep=2, fsdp=2)
@@ -107,16 +132,35 @@ _BLACKWELL = pytest.mark.gpu(sm=(100, 103))
 _SM100 = pytest.mark.gpu(sm_min=100)
 _FOUR = pytest.mark.gpu(count=4)
 
-# Each prefix model also runs the packing test with the same CP2 layout.
-_PREFIX = [
-    ("qwen3", _CP2),
-    ("qwen3-fp8", _CP2),
-    ("qwen3.5", _CP2),
-    ("qwen3.5-moe", _CP_EP),
-    ("gpt-oss", _CP_EP),
-    pytest.param("qwen4", _CP_EP, marks=_SM100),
-    pytest.param("inkling", Parallelism(num_gpus=2, cp=2, ep=2), marks=_SM100),
-]
+
+def _layout_id(arg: str | Parallelism) -> str:
+    return f"cp{arg.cp}-ep{arg.ep}" if isinstance(arg, Parallelism) else arg
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
+@pytest.mark.parametrize(
+    ("name", "layout"),
+    [
+        ("qwen3", _CP2),
+        ("qwen3-fp8", _CP2),
+        ("qwen3.5", _CP2),
+        ("qwen3.5-moe", _CP_EP),
+        ("gpt-oss", _CP_EP),
+        pytest.param("qwen4", _CP_EP, marks=_SM100),
+        pytest.param("inkling", Parallelism(num_gpus=2, cp=2, ep=2), marks=_SM100),
+    ],
+    ids=_layout_id,
+)
+def test_distributed_packing_and_prefix(
+    tmp_path: Path, name: str, layout: Parallelism
+) -> None:
+    # Blackwell can check causal prefixes on the same CP2 trainer and process group.
+    _distributed(
+        tmp_path,
+        layout,
+        name,
+        prefix=torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+    )
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -140,7 +184,6 @@ def test_packed_adapter_scores(name: str) -> None:
 @pytest.mark.parametrize(
     ("name", "layout"),
     [
-        *_PREFIX,
         pytest.param("qwen3.5", Parallelism(num_gpus=4, cp=4, fsdp=4), marks=_FOUR),
         pytest.param(
             "qwen3.5-moe",
@@ -158,44 +201,10 @@ def test_packed_adapter_scores(name: str) -> None:
             for model in ("kimi-k2", "kimi-k3", "glm-5.3", "glm-5.3-flash", "deepseek")
         ],
     ],
-    ids=lambda arg: f"cp{arg.cp}-ep{arg.ep}" if isinstance(arg, Parallelism) else arg,
+    ids=_layout_id,
 )
 def test_distributed_packing(tmp_path: Path, name: str, layout: Parallelism) -> None:
-    _distributed(tmp_path, layout, name, _check_packing)
-
-
-def _check_prefix(name: str, layout: Parallelism) -> None:
-    rank = dist.get_rank()
-    device = torch.device("cuda", rank)
-    config = TrainingConfig(
-        parallelism=layout, head_chunk_size=128, microbatch_tokens=2048
-    )
-    with Trainer(make_model(name, device), config) as trainer:
-
-        def scores(n: int) -> Tensor:
-            ids = ((torch.arange(n, device=device) * 19 + 13) % 1024)[None]
-            batch = Microbatch(ids, adapter_slots=ids.new_tensor([1]))
-            output = trainer.forward(batch)
-            lengths = aligned_document_lengths((n,), 4)
-            spans = document_zigzag_spans(lengths, 2, rank)
-            owned = torch.cat([torch.arange(i, j, device=device) for i, j in spans])
-            full = output.new_zeros(sum(lengths))
-            full[owned] = output[0]
-            dist.all_reduce(full)
-            return full[: n - 1]
-
-        # Vary the cut inside a recurrent chunk, across an attention
-        # tile and past the sliding window. Compare real predictions.
-        expected = scores(1545)
-        assert expected.isfinite().all() and expected.count_nonzero()
-        for n in (65, 127, 129, 273, 513, 1031, 1438):
-            torch.testing.assert_close(scores(n), expected[: n - 1], atol=0, rtol=0)
-
-
-@pytest.mark.gpu(sm=(100, 103), count=2, dedicated=True)
-@pytest.mark.parametrize(("name", "layout"), _PREFIX)
-def test_prefix_scores(tmp_path: Path, name: str, layout: Parallelism) -> None:
-    _distributed(tmp_path, layout, name, _check_prefix)
+    _distributed(tmp_path, layout, name)
 
 
 @pytest.mark.gpu(sm=(100, 103))
