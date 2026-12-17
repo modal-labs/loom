@@ -89,6 +89,17 @@ def _layer_config() -> DeepseekV41Config:
     )
 
 
+def test_custom_rotary_positions_keep_window_and_engram_document_local() -> None:
+    ids = torch.arange(8)[None]
+    c = DeepseekV41Config(sliding_window=4)
+    docs = PackedDocuments((4, 4), ids + 7)
+    packed = Sequence.prepare(ids, docs, None, c)
+    single = Sequence.prepare(ids, PackedDocuments((8,), ids + 7), None, c)
+    assert packed.window[4].tolist() == [-1, -1, -1, 4]
+    assert packed.positions.tolist() == [[0, 1, 2, 3, 0, 1, 2, 3]]
+    torch.testing.assert_close(packed.rotary, single.rotary)
+
+
 def test_cp_packed_image_and_head_only_adapter(tmp_path: Path) -> None:
     run_cpu_workers(_mixed_adapters, (tmp_path / "gloo").as_uri())
 

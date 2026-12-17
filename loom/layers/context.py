@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -18,6 +19,9 @@ from ..kernels.attention.cp_exchange import (
 from ..multimodal import ImageBatch
 from ..parallelism import ContextShard, ContiguousShard
 from .adapter_routing import AdapterRouting, current_adapter_routing
+
+if TYPE_CHECKING:
+    from ..engine import PackedDocuments
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,6 +71,26 @@ def _document_rows(
     shift = np.cumsum((0, *widths[:-1])) * (size - 1) + np.array(widths) * rank
     rows = np.arange(sum(widths)) + np.repeat(shift, widths)
     return torch.from_numpy(rows).to(device, non_blocking=True)
+
+
+def history_positions(
+    positions: Tensor, packed: PackedDocuments | None, cp: ContextShard | None
+) -> Tensor:
+    """Preserve clipped positions but never read before a physical document start."""
+    if cp is not None:
+        positions, packed = cp.position_ids, cp.packed
+    if packed is None:
+        return positions
+    if isinstance(cp, SegmentedShard):
+        rows = _document_rows(
+            cp.document_widths, cp.group.size(), cp.group.rank(), positions.device
+        )
+    else:
+        start = cp.start if cp is not None else 0
+        rows = torch.arange(start, start + positions.size(1), device=positions.device)
+    cu = packed.cu_seqlens
+    starts = cu.index_select(0, torch.bucketize(rows, cu[1:], right=True))
+    return torch.minimum(positions, rows - starts)
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +18,16 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard
 
     from .checkpoint import Inkling2Config
+
+
+@dataclass(frozen=True)
+class Sequence:
+    """Scale global queries by position, but bound every lookback by the document."""
+
+    positions: Tensor
+    history: Tensor
+    context_parallel: ContextShard | None = None
+    documents: tuple[int, ...] | None = None
 
 
 def _convolve(
@@ -187,10 +198,9 @@ class Attention(nn.Module):
         q_input: Tensor,
         k_input: Tensor,
         v_input: Tensor,
-        positions: Tensor,
-        context_parallel: ContextShard | None = None,
-        documents: tuple[int, ...] | None = None,
+        sequence: Sequence,
     ) -> Tensor:
+        positions, context_parallel = sequence.history, sequence.context_parallel
         key = self.wk_dv(k_input)
         value = self.wv_dv(v_input)
         if self.window is None:
@@ -207,7 +217,7 @@ class Attention(nn.Module):
             self.wr_du(q_input),
             self.q_l2_clip.scale,
             self.rel_l2_clip.scale,
-            positions if self.window is None else None,
+            sequence.positions if self.window is None else None,
             self.config,
         )
 
@@ -221,7 +231,7 @@ class Attention(nn.Module):
             window=self.window,
             context_parallel=context_parallel,
             max_local_tokens=self.max_local_tokens,
-            documents=documents,
+            documents=sequence.documents,
         )
         gated = gated_attention(
             output, lse, self.attn_sink_proj(q_input), self.gate_attn(q_input)

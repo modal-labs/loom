@@ -12,11 +12,12 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextRMSNorm,
 )
 
-from loom.layers.context import CausalHistory, contiguous_context
+from loom.layers.context import CausalHistory, contiguous_context, history_positions
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+    from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
 
 
@@ -96,6 +97,7 @@ class PLE(nn.Module):
         input_ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
+        packed: PackedDocuments | None = None,
     ) -> Tensor:
         # The n-gram hash and dilated filter both consume left halos.
         layout = contiguous_context(context_parallel)
@@ -105,7 +107,7 @@ class PLE(nn.Module):
         out = self._embed(
             hidden,
             input_ids,
-            cp.position_ids if cp is not None else positions,
+            history_positions(positions, packed, cp),
             cp,
         )
         return layout.restore(out)

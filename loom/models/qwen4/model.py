@@ -45,7 +45,9 @@ class Layer(nn.Module):
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
         cp = inputs.layout.shard
         if self.ple is not None:
-            hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
+            hidden = hidden + self.ple(
+                hidden, inputs.ids, inputs.positions, cp, inputs.packed
+            )
         x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)

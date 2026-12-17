@@ -35,7 +35,7 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
         model = Inkling2(config)
         # Both images and convolution histories cross rank boundaries.
         ids = torch.arange(20)[None]
-        packed = PackedDocuments.from_lengths((4, 16), "cpu")
+        packed = PackedDocuments((4, 16), ids + 7)
         image = ImageFeatures(
             torch.randn(3, 32), torch.tensor([5, 7, 13]), torch.arange(16).expand(3, -1)
         )
@@ -45,6 +45,11 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
         projection = model.decoder_layers()[0].attn.wq_du.weight.requires_grad_()
         with patch.object(MoE, "forward", lambda self, x, **kw: x):
             expected = model.forward_hidden(ids, packed=packed, images=batch._images)
+            # Offset positions cannot grant access to the preceding document.
+            changed = ids.clone()
+            changed[:, :4] += 1
+            other = model.forward_hidden(changed, packed=packed, images=batch._images)
+            torch.testing.assert_close(expected[:, 4:], other[:, 4:], atol=0, rtol=0)
             actual = model.forward_hidden(
                 local["input_ids"],
                 context_parallel=local["context_parallel"],

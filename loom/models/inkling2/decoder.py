@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -11,13 +10,14 @@ from torch import Tensor, nn
 
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
 from loom.layers.adapter_routing import use_adapter_routing
-from loom.layers.context import contiguous_context
+from loom.layers.context import contiguous_context, history_positions
 
 from ..base import run_layer
-from .attention import Attention, ShortConv
+from .attention import Attention, Sequence, ShortConv
 from .moe import MoE
 
 if TYPE_CHECKING:
+    from loom.engine import PackedDocuments
     from loom.layers.linear import LoRALinear
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
@@ -132,13 +132,6 @@ class _Controller(nn.Module):
         return controller(x, message, *weights, self.eps)
 
 
-@dataclass(frozen=True)
-class _Sequence:
-    positions: Tensor
-    context_parallel: ContextShard | None
-    documents: tuple[int, ...] | None
-
-
 class _Layer(nn.Module):
     # Completed blocks pass through unchanged. The newly written residual is last.
     residual_output_index = -1
@@ -177,13 +170,13 @@ class _Layer(nn.Module):
         self,
         partial: Tensor,
         completed: tuple[Tensor, ...],
-        sequence: _Sequence,
+        sequence: Sequence,
         attn_query: Tensor | None,
         mlp_query: Tensor,
         previous: tuple[Tensor, ...],
         message_queries: Tensor | None,
     ) -> tuple[Tensor, ...]:
-        positions, context_parallel = sequence.positions, sequence.context_parallel
+        positions, context_parallel = sequence.history, sequence.context_parallel
         inputs = (
             (partial,)
             if attn_query is None
@@ -208,7 +201,7 @@ class _Layer(nn.Module):
             k = self.k_input_norm(k)
             v = self.v_input_norm(v)
         attention = self.attn_sconv(
-            self.attn(q, k, v, positions, context_parallel, sequence.documents),
+            self.attn(q, k, v, sequence),
             positions,
             context_parallel,
         )
@@ -263,7 +256,7 @@ class Decoder(nn.Module):
         self,
         indices: range,
         blocks: tuple[Tensor, ...],
-        sequence: _Sequence,
+        sequence: Sequence,
         previous: tuple[Tensor, ...] = (),
     ) -> tuple[Tensor, ...]:
         for offset, i in enumerate(indices):
@@ -294,7 +287,7 @@ class Decoder(nn.Module):
         ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
-        documents: tuple[int, ...] | None = None,
+        packed: PackedDocuments | None = None,
         *,
         images: ImageBatch | None = None,
     ) -> Tensor:
@@ -303,12 +296,17 @@ class Decoder(nn.Module):
         cp = layout.shard
         hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
         hidden = layout.inject(hidden, images)
-        sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
+        if cp is not None:
+            positions, packed = cp.position_ids, cp.packed
+        documents = packed.physical_lengths if packed else (ids.size(1),)
+        sequence = Sequence(
+            positions, history_positions(positions, packed, cp), cp, documents
+        )
         with use_adapter_routing(layout.adapter_routing()):
             hidden = self._decode(hidden, sequence)
         return layout.restore(hidden)
 
-    def _decode(self, hidden: Tensor, sequence: _Sequence) -> Tensor:
+    def _decode(self, hidden: Tensor, sequence: Sequence) -> Tensor:
         blocks = (hidden,)
         start = 0
         if (loop := self.config.loop_config) is not None:

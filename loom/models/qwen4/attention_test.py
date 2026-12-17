@@ -219,9 +219,11 @@ def _packed(rank: int, init: str) -> None:
             (torch.zeros_like(grid), grid // 6, grid % 6)
         )
         coords[:, 0, start + 24 : start + 30] -= 18
+        # The PLE history must use physical starts even when positions are offset.
+        packed = PackedDocuments(docs, packed.position_ids + 7)
         cp = ContextShard(
             group,
-            pos,
+            pos + 7,
             packed,
             spans[0][0],
             sum(docs),
@@ -254,7 +256,7 @@ def _packed(rank: int, init: str) -> None:
         expected_grad = torch.autograd.grad(expected, x, dy)[0]
 
         local = x[:, cols].detach().requires_grad_()
-        h = local + ple(local, ids[:, cols], pos, cp)
+        h = local + ple(local, ids[:, cols], pos + 7, cp)
         q, h, gates = hc(h)
         with (
             patch.object(RMSNorm, "forward", _norm),

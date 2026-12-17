@@ -173,23 +173,15 @@ class Inkling2(Model):
         if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         if context_parallel is not None:
-            return self.backbone(
-                input_ids,
-                context_parallel.position_ids,
-                context_parallel,
-                images=images,
-            )
-        if packed is not None:
+            positions = context_parallel.position_ids
+        elif packed is not None:
             positions = packed.position_ids
         else:
             positions = torch.arange(
                 input_ids.size(1), device=input_ids.device
             ).expand_as(input_ids)
-        documents = (
-            packed.physical_lengths if packed is not None else (input_ids.size(1),)
-        )
         return self.backbone(
-            input_ids, positions, context_parallel, documents, images=images
+            input_ids, positions, context_parallel, packed, images=images
         )
 
     def expert_row_counts(

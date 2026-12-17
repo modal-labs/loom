@@ -17,7 +17,7 @@ from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
 from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
 from loom.kernels.attention.sparse_mla.sparse_mla import sparse_mla
 from loom.kernels.moe.router import router_projection
-from loom.layers.context import SegmentedShard
+from loom.layers.context import SegmentedShard, history_positions
 from loom.numerics import DType
 
 from .checkpoint import DeepseekV41Config
@@ -104,6 +104,7 @@ class Sequence:
             documents = (full,) * batch
             query_ranges = ((start, start + length),) * batch
         local = pos if cp is None else cp.position_ids
+        history_pos = history_positions(local, packed, cp)
         halo = c.sliding_window - 1 if cp is not None else 0
         history = HaloExchange(cp, halo)
         indices = history.indices(ids.device)
@@ -117,11 +118,11 @@ class Sequence:
             1 - c.sliding_window, 1, device=ids.device, dtype=torch.int32
         )
         window = torch.where(
-            local[..., None] + offset >= 0, last[..., None] + offset, -1
+            history_pos[..., None] + offset >= 0, last[..., None] + offset, -1
         ).flatten(0, 1)
         return cls(
             ids,
-            local,
+            history_pos,
             cp,
             documents,
             query_ranges,
