@@ -31,7 +31,7 @@ def _scalar_mask(
     flags = aux_tensors[0]
     row = min(seqlen_info.offset_q + q_idx[0], flags.shape[0] - 1)
     group = kv_idx[0] >> 2
-    word = flags[row, min(group >> 5, flags.shape[1] - 1)]
+    word = flags[cutlass.Int64(row), min(group >> 5, flags.shape[1] - 1)]
     keep = (word >> (group & 31)) & 1
     bias = -cutlass.Float32.inf if keep == 0 else cutlass.Float32(0.0)
     return scores + bias
@@ -56,9 +56,9 @@ def _group_mask(
     group = kv_idx[0] >> 2
     width = cutlass.const_expr(cute.size(scores.shape))
     if cutlass.const_expr(width == 1 and len(aux_tensors) > 1):
-        word = aux_tensors[1][group >> 5, row]
+        word = aux_tensors[1][cutlass.Int64(group >> 5), row]
     else:
-        word = aux_tensors[0][row, group >> 5]
+        word = aux_tensors[0][cutlass.Int64(row), group >> 5]
     word >>= group & 31
     bias = cute.make_rmem_tensor((width,), cutlass.Float32)
     for i in cutlass.range_constexpr(width):

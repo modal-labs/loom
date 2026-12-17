@@ -183,7 +183,8 @@ def _qsa_topk(
     bits = (keep | (group == complete)).to(tl.int32) << (group & 31)
     packed = tl.sum(tl.reshape(bits, (BLOCK // 32, 32)), 1)
     word = tl.arange(0, BLOCK // 32)
-    dest = tl.load(tile) + row % 32
+    # A 1M context at CP2 has 524,288 query rows × 8,192 mask words.
+    dest = tl.load(tile).to(tl.int64) + row % 32
     tl.store(flags + dest * words + word, packed, word < words)
 
 
