@@ -14,6 +14,7 @@ from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
 from ..moe import ExpertBank
+from ..snapshot import prepare_snapshot
 from .checkpoint import Glm5Preset
 
 if TYPE_CHECKING:
@@ -100,22 +101,6 @@ def build_glm5(
             model = Glm5(c, owned_expert_range(c.n_routed_experts, parallelism))
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = str(directory) if directory else preset.checkpoint
-    if directory is None:
-        model.base_model_revision = preset.revision
-    if device.type != "meta":
-        if directory is None:
-            from huggingface_hub import snapshot_download
-
-            directory = Path(
-                snapshot_download(
-                    preset.checkpoint,
-                    revision=preset.revision,
-                    allow_patterns=[
-                        "model*.safetensors",
-                        "model.safetensors.index.json",
-                    ],
-                )
-            )
-        load_weights(model, directory, device)
+    if snapshot := prepare_snapshot(model, preset, device, directory):
+        load_weights(model, snapshot, device)
     return model.requires_grad_(False)

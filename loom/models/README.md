@@ -5,6 +5,11 @@ defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, the MLP and the output head by default.
 
+To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
+Supply the files for the matching preset. Loom reads them locally and records
+the directory as the adapter's base model. Omit `directory` to use the pinned
+Hugging Face revision.
+
 | Architecture | Presets | Context | Multimodal | Full fine-tuning |
 | --- | --- | ---: | --- | :--- |
 | [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | ✔️ |
