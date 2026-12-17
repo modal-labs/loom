@@ -106,14 +106,16 @@ def test_index_preparation() -> None:
 
 
 @pytest.mark.gpu(sm_min=90)
-@pytest.mark.parametrize("trainable", [False, True])
-def test_hyper_connection_replay(trainable: bool) -> None:
+@pytest.mark.parametrize(
+    ("trainable", "combine"), [(False, True), (True, True), (True, False)]
+)
+def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
-    layer = HyperConnection(config).cuda().bfloat16().requires_grad_(False)
+    layer = HyperConnection(config, combine).cuda().bfloat16().requires_grad_(False)
     layer.recompute_read = True
     layer.hc_norm.weight.normal_(std=0.3)
-    ref = Qwen4ExpTextGatedResidual(config).cuda().bfloat16().requires_grad_(False)
+    ref = Qwen4ExpTextGatedResidual(config, combine).cuda().bfloat16()
     ref.load_state_dict(layer.state_dict())
     layer.requires_grad_(trainable)
     ref.requires_grad_(trainable)
@@ -130,20 +132,28 @@ def test_hyper_connection_replay(trainable: bool) -> None:
 
     def run(fast: bool) -> tuple[Tensor, ...]:
         if fast:
-            mixed, residual, gates = layer(hidden)
-            out = inject(residual, update, gates)
+            mixed, out, gates = layer(hidden)
+        elif combine:
+            mixed, out, gates = ref(hidden)
         else:
-            mixed, residual, gates = ref(hidden)
-            out = residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
+            mixed, out, gates = ref(hidden), hidden, None
+        inputs = [hidden]
+        if gates is not None and fast:
+            out = inject(out, update, gates)
+        elif gates is not None:
+            out = out + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
+        if gates is not None:
+            inputs.append(update)
         weights = (layer if fast else ref).parameters() if trainable else ()
-        grads = torch.autograd.grad((mixed, out), (hidden, update, *weights), (dm, dy))
+        grads = torch.autograd.grad((mixed, out), (*inputs, *weights), (dm, dy))
         return mixed, out, *grads
 
     actual = run(True)
     torch.testing.assert_close(actual, run(True), rtol=0, atol=0)
+    exact = 3 + combine
     for i, (value, expected) in enumerate(zip(actual, run(False), strict=True)):
-        # Compiled weight gradients round BF16 intermediates differently.
-        tolerance = 0.003 if i < 4 else 0.006
+        # Weight gradients round BF16 intermediates differently.
+        tolerance = 0.003 if i < exact else 0.006
         assert (
             value.float() - expected.float()
         ).norm() < tolerance * expected.float().norm()

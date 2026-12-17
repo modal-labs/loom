@@ -162,3 +162,131 @@ def stream_grad(
         enable_fp_fusion=False,
     )
     return out
+
+
+@triton.jit
+def _normalize(
+    hidden: tl.tensor,
+    gain: tl.tensor,
+    inv: tl.tensor,
+    out: tl.tensor,
+    EPS: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, D)
+    idx = row * D + col
+    x = tl.load(hidden + idx).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
+    w = tl.load(gain + (row % S) * D + col).to(tl.float32) + 1.0
+    tl.store(inv + row, r)
+    tl.store(out + idx, (x * r * w).to(tl.bfloat16))
+
+
+def normalize(
+    hidden: Tensor, gain: Tensor, streams: int, eps: float
+) -> tuple[Tensor, Tensor]:
+    """RMS-normalize each stream and scale it by one plus its gain."""
+    d = hidden.size(-1) // streams
+    out = torch.empty_like(hidden)
+    inv = hidden.new_empty((*hidden.shape[:-1], streams, 1), dtype=torch.float32)
+    _normalize[(inv.numel(),)](
+        hidden, gain.contiguous(), inv, out, eps, streams, d, enable_fp_fusion=False
+    )
+    return out, inv
+
+
+@triton.jit
+def _mix(
+    x: tl.tensor,
+    logits: tl.tensor,
+    mixed: tl.tensor,
+    out: tl.tensor,
+    S: tl.constexpr,
+    D: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, D)
+    idx = (token * S + tl.arange(0, S))[:, None] * D + col[None, :]
+    values = tl.load(x + idx).to(tl.float32)
+    gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
+    gate = gate.to(tl.float32)
+    if mixed is None:
+        # Round each gated stream to BF16 before averaging.
+        y = tl.sum((values * gate).to(tl.bfloat16).to(tl.float32), 0) / S
+        tl.store(out + token * D + col, y.to(tl.bfloat16))
+    else:
+        dy = (tl.load(mixed + token * D + col).to(tl.float32) / S).to(tl.bfloat16)
+        dg = (dy.to(tl.float32)[None, :] * values).to(tl.bfloat16).to(tl.float32)
+        slope = ((1.0 - gate).to(tl.bfloat16).to(tl.float32) * gate).to(tl.bfloat16)
+        tl.store(out + idx, (dg * slope.to(tl.float32)).to(tl.bfloat16))
+
+
+def mix(x: Tensor, logits: Tensor, streams: int, grad: Tensor | None = None) -> Tensor:
+    """Average sigmoid-gated streams, or return the logit gradient of that mean."""
+    d = x.size(-1) // streams
+    if grad is None:
+        out = x.new_empty((*x.shape[:-1], d))
+    else:
+        grad, out = grad.contiguous(), torch.empty_like(x)
+    _mix[(x.numel() // x.size(-1),)](
+        x, logits, grad, out, streams, d, enable_fp_fusion=False
+    )
+    return out
+
+
+@triton.jit
+def _gain_grad(
+    hidden: tl.tensor,
+    inv: tl.tensor,
+    logits: tl.tensor,
+    projected: tl.tensor,
+    mixed: tl.tensor,
+    out: tl.tensor,
+    tokens: int,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    T: tl.constexpr,
+) -> None:
+    # A fixed block of tokens for one stream keeps the sum order deterministic.
+    block = tl.program_id(0).to(tl.int64) // S
+    stream = tl.program_id(0) % S
+    col = tl.arange(0, D)
+    acc = tl.zeros([D], tl.float32)
+    for i in range(T):
+        token = block * T + i
+        if token < tokens:
+            row = token * S + stream
+            idx = row * D + col
+            x = tl.load(hidden + idx).to(tl.float32) * tl.load(inv + row)
+            gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
+            dy = tl.load(mixed + token * D + col).to(tl.float32) / S
+            dx = tl.load(projected + idx) + dy.to(tl.bfloat16) * gate
+            acc += dx.to(tl.float32) * x
+    tl.store(out + (block * S + stream) * D + col, acc)
+
+
+def gain_grad(
+    hidden: Tensor, inv: Tensor, logits: Tensor, projected: Tensor, mixed: Tensor
+) -> Tensor:
+    """Sum the normalized streams against the gradient that stream_grad scales."""
+    d, block = mixed.size(-1), 32
+    streams = hidden.size(-1) // d
+    tokens = mixed.numel() // d
+    blocks = -(-tokens // block)
+    out = hidden.new_empty((blocks, hidden.size(-1)), dtype=torch.float32)
+    _gain_grad[(blocks * streams,)](
+        hidden,
+        inv,
+        logits,
+        projected,
+        mixed.contiguous(),
+        out,
+        tokens,
+        streams,
+        d,
+        block,
+        enable_fp_fusion=False,
+    )
+    return out.sum(0)
