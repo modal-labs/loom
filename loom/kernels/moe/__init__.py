@@ -1,1 +1,1 @@
-"""Routed expert kernels for local, all-to-all and direct peer execution."""
+"""Routed expert kernels for local and direct peer execution."""

@@ -22,12 +22,10 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
         "--cp", type=int, default=1, help="ranks splitting each logical microbatch"
     )
     parser.add_argument(
-        "--ep", type=int, default=1, help="ranks distributing the model's experts"
-    )
-    parser.add_argument(
-        "--ep-backend",
-        choices=("torch", "peer"),
-        help="defaults to peer on Hopper or Blackwell GPUs sharing an NVLink fabric",
+        "--ep",
+        type=int,
+        default=1,
+        help="expert ranks with mutual GPU peer access on one host or NVLink fabric",
     )
     parser.add_argument(
         "--fsdp",
@@ -49,7 +47,10 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallelism:
+    from .hardware import require_peer_access
+
     layout = Parallelism(num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp)
+    require_peer_access(layout.ep)
     if layout.fsdp > 1:
         args.fsdp_reduce_scatter = args.fsdp_reduce_scatter or "fp32"
     elif args.fsdp_all_gather != "native" or args.fsdp_reduce_scatter is not None:

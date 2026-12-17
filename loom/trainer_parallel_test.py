@@ -26,7 +26,7 @@ from torch.nn.parallel import DistributedDataParallel
 import loom.engine
 import loom.train
 from loom import LoRAConfig, Parallelism
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
@@ -51,7 +51,7 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             for p in model.parameters():
                 p.add_(1)
     adam = torch.optim.AdamW(serial.parameters())
-    config = TrainingConfig(parallelism=mesh, ep_backend="torch", head_chunk_size=3)
+    config = TrainingConfig(parallelism=mesh, head_chunk_size=3)
     replica = rank // mesh.cp
     a = [torch.arange(5 + i)[None] + 30 * i for i in range(mesh.dp)]
     b = torch.arange(7)[None] + 80
@@ -176,6 +176,7 @@ def _compare(rank: int, mesh: Parallelism) -> None:
                 torch.testing.assert_close(scores[:, start : start + n - 1], expected)
 
 
+@reference_ep()
 def _interleaved(rank: int) -> None:
     _compare(rank, Parallelism(num_gpus=2))
     _compare(rank, Parallelism(num_gpus=2, ep=2))
@@ -198,7 +199,7 @@ def _compare_single(rank: int, mesh: Parallelism, custom: bool) -> None:
         return total * 2 / targets
 
     forward = nn.Module.__call__ if custom else None
-    config = TrainingConfig(parallelism=mesh, ep_backend="torch")
+    config = TrainingConfig(parallelism=mesh)
     with Trainer[Tensor](model, config, lr=2e-3, forward_fn=forward) as trainer:
         for group in trainer.optimizer.param_groups:
             group["eps"] = 1e-4
@@ -241,9 +242,7 @@ def _replicas(rank: int) -> None:
 def _rejections(rank: int) -> None:
     """A request that is bad on one replica is refused on both."""
     row = torch.arange(9)[None] + 40
-    config = TrainingConfig(
-        parallelism=Parallelism(num_gpus=2), ep_backend="torch", microbatch_tokens=12
-    )
+    config = TrainingConfig(parallelism=Parallelism(num_gpus=2), microbatch_tokens=12)
 
     def refuse(trainer: Trainer, bad: dict[str, Microbatch]) -> None:
         for message, microbatch in bad.items():

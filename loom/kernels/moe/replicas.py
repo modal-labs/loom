@@ -151,9 +151,23 @@ class ExpertReload:
     gate_up: Tensor
     down: Tensor
 
+    @classmethod
+    def for_trainable(
+        cls, pool: ReplicaPool, ids: Tensor, gate_up: ExpertBank, down: ExpertBank
+    ) -> ExpertReload | None:
+        # Frozen and packed banks already own their backward loaders.
+        if (
+            isinstance(gate_up, Tensor)
+            and isinstance(down, Tensor)
+            and gate_up.requires_grad
+            and down.requires_grad
+        ):
+            return cls(pool, ids, gate_up, down)
+        return None
+
     def load(self, home: Tensor) -> Tensor:
         # This projection consumes the scratch before the next pool operation.
-        replicas = _Replicas(self.ids, self.pool.group, self.pool)
+        replicas = _Replicas(self.ids, self.pool)
         return replicas.stage("parameters", [home])[0]
 
 
@@ -195,8 +209,7 @@ class _Replica(Function):
 @dataclass(slots=True)
 class _Replicas:
     ids: Tensor
-    group: dist.ProcessGroup
-    pool: ReplicaPool | None
+    pool: ReplicaPool
     pending: _SymmetricMemory | None = None
 
     def finish(self) -> None:
@@ -207,11 +220,6 @@ class _Replicas:
     def stage(
         self, key: str, parts: list[Tensor], *, defer: bool = False
     ) -> list[Tensor]:
-        if self.pool is None:
-            from .exchange import replicas
-
-            return [replicas(x, self.ids, self.group) for x in parts]
-
         ids = self.ids
         # Share fences across codes and scale grids. Copy bytes, including
         # FP4 pairs and E8M0 scales, without any floating point conversion.
@@ -251,7 +259,7 @@ class _Replicas:
                 out.view(dtype),
                 ids,
                 buf.pointers,
-                self.group.rank(),
+                self.pool.group.rank(),
                 (start + x.nbytes) // dtype.itemsize,
                 world,
                 experts,
@@ -268,8 +276,6 @@ class _Replicas:
         # Complete all their peer writes before cloning even the first bias.
         staged = self.stage("parameters", parts, defer=True) if parts else []
         self.finish()
-        if self.pool is None:
-            return staged
         return [
             _Replica.apply(x, y, self.ids, self.pool)
             for x, y in zip(parts, staged, strict=True)
@@ -290,13 +296,12 @@ class _Replicas:
         ):
             # Only the home rank advances the weight RNG. All replicas
             # consume the same rounded transpose, even across FSDP reloads.
-            rng = self.pool.rounding_rng if self.pool is not None else None
-            adjoint = bank.materialize_adjoint(rounding_rng=rng)
+            adjoint = bank.materialize_adjoint(rounding_rng=self.pool.rounding_rng)
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM
             # to recover router gradients. For dX alone, transfer just the
             # MXFP8 transpose and use its zero-copy view for shape metadata.
-            if key == "gate" or self.pool is None:
+            if key == "gate":
                 q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
                 adjoint = replace(adjoint, qdata=q.mT, scale=scales)
                 return NativeMXFP8Weight(adjoint.mT, adjoint, grad_rng=bank.grad_rng)
@@ -342,16 +347,14 @@ class _Replicas:
         x = bank if isinstance(bank, Tensor) else bank.dequantize()
         return self.stage(key, [x])[0]
 
-    def weight(self, key: str, bank: ExpertBank, reload_frozen: bool) -> ExpertBank:
+    def weight(self, key: str, bank: ExpertBank) -> ExpertBank:
         if isinstance(bank, _NativeWeight):
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
             return MXFP8TrainingWeight(
                 self.parameters([bank.master])[0], grad_rng=bank.grad_rng
             )
-        if isinstance(bank, Tensor) and (
-            bank.requires_grad or not bank.is_cuda or not reload_frozen
-        ):
+        if isinstance(bank, Tensor) and bank.requires_grad:
             return self.parameters([bank])[0]
         e, n, k = bank.shape
         return ReloadableWeight(
@@ -382,27 +385,24 @@ def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, 
 
 def replicate_experts(
     replica_ids: Tensor,
-    group: dist.ProcessGroup,
+    pool: ReplicaPool,
     gate_up: ExpertBank,
     down: ExpertBank,
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
-    *,
-    pool: ReplicaPool | None = None,
-    reload_frozen: bool = True,
 ) -> tuple[
     ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
 ]:
     """Add a temporary guest bank according to the same placement on every rank."""
     if replica_ids.dtype != torch.int64 or replica_ids.shape != (
-        group.size(),
+        pool.group.size(),
         gate_up.shape[0],
     ):
         raise ValueError("expected a placement per local expert and EP rank")
-    replicas = _Replicas(replica_ids.contiguous(), group, pool)
-    gate_up = replicas.weight("gate", gate_up, reload_frozen)
-    down = replicas.weight("down", down, reload_frozen)
+    replicas = _Replicas(replica_ids.contiguous(), pool)
+    gate_up = replicas.weight("gate", gate_up)
+    down = replicas.weight("down", down)
     parts = [x for x in (gate_up_bias, down_bias) if x is not None]
     if lora is not None:
         parts.append(_pack_lora(lora))

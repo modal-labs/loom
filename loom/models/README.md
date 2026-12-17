@@ -31,10 +31,9 @@ On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic roun
 pads to a multiple of twice the CP degree and gives each rank an early and a
 late chunk (zigzag).
 
-**Expert parallelism (EP)** shards routed experts. Loom defaults to `peer`
-over NVLink and falls back to `torch` for all-to-all. Both use a
-[MoonEP-style planner](../kernels/moe/placement.py) to balance expert
-assignments so routing skew doesn't increase saved preactivation memory.
+**Expert parallelism (EP)** shards routed experts across GPUs with mutual
+peer access. The [MoonEP-style planner](../kernels/moe/placement.py) balances
+expert assignments so routing skew doesn't increase saved preactivation memory.
 
 ## LoRA performance
 

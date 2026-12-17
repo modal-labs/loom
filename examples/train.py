@@ -31,7 +31,6 @@ from loom.engine import Microbatch
 from loom.hardware import resolve_peak
 from loom.layers.lora_config import LoRAConfig
 from loom.models import MODEL_NAMES, PRESETS, Model, build_model
-from loom.parallelism import default_ep_backend
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
 from loom.train import (
     Trainer,
@@ -78,7 +77,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
-        ep_backend=args.ep_backend,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -99,7 +97,7 @@ def _run_steps(
     layout = config.parallelism
     precision_metrics = model.precision_metrics(config, pretrained=True)
     if precision_metrics.pop("expert_precision", None) is not None:
-        precision_metrics["ep_backend"] = trainer.ep_backend
+        precision_metrics["ep_backend"] = "peer" if layout.ep > 1 else None
     if args.lora_rank and PRESETS[args.model].lora_expert_weights is not None:
         precision_metrics["requested_expert_compute"] = config.expert_compute
     adapter = model.lora_adapters[0] if model.lora_adapters else None
@@ -330,20 +328,13 @@ def main() -> None:
                 "Use --training-precision for full fine-tuning instead of LoRA expert options"
             )
     if not preset.has_experts and (
-        args.ep > 1
-        or args.ep_backend
-        or args.expert_compute
-        or args.expert_grad_rounding
+        args.ep > 1 or args.expert_compute or args.expert_grad_rounding
     ):
         parser.error(f"{args.model} has no experts")
     if args.lora_rank and args.expert_compute and preset.lora_expert_weights is None:
         parser.error(f"{args.model} uses the expert formats in the checkpoint")
     args.expert_compute = args.expert_compute or "bf16"
     args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
-    if args.ep_backend is None:
-        args.ep_backend = default_ep_backend(args.ep)
-    if args.ep_backend == "peer" and args.ep == 1:
-        parser.error("--ep-backend peer requires EP > 1")
     if args.num_gpus and args.num_gpus > torch.cuda.device_count():
         parser.error(
             f"requested {args.num_gpus} GPUs but only {torch.cuda.device_count()} visible"

@@ -156,22 +156,29 @@ def test_gpt_oss_model_forward_backward() -> None:
             assert diff["relative_l2"] < 0.06, (name, diff)
 
 
-def test_growing_peer_workspace_preserves_activation_replay() -> None:
+def test_lazy_peer_workspace_preserves_activation_replay_on_growth() -> None:
     model = build_test_gpt_oss(lora_rank=5)
     bank = model.backbone.layers[0].mlp.experts
-    model.expert_parallel = ExpertParallel(Mock(), None)
-    model.ep_backend = "peer"
     bank.save_preactivation = DType.MXFP8
+    group = Mock()
+    group.size.return_value = 2
+    group.rank.return_value = 0
     first, second = Mock(), Mock()
     with patch(
         "loom.models.gpt_oss.experts.build_moe_plan", side_effect=[first, second]
     ) as build_plan:
+        model.configure_expert_parallel(ExpertParallel(group, None))
+        build_plan.assert_not_called()
+        assert bank.moe_plan is None
+        with pytest.raises(RuntimeError, match="reserve the peer workspace"):
+            model.forward_hidden(torch.zeros((1, 4), dtype=torch.long))
         model.reserve_peer_workspace(128)
         model.reserve_peer_workspace(256)
     assert [
         call.kwargs["save_preactivation"] for call in build_plan.call_args_list
     ] == [DType.MXFP8] * 2
     for call in build_plan.call_args_list:
+        assert call.kwargs["group"] is group
         assert call.kwargs["backend"] == "auto"
         assert call.kwargs["peer"].compute == DType.BF16
     first.close.assert_called_once()

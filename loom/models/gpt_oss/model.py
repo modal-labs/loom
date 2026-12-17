@@ -63,8 +63,6 @@ def gpt_oss_config(name: str) -> GptOssConfig:
 
 
 class GptOss(Decoder[GptOssConfig, MLP]):
-    expert_parallel: ExpertParallel | None = None
-    ep_backend: str | None = None
     peer_tokens_per_rank = 0
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
@@ -134,36 +132,25 @@ class GptOss(Decoder[GptOssConfig, MLP]):
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse)
         if self.rounding_rng is not None:
-            # All layers and TrainingState share this cursor, even across backend switches.
+            # All layers and TrainingState share this cursor.
             device = self.backbone.embed_tokens.weight.device
             if device.type != "meta":
                 self.rounding_rng.to(device)
         return self
 
     def configure_expert_parallel(
-        self,
-        ep: ExpertParallel,
-        *,
-        backend: str,
-        tokens_per_rank: int | None = None,
+        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
     ) -> None:
         """Give each owner a contiguous interval of checkpoint experts."""
         from .experts import shard_experts
 
         if self.expert_parallel is not None:
             raise ValueError("GPT-OSS expert parallelism is already configured")
-        if backend not in {"torch", "peer"}:
-            raise ValueError("GPT-OSS expert parallelism requires torch or peer")
-        if backend != "torch":
-            bank = self.backbone.layers[0].mlp.experts
-            if bank.moe_plan is None:
-                raise ValueError("peer EP requires routed BF16 or block-scaled experts")
-            if tokens_per_rank is not None and tokens_per_rank < 1:
-                raise ValueError("peer EP needs a positive token capacity per rank")
+        if tokens_per_rank is not None and tokens_per_rank < 1:
+            raise ValueError("peer EP needs a positive token capacity per rank")
         shard_experts(self.backbone, ep.group)
         self.expert_parallel = ep
-        self.ep_backend = backend
-        if backend != "torch" and tokens_per_rank is not None:
+        if tokens_per_rank is not None:
             self.reserve_peer_workspace(tokens_per_rank)
 
     def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
@@ -172,8 +159,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
 
         from .experts import prepare_expert_plan
 
-        ep = self.expert_parallel
-        if ep is None or self.ep_backend == "torch" or tokens_per_rank < 1:
+        if self.expert_parallel is None or tokens_per_rank < 1:
             raise ValueError("a positive capacity and peer EP are required")
         if tokens_per_rank <= self.peer_tokens_per_rank:
             return
@@ -182,7 +168,6 @@ class GptOss(Decoder[GptOssConfig, MLP]):
         training_rng = getattr(bank, "training_grad_rng", None)
         prepare_expert_plan(
             self.backbone,
-            ep.group,
             peer=MoEWorkspace(
                 tokens_per_rank=tokens_per_rank,
                 topk=self.backbone.config.num_experts_per_tok,
@@ -230,7 +215,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             raise ValueError(
                 "configure the expert mesh before forwarding a sharded GPT-OSS checkpoint"
             )
-        if self.ep_backend == "peer" and not self.peer_tokens_per_rank:
+        if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
             self.backbone.layers[0].mlp.experts.save_preactivation is not None

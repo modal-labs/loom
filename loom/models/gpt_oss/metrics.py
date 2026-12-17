@@ -55,7 +55,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             )
     ep = model.expert_parallel
     if (
-        model.ep_backend == "peer"
+        ep is not None
         and training_gpu_family(banks[0].down_proj_bias.device) == "hopper"
     ):
         metadata["projection_backend"] = (

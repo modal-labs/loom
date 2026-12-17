@@ -141,7 +141,7 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
 
 @torch.no_grad()
 def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
-    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    world, rank = group.size(), group.rank()
     total = backbone.config.num_local_experts
     if total % world:
         raise ValueError(
@@ -169,12 +169,11 @@ def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
         if isinstance(bank, PackedExperts):
             bank.clear_native_operands()
         bank.expert_group = group
-    prepare_expert_plan(backbone, group)
+        bank.moe_plan = None
 
 
 def _expert_plan(
     bank: DenseExperts | PackedExperts,
-    group: dist.ProcessGroup | None = None,
     peer: MoEWorkspace | None = None,
 ) -> MoEPlan:
     if (bank.alpha, bank.limit) != (1.702, 7):
@@ -182,7 +181,7 @@ def _expert_plan(
     bf16 = bank.down_proj_bias.dtype == torch.bfloat16
     return build_moe_plan(
         bank.down_proj_bias.device,
-        group=group,
+        group=bank.expert_group if peer is not None else None,
         backend="auto" if peer or bf16 else "torch",
         activation="clipped_swiglu",
         ordered_bf16_sum=bf16,
@@ -193,12 +192,11 @@ def _expert_plan(
 
 def prepare_expert_plan(
     backbone: Backbone,
-    group: dist.ProcessGroup | None,
     *,
     peer: MoEWorkspace | None = None,
 ) -> MoEPlan:
     """All decoder layers share one workspace and the checkpoint's gating rules."""
-    plan = _expert_plan(backbone.layers[0].mlp.experts, group, peer)
+    plan = _expert_plan(backbone.layers[0].mlp.experts, peer)
     for layer in backbone.layers:
         layer.mlp.experts.moe_plan = plan
     return plan
@@ -210,7 +208,13 @@ def routed_forward(
     router_indices: Tensor,
     routing_weights: Tensor,
 ) -> Tensor:
-    plan = self.moe_plan or _expert_plan(self)
+    plan = self.moe_plan
+    if plan is None:
+        if self.expert_group is not None:
+            raise RuntimeError(
+                "reserve the peer workspace before using sharded experts"
+            )
+        plan = _expert_plan(self)
     adapter = getattr(self, "expert_lora", None)
     factors, slots = (
         adapter.routed_factors(router_indices, plan.group)
@@ -273,6 +277,6 @@ def configure_experts(backbone: Backbone, *, compute: DType = DType.BF16) -> DTy
                 bank.clear_native_operands()
             bank.forward_dtype = compute
     # CPU reference models may still change dtype after loading.
-    if family is not None or first.expert_group is not None:
-        prepare_expert_plan(backbone, first.expert_group)
+    if family is not None and first.expert_group is None:
+        prepare_expert_plan(backbone)
     return compute

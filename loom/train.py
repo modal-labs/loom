@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -44,7 +44,6 @@ from .parallelism import (
     ExpertParallel,
     Parallelism,
     SupportsContextParallel,
-    default_ep_backend,
     expert_shards,
 )
 
@@ -89,7 +88,6 @@ class TrainingConfig:
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
     moe_cuda_graph_max_tokens: int = DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS
-    ep_backend: str | None = None
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
@@ -130,7 +128,7 @@ def prepare_model(
     config: TrainingConfig,
     *,
     expert_parallel: ExpertParallel | None = None,
-) -> str | None:
+) -> None:
     """Install model kernels and partition the experts before FSDP or optimizer setup.
 
     A host runtime can supply its existing EP group and reserve peer memory
@@ -138,11 +136,6 @@ def prepare_model(
     """
     layout = config.parallelism
     layout.validate_runtime(dist.get_world_size() if dist.is_initialized() else 1)
-    backend = config.ep_backend or default_ep_backend(layout.ep)
-    if config.ep_backend is None:
-        # Expert kernel selection needs the resolved transport, including when
-        # the host runtime supplies the EP group and defers workspace sizing.
-        config = replace(config, ep_backend=backend)
     mxfp8 = config.training_precision == DType.MXFP8
     if mxfp8 or getattr(model, "mxfp8_training", False):
         from .models.mxfp8 import configure_mxfp8_training
@@ -167,19 +160,17 @@ def prepare_model(
             raise ValueError("model does not support context parallelism")
 
     tokens = config.microbatch_tokens
-    if backend != "torch" and tokens is None and expert_parallel is None:
+    if layout.ep > 1 and tokens is None and expert_parallel is None:
         raise ValueError("peer training requires microbatch_tokens per context group")
-    ep_backend = layout.configure_experts(
+    layout.configure_experts(
         model,
-        backend=backend,
         tokens_per_rank=(tokens + layout.cp - 1) // layout.cp
-        if tokens is not None and backend != "torch"
+        if tokens is not None
         else None,
         expert_parallel=expert_parallel,
     )
     if hasattr(model, "configure_expert_parallel"):
         _prepare_moe_graphs(model, config)
-    return ep_backend
 
 
 def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
@@ -195,7 +186,6 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
     from .layers.moe_graphs import MoEGraphs
 
     # A host runtime like Miles can supply its workspace lazily.
-    peer = getattr(model, "ep_backend", None) == "peer"
     if config.microbatch_tokens is not None:
         cp = config.parallelism.cp
         limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
@@ -205,7 +195,7 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
             limit,
             variable=model.num_adapters > 1 or model.max_lora_rank is not None,
             recompute=bool(policy and policy.whole_layer),
-            exact=not peer or not model.lora_adapters,
+            exact=config.parallelism.ep == 1 or not model.lora_adapters,
             sharded=config.parallelism.efsdp > 1
             and bool(getattr(model, "expert_banks", None)),
         )
@@ -254,7 +244,6 @@ class Trainer[Batch = dict]:
         self._optimizer: torch.optim.AdamW | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
-        self.ep_backend: str | None = None
         self.policies: dict[str, ParameterNumerics] | None = None
         self.numerics_unavailable: str | None = None
 
@@ -279,7 +268,7 @@ class Trainer[Batch = dict]:
             )
             atexit.register(_destroy_process_group)
         try:
-            self.ep_backend = prepare_model(model, config)
+            prepare_model(model, config)
             self.context_group = layout.create_context_group()
             try:
                 self.policies = configure_fsdp_transport(

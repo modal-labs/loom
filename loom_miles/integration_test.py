@@ -12,7 +12,12 @@ from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from loom._testing import build_miles_test_model as build_model
-from loom._testing import random_hf_model, run_cpu_workers, small_gpt_oss_config
+from loom._testing import (
+    random_hf_model,
+    reference_ep,
+    run_cpu_workers,
+    small_gpt_oss_config,
+)
 from loom.kernels.attention._testing import reference_attention
 from loom_miles import patch_miles
 from loom_miles.parallel import initialize_parallelism, parallelism
@@ -20,6 +25,7 @@ from loom_miles.runner import PolicyRunner
 
 
 @reference_attention()
+@reference_ep()
 def _sft_step(rank: int, root: Path) -> None:
     from miles.backends.training_utils.data.rollout import DataIterator, get_batch
     from miles.backends.training_utils.torch_native.actor import (
@@ -81,7 +87,7 @@ def _sft_step(rank: int, root: Path) -> None:
         model = build_model(config, device).float()
         # The expert plan selects its accumulation dtype from the weights.
         assert experts is not None
-        model.configure_expert_parallel(experts, backend="torch")
+        model.configure_expert_parallel(experts)
         runner = PolicyRunner(model, config, device)
 
         # Unequal responses, masked tokens and an independent alignment tail.
@@ -159,6 +165,7 @@ def _sft_step(rank: int, root: Path) -> None:
 
 
 @reference_attention()
+@reference_ep()
 def _policy_scoring(rank: int, root: Path) -> None:
     from miles.backends.training_utils.data.rollout import prepare_rollout_data
     from miles.platforms import current_platform
@@ -209,7 +216,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
         torch.manual_seed(35)
         model = build_model(skipped, device).float()
         assert experts is not None
-        model.configure_expert_parallel(experts, backend="torch")
+        model.configure_expert_parallel(experts)
 
         def gradients(config: TrainerConfig) -> tuple[dict[str, torch.Tensor], int]:
             runner = PolicyRunner(model, config, device)

@@ -12,7 +12,7 @@ from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
@@ -213,6 +213,7 @@ def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) 
         torch.testing.assert_close(model(ids), before, rtol=0, atol=0)
 
 
+@reference_ep()
 def _resume_distributed(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -226,7 +227,7 @@ def _resume_distributed(rank: int, root: Path) -> None:
         model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
         model.base_model_name_or_path = "fixtures/base"
         layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
-        config = TrainingConfig(parallelism=layout, ep_backend="torch")
+        config = TrainingConfig(parallelism=layout)
         batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]) + rank)]
         with Trainer(model, config, lr=0.01) as training:
             training.add_adapter(LoRAConfig(3), seed=42)
@@ -288,6 +289,7 @@ def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
             assert {int(entry["step"]) for entry in state} == {2}
 
 
+@reference_ep()
 def _swap_distributed(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -301,7 +303,7 @@ def _swap_distributed(rank: int, root: Path) -> None:
         model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
         model.base_model_name_or_path = "fixtures/base"
         layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
-        config = TrainingConfig(parallelism=layout, ep_backend="torch")
+        config = TrainingConfig(parallelism=layout)
         ids = torch.tensor([[1, 2, 3, 4]]) + rank
         with Trainer(model, config, lr=0.01) as training:
             training.add_adapter(LoRAConfig(3), seed=42)
