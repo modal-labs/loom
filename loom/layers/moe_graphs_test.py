@@ -194,6 +194,13 @@ _BLACKWELL = pytest.mark.gpu(sm=(100, 103))
         pytest.param("buckets", _CP_EP, marks=_BLACKWELL),
         pytest.param("miles", _MILES, marks=_BLACKWELL),
         pytest.param("efsdp", _EFSDP, marks=[_BLACKWELL, pytest.mark.gpu(count=4)]),
+        pytest.param("full", _EFSDP, id="efsdp-bf16", marks=pytest.mark.gpu(count=4)),
+        pytest.param(
+            "mxfp8",
+            _EFSDP,
+            id="efsdp-mxfp8",
+            marks=[_BLACKWELL, pytest.mark.gpu(count=4)],
+        ),
     ],
 )
 def test_moe_replay(peer_store: str, case: str, layout: Parallelism) -> None:

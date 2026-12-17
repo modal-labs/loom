@@ -359,12 +359,19 @@ def run_moe(
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
-        if view.save_preactivation is not None:
+        if not plan._kernel_options:
             view.reload = ExpertReload.for_trainable(
                 pool, placement.replicas, gate_up, down
             )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
-            placement.replicas, pool, gate_up, down, gate_up_bias, down_bias, lora
+            placement.replicas,
+            pool,
+            gate_up,
+            down,
+            gate_up_bias,
+            down_bias,
+            lora,
+            reload=view.reload,
         )
         # Trainable MXFP8 uses independent vertical casts for the FP32 dW GEMM.
         if isinstance(gate_up, MXFP8TrainingWeight) != isinstance(

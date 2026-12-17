@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from ..rounding_rng import SeedGenerator
     from .peer_pipeline import GateWaves
+    from .replicas import _Replicas
 
 
 @triton.jit
@@ -238,9 +239,27 @@ def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
     )
 
 
+def _peer_weight(master: Tensor, replicas: _Replicas) -> tuple[Tensor, Tensor]:
+    # Cast only home experts. A 32x32 tile has one deterministic scale, so
+    # casting master.mT in backward reproduces the original adjoint exactly.
+    q, scales, _, _ = _weight_parts(master, False)
+    # The same scratch receives guest dW, which can be FP32. Reserve it
+    # before capture so backward never has to grow the symmetric allocation.
+    staged, sf = replicas.stage("parameters", [q, scales], min_bytes=master.nbytes)
+    return staged, sf
+
+
 class _ProjectionCtx(
-    FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None]
+    FunctionCtx[
+        Tensor,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+    ]
 ):
+    replicas: _Replicas | None
     weight_shape: tuple[int, ...]
     weight_dtype: torch.dtype
     grad_rng: SeedGenerator | None
@@ -255,6 +274,7 @@ class _Projection(Function):
         cu: Tensor,
         waves: GateWaves | None,
         grad_rng: SeedGenerator | None,
+        replicas: _Replicas | None,
     ) -> Tensor:
         from ..quack import gemm
 
@@ -262,11 +282,16 @@ class _Projection(Function):
         ctx.weight_shape = tuple(master.shape)
         ctx.weight_dtype = master.dtype
         ctx.grad_rng = grad_rng
+        ctx.replicas = replicas
         if not x.size(0):
-            ctx.save_for_backward(cu, None, None, None, None)
+            ctx.save_for_backward(cu, None, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
-            qw, sw, qt, st = _weight_parts(master, need_dx)
+            if replicas is None:
+                qw, sw, qt, st = _weight_parts(master, need_dx)
+            else:
+                qw, sw = _peer_weight(master, replicas)
+                qt = st = None
             weights = _operand(qw.mT, sw, -2)
             if waves:
                 from ...numerics import DType
@@ -296,16 +321,18 @@ class _Projection(Function):
                 qx, sx, vx, vs = _activation_parts(x, cu, True, need_dw)
                 assert qx is not None and sx is not None
                 y = gemm(_operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
-        ctx.save_for_backward(cu, qt, st, vx, vs)
+        home = master if need_dx and replicas is not None else None
+        ctx.save_for_backward(cu, qt, st, vx, vs, home)
         return y
 
     @staticmethod
     def backward(
         ctx: _ProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None, None]:
         from ..quack import gemm
 
-        cu, qt, st, vx, vs = ctx.saved_tensors
+        cu, qt, st, vx, vs, home = ctx.saved_tensors
+        replicas = ctx.replicas
         need_dx, need_dw = ctx.needs_input_grad[:2]
         if not grad.size(0):
             return (
@@ -316,11 +343,15 @@ class _Projection(Function):
                 None,
                 None,
                 None,
+                None,
             )
         with torch.cuda.device(grad.device):
             qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_rng)
             dx = dw = None
             if need_dx:
+                if replicas is not None:
+                    assert home is not None
+                    qt, st = _peer_weight(home.mT, replicas)
                 assert qy is not None and sy is not None
                 assert qt is not None and st is not None
                 dx = gemm(
@@ -343,7 +374,9 @@ class _Projection(Function):
                     out_dtype=ctx.weight_dtype,
                     tuned=False,
                 )
-        return dx, dw, None, None, None
+                if replicas is not None:
+                    dw = replicas.pool.reduce(dw, replicas.ids)
+        return dx, dw, None, None, None, None
 
 
 class MXFP8TrainingWeight:
@@ -359,7 +392,11 @@ class MXFP8TrainingWeight:
     native_blockscaled = True
 
     def __init__(
-        self, master: Tensor, *, grad_rng: SeedGenerator | None = None
+        self,
+        master: Tensor,
+        *,
+        grad_rng: SeedGenerator | None = None,
+        replicas: _Replicas | None = None,
     ) -> None:
         if (
             master.ndim != 3
@@ -377,10 +414,14 @@ class MXFP8TrainingWeight:
             raise ValueError("MXFP8 training requires a Blackwell SM100/SM103 GPU")
         self.master = master
         self.grad_rng = grad_rng
+        self.replicas = replicas
 
     @property
     def shape(self) -> torch.Size:
-        return self.master.shape
+        if self.replicas is None:
+            return self.master.shape
+        e, n, k = self.master.shape
+        return torch.Size((2 * e, n, k))
 
     @property
     def device(self) -> torch.device:
@@ -402,4 +443,6 @@ class MXFP8TrainingWeight:
             raise ValueError(
                 "expected BF16 rows and contiguous int32 cumulative offsets on the master device"
             )
-        return _Projection.apply(x, self.master, cu, waves, self.grad_rng)
+        return _Projection.apply(
+            x, self.master, cu, waves, self.grad_rng, self.replicas
+        )

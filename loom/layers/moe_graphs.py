@@ -329,6 +329,8 @@ def _capture_group(
                 strict=True,
             ):
                 dst.copy_(src)
+            # Release temporary dW before capturing the next layer in this pool.
+            del grads, src
 
 
 @dataclass(frozen=True, slots=True)
