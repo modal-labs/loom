@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
+DEFAULT_HEAD_CHUNK_SIZE = 4096
 DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
@@ -84,7 +85,12 @@ class ActivationCheckpointing(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class TrainingConfig:
-    """Execution settings shared by policy, reference and standalone training."""
+    """Execution settings shared by policy, reference and standalone training.
+
+    By default, Loom models chunk the built-in SFT loss and use full logits
+    for scoring and custom losses outside context parallelism. Set
+    head_chunk_size to a positive value to chunk all three, or 0 to disable.
+    """
 
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
@@ -375,13 +381,17 @@ class Trainer[Batch = dict]:
 
     @property
     def head_chunk_size(self) -> int:
+        """Effective number of target rows per GPU for each SFT head chunk."""
         if self.config.head_chunk_size is not None:
             return self.config.head_chunk_size
-        return (
-            getattr(self.model, "cp_head_chunk_size", 0)
-            if self.context_group is not None
-            else 0
-        )
+        return getattr(self.model, "default_head_chunk_size", 0)
+
+    @property
+    def _score_head_chunk_size(self) -> int:
+        # Chunking changes the output from full logits to target log probabilities.
+        if self.config.head_chunk_size is None and self.context_group is None:
+            return 0
+        return self.head_chunk_size
 
     def _prepare_batch(
         self, microbatch: object
@@ -431,7 +441,9 @@ class Trainer[Batch = dict]:
                 return self.forward_fn(self.model, cast(Batch, microbatch))
         batch, order, routing = self._prepare_batch(microbatch)
         with _lora_batch(self.model, batch, routing, sr_seed=None) as model_batch:
-            output = _forward_batch(self.model, model_batch, self.head_chunk_size)
+            output = _forward_batch(
+                self.model, model_batch, self._score_head_chunk_size
+            )
         if order is None:
             return output
         assert isinstance(microbatch, Microbatch)
@@ -475,7 +487,9 @@ class Trainer[Batch = dict]:
                 )
                 result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
             else:
-                output = _forward_batch(self.model, model_batch, self.head_chunk_size)
+                output = _forward_batch(
+                    self.model, model_batch, self._score_head_chunk_size
+                )
                 result = loss_fn(output, cast(Batch, batch))
             log = _backward(result)
         self._counts.add_(counts)

@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loom._testing import build_test_gpt_oss
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -17,9 +18,10 @@ from loom.engine import (
     _lora_matmul,
     train_step,
 )
+from loom.kernels.attention._testing import reference_attention
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.head import chunked_target_logprobs
-from loom.train import Trainer, temporary_update
+from loom.train import Trainer, TrainingConfig, sft_step, temporary_update
 
 
 class TokenClassifier(nn.Module):
@@ -129,6 +131,63 @@ def assert_update_agrees(model: torch.nn.Module, reference: torch.nn.Module) -> 
     ):
         torch.testing.assert_close(updated.grad, expected.grad)
         torch.testing.assert_close(updated, expected)
+
+
+@pytest.mark.parametrize(("chunk", "expected"), [(None, 4096), (0, 0), (3, 3)])
+@reference_attention()
+def test_sft_head_chunk_size_without_cp(chunk: int | None, expected: int) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    batch = Microbatch(torch.arange(8)[None])
+    calls = []
+
+    def observe(
+        module: nn.Module, inputs: tuple, kwargs: dict, output: torch.Tensor
+    ) -> None:
+        calls.append((kwargs.get("head_chunk_size", 0), output.shape))
+
+    with (
+        Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer,
+        model.register_forward_hook(observe, with_kwargs=True),
+    ):
+        trainer.forward_backward(batch)
+        trainer.zero_grad()
+        sft_step(trainer, [batch])
+        train_step(model, trainer.optimizer, [batch], head_chunk_size=chunk)
+    # The chunked SFT head returns a scalar loss directly.
+    shape = () if expected else (1, 8, model.vocab_size)
+    assert calls == [(expected, shape)] * 3
+
+
+@pytest.mark.parametrize("chunk", [None, 0, 3])
+@reference_attention()
+def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    ids = torch.arange(8)[None]
+    batch = Microbatch(ids)
+    with Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer:
+        with torch.no_grad():
+            expected = model(ids)
+            if chunk:
+                expected = (
+                    expected[:, :-1]
+                    .log_softmax(-1)
+                    .gather(-1, ids[:, 1:, None])
+                    .squeeze(-1)
+                )
+
+        def objective(output: torch.Tensor, local_batch: dict) -> torch.Tensor:
+            torch.testing.assert_close(output, expected)
+            return output.sum()
+
+        torch.testing.assert_close(trainer.forward(batch), expected)
+        trainer.forward_backward(batch, objective)
+
+
+def test_sft_defaults_to_logits_for_plain_modules() -> None:
+    model = nn.Embedding(8, 8)
+    batch = Microbatch(torch.arange(8)[None])
+    result = train_step(model, torch.optim.SGD(model.parameters()), [batch])
+    assert result.target_tokens == 7
 
 
 @pytest.mark.parametrize("chunk", [0, 3])

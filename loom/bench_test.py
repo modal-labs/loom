@@ -207,6 +207,19 @@ def test_pretrained_cli_resolves_resident_expert_format(
             parse_args()
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("gpt-oss-20b", 4096), ("qwen3-4b", 4096), ("custom:factory", 0)],
+)
+def test_default_head_chunk_size_without_cp(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected: int
+) -> None:
+    from loom.bench import parse_args
+
+    monkeypatch.setattr(sys, "argv", ["loom.bench", "--model", model])
+    assert parse_args().head_chunk_size == expected
+
+
 @use_small_gpt_oss()
 def test_head_chunk_size_for_full_and_adapter_training(
     monkeypatch: pytest.MonkeyPatch,
