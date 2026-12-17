@@ -93,6 +93,40 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
             assert torch.equal(first, second)
 
 
+@pytest.mark.gpu(sm=(100, 103))
+def test_gpt_oss_frozen_sink_packed_isolation() -> None:
+    pytest.importorskip("flash_attn.cute")
+    torch.manual_seed(81)
+    # CP4 rank 1 sees two mirrored chunks per document. One document uses
+    # two dense calls, while packing a neighbor uses one varlen call.
+    pairs = ((1024, 2048), (1024, 7168), (512, 1024), (512, 3584))
+    nq, nk = map(sum, zip(*pairs, strict=True))
+    q, k, v = (
+        torch.randn(
+            1, n, h, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        for n, h in ((nq, 64), (nk, 8), (nk, 8))
+    )
+    sinks = torch.linspace(-2, 9, 64, device=q.device, dtype=q.dtype)
+    dy = torch.randn_like(q)
+    with _deterministic_training():
+        packed = fa4_attention(
+            q, k, v, 0.125, None, sinks, None, query_key_lengths=pairs
+        )
+        grads = torch.autograd.grad(packed, (q, k, v), dy)
+        qs = ks = 0
+        for queries, keys in pairs[:2]:
+            qr, kr = slice(qs, qs + queries), slice(ks, ks + keys)
+            inputs = (q[:, qr], k[:, kr], v[:, kr])
+            solo = fa4_attention(*inputs, 0.125, None, sinks, None)
+            assert torch.equal(solo, packed[:, qr])
+            expected = torch.autograd.grad(solo, inputs, dy[:, qr])
+            for grad, ref, rows in zip(grads, expected, (qr, kr, kr), strict=True):
+                assert torch.equal(grad[:, rows], ref)
+            qs += queries
+            ks += keys
+
+
 @pytest.mark.gpu(sm=(90, 100, 103))
 @pytest.mark.parametrize("lengths", [(191,), (150, 41)])
 def test_fa4_trainable_sink_gradients_match_flash_attn(

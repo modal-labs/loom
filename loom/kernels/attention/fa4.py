@@ -260,6 +260,13 @@ def fa4_attention(
         causal=True,
         deterministic=torch.are_deterministic_algorithms_enabled(),
     )
+    # Hopper cannot pack query heads in backward. Let FA4 compute trainable
+    # sink gradients there instead of launching a separate reduction.
+    grouped_backward = (
+        torch.is_grad_enabled()
+        and q.size(-2) > k.size(-2)
+        and (family == "blackwell" or sinks is None or not sinks.requires_grad)
+    )
     if query_key_lengths is not None and len(query_key_lengths) > 1:
         q_lengths, k_lengths = zip(*query_key_lengths, strict=True)
         q_cu, k_cu = _offsets(q_lengths, q.device), _offsets(k_lengths, q.device)
@@ -268,14 +275,14 @@ def fa4_attention(
         q_cu = k_cu = packed.cu_seqlens
         max_q = max_k = max(packed.physical_lengths)
     else:
-        if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
+        if grouped_backward:
             return _GroupedQueryAttention.apply(
                 q, k, v, sinks, None, None, window, common, (None, None)
             )
         return flash_attn_func(
             q, k, v, window_size=window, learnable_sink=sinks, **common
         )[0]
-    if torch.is_grad_enabled() and q.size(-2) > k.size(-2):
+    if grouped_backward:
         return _GroupedQueryAttention.apply(
             q[0], k[0], v[0], sinks, q_cu, k_cu, window, common, (max_q, max_k)
         ).unsqueeze(0)
