@@ -12,6 +12,7 @@ from torch.distributed._functional_collectives import wait_tensor
 
 from ...parallelism import ContextLayout
 from ..autograd import Function, FunctionCtx
+from .cp_exchange import ensure_grad_participation
 from .cp_layout import document_zigzag_spans
 
 
@@ -212,9 +213,24 @@ class _GatherKVCtx(FunctionCtx):
     documents: tuple[int, ...] | None
 
 
-class GatherKV(Function):
-    """Pack K/V into one collective; return views of just the needed key regions."""
+def gather_kv(
+    k: Tensor,
+    v: Tensor,
+    lengths: tuple[int, ...],
+    layout: ContextLayout,
+    spans: tuple[tuple[int, int], ...],
+    group: dist.ProcessGroup,
+    *,
+    fused: bool = False,
+    documents: tuple[int, ...] | None = None,
+) -> tuple[Tensor, ...]:
+    """Gather K/V together and return views of just the needed key regions."""
+    if not v.requires_grad:
+        k = ensure_grad_participation(k)
+    return _GatherKV.apply(k, v, lengths, layout, spans, group, fused, documents)
 
+
+class _GatherKV(Function):
     @staticmethod
     def forward(
         ctx: _GatherKVCtx,
@@ -224,8 +240,8 @@ class GatherKV(Function):
         layout: ContextLayout,
         spans: tuple[tuple[int, int], ...],
         group: dist.ProcessGroup,
-        fused: bool = False,
-        documents: tuple[int, ...] | None = None,
+        fused: bool,
+        documents: tuple[int, ...] | None,
     ) -> tuple[Tensor, ...]:
         wire = pack_kv(k, v, lengths, fused)
         op = torch.ops._c10d_functional
@@ -281,4 +297,4 @@ class GatherKV(Function):
             .transpose(0, 1)
             .split((grads[0].size(-1), grads[1].size(-1)), -1)
         )
-        return (dk, dv, None, None, None, None, None, None)[: len(ctx.needs_input_grad)]
+        return dk, dv, None, None, None, None, None, None

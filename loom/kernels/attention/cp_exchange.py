@@ -304,7 +304,7 @@ class HaloExchange:
         if self.shard is None:
             return None
         if self.widths and torch.is_grad_enabled() and x.is_floating_point():
-            return _PackedHalo.apply(_participate(x), self)
+            return _PackedHalo.apply(ensure_grad_participation(x), self)
         return self._fetch(x)
 
     def _fetch(self, x: Tensor) -> Tensor:
@@ -328,7 +328,9 @@ class HaloExchange:
         else:
             tail = tails[0] if tails else x[:, :0]
         wire = tail.transpose(0, 1).contiguous()
-        halo = _exchange(_participate(wire), recv, send, shard.group).transpose(0, 1)
+        halo = _exchange(
+            ensure_grad_participation(wire), recv, send, shard.group
+        ).transpose(0, 1)
         missing = size - sum(recv)
         if missing:
             halo = F.pad(halo, (0, 0) * (halo.ndim - 2) + (missing, 0))
@@ -386,7 +388,7 @@ class HaloExchange:
         if not self.size:
             return x
         if self.shard is not None and not self.widths and x.is_floating_point():
-            return _Window.apply(self, _participate(x))[0]
+            return _Window.apply(self, ensure_grad_participation(x))[0]
         halo = self.fetch(x)
         if halo is None:
             halo = x.new_full(
@@ -404,12 +406,12 @@ class HaloExchange:
         """Exchange both tails together for a contiguous sliding window."""
         assert self.shard is not None and not self.widths
         if not value.requires_grad:
-            key = _participate(key)
+            key = ensure_grad_participation(key)
         return _Window.apply(self, key, value)
 
 
-def _participate(x: Tensor) -> Tensor:
-    # Frozen ranks still owe other ranks a reverse exchange.
+def ensure_grad_participation(x: Tensor) -> Tensor:
+    """Frozen ranks still owe other ranks a reverse exchange."""
     if torch.is_grad_enabled() and x.is_floating_point() and not x.requires_grad:
         return x.detach().requires_grad_()
     return x

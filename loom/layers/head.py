@@ -19,7 +19,7 @@ from .adapter_routing import (
     current_adapter_routing,
     use_adapter_routing,
 )
-from .linear import Linear, LoRALinear
+from .linear import Linear, LoRALinear, can_bypass_forward
 
 
 def validate_head(width: int, vocab_size: int | None, softcap: float | None) -> int:
@@ -51,11 +51,7 @@ def _supports_projection(
         not states.is_cuda
         or torch.is_autocast_enabled(states.device.type)
         or type(head) not in (nn.Linear, Linear, LoRALinear)
-        or "forward" in vars(head)
-        or head._forward_hooks
-        or head._forward_pre_hooks
-        or head._backward_hooks
-        or head._backward_pre_hooks
+        or not can_bypass_forward(head)
         or isinstance(head.weight, BlockScaledTensor)
         or head.weight.dtype != states.dtype
     ):

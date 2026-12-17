@@ -12,7 +12,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.kernels.attention.cp_exchange import HaloExchange
-from loom.kernels.attention.cp_gather import GatherKV
+from loom.kernels.attention.cp_gather import gather_kv
 from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
 from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
 from loom.kernels.attention.sparse_mla.sparse_mla import sparse_mla
@@ -190,7 +190,7 @@ class Compressor(nn.Module):
         else:
             value, gate = self.wkv(x).chunk(2, dim=-1)
         if cp is not None:
-            value, gate = GatherKV.apply(
+            value, gate = gather_kv(
                 value.unsqueeze(-2),
                 gate.unsqueeze(-2),
                 cp.contiguous_lengths,

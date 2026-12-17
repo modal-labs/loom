@@ -856,14 +856,10 @@ def _require_idle(trainer: Trainer) -> None:
 
 
 @contextmanager
-def training_device(*, blackwell_only: bool = False) -> Generator[torch.device]:
+def training_device() -> Generator[torch.device]:
     """Bind this worker to its device and initialize the torchrun process group."""
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
-    family = require_training_gpu(device)
-    if blackwell_only and family != "blackwell":
-        raise ValueError(
-            "CuTe experts and native block-scaled compute require Blackwell"
-        )
+    require_training_gpu(device)
     torch.cuda.set_device(device)
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         # Peer workspaces register symmetric memory before the first collective.

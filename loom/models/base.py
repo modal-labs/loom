@@ -205,19 +205,17 @@ class Model(nn.Module, ABC):
             and input_ids.is_cuda
             and input_ids.size(0) == 1
             and packed is None
+            and (context_parallel is None or context_parallel.packed is None)
         ):
             from loom.engine import PackedDocuments
 
             if context_parallel is None:
-                width = input_ids.size(1)
-                packed = PackedDocuments(
-                    (width,), torch.arange(width, device=input_ids.device)[None]
-                )
-            elif context_parallel.packed is None:
+                packed = PackedDocuments.single(input_ids.size(1), input_ids.device)
+            else:
                 context_parallel = replace(
                     context_parallel,
-                    packed=PackedDocuments.from_lengths(
-                        (context_parallel.global_length,), input_ids.device
+                    packed=PackedDocuments.single(
+                        context_parallel.global_length, input_ids.device
                     ),
                 )
         routing = None

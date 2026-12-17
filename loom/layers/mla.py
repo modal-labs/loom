@@ -13,7 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp_attention import Attention, context_parallel_attention
-from ..kernels.attention.cp_gather import GatherKV, query_regions
+from ..kernels.attention.cp_gather import gather_kv, query_regions
 from ..kernels.attention.mla_pack import pack_mla_kv
 from ..kernels.attention.sparse_mla.latent_rope import latent_rope
 from ..kernels.attention.sparse_mla.mla_indexer import select_indices
@@ -370,9 +370,6 @@ class MLA(nn.Module):
         zigzag = False
         if cp is not None and cp.group.size() > 1:
             lengths = cp.widths
-            if torch.is_grad_enabled() and not kv.requires_grad:
-                # Padding-only ranks must join the reduce-scatter in backward.
-                kv = kv.detach().requires_grad_()
             # Keep just the documents seen by this rank and their causal
             # prefixes. Deterministic dKV workspace scales with this span.
             regions = query_regions(
@@ -383,21 +380,21 @@ class MLA(nn.Module):
             zigzag = cp.sequence_layout == ContextLayout.ZIGZAG
             if zigzag:
                 # The late prefix contains the entire early one. Packed
-                # GatherKV needs a span per run, so leave early spans empty.
+                # gather_kv needs a span per run, so leave early spans empty.
                 spans = (
                     tuple((lo, hi if i % 2 else lo) for i, (lo, hi) in enumerate(spans))
                     if docs
                     else spans[1:]
                 )
-            kv, keys = GatherKV.apply(
+            kv, keys = gather_kv(
                 kv.unsqueeze(2),
                 keys.unsqueeze(2),
                 lengths,
                 cp.sequence_layout,
                 spans,
                 cp.group,
-                True,
-                docs if zigzag else None,
+                fused=True,
+                documents=docs if zigzag else None,
             )
             kv, keys = kv.squeeze(2), keys.squeeze(2)
         else:

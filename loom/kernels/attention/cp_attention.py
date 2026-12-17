@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ...parallelism import ContextLayout
-from .cp_gather import GatherKV, query_regions
+from .cp_gather import gather_kv, query_regions
 from .fa4 import fa4_attention
 
 if TYPE_CHECKING:
@@ -121,20 +121,16 @@ def context_parallel_attention(
         # the document-relative softmax reduction order.
         kv_alignment=128,
     )
-    # A peer can need remote KV gradients even if the inputs on this
-    # rank are frozen. All ranks must enter the reduce-scatter backward.
-    if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
-        k = k.detach().requires_grad_()
     with torch.profiler.record_function("loom.cp.all_gather_kv"):
-        keys, values = GatherKV.apply(
+        keys, values = gather_kv(
             k,
             v,
             lengths,
             ContextLayout.ZIGZAG,
             tuple(span for span, _ in regions),
             group,
-            True,
-            docs,
+            fused=True,
+            documents=docs,
         )
     with torch.profiler.record_function("loom.cp.attention"):
         pairs = tuple(pair for _, pairs in regions for pair in pairs)

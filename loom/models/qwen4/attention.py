@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
-from loom.kernels.attention.cp_gather import GatherKV, query_regions
+from loom.kernels.attention.cp_gather import gather_kv, query_regions
 from loom.kernels.attention.qsa.qsa_select import prepare_index, select_groups
 
 from ..qwen3_5.attention import GatedAttention, rotary_tables
@@ -98,20 +98,17 @@ class Attention(GatedAttention):
             pairs = tuple(pair for _, runs in regions for pair in runs)
             if index_k is not None:
                 k = torch.cat((k, index_k.unflatten(-1, (k.size(-2), -1))), dim=-1)
-            if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
-                # Every CP rank must participate in the reverse exchange.
-                k = k.detach().requires_grad_()
             # The packed path copies each document's two visible prefixes
             # straight from the all-gather into varlen FA4 order.
-            views = GatherKV.apply(
+            views = gather_kv(
                 k,
                 v,
                 cp.widths,
                 cp.sequence_layout,
                 tuple(span for span, _ in regions),
                 cp.group,
-                True,
-                lengths if len(regions) > 1 and x.size(0) == 1 else None,
+                fused=True,
+                documents=lengths if len(regions) > 1 and x.size(0) == 1 else None,
             )
             if len(views) == 2:
                 k, v = views

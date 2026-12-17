@@ -304,6 +304,18 @@ class PackedDocuments:
         return mask.to(self.position_ids.device)
 
     @classmethod
+    def single(
+        cls, width: int, device: torch.device | str, *, real_length: int | None = None
+    ) -> PackedDocuments:
+        """Represent a plain row, repeating its last position in CP padding."""
+        positions = torch.arange(width, device=device)
+        if real_length is None:
+            real_length = width
+        elif real_length < width:
+            positions.clamp_max_(real_length - 1)
+        return cls((width,), positions[None], real_lengths=(real_length,))
+
+    @classmethod
     def from_lengths(
         cls,
         lengths: Sequence[int],
@@ -766,14 +778,8 @@ def _document_routing(
     cp = prepared["context_parallel"]
     packed = cp.packed if cp is not None else prepared["packed"]
     if cp is not None and packed is None and ids.size(0) == 1:
-        # A plain CP row uses clipped positions on its right padding.
-        # Recurrent stacks recover global positions from the pack.
-        length = batch.input_ids.size(1)
-        positions = torch.arange(cp.global_length, device=ids.device)
-        packed = PackedDocuments(
-            (cp.global_length,),
-            positions.clamp_max_(length - 1)[None],
-            real_lengths=(length,),
+        packed = PackedDocuments.single(
+            cp.global_length, ids.device, real_length=batch.input_ids.size(1)
         )
         prepared["context_parallel"] = replace(cp, packed=packed)
     if not ids.is_cuda:

@@ -52,7 +52,6 @@ class BF16GateUp(Function):
         cu: Tensor,
         bank: Tensor | DecodableWeight,
         plan: NativePeerPlan,
-        events: dict[str, torch.cuda.Event] | None,
         bias: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
         from .peer_gate import gate_mm
@@ -63,9 +62,6 @@ class BF16GateUp(Function):
             main.wait_stream(plan.projection_stream)
             low.record_stream(main)
         route.stage(x, extra=low)
-        if events is not None:
-            events["gate_up_start"] = torch.cuda.Event(enable_timing=True)
-            events["gate_up_start"].record()
         route.gather_stream = plan.projection_stream
         route.gate_chunk_rows = plan.gate_chunk_rows
         rows, local_low, _, waves = gather_rows(
@@ -82,9 +78,6 @@ class BF16GateUp(Function):
             pre = x.new_empty((rows.size(0), weight.size(-1)))
             if rows.size(0):
                 project(rows, cu, pre)
-        if events is not None:
-            events["gate_up_end"] = torch.cuda.Event(enable_timing=True)
-            events["gate_up_end"].record()
         ctx.plan = plan
         ctx.packed = None if isinstance(bank, Tensor) else bank
         saved_weight = bank if isinstance(bank, Tensor) else None
@@ -114,5 +107,5 @@ class BF16GateUp(Function):
         dx, dshared = _return_gate_grad(
             grad, None, dlow, cu, dest, slots, _values(bank), ctx.plan
         )
-        dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[9])
-        return dx, dshared, None, None, None, None, dw, None, None, db
+        dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[-1])
+        return dx, dshared, None, None, None, None, dw, None, db

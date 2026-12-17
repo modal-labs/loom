@@ -20,7 +20,7 @@ from loom.parallelism import ContextShard
 
 from ...autograd import Function, FunctionCtx
 from ..cp_exchange import HaloExchange
-from ..cp_gather import GatherKV, query_regions
+from ..cp_gather import gather_kv, query_regions
 from ..fa4 import _offsets
 
 
@@ -256,9 +256,6 @@ def relative_attention(
     if context_parallel is not None and context_parallel.group.size() > 1:
         cp = context_parallel
         lengths = cp.contiguous_lengths
-        # Every peer must enter the adjoint even if its own K/V are frozen.
-        if torch.is_grad_enabled() and not (key.requires_grad or value.requires_grad):
-            key = key.detach().requires_grad_()
         rank = cp.group.rank()
         documents = cp.packed.physical_lengths if cp.packed is not None else None
         ((span, pairs),) = query_regions(
@@ -270,8 +267,8 @@ def relative_attention(
             visible = span[1] - span[0]
             key, value = key[:, -visible:], value[:, -visible:]
         else:
-            key, value = GatherKV.apply(
-                key, value, lengths, cp.sequence_layout, (span,), cp.group, True
+            key, value = gather_kv(
+                key, value, lengths, cp.sequence_layout, (span,), cp.group, fused=True
             )
     # The same document can arrive as a row or as part of a packed sequence.
     batch, tokens = query.shape[:2]

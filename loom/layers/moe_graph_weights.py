@@ -176,7 +176,13 @@ class ExpertStaging:
         dst = self.weights
         gate_bias, down_bias = weights.gate_up_bias, weights.down_bias
 
-        def copy_biases() -> None:
+        @torch.no_grad()
+        def copy_weights(
+            gate: Callable[[], ExpertBank], down: Callable[[], ExpertBank]
+        ) -> None:
+            # Reload one bank at a time to limit peak memory in backward.
+            _copy_bank(dst.gate_up, gate())
+            _copy_bank(dst.down, down())
             # Whole-layer checkpointing can replay the forward again in backward.
             if gate_bias is not None:
                 assert dst.gate_up_bias is not None
@@ -185,15 +191,5 @@ class ExpertStaging:
                 assert dst.down_bias is not None
                 dst.down_bias.copy_(down_bias)
 
-        _copy_bank(dst.gate_up, weights.gate_up)
-        _copy_bank(dst.down, weights.down)
-        copy_biases()
-        gate, down = _loader(weights.gate_up), _loader(weights.down)
-
-        @torch.no_grad()
-        def refresh() -> None:
-            _copy_bank(dst.gate_up, gate())
-            _copy_bank(dst.down, down())
-            copy_biases()
-
-        return refresh
+        copy_weights(lambda: weights.gate_up, lambda: weights.down)
+        return partial(copy_weights, _loader(weights.gate_up), _loader(weights.down))

@@ -213,6 +213,28 @@ class _LinearFactors(nn.Module):
         return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
 
 
+def _has_custom_forward(layer: nn.Module) -> bool:
+    return bool(
+        "forward" in vars(layer)
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
+        or layer._backward_hooks
+        or layer._backward_pre_hooks
+    )
+
+
+def can_bypass_forward(layer: nn.Module) -> bool:
+    """Direct projections must respect instance overrides and PyTorch hooks."""
+    hooks = nn.modules.module
+    return not (
+        _has_custom_forward(layer)
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
+
+
 class LoRALinear(_LinearFactors, BlockScaledModule):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
@@ -230,17 +252,8 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     ) -> None:
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
-        if (
-            type(base) not in (nn.Linear, Linear, FP8BlockLinear)
-            or "forward" in vars(base)
-            or any(
-                (
-                    base._forward_hooks,
-                    base._forward_pre_hooks,
-                    base._backward_hooks,
-                    base._backward_pre_hooks,
-                )
-            )
+        if type(base) not in (nn.Linear, Linear, FP8BlockLinear) or _has_custom_forward(
+            base
         ):
             raise ValueError(
                 "LoRA requires a plain nn.Linear or Loom Linear without custom forward or hooks"
@@ -380,7 +393,6 @@ def _plain_bf16(
         not allow_fp8_block or layer.weight.format != DType.FP8_BLOCK
     ):
         return False
-    hooks = nn.modules.module
     return not (
         layer.weight.dtype != torch.bfloat16
         or layer.bias is not None
@@ -389,15 +401,7 @@ def _plain_bf16(
             if isinstance(layer, LoRALinear)
             else getattr(layer, "compute_dtypes", None)
         )
-        or "forward" in vars(layer)
-        or layer._forward_hooks
-        or layer._forward_pre_hooks
-        or layer._backward_hooks
-        or layer._backward_pre_hooks
-        or hooks._global_forward_hooks
-        or hooks._global_forward_pre_hooks
-        or hooks._global_backward_hooks
-        or hooks._global_backward_pre_hooks
+        or not can_bypass_forward(layer)
     )
 
 
@@ -467,31 +471,14 @@ def project_lora_qkv(
     x: Tensor, projections: tuple[nn.Module, ...]
 ) -> tuple[Tensor, ...]:
     """Stack LoRA A factors for Q/K/V and any gates sharing the same input."""
-    # Use ordinary module calls for wrappers, customized forwards, or global
-    # hooks so instrumentation, materialization and replacement outputs still run.
-    hooks = nn.modules.module
     routing = current_adapter_routing()
     if (
         routing is not None
         and x.numel()
+        and not torch.is_autocast_enabled(x.device.type)
         and all(
-            type(p) is LoRALinear
-            and "forward" not in vars(p)
-            and not (
-                p._forward_hooks
-                or p._forward_pre_hooks
-                or p._backward_hooks
-                or p._backward_pre_hooks
-                or p._has_overrides()
-            )
+            type(p) is LoRALinear and can_bypass_forward(p) and not p._has_overrides()
             for p in projections
-        )
-        and not (
-            hooks._global_forward_hooks
-            or hooks._global_forward_pre_hooks
-            or hooks._global_backward_hooks
-            or hooks._global_backward_pre_hooks
-            or torch.is_autocast_enabled(x.device.type)
         )
     ):
         return _packed_projections(

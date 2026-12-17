@@ -342,12 +342,22 @@ def test_linear_head_matches_logprobs_and_nonuniform_adjoints(
 
 
 @pytest.mark.gpu(sm_min=80)
-def test_custom_head_preserves_forward_hooks_and_tiny_logprobs() -> None:
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_custom_head_preserves_forward_hooks_and_tiny_logprobs(
+    global_hook: bool,
+) -> None:
     head = torch.nn.Linear(32, 2, device="cuda", dtype=torch.bfloat16)
     x = torch.zeros(1, 1, 32, device="cuda", dtype=torch.bfloat16)
     ids = torch.zeros(1, 1, device="cuda", dtype=torch.long)
-    with head.register_forward_hook(
-        lambda module, args, logits: logits.new_tensor([[18, 0]])
+    register = (
+        torch.nn.modules.module.register_module_forward_hook
+        if global_hook
+        else head.register_forward_hook
+    )
+    with register(
+        lambda module, args, logits: (
+            logits.new_tensor([[18, 0]]) if module is head else None
+        )
     ):
         scores = chunked_target_logprobs(x, head, ids, 1, target_ids=ids)
     assert scores.item() == pytest.approx(-math.log1p(math.exp(-18)), rel=1e-5)

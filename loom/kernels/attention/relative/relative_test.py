@@ -174,7 +174,7 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
         return k[:, start - exchange.size :], v[:, start - exchange.size :]
 
     with (
-        patch.object(relative.GatherKV, "apply", return_value=(k, v)),
+        patch.object(relative, "gather_kv", return_value=(k, v)),
         patch.object(
             relative.HaloExchange, "window_kv", autospec=True, side_effect=halo
         ),
@@ -218,7 +218,7 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
     differentiable = inputs[:-1] if frozen_bank else inputs
     # The CPU test covers the collective. Supply its resulting KV span on one GPU.
     with (
-        patch.object(relative.GatherKV, "apply", return_value=(k, v)),
+        patch.object(relative, "gather_kv", return_value=(k, v)),
         _deterministic_training(),
     ):
         # Force one KV group per call to exercise head chunking under checkpointing.
