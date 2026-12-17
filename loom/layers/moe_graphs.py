@@ -108,8 +108,8 @@ class _Factors:
         gradients: tuple[Tensor, ...] | None = None,
     ) -> None:
         self.variable = variable
-        self.mixed = bool(lora) and lora[0].ndim == 3
-        self.deferred = bool(lora) and not self.mixed and not exact
+        self.mixed = bool(lora) and lora[1].ndim == 4
+        self.deferred = bool(lora) and lora[0].ndim == 2 and not exact
         self.values = tuple(
             # A BF16 .to() must not alias shared staging on the backward tape.
             torch.empty_like(

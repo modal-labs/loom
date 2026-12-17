@@ -28,6 +28,7 @@ from loom.models.qwen3_5.checkpoint import HybridPreset
 from loom.models.qwen3_5.loader import build_hybrid
 from loom.models.qwen3_5.model import Qwen3_5
 from loom.models.qwen3_5.moe import Experts
+from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
@@ -170,8 +171,6 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
             {"gate_proj", "up_proj", "down_proj"},
         ):
             raise ValueError(f"Unsupported GPT-OSS LoRA targets: {sorted(mlp)}")
-        if not args.experts_shared_outer_loras:
-            raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
     return LoRAConfig(
         rank=args.lora_rank,
         train_attn=bool(selected),
@@ -193,7 +192,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         # later shared factors see the same RNG state at every EP degree.
         owner = (
             model.get_submodule(name.partition(".expert_lora.")[0])
-            if ".expert_lora." in name and name.endswith(".down_A")
+            if ".expert_lora." in name and p.ndim == 3
             else None
         )
         target = (
@@ -204,7 +203,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         if method == "normal":
             nn.init.normal_(target, std=0.2)
         elif method == "xavier":
-            # A bank of down projections has E independent [rank, width] matrices.
+            # A bank of expert projections has E independent [rank, width] matrices.
             bound = (6 / (p.size(-2) + p.size(-1))) ** 0.5
             nn.init.uniform_(target, -bound, bound)
         else:
@@ -244,6 +243,8 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
             # Neither Megatron nor SGLang adapts these routed expert banks.
             attach_configured_lora(model, adapters)
         else:
+            if adapter.train_mlp and isinstance(model, (GptOss, Qwen3_5Moe)):
+                model.experts_shared_outer_loras = args.experts_shared_outer_loras
             model.attach_adapters(adapters)
         _initialize_lora(model, args.lora_A_init_method)
     return model.train(not reference)

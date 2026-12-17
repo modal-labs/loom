@@ -169,13 +169,16 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
         torch.testing.assert_close(loom(ids), expected)
 
 
+@pytest.mark.parametrize("shared_outer", [True, False])
 def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
     tmp_path: Path,
+    shared_outer: bool,
 ) -> None:
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(5)
+    adapters = [LoRAConfig(3, train_unembed=False)]
     model = build_test_gpt_oss(
-        lora_adapters=[LoRAConfig(3, train_unembed=False)]
+        lora_adapters=adapters, experts_shared_outer_loras=shared_outer
     ).eval()
     native = transformers.AutoModelForCausalLM.from_config(
         model.model.config, attn_implementation="eager"
@@ -210,7 +213,12 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
 
     save_adapter(model, tmp_path, **BASE)
     config = json.loads((tmp_path / "loom_adapter_config.json").read_text())
-    assert config["expert_axis"]["down_proj"] == {"lora_A": 0, "lora_B": None}
+    outer = None if shared_outer else 0
+    assert config["expert_axis"] == {
+        "gate_proj": {"lora_A": outer, "lora_B": 0},
+        "up_proj": {"lora_A": outer, "lora_B": 0},
+        "down_proj": {"lora_A": 0, "lora_B": outer},
+    }
     state = safetensors.load_file(tmp_path / "loom_adapter.safetensors")
     assert set(state) == {
         f"model.layers.{i}.{module}.lora_{factor}.weight"
@@ -238,6 +246,11 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
     )
     with pytest.raises(ValueError, match="scope"):
         load_adapter(attention, tmp_path, **BASE)
+    other = build_test_gpt_oss(
+        lora_adapters=adapters, experts_shared_outer_loras=not shared_outer
+    )
+    with pytest.raises(ValueError, match="expert_axis"):
+        load_adapter(other, tmp_path, **BASE)
 
 
 def _random_step(

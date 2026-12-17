@@ -180,17 +180,15 @@ def lora_config(args: Any, model: Qwen3_5) -> LoRAConfig:
         model.lora_attention_targets = tuple(
             sorted(p.rsplit(".", 1)[-1] for p in attention)
         )
-    if selected & mlp:
-        if selected & mlp != mlp:
-            raise ValueError(
-                "Qwen MLP LoRA requires every MLP projection, including shared and routed experts"
-            )
-        if sparse and not args.experts_shared_outer_loras:
-            raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
+    selected_mlp = selected & mlp
+    if selected_mlp and selected_mlp != mlp:
+        raise ValueError(
+            "Qwen MLP LoRA requires every MLP projection, including shared and routed experts"
+        )
     return LoRAConfig(
         rank=args.lora_rank,
         train_attn=bool(attention),
-        train_mlp=bool(selected & mlp),
+        train_mlp=bool(selected_mlp),
         train_unembed="lm_head" in (args.hf_lora_targets or ()),
         alpha=args.lora_alpha,
     )

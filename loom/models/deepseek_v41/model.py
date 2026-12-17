@@ -191,4 +191,6 @@ class DeepseekV41(FP4Model):
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         from .metrics import flop_count
 
-        return flop_count(self.config, batch)
+        return flop_count(
+            self.config, batch, shared_outer=self.experts_shared_outer_loras
+        )

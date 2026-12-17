@@ -15,7 +15,7 @@ from ..kernels.moe.routed_rows import CombineRows, DispatchRows
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
-from .mixed_lora import mixed_mlp, validate_mixed_lora
+from .mixed_lora import mixed_mlp, per_expert_lora, validate_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
@@ -34,8 +34,9 @@ def gated_moe_flops(
     top_k: int,
     input_grad: bool,
     router_width: int | None = None,
+    shared_outer: bool = True,
 ) -> FlopCount:
-    """Top-k router, gated experts and optional shared-outer LoRA."""
+    """Top-k router, gated experts and optional LoRA."""
     tokens = batch.tokens
     routes = tokens * top_k
     router = batch.gemm(
@@ -54,10 +55,13 @@ def gated_moe_flops(
     )
     rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
     if rank:
-        # Gate and up share their A projections across experts. Their B
-        # projections and both down factors run once per routed token.
+        # Only shared gate/up A can project each token once before dispatch.
         gate_up += batch.gemm(
-            tokens, width, 2 * rank, input_grad=input_grad, weight_grad=True
+            tokens if shared_outer else routes,
+            width,
+            2 * rank,
+            input_grad=input_grad,
+            weight_grad=True,
         )
         gate_up += batch.gemm(
             routes, rank, 2 * intermediate, input_grad=True, weight_grad=True
@@ -102,6 +106,7 @@ class MoEWorkspace:
     """Bounds for a peer workspace shared across layers on the same mesh.
 
     Set compute=None to infer the arithmetic from each layer's weight banks.
+    Set shared_outer=False to reserve full routed rows for per-expert LoRA.
     """
 
     tokens_per_rank: int
@@ -109,6 +114,7 @@ class MoEWorkspace:
     hidden: int
     experts_per_rank: int
     lora_rank: int = 0
+    shared_outer: bool = True
     compute: DType | None = DType.BF16
     rounding_rng: SeedGenerator | None = None
     align_experts: bool = False
@@ -214,8 +220,8 @@ def build_moe_plan(
             hidden=peer.hidden,
             experts_per_rank=peer.experts_per_rank,
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-            # Trainable MXFP8 can stage a full hidden row on every incoming route.
-            compact=peer.compute not in (None, DType.MXFP8),
+            # Per-expert LoRA and trainable MXFP8 stage full routed rows.
+            compact=peer.shared_outer and peer.compute not in (None, DType.MXFP8),
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,
@@ -262,9 +268,10 @@ def run_moe(
 
     Weights use interleaved gate/up [E,2I,H] and down [E,H,I]. Each EP rank
     owns a contiguous checkpoint interval. MoonEP-style balancing moves
-    execution and reduces guest gradients to those owners. Gate/up A and down B
-    are shared across experts. For mixed LoRA, stack all six factors on their
-    leading adapter axis and pass a nondecreasing slot ID per source token.
+    execution and reduces guest gradients to those owners. Pass gate A/B, up A/B
+    and down A/B in order, each with a leading expert axis. Omit that axis on
+    gate A, up A and down B to share them. For mixed LoRA, stack all six factors
+    on a new leading adapter axis and pass a nondecreasing slot ID per token.
     """
     local_mlp = plan._local_mlp
     if local_mlp is None:
@@ -279,8 +286,6 @@ def run_moe(
         )
     if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
         raise ValueError("ordered BF16 accumulation requires BF16 states")
-    if adapter_slots is None and lora and lora[0].ndim == 3:
-        raise ValueError("stacked LoRA factors require one adapter slot per token")
     if plan.group is not None and torch.is_grad_enabled() and not states.requires_grad:
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
@@ -288,8 +293,9 @@ def run_moe(
     # Model.forward checks sorted slots once for the whole batch. Standalone
     # layer calls can pass hand-built banks and need their own validation.
     batch = expert_batch(plan.group)
-    if adapter_slots is not None and batch is None:
-        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
+    if batch is None and (adapter_slots is not None or lora is not None):
+        validate_lora(states, gate_up, down, lora, adapter_slots)
+    per_expert = per_expert_lora(lora)
     if batch is not None and batch.replay is not None and torch.is_grad_enabled():
         output = batch.replay.run(
             plan,
@@ -339,8 +345,10 @@ def run_moe(
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
-        view.reload = ExpertReload.for_trainable(
-            pool, placement.replicas, gate_up, down
+        view.reload = (
+            None
+            if per_expert
+            else ExpertReload.for_trainable(pool, placement.replicas, gate_up, down)
         )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,
@@ -351,13 +359,20 @@ def run_moe(
             down_bias,
             lora,
             reload=view.reload,
+            grad_rng=view.rounding_rng if view.stochastic_rounding else None,
         )
         # Trainable MXFP8 uses independent vertical casts for the FP32 dW GEMM.
         if isinstance(gate_up, MXFP8TrainingWeight) != isinstance(
             down, MXFP8TrainingWeight
         ):
             raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
-        if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
+        # The fused peer kernel consumes preprojected source rows. Independent
+        # A matrices need the BF16 input on the selected expert's rank.
+        if (
+            not per_expert
+            and isinstance(gate_up, PeerBank)
+            and isinstance(down, PeerBank)
+        ):
             return native_peer_moe(
                 states,
                 expert_ids,
@@ -376,7 +391,7 @@ def run_moe(
     options: dict[str, Any] = {"activation": plan.activation}
     if plan.save_preactivation is not None and torch.is_grad_enabled():
         options["save_preactivation"] = plan.save_preactivation
-    if adapter_slots is not None:
+    if adapter_slots is not None or per_expert:
         options["backend"] = plan.backend
         local_mlp = mixed_mlp
     if gate_up_bias is not None:
@@ -458,9 +473,13 @@ def _grouped_routes(
             return ordered_sum(returned, scores, order, slot_inverse)
         return CombineRows.apply(returned, order, slot_inverse, scores)
 
-    reduced = _project_source(states, lora, adapter_slots) if lora is not None else None
+    reduced = (
+        _project_source(states, lora, adapter_slots)
+        if lora is not None and not per_expert_lora(lora)
+        else None
+    )
     # Only the single-adapter CuTe kernel gathers source rows inside the gate GEMM.
-    fuse_local = plan.backend == "cute" and adapter_slots is None
+    fuse_local = plan.backend == "cute" and local_mlp is not mixed_mlp
     if fuse_local:
         options["local_routes"] = order, slot_inverse, top_k
         # The router gradient needs the unweighted expert outputs. For narrow
@@ -497,7 +516,7 @@ def reduce_shared_lora_grads(
     lora: tuple[Tensor, ...], group: dist.ProcessGroup | None = None
 ) -> None:
     """Sum the contributions to replicated source A and down B after accumulation."""
-    if group is None:
+    if group is None or per_expert_lora(lora):
         return
     for factor in (lora[0], lora[2], lora[5]):
         if factor.grad is not None:

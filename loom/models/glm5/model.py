@@ -307,6 +307,7 @@ class Glm5(RoutedModel):
                     intermediate=mid,
                     experts=c.n_routed_experts,
                     top_k=c.num_experts_per_tok,
+                    shared_outer=self.experts_shared_outer_loras,
                     input_grad=grad,
                 )
             up = linear_flops(batch, h, mid, input_grad=grad, rank=mlp)

@@ -226,9 +226,10 @@ def test_head_chunk_size_for_full_and_adapter_training(
         bench.parse_args()
 
 
+@pytest.mark.parametrize("shared_outer", [True, False])
 @use_small_gpt_oss()
 def test_layer_checkpoint_cli_preserves_two_adamw_updates(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shared_outer: bool
 ) -> None:
     from loom import bench
 
@@ -245,6 +246,8 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
         "--output",
         str(output),
     ]
+    if not shared_outer:
+        command.append("--per-expert-lora")
     monkeypatch.setattr(sys, "argv", command)
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
@@ -278,7 +281,9 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
         "experts.down_proj",
     }
     assert baseline["lora_rank"] == 32
-    width = cfg.hidden_size + cfg.num_local_experts * cfg.intermediate_size
+    assert baseline["experts_shared_outer_loras"] is shared_outer
+    outer = 1 if shared_outer else cfg.num_local_experts
+    width = outer * cfg.hidden_size + cfg.num_local_experts * cfg.intermediate_size
     per_layer = 3 * baseline["lora_rank"] * width
     assert (
         baseline["expert_precision"]["expert_adapter_parameters"]

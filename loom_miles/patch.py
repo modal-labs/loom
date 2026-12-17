@@ -77,14 +77,16 @@ def _validate_lora(args: argparse.Namespace) -> None:
         )
     else:
         args.lora_adapter_targets = list(args.hf_lora_targets)
-    if (
-        config.model_type in {"gpt_oss", "qwen3_5_moe", "qwen4_moe"}
-        and targets_expert_leaves(args.hf_lora_targets)
-        and not args.experts_shared_outer_loras
-    ):
-        raise ValueError("Expert LoRA requires --experts-shared-outer-loras")
-    if args.experts_shared_outer_loras:
-        args.sglang_experts_shared_outer_loras = True
+    if config.model_type in {
+        "gpt_oss",
+        "qwen3_5_moe",
+        "qwen4_moe",
+    } and targets_expert_leaves(args.hf_lora_targets):
+        if not args.experts_shared_outer_loras and getattr(
+            args, "sglang_experts_shared_outer_loras", False
+        ):
+            raise ValueError("Loom and SGLang must use the same expert LoRA layout")
+        args.sglang_experts_shared_outer_loras = args.experts_shared_outer_loras
 
 
 # Megatron options read by Miles' skip check. Loom models enable none of them.

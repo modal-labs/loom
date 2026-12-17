@@ -17,7 +17,7 @@ from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.parallelism import Parallelism
 
 from . import qwen
-from .model import _initialize_lora, _load, _lora
+from .model import _initialize_lora, _load, _load_policy, _lora
 
 
 @pytest.mark.parametrize(
@@ -81,16 +81,21 @@ def test_hybrid_official_and_local_policy(
 
 
 def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
-    model = _load(
-        PRESETS["qwen4-35b-a3b"].checkpoint,
-        torch.device("meta"),
-        layout=Parallelism(num_gpus=4, ep=4),
-    )
-    assert isinstance(model, Qwen3_5Moe)
     args = Namespace(
+        hf_checkpoint=PRESETS["qwen4-35b-a3b"].checkpoint,
+        backend=Namespace(
+            world_size=4,
+            context_parallel_size=1,
+            expert_model_parallel_size=4,
+            dp_replicate_size=1,
+        ),
+        lora_adapter_path=None,
+        lora_type="canonical_lora",
+        lora_A_init_method="kaiming",
+        lora_dropout=0.0,
         lora_rank=32,
         lora_alpha=32,
-        experts_shared_outer_loras=True,
+        experts_shared_outer_loras=False,
         hf_lora_targets=[
             "q_proj",
             "k_proj",
@@ -103,9 +108,12 @@ def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
             "lm_head",
         ],
     )
-    config = qwen.lora_config(args, model)
-    assert config == LoRAConfig(32)
-    model.attach_adapters((config,))
+    model = _load_policy(args, torch.device("meta"), reference=False)
+    assert isinstance(model, Qwen3_5Moe)
+    assert model.lora_adapters == (LoRAConfig(32),)
+    for bank in model.expert_banks():
+        assert bank.expert_lora is not None
+        assert bank.expert_lora.gate_A.shape == (bank.num_experts, 32, bank.hidden_size)
     assert not any(".linear_attn." in name for name in model.lora_targets)
 
     # With just attention enabled, each trainable matrix contributes one
@@ -122,7 +130,8 @@ def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
     assert model.flop_count(batch).backward_weight == 2 * batch.tokens * weights
 
 
-def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
+@pytest.mark.parametrize("shared", [True, False])
+def test_miles_expert_init_and_packed_gdn_export(shared: bool) -> None:
     miles = pytest.importorskip(
         "miles.backends.training_utils.weight_update.hf_weight_iterator"
     )
@@ -156,6 +165,7 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
 
     def policy(interval: tuple[int, int] | None) -> Qwen3_5Moe:
         model = Qwen3_5Moe.sparse(cfg, interval)
+        model.experts_shared_outer_loras = shared
         model.attach_adapters((LoRAConfig(4),) * 2)
         torch.manual_seed(38)
         _initialize_lora(model, "xavier")
@@ -167,8 +177,12 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
         for slot in range(2):
             expected = bank.expert_lora.adapter_for_slot(slot)
             actual = local.expert_lora.adapter_for_slot(slot)
-            torch.testing.assert_close(expected.down_A[2:], actual.down_A)
-            torch.testing.assert_close(expected.gate_A, actual.gate_A)
+            for name in ("gate_A", "up_A", "down_A"):
+                global_a = getattr(expected, name)
+                local_a = getattr(actual, name)
+                if not shared or name == "down_A":
+                    global_a = global_a[2:]
+                torch.testing.assert_close(global_a, local_a, rtol=0, atol=0)
     iterator = LoomWeightIterator.build(
         Namespace(update_weight_buffer_size=4096),
         full,

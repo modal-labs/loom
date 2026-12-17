@@ -36,6 +36,26 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
     trainer.save_adapter("adapter")
 ```
 
+### Per-expert LoRA
+
+Loom shares gate A, up A and down B across routed experts by default. For
+independent A and B matrices on every routed projection, pass
+`experts_shared_outer_loras=False` to `build_model` or add `--per-expert-lora`
+to `loom.bench` or `examples.train`. All adapter slots use the same layout.
+Dense projections and the always-on shared expert keep their usual adapters.
+
+With shared factors, training down B on one expert can change another
+expert's output through its randomly initialized down A. With independent
+factors, a never-routed expert keeps its zero B matrices and adds no LoRA
+update. This isolates that expert's own update. Other layers can still
+change its inputs or routing.
+
+For rank `r`, hidden size `H`, expert width `I` and `E` experts, each layer
+uses `3r(H + EI)` routed adapter parameters with sharing and `3rE(H + I)`
+without it. Independent gate and up projections run once per route and
+retain more activations for backward. For long contexts, consider
+`--activation-checkpointing layer` or smaller microbatches.
+
 ### Full fine-tuning
 
 For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
@@ -137,7 +157,7 @@ For adapter files with EP or FSDP, reserve slots with `max_lora_rank` and initia
 Base tensors keep Hugging Face paths such as `model.layers.0.self_attn.q_proj.weight`. [BlockScaledTensor](loom/block_scaled_tensor.py) preserves `*_blocks` and `*_scales` keys.
 
 - [Linear adapters](loom/checkpoint.py) use PEFT keys with prefix `base_model.model.` and suffix `lora_A.weight` or `lora_B.weight`. Select one with `adapter_slot`.
-- Shared expert adapters use `loom_adapter_config.json` and `loom_adapter.safetensors`. Gate and up each share A across experts. Down shares B.
+- Routed expert adapters use `loom_adapter_config.json` and `loom_adapter.safetensors`. The `expert_axis` mapping records which factors carry an expert dimension. Load a snapshot into a model built with the same layout.
 - For a full resume, use PyTorch distributed checkpointing on all ranks with `{"train": TrainingState(model, optimizer, step)}`. [TrainingState](loom/training_state.py) restores per-rank rounding cursors at the same world size. Track data position and other RNG state separately. Miles saves under `iter_XXXXXXX/loom/`.
 
 ## Train with Miles
@@ -165,6 +185,8 @@ python -m loom_miles.train \
     --lora-rank 32 --target-modules attn,mlp,unembed --experts-shared-outer-loras \
     --lr 1e-4 --clip-grad 1.0
 ```
+
+For per-expert LoRA in Miles, omit `--experts-shared-outer-loras` from the example above. Loom passes the same layout to SGLang.
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
@@ -297,7 +319,12 @@ finally:
 
 Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
 
-Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
+For per-expert LoRA, use `MoEWorkspace(shared_outer=False, ...)` and pass
+`lora=(gate_A, gate_B, up_A, up_B, down_A, down_B)` with an expert axis on
+each tensor. This path dispatches BF16 rows over NVLink and applies all six
+factors on the GPU executing each route.
+
+With shared outer factors, Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
 
 | Frozen expert format | Blackwell | Hopper |
 | --- | --- | --- |

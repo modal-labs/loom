@@ -76,6 +76,22 @@ def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
     assert head.flop_count(workload).backward_weight == 0
 
 
+def test_per_expert_gate_and_up_a_project_once_per_route() -> None:
+    rank = 8
+    shared = build_model("gpt-oss-20b", device="meta", lora_rank=rank)
+    independent = build_model(
+        "gpt-oss-20b", device="meta", lora_rank=rank, experts_shared_outer_loras=False
+    )
+    assert isinstance(shared, GptOss) and isinstance(independent, GptOss)
+    batch = FlopBatch(lengths=(512,), lora=LoRAConfig(rank))
+    cfg = shared.backbone.config
+    extra_rows = batch.tokens * cfg.num_hidden_layers * (cfg.num_experts_per_tok - 1)
+    extra = batch.gemm(
+        extra_rows, cfg.hidden_size, 2 * rank, input_grad=True, weight_grad=True
+    )
+    assert independent.flop_count(batch) == shared.flop_count(batch) + extra
+
+
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:
     from loom.models.gpt_oss.packed import PackedExperts
 

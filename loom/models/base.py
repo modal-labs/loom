@@ -122,6 +122,7 @@ class Model(nn.Module, ABC):
 
     _moe_graphs: MoEGraphs | None = None
     _expert_lora_capacity = 0
+    experts_shared_outer_loras = True
     rounding_rng: SeedGenerator | None = None
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None

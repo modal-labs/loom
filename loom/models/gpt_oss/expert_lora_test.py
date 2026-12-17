@@ -34,27 +34,28 @@ def reference_forward(
     else:
         gate_up, down = bank.gate_up_proj, bank.down_proj
     for expert in range(bank.num_experts):
+        ga, ua, db = (
+            (p if adapter.shared_outer else p[expert]).to(hidden.dtype)
+            for p in (adapter.gate_A, adapter.up_A, adapter.down_B)
+        )
         tokens, choices = torch.where(indices == expert)
         x = states[tokens]
         gu = x @ gate_up[expert] + bank.gate_up_proj_bias[expert]
-        g = gu[:, ::2] + F.linear(
-            F.linear(x, adapter.gate_A.to(x.dtype)), adapter.gate_B[expert].to(x.dtype)
-        )
-        u = gu[:, 1::2] + F.linear(
-            F.linear(x, adapter.up_A.to(x.dtype)), adapter.up_B[expert].to(x.dtype)
-        )
+        g = gu[:, ::2] + F.linear(F.linear(x, ga), adapter.gate_B[expert].to(x.dtype))
+        u = gu[:, 1::2] + F.linear(F.linear(x, ua), adapter.up_B[expert].to(x.dtype))
         g = g.clamp(max=bank.limit)
         h = (u.clamp(-bank.limit, bank.limit) + 1) * (g * torch.sigmoid(g * bank.alpha))
         y = h @ down[expert] + bank.down_proj_bias[expert]
-        y = y + F.linear(
-            F.linear(h, adapter.down_A[expert].to(x.dtype)), adapter.down_B.to(x.dtype)
-        )
+        y = y + F.linear(F.linear(h, adapter.down_A[expert].to(x.dtype)), db)
         out = out.index_add(0, tokens, y * weights[tokens, choices, None])
     return out.view_as(hidden)
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_expert_adapter_outputs_and_all_gradients(
+    packed: bool, shared_outer: bool
+) -> None:
     transformers = pytest.importorskip("transformers")
     from .experts import DenseExperts
 
@@ -75,10 +76,13 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
     x = torch.randn(6, 32, dtype=dtype).requires_grad_()
     scores = torch.randn(indices.shape, dtype=dtype).requires_grad_()
     base = bank(x, indices, scores).detach()
-    attach_expert_lora(bank, 3)
+    attach_expert_lora(bank, 3, shared_outer=shared_outer)
     torch.testing.assert_close(bank(x, indices, scores), base)
     ad = bank.expert_lora
-    assert sum(p.numel() for p in ad.parameters()) == 3 * 3 * (32 + 5 * 64)
+    outer_count = 1 if shared_outer else 5
+    assert sum(p.numel() for p in ad.parameters()) == 3 * 3 * (
+        outer_count * 32 + 5 * 64
+    )
     assert all(p.dtype == torch.float32 and p.requires_grad for p in ad.parameters())
     assert all(not p.requires_grad for p in bank.parameters(recurse=False))
     with torch.no_grad():
@@ -98,3 +102,33 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
         assert grad.abs().sum()
         if p.ndim == 3:
             assert torch.count_nonzero(grad[4]) == 0
+
+
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_update_on_one_expert_changes_unseen_expert_only_when_shared(
+    shared_outer: bool,
+) -> None:
+    from loom._testing import small_gpt_oss_config
+
+    from .experts import DenseExperts
+
+    torch.manual_seed(31)
+    config = small_gpt_oss_config()
+    bank = DenseExperts(config, torch.float32).requires_grad_(False)
+    x = torch.randn(8, config.hidden_size)
+    seen = torch.zeros(8, 1, dtype=torch.long)
+    unseen = torch.ones_like(seen)
+    scores = torch.ones(8, 1)
+    base = bank(x, unseen, scores)
+    attach_expert_lora(bank, 3, shared_outer=shared_outer)
+    adapter = bank.expert_lora
+    optimizer = torch.optim.SGD(adapter.parameters(), lr=0.1)
+    before = bank(x, seen, scores)
+    before.sum().backward()
+    optimizer.step()
+
+    assert not torch.equal(bank(x, seen, scores), before)
+    # The unseen gate/up B rows are still zero. Only a shared down B
+    # can combine the unseen expert's random down A with a learned update.
+    assert not adapter.gate_B[1].any() and not adapter.up_B[1].any()
+    assert torch.equal(bank(x, unseen, scores), base) == (not shared_outer)

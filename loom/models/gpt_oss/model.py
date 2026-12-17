@@ -63,7 +63,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
     peer_tokens_per_rank = 0
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
-    # installer attaches the shared-outer factors directly to the expert bank.
+    # installer attaches the factors directly to the expert bank.
     lora_mlp_targets: tuple[str, ...] = ()
 
     def __init__(
@@ -96,6 +96,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                     self._expert_lora_capacity,
                     num_adapters=len(ranks),
                     slot_ranks=ranks,
+                    shared_outer=self.experts_shared_outer_loras,
                 )
             self.lora_targets += (
                 "experts.gate_proj",
@@ -171,6 +172,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
+                shared_outer=self.experts_shared_outer_loras,
                 compute=DType.MXFP8
                 if training_rng is not None
                 else getattr(bank, "forward_dtype", DType.BF16),
@@ -251,6 +253,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 intermediate=config.intermediate_size,
                 experts=config.num_local_experts,
                 top_k=block.mlp.router.top_k,
+                shared_outer=self.experts_shared_outer_loras,
                 input_grad=bool(attn.backward),
             )
             count += attn + moe

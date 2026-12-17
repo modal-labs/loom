@@ -215,6 +215,7 @@ def _replica_bytes(home_bytes: int) -> int:
 class _Replicas:
     ids: Tensor
     pool: ReplicaPool
+    grad_rng: SeedGenerator | None = None
     pending: _SymmetricMemory | None = None
 
     def finish(self) -> None:
@@ -317,7 +318,7 @@ class _Replicas:
             if key == "gate":
                 q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
                 adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_rng=bank.grad_rng)
+                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_rng=self.grad_rng)
             parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
@@ -333,6 +334,9 @@ class _Replicas:
             forward_operand=replace(operand, qdata=staged[0].mT, scale=staged[1]),
             expert_scales=staged[2] if bank.expert_scales is not None else None,
             cached_adjoint=adjoint,
+            # The grouped per-expert path reads the activation rounding
+            # stream from the reloaded bank instead of the fused peer plan.
+            grad_rng=self.grad_rng,
             reload=None
             if backward
             else lambda: self.native(key, reload(), backward=True),
@@ -378,24 +382,27 @@ class _Replicas:
 
 
 def _pack_lora(factors: tuple[Tensor, ...]) -> Tensor:
-    # Exchange gate-B, up-B and down-A together in expert-major order.
-    # The other three factors are shared across experts.
+    # Gate B always has an expert axis. Pack all factors with that axis in
+    # one expert-major exchange, even when hidden and intermediate widths differ.
+    ndim = factors[1].ndim
+
     def pack(x: Tensor) -> Tensor:
         flat = x.flatten(-2)
-        return flat.transpose(0, 1) if x.ndim == 4 else flat
+        return flat.transpose(0, 1) if ndim == 4 else flat
 
-    return torch.stack([pack(factors[i]) for i in (1, 3, 4)], dim=1)
+    return torch.cat([pack(x) for x in factors if x.ndim == ndim], dim=-1)
 
 
 def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, ...]:
-    ga, gb, ua, ub, da, db = factors
-
-    def unpack(x: Tensor, shape: torch.Size) -> Tensor:
-        flat = x.transpose(0, 1) if gb.ndim == 4 else x
-        return flat.contiguous().view(*flat.shape[:-1], *shape[-2:])
-
-    g, u, d = stacked.unbind(1)
-    return ga, unpack(g, gb.shape), ua, unpack(u, ub.shape), unpack(d, da.shape), db
+    ndim = factors[1].ndim
+    if ndim == 4:
+        stacked = stacked.transpose(0, 1)
+    widths = [x.size(-2) * x.size(-1) for x in factors if x.ndim == ndim]
+    parts = iter(stacked.split(widths, dim=-1))
+    return tuple(
+        next(parts).contiguous().unflatten(-1, x.shape[-2:]) if x.ndim == ndim else x
+        for x in factors
+    )
 
 
 def replicate_experts(
@@ -408,6 +415,7 @@ def replicate_experts(
     lora: tuple[Tensor, ...] | None,
     *,
     reload: ExpertReload | None = None,
+    grad_rng: SeedGenerator | None = None,
 ) -> tuple[
     ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
 ]:
@@ -417,7 +425,7 @@ def replicate_experts(
         gate_up.shape[0],
     ):
         raise ValueError("expected a placement per local expert and EP rank")
-    replicas = _Replicas(replica_ids.contiguous(), pool)
+    replicas = _Replicas(replica_ids.contiguous(), pool, grad_rng=grad_rng)
     if reload is None:
         gate_up = replicas.weight("gate", gate_up)
         down = replicas.weight("down", down)

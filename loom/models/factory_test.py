@@ -8,6 +8,20 @@ import pytest
 from .factory import build_model
 
 
+def test_per_expert_lora_requires_routed_expert_targets() -> None:
+    with pytest.raises(ValueError, match="routed model"):
+        build_model(
+            "qwen3-4b", device="meta", lora_rank=4, experts_shared_outer_loras=False
+        )
+    with pytest.raises(ValueError, match="MLP LoRA"):
+        build_model(
+            "gpt-oss-20b",
+            device="meta",
+            lora_adapters=[{"rank": 4, "train_mlp": False}],
+            experts_shared_outer_loras=False,
+        )
+
+
 def test_directory_requires_a_pretrained_preset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="weights='pretrained'"):
         build_model("qwen3-4b", directory=tmp_path)

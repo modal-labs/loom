@@ -1,7 +1,8 @@
-"""Routed expert LoRA with hidden-side factors shared across experts."""
+"""Routed expert LoRA with optional sharing of the hidden-side factors."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from math import sqrt
 from typing import cast
 
@@ -26,11 +27,13 @@ class ExpertLoRA(nn.Module):
         *,
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
+        shared_outer: bool = True,
     ) -> None:
         super().__init__()
         if num_adapters < 1:
             raise ValueError("number of expert adapters must be positive")
         self.num_adapters = num_adapters
+        self.shared_outer = shared_outer
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
@@ -41,12 +44,13 @@ class ExpertLoRA(nn.Module):
             allocate = torch.zeros if zero else torch.empty
             return nn.Parameter(allocate(shape, device=device, dtype=torch.float32))
 
-        self.gate_A = factor(rank, hidden)
-        self.up_A = factor(rank, hidden)
+        outer = () if shared_outer else (experts,)
+        self.gate_A = factor(*outer, rank, hidden)
+        self.up_A = factor(*outer, rank, hidden)
         self.gate_B = factor(experts, intermediate, rank, zero=True)
         self.up_B = factor(experts, intermediate, rank, zero=True)
         self.down_A = factor(experts, rank, intermediate)
-        self.down_B = factor(hidden, rank, zero=True)
+        self.down_B = factor(*outer, hidden, rank, zero=True)
         nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.up_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.down_A, -1 / sqrt(intermediate), 1 / sqrt(intermediate))
@@ -54,7 +58,10 @@ class ExpertLoRA(nn.Module):
         if not rank:
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
-            ExpertLoRA(hidden, intermediate, experts, r, device) for r in ranks[1:]
+            ExpertLoRA(
+                hidden, intermediate, experts, r, device, shared_outer=shared_outer
+            )
+            for r in ranks[1:]
         )
 
     @property
@@ -76,6 +83,14 @@ class ExpertLoRA(nn.Module):
         if not 0 <= slot < self.num_adapters:
             raise ValueError("expert LoRA slot out of range")
         return self if slot == 0 else cast(ExpertLoRA, self.extra_adapters[slot - 1])
+
+    def sharded_leaves(self) -> Iterator[tuple[ExpertLoRA, str]]:
+        """Yield factors with a leading expert axis across all adapter slots."""
+        for slot in range(self.num_adapters):
+            adapter = self.adapter_for_slot(slot)
+            for name, weight in adapter.named_parameters(recurse=False):
+                if weight.ndim == 3:
+                    yield adapter, name
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None

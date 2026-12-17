@@ -16,7 +16,8 @@ from loom.train import training_optimizer
 
 
 @pytest.mark.parametrize("slots,live", [(1, False), (1, True), (2, True)])
-def test_miles_rollout_buckets(slots: int, live: bool) -> None:
+@pytest.mark.parametrize("shared", [True, False])
+def test_miles_rollout_buckets(slots: int, live: bool, shared: bool) -> None:
     miles = pytest.importorskip(
         "miles.backends.training_utils.weight_update.hf_weight_iterator"
     )
@@ -26,14 +27,16 @@ def test_miles_rollout_buckets(slots: int, live: bool) -> None:
     from loom_miles.weights import build_weight_updater
 
     configs = (LoRAConfig(4, alpha=3), LoRAConfig(8, alpha=5))[:slots]
-    model = build_test_gpt_oss(dtype=torch.bfloat16, lora_adapters=configs)
+    model = build_test_gpt_oss(
+        dtype=torch.bfloat16, lora_adapters=configs, experts_shared_outer_loras=shared
+    )
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
                 p.normal_()
     args = Namespace(
         update_weight_buffer_size=4096,
-        sglang_experts_shared_outer_loras=True,
+        sglang_experts_shared_outer_loras=shared,
         sglang=Namespace(base_args={"attn_dp_size": 1}),
         model_name="gpt_oss",
         lora_train_only=False,
@@ -96,12 +99,18 @@ def test_miles_rollout_buckets(slots: int, live: bool) -> None:
             bank, attr = name.split(".expert_lora.")
             proj, factor = attr.split("_")
             name = f"{bank}.{proj}_proj.lora_{factor}.weight"
-            if attr in ("gate_A", "up_A", "down_B"):
+            if shared and attr in ("gate_A", "up_A", "down_B"):
                 value = value.unsqueeze(0)
+            else:
+                assert value.size(0) == model.backbone.config.num_local_experts
         if not live and name.endswith(".lora_B.weight"):
             value = value / configs[0].scale
         expected[f"{lora_name}:{name}"] = value.bfloat16()
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)
+    args.sglang.base_args["experts_shared_outer_loras"] = not shared
+    args.sglang.actor_value = args.sglang.base_args.__getitem__
+    with pytest.raises(ValueError, match="same expert LoRA layout"):
+        iterator.materialize_adapter(adapters[0][1])
 
 
 @reference_ep()
@@ -143,9 +152,14 @@ def _ep_round_trip(rank: int, root: Path) -> None:
             )
 
         # Full BF16 and adapter-only sync both reconstruct the HF expert order.
-        for configs in (None, (LoRAConfig(4), LoRAConfig(8))):
+        adapters = (LoRAConfig(4), LoRAConfig(8))
+        for configs, shared in ((None, True), (adapters, True), (adapters, False)):
             torch.manual_seed(42)
-            model = build_test_gpt_oss(dtype=torch.bfloat16, lora_adapters=configs)
+            model = build_test_gpt_oss(
+                dtype=torch.bfloat16,
+                lora_adapters=configs,
+                experts_shared_outer_loras=shared,
+            )
             with torch.no_grad():
                 for p in model.parameters():
                     if p.requires_grad:

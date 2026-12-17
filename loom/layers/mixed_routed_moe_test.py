@@ -16,15 +16,22 @@ from ..kernels.moe._testing import reference_moe
 
 
 def _weights(
-    adapters: int, experts: int, hidden: int, inner: int, rank: int, device: str
+    adapters: int,
+    experts: int,
+    hidden: int,
+    inner: int,
+    rank: int,
+    device: str,
+    shared_outer: bool = True,
 ) -> tuple[Tensor, ...]:
+    outer = () if shared_outer else (experts,)
     shapes = (
-        (rank, hidden),
+        (*outer, rank, hidden),
         (experts, inner, rank),
-        (rank, hidden),
+        (*outer, rank, hidden),
         (experts, inner, rank),
         (experts, rank, inner),
-        (hidden, rank),
+        (*outer, hidden, rank),
     )
     return tuple(
         (torch.randn(adapters, *shape, device=device) * 0.2).requires_grad_()
@@ -68,8 +75,9 @@ def _separate_calls(
 
 @pytest.mark.parametrize("activation", list(MoEActivation))
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("shared_outer", [True, False])
 def test_mixed_outputs_and_gradients_match_separate_calls(
-    activation: MoEActivation, partial: bool
+    activation: MoEActivation, partial: bool, shared_outer: bool
 ) -> None:
     torch.manual_seed(98734)
     e, h, i = 4, 7, 5
@@ -81,7 +89,7 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
     bg = torch.randn(e, 2 * i, requires_grad=not partial)
     bd = torch.randn(e, h, requires_grad=not partial)
     scores = torch.randn_like(ids, dtype=x.dtype, requires_grad=not partial)
-    lora = _weights(4, e, h, i, 3, "cpu")
+    lora = _weights(4, e, h, i, 3, "cpu", shared_outer)
     if partial:
         for w in lora[:-1]:
             w.requires_grad_(False)
@@ -146,7 +154,7 @@ def test_mixed_expert_source_rejects_fragmented_adapter_rows() -> None:
         )
 
 
-def _mixed_worker(rank: int, store: str) -> None:
+def _mixed_worker(rank: int, store: str, shared_outer: bool) -> None:
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2
     )
@@ -162,7 +170,7 @@ def _mixed_worker(rank: int, store: str) -> None:
         scores = torch.randn(6, 2, requires_grad=True)
         gu = torch.randn(e, 2 * i, h, requires_grad=True)
         down = torch.randn(e, h, i, requires_grad=True)
-        lora = _weights(4, e, h, i, 3, "cpu")
+        lora = _weights(4, e, h, i, 3, "cpu", shared_outer)
         exp = slice(2 * rank, 2 * rank + 2)
         tokens = slice(3 * rank, 3 * rank + 3)
         local = build_moe_plan(x.device, activation="softcapped_swiglu")
@@ -174,8 +182,8 @@ def _mixed_worker(rank: int, store: str) -> None:
                 for t in (x[tokens], scores[tokens], gu[exp], down[exp])
             )
             factors = tuple(
-                (w[:, exp] if j in (1, 3, 4) else w).detach().requires_grad_()
-                for j, w in enumerate(lora)
+                (w[:, exp] if w.ndim == 4 else w).detach().requires_grad_()
+                for w in lora
             )
             out = reference_moe(
                 local,
@@ -207,19 +215,23 @@ def _mixed_worker(rank: int, store: str) -> None:
                 torch.testing.assert_close(w.grad, v)
             for j, w in enumerate(factors):
                 torch.testing.assert_close(
-                    w.grad, want[4 + j][:, exp] if j in (1, 3, 4) else want[4 + j]
+                    w.grad, want[4 + j][:, exp] if w.ndim == 4 else want[4 + j]
                 )
     finally:
         dist.destroy_process_group()
 
 
-def test_mixed_ep_routes_adapter_slots(tmp_path: Path) -> None:
-    run_cpu_workers(_mixed_worker, str(tmp_path / "mixed"))
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_mixed_ep_routes_adapter_slots(tmp_path: Path, shared_outer: bool) -> None:
+    run_cpu_workers(_mixed_worker, str(tmp_path / "mixed"), shared_outer)
 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("rank", [5, 133])
-def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_mixed_native_cute_with_bias_and_odd_rank(
+    rank: int, shared_outer: bool
+) -> None:
     torch.manual_seed(42)
 
     def w(*shape: int) -> Tensor:
@@ -229,7 +241,7 @@ def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:
 
     t, e, h, i = 137, 4, 256, 128
     x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
-    lora = _weights(4, e, h, i, rank, "cuda")
+    lora = _weights(4, e, h, i, rank, "cuda", shared_outer)
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
     plan = build_moe_plan(x.device, backend="cute", activation="clipped_swiglu")
@@ -241,6 +253,8 @@ def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:
         plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
     )
     ref = _separate_calls(plan, x, ids, scores, gate, down, lora, slots, **opts)
+    if not shared_outer:
+        assert torch.equal(y, ref)
     dy = torch.randn_like(x)
     leaves = (x, scores, gate, down, *lora, opts["gate_up_bias"], opts["down_bias"])
     for actual, expected in zip(

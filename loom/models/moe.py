@@ -147,10 +147,7 @@ class ExpertBank(BlockScaledModule):
         yield self, "gate_up_proj"
         yield self, "down_proj"
         if self.expert_lora is not None:
-            for i in range(self.expert_lora.num_adapters):
-                adapter = self.expert_lora.adapter_for_slot(i)
-                for name in ("gate_B", "up_B", "down_A"):
-                    yield adapter, name
+            yield from self.expert_lora.sharded_leaves()
 
     def shard(self, start: int, stop: int) -> None:
         if self.expert_range not in {(0, self.total_experts), (start, stop)}:
@@ -255,6 +252,7 @@ class RoutedModel(Model):
                 bank.down_proj.device,
                 num_adapters=len(ranks),
                 slot_ranks=ranks,
+                shared_outer=self.experts_shared_outer_loras,
             )
             if bank.num_experts != bank.total_experts:
                 bank.shard(*bank.expert_range)
@@ -323,6 +321,7 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
+                shared_outer=self.experts_shared_outer_loras,
                 compute=DType.MXFP8
                 if bank.training_grad_rng is not None
                 else self._compute,

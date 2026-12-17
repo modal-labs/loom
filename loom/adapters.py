@@ -188,24 +188,22 @@ class AdapterSlot:
 
         def initialize_a(weight: torch.Tensor) -> None:
             bound = 1 / sqrt(weight.size(-1))
-            weight.uniform_(-bound, bound, generator=generator)
+            if ep is not None and weight.ndim == 3:
+                # Draw in global expert order so initialization is invariant to EP.
+                full = weight.new_empty(
+                    (ep.group.size() * len(weight), *weight.shape[1:])
+                )
+                full.uniform_(-bound, bound, generator=generator)
+                weight.copy_(full.chunk(ep.group.size())[ep.group.rank()])
+            else:
+                weight.uniform_(-bound, bound, generator=generator)
 
         for _, factors in self.factors:
             rank = factors.rank
             if not rank:
                 continue
             if isinstance(factors, ExpertLoRA):
-                initialize_a(factors.gate_A[:rank])
-                initialize_a(factors.up_A[:rank])
-                down = factors.down_A[:, :rank]
-                if ep is None:
-                    initialize_a(down)
-                else:
-                    # Draw in global expert order so initialization is invariant to EP.
-                    full = down.new_empty(
-                        (ep.group.size() * len(down), *down.shape[1:])
-                    )
-                    initialize_a(full)
-                    down.copy_(full.chunk(ep.group.size())[ep.group.rank()])
+                for weight in (factors.gate_A, factors.up_A, factors.down_A):
+                    initialize_a(weight[..., :rank, :])
             else:
                 initialize_a(factors.lora_A.weight[:rank])

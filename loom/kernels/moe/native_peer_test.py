@@ -34,6 +34,7 @@ def _check_peer(
     align_experts: bool = False,
     mixed: bool = False,
     biased: NativeFormat | None = None,
+    shared_outer: bool = True,
 ) -> None:
     from loom.kernels.moe._testing import reference_moe
     from loom.kernels.moe.blockscaled import (
@@ -71,6 +72,7 @@ def _check_peer(
             hidden=h,
             experts_per_rank=e,
             lora_rank=r,
+            shared_outer=shared_outer,
             compute=DType(biased) if biased and biased != "mxfp8" else None,
             rounding_rng=seed_gen,
             align_experts=align_experts,
@@ -78,7 +80,7 @@ def _check_peer(
     )
     plan = prepared._peer
     assert plan is not None
-    if biased == "mxfp4":
+    if biased == "mxfp4" and shared_outer:
         assert plan.route.buffers[0][0].numel() == t * (h + 16)
         assert plan.route.route_buffer.numel() == t * k
     try:
@@ -114,15 +116,24 @@ def _check_peer(
                 gate_up_bias=torch.randn(e, 2 * i, device=dev, dtype=torch.bfloat16),
                 down_bias=torch.randn(e, h, device=dev, dtype=torch.bfloat16),
             )
-        shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
+        outer = () if shared_outer else (e,)
+        shapes = (
+            (*outer, r, h),
+            (e, i, r),
+            (*outer, r, h),
+            (e, i, r),
+            (e, r, i),
+            (*outer, h, r),
+        )
         if mixed:
             shapes = tuple((3, *s) for s in shapes)
         factors = tuple(
             (torch.randn(shape, device=dev) * shape[-1] ** -0.5).requires_grad_()
             for shape in shapes
         )
-        for idx in (0, 2, 5):
-            dist.broadcast(factors[idx].detach(), src=0, group=group)
+        if shared_outer:
+            for idx in (0, 2, 5):
+                dist.broadcast(factors[idx].detach(), src=0, group=group)
         row = torch.arange(t, device=dev)
         # Reuse the same buffers across an even split and an all-hot owner.
         # The second backward must reload the original placement for each bank.
@@ -144,7 +155,7 @@ def _check_peer(
         )
 
         # Exercise a frozen pass and an odd rank in the same padded workspace.
-        adapters = (None if biased else factors, factors)
+        adapters = (None if biased and not mixed else factors, factors)
 
         def run(peer: bool) -> list[Tensor]:
             apply = (
@@ -195,7 +206,7 @@ def _check_peer(
                 grads = list(
                     torch.autograd.grad(ys[j], (xs[j], scores[j], *active), dys[j])
                 )
-                if active:
+                if active and shared_outer:
                     _sum_shared_grads(grads, group)
                 values.extend(grads)
             return values
@@ -248,6 +259,7 @@ def _check_peer(
             start = seed_gen.state_dict()
             baseline = run(True)
             end = seed_gen.state_dict()
+            assert end["block_offset"] > start["block_offset"]
             for precision in (DType.BF16, DType.MXFP8):
                 prepared.save_preactivation = precision
                 if precision == DType.MXFP8:
@@ -355,6 +367,7 @@ def _worker(rank: int, store: str) -> None:
         _check_peer(dev, biased="mxfp4")
         _check_peer(dev, biased="nvfp4")
         _check_peer(dev, mixed=True, align_experts=True)
+        _check_peer(dev, mixed=True, biased="mxfp4", shared_outer=False)
     finally:
         dist.destroy_process_group()
 

@@ -214,7 +214,7 @@ def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) 
 
 
 @reference_ep()
-def _resume_distributed(rank: int, root: Path) -> None:
+def _resume_distributed(rank: int, root: Path, shared_outer: bool) -> None:
     dist.init_process_group(
         "gloo",
         init_method=(root / "store").as_uri(),
@@ -224,13 +224,16 @@ def _resume_distributed(rank: int, root: Path) -> None:
     )
     try:
         torch.manual_seed(41)
-        model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+        model = build_test_gpt_oss(
+            max_lora_rank=4, num_adapters=2, experts_shared_outer_loras=shared_outer
+        )
         model.base_model_name_or_path = "fixtures/base"
         layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
         config = TrainingConfig(parallelism=layout)
         batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]) + rank)]
         with Trainer(model, config, lr=0.01) as training:
             training.add_adapter(LoRAConfig(3), seed=42)
+            training.save_adapter(root / "initial")
             state = training.optimizer.state
             sft_step(training, batch)
             sft_step(training, batch)
@@ -261,13 +264,25 @@ def _resume_distributed(rank: int, root: Path) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-def test_optimizer_state_resumes_distributed_experts(tmp_path: Path) -> None:
-    run_cpu_workers(_resume_distributed, tmp_path)
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_optimizer_state_resumes_distributed_experts(
+    tmp_path: Path, shared_outer: bool
+) -> None:
+    run_cpu_workers(_resume_distributed, tmp_path, shared_outer)
     # A single process continues the same snapshot and writes the same file.
-    model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+    model = build_test_gpt_oss(
+        max_lora_rank=4, num_adapters=2, experts_shared_outer_loras=shared_outer
+    )
     model.base_model_name_or_path = "fixtures/base"
     file = "loom_optimizer.safetensors"
     with Trainer(model) as training:
+        # Initial draws, rank slicing and expert order agree across EP degrees.
+        training.add_adapter(LoRAConfig(3), seed=42)
+        training.save_adapter(tmp_path / "serial")
+        initial = load_file(tmp_path / "initial/loom_adapter.safetensors")
+        serial = load_file(tmp_path / "serial/loom_adapter.safetensors")
+        assert initial.keys() == serial.keys()
+        assert all(torch.equal(initial[key], serial[key]) for key in initial)
         training.load_adapter(tmp_path / "resumable", optimizer_state=True)
         steps = {int(entry["step"]) for entry in training.optimizer.state.values()}
         assert steps == {2}

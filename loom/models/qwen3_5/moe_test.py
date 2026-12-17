@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -61,7 +62,10 @@ def test_qwen_sparse_checkpoint_and_gradients(tmp_path: Path) -> None:
         torch.testing.assert_close(grad, target, msg=lambda msg: f"{key}: {msg}")
 
 
-def test_shared_and_routed_adapters_round_trip(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shared_outer", [True, False])
+def test_shared_and_routed_adapters_round_trip(
+    tmp_path: Path, shared_outer: bool
+) -> None:
     from transformers import Qwen3_5MoeTextConfig
 
     from loom.checkpoint import load_adapter, save_adapter
@@ -90,6 +94,7 @@ def test_shared_and_routed_adapters_round_trip(tmp_path: Path) -> None:
     )
     model = Qwen3_5Moe.sparse(config, expert_range=None)
     model.base_model_name_or_path = "Qwen/Qwen3.5-35B-A3B"
+    model.experts_shared_outer_loras = shared_outer
     model.attach_adapters(
         (
             LoRAConfig(3, train_attn=False, train_unembed=False),
@@ -98,6 +103,18 @@ def test_shared_and_routed_adapters_round_trip(tmp_path: Path) -> None:
     )
     bank = model.expert_banks()[0].expert_lora
     assert bank is not None and bank.adapter_for_slot(1).rank == 0
+    sharded = set(model.expert_sharded_parameters())
+    for slot, rank in enumerate((3, 0)):
+        adapter = bank.adapter_for_slot(slot)
+        outer = () if shared_outer else (config.num_experts,)
+        assert (
+            adapter.gate_A.shape
+            == adapter.up_A.shape
+            == (*outer, rank, config.hidden_size)
+        )
+        assert adapter.down_B.shape == (*outer, config.hidden_size, rank)
+        for weight in adapter.parameters(recurse=False):
+            assert (weight in sharded) == (weight.ndim == 3)
     mlp = model.get_submodule("model.language_model.layers.0.mlp")
     gate = mlp.get_submodule("shared_expert.gate_proj")
     assert isinstance(gate, LoRALinear) and gate.adapter_for_slot(1).rank == 0

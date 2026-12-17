@@ -48,6 +48,7 @@ class Qwen3_5Moe(SparseMoESupport, Qwen3_5):
             intermediate=c.moe_intermediate_size,
             experts=c.num_experts,
             top_k=c.num_experts_per_tok,
+            shared_outer=self.experts_shared_outer_loras,
             input_grad=input_grad,
         )
         shared = mlp_flops(

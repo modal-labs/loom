@@ -72,6 +72,7 @@ def _sft_step(rank: int, root: Path) -> None:
         "loom_miles.rollout.convert_samples_to_train_data"
     )
     assert args.sglang.models[0].update_weights
+    assert args.sglang.actor_value("experts_shared_outer_loras") is True
     assert args.sglang.common_value("max_loras_per_batch") == 2
     (trainer,) = TrainerSpec.slice_configs(args)
     config = TrainerConfig.model_validate_json(trainer.model_dump_json())
@@ -246,7 +247,6 @@ def _policy_scoring(rank: int, root: Path) -> None:
             "--advantage-estimator=grpo",
             "--lora-rank=4",
             "--target-modules=attn,mlp,unembed",
-            "--experts-shared-outer-loras",
             *flags,
         ]
         (trainer,) = TrainerSpec.slice_configs(parse_args())
@@ -254,6 +254,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
 
     skipped = trainer_config()
     scored = trainer_config("--no-skip-actor-forward-only")
+    assert skipped.sglang.actor_value("experts_shared_outer_loras") is False
     assert skipped.skip_actor_forward_only and not scored.skip_actor_forward_only
 
     dist.init_process_group(
@@ -264,6 +265,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
         experts = initialize_parallelism(parallelism(skipped.backend))
         torch.manual_seed(35)
         model = build_model(skipped, device).float()
+        assert all(not bank.expert_lora.shared_outer for bank in model.expert_banks())
         assert experts is not None
         model.configure_expert_parallel(experts)
 

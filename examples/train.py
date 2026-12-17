@@ -61,6 +61,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         device=device,
         dtype=torch.bfloat16,
         lora_adapters=[adapter] if adapter else None,
+        experts_shared_outer_loras=args.experts_shared_outer_loras,
         parallelism=layout,
         weights="pretrained",
         expert_weights=preset.lora_expert_weights if adapter else None,
@@ -150,6 +151,7 @@ def _run_steps(
                         step=step,
                         model=args.model,
                         lora_rank=args.lora_rank,
+                        experts_shared_outer_loras=args.experts_shared_outer_loras,
                         training_precision=config.training_precision
                         if not args.lora_rank
                         else None,

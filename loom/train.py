@@ -199,7 +199,9 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
             limit,
             variable=model.num_adapters > 1 or model.max_lora_rank is not None,
             recompute=bool(policy and policy.whole_layer),
-            exact=config.parallelism.ep == 1 or not model.lora_adapters,
+            exact=config.parallelism.ep == 1
+            or not model.lora_adapters
+            or not model.experts_shared_outer_loras,
             sharded=config.parallelism.efsdp > 1
             and bool(getattr(model, "expert_banks", None)),
         )

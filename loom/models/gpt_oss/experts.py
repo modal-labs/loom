@@ -103,6 +103,7 @@ def attach_expert_lora(
     *,
     num_adapters: int = 1,
     slot_ranks: tuple[int, ...] | None = None,
+    shared_outer: bool = True,
 ) -> None:
     """Attach to a frozen GPT-OSS expert bank without replacing its base tensors."""
     if rank < 1 or hasattr(bank, "expert_lora"):
@@ -119,6 +120,7 @@ def attach_expert_lora(
         bank.down_proj_bias.device,
         num_adapters=num_adapters,
         slot_ranks=slot_ranks,
+        shared_outer=shared_outer,
     )
 
 
@@ -128,10 +130,7 @@ def _expert_leaves(bank: nn.Module) -> Iterator[tuple[nn.Module, str]]:
         yield bank, name
     adapters = getattr(bank, "expert_lora", None)
     if adapters is not None:
-        for slot in range(adapters.num_adapters):
-            adapter = adapters.adapter_for_slot(slot)
-            for name in ("gate_B", "up_B", "down_A"):
-                yield adapter, name
+        yield from adapters.sharded_leaves()
 
 
 def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:

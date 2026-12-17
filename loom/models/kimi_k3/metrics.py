@@ -11,7 +11,7 @@ from loom.layers.moe import gated_moe_flops
 from .checkpoint import KimiConfig
 
 
-def flop_count(c: KimiConfig, b: FlopBatch) -> FlopCount:
+def flop_count(c: KimiConfig, b: FlopBatch, *, shared_outer: bool = True) -> FlopCount:
     h, d = c.hidden_size, c.routed_expert_hidden_size
     attn = b.lora.rank if b.lora and b.lora.train_attn else 0
     mlp = b.lora.rank if b.lora and b.lora.train_mlp else 0
@@ -47,6 +47,7 @@ def flop_count(c: KimiConfig, b: FlopBatch) -> FlopCount:
                 intermediate=c.moe_intermediate_size,
                 experts=c.num_experts,
                 top_k=c.num_experts_per_token,
+                shared_outer=shared_outer,
                 input_grad=grad,
             )
             total += linear_flops(b, d, h, input_grad=grad or bool(mlp))

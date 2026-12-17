@@ -432,11 +432,15 @@ def peer_moe(
     ordered_bf16_sum: bool = False,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
-    from loom.layers.moe import _project_source
+    from ...layers.mixed_lora import mixed_mlp, per_expert_lora
+    from ...layers.moe import _project_source
+    from .blockscaled import NativeFP4Weight
+    from .cute_mlp import routed_mlp
 
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
-    width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
+    shared_lora = None if per_expert_lora(lora) else lora
+    width = x.size(1) + (2 * shared_lora[0].size(-2) if shared_lora is not None else 0)
     if max(placement.rows, x.size(0)) > plan.max_rows or width > plan.max_width:
         raise ValueError("invalid local geometry for peer routing")
     source, dest = peer_routes(placement, plan, ids)
@@ -446,11 +450,11 @@ def peer_moe(
         slots = lora[0].size(0)
         options["adapter_ends"] = ends
         ends = ends[slots - 1 :: slots].contiguous()
-    projected = _project_source(x, lora, adapter_slots) if lora is not None else None
-    from ...layers.mixed_lora import mixed_mlp
-    from .blockscaled import NativeFP4Weight
-    from .cute_mlp import routed_mlp
-
+    projected = (
+        _project_source(x, shared_lora, adapter_slots)
+        if shared_lora is not None
+        else None
+    )
     cu = None
     if (
         local_mlp in (routed_mlp, mixed_mlp)
@@ -466,7 +470,7 @@ def peer_moe(
     local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, plan, cu)
     if waves is not None:
         options["gate_waves"] = waves
-    if lora is None:
+    if shared_lora is None:
         shared = None
     y = local_mlp(
         local_x, ends, gate_up, down, lora=lora, shared_reduced=shared, **options

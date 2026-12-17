@@ -79,6 +79,7 @@ def build_model(
     max_lora_rank: int | None = None,
     num_adapters: int = 1,
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
+    experts_shared_outer_loras: bool = True,
     weights: str = "random",
     directory: str | Path | None = None,
     expert_weights: str | None = None,
@@ -90,6 +91,8 @@ def build_model(
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
     Set max_lora_rank to reserve num_adapters empty, reusable indices instead.
+    Set experts_shared_outer_loras=False to give every routed expert its own
+    gate, up and down LoRA factors. All slots use the same layout.
 
     For a pretrained preset, pass directory to load a local snapshot of the
     checkpoint. Without it, Loom downloads the preset's pinned revision.
@@ -104,6 +107,7 @@ def build_model(
     """
     if parallelism is not None:
         parallelism.validate_runtime()
+    preset = PRESETS.get(name)
     configs = ()
     if max_lora_rank is not None:
         if type(max_lora_rank) is not int or max_lora_rank < 1:
@@ -118,7 +122,6 @@ def build_model(
             raise ValueError(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
-        preset = PRESETS.get(name)
         defaults = {"train_mlp": preset.supports_mlp_lora} if preset else {}
         configs = tuple(
             c if isinstance(c, LoRAConfig) else LoRAConfig(**{**defaults, **c})
@@ -136,6 +139,16 @@ def build_model(
         )
     if lora_rank < 0:
         raise ValueError("lora_rank must be nonnegative")
+    if type(experts_shared_outer_loras) is not bool:
+        raise ValueError("experts_shared_outer_loras must be a boolean")
+    if not experts_shared_outer_loras and (
+        not lora_rank
+        or (configs and not any(c.train_mlp for c in configs))
+        or preset is None
+        or not preset.has_experts
+        or not preset.supports_mlp_lora
+    ):
+        raise ValueError("Per-expert LoRA requires a routed model with MLP LoRA")
     if isinstance(dtype, DType):
         dtype = dtype.as_torch()
     if weights not in ("random", "pretrained"):
@@ -157,7 +170,6 @@ def build_model(
     if expert_weights == "mxfp4" and not lora_rank:
         raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
-    preset = PRESETS.get(name)
     if (
         preset is not None
         and not preset.supports_full_finetuning
@@ -242,6 +254,8 @@ def build_model(
         if not isinstance(model, (Model, SupportsContextParallel)):
             raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
+        if isinstance(model, Model):
+            model.experts_shared_outer_loras = experts_shared_outer_loras
         attach = getattr(model, "attach_adapters", None)
         if max_lora_rank is not None and not isinstance(model, Model):
             raise ValueError("Dynamic adapters require a loom.models.Model")

@@ -60,10 +60,11 @@ def _multi_lora(
     initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
     trainer.forward_backward(initial)
     trainer.optim_step()
+    graphs = getattr(trainer.model, "_moe_graphs")
 
     def check(*slots: int) -> None:
         lengths = (76, 212, 116)[: len(slots)]
-        if not peer:
+        if graphs.exact:
             lengths = (*lengths[:-1], 384 - sum(lengths[:-1]))
         mb = Microbatch(
             torch.randint(vocab, (1, sum(lengths)), device=device),
@@ -143,10 +144,12 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     cfg.hidden_size = cfg.intermediate_size = 256
     cfg.head_dim = 64
     model = GptOss(cfg, device=device, dtype=torch.bfloat16)
+    model.experts_shared_outer_loras = not case.startswith("per-expert")
+    multi = case in ("multi", "per-expert-multi")
     if config.expert_compute == DType.MXFP4:
         for block in model.decoder_layers():
             block.mlp.experts = make_packed(cfg).to(device)
-        if case == "multi":
+        if multi:
             capacity = 64 if layout.ep > 1 else 16
             model.attach_adapters((LoRAConfig(capacity),) * 3)
             model.max_lora_rank = capacity
@@ -160,7 +163,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     forward = miles_forward if case == "miles" else None
     with Trainer(model, config, forward_fn=forward) as trainer:
         torch.manual_seed(271 + rank // layout.cp)
-        if case == "multi":
+        if multi:
             _multi_lora(
                 trainer, device, cfg.vocab_size, layout.ep > 1, cfg.num_hidden_layers
             )
@@ -229,6 +232,8 @@ _BLACKWELL = pytest.mark.gpu(sm=(100, 103))
         pytest.param("mxfp8", _EP, marks=_BLACKWELL),
         ("multi", _FSDP),
         ("multi", _CP_EP),
+        ("per-expert", _CP_EP),
+        ("per-expert-multi", _CP_EP),
         pytest.param("buckets", _CP_EP, marks=_BLACKWELL),
         pytest.param("miles", _MILES, marks=_BLACKWELL),
         pytest.param("efsdp", _EFSDP, marks=[_BLACKWELL, pytest.mark.gpu(count=4)]),

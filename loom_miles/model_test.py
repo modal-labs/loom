@@ -76,17 +76,17 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
         "model.layers.*.mlp.experts.down_proj",
         "lm_head",
     ]
-    with pytest.raises(ValueError, match="experts-shared-outer-loras"):
-        build_miles_test_model(args, device)
-    args.experts_shared_outer_loras = True
-    adapted = build_miles_test_model(args, device)
-    logits = adapted(ids)
-    torch.testing.assert_close(logits, full(ids), rtol=0, atol=0)
-    logits.float().square().mean().backward()
-    trainable = [p for p in adapted.parameters() if p.requires_grad]
-    # Two factors per attention projection, six per expert bank, two for the head.
-    assert len(trainable) == config.num_hidden_layers * (4 * 2 + 6) + 2
-    assert all(p.dtype == torch.float32 and p.grad is not None for p in trainable)
+    for shared in (True, False):
+        args.experts_shared_outer_loras = shared
+        adapted = build_miles_test_model(args, device)
+        assert all(b.expert_lora.shared_outer == shared for b in adapted.expert_banks())
+        logits = adapted(ids)
+        torch.testing.assert_close(logits, full(ids), rtol=0, atol=0)
+        logits.float().square().mean().backward()
+        trainable = [p for p in adapted.parameters() if p.requires_grad]
+        # Two factors per attention projection, six per expert bank, two for the head.
+        assert len(trainable) == config.num_hidden_layers * (4 * 2 + 6) + 2
+        assert all(p.dtype == torch.float32 and p.grad is not None for p in trainable)
 
 
 def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:

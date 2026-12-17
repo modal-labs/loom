@@ -120,10 +120,20 @@ class LoomWeightIterator(HfWeightIteratorBase):
             for n, m in self.model.named_modules()
             if n.endswith(".expert_lora") and isinstance(m, ExpertLoRA)
         }
-        if experts and not getattr(
-            self.args, "sglang_experts_shared_outer_loras", True
-        ):
-            raise ValueError("SGLang must enable shared outer expert LoRAs")
+        if experts:
+            # Miles moves server flags into the resolved SGLang config. Actor
+            # groups can override the default independently of frozen models.
+            sglang = getattr(self.args, "sglang", None)
+            shared = (
+                sglang.actor_value("experts_shared_outer_loras")
+                if sglang is not None
+                and "experts_shared_outer_loras" in sglang.base_args
+                else getattr(self.args, "sglang_experts_shared_outer_loras", None)
+            )
+            if shared is not None and any(
+                m.shared_outer != shared for m in experts.values()
+            ):
+                raise ValueError("Loom and SGLang must use the same expert LoRA layout")
         # Miles adds the adapter name to bare HF keys. SGLang stacks the
         # separate gate/up branches and expects one expert on shared factors.
         tensors = _slot_weights(layers, experts, slot)

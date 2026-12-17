@@ -91,6 +91,12 @@ def _nonnegative_int(value: str) -> int:
 
 def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--per-expert-lora",
+        dest="experts_shared_outer_loras",
+        action="store_false",
+        help="give each routed expert independent gate, up and down LoRA factors",
+    )
+    parser.add_argument(
         "--lr",
         type=float,
         help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",

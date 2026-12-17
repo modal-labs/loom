@@ -538,6 +538,7 @@ def _benchmark(
             else {"lora_rank": args.lora_rank, "num_adapters": args.num_adapters}
         ),
         weights=args.weights,
+        experts_shared_outer_loras=args.experts_shared_outer_loras,
         expert_weights=args.expert_weights,
         parallelism=args.parallelism,
     )
@@ -846,6 +847,7 @@ def _benchmark(
         "parameters": parameter_count,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
+        "experts_shared_outer_loras": args.experts_shared_outer_loras,
         "num_adapters": args.num_adapters,
         "lora_adapters": [
             asdict(config) if config else None for config in model.lora_adapters

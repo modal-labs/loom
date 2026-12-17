@@ -15,7 +15,9 @@ def _pairs(n: int, ratio: int, limit: int) -> int:
     return groups * (n + 1) - ratio * groups * (groups + 1) // 2
 
 
-def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
+def flop_count(
+    c: DeepseekV41Config, b: FlopBatch, *, shared_outer: bool = True
+) -> FlopCount:
     total = FlopCount()
     h, d, t = c.hidden_size, c.head_dim, b.tokens
     lora = b.lora
@@ -83,6 +85,7 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
             intermediate=mid,
             experts=c.n_routed_experts,
             top_k=c.num_experts_per_tok,
+            shared_outer=shared_outer,
             input_grad=grad,
         )
         up = linear_flops(b, h, mid, rank=mlp, input_grad=grad)

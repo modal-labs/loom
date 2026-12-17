@@ -1,4 +1,4 @@
-"""Grouped LoRA projections for batches containing multiple adapters."""
+"""Grouped LoRA projections for per-expert factors and mixed adapters."""
 
 from __future__ import annotations
 
@@ -16,15 +16,20 @@ if TYPE_CHECKING:
     from ..kernels.moe.peer_pipeline import GateWaves
 
 
-def validate_mixed_lora(
+def per_expert_lora(lora: tuple[Tensor, ...] | None) -> bool:
+    """Gate B always has an expert axis. Gate A has one only without sharing."""
+    return lora is not None and lora[0].ndim == lora[1].ndim
+
+
+def validate_lora(
     states: Tensor,
     gate_up: ExpertBank,
     down: ExpertBank,
     lora: tuple[Tensor, ...] | None,
-    adapter_slots: Tensor,
+    adapter_slots: Tensor | None,
 ) -> None:
-    """Check the adapter-major banks and the source-token slot assignment."""
-    if (
+    """Check the expert and optional adapter axes before dispatch."""
+    if adapter_slots is not None and (
         states.ndim != 2
         or adapter_slots.shape != (states.size(0),)
         or adapter_slots.dtype not in (torch.int32, torch.int64)
@@ -33,35 +38,43 @@ def validate_mixed_lora(
         raise ValueError(
             "adapter_slots must be one integer per source token on the states device"
         )
-    if lora is None or len(lora) != 6 or lora[0].ndim != 3:
-        raise ValueError(
-            "adapter_slots requires six stacked adapter-major LoRA factors"
-        )
-    adapters, rank, hidden = lora[0].shape
+    if lora is None or len(lora) != 6 or lora[0].ndim < 2:
+        raise ValueError("expected six LoRA factors per adapter")
+    if adapter_slots is None and lora[1].ndim == 4:
+        raise ValueError("stacked LoRA factors require one adapter slot per token")
+    rank, hidden = lora[0].shape[-2:]
+    adapters = lora[0].size(0) if adapter_slots is not None else 1
+    prefix = (adapters,) if adapter_slots is not None else ()
     experts, width, base_hidden = gate_up.shape
     inner = width // 2
+    outer = (experts,) if per_expert_lora(lora) else ()
     shapes = (
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, experts, rank, inner),
-        (adapters, hidden, rank),
+        (*outer, rank, hidden),
+        (experts, inner, rank),
+        (*outer, rank, hidden),
+        (experts, inner, rank),
+        (experts, rank, inner),
+        (*outer, hidden, rank),
     )
     if (
         min(adapters, rank) < 1
         or width % 2
+        or states.ndim != 2
         or base_hidden != hidden
         or states.size(1) != hidden
         or down.shape != (experts, hidden, inner)
         or any(
-            w.shape != shape or w.device != states.device or not w.is_floating_point()
+            w.shape != prefix + shape
+            or w.device != states.device
+            or not w.is_floating_point()
             for w, shape in zip(lora, shapes, strict=True)
         )
     ):
         raise ValueError(
-            "stacked LoRA factors must match the adapter, expert, hidden and rank dimensions"
+            "LoRA factors must match the adapter, expert, hidden and rank dimensions"
         )
+    if adapter_slots is None:
+        return
     valid = ((adapter_slots >= 0) & (adapter_slots < adapters)).all() & (
         adapter_slots[1:] >= adapter_slots[:-1]
     ).all()
@@ -90,10 +103,10 @@ def mixed_mlp(
     down: ExpertBank,
     *,
     lora: tuple[Tensor, ...],
-    adapter_ends: Tensor,
-    shared_reduced: Tensor,
+    shared_reduced: Tensor | None,
     backend: str,
     activation: str,
+    adapter_ends: Tensor | None = None,
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -133,7 +146,7 @@ def mixed_mlp(
             return _ExpertProjection.apply(x, bank, cu, config, waves)
         return _reference_projection(x, bank, ends)
 
-    _, gate_b, _, up_b, down_a, down_b = lora
+    gate_a, gate_b, up_a, up_b, down_a, down_b = lora
     pre = project(rows, gate_up, gate_waves)
     if gate_up_bias is not None or down_bias is not None:
         experts = torch.searchsorted(
@@ -143,16 +156,25 @@ def mixed_mlp(
         )
     if gate_up_bias is not None:
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
-    gate_r, up_r = shared_reduced.chunk(2, -1)
+    offsets = adapter_ends if adapter_ends is not None else ends
+
+    def expert_major(factors: Tensor) -> Tensor:
+        if adapter_ends is None:
+            return factors
+        return factors.transpose(0, 1).flatten(0, 1)
 
     def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:
-        return grouped_linear(
-            x,
-            factors.transpose(0, 1).flatten(0, 1),
-            adapter_ends,
-            use_cute=True,
-        )
+        return grouped_linear(x, expert_major(factors), offsets, use_cute=True)
 
+    if shared_reduced is None:
+        # Each route now knows both its expert and adapter. Project only
+        # assigned rows, keeping the same ordering as the wide GEMMs.
+        reduced = expert_adapter(rows, torch.cat((gate_a, up_a), dim=-2))
+        gate_r, up_r = reduced.chunk(2, -1)
+    else:
+        gate_r, up_r = shared_reduced.chunk(2, -1)
+        # Replicate only the small shared weights, keeping activations sorted.
+        down_b = down_b.unsqueeze(1).expand(-1, ends.numel(), -1, -1)
     dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
     z = None
     if save_preactivation is not None:
@@ -164,8 +186,8 @@ def mixed_mlp(
             du,
             activation,
             save_preactivation,
-            down_a=down_a.transpose(0, 1).flatten(0, 1),
-            ends=adapter_ends,
+            down_a=expert_major(down_a),
+            ends=offsets,
         )
     elif backend == "cute":
         from ..kernels.moe.activation import gated_activation
@@ -179,7 +201,4 @@ def mixed_mlp(
         y = y + down_bias.index_select(0, experts).to(y.dtype)
     if z is None:
         z = expert_adapter(act, down_a)
-    # Keep large activations in expert order. Only the small shared factors
-    # are repeated; autograd sums their gradients over all local experts.
-    down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
-    return y + grouped_linear(z, down_b, adapter_ends, use_cute=True)
+    return y + expert_adapter(z, down_b)

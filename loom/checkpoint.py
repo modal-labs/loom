@@ -1,4 +1,4 @@
-"""PEFT linear adapters and Loom snapshots with shared expert factors."""
+"""PEFT linear adapters and Loom snapshots with routed expert factors."""
 
 from __future__ import annotations
 
@@ -27,11 +27,7 @@ _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
 _EXPERT_FILES = ("loom_adapter_config.json", "loom_adapter.safetensors")
 _OPTIMIZER_FILE = "loom_optimizer.safetensors"
 _EXPERT_FORMAT = "loom.gpt_oss_lora.v1"
-_EXPERT_AXES = {
-    "gate_proj": {"lora_A": None, "lora_B": 0},
-    "up_proj": {"lora_A": None, "lora_B": 0},
-    "down_proj": {"lora_A": 0, "lora_B": None},
-}
+_EXPERT_PROJECTIONS = ("gate", "up", "down")
 
 
 def _slot_weights(
@@ -46,14 +42,14 @@ def _slot_weights(
     for path, layer in experts.items():
         bank = path.removesuffix(".expert_lora")
         factors = layer.adapter_for_slot(slot)
-        if not factors.gate_A.size(0):
+        if not factors.gate_A.size(-2):
             continue
-        for projection, axes in _EXPERT_AXES.items():
-            for factor in axes:
-                attr = (
-                    f"{projection.removesuffix('_proj')}_{factor.removeprefix('lora_')}"
+        for projection in _EXPERT_PROJECTIONS:
+            for factor in ("A", "B"):
+                attr = f"{projection}_{factor}"
+                weights[f"{bank}.{projection}_proj.lora_{factor}.weight"] = getattr(
+                    factors, attr
                 )
-                weights[f"{bank}.{projection}.{factor}.weight"] = getattr(factors, attr)
     return weights
 
 
@@ -183,10 +179,18 @@ def _adapter(
             raise ValueError(
                 "The model has trainable parameters outside the expert adapter snapshot"
             )
+        layouts = {layer.shared_outer for layer in active_experts.values()}
+        if len(layouts) != 1:
+            raise ValueError("Expert LoRA sharing differs across layers")
+        outer = None if layouts.pop() else 0
         config.update(
             format=getattr(model, "expert_adapter_format", _EXPERT_FORMAT),
-            expert_axis=_EXPERT_AXES,
-            target_modules=targets + [f"experts.{p}" for p in _EXPERT_AXES],
+            expert_axis={
+                "gate_proj": {"lora_A": outer, "lora_B": 0},
+                "up_proj": {"lora_A": outer, "lora_B": 0},
+                "down_proj": {"lora_A": 0, "lora_B": outer},
+            },
+            target_modules=targets + [f"experts.{p}_proj" for p in _EXPERT_PROJECTIONS],
         )
         files = _EXPERT_FILES
     else:
