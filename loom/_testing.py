@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -25,30 +26,35 @@ if TYPE_CHECKING:
 def reserve_gpus(
     directory: Path, devices: list[int], count: int, *, dedicated: bool = False
 ) -> Generator[list[int]]:
-    """Reserve one compatible GPU or the first `count` local ranks until teardown."""
+    """Reserve any compatible set, releasing partial reservations before waiting."""
     import fcntl
 
+    if not 1 <= count <= len(devices):
+        raise ValueError("GPU count must fit the available devices")
     mode = fcntl.LOCK_EX if dedicated else fcntl.LOCK_SH
+    if count == 1:
+        # Spread shared workers over the host instead of always picking GPU 0.
+        start = os.getpid() % len(devices)
+        devices = devices[start:] + devices[:start]
     with ExitStack() as stack:
         locks = {
             i: stack.enter_context((directory / f"gpu-{i}.lock").open("a"))
             for i in devices
         }
-        if count == 1:
-            # Spread workers over the devices and try alternatives before waiting.
-            start = os.getpid() % len(devices)
-            devices = devices[start:] + devices[:start]
-            for i in devices:
+        while True:
+            assigned = []
+            for i, lock in locks.items():
                 try:
-                    fcntl.flock(locks[i], mode | fcntl.LOCK_NB)
+                    fcntl.flock(lock, mode | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                yield [i]
-                return
-        # Distributed tests map rank i to cuda:i. Always lock in rank order.
-        for i in devices[:count]:
-            fcntl.flock(locks[i], mode)
-        yield devices[:count]
+                assigned.append(i)
+                if len(assigned) == count:
+                    yield assigned
+                    return
+            for i in assigned:
+                fcntl.flock(locks[i], fcntl.LOCK_UN)
+            sleep(0.05)
 
 
 def small_gpt_oss_config() -> GptOssConfig:

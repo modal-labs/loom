@@ -32,9 +32,13 @@ def _run(
 ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
     slots = torch.tensor([0, 0, 0, 1, 1, 1, 1, 1], device=x.device).expand(1, -1)
     routing = AdapterRouting.from_tokens(slots, slots, num_adapters=2)
+    # Give the two branches a common dX edge on the caller, as in the model.
+    hidden = x.view_as(x)
     with use_adapter_routing(routing):
         outputs = (
-            project_lora_qkv(x, layers) if stacked else tuple(p(x) for p in layers)
+            project_lora_qkv(hidden, layers)
+            if stacked
+            else tuple(p(hidden) for p in layers)
         )
     grads = torch.autograd.grad(
         outputs,

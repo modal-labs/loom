@@ -329,7 +329,7 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 uv sync --extra dev
 uv run pytest
 uv run pytest -m 'not gpu' -n 4
-LOOM_GPU=B300:4 uv run modal run modal_test.py --shards 2 -m gpu -n 6 --maxschedchunk=1 -q -rs
+LOOM_GPU=B300:4 uv run modal run modal_test.py --shards 2 -m gpu -n 6 --maxschedchunk=1 -rs
 uv run ruff format
 uv run ruff check
 uv run ty check
@@ -337,7 +337,7 @@ uv run ty check
 
 Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
 
-Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests use devices in local rank order. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
+Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests can reserve any free set of compatible devices. Use `torch.multiprocessing.spawn` so each rank sees the reserved GPUs numbered from zero. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
 
 The [Modal runner](modal_test.py) defaults to one shard. Each shard requests its own `LOOM_GPU` allocation and runs the forwarded pytest arguments. The example above can use eight GPUs. Shards take turns picking tests from the sorted collection. The runner checks that all shards collected the same list and reports the slowest pytest time. GPU CI uses two `H200:2` shards and two `B300:4` shards. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
 
