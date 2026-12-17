@@ -97,6 +97,42 @@ def test_relative_attention_context_parallel(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
+def test_large_relative_bias_keeps_forward_order() -> None:
+    # Inkling Small fits one forward call here, but the backward bias with
+    # guard rows exceeds 2^31 entries. Check the last head's final queries.
+    torch.manual_seed(706)
+    tokens = 21760
+
+    def rows(heads: int, width: int) -> Tensor:
+        return torch.randn(2, tokens, heads, width, device="cuda", dtype=torch.bfloat16)
+
+    q, k, v = rows(48, 128), rows(8, 128), rows(8, 128)
+    r = rows(48, 16).requires_grad_()
+    bank = torch.randn(16, 1024, device="cuda", dtype=q.dtype) * 0.25
+
+    def run(batch: slice) -> tuple[Tensor, Tensor, Tensor]:
+        out, lse = relative.relative_attention(
+            q[batch],
+            k[batch],
+            v[batch],
+            r[batch],
+            bank,
+            torch.arange(tokens, device="cuda")[None],
+            window=1024,
+            documents=(tokens,),
+        )
+        tail = out[-1, -128:]
+        (dr,) = torch.autograd.grad(tail.sum(), r)
+        return tail, lse[-1, -128:], dr[-1, -128:]
+
+    with _deterministic_training():
+        out, lse, grad = run(slice(None))
+        ref, logs, target = run(slice(-1, None))
+    torch.testing.assert_close((out, lse), (ref, logs), rtol=0, atol=0)
+    assert (grad - target).float().norm() < 0.01 * target.float().norm()
+
+
+@pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("window", [1024, None])
 @torch.no_grad()
 def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:

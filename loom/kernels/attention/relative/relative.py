@@ -273,9 +273,17 @@ def relative_attention(
             key, value = GatherKV.apply(
                 key, value, lengths, cp.sequence_layout, (span,), cp.group, True
             )
+    # The same document can arrive as a row or as part of a packed sequence.
+    batch, tokens = query.shape[:2]
+    if pairs and batch > 1:
+        pairs *= batch
+        query, key, value, relative, positions = (
+            x.flatten(0, 1)[None]
+            for x in (query, key, value, relative, positions.expand(batch, tokens))
+        )
     extent = bank.size(-1)
     far = None
-    if window is None and query.is_cuda and query.size(0) == 1 and pairs:
+    if window is None and query.is_cuda and pairs:
         if any(kn > extent for _, kn in pairs):
             far = _distant_attention(query, key, value, pairs, extent)
         window = extent
@@ -286,26 +294,31 @@ def relative_attention(
             index = _indices(visible, ends - visible, query.device)
             key, value = (_SelectRows.apply(x[0], index)[None] for x in (key, value))
             pairs = near
+    use_window = (
+        query.is_cuda
+        and window == extent
+        and extent >= 128
+        and extent % 64 == 0
+        and query.size(-1) == key.size(-1) == 128
+        and key.shape == value.shape
+        and key.size(0) == query.size(0)
+        and query.size(2) % key.size(2) == 0
+        and relative.shape[:-1] == query.shape[:-1]
+        and all(x.dtype == torch.bfloat16 for x in (query, key, value, relative, bank))
+    )
     # FA4 accepts independent query and key offsets. The dense window
     # kernels need matching columns and a fixed tile origin per document.
+    # Keep the forward algorithm independent of the packed workspace size.
     restore = None
-    if pairs and query.size(0) == 1:
+    if pairs:
         qs, ks = zip(*pairs, strict=True)
         fa4 = (
-            query.is_cuda
+            use_window
             and torch.cuda.get_device_capability(query.device)[0] == 10
-            and window == extent
-            and extent >= 128
             and extent & (extent - 1) == 0
-            and query.size(-1) == key.size(-1) == 128
-            and query.dtype == torch.bfloat16
             and bank.size(0) == 16
             and not bank.requires_grad
         )
-        if fa4:
-            from .relative_fa4_backward import supports_relative_fa4_backward
-
-            fa4 = supports_relative_fa4_backward(query, bank, qs)
         if fa4:
             # Use physical positions for lag rotation, including padded rows.
             idx = torch.arange(query.size(1), device=query.device, dtype=torch.int32)
@@ -331,22 +344,19 @@ def relative_attention(
             key, value = pad(key, kv), pad(value, kv)
         if not fa4:
             pairs = ()
-    else:
-        pairs = ()
+    mask = (
+        positions.expand(query.shape[:2]).int().contiguous()
+        if use_window
+        else _block_mask(positions, window, key.size(1) - query.size(1))
+    )
     out, lse = _local_attention(
-        query,
-        key,
-        value,
-        relative,
-        bank,
-        positions,
-        window,
-        max_local_tokens,
-        pairs,
+        query, key, value, relative, bank, mask, max_local_tokens, pairs
     )
     if restore is not None:
         out, lse = out.index_select(1, restore), lse.index_select(1, restore)
-    return (out, lse) if far is None else _merge_attention(out, lse, *far)
+    if far is not None:
+        out, lse = _merge_attention(out, lse, *far)
+    return out.reshape(batch, tokens, *out.shape[2:]), lse.reshape(batch, tokens, -1)
 
 
 def _local_attention(
@@ -355,28 +365,10 @@ def _local_attention(
     value: Tensor,
     relative: Tensor,
     bank: Tensor,
-    positions: Tensor,
-    window: int | None,
+    mask: BlockMask | Tensor,
     max_local_tokens: int | None,
-    pairs: tuple[tuple[int, int], ...] = (),
+    pairs: tuple[tuple[int, int], ...],
 ) -> tuple[Tensor, Tensor]:
-    # The window kernel covers one 64-column tile at a time. Other layouts
-    # use the sparse Flex mask.
-    if (
-        query.is_cuda
-        and window == bank.size(1)
-        and window >= 128
-        and window % 64 == 0
-        and query.size(-1) == key.size(-1) == 128
-        and key.shape == value.shape
-        and key.size(0) == query.size(0)
-        and query.size(2) % key.size(2) == 0
-        and relative.shape[:-1] == query.shape[:-1]
-        and all(x.dtype == torch.bfloat16 for x in (query, key, value, relative, bank))
-    ):
-        mask = positions.expand(query.shape[:2]).int().contiguous()
-    else:
-        mask = _block_mask(positions, window, key.size(1) - query.size(1))
     # The window kernel reuses its bias storage and releases it between
     # calls. Group heads to avoid splitting and copying each Q/K/V tensor.
     # Flex also materializes bias gradients, so keep its chunks smaller.

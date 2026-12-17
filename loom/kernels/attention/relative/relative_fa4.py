@@ -62,7 +62,7 @@ def _relative_score(
     row = seqlen_info.offset_q + q_idx[0]
     key = kv_idx[0]
     stripe = (key >> 5) & (bias.shape[2] - 1)
-    src = bias[row >> 4, h_idx[0], stripe, row & 15, None]
+    src = bias[cutlass.Int64(row >> 4), h_idx[0], stripe, row & 15, None]
     ptr = (src.iterator + (key & 16)).align(16)
     values = cute.make_rmem_tensor((16,), cutlass.BFloat16)
     cute.autovec_copy(cute.make_tensor(ptr, cute.make_layout((16,))), values)
