@@ -390,12 +390,12 @@ def run_moe(
         )
         if output is not None:
             return output
-    # A Blackwell bank fitting in one rank tile has no spare tiles to skip.
-    # Keep its faster QuACK projections with fixed, zero-padded slot strides.
+    # On Blackwell, grouped GEMMs were faster through rank 128 even with
+    # only rank 8 active. Wider banks can skip more tiles using device ranks.
     if (
         adapter_ranks is not None
         and lora
-        and lora[0].size(1) <= 32
+        and lora[0].size(1) <= 128
         and states.is_cuda
         and torch.cuda.get_device_capability(states.device)[0] == 10
     ):

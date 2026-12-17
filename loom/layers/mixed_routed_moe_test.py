@@ -230,7 +230,7 @@ def test_mixed_native_cute_with_bias_and_odd_rank(dynamic: bool) -> None:
 
     t, e, h, i = 137, 4, 256, 128
     x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
-    rank = 37 if dynamic else 5
+    rank = 133 if dynamic else 5
     lora = _weights(4, e, h, i, rank, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
