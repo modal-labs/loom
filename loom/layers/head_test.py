@@ -185,19 +185,26 @@ def test_combined_head_mixed_adapters_and_updated_weights(
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("adapted", [True, False])
+@pytest.mark.parametrize(("width", "vocab"), [(6144, 2176), (64, 251)])
 @_deterministic_training()
 @_lora_matmul()
-def test_chunked_head_packed_adapter_matches_standalone(adapted: bool) -> None:
+def test_chunked_head_packed_adapter_matches_standalone(
+    adapted: bool, width: int, vocab: int
+) -> None:
     torch.manual_seed(441)
-    base = torch.nn.Linear(6144, 2176, bias=False, device="cuda", dtype=torch.bfloat16)
+    base = torch.nn.Linear(
+        width, vocab, bias=False, device="cuda", dtype=torch.bfloat16
+    )
     head = LoRALinear(
         base.requires_grad_(False), 8, num_adapters=3, slot_ranks=(8, 7, 32)
     )
     for slot in range(3):
         torch.nn.init.normal_(head.adapter_for_slot(slot).lora_B.weight, std=0.03)
-    ids = torch.randint(2176, (1, 435), device="cuda")
+    ids = torch.randint(vocab, (1, 435), device="cuda")
     slots = torch.tensor([[0] * 43 + [1] * 134 + [2] * 258], device="cuda")
-    states = torch.randn(*ids.shape, 6144, device="cuda", dtype=torch.bfloat16)
+    states = torch.randn(
+        *ids.shape, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
 
     def scores(start: int, stop: int) -> torch.Tensor:
         labels = ids[:, start:stop]
@@ -213,6 +220,8 @@ def test_chunked_head_packed_adapter_matches_standalone(adapted: bool) -> None:
         torch.testing.assert_close(
             packed[:, lo : hi - 1], scores(lo, hi), rtol=0, atol=0
         )
+    (dx,) = torch.autograd.grad(scores(43, 45).sum(), states)
+    assert dx.isfinite().all() and dx.count_nonzero()
 
 
 @pytest.mark.gpu(sm_min=80)

@@ -274,8 +274,8 @@ def _check_latents(rank: int) -> None:
     for a, b in ((together, separate[:, part]), (dx, ref[:, part])):
         assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()
 
-    # The second document selects from more than 512 compressed keys. A
-    # 130-row neighbor shifts both its key offsets and cuDNN's dKV planes.
+    # The second document selects from more than 512 compressed keys.
+    # Repacking shifts key offsets and may change cuDNN's dKV reductions.
     docs = PackedDocuments.from_lengths((260, 1036), x.device)
     batch = Microbatch(docs.position_ids, packed=docs)
     zigzag = prepare_microbatch(batch, group)["context_parallel"]
@@ -297,4 +297,9 @@ def _check_latents(rank: int) -> None:
         (packed_grad,) = torch.autograd.grad(actual, rows, delta)
         (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])
         torch.testing.assert_close(actual[:, 130:], expected, rtol=0, atol=0)
-        torch.testing.assert_close(packed_grad[:, 130:], solo_grad, rtol=0, atol=0)
+        error = (packed_grad[:, 130:].float() - solo_grad.float()).norm()
+        assert error < 0.02 * solo_grad.float().norm()
+
+        replay = run(rows, layout.shard)
+        (replayed_grad,) = torch.autograd.grad(replay, rows, delta)
+        torch.testing.assert_close(replayed_grad, packed_grad, rtol=0, atol=0)
