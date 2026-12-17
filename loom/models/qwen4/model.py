@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -87,15 +87,13 @@ class Qwen4Moe(Qwen3_5Moe):
             if isinstance(module, PLE)
         )
 
-    def requires_grad_(self, requires_grad: bool = True) -> Self:
-        super().requires_grad_(requires_grad)
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
         # Hard group selection has no adjoint, and the n-gram table stays on the host.
+        excluded = {self.get_parameter(name) for name in self.host_parameter_names}
         for module in self.modules():
             if isinstance(module, Attention):
-                module.indexer.requires_grad_(False)
-        for name in self.host_parameter_names:
-            self.get_parameter(name).requires_grad_(False)
-        return self
+                excluded.update(module.indexer.parameters())
+        return excluded
 
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         # Load all shards straight into the final host allocation. Each GPU
