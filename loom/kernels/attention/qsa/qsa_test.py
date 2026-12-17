@@ -85,16 +85,18 @@ def test_qsa_group_selection_and_masked_backward() -> None:
 
 @pytest.mark.gpu(sm=(100, 103))
 def test_sparse_qsa_suffix() -> None:
-    from .qsa_sparse import sparse_attention, sparse_offsets_fit
+    from .qsa_fa4 import attention
+    from .qsa_sparse import sparse_offsets_fit
 
     # A one-token prefix can push the padded page table past 2**31.
-    assert sparse_offsets_fit(262144, 16)
-    assert not sparse_offsets_fit(370688, 16)
+    assert sparse_offsets_fit(((262144, 262144),), 16, 2048)
+    assert not sparse_offsets_fit(((370688, 370688),), 16, 2896)
 
     # A CP suffix with an unaligned diagonal, a partial four-token page,
     # and a second dKV reduction chunk. Keep some whole key tiles empty.
     torch.manual_seed(391)
-    nq, nk = 4113, 5139
+    lengths = ((11, 17), (4113, 8227), (13, 13))
+    nq, nk = map(sum, zip(*lengths, strict=True))
     with torch.device("cuda"):
         q, k, v = (
             torch.randn(n, h, 256, dtype=torch.bfloat16, requires_grad=True)
@@ -106,9 +108,15 @@ def test_sparse_qsa_suffix() -> None:
         )
         flags[:, 1::4] = 0
         flags[:, 0] |= 1
-        key = torch.arange(nk)
-        keep = ((flags[:, key // 128] >> (key // 4 % 32)) & 1).bool()
-        keep &= key <= torch.arange(nk - nq, nk)[:, None]
+        masks = []
+        start = 0
+        for queries, keys in lengths:
+            key = torch.arange(keys)
+            words = flags[start : start + queries, key // 128]
+            keep = ((words >> (key // 4 % 32)) & 1).bool()
+            masks.append(keep & (key <= torch.arange(keys - queries, keys)[:, None]))
+            start += queries
+        keep = torch.block_diag(*masks)
 
     ref = F.scaled_dot_product_attention(
         q.float().transpose(0, 1),
@@ -121,11 +129,13 @@ def test_sparse_qsa_suffix() -> None:
     with _deterministic_training():
 
         def run() -> tuple[torch.Tensor, ...]:
-            out = sparse_attention(q, k, v, flags)
+            out = attention(q, k, v, lengths, flags)
             return out, *torch.autograd.grad(out, (q, k, v), dy)
 
         first = run()
         second = run()
+        with torch.no_grad():
+            assert torch.equal(first[0], attention(q, k, v, lengths, flags))
         for actual, repeated, target in zip(
             first, second, (ref, *expected), strict=True
         ):

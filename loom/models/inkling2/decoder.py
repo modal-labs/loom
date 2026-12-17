@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
+from loom.layers.adapter_routing import use_adapter_routing
 from loom.layers.context import contiguous_context
 
 from ..base import run_layer
@@ -298,12 +299,14 @@ class Decoder(nn.Module):
         images: ImageBatch | None = None,
     ) -> Tensor:
         # All convolutions need adjacent tokens. Switch once around the stack.
-        layout = contiguous_context(context_parallel)
+        layout = contiguous_context(context_parallel, per_document=False)
         cp = layout.shard
         hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
         hidden = layout.inject(hidden, images)
         sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
-        return layout.restore(self._decode(hidden, sequence))
+        with use_adapter_routing(layout.adapter_routing()):
+            hidden = self._decode(hidden, sequence)
+        return layout.restore(hidden)
 
     def _decode(self, hidden: Tensor, sequence: _Sequence) -> Tensor:
         blocks = (hidden,)

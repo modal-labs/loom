@@ -68,6 +68,53 @@ def test_fa4_sliding_window_boundary(path: str, window: int) -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
+def test_fa4_mirrored_mla_backward() -> None:
+    flash_attn_varlen_func = pytest.importorskip(
+        "flash_attn.cute"
+    ).flash_attn_varlen_func
+
+    torch.manual_seed(79)
+    # CP4 rank 1, two equally long Q runs over unequal KV prefixes.
+    width = 257
+    pairs = ((width, 2 * width), (width, 7 * width))
+    q, k, v = inputs = tuple(
+        torch.randn(
+            1, n * width, 24, d, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_()
+        for n, d in ((2, 192), (9, 192), (9, 128))
+    )
+    dy = torch.randn(1, 2 * width, 96, 128, device=q.device, dtype=q.dtype)[:, :, :24]
+    with _deterministic_training():
+        expected, _ = flash_attn_varlen_func(
+            q[0],
+            k[0],
+            v[0],
+            cu_seqlens_q=torch.tensor(
+                [0, width, 2 * width], device=q.device, dtype=torch.int32
+            ),
+            cu_seqlens_k=torch.tensor(
+                [0, 2 * width, 9 * width], device=q.device, dtype=torch.int32
+            ),
+            max_seqlen_q=512,
+            max_seqlen_k=7 * width,
+            causal=True,
+            deterministic=True,
+            disable_scheduler_metadata=True,
+            softmax_scale=0.071,
+        )
+        ref = torch.autograd.grad(expected, inputs, dy[0])
+        for _ in range(2):
+            out = fa4_attention(
+                q, k, v, 0.071, None, None, None, query_key_lengths=pairs
+            )
+            assert torch.equal(out[0].view(torch.int16), expected.view(torch.int16))
+            for got, want in zip(
+                torch.autograd.grad(out, inputs, dy), ref, strict=True
+            ):
+                assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@pytest.mark.gpu(sm=(100, 103))
 def test_fa4_wide_mqa_backward_is_repeatable() -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(73)

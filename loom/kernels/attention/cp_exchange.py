@@ -90,11 +90,27 @@ def _plan(
 
 @lru_cache(maxsize=16)
 def context_exchange(
-    documents: tuple[int, ...], size: int, rank: int, device: torch.device
+    documents: tuple[int, ...],
+    size: int,
+    rank: int,
+    device: torch.device,
+    *,
+    per_document: bool = True,
 ) -> ContextExchange:
-    """Redistribute each document from zigzag to contiguous shards."""
+    """Convert document zigzags into contiguous ranges of each document or the pack."""
     if any(n % (2 * size) or n <= 0 for n in documents):
         raise ValueError("each physical document length must be divisible by 2 × CP")
+    if not per_document and len(documents) > 1:
+        # Across the entire pack, a contiguous shard can start and end in
+        # different documents. Zigzag rows start in global token order.
+        ranks = np.arange(size)
+        source = np.repeat(
+            np.tile(np.concatenate((ranks, ranks[::-1])), len(documents)),
+            np.repeat(np.asarray(documents) // (2 * size), 2 * size),
+        ).reshape(size, -1)
+        dest = np.repeat(ranks, (source == rank).sum(axis=1))
+        return _plan(dest, source[rank], size, device)
+
     # Rank r sends chunks r and 2P-1-r, and receives 2r and 2r+1.
     widths = np.repeat(np.asarray(documents) // (2 * size), 2)
 
@@ -112,6 +128,14 @@ def context_exchange(
     )
 
 
+@dataclass(frozen=True)
+class _BoundaryRows:
+    splits: tuple[int, ...]
+    remote: Tensor
+    local: Tensor
+    padding: Tensor | None
+
+
 @lru_cache(maxsize=32)
 def aligned_context_exchange(
     widths: tuple[int, ...],
@@ -119,24 +143,93 @@ def aligned_context_exchange(
     rank: int,
     chunk: int,
     device: torch.device,
-) -> tuple[ContextExchange, tuple[int, ...]]:
-    """Move contiguous document cuts to the next whole chunk.
+) -> tuple[_BoundaryRows, _BoundaryRows, tuple[int, ...]]:
+    """Move each document cut to the next whole chunk, exchanging only its edges."""
+    width = np.asarray(widths)
+    # A short document fills consecutive ranks, leaving trailing ranks empty.
+    stride = np.maximum(chunk, width)
+    cuts = np.arange(rank, rank + 2)[:, None] * stride
+    start, end = np.minimum((cuts + chunk - 1) // chunk * chunk, size * width)
+    # An empty shard keeps one zero row so its document still has a state slot.
+    local = np.maximum(end - start, 1)
 
-    Each original shard has `width` tokens per document. A short document
-    fills consecutive ranks from rank zero, leaving only trailing ranks empty.
-    """
-    destinations, sources, local = [], [], []
-    for width in widths:
-        ends = np.arange(size + 1) * max(chunk, width)
-        ends = np.minimum((ends + chunk - 1) // chunk * chunk, size * width)
-        start, end = ends[rank : rank + 2]
-        rows = rank * width + np.arange(width)
-        destinations.append(np.searchsorted(ends[1:], rows, side="right"))
-        sources.append(np.arange(start, end) // width)
-        local.append(int(end - start))
+    def offsets(lengths: np.ndarray) -> np.ndarray:
+        return np.arange(lengths.sum()) - np.repeat(lengths.cumsum() - lengths, lengths)
 
-    plan = _plan(np.concatenate(destinations), np.concatenate(sources), size, device)
-    return plan, tuple(local)
+    # Original rows move to the rank owning their chunk's first token.
+    position = np.repeat(rank * width, width) + offsets(width)
+    dst = (position // chunk * chunk) // np.repeat(stride, width)
+    src = (np.repeat(start, local) + offsets(local)) // np.repeat(width, local)
+
+    def rows(peers: np.ndarray, other: np.ndarray) -> _BoundaryRows:
+        # A peer equal to size denotes a padding row past the document end.
+        remote = np.flatnonzero((peers != rank) & (peers < size))
+        remote = remote[peers[remote].argsort(kind="stable")]
+        splits = np.bincount(peers[remote], minlength=size)
+        own = np.zeros_like(peers)
+        own[peers == rank] = np.flatnonzero(other == rank)
+        padding = np.flatnonzero(peers == size)
+        return _BoundaryRows(
+            tuple(splits.tolist()),
+            torch.from_numpy(remote).to(device, non_blocking=True),
+            torch.from_numpy(own).to(device, non_blocking=True),
+            torch.from_numpy(padding).to(device, non_blocking=True)
+            if len(padding)
+            else None,
+        )
+
+    return rows(dst, src), rows(src, dst), tuple(local.tolist())
+
+
+def _move_boundaries(
+    src: _BoundaryRows,
+    dst: _BoundaryRows,
+    group: dist.ProcessGroup,
+    inputs: tuple[Tensor, ...],
+) -> tuple[Tensor, ...]:
+    # Keep full-width tensors separate. Only concatenate the few rows that
+    # cross CP boundaries, then populate each local output in scan order.
+    rows = [x[0].flatten(1) for x in inputs]
+    edges = [x.index_select(0, src.remote) for x in rows]
+    wire = torch.cat(edges, -1) if len(edges) > 1 else edges[0]
+    received = _exchange(wire, dst.splits, src.splits, group)
+    parts = received.split([x.size(1) for x in rows], -1)
+    result = []
+    for x, edge, original in zip(rows, parts, inputs, strict=True):
+        out = x.index_select(0, dst.local)
+        if len(dst.remote):
+            out.index_copy_(0, dst.remote, edge)
+        if dst.padding is not None:
+            out.index_fill_(0, dst.padding, 0)
+        result.append(out.view(1, -1, *original.shape[2:]))
+    return tuple(result)
+
+
+class _AlignCtx(FunctionCtx):
+    src: _BoundaryRows
+    dst: _BoundaryRows
+    group: dist.ProcessGroup
+
+
+class AlignBoundaries(Function):
+    """The inverse row exchange is the adjoint, with no reductions."""
+
+    @staticmethod
+    def forward(
+        ctx: _AlignCtx,
+        src: _BoundaryRows,
+        dst: _BoundaryRows,
+        group: dist.ProcessGroup,
+        *inputs: Tensor,
+    ) -> tuple[Tensor, ...]:
+        ctx.src, ctx.dst, ctx.group = src, dst, group
+        return _move_boundaries(src, dst, group, inputs)
+
+    @staticmethod
+    def backward(
+        ctx: _AlignCtx, *grads: Tensor
+    ) -> tuple[None, None, None, *tuple[Tensor, ...]]:
+        return None, None, None, *_move_boundaries(ctx.dst, ctx.src, ctx.group, grads)
 
 
 class _RedistributeCtx(FunctionCtx):

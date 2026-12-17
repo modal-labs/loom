@@ -13,39 +13,6 @@ from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
 
 
-@triton.jit
-def _router_mm(
-    X: tl.tensor,
-    W: tl.tensor,
-    Y: tl.tensor,
-    rows: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    M_TILE: tl.constexpr,
-    N_TILE: tl.constexpr,
-    K_TILE: tl.constexpr,
-) -> None:
-    m = tl.program_id(0) * M_TILE + tl.arange(0, M_TILE)
-    n = tl.program_id(1) * N_TILE + tl.arange(0, N_TILE)
-    acc = tl.full((M_TILE, N_TILE), 0, tl.float32)
-    for block in range(tl.cdiv(K, K_TILE)):
-        k = block * K_TILE + tl.arange(0, K_TILE)
-        x = tl.load(
-            X + m[:, None] * K + k[None, :],
-            (m[:, None] < rows) & (k[None, :] < K),
-            0.0,
-        )
-        w = tl.load(
-            W + k[:, None] + n[None, :] * K,
-            (k[:, None] < K) & (n[None, :] < N),
-            0.0,
-        )
-        acc = tl.dot(x.to(tl.float32), w.to(tl.float32), acc, input_precision="ieee")
-    tl.store(
-        Y + m[:, None] * N + n[None, :], acc, (m[:, None] < rows) & (n[None, :] < N)
-    )
-
-
 class _RouterCtx(FunctionCtx[Tensor]):
     dtype: torch.dtype
 
@@ -55,15 +22,33 @@ class _FrozenProjection(Function):
     def forward(ctx: _RouterCtx, x: Tensor, weight: Tensor) -> Tensor:
         n, k = weight.shape
         rows = x.reshape(-1, k).contiguous()
-        out = x.new_empty((*x.shape[:-1], n), dtype=torch.float32)
-        m_tile, n_tile = 64, 64 if n >= 64 else 16
-        grid = triton.cdiv(len(rows), m_tile), triton.cdiv(n, n_tile)
-        _router_mm[grid](
-            rows, weight.contiguous(), out, len(rows), n, k, m_tile, n_tile, 32
-        )
         ctx.save_for_backward(weight)
         ctx.dtype = x.dtype
-        return out
+        # Fix the reduction order across packed lengths. Keep the scores in
+        # FP32 through expert selection, including for BF16 tensor-core inputs.
+        if (
+            x.dtype == weight.dtype == torch.bfloat16
+            and k % 8 == n % 8 == 0
+            and torch.cuda.get_device_capability(x.device)[0] >= 9
+        ):
+            from ..quack import gemm
+
+            out = gemm(
+                rows, weight.contiguous().T, out_dtype=torch.float32, tuned=False
+            )
+            return out.view(*x.shape[:-1], n)
+
+        # FP32 cuBLAS can split K on small shapes. Use identical geometry
+        # even on the final tile, with no downcast for FP32 operands.
+        tile = 4096
+        out = x.new_empty((len(rows) + (-len(rows) % tile), n), dtype=torch.float32)
+        wt = weight.float().T
+        for start in range(0, len(rows), tile):
+            block = rows[start : start + tile]
+            if len(block) < tile:
+                block = F.pad(block, (0, 0, 0, tile - len(block)))
+            torch.mm(block.float(), wt, out=out[start : start + tile])
+        return out[: len(rows)].view(*x.shape[:-1], n)
 
     @staticmethod
     def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor, None]:
@@ -216,8 +201,8 @@ class _SigmoidTopK(Function):
         cached: tuple[Tensor, Tensor] | None,
     ) -> tuple[Tensor, Tensor]:
         if cached is None:
-            # Keep the FP32 projection. A BF16 tensor-core reduction can
-            # change near ties even with FP32 output.
+            # Match the uncached router on the first forward and reuse its
+            # discrete choices for checkpoint recomputation.
             logits = router_projection(x, weight)
             rows, experts = logits.shape
             probs = logits.new_empty((rows, k))

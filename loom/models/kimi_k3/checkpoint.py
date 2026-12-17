@@ -51,6 +51,7 @@ class KimiConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class KimiPreset(ModelPreset):
+    recurrent_chunk_size = 64
     has_experts = True
     custom_tokenizer = True
     config: KimiConfig

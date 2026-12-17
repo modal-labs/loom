@@ -10,8 +10,10 @@ from torch.nn import functional as F
 
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
+from .lora import weight_gradient
 from .moe.activation import _decode_blocks, _gate_terms
 from .moe.gated_mxfp8_backward import _save_preact_mxfp8
+from .moe.grouped_linear import grouped_mm, grouped_weight_gradient
 
 
 @triton.jit
@@ -122,11 +124,7 @@ class SwiGLU(Function):
             return (F.linear(act, down),)
         if down_a is None:
             return (act,)
-        low = (
-            F.grouped_mm(act, down_a.mT, offs=ends)
-            if ends is not None
-            else act @ down_a.T
-        )
+        low = grouped_mm(act, down_a.mT, ends) if ends is not None else act @ down_a.T
         return act, low
 
     @staticmethod
@@ -139,9 +137,7 @@ class SwiGLU(Function):
         delta = None
         if down_a is not None:
             dl = dlows[0].contiguous()
-            delta = (
-                F.grouped_mm(dl, down_a, offs=ends) if ends is not None else dl @ down_a
-            )
+            delta = grouped_mm(dl, down_a, ends) if ends is not None else dl @ down_a
         replay = torch.empty_like(grad) if any(ctx.needs_input_grad[5:]) else None
         with torch.cuda.device(grad.device):
             _dense_swiglu_backward[(triton.cdiv(grad.numel(), 512),)](
@@ -164,8 +160,8 @@ class SwiGLU(Function):
             else:
                 dl = dlows[0]
                 da = (
-                    F.grouped_mm(dl.T, replay, offs=ends)
-                    if ends is not None
-                    else dl.T @ replay
+                    weight_gradient(dl, replay)
+                    if ends is None
+                    else grouped_weight_gradient(dl, replay, ends)
                 )
         return dgate, dup, None, None, None, dw, da

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -111,7 +112,8 @@ def _compare_cp(rank: int, rendezvous: str) -> None:
     dist.init_process_group("nccl", rank=rank, world_size=4, init_method=rendezvous)
     try:
         pair, _ = dist.new_subgroups(group_size=2)
-        for tokens, padded in ((1000, 1024), (8304, 8304)):
+        for lengths, padded in (((1000,), 1024), ((1032, 31976), 33008)):
+            tokens = sum(lengths)
             inputs = _inputs(padded)
             for x in inputs:
                 dist.broadcast(x, 0)
@@ -119,7 +121,7 @@ def _compare_cp(rank: int, rendezvous: str) -> None:
                 x[:, :tokens].contiguous().requires_grad_() for x in inputs[:5]
             )
             decay, bias = inputs[5:]
-            reference = delta_rule(*full, log_decay=decay, dt_bias=bias)
+            reference = delta_rule(*full, log_decay=decay, dt_bias=bias, widths=lengths)
             if tokens < padded:
                 # The decoder never sees the trainer's random final padding.
                 if rank == 0:
@@ -136,20 +138,36 @@ def _compare_cp(rank: int, rendezvous: str) -> None:
             for group in (dist.group.WORLD, pair):
                 assert group is not None
                 for length in (tokens, padded) if padded != tokens else (tokens,):
-                    width = length // group.size()
-                    start = group.rank() * width
-                    part = slice(start, start + width)
+                    # Exercise both short and locally partitioned documents in
+                    # one pack. A CP rank owns a different slice of each.
+                    docs = (length,) if length != tokens else lengths
+                    widths = tuple(n // group.size() for n in docs)
+                    indices = torch.arange(length, device="cuda").split(docs)
+                    part = torch.cat(
+                        [doc.chunk(group.size())[group.rank()] for doc in indices]
+                    )
                     local = tuple(
                         x[:, part].detach().requires_grad_() for x in inputs[:5]
                     )
-                    output = delta_rule(
-                        *local, log_decay=decay, dt_bias=bias, group=group
+                    scan = partial(
+                        delta_rule,
+                        *local,
+                        log_decay=decay,
+                        dt_bias=bias,
+                        group=group,
+                        widths=widths,
                     )
-                    target = reference[:, part]
+                    output = scan()
+                    target = reference[:, part[part < tokens]]
                     _assert_bits(output[:, : target.size(1)], target)
                     if length == tokens:
                         actual = torch.autograd.grad(output, local, dy[:, part])
-                        for grad, expected in zip(actual, gradients, strict=True):
+                        replay = scan()
+                        repeated = torch.autograd.grad(replay, local, dy[:, part])
+                        for grad, again, expected in zip(
+                            actual, repeated, gradients, strict=True
+                        ):
+                            _assert_bits(grad, again)
                             want = expected[:, part].float()
                             assert (grad.float() - want).norm() <= 0.015 * want.norm()
     finally:

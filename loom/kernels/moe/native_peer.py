@@ -17,6 +17,7 @@ from ...layers.moe import _project_source
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from ..lora import lora_linear
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from ..triton_utils import next_power_of_2
 from .activation import _GatedNVFP4, gated_activation
@@ -1023,7 +1024,7 @@ def native_peer_moe(
         if reduced is None:
             reduced = factor(act, down_a)
         residual = (
-            F.linear(reduced, down_b)
+            lora_linear(reduced, down_b)
             if adapter_slots is None
             else factor(reduced, down_b)
         )

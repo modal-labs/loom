@@ -228,7 +228,11 @@ def test_mixed_rank_projections_match_standalone() -> None:
             dx, da, db = torch.autograd.grad(y, (rows, a, b), dy[s])
         return y, dx, da, db
 
-    scores, dx, da, db = run(slice(None))
-    torch.testing.assert_close(
-        (scores[span], dx[span], da, db), run(span), rtol=0, atol=0
-    )
+    full = run(slice(None))
+    solo = run(span)
+    # A single bank permits split-K for dW. Each layout must replay exactly.
+    torch.testing.assert_close(run(slice(None)), full, rtol=0, atol=0)
+    torch.testing.assert_close(run(span), solo, rtol=0, atol=0)
+    torch.testing.assert_close(full[0][span], solo[0], rtol=0, atol=0)
+    for got, ref in zip((full[1][span], *full[2:]), solo[1:], strict=True):
+        assert (got - ref).float().norm() < 0.01 * ref.float().norm()

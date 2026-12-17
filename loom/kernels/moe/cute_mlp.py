@@ -21,6 +21,7 @@ from torch.nn import functional as F
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
 from .torch_mlp import is_native_weight
 
@@ -306,7 +307,7 @@ class _RoutedMLP(Function):
         if down_a is not None:
             assert down_b is not None
             if reduced is not None:
-                d_down_b = grad.T @ reduced
+                d_down_b = weight_gradient(grad, reduced)
             if need[5] or need_preact:
                 d_reduced = grad @ down_b
                 if need[5]:
@@ -493,7 +494,7 @@ def _pointwise_mlp(
 
         def project_and_mix(x: Tensor, w: Tensor, reduced: Tensor, b: Tensor) -> Tensor:
             values = _ExpertProjection.apply(
-                x, w, cu, config, None, F.linear(reduced, b)
+                x, w, cu, config, None, lora_linear(reduced, b)
             )
             return combine(values)
 
@@ -511,7 +512,7 @@ def _pointwise_mlp(
     if low is not None and down_bias is None and isinstance(down, Tensor):
         assert down_b is not None
         return _ExpertProjection.apply(
-            act, down, cu, config, None, F.linear(low, down_b)
+            act, down, cu, config, None, lora_linear(low, down_b)
         )
     out = project(act, down)
     if down_bias is not None:
@@ -521,7 +522,7 @@ def _pointwise_mlp(
         assert down_b is not None
         if low is None:
             low = _FactorProjection.apply(act, down_a, cu)
-        out = out + F.linear(low, down_b)
+        out = out + lora_linear(low, down_b)
     return out
 
 
@@ -711,7 +712,7 @@ def routed_mlp(
     if lora is not None:
         gate_a, gate_b, up_a, up_b, down_a, down_b = lora
         if shared_reduced is None:
-            shared_reduced = F.linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
+            shared_reduced = lora_linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
         # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
         # Pad operands only; checkpoint tensors and their gradients retain r.
         extra = -rank % 8

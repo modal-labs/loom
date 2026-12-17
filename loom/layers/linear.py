@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
-from ..kernels.autograd import Function, FunctionCtx
+from ..kernels.lora import NormReplay, lora_linear
 from ..numerics import DType
 from ..tracing import adapter_range
 from .adapter_routing import AdapterRouting, current_adapter_routing
@@ -52,35 +52,7 @@ def normalized_input(x: Tensor, normalize: Callable[[Tensor], Tensor]) -> Tensor
     return out
 
 
-class _ReplayContext(FunctionCtx[Tensor, Tensor]):
-    normalize: Callable[[Tensor], Tensor]
-
-
-class _ReplayLinear(Function):
-    """Use the normal input edge for dX. Only dA needs to replay normalization."""
-
-    @staticmethod
-    def forward(
-        ctx: _ReplayContext,
-        x: Tensor,
-        weight: Tensor,
-        residual: Tensor,
-        normalize: Callable[[Tensor], Tensor],
-    ) -> Tensor:
-        ctx.save_for_backward(weight, residual)
-        ctx.normalize = normalize
-        return F.linear(x, weight)
-
-    @staticmethod
-    def backward(
-        ctx: _ReplayContext, grad: Tensor
-    ) -> tuple[Tensor, Tensor, None, None]:
-        weight, residual = ctx.saved_tensors
-        rows = ctx.normalize(residual).reshape(-1, weight.size(1))
-        return grad @ weight, grad.reshape(-1, weight.size(0)).T @ rows, None, None
-
-
-def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
+def _replay_input(x: Tensor, weight: Tensor) -> NormReplay | None:
     replay = _replay.get()
     if replay is not None and replay.current is not None and weight.requires_grad:
         out, residual, normalize = replay.current
@@ -93,8 +65,12 @@ def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
             and x.is_set_to(out.view_as(x))
             and not torch.is_autocast_enabled(x.device.type)
         ):
-            return _ReplayLinear.apply(x, weight, residual.detach(), normalize)
-    return F.linear(x, weight)
+            return residual.detach(), normalize
+    return None
+
+
+def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
+    return lora_linear(x, weight, replay=_replay_input(x, weight))
 
 
 def _project(
@@ -317,6 +293,8 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             pad = self.padded_rank - factors.rank
             a.append(F.pad(left, (0, 0, 0, pad)) if pad else left)
             b.append(F.pad(right, (0, pad)) if pad else right)
+        if len(a) == 1:
+            return a[0].unsqueeze(0), b[0].unsqueeze(0)
         return torch.stack(a), torch.stack(b)
 
     def _update(self, x: Tensor, factors: _LinearFactors) -> Tensor:
@@ -347,8 +325,6 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     def forward(self, x: Tensor) -> Tensor:
         routing = current_adapter_routing()
         if routing is not None and x.numel():
-            if x.numel() // x.size(-1) != routing.slots.numel():
-                raise ValueError("dense LoRA requires one adapter slot per input row")
             return _packed_projections(x, (self,), routing)[0]
         base = _project(x, self.weight, self.bias, self.compute_dtypes.get("weight"))
         return base + self._update(x, self)
@@ -367,13 +343,17 @@ class BF16Adapters:
         a = self.a if paired is None else torch.cat((self.a, paired.a), dim=-2)
         if self.ends is None:
             return project_lora_a(rows, a)
-        return F.grouped_mm(rows, a.mT, offs=self.ends)
+        from ..kernels.moe.grouped_linear import grouped_linear
+
+        return grouped_linear(rows, a, self.ends)
 
     def project(self, rows: Tensor, low: Tensor) -> Tensor:
         out = _project(rows, self.weight)
         if self.ends is None:
             return out.addmm_(low, self.b.T)
-        return out.add_(F.grouped_mm(low.contiguous(), self.b.mT, offs=self.ends))
+        from ..kernels.moe.grouped_linear import grouped_linear
+
+        return grouped_linear(low, self.b, self.ends, residual=out)
 
 
 def _plain_bf16(
@@ -444,6 +424,8 @@ def _packed_projections(
     """Share the input read and dX reduction for projections with the same input."""
     from ..kernels.moe.grouped_linear import grouped_linear
 
+    if x.numel() // x.size(-1) != routing.slots.numel():
+        raise ValueError("dense LoRA requires one adapter slot per input row")
     bases = tuple(
         _project(x, layer.weight, layer.bias, layer.compute_dtypes.get("weight"))
         for layer in layers
@@ -458,17 +440,22 @@ def _packed_projections(
     with torch.autocast(x.device.type, enabled=False) if override else nullcontext():
         name = "qkv" if len(layers) > 1 else layers[0].projection
         with adapter_range(f"{name}.A"):
-            low = grouped_linear(x.flatten(0, -2).to(a_dtype), left, routing.ends)
+            rows = x.flatten(0, -2).to(a_dtype)
+            low = grouped_linear(
+                rows, left, routing.ends, replay=_replay_input(rows, left)
+            )
         parts = low.split([a.size(1) for a in weights], dim=1)
         results = []
         for layer, base, part, (_, b) in zip(layers, bases, parts, banks, strict=True):
             with adapter_range(f"{layer.projection}.B"):
-                delta = grouped_linear(
-                    part.to(b_dtype) if override else part, b, routing.ends
-                )
-            if override:
-                delta = delta.to(x.dtype)
-            results.append(base + delta.view_as(base))
+                if override:
+                    delta = grouped_linear(part.to(b_dtype), b, routing.ends)
+                    result = base + delta.to(x.dtype).view_as(base)
+                else:
+                    result = grouped_linear(
+                        part, b, routing.ends, residual=base.flatten(0, -2)
+                    ).view_as(base)
+            results.append(result)
         return tuple(results)
 
 

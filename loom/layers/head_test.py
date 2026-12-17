@@ -220,7 +220,14 @@ def test_chunked_head_packed_adapter_matches_standalone(
         torch.testing.assert_close(
             packed[:, lo : hi - 1], scores(lo, hi), rtol=0, atol=0
         )
-    (dx,) = torch.autograd.grad(scores(43, 45).sum(), states)
+    inputs = [states]
+    if adapted:
+        adapter = head.adapter_for_slot(1)
+        inputs.extend([adapter.lora_A.weight, adapter.lora_B.weight])
+    grads = torch.autograd.grad(scores(43, 45).sum(), inputs)
+    replay = torch.autograd.grad(scores(43, 45).sum(), inputs)
+    torch.testing.assert_close(grads, replay, atol=0, rtol=0)
+    dx = grads[0]
     assert dx.isfinite().all() and dx.count_nonzero()
 
 

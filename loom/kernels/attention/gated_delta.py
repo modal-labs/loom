@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from .recurrent import handoff
+from .recurrent import handoff, terminal_gradient
 
 
 class _DirectContext(
@@ -64,7 +66,7 @@ class _DirectScan(Function):
             return y, state
 
         shape = (len(cu) - 1, v.size(2), k.size(-1), v.size(-1))
-        y, initial = handoff(group, shape, q.device, scan)
+        (y, _), initial = handoff(group, shape, q.device, scan)
         # Recompute the local chunk states in backward. Saving them all
         # would keep a full K x V matrix per head per 64 tokens per layer.
         ctx.group = group
@@ -77,40 +79,78 @@ class _DirectScan(Function):
         ctx: _DirectContext, do: Tensor
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, None, None]:
         from flash_qla.ops.gated_delta_rule.chunk import (
+            CHUNK_SIZE,
+            aggregate_card_state,
+            build_cp_context,
             chunk_gated_delta_rule_bwd,
+            correct_initial_states,
+            correct_terminal_states,
             fused_gdr_dh,
+            fused_gdr_h,
         )
 
         q, k, v, g, b, a, cu, initial = ctx.saved_tensors
         group = ctx.group
         do = do.contiguous()
-        rank = group.rank()
-        # Only the terminal state gradients depend on later ranks. Once
-        # they are known the full local backwards can run concurrently.
-        terminal = None
-        for peer in range(group.size() - 1, 0, -1):
-            if rank == peer:
-                _, dh = fused_gdr_dh(
-                    q,
-                    k,
-                    a,
-                    g,
-                    b,
-                    do,
-                    dht=terminal,
-                    output_dh0=True,
-                    output_dh=False,
-                    scale=ctx.scale,
-                    cu_seqlens=cu,
-                )
-            else:
-                dh = q.new_empty(
-                    (len(cu) - 1, v.size(2), k.size(-1), v.size(-1)),
-                    dtype=torch.float32,
-                )
-            dist.broadcast(dh, group=group, group_src=peer)
-            if rank == peer - 1:
-                terminal = dh
+        # Split long documents into parallel local partitions only in backward.
+        # Each partition first computes dH_in assuming zero dH_out.
+        cp = build_cp_context(cu, enable_inter=False, num_v_heads=v.size(2))
+        if cp.is_intra:
+            cu = cast(torch.LongTensor, cp.intra_cp_cu_seqlens)
+        _, dh = fused_gdr_dh(
+            q,
+            k,
+            a,
+            g,
+            b,
+            do,
+            output_dh0=True,
+            output_dh=False,
+            scale=ctx.scale,
+            cu_seqlens=cu,
+        )
+        grad = dh
+        transition = None
+        if cp.is_intra or group.size() > 2:
+            # Reconstruct the state transition over *all* chunks. FlashQLA's
+            # gate-decay heuristic could otherwise skip a long-range gradient.
+            chunks = (cu.diff() + CHUNK_SIZE - 1) // CHUNK_SIZE
+            _, h, matrix = fused_gdr_h(
+                k,
+                v,
+                a,
+                g,
+                b,
+                output_h=False,
+                output_final_state=True,
+                cu_seqlens=cu,
+                num_warmup_chunks=cast(
+                    torch.LongTensor, chunks[:, None].expand(-1, v.size(2)).contiguous()
+                ),
+            )
+            transition = matrix
+        if cp.is_intra:
+            # Start from the actual forward boundary and fold the local
+            # partitions back into a single summary per document.
+            mask = torch.ones(h.shape[:2], dtype=torch.bool, device=h.device)
+            rows = cp.seq_map_r2c
+            assert rows is not None
+            initial = correct_initial_states(initial, h, matrix, mask, rows)
+            grad, _ = aggregate_card_state(
+                dh,
+                matrix,
+                mask,
+                rows,
+                reverse=True,
+                transpose_m=True,
+                compute_m=False,
+            )
+            if group.size() > 2:
+                _, transition = aggregate_card_state(h, matrix, mask, rows)
+
+        terminal = terminal_gradient(grad, transition, group, state_v_first=False)
+        if cp.is_intra:
+            terminal = correct_terminal_states(terminal, dh, matrix, mask, rows)
         dq, dk, dv, db, dg, _ = chunk_gated_delta_rule_bwd(
             q,
             k,

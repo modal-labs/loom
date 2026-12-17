@@ -166,5 +166,8 @@ def test_grouped_mlp_matches_single_adapter(fp8: bool) -> None:
         for layer in (gate, up, down):
             for i, rank in enumerate(ranks):
                 layer.adapter_for_slot(i).rank = rank
-        out, dx, *dw = run(slice(None))
-        torch.testing.assert_close((out[span], dx[span], *dw), expected, rtol=0, atol=0)
+        full = run(slice(None))
+        torch.testing.assert_close(run(slice(None)), full, rtol=0, atol=0)
+        torch.testing.assert_close(full[0][span], expected[0], rtol=0, atol=0)
+        for got, ref in zip((full[1][span], *full[2:]), expected[1:], strict=True):
+            assert (got - ref).float().norm() < 0.01 * ref.float().norm()

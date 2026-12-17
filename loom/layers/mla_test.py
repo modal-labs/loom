@@ -166,7 +166,13 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
         return out
 
     with _deterministic_training():
+        if not sparse:
+            with torch.no_grad():
+                full_heads = forward(local)
+            layers[0].checkpoint_heads = True
         y = checkpoint(forward, local, use_reentrant=False)
+        if not sparse:
+            torch.testing.assert_close(y, full_heads, rtol=0, atol=0)
         out, shared = layers[1](y, None, shard, cached)
         assert (cached is not None) == sparse
         assert shared is cached

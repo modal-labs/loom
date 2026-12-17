@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.cp_attention import context_parallel_attention
+from ..kernels.attention.cp_attention import Attention, context_parallel_attention
 from ..kernels.attention.cp_gather import GatherKV, query_regions
 from ..kernels.attention.mla_pack import pack_mla_kv
 from ..kernels.attention.sparse_mla.latent_rope import latent_rope
@@ -202,6 +203,7 @@ class MLA(nn.Module):
     """
 
     save_values = False
+    checkpoint_heads = False
 
     def __init__(
         self,
@@ -272,13 +274,41 @@ class MLA(nn.Module):
         table = torch.stack((phase.cos(), phase.sin()), -1).flatten(1)
         return table if self.rotary_scale == 1 else table * self.rotary_scale
 
-    def _expand_kv(self, k: Tensor, extra: Tensor) -> tuple[Tensor, Tensor]:
-        kv = self.kv_b_proj(k.squeeze(2)).unflatten(-1, (self.heads, -1))
-        return pack_mla_kv(
-            kv,
-            extra,
-            self.nope,
-            save_values=self.save_values and torch.is_grad_enabled(),
+    def _dense_attention(
+        self, q: Tensor, latent: Tensor, extra: Tensor, attend: Attention
+    ) -> Tensor:
+        latent = latent.squeeze(2)
+        if not self.checkpoint_heads:
+            kv = self.kv_b_proj(latent).unflatten(-1, (self.heads, -1))
+            k, v = pack_mla_kv(
+                kv,
+                extra,
+                self.nope,
+                save_values=self.save_values and torch.is_grad_enabled(),
+            )
+            return attend(q, k, v)
+
+        # A 256K prefix expands to over 15 GiB of K/V on K3. Share one CP
+        # gather and replay a fixed group of heads at a time in backward.
+        def block(query: Tensor, weight: Tensor, x: Tensor, tail: Tensor) -> Tensor:
+            kv = F.linear(x, weight).unflatten(-1, (query.size(2), -1))
+            return attend(query, *pack_mla_kv(kv, tail, self.nope))
+
+        weight = self.kv_b_proj.weight.unflatten(0, (self.heads, -1))
+        return torch.cat(
+            [
+                checkpoint(
+                    block,
+                    query,
+                    w.flatten(0, 1),
+                    latent,
+                    extra,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+                for query, w in zip(q.chunk(4, dim=2), weight.chunk(4), strict=True)
+            ],
+            dim=2,
         )
 
     def forward(
@@ -316,7 +346,7 @@ class MLA(nn.Module):
                 group=cp.group if cp is not None else None,
                 packed=packed,
                 scaling=self.scale,
-                expand_kv=self._expand_kv,
+                latent_attention=self._dense_attention,
             )
             return self._output(x, out.flatten(2)), None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(

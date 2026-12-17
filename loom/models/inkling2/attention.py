@@ -137,6 +137,14 @@ def _normalize_projections(
     return query, key, value, relative
 
 
+_compiled_normalize = torch.compile(
+    _normalize_projections,
+    fullgraph=True,
+    dynamic=True,
+    options={"emulate_precision_casts": True},
+)
+
+
 class _RelativeLogits(nn.Module):
     def __init__(self, dim: int, extent: int) -> None:
         super().__init__()
@@ -191,8 +199,8 @@ class Attention(nn.Module):
         else:
             key = self.k_sconv(key, positions, context_parallel)
             value = self.v_sconv(value, positions, context_parallel)
-        # Avoid shape-specific compiled reductions when the pack changes.
-        query, key, value, relative = _normalize_projections(
+        normalize = _compiled_normalize if key.is_cuda else _normalize_projections
+        query, key, value, relative = normalize(
             self.wq_du(q_input),
             key,
             value,

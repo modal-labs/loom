@@ -365,6 +365,21 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
     zigzag, cp = local["input_ids"], local["context_parallel"]
     routing = AdapterRouting.from_tokens(local["adapter_slots"], zigzag, 4)
     x = zigzag.unsqueeze(-1).expand(-1, -1, 512).to(torch.bfloat16).requires_grad_()
+    # A convolution-only stack needs one contiguous range of the entire
+    # pack. The shard boundary can now bisect an adapter's span.
+    whole = contiguous_context(cp, per_document=False)
+    with use_adapter_routing(routing):
+        mapped = whole.adapter_routing()
+        assert mapped is not None
+        expected_slots = whole.to_contiguous(local["adapter_slots"])
+        torch.testing.assert_close(mapped.slots, expected_slots.flatten())
+        assert (
+            mapped.spans == AdapterRouting.from_tokens(expected_slots, zigzag, 4).spans
+        )
+        ordered = whole.to_contiguous(zigzag)
+        torch.testing.assert_close(ordered, ids.chunk(size, dim=1)[rank])
+        torch.testing.assert_close(whole.restore(ordered), zigzag)
+
     layout = contiguous_context(cp)
     with use_adapter_routing(routing):
         shard = layout.shard

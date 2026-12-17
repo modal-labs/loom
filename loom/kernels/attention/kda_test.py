@@ -64,18 +64,25 @@ def _compare(rank: int, rendezvous: str) -> None:
             replay = local_scan()
             torch.testing.assert_close(replay, out, rtol=0, atol=0)
             grads = torch.autograd.grad(replay, local, dy[:, part])
-            for grad, target in zip(grads, ref, strict=True):
+            repeated = torch.autograd.grad(out, local, dy[:, part])
+            for grad, again, target in zip(grads, repeated, ref, strict=True):
+                assert torch.equal(
+                    grad.contiguous().view(torch.uint8),
+                    again.contiguous().view(torch.uint8),
+                )
                 grad_ref = target[:, part].float()
                 assert (grad.float() - grad_ref).norm() <= 0.03 * grad_ref.norm()
 
             # A short neighbor leaves a zero-width shard after alignment.
-            # A long neighbor crosses the 8192-token cuDNN call boundary.
-            with torch.no_grad():
-                packed = (torch.cat((x[:, :18], x, x[:, -14:]), 1) for x in local)
-                combined = scan(*packed, group=group, widths=(18, width, 14))
-                torch.testing.assert_close(
-                    combined[:, 18 : 18 + width], out, rtol=0, atol=0
-                )
+            # The long document can trigger automatic splits in cuDNN.
+            packed = tuple(torch.cat((x[:, :18], x, x[:, -14:]), 1) for x in local)
+            combined = scan(*packed, group=group, widths=(18, width, 14))
+            middle = combined[:, 18 : 18 + width]
+            torch.testing.assert_close(middle, out, rtol=0, atol=0)
+            packed_grads = torch.autograd.grad(middle, packed, dy[:, part])
+            for grad, target in zip(packed_grads, grads, strict=True):
+                diff = grad[:, 18 : 18 + width].float() - target.float()
+                assert diff.norm() <= 0.03 * target.float().norm()
     finally:
         dist.destroy_process_group()
 

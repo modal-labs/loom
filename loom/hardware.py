@@ -59,12 +59,14 @@ def require_peer_access(ep: int) -> None:
             f"EP{ep} requires all local GPUs to be visible to each rank "
             f"(world size {world}, local size {local}, visible GPUs {visible})"
         )
+    # The capability query initializes CUDA before the fabric driver calls.
+    # device_count() alone can use NVML without initializing the driver.
+    family = require_training_gpu(torch.device("cuda", 0))
     if local % ep and (ep % local or not _single_fabric(world // local, local)):
         raise ValueError(
             f"EP{ep} spans hosts and requires one verified NVLink fabric. "
             f"Choose an EP size that divides the {local} GPUs per host."
         )
-    family = require_training_gpu(torch.device("cuda", 0))
     for i in range(1, local):
         if training_gpu_family(i) != family:
             raise ValueError("Peer EP requires GPUs of the same supported family")

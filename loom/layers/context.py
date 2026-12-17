@@ -17,7 +17,7 @@ from ..kernels.attention.cp_exchange import (
 )
 from ..multimodal import ImageBatch
 from ..parallelism import ContextShard, ContiguousShard
-from .adapter_routing import current_adapter_routing
+from .adapter_routing import AdapterRouting, current_adapter_routing
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,6 +81,31 @@ class DecoderContext:
         """Restore attention rows. Both layouts preserve the same adapter spans."""
         return self.restore(x), self.original or self.shard
 
+    def adapter_routing(self) -> AdapterRouting | None:
+        """Map sorted adapter spans when a contiguous shard cuts across the pack."""
+        routing = current_adapter_routing()
+        cp = self.shard
+        if (
+            routing is None
+            or len(routing.spans) < 2
+            or self.plan is None
+            or cp is None
+            or cp.packed is None
+            or isinstance(cp, SegmentedShard)
+        ):
+            return routing
+        # Every zigzag rank owns exactly 1 / size of each document.
+        # Expand the CPU bounds and clip them to this rank without a device sync.
+        size = cp.group.size()
+        start, stop = cp.start, cp.start + cp.position_ids.size(1)
+        spans = tuple(
+            (slot, max(0, lo * size - start), min(stop, hi * size) - start)
+            for slot, lo, hi in routing.spans
+            if lo * size < stop and start < hi * size
+        )
+        indices = torch.arange(start, stop, device=routing.slots.device) // size
+        return AdapterRouting(routing.slots.index_select(0, indices), spans)
+
     def inject(self, hidden: Tensor, images: ImageBatch | None) -> Tensor:
         """Place image rows on their current owners before residual expansion."""
         if images is None:
@@ -117,7 +142,9 @@ class DecoderContext:
         return Redistribute.apply(x, self.plan, self.shard.group, restore)
 
 
-def contiguous_context(cp: ContextShard | None) -> DecoderContext:
+def contiguous_context(
+    cp: ContextShard | None, *, per_document: bool = True
+) -> DecoderContext:
     """Redistribute once for a recurrent stack, even when it contains attention."""
     if cp is None or isinstance(cp, ContiguousShard):
         return DecoderContext(cp)
@@ -137,8 +164,10 @@ def contiguous_context(cp: ContextShard | None) -> DecoderContext:
     width = cp.global_length // size
     if sum(docs) != cp.global_length or cp.widths != (width,) * size:
         raise ValueError("Zigzag requires equal CP shards covering the full pack")
-    plan = context_exchange(docs, size, rank, cp.position_ids.device)
-    if len(docs) > 1:
+    plan = context_exchange(
+        docs, size, rank, cp.position_ids.device, per_document=per_document
+    )
+    if per_document and len(docs) > 1:
         packed = cp.packed
         assert packed is not None
         widths = tuple(n // size for n in docs)

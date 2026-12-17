@@ -93,6 +93,11 @@ class ModelPreset:
     lora_expert_weights: ClassVar[DType | None] = None
 
     @property
+    def recurrent_chunk_size(self) -> int:
+        """Local token alignment that avoids recurrent CP boundary exchanges."""
+        return 1
+
+    @property
     def supports_full_finetuning(self) -> bool:
         return False
 

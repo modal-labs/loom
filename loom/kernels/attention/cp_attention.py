@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +18,10 @@ if TYPE_CHECKING:
     from ...engine import PackedDocuments
 
 
+type Attention = Callable[[Tensor, Tensor, Tensor], Tensor]
+type LatentAttention = Callable[[Tensor, Tensor, Tensor, Attention], Tensor]
+
+
 def context_parallel_attention(
     q: Tensor,
     k: Tensor,
@@ -27,7 +32,7 @@ def context_parallel_attention(
     scaling: float | None = None,
     sliding_window: int | None = None,
     sinks: Tensor | None = None,
-    expand_kv: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] | None = None,
+    latent_attention: LatentAttention | None = None,
 ) -> Tensor:
     """Attend over mirrored chunks of each document.
 
@@ -36,7 +41,7 @@ def context_parallel_attention(
     - 1 - r in document order. Packed offsets cover the complete sequence.
     A window includes the current token. KV all-gather keeps all query heads
     on the token owner.
-    For MLA, pass the latent and shared key channels as K and V. expand_kv
+    For MLA, pass the latent and shared key channels as K and V. latent_attention
     projects each visible prefix locally after the collective.
     Sum replicated parameter gradients over CP when applying the optimizer update.
     """
@@ -48,7 +53,7 @@ def context_parallel_attention(
         or v.ndim != 4
         or q.shape[:2] != k.shape[:2]
         or k.shape[:3] != v.shape[:3]
-        or (expand_kv is None and q.size(-1) != k.size(-1))
+        or (latent_attention is None and q.size(-1) != k.size(-1))
         or min(*q.shape, k.size(2), v.size(-1)) < 1
         or q.size(2) % k.size(2)
         or q.device != k.device
@@ -79,10 +84,27 @@ def context_parallel_attention(
     if sliding_window is not None and sliding_window < 1:
         raise ValueError("sliding_window must include at least the current token")
     scale = dim**-0.5 if scaling is None else scaling
+
+    def run(
+        query: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        pairs: tuple[tuple[int, int], ...] | None = None,
+    ) -> Tensor:
+        attend = partial(
+            fa4_attention,
+            scaling=scale,
+            sliding_window=sliding_window,
+            sinks=sinks,
+            packed=packed if pairs is None else None,
+            query_key_lengths=pairs,
+        )
+        if latent_attention is None:
+            return attend(query, keys, values)
+        return latent_attention(query, keys, values, attend)
+
     if group is None or world == 1:
-        if expand_kv is not None:
-            k, v = expand_kv(k, v)
-        return fa4_attention(q, k, v, scale, sliding_window, sinks, packed)
+        return run(q, k, v)
 
     # Treat each row as a document so both mirrored prefixes use one
     # packed gather and one varlen FA4 call, even for a single sequence.
@@ -115,16 +137,5 @@ def context_parallel_attention(
             docs,
         )
     with torch.profiler.record_function("loom.cp.attention"):
-        if expand_kv is not None:
-            keys, values = expand_kv(keys, values)
-        out = fa4_attention(
-            q,
-            keys,
-            values,
-            scale,
-            sliding_window,
-            sinks,
-            packed=None,
-            query_key_lengths=tuple(pair for _, pairs in regions for pair in pairs),
-        )
-        return out.reshape(batch, local, heads, -1)
+        pairs = tuple(pair for _, pairs in regions for pair in pairs)
+        return run(q, keys, values, pairs).reshape(batch, local, heads, -1)

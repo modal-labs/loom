@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -16,7 +14,7 @@ from torch import Tensor
 from loom.hardware import training_gpu_family
 
 from ..autograd import Function, FunctionCtx
-from .cp_exchange import ContextExchange, Redistribute, aligned_context_exchange
+from .cp_exchange import AlignBoundaries, aligned_context_exchange
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -43,89 +41,56 @@ def document_offsets(
     )
 
 
-@lru_cache(maxsize=64)
-def _valid_rows(
-    widths: tuple[int, ...], device: torch.device, _inference: bool
-) -> Tensor:
-    rows = np.arange(sum(widths)) + np.repeat(np.cumsum(np.array(widths) == 0), widths)
-    return torch.from_numpy(rows).to(device, non_blocking=True)
-
-
-@dataclass(frozen=True)
-class RecurrentLayout:
-    """Only the scan changes ownership. Convolutions and LoRA keep their rows."""
-
-    widths: tuple[int, ...]
-    group: dist.ProcessGroup | None = None
-    plan: ContextExchange | None = None
-
-    @classmethod
-    def align(
-        cls,
-        widths: tuple[int, ...],
-        group: dist.ProcessGroup | None,
-        device: torch.device,
-    ) -> RecurrentLayout:
-        if group is None or all(w % 64 == 0 for w in widths):
-            return cls(widths, group)
-        plan, local = aligned_context_exchange(
-            widths, group.size(), group.rank(), 64, device
-        )
-        return cls(local, group, plan)
-
-    @property
-    def lengths(self) -> tuple[int, ...]:
-        # Empty trailing shards must have state slots. The dummy row has
-        # no loss, and all remaining ranks also have empty shards.
-        return tuple(max(1, w) for w in self.widths)
-
-    def move(self, *inputs: Tensor) -> tuple[Tensor, ...]:
-        if self.plan is None:
-            return inputs
-        columns = [x.flatten(2) for x in inputs]
-        wire = torch.cat(columns, -1) if len(columns) > 1 else columns[0]
-        wire = Redistribute.apply(wire, self.plan, self.group, False)
-        if 0 in self.widths:
-            valid = _valid_rows(
-                self.widths, wire.device, torch.is_inference_mode_enabled()
-            )
-            padded = wire.new_zeros(1, sum(self.lengths), wire.size(-1))
-            wire = padded.index_copy_(1, valid, wire)
-        parts = wire.split([x.size(-1) for x in columns], -1)
-        return tuple(
-            part.contiguous().view(1, -1, *x.shape[2:])
-            for part, x in zip(parts, inputs, strict=True)
-        )
-
-    def restore(self, out: Tensor) -> Tensor:
-        if self.plan is None:
-            return out
-        if 0 in self.widths:
-            valid = _valid_rows(
-                self.widths, out.device, torch.is_inference_mode_enabled()
-            )
-            out = out.index_select(1, valid)
-        return Redistribute.apply(out, self.plan, self.group, True)
-
-
-def handoff(
+def handoff[T, State: Tensor | None](
     group: dist.ProcessGroup,
     shape: tuple[int, ...],
     device: torch.device,
-    scan: Callable[[Tensor | None], tuple[Tensor, Tensor | None]],
-) -> tuple[Tensor, Tensor | None]:
+    scan: Callable[[Tensor | None], tuple[T, State]],
+) -> tuple[tuple[T, State], Tensor | None]:
     """Run the local scan once with the exact state produced by its predecessor."""
     state = None
     for peer in range(group.size()):
         if peer == group.rank():
             initial = state
-            out, state = scan(initial)
+            result = scan(initial)
+            state = result[1]
         elif peer + 1 < group.size():
             state = torch.empty(shape, dtype=torch.float32, device=device)
         if peer + 1 < group.size():
             assert state is not None
             dist.broadcast(state.detach(), group=group, group_src=peer)
-    return out, initial
+    return result, initial
+
+
+def terminal_gradient(
+    grad: Tensor,
+    transition: Tensor | None,
+    group: dist.ProcessGroup,
+    *,
+    state_v_first: bool,
+) -> Tensor | None:
+    """Compose the parallel state-gradient summaries in reverse rank order."""
+    if group.size() == 2:
+        # The last rank contributes only the additive term.
+        dist.broadcast(grad, group=group, group_src=1)
+        return grad if group.rank() == 0 else None
+
+    assert transition is not None
+    send = torch.stack((grad, transition))
+    recv = send.new_empty(group.size(), *send.shape)
+    dist.all_gather_into_tensor(recv.flatten(0, 1), send, group=group)
+    terminal = None
+    for peer in range(group.size() - 1, group.rank(), -1):
+        local, matrix = recv[peer].unbind()
+        if terminal is None:
+            terminal = local
+            continue
+        # KDA stores [V, K] and right-multiplies. GDN stores [K, V].
+        left, right = (terminal, matrix) if state_v_first else (matrix.mT, terminal)
+        terminal = torch.baddbmm(
+            local.flatten(0, 1), left.flatten(0, 1), right.flatten(0, 1)
+        ).view_as(local)
+    return terminal
 
 
 class _StateContext(FunctionCtx):
@@ -187,14 +152,26 @@ def delta_rule(
     context: FLACPContext | None = None,
 ) -> Tensor:
     """Keep the 64-token cuts and token permutation independent of the backend."""
-    layout = RecurrentLayout.align(widths or (q.size(1),), group, q.device)
-    if beta.dtype == q.dtype:
-        q, k, v, g, beta = layout.move(q, k, v, g, beta)
-    else:
-        # KDA keeps the update gate in FP32.
-        q, k, v, g = layout.move(q, k, v, g)
-        (beta,) = layout.move(beta)
-    lengths = layout.lengths
+    lengths = widths or (q.size(1),)
+    # Only the scan moves its boundaries. Convolutions and LoRA keep their rows.
+    align = group is not None and any(w % 64 for w in lengths)
+    if align:
+        assert group is not None
+        src, dst, lengths = aligned_context_exchange(
+            lengths, group.size(), group.rank(), 64, q.device
+        )
+        if beta.dtype == q.dtype:
+            q, k, v, g, beta = AlignBoundaries.apply(src, dst, group, q, k, v, g, beta)
+        else:
+            # KDA keeps the update gate in FP32.
+            q, k, v, g = AlignBoundaries.apply(src, dst, group, q, k, v, g)
+            (beta,) = AlignBoundaries.apply(src, dst, group, beta)
+
+    def restore(out: Tensor) -> Tensor:
+        if align:
+            (out,) = AlignBoundaries.apply(dst, src, group, out)
+        return out
+
     if context is None:
         cu, cpu = document_offsets(lengths, q.device)
     else:
@@ -216,7 +193,7 @@ def delta_rule(
             out = kimi_delta_rule(
                 q, k, v, g, beta, log_decay, dt_bias, lower_bound, group, lengths, state
             )
-        return layout.restore(out)
+        return restore(out)
 
     # FLA covers other head dimensions and GPUs.
     if lower_bound is None:
@@ -257,5 +234,5 @@ def delta_rule(
     if group is None:
         return scan(None)[0]
     shape = (len(cu) - 1, v.size(2), k.size(-1), v.size(-1))
-    out, _ = handoff(group, shape, q.device, scan)
-    return layout.restore(out)
+    (out, _), _ = handoff(group, shape, q.device, scan)
+    return restore(out)

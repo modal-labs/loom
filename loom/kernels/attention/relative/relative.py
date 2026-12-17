@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import cast
 
 import numpy as np
@@ -19,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.parallelism import ContextShard
 
+from ...autograd import Function, FunctionCtx
 from ..cp_exchange import HaloExchange
 from ..cp_gather import GatherKV, query_regions
 from ..fa4 import _offsets
@@ -155,18 +155,31 @@ def _indices(
     return torch.from_numpy(src).to(device, non_blocking=True)
 
 
-@lru_cache(maxsize=32)
-def _prefix_rows(
-    widths: tuple[int, ...],
-    rank: int,
-    device: torch.device,
-    inference: bool,
-) -> Tensor:
-    # GatherKV returns rank-major rows. Interleave the ranks within each document.
-    starts = np.cumsum((0, *widths[:-1]))[:, None] + sum(widths) * np.arange(rank + 1)
-    return _indices(
-        tuple(n for n in widths for _ in range(rank + 1)), starts.ravel(), device
-    )
+class _RowsCtx(FunctionCtx[Tensor]):
+    rows: int
+
+
+class _SelectRows(Function):
+    """Each selected row has one writer, so the adjoint needs no reduction."""
+
+    @staticmethod
+    def forward(ctx: _RowsCtx, x: Tensor, index: Tensor) -> Tensor:
+        ctx.rows = len(x)
+        ctx.save_for_backward(index)
+        return x.index_select(0, index)
+
+    @staticmethod
+    def backward(ctx: _RowsCtx, grad: Tensor) -> tuple[Tensor, None]:
+        (index,) = ctx.saved_tensors
+        out = grad.new_zeros(ctx.rows, *grad.shape[1:])
+        return out.index_copy_(0, index, grad), None
+
+
+def _window_pairs(
+    pairs: tuple[tuple[int, int], ...], window: int
+) -> tuple[tuple[int, int], ...]:
+    # Trim only complete key tiles, keeping the tile origin fixed in each doc.
+    return tuple((q, k - max(0, k - q + 1 - window) // 128 * 128) for q, k in pairs)
 
 
 def _distant_attention(
@@ -193,9 +206,9 @@ def _distant_attention(
         q.device,
     )
     out, lse = flash_attn_varlen_func(
-        q[0].index_select(0, qi),
-        k[0].index_select(0, ki),
-        v[0].index_select(0, ki),
+        _SelectRows.apply(q[0], qi),
+        _SelectRows.apply(k[0], ki),
+        _SelectRows.apply(v[0], ki),
         cu_seqlens_q=_offsets(far_q, q.device),
         cu_seqlens_k=_offsets(far_k, q.device),
         max_seqlen_q=max(512, *far_q),
@@ -247,18 +260,12 @@ def relative_attention(
         if torch.is_grad_enabled() and not (key.requires_grad or value.requires_grad):
             key = key.detach().requires_grad_()
         rank = cp.group.rank()
-        exchange = HaloExchange(cp, window - 1 + 127 if window is not None else 0)
-        widths = exchange.widths
-        if widths:
-            # Each rank owns one contiguous range of every document.
-            pairs = tuple((n, n * (rank + 1)) for n in widths)
-            span = (0, (rank + 1) * sum(widths))
-        else:
-            documents = cp.packed.physical_lengths if cp.packed is not None else None
-            ((span, pairs),) = query_regions(
-                lengths, rank, cp.sequence_layout, documents, window, kv_alignment=128
-            )
-        if not widths and window is not None and 1 < window < sum(lengths):
+        documents = cp.packed.physical_lengths if cp.packed is not None else None
+        ((span, pairs),) = query_regions(
+            lengths, rank, cp.sequence_layout, documents, window, kv_alignment=128
+        )
+        if window is not None and 1 < window < sum(lengths):
+            exchange = HaloExchange(cp, window - 1 + 127)
             key, value = exchange.window_kv(key, value)
             visible = span[1] - span[0]
             key, value = key[:, -visible:], value[:, -visible:]
@@ -266,17 +273,19 @@ def relative_attention(
             key, value = GatherKV.apply(
                 key, value, lengths, cp.sequence_layout, (span,), cp.group, True
             )
-            if widths:
-                index = _prefix_rows(
-                    widths, rank, query.device, torch.is_inference_mode_enabled()
-                )
-                key, value = key.index_select(1, index), value.index_select(1, index)
     extent = bank.size(-1)
     far = None
     if window is None and query.is_cuda and query.size(0) == 1 and pairs:
         if any(kn > extent for _, kn in pairs):
             far = _distant_attention(query, key, value, pairs, extent)
         window = extent
+        near = _window_pairs(pairs, extent)
+        if near != pairs:
+            ends = np.cumsum([k for _, k in pairs])
+            visible = tuple(k for _, k in near)
+            index = _indices(visible, ends - visible, query.device)
+            key, value = (_SelectRows.apply(x[0], index)[None] for x in (key, value))
+            pairs = near
     # FA4 accepts independent query and key offsets. The dense window
     # kernels need matching columns and a fixed tile origin per document.
     restore = None

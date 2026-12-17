@@ -20,26 +20,38 @@ def test_aligned_context_exchange(cuts: tuple[tuple[int, ...], ...]) -> None:
     """Use global token IDs to model both directions of a CP4 all-to-all."""
     lengths = tuple(map(sum, cuts))
     widths = tuple(n // 4 for n in lengths)
-    docs = torch.arange(sum(lengths)).split(lengths)
+    docs = torch.arange(1, sum(lengths) + 1).split(lengths)
     original = [torch.cat(rows) for rows in zip(*(doc.chunk(4) for doc in docs))]
     parts = [doc.split(sizes) for doc, sizes in zip(docs, cuts, strict=True)]
-    aligned = [torch.cat(rows) for rows in zip(*parts)]
+    aligned = [
+        torch.cat([t if len(t) else t.new_zeros(1) for t in rows])
+        for rows in zip(*parts)
+    ]
     group = MagicMock(spec=dist.ProcessGroup)
     for rank in range(4):
-        plan, local = cp_exchange.aligned_context_exchange(
+        before, after, local = cp_exchange.aligned_context_exchange(
             widths, 4, rank, 64, torch.device("cpu")
         )
-        assert local == tuple(sizes[rank] for sizes in cuts)
+        assert local == tuple(max(1, sizes[rank]) for sizes in cuts)
         for restore in (False, True):
             src, dst = (aligned, original) if restore else (original, aligned)
-            send = [src[rank][torch.isin(src[rank], peer)] for peer in dst]
-            recv = [dst[rank][torch.isin(dst[rank], peer)] for peer in src]
+            send = [
+                src[rank][torch.isin(src[rank], peer)] if i != rank else src[rank][:0]
+                for i, peer in enumerate(dst)
+            ]
+            recv = [
+                dst[rank][torch.isin(dst[rank], peer)] if i != rank else dst[rank][:0]
+                for i, peer in enumerate(src)
+            ]
             with patch.object(
                 cp_exchange, "_exchange", return_value=torch.cat(recv)[:, None]
             ) as exchange:
-                result = plan.move(src[rank][None], group, restore=restore)
+                start, end = (after, before) if restore else (before, after)
+                (result,) = cp_exchange.AlignBoundaries.apply(
+                    start, end, group, src[rank][None, :, None]
+                )
             wire, received, sent, _ = exchange.call_args.args
             assert sent == tuple(map(len, send))
             assert received == tuple(map(len, recv))
             assert torch.equal(wire, torch.cat(send)[:, None])
-            assert torch.equal(result, dst[rank][None])
+            assert torch.equal(result[0, :, 0], dst[rank])
