@@ -23,6 +23,7 @@ from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..base import Model, _count_expert_rows
+from ..snapshot import prepare_snapshot
 from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
 from .decoder import Decoder, _Layer
 from .moe import MoE
@@ -349,21 +350,7 @@ def build_inkling2(
             model = Inkling2(preset.config, expert_range=interval)
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = str(directory) if directory else preset.checkpoint
-    if directory is None:
-        model.base_model_revision = preset.revision
-    if device.type == "meta":
-        return model
-    if directory is None:
-        from huggingface_hub import snapshot_download
-
-        directory = Path(
-            snapshot_download(
-                preset.checkpoint,
-                revision=preset.revision,
-                allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-            )
-        )
-    model.to_empty(device=device)
-    load_weights(model, directory)
+    if snapshot := prepare_snapshot(model, preset, device, directory):
+        model.to_empty(device=device)
+        load_weights(model, snapshot)
     return model

@@ -24,6 +24,8 @@ from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
@@ -355,6 +357,7 @@ def build_gpt_oss(
     *,
     expert_weights: str | None = None,
     parallelism: Parallelism | None = None,
+    directory: Path | None = None,
 ) -> GptOss:
     device = torch.device(device)
     if device.type != "meta":
@@ -370,8 +373,12 @@ def build_gpt_oss(
             dtype,
             expert_weights=expert_weights or "bf16",
             parallelism=parallelism,
+            directory=directory,
         )
-        model.base_model_name_or_path = preset.checkpoint
-        model.base_model_revision = preset.revision
+        model.base_model_name_or_path = (
+            str(directory) if directory else preset.checkpoint
+        )
+        if directory is None:
+            model.base_model_revision = preset.revision
         return model
     return GptOss(config, device=device, dtype=dtype)

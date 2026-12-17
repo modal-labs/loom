@@ -115,6 +115,8 @@ Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for te
 
 The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
 
+By default `optim_step` averages each adapter's gradients over its valid targets. Use `Trainer(model, config, loss_reduction="sum")` to sum across microbatches and ranks before clipping. This also works for hosts calling `loss.backward()` directly. Use one accumulation method per slot between updates. All ranks must choose the same reduction.
+
 For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.
 
 ### Checkpoints

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -211,9 +211,11 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
 class Trainer[Batch = dict]:
     """Execute one microbatch at a time and independently update LoRA adapters.
 
-    Native losses are sums over valid targets. Each slot is normalized by
-    its own global target count at optim_step. A custom forward_fn can accept
-    any batch type and pairs with a loss_fn that owns its own normalization.
+    By default, optim_step averages native losses over each slot's global
+    valid targets. With a custom forward_fn it averages across ranks and
+    leaves token normalization to loss_fn. Set loss_reduction="sum" to sum
+    gradients across ranks before clipping in either case. In this mode a
+    host can also call backward() directly and then optim_step().
 
     Without an existing process group, the context creates one for the rest of
     the process, so later contexts need the same num_gpus. Expert-parallel
@@ -234,7 +236,11 @@ class Trainer[Batch = dict]:
         lr: float = 1e-3,
         broadcast_buffers: bool = True,
         forward_fn: Callable[[nn.Module, Batch], Tensor] | None = None,
+        loss_reduction: Literal["mean", "sum"] = "mean",
     ) -> None:
+        if loss_reduction not in ("mean", "sum"):
+            raise ValueError("loss_reduction must be 'mean' or 'sum'")
+        self.loss_reduction = loss_reduction
         self.model = model
         self.config = config
         self.forward_fn = forward_fn
@@ -348,6 +354,7 @@ class Trainer[Batch = dict]:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
+        self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
             dtype=torch.long,
@@ -451,6 +458,9 @@ class Trainer[Batch = dict]:
                 result = loss_fn(output, cast(Batch, batch))
             log = _backward(result)
         self._counts.add_(counts)
+        if self.loss_reduction == "sum":
+            assert isinstance(microbatch, Microbatch)
+            self._native_slots.update(microbatch._slots or (0,))
         return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
@@ -469,26 +479,52 @@ class Trainer[Batch = dict]:
         if slot is None:
             self.optimizer.zero_grad(set_to_none=True)
             self._counts.zero_()
+            self._native_slots.clear()
             return
         for i in self._select(slot):
             for p in self._params[i]:
                 p.grad = None
-            self._counts[i] = 0
+            self._reset_counts(i)
+
+    def _reset_counts(self, slot: int) -> None:
+        self._counts[slot] = 0
+        self._native_slots.discard(slot)
 
     def _step_scales(self, selected: tuple[int, ...]) -> dict[int, float]:
         """Agree on the slot set and visit it in the same order on every rank."""
         world = 1
-        if self._group is not None:
-            world = dist.get_world_size(self._group)
+        if self._group is not None or self.loss_reduction == "sum":
             # A fixed shape prevents a collective mismatch even when another
             # rank requested different slots or rejected its arguments.
             chosen = set(selected)
-            mask = [int(i in chosen) for i in range(len(self._params))]
-            counts = torch.stack((self._counts, self._counts.new_tensor(mask)))
-            dist.all_reduce(counts, group=self._group)
-            targets, votes = counts.tolist()
+            slots = range(len(self._params))
+            flags = [[i in chosen for i in slots]]
+            if self.loss_reduction == "sum":
+                # A fully masked native slot can materialize zero gradients
+                # even on a peer that saw no documents for that slot.
+                flags.append([i in self._native_slots for i in slots])
+                flags.append(
+                    [
+                        i in chosen and any(p.grad is not None for p in self._params[i])
+                        for i in slots
+                    ]
+                )
+            counts = torch.cat((self._counts[None], self._counts.new_tensor(flags)))
+            if self._group is not None:
+                world = dist.get_world_size(self._group)
+                dist.all_reduce(counts, group=self._group)
+            targets, votes, *activity = counts.tolist()
             if selected and any(v not in (0, world) for v in votes):
                 raise ValueError("Inconsistent adapter selections across ranks")
+            if self.loss_reduction == "sum":
+                # Undo world averaging before clipping. External backward
+                # has no target counts, so use gradient presence instead.
+                native, gradients = activity
+                return {
+                    i: float(world)
+                    for i in sorted(selected)
+                    if (targets[i] if native[i] else gradients[i])
+                }
         elif self.forward_fn is None:
             targets = self._counts.tolist()
         if self.forward_fn is not None:
@@ -600,7 +636,7 @@ class Trainer[Batch = dict]:
         if self._writer is not None:
             self._writer.fence((slot,))
         AdapterSlot(self.model, slot).initialize(config, self.optimizer, seed=seed)
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def remove_adapter(self, *, slot: int = 0) -> None:
         """Clear one adapter and its optimizer state, retaining the reserved capacity."""
@@ -614,7 +650,7 @@ class Trainer[Batch = dict]:
         if self._writer is not None:
             self._writer.fence((slot,))
         adapter.reset(None, self.optimizer)
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def load_adapter(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
@@ -640,7 +676,7 @@ class Trainer[Batch = dict]:
             if self._group is not None:
                 agree_on_adapter(self._counts.device, request, "load")
         commit()
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def save_adapter_async(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False

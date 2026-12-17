@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ import torch
 from loom import BlockScaledTensor, DType
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.kernels.moe.mxfp4_reference import decode_weight
+from loom.models import build_model
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.train import TrainingConfig
@@ -170,9 +172,15 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         torch.testing.assert_close(original[k], v, atol=0, rtol=0)
     ids = torch.tensor([[1, 3, 5]])
     torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
-    from .checkpoint import _dequantize_experts
-
-    _dequantize_experts(loaded)
+    with (
+        patch("loom.models.gpt_oss.model.require_training_gpu"),
+        patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
+    ):
+        loaded = build_model(
+            "gpt-oss-20b", device="cpu", weights="pretrained", directory=tmp_path
+        )
+    assert loaded.base_model_name_or_path == str(tmp_path)
+    assert not hasattr(loaded, "base_model_revision")
     for layer, original_layer in zip(
         loaded.decoder_layers(), model.model.layers, strict=True
     ):
