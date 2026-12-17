@@ -107,11 +107,15 @@ ids, image = encoder.encode(prompt_ids, pixels)
 batch = Microbatch(ids[None], images=(image,))
 ```
 
-Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents. Loom masks image targets and keeps features and positions aligned through packing, adapter sorting and CP.
+Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents. Loom masks implicit image targets and keeps features and positions aligned through packing, adapter sorting and CP.
 
 ### Custom losses and inputs
 
 `forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all). The output is next-token log probabilities with a positive `head_chunk_size`, otherwise full logits.
+
+To score labels aligned with the current input position, pass `Microbatch(ids, target_ids=labels, aux={"weights": weights})`. Labels are int64 `[B, S]` or `[B, S, K]`. Use `-100` to ignore individual candidates and `loss_mask` to exclude entire positions from training. Each valid candidate counts once, including repeats. Explicit labels can score the first position of a packed document. With images, mark placeholder labels with `-100` so the final patch can still predict text.
+
+Auxiliary tensors have shape `[B, S, ...]`. Loom sorts, pads and shards them with the labels. Read them from `local_batch["aux"]` in your loss function. When you omit `target_ids`, auxiliary values follow the ordinary next-token shift.
 
 The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
 

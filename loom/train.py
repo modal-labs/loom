@@ -759,6 +759,9 @@ def _count_targets(batch: dict, slots: int) -> Tensor:
         counts[0] = targets.numel() if mask is None else mask.sum()
     else:
         ids = routes[:, : targets.size(1)].reshape(-1).long()
+        if targets.ndim == 3:
+            # Count every non-ignored candidate for the adapter owning this row.
+            mask = mask.sum(-1)
         valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
         counts.scatter_add_(0, ids, valid)
     return counts

@@ -71,22 +71,23 @@ class _Document:
         return self.stop - self.start
 
     def rows(self, value: Tensor) -> Tensor:
-        return value.reshape(-1)[self.start : self.stop]
+        return value.flatten(0, 1)[self.start : self.stop]
 
 
 def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
+    def join(rows: list[Tensor]) -> Tensor:
+        return torch.cat(rows).unsqueeze(0) if packed else torch.stack(rows)
+
     ids = [d.rows(d.source.input_ids) for d in docs]
     masks = [d.source.loss_mask for d in docs]
-    join = torch.cat if packed else torch.stack
-    shape = (1, -1) if packed else (len(docs), -1)
-    input_ids = join(ids).view(shape)
+    input_ids = join(ids)
     mask = (
         join(
             [
                 d.rows(m) if m is not None else torch.ones_like(t, dtype=torch.bool)
                 for d, m, t in zip(docs, masks, ids, strict=True)
             ]
-        ).view(shape)
+        )
         if any(m is not None for m in masks)
         else None
     )
@@ -112,7 +113,30 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         if any(d.images is not None for d in docs)
         else None
     )
-    return Microbatch(input_ids, mask, layout, adapter_slots, images=images)
+
+    targets = [
+        d.rows(d.source.target_ids) for d in docs if d.source.target_ids is not None
+    ]
+    return Microbatch(
+        input_ids,
+        mask,
+        layout,
+        adapter_slots,
+        images=images,
+        target_ids=join(targets) if targets else None,
+        aux={
+            key: join([d.rows(d.source.aux[key]) for d in docs])
+            for key in docs[0].source.aux
+        },
+    )
+
+
+def _label_layout(index: int, documents: list[_Document]) -> tuple:
+    batch = documents[index].source
+    return (
+        batch.target_ids.shape[2:] if batch.target_ids is not None else None,
+        {k: (v.shape[2:], v.dtype) for k, v in batch.aux.items()},
+    )
 
 
 def _split_packs(packs: list[tuple[int, ...]], target: int) -> list[tuple[int, ...]]:
@@ -181,6 +205,15 @@ def order_adapter_microbatches(
             if len(packs) < len(batches):
                 packs = _split_packs(packs, len(batches))
 
+        # Never silently widen candidate sets, drop fields or mix aligned
+        # and next-token labels when re-packing across microbatches.
+        if len(batches) > 1 and any(b.target_ids is not None or b.aux for b in batches):
+            packs = [
+                tuple(group)
+                for pack in packs
+                for _, group in groupby(pack, key=lambda i: _label_layout(i, documents))
+            ]
+
     count = len(packs)
     if group is not None:
         calls = torch.tensor(count, device=batches[0].input_ids.device)
@@ -199,7 +232,7 @@ def order_adapter_microbatches(
     # slot; no target count, gradient contribution or new optimizer state.
     if count > len(result):
         last = documents[packs[-1][-1]]
-        ids = last.rows(last.source.input_ids)[:2].reshape(1, 2)
+        ids = last.rows(last.source.input_ids)[:1].repeat(1, 2)
         slots = (
             ids.new_tensor([last.slot])
             if last.source.adapter_slots is not None
