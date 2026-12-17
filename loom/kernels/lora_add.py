@@ -1,4 +1,4 @@
-"""Project a frozen weight with contiguous LoRA updates."""
+"""Add contiguous LoRA updates to a fresh projection."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ class _ProjectionCtx(FunctionCtx):
     widths: tuple[int, ...]
 
 
-class ProjectLoRASegments(Function):
-    """One frozen projection with independently sized, contiguous LoRA updates.
+class AddLoRASegments(Function):
+    """Accumulate independently sized LoRA updates into a base projection.
 
     Writing directly into the fresh output avoids materializing wide B deltas.
     The adjoint splits dY once, avoiding a CopySlices backward for each write.
@@ -21,14 +21,13 @@ class ProjectLoRASegments(Function):
     @staticmethod
     def forward(
         ctx: _ProjectionCtx,
-        rows: Tensor,
-        weight: Tensor,
+        out: Tensor,
         widths: tuple[int, ...],
         *factors: Tensor,
     ) -> Tensor:
         ctx.widths = widths
-        ctx.save_for_backward(weight, *factors)
-        out = rows @ weight.T
+        ctx.save_for_backward(*factors)
+        ctx.mark_dirty(out)
         n = len(widths)
         for part, low, b in zip(
             out.split(widths), factors[:n], factors[n:], strict=True
@@ -39,10 +38,9 @@ class ProjectLoRASegments(Function):
 
     @staticmethod
     def backward(ctx: _ProjectionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        weight, *factors = ctx.saved_tensors
-        dx = grad @ weight if ctx.needs_input_grad[0] else None
+        factors = ctx.saved_tensors
         n = len(ctx.widths)
         parts = grad.split(ctx.widths)
         dlows = [dy @ b for dy, b in zip(parts, factors[n:], strict=True)]
         db = [dy.T @ low for dy, low in zip(parts, factors[:n], strict=True)]
-        return dx, None, None, *dlows, *db
+        return grad, None, *dlows, *db
