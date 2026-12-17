@@ -32,11 +32,8 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
-    from ..decoder import Backbone as DecoderBackbone
     from .experts import DenseExperts
     from .packed import PackedExperts
-
-    type Backbone = DecoderBackbone[GptOssConfig, MLP]
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:

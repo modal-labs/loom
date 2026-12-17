@@ -12,14 +12,14 @@ from ..kernels.moe.grouped_linear import grouped_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
+    from ..kernels.moe.cute_mlp import ExpertBank
     from ..kernels.moe.peer_pipeline import GateWaves
-    from .moe import ExpertWeight
 
 
 def validate_mixed_lora(
     states: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor,
 ) -> None:
@@ -86,8 +86,8 @@ def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
 def mixed_mlp(
     rows: Tensor,
     ends: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     *,
     lora: tuple[Tensor, ...],
     adapter_ends: Tensor,
@@ -126,9 +126,7 @@ def mixed_mlp(
 
         config = _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
 
-    def project(
-        x: Tensor, bank: ExpertWeight, waves: GateWaves | None = None
-    ) -> Tensor:
+    def project(x: Tensor, bank: ExpertBank, waves: GateWaves | None = None) -> Tensor:
         if is_native_weight(bank):
             return bank.project(x, cu, waves=waves)
         if backend == "cute":

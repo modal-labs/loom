@@ -14,8 +14,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAInde
 from loom.kernels.attention.cp_gather import GatherKV, query_regions
 from loom.kernels.attention.qsa.qsa_select import prepare_index, select_groups
 
-from ..qwen3_5.attention import Attention as GatedAttention
-from ..qwen3_5.attention import rotary_tables
+from ..qwen3_5.attention import GatedAttention, rotary_tables
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig

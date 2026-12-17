@@ -19,7 +19,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.parallelism import ContextShard
 
-from ..cp_exchange import WindowKV
+from ..cp_exchange import HaloExchange
 from ..cp_gather import GatherKV, query_regions
 from ..fa4 import _offsets
 
@@ -247,7 +247,8 @@ def relative_attention(
         if torch.is_grad_enabled() and not (key.requires_grad or value.requires_grad):
             key = key.detach().requires_grad_()
         rank = cp.group.rank()
-        widths = getattr(cp, "document_widths", ())
+        exchange = HaloExchange(cp, window - 1 + 127 if window is not None else 0)
+        widths = exchange.widths
         if widths:
             # Each rank owns one contiguous range of every document.
             pairs = tuple((n, n * (rank + 1)) for n in widths)
@@ -258,7 +259,7 @@ def relative_attention(
                 lengths, rank, cp.sequence_layout, documents, window, kv_alignment=128
             )
         if not widths and window is not None and 1 < window < sum(lengths):
-            key, value = WindowKV.apply(key, value, window - 1 + 127, cp)
+            key, value = exchange.window_kv(key, value)
             visible = span[1] - span[0]
             key, value = key[:, -visible:], value[:, -visible:]
         else:

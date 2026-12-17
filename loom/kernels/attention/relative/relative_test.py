@@ -133,13 +133,15 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
     cp = ContiguousShard(group, pos[:, start:], packed, start, tokens, (start, start))
 
     def halo(
-        _k: Tensor, _v: Tensor, size: int, _cp: ContiguousShard
+        exchange: relative.HaloExchange, _k: Tensor, _v: Tensor
     ) -> tuple[Tensor, Tensor]:
-        return k[:, start - size :], v[:, start - size :]
+        return k[:, start - exchange.size :], v[:, start - exchange.size :]
 
     with (
         patch.object(relative.GatherKV, "apply", return_value=(k, v)),
-        patch.object(relative.WindowKV, "apply", side_effect=halo),
+        patch.object(
+            relative.HaloExchange, "window_kv", autospec=True, side_effect=halo
+        ),
     ):
         local = relative.relative_attention(
             q[:, start:],

@@ -14,7 +14,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.cp_exchange import PackedHalo, left_halo
+from ..kernels.attention.cp_exchange import HaloExchange
 from ..kernels.attention.recurrent import delta_rule, document_offsets
 from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
@@ -150,11 +150,12 @@ def delta_scan(
         qkv,
         weight,
         channels,
-        cp,
+        HaloExchange(
+            cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
+        ),
         context,
         cu,
         cpu,
-        lengths if group is not None else (),
     )
     q, k, v = (
         q.unflatten(-1, (-1, key_dim)),
@@ -184,11 +185,10 @@ def _convolve(
     qkv: Tensor,
     weight: Tensor,
     widths: tuple[int, int, int],
-    cp: ContextShard | None,
+    exchange: HaloExchange,
     context: FLACPContext | None,
     cu: Tensor,
     cpu: Tensor,
-    documents: tuple[int, ...],
 ) -> tuple[Tensor, ...]:
     if (
         not weight.requires_grad
@@ -197,7 +197,7 @@ def _convolve(
     ):
         positions = (
             cu
-            if documents
+            if exchange.widths
             else _conv_positions(
                 cu,
                 qkv.size(1),
@@ -207,26 +207,23 @@ def _convolve(
             )
         )
         return QKVConv.apply(
-            qkv.contiguous(), positions, weight.contiguous(), widths, cp, documents
+            qkv.contiguous(), positions, weight.contiguous(), widths, exchange
         )
 
     from fla.modules.causal_conv1d import causal_conv1d
 
     initial_state = None
-    if documents:
-        halo = PackedHalo.apply(qkv, weight.size(-1) - 1, cp, documents)
-        initial_state = F.pad(halo.transpose(1, 2), (1, 0))
-    elif context is not None:
-        # A short shard's convolution history can span multiple neighbors.
-        # Only the first document can inherit taps from the preceding shard.
-        taps = weight.size(-1)
-        halo = left_halo(qkv, taps - 1, cp)
-        if halo is not None:
-            assert cu is not None and context.pre_num_conv_tokens is not None
-            n = min(context.pre_num_conv_tokens, taps - 1)
-            initial_state = torch.nn.functional.pad(
-                halo[:, taps - 1 - n :].transpose(1, 2),
-                (taps - n, 0, 0, 0, 0, len(cu) - 2),
+    halo = exchange.fetch(qkv)
+    if halo is not None:
+        if context is None:
+            initial_state = F.pad(halo.transpose(1, 2), (1, 0))
+        else:
+            # Only the first local document can inherit taps on an uneven shard.
+            assert context.pre_num_conv_tokens is not None
+            n = min(context.pre_num_conv_tokens, exchange.size)
+            initial_state = F.pad(
+                halo[:, exchange.size - n :].transpose(1, 2),
+                (exchange.size + 1 - n, 0, 0, 0, 0, len(cu) - 2),
             )
     convolve = cast(Callable[..., tuple[Tensor, Tensor | None]], causal_conv1d)
     mixed, _ = convolve(

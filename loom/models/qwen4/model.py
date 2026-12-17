@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
+from loom.kernels.hyper_connection import inject
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
@@ -18,7 +19,7 @@ from ..qwen3_5.moe import SparseMoE
 from ..qwen3_5.sparse import Qwen3_5Moe
 from .attention import Attention
 from .ple import PLE
-from .residual import HyperConnection, inject
+from .residual import HyperConnection
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig

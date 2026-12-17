@@ -12,7 +12,7 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from .cp_exchange import add_left_halo_grad, left_halo
+from .cp_exchange import HaloExchange
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard
@@ -204,8 +204,7 @@ def _run(
 class _ConvCtx(
     FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
 ):
-    shard: ContextShard | None
-    documents: tuple[int, ...]
+    exchange: HaloExchange
 
 
 class _ShortConv(Function):
@@ -219,13 +218,23 @@ class _ShortConv(Function):
         shard: ContextShard | None,
     ) -> Tensor:
         taps = weight.size(-1) if dynamic is None else weight.size(0)
-        ctx.documents = getattr(shard, "document_widths", ())
-        halo = left_halo(x, taps - 1, shard, ctx.documents)
+        ctx.exchange = HaloExchange(shard, taps - 1)
+        halo = ctx.exchange.fetch(x)
         if halo is not None:
             halo = halo.contiguous()
         out = torch.empty_like(x)
-        _run(positions, weight, dynamic, x, halo, None, out, None, None, ctx.documents)
-        ctx.shard = shard if halo is not None else None
+        _run(
+            positions,
+            weight,
+            dynamic,
+            x,
+            halo,
+            None,
+            out,
+            None,
+            None,
+            ctx.exchange.widths,
+        )
         # Only the coefficient gradient needs the original activations.
         save = ctx.needs_input_grad[3]
         ctx.save_for_backward(
@@ -238,19 +247,12 @@ class _ShortConv(Function):
         positions, weight, dynamic, x, halo = ctx.saved_tensors
         grad = grad.contiguous()
         dx = torch.empty_like(grad)
-        taps = weight.size(-1) if dynamic is None else weight.size(0)
-        dh = (
-            grad.new_empty((len(ctx.documents) or grad.size(0), taps - 1, grad.size(2)))
-            if ctx.shard is not None
-            else None
-        )
+        dh = ctx.exchange.empty_grad(dx)
         dd = (
             torch.empty_like(dynamic) if dynamic is not None and x is not None else None
         )
-        _run(positions, weight, dynamic, x, halo, grad, dx, dh, dd, ctx.documents)
-        if ctx.shard is not None:
-            assert dh is not None
-            add_left_halo_grad(dx, dh, ctx.shard, ctx.documents)
+        _run(positions, weight, dynamic, x, halo, grad, dx, dh, dd, ctx.exchange.widths)
+        ctx.exchange.add_grad(dx, dh)
         return dx, None, None, dd, None
 
 
@@ -419,8 +421,7 @@ def _run_qkv(
 
 
 class _QKVContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
-    shard: ContextShard | None
-    documents: tuple[int, ...]
+    exchange: HaloExchange
 
 
 class QKVConv(Function):
@@ -433,15 +434,13 @@ class QKVConv(Function):
         positions: Tensor,
         weight: Tensor,
         widths: tuple[int, int, int],
-        shard: ContextShard | None,
-        documents: tuple[int, ...],
+        exchange: HaloExchange,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        ctx.documents = documents
-        size = weight.size(-1) - 1
-        halo = left_halo(x, size, shard, documents)
+        ctx.exchange = exchange
+        halo = exchange.fetch(x)
         if halo is not None:
             halo = halo.contiguous()
-        if not documents:
+        if not exchange.widths:
             positions = positions.expand(x.shape[:2]).contiguous()
         q, k, v = (x.new_empty(*x.shape[:2], width) for width in widths)
         pre = torch.empty_like(x) if ctx.needs_input_grad[0] else None
@@ -455,9 +454,8 @@ class QKVConv(Function):
             v,
             pre,
             backward=False,
-            documents=documents,
+            documents=exchange.widths,
         )
-        ctx.shard = shard if halo is not None else None
         ctx.save_for_backward(positions, weight, pre)
         return q, k, v
 
@@ -468,13 +466,7 @@ class QKVConv(Function):
         positions, weight, pre = ctx.saved_tensors
         assert pre is not None
         dx = torch.empty_like(pre)
-        dh = (
-            dx.new_empty(
-                len(ctx.documents) or dx.size(0), weight.size(-1) - 1, dx.size(2)
-            )
-            if ctx.shard is not None
-            else None
-        )
+        dh = ctx.exchange.empty_grad(dx)
         _run_qkv(
             dx,
             dh,
@@ -485,9 +477,7 @@ class QKVConv(Function):
             dv.contiguous(),
             pre,
             backward=True,
-            documents=ctx.documents,
+            documents=ctx.exchange.widths,
         )
-        if ctx.shard is not None:
-            assert dh is not None
-            add_left_halo_grad(dx, dh, ctx.shard, ctx.documents)
-        return dx, None, None, None, None, None
+        ctx.exchange.add_grad(dx, dh)
+        return dx, None, None, None, None

@@ -16,7 +16,7 @@ from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linea
 from loom.numerics import DType
 
 from ..base import Model, run_layer
-from .attention import Attention, RMSNorm, gated_attention_flops, rotary_tables
+from .attention import GatedAttention, RMSNorm, gated_attention_flops, rotary_tables
 from .checkpoint import IMAGE_TOKEN_ID
 from .mlp import MLP, mlp_flops
 
@@ -43,7 +43,7 @@ class SequenceInputs:
     rotary: tuple[Tensor, Tensor]
     image_positions: Tensor | None = None
 
-    def attend(self, attention: Attention, x: Tensor) -> Tensor:
+    def attend(self, attention: GatedAttention, x: Tensor) -> Tensor:
         with self.layout.attention_input(x) as (rows, cp):
             update = attention(rows, self.rotary, self.packed, cp)
         return self.layout.to_contiguous(update)
@@ -63,7 +63,7 @@ class Layer(nn.Module):
         if config.layer_types[index] == "linear_attention":
             self.linear_attn = GatedDeltaNet(config)
         else:
-            self.self_attn = Attention(config)
+            self.self_attn = GatedAttention(config)
         self.mlp = mlp
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:

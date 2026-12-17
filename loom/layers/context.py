@@ -13,6 +13,7 @@ from torch import Tensor
 
 from ..kernels.attention.cp_exchange import (
     ContextExchange,
+    HaloExchange,
     Redistribute,
     context_exchange,
 )
@@ -30,6 +31,38 @@ class SegmentedShard(ContiguousShard):
     """One contiguous context shard per document, concatenated in pack order."""
 
     document_widths: tuple[int, ...]
+
+
+class CausalHistory:
+    """Fetch up to `size` preceding rows once for a [B, T, ...] tensor.
+
+    Callers mask delays that cross a document start or a model-specific reset.
+    """
+
+    def __init__(
+        self, x: Tensor, size: int, cp: ContextShard | None, *, pad: int = 0
+    ) -> None:
+        self._size = size
+        exchange = HaloExchange(cp, size)
+        self.values = exchange.prepend(x, pad=pad)
+        self._indices = exchange.indices(x.device)
+
+    @property
+    def indices(self) -> Tensor:
+        """Current rows in the expanded tensor, for kernels that take indices."""
+        if self._indices is not None:
+            return self._indices
+        return torch.arange(self._size, self.values.size(1), device=self.values.device)
+
+    def lag(self, delay: int) -> Tensor:
+        """Align a preceding row with each input token, using a view when possible."""
+        if not 0 <= delay <= self._size:
+            raise ValueError(f"Delay must be between 0 and {self._size} rows")
+        if self._indices is not None:
+            return self.values.index_select(1, self._indices - delay)
+        return self.values.narrow(
+            1, self._size - delay, self.values.size(1) - self._size
+        )
 
 
 @lru_cache(maxsize=16)

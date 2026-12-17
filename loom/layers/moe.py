@@ -19,7 +19,7 @@ from .mixed_lora import mixed_mlp, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
+    from ..kernels.moe.cute_mlp import ExpertBank
     from ..kernels.moe.native_peer import NativePeerPlan
     from ..kernels.moe.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
@@ -264,8 +264,8 @@ def run_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     *,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -447,8 +447,8 @@ def _grouped_routes(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     *,
     plan: MoEPlan,
     lora: tuple[Tensor, ...] | None,

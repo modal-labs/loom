@@ -8,11 +8,10 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.kernels.attention.cp_exchange import halo_indices, left_halo, prepend_halos
 from loom.kernels.attention.gated import gated_attention
 from loom.kernels.attention.relative.relative import relative_attention
 from loom.kernels.attention.short_conv import short_conv
-from loom.layers.context import SegmentedShard
+from loom.layers.context import CausalHistory
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard
@@ -31,27 +30,11 @@ def _convolve(
     size = taps.size(0)
     heads = 1 if dynamic is None else dynamic.size(-2)
     source = x.float().unflatten(-1, (heads, -1))
-    indices = None
-    if isinstance(cp, SegmentedShard):
-        widths = cp.document_widths
-        padded = prepend_halos(source, size - 1, cp, widths)
-        indices = halo_indices(widths, size - 1, x.device)
-    else:
-        halo = left_halo(source, size - 1, cp)
-        padded = (
-            F.pad(source, (0, 0, 0, 0, size - 1, 0))
-            if halo is None
-            else torch.cat((halo, source), 1)
-        )
+    history = CausalHistory(source, size - 1, cp)
     result = torch.zeros_like(source)
     for tap in range(size):
         delay = size - 1 - tap if dynamic is None else tap
-        left = size - 1 - delay
-        values = (
-            padded[:, left : left + x.size(1)]
-            if indices is None
-            else padded.index_select(1, indices - delay)
-        )
+        values = history.lag(delay)
         scale = taps[delay].float().view(heads, -1)
         if dynamic is not None:
             scale = scale + dynamic[..., delay, None].float()

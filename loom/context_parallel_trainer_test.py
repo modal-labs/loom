@@ -20,12 +20,13 @@ from loom.engine import (
 )
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
+from loom.kernels.attention.cp_exchange import HaloExchange
 from loom.layers.adapter_routing import (
     AdapterRouting,
     current_adapter_routing,
     use_adapter_routing,
 )
-from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.context import CausalHistory, SegmentedShard, contiguous_context
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
@@ -348,8 +349,6 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
 
 
 def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) -> None:
-    from loom.kernels.attention.cp_exchange import halo_indices, prepend_halos
-
     # Even adjacent documents with the same slot need independent CP cuts.
     # Use custom positions so a reset or a missing segment offset is visible.
     rank, size = group.rank(), group.size()
@@ -389,12 +388,34 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
             uses.append(1 + ((left + 5) // owned.size(1)).clamp_max(size - rank - 1))
         ordered = layout.to_contiguous(x)
         values = ordered.detach().requires_grad_()
-        halos = prepend_halos(values, 5, shard, shard.document_widths)
-        rows = halo_indices(shard.document_widths, 5, device)
-        torch.testing.assert_close(halos.index_select(1, rows), ordered)
-        torch.testing.assert_close(halos[..., 0], torch.cat(history, 1).bfloat16())
-        (grad,) = torch.autograd.grad(halos.sum(), values)
+        context = CausalHistory(values, 5, shard)
+        torch.testing.assert_close(
+            context.values.index_select(1, context.indices), ordered
+        )
+        torch.testing.assert_close(
+            context.values[..., 0], torch.cat(history, 1).bfloat16()
+        )
+        for delay in (0, 1, 5):
+            rows = torch.cat(
+                [part[:, 5 - delay : part.size(1) - delay] for part in history], 1
+            )
+            torch.testing.assert_close(context.lag(delay)[..., 0], rows.bfloat16())
+        (grad,) = torch.autograd.grad(context.values.sum(), values)
         torch.testing.assert_close(grad[0, :, 0], torch.cat(uses).bfloat16())
+        # Fused convolutions keep the prefixes separate and add their gradients
+        # to an already populated dX, including when several peers use one row.
+        exchange = HaloExchange(shard, 5)
+        with torch.no_grad():
+            halo = exchange.fetch(values)
+            assert halo is not None
+            torch.testing.assert_close(
+                halo[..., 0], torch.cat([part[:, :5] for part in history]).bfloat16()
+            )
+            dx = torch.ones_like(values)
+            dh = exchange.empty_grad(dx)
+            assert dh is not None and dh.shape == halo.shape
+            exchange.add_grad(dx, dh.fill_(1))
+            torch.testing.assert_close(dx, grad)
         ordered.retain_grad()
         target = torch.cat(expected, dim=1)
         torch.testing.assert_close(ordered[..., 0], target.bfloat16())

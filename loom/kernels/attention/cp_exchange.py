@@ -183,69 +183,143 @@ def _halo_splits(
     )
 
 
-def left_halo(
-    x: Tensor, size: int, shard: ContextShard | None, widths: tuple[int, ...] = ()
-) -> Tensor | None:
-    """Exchange the preceding rows of contiguous [B, T, ...] shards."""
-    if shard is None or not size or shard.group.size() == 1:
-        return None
-    if widths:
-        group = shard.group
-        send, recv, src, dst = _packed_halo_plan(
-            widths, size, group.size(), group.rank(), x.device
+class HaloExchange:
+    """Left history for [B, T, ...] shards or a single row of packed documents.
+
+    Each packed document gets its own halo. Fused kernels consume these rows
+    separately and accumulate the reverse exchange into their private gradient.
+    """
+
+    def __init__(
+        self,
+        shard: ContextShard | None,
+        size: int,
+        *,
+        widths: tuple[int, ...] | None = None,
+    ) -> None:
+        self.shard = (
+            shard if size and shard is not None and shard.group.size() > 1 else None
         )
-        wire = _exchange(x[0].index_select(0, src), recv, send, group)
-        out = x.new_zeros(len(widths), size, *x.shape[2:])
-        out.flatten(0, 1).index_copy_(0, dst, wire)
-        return out
-    lengths = shard.contiguous_lengths
-    send, recv = _halo_splits(lengths, shard.group.rank(), size)
-    # Normally only one neighbor needs a tail. Tiny shards can span multiple peers.
-    tails = [x[:, -n:] for n in send if n]
-    if len(tails) > 1:
-        tail = torch.cat(tails, dim=1)
-    else:
-        tail = tails[0] if tails else x[:, :0]
-    wire = tail.transpose(0, 1).contiguous()
-    if torch.is_grad_enabled() and not wire.requires_grad:
-        # Participate in the reverse exchange even on a rank with frozen inputs.
-        wire = wire.detach().requires_grad_()
-    halo = _exchange(wire, recv, send, shard.group).transpose(0, 1)
-    missing = size - sum(recv)
-    if missing:
-        halo = F.pad(halo, (0, 0) * (halo.ndim - 2) + (missing, 0))
-    return halo
+        self.size = size
+        # Flattened rectangular batches supply their own per-row widths.
+        self.widths = (
+            getattr(shard, "document_widths", ()) if widths is None else widths
+        )
+
+    def fetch(self, x: Tensor) -> Tensor | None:
+        """Return [documents or batch, size, ...] or None for a local operation."""
+        if self.shard is None:
+            return None
+        if self.widths and torch.is_grad_enabled() and x.is_floating_point():
+            return _PackedHalo.apply(_participate(x), self)
+        return self._fetch(x)
+
+    def _fetch(self, x: Tensor) -> Tensor:
+        shard, size, widths = self.shard, self.size, self.widths
+        assert shard is not None
+        if widths:
+            group = shard.group
+            send, recv, src, dst = _packed_halo_plan(
+                widths, size, group.size(), group.rank(), x.device
+            )
+            wire = _exchange(x[0].index_select(0, src), recv, send, group)
+            out = x.new_zeros(len(widths), size, *x.shape[2:])
+            out.flatten(0, 1).index_copy_(0, dst, wire)
+            return out
+        lengths = shard.contiguous_lengths
+        send, recv = _halo_splits(lengths, shard.group.rank(), size)
+        # Normally only one neighbor needs a tail. Tiny shards can span multiple peers.
+        tails = [x[:, -n:] for n in send if n]
+        if len(tails) > 1:
+            tail = torch.cat(tails, dim=1)
+        else:
+            tail = tails[0] if tails else x[:, :0]
+        wire = tail.transpose(0, 1).contiguous()
+        halo = _exchange(_participate(wire), recv, send, shard.group).transpose(0, 1)
+        missing = size - sum(recv)
+        if missing:
+            halo = F.pad(halo, (0, 0) * (halo.ndim - 2) + (missing, 0))
+        return halo
+
+    def empty_grad(self, x: Tensor) -> Tensor | None:
+        """Allocate only the prefix rows written by a fused backward kernel."""
+        if self.shard is None:
+            return None
+        return x.new_empty(len(self.widths) or x.size(0), self.size, *x.shape[2:])
+
+    def add_grad(self, dx: Tensor, dhalo: Tensor | None) -> None:
+        """Add prefix gradients to the local input gradient in rank order."""
+        shard, size, widths = self.shard, self.size, self.widths
+        if shard is None:
+            return
+        assert dhalo is not None
+        if widths:
+            group = shard.group
+            send, recv, src, dst = _packed_halo_plan(
+                widths, size, group.size(), group.rank(), dx.device
+            )
+            rows = _exchange(
+                dhalo.flatten(0, 1).index_select(0, dst), send, recv, group
+            )
+            # A short shard can feed multiple successors. Add once per peer
+            # in rank order, without atomics or a second full-sized dX.
+            for indices, values in zip(src.split(send), rows.split(send), strict=True):
+                if len(indices):
+                    dx[0].index_copy_(
+                        0, indices, dx[0].index_select(0, indices) + values
+                    )
+            return
+        send, recv = _halo_splits(shard.contiguous_lengths, shard.group.rank(), size)
+        wire = dhalo[:, size - sum(recv) :].transpose(0, 1).contiguous()
+        tails = _exchange(wire, send, recv, shard.group).transpose(0, 1)
+        # Several successors can depend on the same tiny shard. Accumulate in
+        # rank order and touch only the tail instead of zero-padding a dense dX.
+        offset = 0
+        for n in send:
+            if n:
+                dx[:, -n:].add_(tails[:, offset : offset + n])
+                offset += n
+
+    def indices(self, device: torch.device) -> Tensor | None:
+        """Packed token rows after inserting halos. Plain rows use a slice."""
+        if not self.widths:
+            return None
+        return _halo_order(
+            self.widths, self.size, device, torch.is_inference_mode_enabled()
+        )[1]
+
+    def prepend(self, x: Tensor, *, pad: int = 0) -> Tensor:
+        """Insert the left history before each document or batch row."""
+        if not self.size:
+            return x
+        if self.shard is not None and not self.widths and x.is_floating_point():
+            return _Window.apply(self, _participate(x))[0]
+        halo = self.fetch(x)
+        if halo is None:
+            halo = x.new_full(
+                (len(self.widths) or x.size(0), self.size, *x.shape[2:]), pad
+            )
+        if not self.widths:
+            return torch.cat((halo, x), dim=1)
+        rows = torch.cat((x[0], halo.flatten(0, 1)))
+        order, _ = _halo_order(
+            self.widths, self.size, x.device, torch.is_inference_mode_enabled()
+        )
+        return rows.index_select(0, order).unsqueeze(0)
+
+    def window_kv(self, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
+        """Exchange both tails together for a contiguous sliding window."""
+        assert self.shard is not None and not self.widths
+        if not value.requires_grad:
+            key = _participate(key)
+        return _Window.apply(self, key, value)
 
 
-def add_left_halo_grad(
-    dx: Tensor, dhalo: Tensor, shard: ContextShard, widths: tuple[int, ...] = ()
-) -> None:
-    """Add the adjoint of left_halo to a private [B, T, ...] gradient in place."""
-    size = dhalo.size(1)
-    if size == 0 or shard.group.size() == 1:
-        return
-    if widths:
-        group = shard.group
-        send, recv, src, dst = _packed_halo_plan(
-            widths, size, group.size(), group.rank(), dx.device
-        )
-        rows = _exchange(dhalo.flatten(0, 1).index_select(0, dst), send, recv, group)
-        # A short shard can feed multiple successors. Add once per peer
-        # in rank order, without atomics or a second full-sized dX.
-        for indices, values in zip(src.split(send), rows.split(send), strict=True):
-            if len(indices):
-                dx[0].index_copy_(0, indices, dx[0].index_select(0, indices) + values)
-        return
-    send, recv = _halo_splits(shard.contiguous_lengths, shard.group.rank(), size)
-    wire = dhalo[:, size - sum(recv) :].transpose(0, 1).contiguous()
-    tails = _exchange(wire, send, recv, shard.group).transpose(0, 1)
-    # Several successors can depend on the same tiny shard. Accumulate in
-    # rank order and touch only the tail instead of zero-padding a dense dX.
-    offset = 0
-    for n in send:
-        if n:
-            dx[:, -n:].add_(tails[:, offset : offset + n])
-            offset += n
+def _participate(x: Tensor) -> Tensor:
+    # Frozen ranks still owe other ranks a reverse exchange.
+    if torch.is_grad_enabled() and x.is_floating_point() and not x.requires_grad:
+        return x.detach().requires_grad_()
+    return x
 
 
 @lru_cache(maxsize=64)
@@ -269,32 +343,22 @@ def _packed_halo_plan(
 
 
 class _PackedHaloCtx(FunctionCtx):
-    shard: ContextShard
-    widths: tuple[int, ...]
+    exchange: HaloExchange
 
 
-class PackedHalo(Function):
-    """One CP exchange of left histories for all documents in a packed row."""
-
-    @staticmethod
-    def forward(
-        ctx: _PackedHaloCtx,
-        x: Tensor,
-        size: int,
-        shard: ContextShard,
-        widths: tuple[int, ...],
-    ) -> Tensor:
-        ctx.shard, ctx.widths = shard, widths
-        halo = left_halo(x, size, shard, widths)
-        return (
-            halo if halo is not None else x.new_zeros(len(widths), size, *x.shape[2:])
-        )
+class _PackedHalo(Function):
+    """Use the same ordered adjoint as the fused kernels for packed inputs."""
 
     @staticmethod
-    def backward(ctx: _PackedHaloCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
-        dx = grad.new_zeros(1, sum(ctx.widths), *grad.shape[2:])
-        add_left_halo_grad(dx, grad, ctx.shard, ctx.widths)
-        return dx, None, None, None
+    def forward(ctx: _PackedHaloCtx, x: Tensor, exchange: HaloExchange) -> Tensor:
+        ctx.exchange = exchange
+        return exchange._fetch(x)
+
+    @staticmethod
+    def backward(ctx: _PackedHaloCtx, grad: Tensor) -> tuple[Tensor, None]:
+        dx = grad.new_zeros(1, sum(ctx.exchange.widths), *grad.shape[2:])
+        ctx.exchange.add_grad(dx, grad)
+        return dx, None
 
 
 @lru_cache(maxsize=64)
@@ -315,49 +379,38 @@ def _halo_order(
     )
 
 
-def halo_indices(widths: tuple[int, ...], size: int, device: torch.device) -> Tensor:
-    """Indices of all original tokens after inserting per-document halos."""
-    return _halo_order(widths, size, device, torch.is_inference_mode_enabled())[1]
+class _WindowCtx(FunctionCtx):
+    exchange: HaloExchange
 
 
-def prepend_halos(
-    x: Tensor, size: int, shard: ContextShard, widths: tuple[int, ...]
-) -> Tensor:
-    """Fetch and insert each document's left context without splitting the pack."""
-    if torch.is_grad_enabled() and x.is_floating_point() and not x.requires_grad:
-        x = x.detach().requires_grad_()
-    halo = PackedHalo.apply(x, size, shard, widths)
-    rows = torch.cat((x[0], halo.flatten(0, 1)))
-    order, _ = _halo_order(widths, size, x.device, torch.is_inference_mode_enabled())
-    return rows.index_select(0, order).unsqueeze(0)
-
-
-class _WindowKVCtx(FunctionCtx):
-    shard: ContextShard
-    size: int
-
-
-class WindowKV(Function):
-    """Exchange just the K/V prefix needed by a causal sliding window."""
+class _Window(Function):
+    """Contiguous window for either a single latent or a K/V pair."""
 
     @staticmethod
     def forward(
-        ctx: _WindowKVCtx, k: Tensor, v: Tensor, size: int, shard: ContextShard
-    ) -> tuple[Tensor, Tensor]:
-        ctx.shard, ctx.size = shard, size
-        tail = torch.cat((k[:, -size:], v[:, -size:]), dim=-1)
-        prefix = left_halo(tail, size, shard)
-        assert prefix is not None
-        pk, pv = prefix.split((k.size(-1), v.size(-1)), dim=-1)
+        ctx: _WindowCtx, exchange: HaloExchange, *xs: Tensor
+    ) -> tuple[Tensor, ...]:
+        ctx.exchange = exchange
+        # Only pack the tails on the wire. A single latent needs no packing.
+        if len(xs) == 1:
+            (x,) = xs
+            return (torch.cat((exchange._fetch(x), x), dim=1),)
+        k, v = xs
+        n = exchange.size
+        tail = torch.cat((k[:, -n:], v[:, -n:]), dim=-1)
+        pk, pv = exchange._fetch(tail).split((k.size(-1), v.size(-1)), dim=-1)
         return torch.cat((pk, k), dim=1), torch.cat((pv, v), dim=1)
 
     @staticmethod
-    def backward(
-        ctx: _WindowKVCtx, dk: Tensor, dv: Tensor
-    ) -> tuple[Tensor, Tensor, None, None]:
-        n = ctx.size
+    def backward(ctx: _WindowCtx, *grads: Tensor) -> tuple[None, *tuple[Tensor, ...]]:
+        n = ctx.exchange.size
+        if len(grads) == 1:
+            (grad,) = grads
+            local = grad[:, n:].clone()
+            ctx.exchange.add_grad(local, grad[:, :n])
+            return None, local
+        dk, dv = grads
         prefix = torch.cat((dk[:, :n], dv[:, :n]), dim=-1)
         local = torch.cat((dk[:, n:], dv[:, n:]), dim=-1)
-        add_left_halo_grad(local, prefix, ctx.shard)
-        k, v = local.split((dk.size(-1), dv.size(-1)), dim=-1)
-        return k, v, None, None
+        ctx.exchange.add_grad(local, prefix)
+        return None, *local.split((dk.size(-1), dv.size(-1)), dim=-1)

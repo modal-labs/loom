@@ -12,26 +12,12 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextRMSNorm,
 )
 
-from loom.kernels.attention.cp_exchange import halo_indices, left_halo, prepend_halos
-from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.context import CausalHistory, contiguous_context
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     from loom.parallelism import ContextShard
-
-
-def _history(x: Tensor, size: int, cp: ContextShard | None) -> tuple[Tensor, Tensor]:
-    """Return the packed histories and row positions within them."""
-    if isinstance(cp, SegmentedShard):
-        widths = cp.document_widths
-        return prepend_halos(x, size, cp, widths), halo_indices(widths, size, x.device)
-    halo = left_halo(x, size, cp)
-    if halo is None:
-        halo = x.new_zeros(x.size(0), size, *x.shape[2:])
-    return torch.cat((halo, x), 1), torch.arange(
-        size, size + x.size(1), device=x.device
-    )
 
 
 @torch.no_grad()
@@ -45,12 +31,12 @@ def _hash(
     n, eos = table.context_len, table.eos_token_id
     assert eos is not None
     ids = ids.long()
-    history, current = _history(ids, n, context_parallel)
+    history = CausalHistory(ids, n, context_parallel)
     mixed = ids * table.layer_multipliers[0]
     live = positions > 0
     hashes = []
     for delay in range(1, n + 1):
-        token = history.index_select(1, current - delay)
+        token = history.lag(delay)
         live = live & (positions >= delay) & (token != eos)
         mixed = mixed ^ (token.masked_fill(~live, eos) * table.layer_multipliers[delay])
         hashes.append(mixed)
@@ -152,12 +138,12 @@ class PLE(nn.Module):
         signal = self.norm_conv(values)
         dilation = self.conv1d.dilation[0]
         size = dilation * (self.conv1d.kernel_size[0] - 1)
-        history, current = _history(signal, size, context_parallel)
+        history = CausalHistory(signal, size, context_parallel)
         convolve = _compiled_filter if hidden.is_cuda else _filter
         return values + convolve(
-            history,
+            history.values,
             positions,
             self.conv1d.weight,
             dilation,
-            current,
+            history.indices,
         )

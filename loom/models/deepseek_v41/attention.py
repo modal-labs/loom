@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.attention.cp_exchange import WindowKV, halo_indices, prepend_halos
+from loom.kernels.attention.cp_exchange import HaloExchange
 from loom.kernels.attention.cp_gather import GatherKV
 from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
 from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
@@ -55,6 +55,7 @@ class Sequence:
     documents: tuple[int, ...]
     query_ranges: tuple[tuple[int, int], ...]
     window: Tensor
+    history: HaloExchange
     rotary: Tensor
     indexed_rotary: Tensor
     global_positions: Tensor
@@ -107,8 +108,10 @@ class Sequence:
         halo = c.sliding_window - 1 if cp is not None else 0
         queries = tuple(end - start for start, end in query_ranges)
         window_lengths = tuple(n + halo for n in queries)
-        if isinstance(cp, SegmentedShard):
-            last = halo_indices(queries, halo, ids.device).int().view_as(ids)
+        history = HaloExchange(cp, halo)
+        indices = history.indices(ids.device)
+        if indices is not None:
+            last = indices.int().view_as(ids)
         else:
             # A manually supplied contiguous shard can straddle documents.
             # In that case the rank has a single halo for the whole row.
@@ -130,6 +133,7 @@ class Sequence:
             documents,
             query_ranges,
             window,
+            history,
             _table(local, c, compressed=False),
             _table(local, c, compressed=True),
             pos,
@@ -143,13 +147,7 @@ class Sequence:
 
     def windows(self, values: Tensor) -> Tensor:
         """Prepend each CP shard's own causal history to its local window."""
-        halo = self.window.size(1) - 1
-        if isinstance(self.cp, SegmentedShard):
-            values = prepend_halos(values, halo, self.cp, self.query_lengths)
-        elif self.cp is not None:
-            halves = WindowKV.apply(*values.chunk(2, dim=-1), halo, self.cp)
-            values = torch.cat(halves, dim=-1)
-        return values.flatten(0, 1)
+        return self.history.prepend(values).flatten(0, 1)
 
 
 @lru_cache(maxsize=32)

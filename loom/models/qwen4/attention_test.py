@@ -22,6 +22,7 @@ from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
+from loom.kernels.hyper_connection import inject
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
@@ -29,7 +30,7 @@ from .attention import Attention
 from .checkpoint import PRESETS
 from .model import Qwen4Moe
 from .ple import PLE
-from .residual import HyperConnection, inject
+from .residual import HyperConnection
 
 
 @pytest.mark.gpu(sm_min=90)
