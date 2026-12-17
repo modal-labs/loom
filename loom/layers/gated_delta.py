@@ -14,12 +14,18 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
+from ..hardware import training_gpu_family
 from ..kernels.attention.cp_exchange import left_halo
-from ..kernels.attention.gated_delta import gated_delta_rule, project_with_delta
+from ..kernels.attention.gated_delta import (
+    direct_delta_rule,
+    document_offsets,
+    gated_delta_rule,
+    project_with_delta,
+)
 from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
-from .context import contiguous_context
+from .context import SegmentedShard, contiguous_context
 from .linear import (
     BF16Adapters,
     Linear,
@@ -197,6 +203,23 @@ def _convolve(
 
 
 def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Tensor:
+    if (
+        current_adapter_routing() is not None
+        and out.is_cuda
+        and out.dtype == z.dtype == torch.bfloat16
+        and not norm.weight.requires_grad
+    ):
+        from ..kernels.attention.gated_norm import FrozenGatedNorm
+
+        # FLA autotunes its reduction over buckets of 65,536 head rows.
+        return FrozenGatedNorm.apply(
+            out.contiguous(),
+            z.contiguous(),
+            norm.weight.contiguous(),
+            norm.eps,
+            activation != "sigmoid",
+        ).flatten(-2)
+
     from fla.modules.norm.fused_norm_gate import rms_norm_gated
 
     # FLA supports bias-free RMSNorm despite its non-optional bias annotation.
@@ -215,7 +238,7 @@ def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Ten
 def _project_with_adapters(
     x: Tensor, factors: BF16Adapters, lows: tuple[Tensor, ...]
 ) -> Tensor:
-    if len(lows) == 1:
+    if not factors.ends:
         delta = F.linear(lows[0], factors.b[0]).view(*x.shape[:-1], -1)
         return project_with_delta(x, factors.weight, delta)
     return factors.project(x.flatten(0, -2), lows).view(*x.shape[:-1], -1)
@@ -274,7 +297,9 @@ class GatedDeltaNet(nn.Module):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
+        with contiguous_context(
+            context_parallel, per_document=current_adapter_routing() is not None
+        ) as layout:
             out = self._contiguous(
                 layout.to_contiguous(hidden_states), packed, layout.shard
             )
@@ -288,7 +313,9 @@ class GatedDeltaNet(nn.Module):
     ) -> Tensor:
         packed = context_documents(hidden_states, packed, cp)
         qkv, a, b, z = self._inputs(hidden_states)
-        if cp is not None and hidden_states.size(0) > 1:
+        if isinstance(cp, SegmentedShard):
+            out = self._scan_documents(qkv, a, b, cp)
+        elif cp is not None and hidden_states.size(0) > 1:
             # FLA CP operates on one packed stream at a time.
             rows = zip(qkv.split(1), a.split(1), b.split(1), strict=True)
             out = torch.cat([self._scan(x, g, beta, None, cp) for x, g, beta in rows])
@@ -318,9 +345,9 @@ class GatedDeltaNet(nn.Module):
             and not torch.is_autocast_enabled("cuda")
         ):
             routing = current_adapter_routing()
-            if routing is not None and len(routing.spans) > 1:
-                # Keep each frozen gate as one GEMM over the entire shard, even
-                # for very short spans. Only the low-rank projections are grouped.
+            if routing is not None:
+                # Folding the frozen gates into A only for single-slot packs
+                # would change the input gradient's reduction order.
                 qkv_out, decay, update, gate = project_lora_qkv(
                     x,
                     (self.in_proj_qkv, self.in_proj_a, self.in_proj_b, self.in_proj_z),
@@ -345,6 +372,57 @@ class GatedDeltaNet(nn.Module):
                 )
         return self.in_proj_qkv(x), self.in_proj_a(x), self.in_proj_b(x), None
 
+    def _scan_documents(
+        self, qkv: Tensor, a: Tensor, b: Tensor, cp: SegmentedShard
+    ) -> Tensor:
+        # Every rank owns the same number of rows in each document.
+        widths = tuple(part.position_ids.size(1) for part in cp.parts)
+        weight = self.conv1d.weight
+        if (
+            cp.group.size() == 2
+            and self.head_k_dim == self.head_v_dim == 128
+            and not weight.requires_grad
+            and 1 < weight.size(-1) <= 8
+            and qkv.dtype == torch.bfloat16
+            and training_gpu_family(qkv.device) == "blackwell"
+        ):
+            cu = document_offsets(
+                widths,
+                torch.cuda.current_stream(qkv.device),
+                torch.is_inference_mode_enabled(),
+            )
+            if torch.is_grad_enabled() and not qkv.requires_grad:
+                qkv = qkv.requires_grad_()
+            q, k, v = QKVConv.apply(
+                qkv.contiguous(), cu, weight.contiguous(), self.widths, cp, widths
+            )
+            return direct_delta_rule(
+                q.unflatten(-1, (-1, self.head_k_dim)),
+                k.unflatten(-1, (-1, self.head_k_dim)),
+                v.unflatten(-1, (-1, self.head_v_dim)),
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                cp.group,
+                widths,
+            )
+
+        segments = zip(
+            qkv.split(widths, 1),
+            a.split(widths, 1),
+            b.split(widths, 1),
+            cp.parts,
+            strict=True,
+        )
+        return torch.cat(
+            [
+                self._scan(x, g, beta, part.packed, part)
+                for x, g, beta, part in segments
+            ],
+            dim=1,
+        )
+
     def _scan(
         self,
         qkv: Tensor,
@@ -356,10 +434,25 @@ class GatedDeltaNet(nn.Module):
         (q, k, v), cu, cpu, context = delta_inputs(
             qkv, self.conv1d.weight, self.widths, packed, cp
         )
+        q = q.unflatten(-1, (-1, self.head_k_dim))
+        k = k.unflatten(-1, (-1, self.head_k_dim))
+        v = v.unflatten(-1, (-1, self.head_v_dim))
+        invariant = current_adapter_routing() is not None
+        if (
+            invariant
+            and context is not None
+            and cp is not None
+            and (packed is None or len(packed.physical_lengths) == 1)
+            and cp.contiguous_lengths == (q.size(1),) * cp.group.size()
+            and self.head_k_dim == self.head_v_dim == 128
+            and q.dtype == torch.bfloat16
+            and training_gpu_family(q.device) == "blackwell"
+        ):
+            return direct_delta_rule(q, k, v, a, b, self.A_log, self.dt_bias, cp.group)
         return gated_delta_rule(
-            q.unflatten(-1, (-1, self.head_k_dim)),
-            k.unflatten(-1, (-1, self.head_k_dim)),
-            v.unflatten(-1, (-1, self.head_v_dim)),
+            q,
+            k,
+            v,
             a,
             b,
             self.A_log,
@@ -367,6 +460,7 @@ class GatedDeltaNet(nn.Module):
             cu,
             cpu,
             context,
+            batch_invariant=invariant,
         )
 
     def _project_output(self, out: Tensor, z: Tensor) -> Tensor:
@@ -381,7 +475,12 @@ class GatedDeltaNet(nn.Module):
                     return gated, *adapter.project_a(gated.flatten(0, -2))
 
                 gated, *lows = checkpoint(
-                    prepare, out, z, use_reentrant=False, preserve_rng_state=False
+                    prepare,
+                    out,
+                    z,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                    context_fn=checkpoint_adapter_context,
                 )
                 return _project_with_adapters(gated, adapter, tuple(lows))
         return self.out_proj(self._normalize(out, z))

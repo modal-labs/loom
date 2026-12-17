@@ -46,8 +46,17 @@ def query_regions(
     layout: ContextLayout,
     documents: tuple[int, ...] | None,
     window: int | None,
+    *,
+    kv_alignment: int = 1,
 ) -> list[tuple[tuple[int, int], tuple[tuple[int, int], ...]]]:
     """For each local query run, find the visible KV span and per-document Q/K lengths."""
+
+    def visible_start(first: int, query: int) -> int:
+        if window is None:
+            return first
+        skip = max(0, query + 1 - window - first)
+        return first + skip - skip % kv_alignment
+
     documents = documents or (sum(lengths),)
     if layout == ContextLayout.ZIGZAG and len(lengths) == 1:
         layout = ContextLayout.CONTIGUOUS
@@ -61,7 +70,7 @@ def query_regions(
         start = 0
         for i, n in enumerate(documents):
             for lo, hi in spans[2 * i : 2 * i + 2]:
-                visible = start if window is None else max(start, lo + 1 - window)
+                visible = visible_start(start, lo)
                 regions.append(((visible, hi), ((hi - lo, hi - visible),)))
             start += n
         return regions
@@ -78,7 +87,7 @@ def query_regions(
                     continue
                 # FA4 bottom-right aligns causal Q with its KV suffix. Trim
                 # unobservable keys; document boundaries stay independent.
-                visible = first if window is None else max(first, start + 1 - window)
+                visible = visible_start(first, start)
                 if not pairs:
                     key_start = visible
                 pairs.append((stop - start, stop - visible))

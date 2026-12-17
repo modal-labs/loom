@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from ..hardware import training_gpu_family
@@ -17,6 +18,7 @@ from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
     checkpoint_adapter_context,
+    current_adapter_routing,
     use_adapter_routing,
     use_expert_batch,
 )
@@ -45,6 +47,15 @@ def run_layer(
     keep_input: bool = False,
 ) -> Any:
     """Replay a decoder layer in backward, optionally offloading its input."""
+    if (
+        torch.is_grad_enabled()
+        and not hidden.requires_grad
+        and isinstance(layer, FSDPModule)
+        and current_adapter_routing() is not None
+    ):
+        # One FSDP peer may have only head adapters in this document.
+        # Its frozen decoder must still join its peers' backward gathers.
+        hidden = hidden.detach().requires_grad_()
     if not (
         policy and policy.whole_layer and layer.training and torch.is_grad_enabled()
     ):
@@ -115,6 +126,7 @@ class Model(nn.Module, ABC):
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
     max_lora_rank: int | None = None
     num_adapters = 0
+    document_lora = False
     pad_token_id = 0
     # Bound vocabulary workspace on long context shards.
     cp_head_chunk_size = 4096
@@ -167,7 +179,7 @@ class Model(nn.Module, ABC):
         *,
         head_chunk_size: int = 0,
         images: ImageBatch | None = None,
-        adapter_slots: Tensor | None = None,
+        adapter_slots: Tensor | AdapterRouting | None = None,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
         target_ids: Tensor | None = None,
@@ -182,13 +194,39 @@ class Model(nn.Module, ABC):
             raise ValueError(
                 "target_ids and SFT loss arguments require a chunked output head"
             )
+        # Keep a single plain document on the same variable-length attention
+        # and scan paths it takes when packed with other adapters.
+        if (
+            self.document_lora
+            and input_ids.is_cuda
+            and input_ids.size(0) == 1
+            and packed is None
+        ):
+            from loom.engine import PackedDocuments
+
+            if context_parallel is None:
+                width = input_ids.size(1)
+                packed = PackedDocuments(
+                    (width,), torch.arange(width, device=input_ids.device)[None]
+                )
+            elif context_parallel.packed is None:
+                context_parallel = replace(
+                    context_parallel,
+                    packed=PackedDocuments.from_lengths(
+                        (context_parallel.global_length,), input_ids.device
+                    ),
+                )
         context = nullcontext()
         routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
                 raise ValueError("adapter_slots require a model with LoRA adapters")
-            routing = AdapterRouting.from_tokens(
-                adapter_slots, input_ids, self.num_adapters
+            routing = (
+                adapter_slots
+                if isinstance(adapter_slots, AdapterRouting)
+                else AdapterRouting.from_tokens(
+                    adapter_slots, input_ids, self.num_adapters
+                )
             )
             for slot, _, _ in routing.spans:
                 if self.lora_adapters and self.lora_adapters[slot] is None:
@@ -196,6 +234,12 @@ class Model(nn.Module, ABC):
             context = use_adapter_routing(routing)
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
+        elif self.document_lora:
+            # A direct model call with the implicit slot should use the
+            # same projection path as an explicit slot zero.
+            rows = input_ids.numel()
+            routing = AdapterRouting(input_ids.new_zeros(rows), ((0, 0, rows),))
+            context = use_adapter_routing(routing)
         with context, ExitStack() as stack:
             graphs = self._moe_graphs
             variable = (
@@ -204,7 +248,10 @@ class Model(nn.Module, ABC):
                 and training_gpu_family(input_ids.device) is not None
             )
             batch = None
-            if self.expert_parallel is not None:
+            # Document-wise EP supplies each call's own width and adapter.
+            # The whole-pack graph has a different placement and reduction.
+            whole_pack = routing is None or routing.experts is None
+            if whole_pack and self.expert_parallel is not None:
                 group = self.expert_parallel.group
                 same_pack = (
                     context_parallel is not None
@@ -218,7 +265,7 @@ class Model(nn.Module, ABC):
                     same_pack=same_pack,
                     exact=graphs is not None and graphs.active and graphs.exact,
                 )
-            elif variable or (graphs is not None and graphs.active):
+            elif whole_pack and (variable or (graphs is not None and graphs.active)):
                 active = (
                     tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
                 )

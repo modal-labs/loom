@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
-from loom.layers.context import contiguous_context
+from loom.layers.context import SegmentedShard, contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
@@ -128,6 +128,7 @@ class DeepseekV41(FP4Model):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
+        self.document_lora = len(configs) > 1
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
@@ -160,22 +161,30 @@ class DeepseekV41(FP4Model):
         images: ImageBatch | None = None,
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
-        with contiguous_context(context_parallel) as layout:
+        with contiguous_context(
+            context_parallel, per_document=self.document_lora
+        ) as layout:
             seq = Sequence.prepare(
                 layout.to_contiguous(input_ids),
                 packed,
                 layout.shard,
                 self.config,
                 has_images=images is not None,
+                per_document=self.document_lora,
             )
-            return layout.restore(self._decode(seq, images))
+            if images is not None and isinstance(layout.shard, SegmentedShard):
+                x = layout.to_contiguous(
+                    images.inject(self.embed(input_ids), zigzag=True)
+                )
+            else:
+                x = self.embed(seq.ids)
+                if images is not None:
+                    x = images.inject(x)
+            return layout.restore(self._decode(x, seq))
 
-    def _decode(self, seq: Sequence, images: ImageBatch | None = None) -> Tensor:
+    def _decode(self, x: Tensor, seq: Sequence) -> Tensor:
         input_ids = seq.ids
         streams = self.config.hc_mult
-        x = self.embed(input_ids)
-        if images is not None:
-            x = images.inject(x)
         # A shard with only head adapters must still return gradients through
         # the window and compressed KV exchanges to its CP peers.
         if seq.cp is not None and self.num_adapters > 1 and torch.is_grad_enabled():

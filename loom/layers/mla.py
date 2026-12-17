@@ -18,6 +18,7 @@ from ..kernels.attention.sparse_mla.latent_rope import latent_rope
 from ..kernels.attention.sparse_mla.mla_indexer import select_indices
 from ..kernels.attention.sparse_mla.sparse_mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout, context_documents
+from .adapter_routing import current_adapter_routing
 from .linear import Linear, linear_flops
 
 if TYPE_CHECKING:
@@ -343,6 +344,7 @@ class MLA(nn.Module):
                 packed=packed,
                 scaling=self.scale,
                 expand_kv=self._expand_kv,
+                batch_invariant=current_adapter_routing() is not None,
             )
             return self._output(x, out.flatten(2)), None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
@@ -404,7 +406,21 @@ class MLA(nn.Module):
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
-        out = sparse_mla(q, kv.flatten(0, 1).contiguous(), indices, sinks, self.scale)
+        query_lengths = kv_lengths = ()
+        if current_adapter_routing() is not None:
+            lengths = docs if docs is not None else (local,) * batch
+            size = cp.group.size() if cp is not None and docs else 1
+            query_lengths = tuple(n // size for n in lengths)
+            kv_lengths = tuple(n for _, n in (pairs[1::2] if zigzag else pairs)) * batch
+        out = sparse_mla(
+            q,
+            kv.flatten(0, 1).contiguous(),
+            indices,
+            sinks,
+            self.scale,
+            query_lengths=query_lengths,
+            kv_lengths=kv_lengths,
+        )
         projected = project_heads(out, wv.mT).view(batch, local, -1)
         return self._output(x, projected), indices
 

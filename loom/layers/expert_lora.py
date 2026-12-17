@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from math import sqrt
 from typing import cast
 
@@ -11,6 +12,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
+
+_FACTORS = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
 
 
 class ExpertLoRA(nn.Module):
@@ -34,6 +37,7 @@ class ExpertLoRA(nn.Module):
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
+        self._rank_capacity = max(ranks)
         rank = ranks[0]
         self.rank = rank
 
@@ -61,9 +65,13 @@ class ExpertLoRA(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def _factor(self, name: str) -> Tensor:
+    def _factor(
+        self, name: str, weights: Mapping[Tensor, Tensor] | None = None
+    ) -> Tensor:
         """Narrow the rank axis while leaving the registered parameter at capacity."""
         weight: Tensor = getattr(self, name)
+        if weights is not None:
+            weight = weights.get(weight, weight)
         axis = -2 if name.endswith("_A") else -1
         if self.rank == weight.size(axis):
             return weight
@@ -76,6 +84,14 @@ class ExpertLoRA(nn.Module):
         if not 0 <= slot < self.num_adapters:
             raise ValueError("expert LoRA slot out of range")
         return self if slot == 0 else cast(ExpertLoRA, self.extra_adapters[slot - 1])
+
+    def document_factors(
+        self, slot: int, weights: Mapping[Tensor, Tensor]
+    ) -> tuple[Tensor, ...] | None:
+        bank = self.adapter_for_slot(slot)
+        if not bank.rank:
+            return None
+        return tuple(bank._factor(name, weights) for name in _FACTORS)
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
@@ -96,9 +112,12 @@ class ExpertLoRA(nn.Module):
         rank = reserved or max((bank.rank for bank in banks), default=0)
         if not rank:
             return None, None
-        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
-        if not reserved and len(banks) == 1:
-            return tuple(banks[0]._factor(name) for name in names), None
+        if not reserved and group is None and self.num_adapters > 1:
+            # Keep the gate/up split and the per-expert down-B reduction
+            # unchanged even when only one local slot has tokens.
+            rank = self._rank_capacity
+        elif not reserved and len(banks) == 1:
+            return tuple(banks[0]._factor(name) for name in _FACTORS), None
 
         def stacked(name: str) -> Tensor:
             # Omit inactive leaves entirely so Adam receives None, not a zero
@@ -132,4 +151,4 @@ class ExpertLoRA(nn.Module):
         )
         if not reserved:
             slots = torch.searchsorted(slots.new_tensor(active), slots)
-        return tuple(stacked(name) for name in names), slots
+        return tuple(stacked(name) for name in _FACTORS), slots

@@ -7,12 +7,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..numerics import DType
-from .linear import (
-    BF16Adapters,
-    bf16_adapters,
-    project_lora_a,
-    trainable_bf16_weight,
-)
+from .linear import BF16Adapters, bf16_adapters, trainable_bf16_weight
 from .moe_config import MoEActivation
 
 
@@ -27,9 +22,7 @@ def gated_mlp(
 ) -> Tensor:
     """Apply three independent dense projections around a fused SwiGLU.
 
-    On the frozen path, accumulate the adapter B GEMM directly into each
-    base result. Down-A and trainable down weight gradients use SwiGLU
-    replayed from gate/up.
+    Down-A and trainable down weight gradients use SwiGLU replayed from gate/up.
     """
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
@@ -72,14 +65,16 @@ def gated_mlp(
         gate_factors is not None
         and up_factors is not None
         and gate_factors.widths == up_factors.widths
-        and all(a.size(0) % 8 == 0 for a in (*gate_factors.a, *up_factors.a))
+        and bool(gate_factors.ends) == bool(up_factors.ends)
     ):
-        # Share the input read and dX reduction for each adapter.
-        for part, ga, ua in zip(
-            rows.split(gate_factors.widths), gate_factors.a, up_factors.a, strict=True
+        # Always share the dX reduction, even if a neighbor has an odd rank.
+        for low, ga, ua in zip(
+            gate_factors.project_a(rows, up_factors),
+            gate_factors.a,
+            up_factors.a,
+            strict=True,
         ):
-            low = project_lora_a(part, torch.cat((ga, ua)))
-            g, u = low.split((ga.size(0), ua.size(0)), dim=-1)
+            g, u = low.split((ga.size(-2), ua.size(-2)), dim=-1)
             gate_low.append(g)
             up_low.append(u)
     g = project(gate, gate_factors, gate_low)
@@ -94,6 +89,7 @@ def gated_mlp(
         save_preactivation or DType.BF16,
         activation.value,
         factors.widths if factors else (),
+        factors.ends if factors else (),
         weight,
         *(factors.a if factors else ()),
     )

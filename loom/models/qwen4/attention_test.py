@@ -22,6 +22,7 @@ from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
+from loom.layers.context import contiguous_context
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
@@ -41,6 +42,7 @@ def test_sparse_cp_runs() -> None:
         pairs[4:],
     ]
     assert list(_runs(pairs, sparse=False)) == [pairs[:4], pairs[4:]]
+    assert list(_runs(pairs[:4], sparse=False, prefixes=2)) == [pairs[:2], pairs[2:4]]
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -253,6 +255,23 @@ def _packed(rank: int, init: str) -> None:
 
         local = x[:, cols].detach().requires_grad_()
         h = local + ple(local, ids[:, cols], pos, cp)
+        # The 4-token documents have only two local rows, shorter than
+        # the dilated filter's halo. Compare both layouts and their adjoints.
+        with contiguous_context(cp, per_document=True) as layout:
+            shard = layout.shard
+            assert shard is not None
+            delta = ple(
+                layout.to_contiguous(local),
+                layout.to_contiguous(ids[:, cols]),
+                shard.position_ids,
+                shard,
+            )
+            segmented = local + layout.restore(delta)
+        torch.testing.assert_close(segmented, h)
+        torch.testing.assert_close(
+            torch.autograd.grad(segmented, local, dy[:, cols]),
+            torch.autograd.grad(h, local, dy[:, cols], retain_graph=True),
+        )
         q, h, gates = hc(h)
         with (
             patch.object(RMSNorm, "forward", _norm),

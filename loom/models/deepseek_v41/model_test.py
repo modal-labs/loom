@@ -14,9 +14,15 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.engine import PackedDocuments
+from loom.engine import (
+    Microbatch,
+    PackedDocuments,
+    _deterministic_training,
+    _invariant_matmul,
+    prepare_microbatch,
+)
 from loom.flops import FlopBatch
-from loom.kernels.attention.cp_exchange import WindowKV
+from loom.layers.context import SegmentedShard, contiguous_context
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.multimodal import ImageBatch
@@ -84,7 +90,7 @@ def _layer_config() -> DeepseekV41Config:
     )
 
 
-def test_cp_head_only_adapter_participates_in_kv_backward(tmp_path: Path) -> None:
+def test_cp_packed_image_and_head_only_adapter(tmp_path: Path) -> None:
     run_cpu_workers(_mixed_adapters, (tmp_path / "gloo").as_uri())
 
 
@@ -105,25 +111,28 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
         def project(
             x: Tensor, pre: Tensor, seq: Sequence, *_: object
         ) -> tuple[Tensor, Tensor, None]:
-            assert seq.cp is not None
+            assert isinstance(seq.cp, SegmentedShard)
             assert seq.image_mask is not None
-            assert seq.image_mask.tolist() == [[False, False, rank == 0, rank == 0]]
-            if rank == 0:
+            assert seq.image_mask.tolist() == [[rank == 1, rank == 1, False, False]]
+            assert seq.query_ranges == ((2 * rank, 2 * rank + 2),) * 2
+            if rank == 1:
                 # The image was split across zigzag ranks. Both rows must
                 # reach the correct contiguous owner before stream expansion.
                 torch.testing.assert_close(
-                    x[0, 2:], features[:, None].expand_as(x[0, 2:])
+                    x[0, :2], features[:, None].expand_as(x[0, :2])
                 )
             window = layer.attn.wkv(x[..., 0, :])
             assert window.requires_grad
-            k, v = WindowKV.apply(*window.chunk(2, dim=-1), 1, seq.cp)
-            return x + (k + v)[:, :-1].sum(-1)[..., None, None], pre, None
+            keys = seq.windows(window)
+            assert tuple(k.size(0) for k in keys) == seq.window_lengths
+            previous = torch.cat([k[-3:-1] for k in keys]).sum(-1)
+            return x + previous[None, :, None, None], pre, None
 
         group = dist.group.WORLD
         assert group is not None
         packed = PackedDocuments.from_lengths((4, 4), "cpu")
         cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), packed, rank, 8)
-        # Restoring contiguous order leaves rank 1 with just the head adapter.
+        # Each rank keeps two tokens from each document, including the head-only one.
         slots = torch.tensor([[0, 0, 1, 1]])
         columns = torch.tensor([rank, 3 - rank, rank + 4, 7 - rank])
         features = torch.arange(128).float().reshape(2, 64)
@@ -235,8 +244,16 @@ def _check_latents(rank: int) -> None:
             )
         x = torch.randn(1, 174, c.hidden_size, dtype=torch.bfloat16, requires_grad=True)
 
-    def run(x: Tensor, cp: ContextShard | None = None) -> Tensor:
-        seq = Sequence.prepare(x.new_zeros(x.shape[:2], dtype=torch.long), None, cp, c)
+    def run(
+        x: Tensor, cp: ContextShard | None = None, *, per_document: bool = False
+    ) -> Tensor:
+        seq = Sequence.prepare(
+            x.new_zeros(x.shape[:2], dtype=torch.long),
+            None,
+            cp,
+            c,
+            per_document=per_document,
+        )
         if cp is None:
             out, memory = source(x, seq, None)
         else:
@@ -265,3 +282,26 @@ def _check_latents(rank: int) -> None:
     (ref,) = torch.autograd.grad(separate, x, grad)
     for a, b in ((together, separate[:, part]), (dx, ref[:, part])):
         assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()
+
+    # The second document selects from more than 512 compressed keys. A
+    # 130-row neighbor shifts both its key offsets and cuDNN's dKV planes.
+    docs = PackedDocuments.from_lengths((260, 1036), x.device)
+    batch = Microbatch(docs.position_ids, packed=docs)
+    zigzag = prepare_microbatch(batch, group)["context_parallel"]
+    with (
+        _deterministic_training(),
+        _invariant_matmul(),
+        contiguous_context(zigzag, per_document=True) as layout,
+    ):
+        assert isinstance(layout.shard, SegmentedShard)
+        rows = torch.randn(
+            1, 648, c.hidden_size, device=x.device, dtype=x.dtype, requires_grad=True
+        )
+        target = rows[:, 130:].detach().requires_grad_()
+        actual = run(rows, layout.shard, per_document=True)
+        expected = run(target, layout.shard.parts[1], per_document=True)
+        torch.testing.assert_close(actual[:, 130:], expected, rtol=0, atol=0)
+        delta = torch.randn_like(actual)
+        (packed_grad,) = torch.autograd.grad(actual, rows, delta)
+        (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])
+        torch.testing.assert_close(packed_grad[:, 130:], solo_grad, rtol=0, atol=0)

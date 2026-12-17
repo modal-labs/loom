@@ -10,11 +10,13 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
+from ..kernels.attention.gated_delta import document_offsets
 from ..kernels.attention.kda import KDAState, kimi_delta_rule
+from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
-from .adapter_routing import checkpoint_adapter_context
-from .context import contiguous_context
-from .gated_delta import delta_inputs, gated_norm
+from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
+from .context import SegmentedShard, contiguous_context
+from .gated_delta import _context, delta_inputs, gated_norm
 from .linear import Linear, linear_flops, project_attention_qkv
 
 if TYPE_CHECKING:
@@ -78,7 +80,9 @@ class KDA(nn.Module):
         context_parallel: ContextShard | None = None,
         states: list[KDAState] | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
+        with contiguous_context(
+            context_parallel, per_document=current_adapter_routing() is not None
+        ) as layout:
             out = self._contiguous(
                 layout.to_contiguous(x), packed, layout.shard, states
             )
@@ -136,9 +140,35 @@ class KDA(nn.Module):
         cp: ContextShard | None,
         state: KDAState | None,
     ) -> Tensor:
-        (q, k, v), cu, cpu, context = delta_inputs(
-            qkv, weight, (self.width, self.width, self.width), packed, cp
-        )
+        channels = (self.width, self.width, self.width)
+        widths = None
+        if isinstance(cp, SegmentedShard):
+            widths = tuple(part.position_ids.size(1) for part in cp.parts)
+            stream = torch.cuda.current_stream(qkv.device)
+            inference = torch.is_inference_mode_enabled()
+            context = _context(
+                (cp.global_length,), cp.widths, cp.group, stream, inference
+            )
+            cu, cpu = document_offsets(widths, stream, inference), None
+            if cp.group.size() == 2 and not weight.requires_grad:
+                if torch.is_grad_enabled() and not qkv.requires_grad:
+                    qkv = qkv.requires_grad_()
+                q, k, v = QKVConv.apply(
+                    qkv.contiguous(), cu, weight.contiguous(), channels, cp, widths
+                )
+            else:
+                rows = zip(qkv.split(widths, 1), cp.parts, strict=True)
+                parts = [
+                    delta_inputs(x, weight, channels, part.packed, part)[0]
+                    for x, part in rows
+                ]
+                q, k, v = (torch.cat(xs, 1) for xs in zip(*parts, strict=True))
+        else:
+            (q, k, v), cu, cpu, context = delta_inputs(
+                qkv, weight, channels, packed, cp
+            )
+            if cp is None and packed is not None:
+                widths = packed.physical_lengths
         shape = (self.heads, self.dim)
         return kimi_delta_rule(
             q.unflatten(-1, shape),
@@ -153,6 +183,9 @@ class KDA(nn.Module):
             cpu,
             context,
             state,
+            batch_invariant=current_adapter_routing() is not None
+            and (cp is None or cp.contiguous_lengths == (q.size(1),) * cp.group.size()),
+            widths=widths,
         )
 
     def _output(self, x: Tensor, out: Tensor) -> Tensor:

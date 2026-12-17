@@ -13,7 +13,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from loom.kernels.attention.cp_exchange import left_halo
-from loom.layers.context import contiguous_context
+from loom.layers.context import SegmentedShard, contiguous_context
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -104,12 +104,32 @@ class PLE(nn.Module):
         # The n-gram hash and dilated filter both consume left halos.
         with contiguous_context(context_parallel) as layout:
             cp = layout.shard
-            out = self._embed(
-                layout.to_contiguous(hidden),
-                layout.to_contiguous(input_ids),
-                cp.position_ids if cp is not None else positions,
-                cp,
-            )
+            hidden = layout.to_contiguous(hidden)
+            input_ids = layout.to_contiguous(input_ids)
+            if isinstance(cp, SegmentedShard):
+                # Both histories must start at the preceding rank's slice
+                # of this document, even for a sub-shard shorter than a tap.
+                widths = [part.position_ids.size(1) for part in cp.parts]
+                parts = zip(
+                    hidden.split(widths, 1),
+                    input_ids.split(widths, 1),
+                    cp.parts,
+                    strict=True,
+                )
+                out = torch.cat(
+                    [
+                        self._embed(x, ids, part.position_ids, part)
+                        for x, ids, part in parts
+                    ],
+                    dim=1,
+                )
+            else:
+                out = self._embed(
+                    hidden,
+                    input_ids,
+                    cp.position_ids if cp is not None else positions,
+                    cp,
+                )
             return layout.restore(out)
 
     def _embed(

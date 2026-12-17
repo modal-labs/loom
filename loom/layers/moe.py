@@ -271,6 +271,7 @@ def run_moe(
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
+    rounding_rng: SeedGenerator | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
     """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
@@ -280,6 +281,8 @@ def run_moe(
     execution and reduces guest gradients to those owners. Gate/up A and down B
     are shared across experts. For mixed LoRA, stack all six factors on their
     leading adapter axis and pass a nondecreasing slot ID per source token.
+    Pass rounding_rng to isolate this call's stochastic activation gradients
+    and dynamic NVFP4 adjoints from other calls using the same plan or weights.
     """
     local_mlp = plan._local_mlp
     if local_mlp is None:
@@ -308,7 +311,16 @@ def run_moe(
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
-    if batch is not None and batch.replay is not None and torch.is_grad_enabled():
+    if rounding_rng is not None:
+        from ..kernels.moe.torch_mlp import is_native_weight
+
+        # Bind the owner before replication so guests receive its Philox state.
+        if is_native_weight(gate_up):
+            gate_up = gate_up.with_rounding_rng(rounding_rng)
+        if is_native_weight(down):
+            down = down.with_rounding_rng(rounding_rng)
+    elif batch is not None and batch.replay is not None and torch.is_grad_enabled():
+        # Shared graph replay captures the original generator's device address.
         if events is not None:
             raise ValueError("MoE replay requires layer profiling to be disabled")
         output = batch.replay.run(
@@ -335,6 +347,9 @@ def run_moe(
         peer, pool = plan._peer, plan._replicas
         assert peer is not None and pool is not None
         view = peer.for_tokens(states.size(0))
+        if rounding_rng is not None:
+            view.rounding_rng = rounding_rng
+            view.stochastic_rounding = True
         view.save_preactivation = (
             plan.save_preactivation if torch.is_grad_enabled() else None
         )

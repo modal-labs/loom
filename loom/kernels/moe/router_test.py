@@ -4,7 +4,33 @@ import pytest
 import torch
 from torch import Tensor
 
-from .router import gather_scores, softmax_topk
+from .router import gather_scores, router_projection, sigmoid_topk, softmax_topk
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(("width", "experts"), [(512, 8), (5120, 384), (3584, 896)])
+def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
+    torch.manual_seed(629)
+    x = torch.randn(361, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(experts, width, device="cuda", dtype=x.dtype) * width**-0.5
+    dy = torch.randn(361, experts, device="cuda")
+    bias = torch.randn(experts, device="cuda")
+    part = slice(41, 154)
+
+    def run(rows: Tensor, delta: Tensor) -> tuple[Tensor, ...]:
+        scores = router_projection(rows, weight, batch_invariant=True)
+        (dx,) = torch.autograd.grad(scores, rows, delta)
+        probs, ids = sigmoid_topk(rows, weight, bias, 4, batch_invariant=True)
+        (grad,) = torch.autograd.grad(probs, rows, delta[:, :4])
+        return scores, dx, probs, ids, grad
+
+    full = run(x, dy)
+    single = run(x[part], dy[part])
+    torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)
+    reference = x.float() @ weight.float().T
+    (dx,) = torch.autograd.grad(reference, x, dy)
+    torch.testing.assert_close(full[0], reference, atol=2e-5, rtol=2e-5)
+    assert (full[1].float() - dx.float()).norm() < 1e-3 * dx.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)

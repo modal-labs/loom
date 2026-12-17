@@ -76,6 +76,29 @@ def test_packed_conv_context_parallel(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu(sm_min=90)
+@torch.no_grad()
+def test_decode_tap_order() -> None:
+    # These values distinguish both tap orders and adding the residual
+    # early. FP32 loses the first small term between the two large taps.
+    x = torch.tensor([2**25, 2, -(2**25), 1], dtype=torch.bfloat16, device="cuda")
+    rows = x.view(1, 4, 1).expand(1, 4, 128)
+    pos = torch.arange(4, device="cuda")[None]
+    static = ShortConv(128, 4).cuda().bfloat16().requires_grad_(False)
+    static.weight.fill_(1)
+    dynamic = _DynamicConv(128, 1, 128, 4).cuda().bfloat16().requires_grad_(False)
+    dynamic.static_w.fill_(1)
+    dynamic.weight_proj.zero_()
+    for result, expected in (
+        (static(rows, pos), 2 * 5**-0.5),
+        (dynamic(rows, pos, rows), 1.0),
+    ):
+        last = result[:, -1]
+        torch.testing.assert_close(
+            last, torch.full_like(last, expected), rtol=0, atol=0
+        )
+
+
+@pytest.mark.gpu(sm_min=90)
 def test_fused_short_conv() -> None:
     torch.manual_seed(78)
     positions = PackedDocuments.from_lengths((6, 3, 14), "cuda").position_ids

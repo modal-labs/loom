@@ -36,6 +36,7 @@ class Qwen3_5Moe(SparseMoESupport, Qwen3_5):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
+        self.document_lora = len(configs) > 1
 
     def _configure_mlp(self, config: TrainingConfig) -> None:
         self.configure_moe(config)

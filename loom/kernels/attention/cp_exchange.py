@@ -33,56 +33,120 @@ def _exchange(
 
 @dataclass(frozen=True)
 class ContextExchange:
-    """Permutation between per-document zigzags and contiguous context shards."""
+    """Invertible exchange of whole token rows between context layouts."""
 
     send: tuple[int, ...]
     receive: tuple[int, ...]
     order: Tensor | None
     inverse: Tensor | None
+    send_order: Tensor | None = None
+    send_inverse: Tensor | None = None
 
     def move(self, x: Tensor, group: dist.ProcessGroup, *, restore: bool) -> Tensor:
-        if x.ndim < 2 or x.size(1) != sum(self.send):
+        if x.ndim < 2 or x.size(1) != sum(self.receive if restore else self.send):
             raise ValueError(
                 "Expected [batch, local tokens, ...] for CP redistribution"
             )
-        # Zigzag rows are already in increasing global order. Only the
-        # contiguous side of an all-to-all needs a local permutation.
+        # Wire rows are peer-major on both sides. With several independent
+        # partitions, even the zigzag side may revisit a destination rank.
         wire = x.transpose(0, 1).contiguous()
         if restore:
             if self.order is not None:
                 wire = wire.index_select(0, self.order)
             wire = _exchange(wire, self.send, self.receive, group)
+            if self.send_inverse is not None:
+                wire = wire.index_select(0, self.send_inverse)
         else:
+            if self.send_order is not None:
+                wire = wire.index_select(0, self.send_order)
             wire = _exchange(wire, self.receive, self.send, group)
             if self.inverse is not None:
                 wire = wire.index_select(0, self.inverse)
         return wire.transpose(0, 1).contiguous()
 
 
-@lru_cache(maxsize=16)
-def context_exchange(
-    documents: tuple[int, ...], size: int, rank: int, device: torch.device
-) -> ContextExchange:
-    """Build static row maps once per pack, without device synchronization."""
-    if any(n % (2 * size) or n <= 0 for n in documents):
-        raise ValueError("each physical document length must be divisible by 2 × CP")
-    # Rank r owns chunk r and its mirror in each document. Lay out the
-    # owners in global token order, then split at contiguous shard boundaries.
-    ranks = np.arange(size)
-    owners = np.repeat(
-        np.tile(np.concatenate((ranks, ranks[::-1])), len(documents)),
-        np.repeat(np.asarray(documents) // (2 * size), 2 * size),
-    ).reshape(size, -1)
-    send = tuple((owners == rank).sum(axis=1).tolist())
-    peers = owners[rank]
-    receive = tuple(np.bincount(peers, minlength=size).tolist())
+def _peer_order(
+    peers: np.ndarray, device: torch.device
+) -> tuple[Tensor | None, Tensor | None]:
+    """Group rows by peer, preserving global token order within each transfer."""
     if np.all(peers[:-1] <= peers[1:]):
-        return ContextExchange(send, receive, None, None)
+        return None, None
     order = peers.argsort(kind="stable")
     inverse = np.empty_like(order)
     inverse[order] = np.arange(len(order))
     maps = torch.from_numpy(np.stack((order, inverse))).to(device, non_blocking=True)
-    return ContextExchange(send, receive, maps[0], maps[1])
+    return maps[0], maps[1]
+
+
+@lru_cache(maxsize=16)
+def context_exchange(
+    documents: tuple[int, ...],
+    size: int,
+    rank: int,
+    device: torch.device,
+    *,
+    per_document: bool = False,
+) -> ContextExchange:
+    """Build static row maps for a contiguous split of the pack or each document."""
+    if any(n % (2 * size) or n <= 0 for n in documents):
+        raise ValueError("each physical document length must be divisible by 2 × CP")
+    # Zigzag rank r owns chunk r and its mirror in every document.
+    ranks = np.arange(size)
+    zigzag = np.concatenate((ranks, ranks[::-1]))
+    chunks = np.asarray(documents) // (2 * size)
+    if per_document and len(documents) > 1:
+        # Contiguous rank r owns chunks 2r and 2r+1 of every document.
+        # Each source sends its two chunks to the same pair of destinations.
+        widths = np.repeat(chunks, 2)
+        destinations = np.repeat(
+            np.tile((rank // 2, size - 1 - rank // 2), len(documents)), widths
+        )
+        sources = zigzag[2 * rank : 2 * rank + 2]
+        peers = np.repeat(np.tile(sources, len(documents)), widths)
+        send = tuple(np.bincount(destinations, minlength=size).tolist())
+        send_order, send_inverse = _peer_order(destinations, device)
+    else:
+        owners = np.repeat(
+            np.tile(zigzag, len(documents)), np.repeat(chunks, 2 * size)
+        ).reshape(size, -1)
+        send = tuple((owners == rank).sum(axis=1).tolist())
+        send_order = send_inverse = None
+        peers = owners[rank]
+    receive = tuple(np.bincount(peers, minlength=size).tolist())
+    order, inverse = _peer_order(peers, device)
+    return ContextExchange(send, receive, order, inverse, send_order, send_inverse)
+
+
+@lru_cache(maxsize=32)
+def aligned_context_exchange(
+    widths: tuple[int, ...],
+    size: int,
+    rank: int,
+    chunk: int,
+    device: torch.device,
+) -> tuple[ContextExchange, tuple[int, ...]]:
+    """Move contiguous document cuts to the next whole chunk.
+
+    Each original shard has `width` tokens per document. A short document
+    fills consecutive ranks from rank zero, leaving only trailing ranks empty.
+    """
+    destinations, sources, local = [], [], []
+    for width in widths:
+        ends = np.arange(size + 1) * max(chunk, width)
+        ends = np.minimum((ends + chunk - 1) // chunk * chunk, size * width)
+        start, end = ends[rank : rank + 2]
+        rows = rank * width + np.arange(width)
+        destinations.append(np.searchsorted(ends[1:], rows, side="right"))
+        sources.append(np.arange(start, end) // width)
+        local.append(int(end - start))
+
+    dst, src = np.concatenate(destinations), np.concatenate(sources)
+    send = tuple(np.bincount(dst, minlength=size).tolist())
+    receive = tuple(np.bincount(src, minlength=size).tolist())
+    send_order, send_inverse = _peer_order(dst, device)
+    order, inverse = _peer_order(src, device)
+    plan = ContextExchange(send, receive, order, inverse, send_order, send_inverse)
+    return plan, tuple(local)
 
 
 class _RedistributeCtx(FunctionCtx):

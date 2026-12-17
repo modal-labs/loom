@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ from ..flops import FlopBatch, FlopCount
 from ..kernels.autograd import Function, FunctionCtx
 from ..numerics import DType
 from ..tracing import adapter_range
-from .adapter_routing import current_adapter_routing
+from .adapter_routing import AdapterRouting, current_adapter_routing
 from .lora_config import LoRAConfig
 
 if TYPE_CHECKING:
@@ -227,14 +227,33 @@ class _LinearFactors(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def active_weights(self) -> tuple[Tensor, Tensor]:
+    def active_weights(
+        self, overrides: Mapping[Tensor, Tensor] | None = None
+    ) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
         a, b = self.lora_A.weight, self.lora_B.weight
+        if overrides:
+            a, b = overrides.get(a, a), overrides.get(b, b)
         if self.rank == self.lora_A.out_features:
             return a, b
         if not self.rank:
             a, b = a.detach(), b.detach()
         return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
+
+
+@dataclass(frozen=True, slots=True)
+class _RoutedFactors:
+    """One document's gradient edges with the slot's rank and operand precision."""
+
+    rank: int
+    compute_dtypes: dict[str, torch.dtype]
+    weights: tuple[Tensor, Tensor]
+
+    def active_weights(self) -> tuple[Tensor, Tensor]:
+        return self.weights
+
+
+type _Factors = _LinearFactors | _RoutedFactors
 
 
 class LoRALinear(_LinearFactors, BlockScaledModule):
@@ -307,7 +326,17 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             self if slot == 0 else cast(_LinearFactors, self.extra_adapters[slot - 1])
         )
 
-    def _update(self, x: Tensor, factors: _LinearFactors) -> Tensor:
+    def _factors_for_span(self, routing: AdapterRouting | None, index: int) -> _Factors:
+        if routing is None:
+            return self
+        slot = self.adapter_for_slot(routing.spans[index][0])
+        if not slot.rank or not (overrides := routing.weights(index)):
+            return slot
+        return _RoutedFactors(
+            slot.rank, slot.compute_dtypes, slot.active_weights(overrides)
+        )
+
+    def _update(self, x: Tensor, factors: _Factors) -> Tensor:
         if not factors.rank:
             return x.new_zeros(()).expand(*x.shape[:-1], self.out_features)
         a, b = factors.active_weights()
@@ -340,9 +369,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
                 return result[0]
         base = _project(x, self.weight, self.bias, self.compute_dtypes.get("weight"))
         if routing is None or len(routing.spans) == 1:
-            factors = (
-                self if routing is None else self.adapter_for_slot(routing.spans[0][0])
-            )
+            factors = self._factors_for_span(routing, 0)
             if not factors.rank:
                 return base.to(torch.promote_types(base.dtype, x.dtype))
             return base + self._update(x, factors)
@@ -355,7 +382,9 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         # Independent slices would zero the entire gradient once per slot.
         widths = [end - start for _, start, end in routing.spans]
         chunks = rows.split(widths, dim=0)
-        factors = [self.adapter_for_slot(slot) for slot, _, _ in routing.spans]
+        factors = [
+            self._factors_for_span(routing, i) for i in range(len(routing.spans))
+        ]
         if (
             base.dtype == x.dtype
             and not torch.is_autocast_enabled(x.device.type)
@@ -376,29 +405,47 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
 
 @dataclass(frozen=True, slots=True)
 class BF16Adapters:
-    """Active LoRA factors in local row order. A CP shard may see just one."""
+    """Active LoRA factors in local row order, stacked for grouped GEMMs."""
 
     weight: Tensor
     widths: tuple[int, ...]
     a: tuple[Tensor, ...]
     b: tuple[Tensor, ...]
+    ends: tuple[Tensor, ...] = ()
 
-    def project_a(self, rows: Tensor) -> tuple[Tensor, ...]:
-        if len(self.a) == 1:
-            return (project_lora_a(rows, self.a[0]),)
-        return tuple(
-            project_lora_a(part, a)
-            for part, a in zip(rows.split(self.widths), self.a, strict=True)
-        )
+    def project_a(
+        self, rows: Tensor, paired: BF16Adapters | None = None
+    ) -> tuple[Tensor, ...]:
+        weights = self.a
+        if paired is not None:
+            weights = tuple(
+                torch.cat(pair, dim=-2) for pair in zip(weights, paired.a, strict=True)
+            )
+        if self.ends:
+            from ..kernels.moe.grouped_linear import grouped_linear
+
+            return tuple(
+                grouped_linear(x, a, ends)
+                for x, a, ends in zip(
+                    rows.split(self.widths), weights, self.ends, strict=True
+                )
+            )
+        return (project_lora_a(rows, weights[0]),)
 
     def project(self, rows: Tensor, lows: tuple[Tensor, ...]) -> Tensor:
-        """Accumulate each B projection directly into its slice of the base GEMM."""
+        """Accumulate the B projections into the base result."""
         out = _project(rows, self.weight)
-        if len(lows) == 1:
-            return out.addmm_(lows[0], self.b[0].T)
-        from ..kernels.lora_add import AddLoRASegments
+        if self.ends:
+            from ..kernels.moe.grouped_linear import grouped_linear
 
-        return AddLoRASegments.apply(out, self.widths, *lows, *self.b)
+            updates = [
+                grouped_linear(low, b, ends)
+                for low, b, ends in zip(lows, self.b, self.ends, strict=True)
+            ]
+            delta = updates[0] if len(updates) == 1 else torch.cat(updates)
+            del updates
+            return out.add_(delta)
+        return out.addmm_(lows[0], self.b[0].T)
 
 
 def _plain_bf16(
@@ -444,23 +491,53 @@ def bf16_adapters(
     ):
         return None
     routing = current_adapter_routing() if layer.num_adapters > 1 else None
-    spans = routing.spans if routing is not None else ((0, 0, rows),)
-    if not spans or spans[-1][2] != rows:
-        return None
-    widths, a, b = [], [], []
-    for slot, start, end in spans:
-        factors = layer.adapter_for_slot(slot)
-        if factors.compute_dtypes:
+    if routing is None:
+        if not layer.rank:
             return None
-        # A disabled target contributes detached zero-width factors. Other
-        # spans still replay their activations and train their active ranks.
-        left, right = factors.active_weights()
-        a.append(left.bfloat16())
-        b.append(right.bfloat16())
-        widths.append(end - start)
-    if not any(left.size(0) for left in a):
+        left, right = layer.active_weights()
+        return BF16Adapters(
+            layer.weight, (rows,), (left.bfloat16(),), (right.bfloat16(),)
+        )
+    if (
+        not routing.spans
+        or routing.slots.numel() != rows
+        or not layer.weight.is_cuda
+        or torch.cuda.get_device_capability(layer.weight.device)[0] < 9
+        or layer.in_features % 8
+        or layer.out_features % 8
+    ):
         return None
-    return BF16Adapters(layer.weight, tuple(widths), tuple(a), tuple(b))
+
+    # Keep the same grouped reduction when an adapter runs alone. Ordinary
+    # GEMMs may choose a different dA reduction on long, narrow shapes.
+    factors = [layer._factors_for_span(routing, i) for i in range(len(routing.spans))]
+    if any(f.compute_dtypes for f in factors) or not any(f.rank for f in factors):
+        return None
+    a, b = [], []
+    for f in factors:
+        left, right = f.active_weights()
+        # Grouped BF16 GEMMs require 16-byte strides. A disabled target
+        # contributes detached zeros and receives no gradient.
+        pad = (-f.rank) % 8 if f.rank else 8
+        a.append(F.pad(left, (0, 0, 0, pad)) if pad else left)
+        b.append(F.pad(right, (0, pad)) if pad else right)
+    if all(t.shape == a[0].shape for t in a):
+        # Stack before casting to batch the casts and their adjoints.
+        return BF16Adapters(
+            layer.weight,
+            (rows,),
+            (torch.stack(a).bfloat16(),),
+            (torch.stack(b).bfloat16(),),
+            (routing.ends,),
+        )
+    # Avoid padding every adapter up to the largest rank in a mixed pack.
+    return BF16Adapters(
+        layer.weight,
+        tuple(hi - lo for _, lo, hi in routing.spans),
+        tuple(t.unsqueeze(0).bfloat16() for t in a),
+        tuple(t.unsqueeze(0).bfloat16() for t in b),
+        routing.sizes,
+    )
 
 
 def _add_adapter_updates(base: Tensor, updates: list[Tensor]) -> Tensor:
@@ -469,7 +546,7 @@ def _add_adapter_updates(base: Tensor, updates: list[Tensor]) -> Tensor:
 
 
 def _grouped_updates(
-    rows: Tensor, factors: list[tuple[_LinearFactors, ...]], ends: Tensor
+    rows: Tensor, factors: list[tuple[_Factors, ...]], ends: Tensor
 ) -> tuple[Tensor, ...]:
     """Batch the narrow projections by adapter and share the input read for QKV."""
     from ..kernels.moe.grouped_linear import grouped_linear
@@ -510,10 +587,11 @@ def _contiguous_projections(
     else:
         spans = routing.spans
     factors = [
-        tuple(layer.adapter_for_slot(slot) for layer in layers) for slot, _, _ in spans
+        tuple(layer._factors_for_span(routing, i) for layer in layers)
+        for i in range(len(spans))
     ]
-    # Preserve per-slot operand overrides, omitted projections and module hooks.
-    if any(not f.rank for group in factors for f in group):
+    # An omitted target in another slot must not disable stacked QKV.
+    if not any(f.rank for group in factors for f in group):
         return None
     if len(layers) > 1 and (
         torch.is_autocast_enabled(x.device.type)
@@ -536,20 +614,22 @@ def _contiguous_projections(
         _project(x, layer.weight, layer.bias, layer.compute_dtypes.get("weight"))
         for layer in layers
     )
-    # Use the same grouped reduction even for a single active span. cuBLAS
-    # may otherwise change the reduction order with the number of rows.
-    if (
-        routing is not None
-        and x.is_cuda
+    # Keep the grouped reduction for both single and mixed-rank packs.
+    # Switching to ordinary GEMMs changes dA and dB rounding on long spans.
+    grouped = (
+        routing
+        if x.is_cuda
         and x.dtype == torch.bfloat16
         and not torch.is_autocast_enabled("cuda")
-        and all(
-            f.rank == ref.rank and not f.compute_dtypes
-            for group in factors
-            for f, ref in zip(group, factors[0], strict=True)
-        )
+        and not any(f.compute_dtypes for group in factors for f in group)
+        else None
+    )
+    if grouped is not None and all(
+        f.rank and f.rank == ref.rank
+        for group in factors
+        for f, ref in zip(group, factors[0], strict=True)
     ):
-        deltas = _grouped_updates(x.flatten(0, -2), factors, routing.ends)
+        deltas = _grouped_updates(x.flatten(0, -2), factors, grouped.ends)
         return tuple(
             base + delta.view_as(base)
             for base, delta in zip(bases, deltas, strict=True)
@@ -557,9 +637,15 @@ def _contiguous_projections(
     widths = [end - start for _, start, end in spans]
     chunks = x.reshape(nrows, x.shape[-1]).split(widths)
     outputs: list[list[Tensor]] = [[] for _ in layers]
-    for chunk, group in zip(chunks, factors, strict=True):
-        if len(layers) == 1:
-            outputs[0].append(layers[0]._update(chunk, group[0]))
+    for span, (chunk, group) in enumerate(zip(chunks, factors, strict=True)):
+        if grouped is not None and all(f.rank for f in group):
+            deltas = _grouped_updates(chunk, [group], grouped.sizes[span])
+            for parts, delta in zip(outputs, deltas, strict=True):
+                parts.append(delta)
+            continue
+        if len(layers) == 1 or not all(f.rank for f in group):
+            for parts, layer, f in zip(outputs, layers, group, strict=True):
+                parts.append(layer._update(chunk, f))
             continue
         with adapter_range("qkv.A"):
             # Materialize only the narrow factors. Checkpoints and FP32 masters

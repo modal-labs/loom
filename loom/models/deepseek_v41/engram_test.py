@@ -10,7 +10,8 @@ from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
-from loom.parallelism import ContiguousShard
+from loom.layers.context import contiguous_context
+from loom.parallelism import ContextShard, ContiguousShard
 
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -74,6 +75,27 @@ def _check_rows(rank: int, directory: Path) -> None:
             tail = layer.hash_ids(ids[:, 5:7], torch.arange(2)[None])
             torch.testing.assert_close(rows[:, :2], tail)
             torch.testing.assert_close(rows[0, 2:], expected[7:])
+
+        # Every document now straddles the same pair of CP ranks. A short
+        # shard can contain fewer tokens than the rolling n-gram history.
+        packed = PackedDocuments.from_lengths((8, 4), "cpu")
+        ids = torch.cat((ids[:, :7], ids[:, :1], ids[:, 7:]), dim=1)
+        cols = torch.tensor(
+            [2 * rank, 2 * rank + 1, 6 - 2 * rank, 7 - 2 * rank, 8 + rank, 11 - rank]
+        )
+        mask = torch.arange(ids.size(1))[None] == 9
+        expected = layer.hash_ids(ids, packed.position_ids, image_mask=mask)
+        zigzag = ContextShard(group, packed.position_ids[:, cols], packed, 2 * rank, 12)
+        with contiguous_context(zigzag, per_document=True) as layout:
+            shard = layout.shard
+            assert shard is not None
+            rows = layer.hash_ids(
+                layout.to_contiguous(ids[:, cols]),
+                shard.position_ids,
+                shard,
+                layout.to_contiguous(mask[:, cols]),
+            )
+            torch.testing.assert_close(layout.restore(rows), expected[:, cols])
     finally:
         dist.destroy_process_group()
 

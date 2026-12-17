@@ -52,6 +52,9 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
+        self.document_lora = len(configs) > 1
+        for layer in self.decoder_layers():
+            layer.self_attn.batch_invariant = self.document_lora
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.ep > 1 or config.expert_compute != DType.BF16:

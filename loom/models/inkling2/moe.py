@@ -10,10 +10,14 @@ from torch.nn import functional as F
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import require_training_gpu
+from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.inkling_quant import InklingPackedWeight
+from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
+
+from ..moe import run_document_experts
 
 if TYPE_CHECKING:
     from safetensors import safe_open
@@ -23,6 +27,31 @@ if TYPE_CHECKING:
     from loom.parallelism import ExpertParallel
 
     from .checkpoint import Inkling2Config
+
+
+class _RouterProjection(Function):
+    """Accumulate frozen BF16 router projections in a fixed FP32 order."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx[Tensor], x: Tensor, weight: Tensor) -> Tensor:
+        ctx.save_for_backward(weight)
+        # Inkling's sampler sums 1,024-column partials for wide projections.
+        # A full FP32 GEMM can choose different splits as the prefix grows.
+        experts, width = weight.shape
+        rows = x.reshape(-1, width)
+        block = 1024 if width >= 2560 and experts not in (1, 2, 4) else width
+        scores = torch.mm(rows[:, :block], weight[:, :block].T, out_dtype=torch.float32)
+        for start in range(block, width, block):
+            cols = slice(start, start + block)
+            scores.add_(
+                torch.mm(rows[:, cols], weight[:, cols].T, out_dtype=torch.float32)
+            )
+        return scores.view(*x.shape[:-1], experts)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx[Tensor], grad: Tensor) -> tuple[Tensor, None]:
+        (weight,) = ctx.saved_tensors
+        return (grad @ weight.float()).to(weight.dtype), None
 
 
 class _Gate(nn.Module):
@@ -44,7 +73,15 @@ class _Gate(nn.Module):
         # to the router input even though the router itself is frozen.
         # Autocast can narrow even explicitly FP32 operands and change top-k.
         with torch.autocast(x.device.type, enabled=False):
-            scores = F.linear(x.float(), self.weight.float()).sigmoid()
+            if (
+                x.is_cuda
+                and x.dtype == self.weight.dtype == torch.bfloat16
+                and not self.weight.requires_grad
+                and current_adapter_routing() is not None
+            ):
+                scores = _RouterProjection.apply(x, self.weight).sigmoid()
+            else:
+                scores = F.linear(x.float(), self.weight.float()).sigmoid()
         ids = (scores + self.bias).topk(self.topk, sorted=False).indices
         selected = scores.gather(-1, ids)
         weights = selected / (selected.sum(-1, keepdim=True) + 1e-20)
@@ -205,9 +242,22 @@ class MoE(nn.Module):
         )
         return self.plan
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, layer_index: int = 0) -> Tensor:
         if self.plan is None:
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
         rows = x.reshape(-1, x.size(-1))
         ids, scores = self.gate(rows)
+        routing = current_adapter_routing()
+        if routing is not None and routing.experts is not None:
+            return run_document_experts(
+                self.plan,
+                routing,
+                rows,
+                ids,
+                scores,
+                self.w13,
+                self.w2,
+                layer_index=layer_index,
+                adapter=None,
+            ).view_as(x)
         return run_moe(self.plan, rows, ids, scores, self.w13, self.w2).view_as(x)

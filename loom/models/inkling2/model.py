@@ -15,7 +15,6 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
 from loom.kernels.rounding_rng import SeedGenerator
-from loom.layers.context import contiguous_context
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.moe import MoEPlan, gated_moe_flops
 from loom.layers.transformer import attention_flops
@@ -35,6 +34,8 @@ if TYPE_CHECKING:
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
+
+    from .moe import _Experts
 
 
 class Inkling2(Model):
@@ -78,6 +79,7 @@ class Inkling2(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
+        self.document_lora = len(configs) > 1
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
@@ -141,8 +143,11 @@ class Inkling2(Model):
             self.moe_plan = None
         self.peer_tokens_per_rank = 0
 
+    def expert_banks(self) -> tuple[_Experts, ...]:
+        return tuple(layer.mlp.experts for layer in self.decoder_layers())
+
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        banks = [layer.mlp.experts for layer in self.decoder_layers()]
+        banks = self.expert_banks()
         return {
             "resident_dtype": tuple(dict.fromkeys(b.w13_weight.format for b in banks)),
             "forward_arithmetic": tuple(dict.fromkeys(b.forward_dtype for b in banks)),
@@ -170,14 +175,13 @@ class Inkling2(Model):
         if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         if context_parallel is not None:
-            # All controllers need adjacent token halos. Switch once around the stack.
-            with contiguous_context(context_parallel) as layout:
-                cp = layout.shard
-                assert cp is not None
-                hidden = self.backbone(
-                    layout.to_contiguous(input_ids), cp.position_ids, cp, images=images
-                )
-                return layout.restore(hidden)
+            return self.backbone(
+                input_ids,
+                context_parallel.position_ids,
+                context_parallel,
+                images=images,
+                per_document=self.document_lora,
+            )
         if packed is not None:
             positions = packed.position_ids
         else:

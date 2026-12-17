@@ -1,22 +1,80 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from torch import nn
+import torch.distributed as dist
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from loom._testing import run_cpu_workers
+from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.relative_test import reference_attention
-from loom.multimodal import ImageBatch
+from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig
 from .decoder import _Controller, _Norm
 from .model import Inkling2
 from .moe import MoE
+
+
+@reference_attention()
+def _check_packed_decoder(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    torch.manual_seed(12)
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
+    try:
+        config = Inkling2Config(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            hidden_size=32,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            intermediate_size=32,
+            sliding_window_size=4,
+            rel_extent=4,
+        )
+        model = Inkling2(config)
+        model.document_lora = True
+        # Both images and convolution histories cross rank boundaries.
+        ids = torch.arange(20)[None]
+        packed = PackedDocuments.from_lengths((4, 16), "cpu")
+        image = ImageFeatures(
+            torch.randn(3, 32), torch.tensor([5, 7, 13]), torch.arange(16).expand(3, -1)
+        )
+        batch = Microbatch(ids, packed=packed, images=(None, image))
+        local = prepare_microbatch(batch, dist.group.WORLD)
+        columns = local["images"].columns
+        projection = model.decoder_layers()[0].attn.wq_du.weight.requires_grad_()
+        with patch.object(MoE, "forward", lambda self, x, **kw: x):
+            expected = model.forward_hidden(ids, packed=packed, images=batch._images)
+            actual = model.forward_hidden(
+                local["input_ids"],
+                context_parallel=local["context_parallel"],
+                images=local["images"],
+            )
+            torch.testing.assert_close(actual, expected[:, columns])
+            dy = torch.randn_like(expected)
+            (reference,) = torch.autograd.grad(expected, projection, dy)
+            (grad,) = torch.autograd.grad(actual, projection, dy[:, columns])
+            dist.all_reduce(grad)
+            torch.testing.assert_close(grad, reference)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_segmented_cp_preserves_packed_attention_convolution_and_images(
+    tmp_path: Path,
+) -> None:
+    run_cpu_workers(_check_packed_decoder, (tmp_path / "gloo").as_uri())
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -81,7 +139,13 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     model = Inkling2(config)
     decoder = model.backbone
     # Keep the MLP message active without requiring packed expert weights.
-    monkeypatch.setattr(MoE, "forward", nn.Identity.forward)
+    passes: list[tuple[MoE, int]] = []
+
+    def record(module: MoE, x: torch.Tensor, *, layer_index: int) -> torch.Tensor:
+        passes.append((module, layer_index))
+        return x
+
+    monkeypatch.setattr(MoE, "forward", record)
     ids = torch.randint(config.vocab_size, (1, 7))
     positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]])
     queries = (
@@ -90,6 +154,9 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     )
     with reference_attention():
         expected = decoder(ids, positions)
+        # Recurrent layers must use separate rounding streams for each pass.
+        streams = set(passes)
+        assert len({i for _, i in passes}) == len(passes) == 16
         # Features replace normalized text rows unchanged, including their scale.
         features = torch.full((2, config.hidden_size), 0.25)
         indices = torch.tensor([1, 4])
@@ -107,6 +174,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
         projection = model.decoder_layers()[3].attn.wq_du
         for policy in ActivationCheckpointing:
             model.configure_training(TrainingConfig(activation_checkpointing=policy))
+            passes.clear()
             calls = Mock(return_value=None)
             with projection.register_forward_pre_hook(calls):
                 actual = decoder(ids, positions)
@@ -115,6 +183,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
                     torch.autograd.grad(actual, queries, dy), gradients
                 )
             # One projection per pass. Only whole-layer checkpointing replays it.
+            assert set(passes) == streams
             if policy.whole_layer:
                 assert calls.call_count > 3
             else:

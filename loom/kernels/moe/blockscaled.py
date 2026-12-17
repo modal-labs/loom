@@ -8,7 +8,7 @@ each backward. NVFP4 banks also support caching the transpose at preparation.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
@@ -154,6 +154,14 @@ class _NativeWeight:
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
         return self.reload or (lambda: self)
+
+    def with_rounding_rng(self, rng: SeedGenerator) -> Self:
+        """Bind one call's draws, retaining only the loader across an FSDP reshard."""
+        load = self.reload
+        reload = (lambda: load().with_rounding_rng(rng)) if load is not None else None
+        if isinstance(self, NativeNVFP4Weight):
+            return replace(self, grad_rng=rng, rounding_rng=rng, reload=reload)
+        return replace(self, grad_rng=rng, reload=reload)
 
     def __post_init__(self) -> None:
         if self.grad_rng is not None and self.grad_rng.device != self.device:

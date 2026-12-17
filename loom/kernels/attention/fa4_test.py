@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments, _deterministic_training, train_step
-from loom.kernels.attention.fa4 import _window_size, fa4_attention
+from loom.kernels.attention.fa4 import (
+    _grouped_backward_config,
+    _window_size,
+    fa4_attention,
+)
 from loom.kernels.attention.relative.relative import relative_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
@@ -19,6 +25,32 @@ def test_fa4_window_includes_current_token() -> None:
     assert _window_size(1) == (0, 0)
     assert _window_size(1024) == (1023, 0)
     assert _window_size(None) == (None, None)
+
+
+@pytest.mark.parametrize(("group", "pack"), [(3, 1), (6, 2), (8, 8)])
+def test_fa4_packed_backward_schedule(group: int, pack: int) -> None:
+    # FA4 selects a backward config entirely from host metadata. Cross the
+    # occupancy threshold on a simulated B300 without launching CUDA kernels.
+    pytest.importorskip("flash_attn.cute.config")
+    gpu = SimpleNamespace(major=10, minor=3, multi_processor_count=148)
+    q = torch.empty(1, group * 4, 256, dtype=torch.bfloat16)
+    k = torch.empty(1, 4, 256, dtype=torch.bfloat16)
+    with patch("torch.cuda.get_device_properties", return_value=gpu):
+        solo, mixed = (
+            _grouped_backward_config(
+                q, k, k, n, local=False, deterministic=True, batch_invariant=True
+            )
+            for n in (1, 64)
+        )
+        assert solo is not None and solo == mixed
+        assert solo.pack_factor == pack and not solo.head_loop
+        # Ordinary short packs still get FA4's occupancy-based heuristic.
+        assert (
+            _grouped_backward_config(
+                q, k, k, 1, local=False, deterministic=True, batch_invariant=False
+            )
+            is None
+        )
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))

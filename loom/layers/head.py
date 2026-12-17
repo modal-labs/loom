@@ -116,13 +116,23 @@ class _HeadProjection:
         else:
             self.packed = torch.cat(parts, dim=1)
 
-    def __call__(self, rows: Tensor, labels: Tensor, slot: int) -> Tensor:
+    def __call__(
+        self, rows: Tensor, labels: Tensor, route: AdapterRouting | None
+    ) -> Tensor:
         from ..kernels.head import HeadLogprobs
 
         if isinstance(self.head, LoRALinear):
-            a, b = self.head.adapter_for_slot(slot).active_weights()
+            slot = route.spans[0][0] if route is not None else 0
+            a, b = self.head.adapter_for_slot(slot).active_weights(
+                route.weights(0) if route is not None else None
+            )
             if a.size(0):
                 b = b[: self.vocab_size]
+                # cuBLASLt can reject a one-row BF16 product at odd ranks.
+                # Keep both the narrow projection and the packed rows aligned.
+                if pad := -a.size(0) % 8:
+                    a = F.pad(a, (0, 0, 0, pad))
+                    b = F.pad(b, (0, pad))
                 if slot != self.slot:
                     self._pack(b)
                     self.slot = slot
@@ -234,46 +244,15 @@ def chunked_target_logprobs(
         if loss_scale is None:
             raise ValueError("target_mask requires an SFT loss scale")
         targets = targets.masked_fill(~target_mask, -100)
-    states = (hidden[:, :-1] if target_ids is None else hidden).reshape(
-        -1, hidden.size(-1)
-    )
-
     routing = current_adapter_routing() if isinstance(lm_head, LoRALinear) else None
-    if routing is not None and target_ids is None:
-        routing = routing.without_last_column(input_ids.size(1))
-
-    if _supports_projection(lm_head, states):
-        vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
-        if (
-            targets.dtype not in (torch.int32, torch.int64)
-            or targets.device != hidden.device
-        ):
-            raise ValueError(
-                "head targets must be int32 or int64 on the hidden-state device"
-            )
-        torch._assert_async(
-            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
-            "invalid target for the LM head",
-        )
-        widths: int | tuple[int, ...] = head_chunk_size
-        # Differentiable scoring can replay chunks in backward. Keep its
-        # previously saved weights immutable until the graph is freed.
-        project = _HeadProjection(
-            lm_head, vocab_size, softcap, reuse_pack=loss_scale is not None
-        )
-        # Split on adapter boundaries too, so each VJP needs only one packed weight.
-        routes: Iterator[int] = repeat(0)
-        if routing is not None:
-            chunks = [
-                (slot, min(head_chunk_size, stop - i))
-                for slot, start, stop in routing.spans
-                for i in range(start, stop, head_chunk_size)
-            ]
-            widths = tuple(size for _, size in chunks)
-            routes = (slot for slot, _ in chunks)
-        return _project_chunks(
-            states, targets, widths, project, routes, lm_head, loss_scale
-        )
+    pad_last = target_ids is None and routing is not None
+    if pad_last:
+        # Every internal document ends in a masked prediction. Keep the same
+        # projection shape when that document is last or scored on its own.
+        targets = F.pad(targets, (0, 1), value=-100)
+    elif target_ids is None:
+        hidden = hidden[:, :-1]
+    states = hidden.reshape(-1, hidden.size(-1))
 
     def project_linear(
         rows: Tensor, labels: Tensor, route: AdapterRouting | None
@@ -293,31 +272,78 @@ def chunked_target_logprobs(
                 return selected.masked_fill(ignore, 0)
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
-    linear_routes = (
-        routing.chunks(head_chunk_size) if routing is not None else repeat(None)
-    )
-    return _project_chunks(
+    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
+    if _supports_projection(lm_head, states):
+        vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
+        if (
+            targets.dtype not in (torch.int32, torch.int64)
+            or targets.device != hidden.device
+        ):
+            raise ValueError(
+                "head targets must be int32 or int64 on the hidden-state device"
+            )
+        torch._assert_async(
+            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
+            "invalid target for the LM head",
+        )
+        # Differentiable scoring can replay chunks in backward. Keep its
+        # previously saved weights immutable until the graph is freed.
+        project = _HeadProjection(
+            lm_head, vocab_size, softcap, reuse_pack=loss_scale is not None
+        )
+    output = _project_chunks(
         states,
         targets,
         head_chunk_size,
-        project_linear,
-        linear_routes,
+        project,
+        routing,
         lm_head,
         loss_scale,
     )
+    return output[:, :-1] if pad_last and loss_scale is None else output
 
 
-def _project_chunks[Route](
+def _project_chunks(
     states: Tensor,
     targets: Tensor,
-    widths: int | tuple[int, ...],
-    project: Callable[[Tensor, Tensor, Route], Tensor],
-    routes: Iterator[Route],
+    chunk_size: int,
+    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor],
+    routing: AdapterRouting | None,
     lm_head: nn.Module,
     loss_scale: float | None,
 ) -> Tensor:
+    widths: int | tuple[int, ...] = chunk_size
+    routes: Iterator[AdapterRouting | None] = repeat(None)
+    if routing is not None:
+        chunks = tuple(routing.chunks(chunk_size))
+        widths = tuple(chunk.slots.numel() for chunk in chunks)
+        routes = iter(chunks)
+
     if loss_scale is not None:
-        params = (p for p in lm_head.parameters() if p.requires_grad)
+        params = tuple(p for p in lm_head.parameters() if p.requires_grad)
+        if routing is not None and routing.document_weights:
+            # Each document owns its gradient leaves. Share the projection
+            # and packed vocabulary weight across all documents and chunks.
+            lengths = [hi - lo for _, lo, hi in routing.spans]
+            losses = []
+            for rows, labels, overrides in zip(
+                states.split(lengths),
+                targets.flatten().split(lengths),
+                routing.document_weights,
+                strict=True,
+            ):
+                losses.append(
+                    _ChunkedSFTLoss.apply(
+                        rows,
+                        labels,
+                        chunk_size,
+                        project,
+                        routes,
+                        loss_scale,
+                        *(overrides.get(p, p) for p in params),
+                    )
+                )
+            return torch.stack(losses).sum()
         return _ChunkedSFTLoss.apply(
             states, targets, widths, project, routes, loss_scale, *params
         )

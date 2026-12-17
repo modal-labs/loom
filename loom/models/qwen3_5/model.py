@@ -10,7 +10,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.context import contiguous_context
+from loom.layers.context import SegmentedShard, contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.numerics import DType
@@ -105,12 +105,21 @@ class Decoder(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
         images: ImageBatch | None = None,
+        *,
+        per_document: bool = False,
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
-        with contiguous_context(cp) as layout:
-            ids = layout.to_contiguous(ids)
-            hidden = self.embed(ids, images)
+        with contiguous_context(cp, per_document=per_document) as layout:
+            local_ids = layout.to_contiguous(ids)
+            if images is not None and isinstance(layout.shard, SegmentedShard):
+                # Image offsets are global. Inject on the known zigzag owners
+                # before the independent per-document redistribution.
+                hidden = layout.to_contiguous(
+                    images.inject(self.embed(ids), zigzag=True)
+                )
+            else:
+                hidden = self.embed(local_ids, images)
             rotary = rotary_tables(
                 images.rotary_positions() if images is not None else positions,
                 self.rotary_dim,
@@ -119,7 +128,7 @@ class Decoder(nn.Module):
             )
             local = layout.shard.position_ids if layout.shard is not None else positions
             inputs = SequenceInputs(
-                ids,
+                local_ids,
                 local,
                 packed,
                 layout,
@@ -193,6 +202,7 @@ class Qwen3_5(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
+        self.document_lora = len(configs) > 1
 
     def configure_training(self, config: TrainingConfig) -> None:
         policy = config.activation_checkpointing
@@ -229,7 +239,14 @@ class Qwen3_5(Model):
             positions = torch.arange(
                 input_ids.size(1), device=input_ids.device
             ).expand_as(input_ids)
-        return self.backbone(input_ids, positions, packed, context_parallel, images)
+        return self.backbone(
+            input_ids,
+            positions,
+            packed,
+            context_parallel,
+            images,
+            per_document=self.document_lora,
+        )
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5TextConfig", self.backbone.config)

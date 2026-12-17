@@ -25,12 +25,12 @@ from loom.layers.adapter_routing import (
     current_adapter_routing,
     use_adapter_routing,
 )
-from loom.layers.context import contiguous_context
+from loom.layers.context import SegmentedShard, contiguous_context
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
-from loom.train import step_utilization
+from loom.train import Trainer, TrainingConfig, step_utilization
 from loom.training_state import TrainingState
 
 _ADAPTERS = (
@@ -117,6 +117,9 @@ def _compare_updates(rank: int, directory: Path) -> None:
         assert dist.get_rank(cp_group) == cp_rank
         _check_padded_rows(cp_group, cp_rank)
         _check_recurrent_exchange(cp_group, torch.device("cpu"))
+        _check_segmented_exchange(cp_group, (0, 0, 2, 3))
+        assert dist.group.WORLD is not None
+        _check_segmented_exchange(dist.group.WORLD, (2, 2, 2, 2))
 
         def new_model() -> GptOss:
             return build_test_gpt_oss(
@@ -291,6 +294,24 @@ def test_cp1_leaves_odd_packed_row_unpadded() -> None:
 def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     ids = torch.arange(9)[None]
     valid = torch.tensor([[True, True, True, False, True, True, True, True, False]])
+    # A document passed alone and in a pack must route the same expert rows,
+    # including its masked padding after the recurrent stack's CP exchange.
+    model = build_test_gpt_oss(lora_adapters=_ADAPTERS, dtype=torch.bfloat16)
+    runner = Trainer(model, TrainingConfig(parallelism=Parallelism(num_gpus=2, cp=2)))
+    runner.context_group = group
+    plain, _, _ = runner._prepare_batch(Microbatch(ids, valid))
+    single, _, _ = runner._prepare_batch(
+        Microbatch(ids, valid, packed=PackedDocuments.from_lengths((9,), "cpu"))
+    )
+    for key in ("input_ids", "target_mask", "score_mask"):
+        assert torch.equal(plain[key], single[key])
+    cp = plain["context_parallel"]
+    assert cp.packed.real_lengths == (9,)
+    assert cp.packed.position_ids.tolist() == [[*range(9), 8, 8, 8]]
+    assert torch.equal(
+        cp.packed.position_ids, single["context_parallel"].packed.position_ids
+    )
+
     batch = Microbatch(
         ids, valid, PackedDocuments.from_lengths((4, 5), "cpu"), torch.tensor([0, 1])
     )
@@ -371,6 +392,52 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
     mixed.backward(x.detach())
     if group.rank() == 0:
         torch.testing.assert_close(projected.grad, ordered)
+
+
+def _check_segmented_exchange(group: dist.ProcessGroup, slots: tuple[int, ...]) -> None:
+    # Even adjacent documents with the same slot need independent CP cuts.
+    # Use custom positions so a reset or a missing segment offset is visible.
+    rank, size = group.rank(), group.size()
+    lengths, real = (8, 16, 8, 24), (7, 13, 6, 21)
+    ids = torch.arange(sum(lengths))[None]
+    packed = PackedDocuments(lengths, 3 * ids + 7, real_lengths=real)
+    batch = Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+    local = prepare_microbatch(batch, group)
+    zigzag, cp = local["input_ids"], local["context_parallel"]
+    routing = AdapterRouting.from_tokens(local["adapter_slots"], zigzag, 4)
+    x = zigzag.float().requires_grad_()
+    with (
+        use_adapter_routing(routing),
+        contiguous_context(cp, per_document=True) as layout,
+    ):
+        shard = layout.shard
+        assert isinstance(shard, SegmentedShard)
+        assert current_adapter_routing() is routing
+        expected = []
+        for part, n, tokens in zip(
+            shard.parts, real, ids.split(lengths, dim=1), strict=True
+        ):
+            owned = tokens.chunk(size, dim=1)[rank]
+            expected.append(owned)
+            assert part.start == rank * owned.size(1)
+            assert part.global_length == tokens.size(1)
+            assert part.widths == (owned.size(1),) * size
+            assert part.packed is not None
+            assert part.packed.physical_lengths == (tokens.size(1),)
+            assert part.packed.real_lengths == (n,)
+            torch.testing.assert_close(part.packed.position_ids, 3 * tokens + 7)
+            torch.testing.assert_close(part.position_ids, 3 * owned + 7)
+        ordered = layout.to_contiguous(x)
+        ordered.retain_grad()
+        target = torch.cat(expected, dim=1)
+        torch.testing.assert_close(ordered, target.float())
+        torch.testing.assert_close(shard.position_ids, 3 * target + 7)
+        with layout.attention_input(ordered) as (restored, original):
+            assert original is cp
+            torch.testing.assert_close(restored, x)
+    restored.backward(x.detach())
+    torch.testing.assert_close(ordered.grad, target.float())
+    torch.testing.assert_close(x.grad, x)
 
 
 def _cuda_update_parity(rank: int, init: str) -> None:

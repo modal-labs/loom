@@ -275,6 +275,7 @@ class RelativeWindow(Function):
         bank: Tensor,
         pos: Tensor,
         lengths: tuple[int, ...],
+        batch_invariant: bool,
     ) -> tuple[Tensor, Tensor]:
         b, t, h, d = q.shape
         width = bank.size(1)
@@ -289,7 +290,9 @@ class RelativeWindow(Function):
             from .relative_fa4 import relative_fa4_forward
 
             with torch.cuda.device(q.device):
-                o, lse = relative_fa4_forward(q, k, v, r, bank, pos, lengths)
+                o, lse = relative_fa4_forward(
+                    q, k, v, r, bank, pos, lengths, batch_invariant
+                )
         else:
             shape = t, k.size(1), h, h // k.size(2), d, bank.size(-1)
             o = torch.empty_like(q)
@@ -319,7 +322,7 @@ class RelativeWindow(Function):
     @staticmethod
     def backward(
         ctx: _WindowCtx, do: Tensor, dl: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, None, None]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, None, None, None]:
         q, k, v, r, bank, pos, o, lse = ctx.saved_tensors
         if ctx.lengths and not ctx.needs_input_grad[4]:
             from .relative_fa4_backward import (
@@ -332,7 +335,7 @@ class RelativeWindow(Function):
                     grads = relative_fa4_backward(
                         q, k, v, r, bank, o, lse, do.contiguous(), dl, ctx.lengths
                     )
-                return *grads, None, None, None
+                return *grads, None, None, None, None
 
         b, t, h, d = q.shape
         s, g, w = k.size(1), h // k.size(2), bank.size(-1)
@@ -379,4 +382,4 @@ class RelativeWindow(Function):
                 _project(dr, bank, ds, b, h, backward=True, grad=grad)
                 if grad is not None:
                     dbank = r.T @ grad
-        return dq, dk, dv, dr, dbank, None, None
+        return dq, dk, dv, dr, dbank, None, None, None

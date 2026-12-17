@@ -14,6 +14,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAInde
 from loom.hardware import training_gpu_family
 from loom.kernels.attention.cp_gather import GatherKV, query_regions
 from loom.kernels.attention.qsa.qsa_select import prepare_index, select_groups
+from loom.layers.adapter_routing import current_adapter_routing
 
 from ..qwen3_5.attention import Attention as GatedAttention
 from ..qwen3_5.attention import rotary_tables
@@ -46,10 +47,15 @@ def _use_sparse(q: Tensor, k: Tensor, longest: int) -> bool:
     return sparse_offsets_fit(longest, q.size(-2))
 
 
-def _runs(lengths: Lengths, *, sparse: bool) -> Iterator[Lengths]:
+def _runs(lengths: Lengths, *, sparse: bool, prefixes: int = 0) -> Iterator[Lengths]:
     """Batch short CP prefixes in FA4 and isolate long indexed runs."""
     start = 0
     for i, (nq, nk) in enumerate(lengths):
+        # A neighboring indexed document changes FA4's mask and reduction
+        # schedule. Keep each document's own zigzag prefixes together.
+        if prefixes and i % prefixes == 0 and i > start:
+            yield lengths[start:i]
+            start = i
         # With zigzag each document contributes two prefixes. Keep short
         # ones together even if their bottom-right causal offsets differ.
         if nk >= _SPARSE_MIN_KEYS and (sparse or nq != nk):
@@ -223,12 +229,18 @@ class Attention(GatedAttention):
                 for b in range(x.size(0))
                 for start, (_, nk) in zip(starts, pairs, strict=True)
             )
+        prefixes = 0
+        if (
+            current_adapter_routing() is not None
+            and torch.are_deterministic_algorithms_enabled()
+        ):
+            prefixes = len(pairs) // len(lengths)
         pairs *= x.size(0)
         q, k, v = q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1)
-        if index_q is None or index_k is None:
+        if not prefixes and (index_q is None or index_k is None):
             out = attention(q, k, v, pairs, None)
         else:
-            runs = tuple(_runs(pairs, sparse=sparse))
+            runs = tuple(_runs(pairs, sparse=sparse, prefixes=prefixes))
             nq = [sum(n for n, _ in sizes) for sizes in runs]
             nk = [sum(n for _, n in sizes) for sizes in runs]
             offset = 0
@@ -238,27 +250,30 @@ class Attention(GatedAttention):
                 _split(q, nq),
                 _split(k, nk),
                 _split(v, nk),
-                _split(index_q, nq),
-                _split(index_k.flatten(0, 1), nk),
+                _split(index_q, nq) if index_q is not None else (None,) * len(runs),
+                _split(index_k.flatten(0, 1), nk)
+                if index_k is not None
+                else (None,) * len(runs),
                 strict=True,
             ):
-                groups = _select(
-                    self.indexer,
-                    iq,
-                    ik,
-                    rotary[0].size(-1),
-                    self.theta,
-                    sizes,
-                    positions[offset : offset + len(sizes)]
-                    if positions is not None
-                    else None,
-                )
+                groups = None
+                if iq is not None and ik is not None:
+                    groups = _select(
+                        self.indexer,
+                        iq,
+                        ik,
+                        rotary[0].size(-1),
+                        self.theta,
+                        sizes,
+                        positions[offset : offset + len(sizes)]
+                        if positions is not None
+                        else None,
+                    )
                 offset += len(sizes)
                 if (
-                    sparse
-                    and groups is not None
+                    groups is not None
                     and len(sizes) == 1
-                    and kr.size(0) >= _SPARSE_MIN_KEYS
+                    and _use_sparse(qr, kr, kr.size(0))
                 ):
                     from loom.kernels.attention.qsa.qsa_sparse import sparse_attention
 

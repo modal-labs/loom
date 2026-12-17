@@ -11,9 +11,10 @@ import torch.multiprocessing as mp
 from torch import Tensor
 
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention._testing import reference_attention
 from loom.kernels.attention.cp_attention import context_parallel_attention
+from loom.kernels.attention.cp_layout import document_zigzag_spans
 
 
 def _reference(
@@ -177,6 +178,90 @@ def _check_cpu_layouts(rank: int) -> None:
     _check_case(rank, device, (128,), (3, 1), batch=2)
 
 
+@_deterministic_training()
+def _check_packed_isolation(
+    device: torch.device, group: dist.ProcessGroup | None
+) -> None:
+    # Cross FA4's short-sequence and grouped KV scheduling thresholds. Keep
+    # the same uneven GQA ratio and mirrored CP layout in the Gloo test.
+    if device.type == "cuda":
+        widths = (128, 2546, 66) + (130,) * 61
+        dim, dtype = 256, torch.bfloat16
+    else:
+        widths = (8, 38, 12)
+        dim, dtype = 8, torch.float64
+    cp = group.size() if group is not None else 1
+    docs = tuple(n * cp for n in widths)
+    torch.manual_seed(57 + (group.rank() if group is not None else 0))
+    q, k, v, dy = (
+        torch.randn(1, sum(widths), heads, dim, device=device, dtype=dtype)
+        for heads in (24, 4, 4, 24)
+    )
+
+    def run(lengths: tuple[int, ...], rows: slice) -> tuple[Tensor, ...]:
+        inputs = tuple(x[:, rows].requires_grad_() for x in (q, k, v))
+        packed = PackedDocuments.from_lengths(lengths, device)
+
+        def attend() -> Tensor:
+            return context_parallel_attention(
+                *inputs, group=group, packed=packed, batch_invariant=True
+            )
+
+        with torch.inference_mode():
+            scores = attend()
+        output = attend()
+        torch.testing.assert_close(scores, output, rtol=0, atol=0)
+        return output.detach(), *torch.autograd.grad(output, inputs, dy[:, rows])
+
+    packed = run(docs, slice(None))
+    for i in (0, 1, 2):
+        rows = slice(sum(widths[:i]), sum(widths[: i + 1]))
+        solo = run((docs[i],), rows)
+        for actual, expected in zip(packed, solo, strict=True):
+            torch.testing.assert_close(actual[:, rows], expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu(sm=(90, 100, 103))
+def test_fa4_packed_isolation() -> None:
+    pytest.importorskip("flash_attn.cute")
+    _check_packed_isolation(torch.device("cuda"), None)
+
+
+@torch.no_grad()
+def _check_sliding_prefix(device: torch.device, group: dist.ProcessGroup) -> None:
+    """GPT-OSS sink attention must keep a prefix stable as CP cuts move."""
+    torch.manual_seed(483)
+    inputs = tuple(
+        torch.randn(1, 1548, heads, 64, device=device, dtype=torch.bfloat16)
+        for heads in (16, 2, 2)
+    )
+    sinks = torch.randn(16, device=device, dtype=torch.bfloat16)
+    full = context_parallel_attention(
+        *inputs,
+        group=None,
+        packed=PackedDocuments.from_lengths((1548,), device),
+        sliding_window=128,
+        sinks=sinks,
+        batch_invariant=True,
+    )
+    # The packed prefix starts off a KV tile boundary. Its second query
+    # span discards a different number of sliding-window keys on each rank.
+    docs = (84, 1032)
+    spans = document_zigzag_spans(docs, group.size(), group.rank())
+    owned = torch.cat([torch.arange(i, j, device=device) for i, j in spans])
+    local = tuple(torch.cat((x[:, :84], x), dim=1)[:, owned] for x in inputs)
+    prefix = context_parallel_attention(
+        *local,
+        group=group,
+        packed=PackedDocuments.from_lengths(docs, device),
+        sliding_window=128,
+        sinks=sinks,
+        batch_invariant=True,
+    )
+    rows = owned[owned >= 84] - 84
+    torch.testing.assert_close(prefix[:, -len(rows) :], full[:, rows], rtol=0, atol=0)
+
+
 def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
     torch.set_num_threads(1)
     if cuda:
@@ -194,6 +279,10 @@ def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
         _check_case(
             rank, device, (76, 144, 36), (8, 4), window=53, sink_mode="trainable"
         )
+        _check_packed_isolation(device, dist.group.WORLD)
+        if cuda:
+            assert dist.group.WORLD is not None
+            _check_sliding_prefix(device, dist.group.WORLD)
         # Gloo covers additional layouts without compiling more FA4 variants.
         if not cuda:
             _check_cpu_layouts(rank)

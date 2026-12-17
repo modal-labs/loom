@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
@@ -68,3 +69,39 @@ def test_sparse_mla_gradients(h: int, d: int, context: int, topk: int) -> None:
         assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
     for a, b in zip(grads, repeated, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_sparse_mla_document_relative_dkv() -> None:
+    # The same query rows should accumulate into the same dKV planes,
+    # including across cuDNN's 128- and 256-query dispatch thresholds.
+    torch.manual_seed(347)
+    with _deterministic_training(), torch.device("cuda"):
+        n, h, d = 138, 64, 576
+        queries = torch.randn(n, h, d, dtype=torch.bfloat16)
+        keys = torch.randn(n, d, dtype=torch.bfloat16)
+        dy = torch.randn(n, h, 512, dtype=torch.bfloat16)
+        sinks = torch.full((h,), -torch.inf)
+
+        def run(before: int, prefix_keys: int) -> tuple[torch.Tensor, ...]:
+            q = F.pad(queries, (0, 0, 0, 0, before, 0)).requires_grad_()
+            kv = F.pad(keys, (0, 0, prefix_keys, 0)).requires_grad_()
+            cols = torch.arange(n, dtype=torch.int32)[None]
+            indices = torch.where(
+                cols <= torch.arange(n)[:, None], cols + prefix_keys, -1
+            )
+            out = sparse_mla(
+                q,
+                kv,
+                F.pad(indices, (0, 0, before, 0), value=-1),
+                sinks,
+                d**-0.5,
+                query_lengths=(before, n) if before else (n,),
+                kv_lengths=(prefix_keys, n) if before else (n,),
+            )[before:]
+            dq, dkv = torch.autograd.grad(out, (q, kv), dy)
+            return out, dq[before:], dkv[prefix_keys:]
+
+        expected = run(0, 0)
+        for prefix in ((22, 22), (177, 241), (64, 8192)):
+            torch.testing.assert_close(run(*prefix), expected, rtol=0, atol=0)

@@ -11,6 +11,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.kernels.attention.cp_exchange import left_halo
+from loom.layers.context import SegmentedShard
 from loom.layers.host_embedding import MXFP8Embedding
 
 if TYPE_CHECKING:
@@ -149,6 +150,18 @@ class Engram(nn.Module):
         context_parallel: ContextShard | None = None,
         image_mask: Tensor | None = None,
     ) -> Tensor:
+        if isinstance(context_parallel, SegmentedShard):
+            # Carry each n-gram history across ranks within its own document.
+            rows = []
+            start = 0
+            for shard in context_parallel.parts:
+                end = start + shard.position_ids.size(1)
+                mask = image_mask[:, start:end] if image_mask is not None else None
+                rows.append(
+                    self.hash_ids(ids[:, start:end], shard.position_ids, shard, mask)
+                )
+                start = end
+            return torch.cat(rows, dim=1)
         tokens = self.token_map[ids]
         # Carry the image boundary through the halo, including when an image
         # ends exactly at the start of another context rank's text.

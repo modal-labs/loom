@@ -28,6 +28,7 @@ def context_parallel_attention(
     sliding_window: int | None = None,
     sinks: Tensor | None = None,
     expand_kv: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] | None = None,
+    batch_invariant: bool = False,
 ) -> Tensor:
     """Attend over mirrored chunks of each document.
 
@@ -38,6 +39,8 @@ def context_parallel_attention(
     on the token owner.
     For MLA, pass the latent and shared key channels as K and V. expand_kv
     projects each visible prefix locally after the collective.
+    With batch_invariant, use the same packed kernels and reduction order
+    for a single document and for a pack containing other documents.
     Sum replicated parameter gradients over CP when applying the optimizer update.
     """
     world = dist.get_world_size(group) if group is not None else 1
@@ -82,7 +85,16 @@ def context_parallel_attention(
     if group is None or world == 1:
         if expand_kv is not None:
             k, v = expand_kv(k, v)
-        return fa4_attention(q, k, v, scale, sliding_window, sinks, packed)
+        return fa4_attention(
+            q,
+            k,
+            v,
+            scale,
+            sliding_window,
+            sinks,
+            packed,
+            batch_invariant=batch_invariant,
+        )
 
     regions = query_regions(
         lengths,
@@ -90,8 +102,13 @@ def context_parallel_attention(
         ContextLayout.ZIGZAG,
         packed.physical_lengths if packed is not None else None,
         sliding_window,
+        # A growing prefix moves the CP cut. Trim only whole FA4 key tiles
+        # so a sliding window retains its document-relative softmax order.
+        kv_alignment=128 if batch_invariant else 1,
     )
-    batched_prefixes = packed is not None and len(packed.physical_lengths) > 1
+    batched_prefixes = packed is not None and (
+        batch_invariant or len(packed.physical_lengths) > 1
+    )
     # A peer can need remote KV gradients even if the inputs on this
     # rank are frozen. All ranks must enter the reduce-scatter backward.
     if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
@@ -124,6 +141,7 @@ def context_parallel_attention(
                 sinks,
                 packed=None,
                 query_key_lengths=tuple(pair for _, pairs in regions for pair in pairs),
+                batch_invariant=batch_invariant,
             )
         # A single document contributes two equal query chunks per rank.
         for query, (_, pairs), keys, values in zip(

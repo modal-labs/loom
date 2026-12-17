@@ -2,19 +2,86 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from functools import cached_property
+from itertools import groupby
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from ..kernels.autograd import Function, FunctionCtx
+
 if TYPE_CHECKING:
+    from ..kernels.rounding_rng import SeedGenerator
     from .moe_graphs import MoEGraphs
+
+
+@dataclass(frozen=True)
+class ExpertDocuments:
+    """Ordered (slot, local width) pairs for each CP group sharing the experts."""
+
+    sources: tuple[tuple[tuple[int, int], ...], ...]
+    local: int
+    weights: tuple[Mapping[Tensor, Tensor], ...] = ()
+    rounding_rng: SeedGenerator | None = None
+    document_keys: Tensor | None = None
+
+    def generators(self, layer_index: int) -> tuple[SeedGenerator, ...] | None:
+        if self.rounding_rng is None or not torch.is_grad_enabled():
+            return None
+        assert self.document_keys is not None
+        return self.rounding_rng.for_documents(self.document_keys, layer_index)
+
+    @classmethod
+    def prepare(
+        cls,
+        routing: AdapterRouting,
+        group: dist.ProcessGroup | None,
+        cp: int,
+        *,
+        rounding_rng: SeedGenerator | None = None,
+        document_keys: Tensor | None = None,
+    ) -> ExpertDocuments:
+        docs = tuple((slot, stop - start) for slot, start, stop in routing.spans)
+        if group is None or cp % group.size() == 0:
+            # Peers share a pack and each owns equal widths of every document.
+            return cls(
+                (docs,), 0, rounding_rng=rounding_rng, document_keys=document_keys
+            )
+
+        # Carry each source's document keys in the same collective as its
+        # expert schedule. Local pack offsets can differ across EP ranks.
+        size = routing.slots.new_tensor(len(docs), dtype=torch.int64)
+        dist.all_reduce(size, op=dist.ReduceOp.MAX, group=group)
+        local = size.new_zeros((int(size), 3))
+        local[: len(docs), :2] = local.new_tensor(docs)
+        if document_keys is not None:
+            local[: len(docs), 2] = document_keys
+        gathered = local.new_empty((group.size(), *local.shape))
+        dist.all_gather_single(gathered.flatten(0, 1), local, group=group)
+        sources = {}
+        keys = []
+        ranks = dist.get_process_group_ranks(group)
+        for i, (rank, rows) in enumerate(
+            zip(ranks, gathered[:, :, :2].tolist(), strict=True)
+        ):
+            if rank // cp not in sources:
+                source = tuple((slot, width) for slot, width in rows if width)
+                sources[rank // cp] = source
+                if document_keys is not None:
+                    keys.append(gathered[i, : len(source), 2])
+        return cls(
+            tuple(sources.values()),
+            list(sources).index(dist.get_rank() // cp),
+            rounding_rng=rounding_rng,
+            document_keys=torch.cat(keys) if keys else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -24,11 +91,81 @@ class AdapterRouting:
     slots: Tensor
     spans: tuple[tuple[int, int, int], ...]
 
+    # When a slot repeats, each document gets its own edge to the same
+    # FP32 weights. These views also survive activation checkpoint replay.
+    document_weights: tuple[Mapping[Tensor, Tensor], ...] = ()
+    experts: ExpertDocuments | None = None
+
+    def weights(self, index: int) -> Mapping[Tensor, Tensor]:
+        return self.document_weights[index] if self.document_weights else {}
+
     @cached_property
     def ends(self) -> Tensor:
         """Share the active span boundaries across grouped projections."""
         ends = [stop for _, _, stop in self.spans]
         return self.slots.new_tensor(ends, dtype=torch.int32)
+
+    @cached_property
+    def sizes(self) -> tuple[Tensor, ...]:
+        """One device-side end offset per span for single-group GEMMs."""
+        return self.ends.diff(prepend=self.ends.new_zeros(1)).split(1)
+
+    @classmethod
+    def from_documents(
+        cls, slots: Tensor, widths: tuple[int, ...], adapters: tuple[int, ...]
+    ) -> AdapterRouting:
+        """The trainer has already validated and sorted the whole documents."""
+        start = 0
+        spans = []
+        for slot, width in zip(adapters, widths, strict=True):
+            spans.append((slot, start, start + width))
+            start += width
+        if start != slots.numel():
+            raise ValueError("document widths must cover the local token rows")
+        return cls(slots.reshape(-1), tuple(spans))
+
+    @contextmanager
+    def accumulate_documents(
+        self, params: Sequence[Sequence[Tensor]]
+    ) -> Generator[AdapterRouting]:
+        """Keep each slot's FP32 additions in order across backward calls.
+
+        Multi-adapter leaves are local until the optimizer step. Only repeated
+        slots need separate graph edges. Move any existing gradient into their
+        first addition so AccumulateGrad won't add it a second time.
+        """
+        weights: list[dict[Tensor, Tensor]] = []
+        prior = {}
+        try:
+            for slot, spans in groupby(self.spans, key=lambda span: span[0]):
+                count = sum(1 for _ in spans)
+                copies: list[dict[Tensor, Tensor]] = [{} for _ in range(count)]
+                if count > 1:
+                    for p in params[slot]:
+                        if not p.requires_grad:
+                            continue
+                        if p.grad is not None:
+                            prior[p] = p.grad
+                            p.grad = None
+                        views = _DocumentWeights.apply(p, count, prior.get(p))
+                        for entry, view in zip(copies, views, strict=True):
+                            entry[p] = view
+                weights.extend(copies)
+            # These are local parameters, not module inputs. Keep them out
+            # of FSDP's input hooks, which otherwise couple the head VJPs
+            # to every other document's graph through one backward node.
+            if any(weights):
+                yield replace(
+                    self, document_weights=tuple(map(MappingProxyType, weights))
+                )
+            else:
+                yield self
+        finally:
+            # An unused parameter, or a failure before backward, still owns
+            # the accumulated gradients from the preceding microbatches.
+            for p, grad in prior.items():
+                if p.grad is None:
+                    p.grad = grad
 
     @classmethod
     def from_tokens(
@@ -66,28 +203,41 @@ class AdapterRouting:
         )
         return cls(flat, spans)
 
-    def without_last_column(self, width: int) -> AdapterRouting:
-        """Align sorted slots to next-token outputs when the final column is dropped."""
-        slots = self.slots.reshape(-1, width)[:, :-1].reshape(-1)
-        # Removing every width-th token shifts each flattened endpoint by the
-        # number of row endings before it, including endings exactly at stop.
-        spans = []
-        for slot, start, stop in self.spans:
-            lo, hi = start - start // width, stop - stop // width
-            if lo < hi:
-                spans.append((slot, lo, hi))
-        return AdapterRouting(slots, tuple(spans))
-
     def chunks(self, width: int) -> Iterator[AdapterRouting]:
-        """Clip known slot spans to each head chunk without inspecting device data."""
-        for start in range(0, self.slots.numel(), width):
-            stop = min(start + width, self.slots.numel())
-            spans = tuple(
-                (slot, max(lo, start) - start, min(hi, stop) - start)
-                for slot, lo, hi in self.spans
-                if lo < stop and start < hi
-            )
-            yield AdapterRouting(self.slots[start:stop], spans)
+        """Restart head chunks at each span, retaining its document weights."""
+        for index, (slot, lo, hi) in enumerate(self.spans):
+            for start in range(lo, hi, width):
+                stop = min(start + width, hi)
+                yield AdapterRouting(
+                    self.slots[start:stop],
+                    ((slot, 0, stop - start),),
+                    self.document_weights[index : index + 1],
+                )
+
+
+class _DocumentWeights(Function):
+    """Alias one weight and reduce its adjoints in document order."""
+
+    @staticmethod
+    def forward(
+        ctx: FunctionCtx[Tensor | None],
+        weight: Tensor,
+        count: int,
+        prior: Tensor | None,
+    ) -> tuple[Tensor, ...]:
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(prior)
+        return (weight,) * count
+
+    @staticmethod
+    def backward(
+        ctx: FunctionCtx[Tensor | None], *grads: Tensor | None
+    ) -> tuple[Tensor | None, None, None]:
+        (total,) = ctx.saved_tensors
+        for grad in grads:
+            if grad is not None:
+                total = grad if total is None else total + grad
+        return total, None, None
 
 
 @dataclass(frozen=True, slots=True)

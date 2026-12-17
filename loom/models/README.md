@@ -35,6 +35,37 @@ late chunk (zigzag).
 peer access. The [MoonEP-style planner](../kernels/moe/placement.py) balances
 expert assignments so routing skew doesn't increase saved preactivation memory.
 
+### Multi-adapter training
+
+With multiple LoRA slots, the native `Trainer.forward` and
+`Trainer.forward_backward` paths keep a document's scores and its adapter's
+gradients independent of other adapters' packing. Keep the same ordered
+documents, masks and data-rank assignment for the target adapter between
+optimizer steps. Tests use fixed hardware, parallelism and precision. A custom
+loss that combines documents can still couple their gradients.
+
+Pass a tuple of stable strings or integers as `Microbatch.document_ids`,
+one per packed document or input row. For example, use
+`document_ids=("req-73/0", "req-73/1")` for two repetitions of one request.
+Loom derives independent Philox streams from the model's rank-local seed,
+document ID and logical layer, including repeated passes in Inkling. With
+stochastic rounding, reuse IDs to replay a gradient. Omitting them samples
+fresh IDs once per microbatch, which Loom preserves when it sorts or splits
+the documents. Use explicit IDs to replay across separately constructed
+microbatches and restarts.
+
+All models run the decoder on the pack. Routed layers still dispatch experts
+separately for each document to keep expert placement, stochastic rounding
+and the order of gradient additions stable. This disables whole-pack MoE
+graph replay and costs throughput on packs of many short documents.
+
+On Blackwell, the routed GDN and KDA paths move context cuts to 64-token
+boundaries within each document and pass FP32 state in rank order. Sliding
+attention keeps key tiles aligned to the document. [Prefix tests](prefix_test.py)
+compare scores before and after appending text. Exact agreement with an
+external sampler also requires matching its kernels, weights, and log-probability
+calculation.
+
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used

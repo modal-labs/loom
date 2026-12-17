@@ -408,6 +408,9 @@ class MXFP8TrainingWeight:
         self.grad_rng = grad_rng
         self.replicas = replicas
 
+    def with_rounding_rng(self, rng: SeedGenerator) -> MXFP8TrainingWeight:
+        return MXFP8TrainingWeight(self.master, grad_rng=rng, replicas=self.replicas)
+
     @property
     def shape(self) -> torch.Size:
         if self.replicas is None:

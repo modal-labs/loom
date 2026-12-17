@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import secrets
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -122,6 +124,25 @@ class StepMetrics:
 _deterministic = cast(
     torch.utils.deterministic._Deterministic, torch.utils.deterministic
 )
+
+
+@contextmanager
+def _invariant_matmul() -> Generator[None]:
+    """Keep a single FP32 accumulation over K regardless of the BF16 row count."""
+    cuda = torch.backends.cuda
+    previous = cuda.preferred_blas_library()
+    reduction = (
+        cuda.matmul.allow_bf16_reduced_precision_reduction,
+        cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    try:
+        # Even deterministic cuBLAS can select split-K for shorter packs.
+        cuda.preferred_blas_library("cublaslt")
+        cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        yield
+    finally:
+        cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
+        cuda.preferred_blas_library(previous)
 
 
 @contextmanager
@@ -299,12 +320,23 @@ class PackedDocuments:
         )
 
 
+def _document_key(document_id: str | int) -> int:
+    """Stable across processes and distinct for strings and integers."""
+    tagged = f"i{document_id:x}" if isinstance(document_id, int) else f"s{document_id}"
+    digest = hashlib.blake2b(tagged.encode(), digest_size=8, person=b"loom.sr.doc")
+    return int.from_bytes(digest.digest(), "little", signed=True)
+
+
 @dataclass(frozen=True)
 class Microbatch:
     """Independent rows or one packed row, with optional per-document adapters and images.
 
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
+
+    Give each packed document or independent row a stable document ID to
+    replay its stochastic rounding stream. Include the repetition in the ID
+    for independent draws. Omitted IDs are sampled once at construction.
     """
 
     input_ids: Tensor
@@ -312,6 +344,10 @@ class Microbatch:
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
     images: tuple[ImageFeatures | None, ...] | None = None
+    document_ids: tuple[str | int, ...] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+    _document_keys: tuple[int, ...] = field(init=False, repr=False, compare=False)
     _images: ImageBatch | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -353,10 +389,25 @@ class Microbatch:
             ):
                 raise ValueError("packed positions must match the single input row")
             valid = self.packed.target_mask()
+        widths = self.packed.physical_lengths if self.packed else None
+        count = len(widths or ids)
+        document_ids = self.document_ids
+        if document_ids is None:
+            # Resolve before sorting, splitting or padding. Copies made with
+            # dataclasses.replace also retain the original document streams.
+            document_ids = tuple(secrets.randbits(128) for _ in range(count))
+            object.__setattr__(self, "document_ids", document_ids)
+        elif (
+            not isinstance(document_ids, tuple)
+            or len(document_ids) != count
+            or any(type(d) not in (str, int) for d in document_ids)
+        ):
+            raise ValueError("document_ids requires one string or integer per document")
+        object.__setattr__(
+            self, "_document_keys", tuple(map(_document_key, document_ids))
+        )
         if self.images is not None:
-            if len(self.images) != (
-                len(self.packed.physical_lengths) if self.packed else len(ids)
-            ):
+            if len(self.images) != count:
                 raise ValueError("Expected one image entry per document")
             if any(doc is not None for doc in self.images):
                 images = ImageBatch.pack(self.images, ids, self.packed)
@@ -380,8 +431,7 @@ class Microbatch:
                 raise ValueError(
                     "adapter_slots must contain integer IDs on the token device"
                 )
-            widths = self.packed.physical_lengths if self.packed else None
-            if slots.ndim != 1 or slots.numel() != len(widths or ids):
+            if slots.ndim != 1 or slots.numel() != count:
                 raise ValueError("expected one adapter slot per document")
             values = tuple(slots.tolist())
             if any(slot < 0 for slot in values):
@@ -434,6 +484,7 @@ def _align_packed_batch(
         ),
         batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
         images=batch.images,
+        document_ids=batch.document_ids,
     )
 
 

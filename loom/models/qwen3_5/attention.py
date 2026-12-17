@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention.cp_attention import context_parallel_attention
 from loom.kernels.attention.rms_rope import rms_norm
+from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.linear import Linear, project_lora_qkv
 from loom.layers.transformer import attention_flops
 
@@ -113,6 +114,8 @@ class Attention(nn.Module):
             v,
             group=cp.group if cp else None,
             packed=cp.packed if cp else packed,
+            batch_invariant=torch.are_deterministic_algorithms_enabled()
+            and current_adapter_routing() is not None,
         )
         return self.project_output(output, gate)
 

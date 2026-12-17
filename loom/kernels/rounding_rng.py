@@ -30,6 +30,28 @@ _MASK64 = (1 << 64) - 1
 if triton is not None:
 
     @triton.jit
+    def _document_states(
+        State: tl.tensor,
+        Keys: tl.tensor,
+        Out: tl.tensor,
+        layer: tl.tensor,
+        count: tl.tensor,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        key = tl.load(Keys + i, i < count, 0).to(tl.uint64)
+        # Ordinary reservations use zero for the upper two counter words.
+        lo, hi, _, _ = tl.philox(
+            tl.load(State),
+            key.to(tl.uint32),
+            (key >> 32).to(tl.uint32),
+            tl.full((BLOCK,), layer, tl.uint32),
+            tl.full((BLOCK,), 1, tl.uint32),
+        )
+        tl.store(Out + 2 * i, lo.to(tl.uint64) | (hi.to(tl.uint64) << 32), i < count)
+        tl.store(Out + 2 * i + 1, 0, i < count)
+
+    @triton.jit
     def _reserve(
         State: tl.tensor, Reservation: tl.tensor, blocks: tl.tensor, Rows: tl.tensor
     ) -> None:
@@ -78,13 +100,12 @@ def _unsigned64(value: SupportsIndex, name: str) -> int:
     return value
 
 
-def _cpu_uniform(seed: int, offset: int, n: int) -> Tensor:
+def _cpu_philox(
+    seed: int, block: Tensor, c: Tensor, d: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     # torch.int64 multiplication retains the low 64 product bits. Masking the
     # arithmetic right shift below extracts the high half of a 32x32 product.
-    signed_offset = offset if offset < (1 << 63) else offset - (1 << 64)
-    block = torch.arange((n + 3) // 4, dtype=torch.int64, device="cpu") + signed_offset
     a, b = block & _MASK32, (block >> 32) & _MASK32
-    c = d = torch.zeros_like(a)
     k0, k1 = seed & _MASK32, seed >> 32
     for _ in range(10):
         p0, p1 = a * 0xD2511F53, c * 0xCD9E8D57
@@ -96,7 +117,14 @@ def _cpu_uniform(seed: int, offset: int, n: int) -> Tensor:
         )
         k0 = (k0 + 0x9E3779B9) & _MASK32
         k1 = (k1 + 0xBB67AE85) & _MASK32
-    bits = torch.stack((a, b, c, d), dim=1).flatten()[:n]
+    return a, b, c, d
+
+
+def _cpu_uniform(seed: int, offset: int, n: int) -> Tensor:
+    signed_offset = offset if offset < (1 << 63) else offset - (1 << 64)
+    block = torch.arange((n + 3) // 4, dtype=torch.int64, device="cpu") + signed_offset
+    zero = torch.zeros_like(block)
+    bits = torch.stack(_cpu_philox(seed, block, zero, zero), dim=1).flatten()[:n]
     return (bits >> 8).float() * (2.0**-24)
 
 
@@ -193,6 +221,53 @@ class SeedGenerator:
     @property
     def device(self) -> torch.device:
         return self._state.device
+
+    def for_documents(
+        self, keys: Tensor, layer_index: int
+    ) -> tuple[SeedGenerator, ...]:
+        """Derive fresh cursors from the root seed, document ID and logical layer.
+
+        Neither pack position nor the root cursor enters the Philox counter.
+        Recomputing a layer regenerates exactly the same initial cursors.
+        """
+        if (
+            keys.device != self.device
+            or keys.dtype != torch.int64
+            or keys.ndim != 1
+            or not keys.is_contiguous()
+            or not 0 <= layer_index <= _MASK32
+        ):
+            raise ValueError(
+                "expected contiguous int64 document keys and a uint32 layer"
+            )
+        n = keys.numel()
+        if not n:
+            return ()
+        if keys.is_cuda:
+            assert triton is not None
+            states = self._state.new_empty((n, 2))
+            with torch.cuda.device(self.device):
+                _document_states[(triton.cdiv(n, 128),)](
+                    self._state, keys, states, layer_index, n, BLOCK=128
+                )
+        else:
+            lo, hi, _, _ = _cpu_philox(
+                int(self._state[0].item()),
+                keys,
+                torch.full_like(keys, layer_index),
+                torch.ones_like(keys),
+            )
+            states = torch.stack((lo | (hi << 32), torch.zeros_like(lo)), 1).view(
+                torch.uint64
+            )
+        return tuple(self._from_state(state) for state in states.unbind())
+
+    @classmethod
+    def _from_state(cls, state: Tensor) -> Self:
+        gen = cls.__new__(cls)
+        gen._state = state
+        gen._lock = Lock()
+        return gen
 
     def to(self, device: torch.device | str) -> Self:
         """Move the cursor between devices at a quiescent model boundary."""

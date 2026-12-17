@@ -65,6 +65,7 @@ class _Document:
     slot: int
     real_length: int
     images: ImageFeatures | None
+    document_id: str | int
 
     @property
     def width(self) -> int:
@@ -112,7 +113,14 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         if any(d.images is not None for d in docs)
         else None
     )
-    return Microbatch(input_ids, mask, layout, adapter_slots, images=images)
+    return Microbatch(
+        input_ids,
+        mask,
+        layout,
+        adapter_slots,
+        images=images,
+        document_ids=tuple(d.document_id for d in docs),
+    )
 
 
 def _split_packs(packs: list[tuple[int, ...]], target: int) -> list[tuple[int, ...]]:
@@ -154,8 +162,13 @@ def order_adapter_microbatches(
         original.append(tuple(range(len(documents), len(documents) + len(widths))))
         real = batch.packed.real_lengths if batch.packed is not None else widths
         images = batch.images or (None,) * len(widths)
-        for width, n, slot, doc in zip(widths, real, slots, images, strict=True):
-            documents.append(_Document(batch, start, start + width, slot, n, doc))
+        assert batch.document_ids is not None
+        for width, n, slot, doc, document_id in zip(
+            widths, real, slots, images, batch.document_ids, strict=True
+        ):
+            documents.append(
+                _Document(batch, start, start + width, slot, n, doc, document_id)
+            )
             start += width
 
     packed = any(b.packed is not None for b in batches)

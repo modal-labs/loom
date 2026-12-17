@@ -102,6 +102,7 @@ def _attend(
     bank: Tensor,
     mask: BlockMask | Tensor,
     lengths: tuple[int, ...] = (),
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     # One contiguous row per (query, head), indexed by *distance*, not key.
     rows = relative.contiguous().view(-1, relative.size(-1))
@@ -116,6 +117,7 @@ def _attend(
             bank,
             mask,
             lengths,
+            batch_invariant,
         )
     extent = bank.size(-1)
     bias = (rows @ bank).view(*relative.shape[:-1], extent)
@@ -150,6 +152,7 @@ def _distant_attention(
     v: Tensor,
     pairs: tuple[tuple[int, int], ...],
     extent: int,
+    batch_invariant: bool,
 ) -> tuple[Tensor, Tensor]:
     """Causal FA4 on the part of each document beyond the learned bias."""
     from flash_attn.cute import flash_attn_varlen_func
@@ -170,15 +173,17 @@ def _distant_attention(
             [part[:-extent] for part in x[0].split(k_sizes) if part.size(0) > extent]
         )
 
+    bound = 512 if batch_invariant else 0
     out, lse = flash_attn_varlen_func(
         queries,
         keys(k),
         keys(v),
         cu_seqlens_q=_offsets(far_q, q.device),
         cu_seqlens_k=_offsets(far_k, q.device),
-        max_seqlen_q=max(far_q),
-        max_seqlen_k=max(far_k),
+        max_seqlen_q=max(bound, *far_q),
+        max_seqlen_k=max(bound, *far_k),
         causal=True,
+        disable_scheduler_metadata=batch_invariant,
         deterministic=torch.are_deterministic_algorithms_enabled(),
         return_lse=True,
     )
@@ -221,9 +226,11 @@ def relative_attention(
     context_parallel: ContextShard | None = None,
     max_local_tokens: int | None = None,
     documents: tuple[int, ...] | None = None,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return local [B,T,H,D] output and differentiable [B,T,H] log normalizers."""
     pairs = tuple((n, n) for n in documents or ())
+    origin = None
     if context_parallel is not None and context_parallel.group.size() > 1:
         cp = context_parallel
         lengths = cp.contiguous_lengths
@@ -231,11 +238,16 @@ def relative_attention(
         if torch.is_grad_enabled() and not (key.requires_grad or value.requires_grad):
             key = key.detach().requires_grad_()
         documents = cp.packed.physical_lengths if cp.packed is not None else None
+        if batch_invariant and (documents is None or len(documents) == 1):
+            origin = cp.start
         ((span, pairs),) = query_regions(
             lengths, cp.group.rank(), cp.sequence_layout, documents, window
         )
         if window is not None and 1 < window < sum(lengths):
-            key, value = WindowKV.apply(key, value, window - 1, cp)
+            # FA4 reduces 128-column KV tiles. Keep the first tile aligned
+            # to the document so a different CP split cannot change the sum.
+            halo = window - 1 + (127 if origin is not None else 0)
+            key, value = WindowKV.apply(key, value, halo, cp)
         else:
             key, value = GatherKV.apply(
                 key, value, lengths, cp.sequence_layout, (span,), cp.group, True
@@ -244,12 +256,15 @@ def relative_attention(
     far = None
     if window is None and query.is_cuda and query.size(0) == 1 and pairs:
         if any(kn > extent for _, kn in pairs):
-            far = _distant_attention(query, key, value, pairs, extent)
+            far = _distant_attention(query, key, value, pairs, extent, batch_invariant)
         window = extent
     # A fixed halo can include tokens of a previous document. A packed
     # varlen call must start its first KV sequence at the first visible key.
     if pairs and window is not None:
         prefix = min(window - 1, pairs[0][1] - pairs[0][0])
+        if origin is not None:
+            first_key = max(0, origin + 1 - window)
+            prefix = origin - first_key // 128 * 128
         visible = query.size(1) + prefix
         if key.size(1) > visible:
             key, value = key[:, -visible:], value[:, -visible:]
@@ -263,6 +278,7 @@ def relative_attention(
         window,
         max_local_tokens,
         tuple(n for n, _ in pairs),
+        batch_invariant,
     )
     return (out, lse) if far is None else _merge_attention(out, lse, *far)
 
@@ -277,6 +293,7 @@ def _local_attention(
     window: int | None,
     max_local_tokens: int | None,
     lengths: tuple[int, ...] = (),
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     # The window kernel covers one 64-column tile at a time. Other layouts
     # use the sparse Flex mask.
@@ -307,14 +324,16 @@ def _local_attention(
     budget = 2**31 if isinstance(mask, Tensor) else 2**28
     chunk = max(1, budget // elements)
     if groups <= chunk:
-        return _attend(query, key, value, relative, bank, mask, lengths)
+        return _attend(
+            query, key, value, relative, bank, mask, lengths, batch_invariant
+        )
     # Balance the groups across calls to avoid compiling an extra head count
     # when equal splits fit the same workspace budget.
     calls = (groups + chunk - 1) // chunk
     chunk = (groups + calls - 1) // calls
     split = chunk * heads_per_group
     parts = [
-        _attend(q, k, v, r, bank, mask, lengths)
+        _attend(q, k, v, r, bank, mask, lengths, batch_invariant)
         if isinstance(mask, Tensor)
         else checkpoint(
             _attend,

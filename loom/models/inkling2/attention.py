@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,6 +12,8 @@ from loom.kernels.attention.cp_exchange import left_halo
 from loom.kernels.attention.gated import gated_attention
 from loom.kernels.attention.relative.relative import relative_attention
 from loom.kernels.attention.short_conv import short_conv
+from loom.layers.adapter_routing import current_adapter_routing
+from loom.layers.context import SegmentedShard
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard
@@ -35,17 +36,48 @@ def _convolve(
         padded = F.pad(source, (0, 0, 0, 0, size - 1, 0))
     else:
         padded = torch.cat((halo.float().unflatten(-1, (heads, -1)), source), dim=1)
-    result = source
-    for delay in range(size):
+    result = torch.zeros_like(source)
+    for tap in range(size):
+        delay = size - 1 - tap if dynamic is None else tap
         left = size - 1 - delay
         values = padded[:, left : left + x.size(1)]
         scale = taps[delay].float().view(heads, -1)
         if dynamic is not None:
             scale = scale + dynamic[..., delay, None].float()
         valid = (positions >= delay)[..., None, None]
-        result = result + torch.where(valid, values * scale, 0.0)
+        result = torch.addcmul(result, torch.where(valid, values, 0.0), scale)
     variance = size + 1 if dynamic is None else 2 * size + 1
-    return (result.flatten(-2) / math.sqrt(variance)).to(x.dtype)
+    return ((result + source).flatten(-2) * variance**-0.5).to(x.dtype)
+
+
+def _convolve_shard(
+    x: Tensor,
+    positions: Tensor,
+    weight: Tensor,
+    dynamic: Tensor | None,
+    cp: ContextShard | None,
+) -> Tensor:
+    if isinstance(cp, SegmentedShard):
+        # Each document needs the end of its own preceding rank's slice.
+        widths = [part.position_ids.size(1) for part in cp.parts]
+        coefficients = (
+            dynamic.split(widths, 1) if dynamic is not None else (None,) * len(widths)
+        )
+        return torch.cat(
+            [
+                _convolve_shard(rows, part.position_ids, weight, coeff, part)
+                for rows, coeff, part in zip(
+                    x.split(widths, 1), coefficients, cp.parts, strict=True
+                )
+            ],
+            dim=1,
+        )
+    heads = dynamic.size(2) if dynamic is not None else x.size(-1) // 128
+    if x.is_cuda and not weight.requires_grad and x.size(-1) == 128 * heads:
+        return short_conv(x, positions, weight, dynamic, cp)
+    # Native depthwise Conv1d stores the oldest tap first.
+    taps = weight[:, 0].T.flip(0) if dynamic is None else weight
+    return _convolve(x, positions, taps, dynamic, left_halo(x, taps.size(0) - 1, cp))
 
 
 class ShortConv(nn.Module):
@@ -57,12 +89,7 @@ class ShortConv(nn.Module):
     def forward(
         self, x: Tensor, positions: Tensor, context_parallel: ContextShard | None = None
     ) -> Tensor:
-        if x.is_cuda and not self.weight.requires_grad and x.size(-1) % 128 == 0:
-            return short_conv(x, positions, self.weight, None, context_parallel)
-        # Native depthwise Conv1d stores the oldest tap first.
-        taps = self.weight[:, 0].T.flip(0)
-        halo = left_halo(x, taps.size(0) - 1, context_parallel)
-        return _convolve(x, positions, taps, None, halo)
+        return _convolve_shard(x, positions, self.weight, None, context_parallel)
 
 
 class _DynamicConv(nn.Module):
@@ -83,14 +110,7 @@ class _DynamicConv(nn.Module):
         # Native dynamic convolutions store delay zero first in both tensors.
         weights = F.linear(source, self.weight_proj)
         dynamic = weights.unflatten(-1, (-1, self.static_w.size(0)))
-        if (
-            x.is_cuda
-            and not self.static_w.requires_grad
-            and x.size(-1) == 128 * dynamic.size(2)
-        ):
-            return short_conv(x, positions, self.static_w, dynamic, context_parallel)
-        halo = left_halo(x, self.static_w.size(0) - 1, context_parallel)
-        return _convolve(x, positions, self.static_w, dynamic, halo)
+        return _convolve_shard(x, positions, self.static_w, dynamic, context_parallel)
 
 
 def _clip(x: Tensor, limit: float, gain: Tensor | None = None) -> Tensor:
@@ -200,7 +220,13 @@ class Attention(nn.Module):
         else:
             key = self.k_sconv(key, positions, context_parallel)
             value = self.v_sconv(value, positions, context_parallel)
-        normalize = _compiled_normalize if key.is_cuda else _normalize_projections
+        # Avoid shape-specific compiled reductions when the pack changes.
+        invariant = current_adapter_routing() is not None
+        normalize = (
+            _compiled_normalize
+            if key.is_cuda and not invariant
+            else _normalize_projections
+        )
         query, key, value, relative = normalize(
             self.wq_du(q_input),
             key,
@@ -211,18 +237,41 @@ class Attention(nn.Module):
             positions if self.window is None else None,
             self.config,
         )
-        output, lse = relative_attention(
-            query,
-            key,
-            value,
-            relative,
-            self.rel_logits_proj.proj,
-            positions,
-            window=self.window,
-            context_parallel=context_parallel,
-            max_local_tokens=self.max_local_tokens,
-            documents=documents,
-        )
+
+        def attend(
+            q: Tensor, k: Tensor, v: Tensor, r: Tensor, cp: ContextShard | None
+        ) -> tuple[Tensor, Tensor]:
+            return relative_attention(
+                q,
+                k,
+                v,
+                r,
+                self.rel_logits_proj.proj,
+                cp.position_ids if cp is not None else positions,
+                window=self.window,
+                context_parallel=cp,
+                max_local_tokens=self.max_local_tokens,
+                documents=documents,
+                batch_invariant=invariant,
+            )
+
+        if isinstance(context_parallel, SegmentedShard):
+            # Each CP slice has a different prefix of keys. Keep the
+            # projections, normalization and gates packed across documents.
+            parts = context_parallel.parts
+            widths = [part.position_ids.size(1) for part in parts]
+            regions = zip(
+                query.split(widths, 1),
+                key.split(widths, 1),
+                value.split(widths, 1),
+                relative.split(widths, 1),
+                parts,
+                strict=True,
+            )
+            outputs, lses = zip(*(attend(*region) for region in regions), strict=True)
+            output, lse = torch.cat(outputs, 1), torch.cat(lses, 1)
+        else:
+            output, lse = attend(query, key, value, relative, context_parallel)
         gated = gated_attention(
             output, lse, self.attn_sink_proj(q_input), self.gate_attn(q_input)
         )

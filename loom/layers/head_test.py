@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from copy import deepcopy
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import Microbatch, train_step
+from loom.engine import (
+    Microbatch,
+    _deterministic_training,
+    _invariant_matmul,
+    train_step,
+)
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import chunked_target_logprobs
@@ -56,7 +62,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
             if name.endswith("lora_B.weight"):
                 param.normal_(std=0.03)
     reference = deepcopy(model)
-    # Five predictions per document. The middle chunk spans both active adapters.
+    # Five predictions and one masked row per adapter. Each starts a fresh chunk.
     ids = torch.arange(1, 13).view(2, 6)
     batch = Microbatch(ids, loss_mask=ids % 3 != 0, adapter_slots=torch.tensor([0, 1]))
     expected = train_step(
@@ -81,7 +87,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
             head_chunk_size=4,
         )
     assert events == [
-        (phase, n) for n in (4, 4, 2) for phase in ("forward", "backward")
+        (phase, n) for n in (4, 2, 4, 2) for phase in ("forward", "backward")
     ]
     assert actual.target_tokens == expected.target_tokens == 6
     assert actual.loss == pytest.approx(expected.loss, rel=1e-6)
@@ -182,6 +188,98 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                     assert not g[vocab_size:].count_nonzero()
                 # Chunked BF16 products accumulate into FP32 adapter gradients.
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=80))]
+)
+def test_chunked_head_packed_adapter_matches_standalone(device: str) -> None:
+    torch.manual_seed(441)
+    width = 6144 if device == "cuda" else 64
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    base = torch.nn.Linear(width, 2176, bias=False, device=device, dtype=dtype)
+    head = LoRALinear(
+        base.requires_grad_(False), 8, num_adapters=3, slot_ranks=(8, 32, 16)
+    )
+    adapter = head.adapter_for_slot(1)
+    torch.nn.init.normal_(adapter.lora_B.weight, std=0.03)
+    # The prefix shifts chunk boundaries. Omitting the last masked prediction
+    # would also turn the final two-row projection into a matrix-vector product.
+    slots = torch.tensor([[0] * 43 + [1] * 258 + [2] * 17], device=device)
+    ids = torch.randint(2176, slots.shape, device=device)
+    states = torch.randn(*ids.shape, width, device=device, dtype=dtype)
+
+    def evaluate(rows: slice) -> tuple[torch.Tensor, ...]:
+        x = states[:, rows].clone().requires_grad_()
+        labels, layout = ids[:, rows], slots[:, rows]
+        route = AdapterRouting.from_tokens(layout, labels, 3)
+        mask = layout[:, 1:] == layout[:, :-1]
+        with use_adapter_routing(route):
+            scores = chunked_target_logprobs(x, head, labels, 128)
+            loss = chunked_target_logprobs(
+                x, head, labels, 128, target_mask=mask, loss_scale=1.0
+            )
+        selected = scores[mask & (layout[:, 1:] == 1)]
+        # Check both the immediate SFT adjoint and checkpointed score replay
+        # after the model's routing context has exited.
+        inputs = x, adapter.lora_A.weight, adapter.lora_B.weight
+        results = [selected]
+        for objective in (loss, -selected.sum()):
+            dx, da, db = torch.autograd.grad(objective, inputs)
+            results.extend((dx[layout == 1], da, db))
+        return tuple(results)
+
+    with _deterministic_training():
+        packed = evaluate(slice(None))
+        solo = evaluate(slice(43, 43 + 258))
+    torch.testing.assert_close(packed, solo, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=80))]
+)
+def test_repeated_head_slot_keeps_gradients_separate_per_document(device: str) -> None:
+    torch.manual_seed(134)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    base = torch.nn.Linear(512, 1024, bias=False, device=device, dtype=dtype)
+    head = LoRALinear(base.requires_grad_(False), 7, num_adapters=2, slot_ranks=(7, 8))
+    params = []
+    for slot in range(2):
+        f = head.adapter_for_slot(slot)
+        torch.nn.init.normal_(f.lora_B.weight, std=0.03)
+        params.append((f.lora_A.weight, f.lora_B.weight))
+
+    # Both ranks have one-row tails, including the cuBLASLt 7 x 1 edge case.
+    spans = ((0, 0, 129), (0, 129, 134), (1, 134, 263))
+    ids = torch.randint(1024, (1, 263), device=device)
+    slots = torch.zeros_like(ids)
+    slots[:, 134:] = 1
+    states = torch.randn(1, 263, 512, device=device, dtype=dtype)
+
+    def evaluate(parts: tuple[tuple[int, int, int], ...]) -> list[torch.Tensor]:
+        start, stop = parts[0][1], parts[-1][2]
+        x = states[:, start:stop].clone().requires_grad_()
+        labels = ids[:, start:stop]
+        route = AdapterRouting.from_documents(
+            slots[:, start:stop],
+            tuple(hi - lo for _, lo, hi in parts),
+            tuple(slot for slot, _, _ in parts),
+        )
+        with route.accumulate_documents(params) as docs, use_adapter_routing(docs):
+            loss = chunked_target_logprobs(
+                x, head, labels, 128, target_ids=labels, loss_scale=1.0
+            )
+            inputs = [
+                docs.weights(i).get(p, p)
+                for i, (slot, _, _) in enumerate(parts)
+                for p in params[slot]
+            ]
+            return list(torch.autograd.grad(loss, inputs))
+
+    with _invariant_matmul() if device == "cuda" else nullcontext():
+        packed = evaluate(spans)
+        solo = [grad for span in spans for grad in evaluate((span,))]
+    torch.testing.assert_close(packed, solo, rtol=0, atol=0)
 
 
 @pytest.mark.gpu(sm_min=80)

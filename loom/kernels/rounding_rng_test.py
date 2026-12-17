@@ -127,3 +127,34 @@ def test_concurrent_streams_reserve_disjoint_blocks() -> None:
     assert gen.state_dict()["block_offset"] == 96
     starts = sorted(t.block_offset.item() for t in tokens)
     assert starts == list(range(0, 96, 2))
+
+
+def test_document_streams_ignore_pack_order_and_root_cursor() -> None:
+    root = SeedGenerator(42)
+    keys = torch.tensor([-(1 << 63), 8, (1 << 63) - 1])
+    a, b, c = root.for_documents(keys, layer_index=7)
+    a.reserve_rounding(123)
+    target = b.reserve_rounding(129).snapshot()
+    assert c.state_dict()["block_offset"] == 0
+    assert root.state_dict() == {"seed": 42, "block_offset": 0}
+    root.reserve(12345)
+    replay, other = root.for_documents(keys[[1, 0]], layer_index=7)
+    assert replay.state_dict()["seed"] == target.seed.item()
+    assert replay.state_dict()["block_offset"] == 0
+    assert other.state_dict()["seed"] == a.state_dict()["seed"]
+    (next_layer,) = root.for_documents(keys[1:2], layer_index=8)
+    assert len({child.state_dict()["seed"] for child in (a, b, c, next_layer)}) == 4
+    root.load_state_dict({"seed": 43, "block_offset": 0})
+    assert root.for_documents(keys, 7)[1].state_dict()["seed"] != target.seed.item()
+
+
+@pytest.mark.gpu
+def test_cuda_document_streams_match_cpu() -> None:
+    seed = (1 << 64) - 1
+    keys = torch.arange(-135, 133, dtype=torch.int64) * (1 << 48)
+    reference = SeedGenerator(seed).for_documents(keys, layer_index=299)
+    actual = SeedGenerator(seed, "cuda").for_documents(keys.cuda(), layer_index=299)
+    assert torch.equal(
+        torch.stack([g.reserve(4).seed for g in actual]).cpu(),
+        torch.stack([g.reserve(4).seed for g in reference]),
+    )

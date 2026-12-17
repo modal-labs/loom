@@ -14,6 +14,77 @@ from ..triton_utils import next_power_of_2
 
 
 @triton.jit
+def _router_mm(
+    X: tl.tensor,
+    W: tl.tensor,
+    Y: tl.tensor,
+    rows: tl.tensor,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    STRIDE_N: tl.constexpr,
+    STRIDE_K: tl.constexpr,
+    M_TILE: tl.constexpr,
+    N_TILE: tl.constexpr,
+    K_TILE: tl.constexpr,
+) -> None:
+    m = tl.program_id(0) * M_TILE + tl.arange(0, M_TILE)
+    n = tl.program_id(1) * N_TILE + tl.arange(0, N_TILE)
+    acc = tl.full((M_TILE, N_TILE), 0, tl.float32)
+    for block in range(tl.cdiv(K, K_TILE)):
+        k = block * K_TILE + tl.arange(0, K_TILE)
+        x = tl.load(
+            X + m[:, None] * K + k[None, :],
+            (m[:, None] < rows) & (k[None, :] < K),
+            0.0,
+        )
+        w = tl.load(
+            W + k[:, None] * STRIDE_K + n[None, :] * STRIDE_N,
+            (k[:, None] < K) & (n[None, :] < N),
+            0.0,
+        )
+        acc = tl.dot(x.to(tl.float32), w.to(tl.float32), acc, input_precision="ieee")
+    tl.store(
+        Y + m[:, None] * N + n[None, :], acc, (m[:, None] < rows) & (n[None, :] < N)
+    )
+
+
+def _project(x: Tensor, weight: Tensor, dtype: torch.dtype) -> Tensor:
+    n, k = weight.shape
+    rows = x.reshape(-1, k).contiguous()
+    out = x.new_empty((*x.shape[:-1], n), dtype=dtype)
+    m_tile, n_tile = 64, 64 if n >= 64 else 16
+    grid = triton.cdiv(len(rows), m_tile), triton.cdiv(n, n_tile)
+    _router_mm[grid](
+        rows, weight, out, len(rows), n, k, *weight.stride(), m_tile, n_tile, 32
+    )
+    return out
+
+
+class _RouterCtx(FunctionCtx[Tensor]):
+    dtype: torch.dtype
+
+
+class _FrozenProjection(Function):
+    @staticmethod
+    def forward(ctx: _RouterCtx, x: Tensor, weight: Tensor) -> Tensor:
+        ctx.save_for_backward(weight)
+        ctx.dtype = x.dtype
+        return _project(x, weight, torch.float32)
+
+    @staticmethod
+    def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor, None]:
+        (weight,) = ctx.saved_tensors
+        return _project(grad, weight.T, ctx.dtype), None
+
+
+def router_projection(x: Tensor, weight: Tensor, *, batch_invariant: bool) -> Tensor:
+    """Keep FP32 dot products in the same order across pack sizes and replays."""
+    if batch_invariant and x.is_cuda and x.numel() and not weight.requires_grad:
+        return _FrozenProjection.apply(x, weight)
+    return F.linear(x.float(), weight.float())
+
+
+@triton.jit
 def _router_topk(
     values: tl.tensor,
     bias: tl.tensor,
@@ -149,11 +220,12 @@ class _SigmoidTopK(Function):
         bias: Tensor,
         k: int,
         cached: tuple[Tensor, Tensor] | None,
+        batch_invariant: bool,
     ) -> tuple[Tensor, Tensor]:
         if cached is None:
             # Keep the FP32 projection. A BF16 tensor-core reduction can
             # change near ties even with FP32 output.
-            logits = F.linear(x.float(), weight.float())
+            logits = router_projection(x, weight, batch_invariant=batch_invariant)
             rows, experts = logits.shape
             probs = logits.new_empty((rows, k))
             ids = logits.new_empty((rows, k), dtype=torch.int64)
@@ -179,7 +251,7 @@ class _SigmoidTopK(Function):
     @staticmethod
     def backward(
         ctx: FunctionCtx, grad: Tensor, _ids: Tensor | None
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None, None]:
         weight, probs, ids = ctx.saved_tensors
         # Sum only the nonzero contributions, in the dense GEMM's expert order.
         ids, order = ids.sort(1)
@@ -197,7 +269,7 @@ class _SigmoidTopK(Function):
             512,
             num_warps=2,
         )
-        return dx, None, None, None, None
+        return dx, None, None, None, None, None
 
 
 def sigmoid_topk(
@@ -206,6 +278,8 @@ def sigmoid_topk(
     bias: Tensor,
     k: int,
     cached: tuple[Tensor, Tensor] | None = None,
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
@@ -221,8 +295,8 @@ def sigmoid_topk(
         and 1 <= k <= 16
         and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached)
-    scores = F.linear(x.float(), weight.float()).sigmoid()
+        return _SigmoidTopK.apply(x, weight, bias, k, cached, batch_invariant)
+    scores = router_projection(x, weight, batch_invariant=batch_invariant).sigmoid()
     if cached is None:
         ids = (scores.detach() + bias.detach()).topk(k, sorted=False).indices
     else:

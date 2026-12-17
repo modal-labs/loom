@@ -82,6 +82,7 @@ def relative_fa4_forward(
     bank: Tensor,
     pos: Tensor,
     lengths: tuple[int, ...],
+    batch_invariant: bool,
 ) -> tuple[Tensor, Tensor]:
     _, tokens, heads, _ = q.shape
     rank, width = bank.shape
@@ -103,14 +104,18 @@ def relative_fa4_forward(
         max(16, next_power_of_2(rank)),
         num_warps=warps,
     )
+    # A single query tile rounds the FP32 log normalizer differently.
+    # Raise the scheduling bound without changing the actual sequence.
+    bound = 512 if batch_invariant else 0
     out, lse = flash_attn_varlen_func(
         q[0],
         k[0],
         v[0],
         cu_seqlens_q=_offsets(lengths, q.device),
         cu_seqlens_k=_offsets(kv_lengths, q.device),
-        max_seqlen_q=max(lengths),
-        max_seqlen_k=max(kv_lengths),
+        max_seqlen_q=max(bound, *lengths),
+        max_seqlen_k=max(bound, *kv_lengths),
+        disable_scheduler_metadata=batch_invariant,
         causal=True,
         window_size=_window_size(width),
         pack_gqa=False,

@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
+from loom.layers.context import SegmentedShard, contiguous_context
 
 from ..base import run_layer
 from .attention import Attention, ShortConv
@@ -180,6 +181,7 @@ class _Layer(nn.Module):
         mlp_query: Tensor,
         previous: tuple[Tensor, ...],
         message_queries: Tensor | None,
+        layer_index: int,
     ) -> tuple[Tensor, ...]:
         positions, context_parallel = sequence.positions, sequence.context_parallel
         inputs = (
@@ -222,7 +224,9 @@ class _Layer(nn.Module):
             x = self.controllers["mlp"](x, mlp_message, self.mlp_norm)
         else:
             x = self.mlp_norm(x)
-        mlp = self.mlp_sconv(self.mlp(x), positions, context_parallel)
+        mlp = self.mlp_sconv(
+            self.mlp(x, layer_index=layer_index), positions, context_parallel
+        )
         return (*completed, (updated + mlp).to(partial.dtype))
 
 
@@ -263,6 +267,7 @@ class Decoder(nn.Module):
         blocks: tuple[Tensor, ...],
         sequence: _Sequence,
         previous: tuple[Tensor, ...] = (),
+        pass_index: int = 0,
     ) -> tuple[Tensor, ...]:
         for offset, i in enumerate(indices):
             layer = cast(_Layer, self.layers[i])
@@ -283,6 +288,8 @@ class Decoder(nn.Module):
                 self.attn_res.mlp_queries[i],
                 previous,
                 messages,
+                # Separate SR streams across passes and preserve them on replay.
+                i + pass_index * len(self.layers),
                 keep_input=layer.starts_block,
             )
         return blocks
@@ -295,20 +302,33 @@ class Decoder(nn.Module):
         documents: tuple[int, ...] | None = None,
         *,
         images: ImageBatch | None = None,
+        per_document: bool = False,
     ) -> Tensor:
-        sequence = _Sequence(positions, context_parallel, documents)
-        # Image features already live in decoder space. Only text gets embed_norm.
-        hidden = self.embed_norm(self.embed(ids))
-        blocks = (images.inject(hidden) if images is not None else hidden,)
+        # All convolutions need adjacent tokens. Switch once around the stack.
+        with contiguous_context(context_parallel, per_document=per_document) as layout:
+            cp = layout.shard
+            if images is not None and isinstance(cp, SegmentedShard):
+                # The global image offsets still refer to the zigzag owners.
+                hidden = self.embed_norm(self.embed(ids))
+                hidden = layout.to_contiguous(images.inject(hidden, zigzag=True))
+            else:
+                hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
+                if images is not None:
+                    hidden = images.inject(hidden)
+            sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
+            return layout.restore(self._decode(hidden, sequence))
+
+    def _decode(self, hidden: Tensor, sequence: _Sequence) -> Tensor:
+        blocks = (hidden,)
         start = 0
         if (loop := self.config.loop_config) is not None:
             prefix = self._layers(range(loop.core_start), blocks, sequence)
             core = range(loop.core_start, loop.core_end)
             previous = ()
-            for _ in range(loop.num_passes):
+            for pass_index in range(loop.num_passes):
                 # Restart from the same prefix. Only sums written by the last
                 # pass, including its final partial block, supply messages.
-                blocks = self._layers(core, prefix, sequence, previous)
+                blocks = self._layers(core, prefix, sequence, previous, pass_index)
                 previous = blocks[len(prefix) :]
             start = loop.core_end
         blocks = self._layers(range(start, len(self.layers)), blocks, sequence)
