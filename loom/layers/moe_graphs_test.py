@@ -158,7 +158,13 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             n = 252 if layout.ep > layout.cp and rank else 512
             trainer.forward_backward(batch(n))
             trainer.optim_step()
-            for size in (496, 900) if case == "efsdp" else (n, n):
+            sizes = (496, 900) if case == "efsdp" else (n, n)
+            if case == "full" and config.ep_backend == "peer":
+                # Capture a second exact shape, then revisit both in the shared pool.
+                trainer.forward_backward(batch(384))
+                trainer.zero_grad()
+                sizes = n, 384
+            for size in sizes:
                 inputs = batch(size)
                 check_moe_replay(
                     trainer, lambda: trainer.forward_backward(inputs)["loss_sum"]

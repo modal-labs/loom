@@ -494,6 +494,9 @@ class MoEGraphs:
                 self.device, self.limit, self.hidden, self.topk, rank, self.recompute
             )
             self.pool = torch.cuda.graph_pool_handle()
+            # The caching allocator reuses graph storage on the same stream.
+            # All exact lengths share the pool and run one at a time.
+            self.capture_stream = torch.cuda.Stream(device=self.device)
         capture = self.capture
         borrowed = plan
         if not self.exact:
@@ -501,7 +504,7 @@ class MoEGraphs:
             view = peer.for_tokens(self.limit)
             view.capture = capture
             borrowed = replace(plan, _peer=view)
-        stream = torch.cuda.Stream(device=self.device)
+        stream = self.capture_stream
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             if not self.layers:
