@@ -221,7 +221,7 @@ class _ReplayCtx(
     graphs: _GraphPair
     tokens: int
     maximum: int
-    refresh: Callable[[], None] | None
+    refresh: Callable[[bool], None] | None
 
 
 class _Replay(Function):
@@ -229,7 +229,7 @@ class _Replay(Function):
     def forward(
         ctx: _ReplayCtx,
         graphs: _GraphPair,
-        refresh: Callable[[], None] | None,
+        refresh: Callable[[bool], None] | None,
         x: Tensor,
         ids: Tensor,
         scores: Tensor,
@@ -257,10 +257,11 @@ class _Replay(Function):
         # Unpacking can re-enter the checkpointed layer and restore its tape.
         # Another expert in the same checkpoint may have overwritten it since.
         saved = ctx.saved_tensors if layer.capture.recompute else None
+        restored = saved is not None and layer.capture.tape_owner is graphs.forward
         if ctx.refresh is not None:
-            ctx.refresh()
+            ctx.refresh(restored)
         if saved is not None:
-            if layer.capture.tape_owner is not graphs.forward:
+            if not restored:
                 graphs.run(*saved)
             layer.capture.tape_owner = None
         _stage(layer.capture.dy, dy, graphs.capacity)
@@ -457,10 +458,10 @@ class MoEGraphs:
         if self.staging is None and (
             self.sharded or getattr(gate_up, "reload", None) is not None
         ):
-            self.staging = ExpertStaging(weights)
+            self.staging = ExpertStaging(weights, sharded=self.sharded)
         if self.key not in self.buckets:
             if self.staging is not None:
-                weights = self.staging.weights
+                weights = self.staging.bind(weights)
             self.pending.append((weights, self._factors(lora or ())))
             return None
         graphs = self.buckets[self.key]
@@ -470,7 +471,11 @@ class MoEGraphs:
             raise RuntimeError(
                 "Expert weights or call order changed after MoE graph capture"
             )
-        refresh = self.staging.stage(weights) if self.staging is not None else None
+        refresh = (
+            self.staging.stage(graphs[i].layer.weights, weights)
+            if self.staging is not None
+            else None
+        )
         return _Replay.apply(
             graphs[i],
             refresh,

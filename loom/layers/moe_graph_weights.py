@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..kernels.moe.blockscaled import NativeMXFP8Weight, _NativeWeight
+from ..kernels.moe.blockscaled import NativeFP4Weight, NativeMXFP8Weight, _NativeWeight
 from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
 from ..kernels.moe.torch_mlp import ReloadableWeight
 
@@ -122,7 +122,7 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
     raise TypeError(f"Unsupported E-FSDP graph bank {type(bank).__name__}")
 
 
-def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
+def _copy_bank(dst: ExpertBank, src: ExpertBank, *, sharded: bool) -> None:
     if isinstance(src, ReloadableWeight):
         src = src.dequantize()
     if isinstance(dst, Tensor) and isinstance(src, Tensor):
@@ -134,11 +134,17 @@ def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
         and isinstance(src, _NativeWeight)
         and type(src) is type(dst)
     ):
-        dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
+        if sharded:
+            dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
+            if src.expert_scales is not None:
+                assert dst.expert_scales is not None
+                dst.expert_scales.copy_(src.expert_scales)
+        elif (
+            not dst.forward_operand.qdata.is_set_to(src.forward_operand.qdata)
+            or dst.expert_scales is not src.expert_scales
+        ):
+            raise RuntimeError("Resident FP4 storage changed after graph capture")
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
-        if src.expert_scales is not None:
-            assert dst.expert_scales is not None
-            dst.expert_scales.copy_(src.expert_scales)
         if src.cached_adjoint is not None:
             assert dst.cached_adjoint is not None
             dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
@@ -157,10 +163,15 @@ def _loader(bank: ExpertBank) -> Callable[[], ExpertBank]:
 
 
 class ExpertStaging:
-    """One unreplicated bank shared by every layer, profile and token bucket."""
+    """Share only the buffers whose addresses can change between graph replays."""
 
     @torch.no_grad()
-    def __init__(self, weights: ExpertWeights) -> None:
+    def __init__(self, weights: ExpertWeights, *, sharded: bool) -> None:
+        self.sharded = sharded
+        if not sharded:
+            # The first layer's freshly packed scales can serve as scratch.
+            self.weights = weights
+            return
         gate, down = weights.gate_up_bias, weights.down_bias
         self.weights = replace(
             weights,
@@ -170,10 +181,30 @@ class ExpertStaging:
             down_bias=_leaf(down) if down is not None else None,
         )
 
+    def bind(self, weights: ExpertWeights) -> ExpertWeights:
+        if self.sharded:
+            return self.weights
+
+        # Resident FP4 codes and per-expert scales already have stable addresses.
+        # Only the interleaved block scales are rebuilt on each invocation.
+        def bind(bank: ExpertBank, scratch: ExpertBank) -> NativeFP4Weight:
+            assert isinstance(bank, NativeFP4Weight) and isinstance(
+                scratch, NativeFP4Weight
+            )
+            op = replace(bank.forward_operand, scale=scratch.forward_operand.scale)
+            return replace(bank, forward_operand=op, reload=None)
+
+        return replace(
+            weights,
+            gate_up=bind(weights.gate_up, self.weights.gate_up),
+            down=bind(weights.down, self.weights.down),
+        )
+
     @torch.no_grad()
-    def stage(self, weights: ExpertWeights) -> Callable[[], None]:
-        """Copy the current all-gather and return work for the pre-backward gather."""
-        dst = self.weights
+    def stage(
+        self, dst: ExpertWeights, weights: ExpertWeights
+    ) -> Callable[[bool], None]:
+        """Populate the captured buffers and prepare to restore them in backward."""
         gate_bias, down_bias = weights.gate_up_bias, weights.down_bias
 
         def copy_biases() -> None:
@@ -185,15 +216,19 @@ class ExpertStaging:
                 assert dst.down_bias is not None
                 dst.down_bias.copy_(down_bias)
 
-        _copy_bank(dst.gate_up, weights.gate_up)
-        _copy_bank(dst.down, weights.down)
+        _copy_bank(dst.gate_up, weights.gate_up, sharded=self.sharded)
+        _copy_bank(dst.down, weights.down, sharded=self.sharded)
         copy_biases()
         gate, down = _loader(weights.gate_up), _loader(weights.down)
 
         @torch.no_grad()
-        def refresh() -> None:
-            _copy_bank(dst.gate_up, gate())
-            _copy_bank(dst.down, down())
+        def refresh(tape_restored: bool) -> None:
+            # Replay also restored this layer's block scales. Sharded weights
+            # can still require a backward-only operand from the new gather.
+            if tape_restored and not self.sharded:
+                return
+            _copy_bank(dst.gate_up, gate(), sharded=self.sharded)
+            _copy_bank(dst.down, down(), sharded=self.sharded)
             copy_biases()
 
         return refresh
