@@ -239,7 +239,7 @@ class MasterAdamW(torch.optim.AdamW):
             torch.stack(steps).tolist(),
             strict=True,
         ):
-            # The seed, update count and position in this step fix every draw.
+            # The update count and position in this step fix every draw.
             self._drawn += adamw_bf16_moments(
                 weight,
                 grad,
@@ -250,7 +250,6 @@ class MasterAdamW(torch.optim.AdamW):
                 eps=group["eps"],
                 weight_decay=group["weight_decay"],
                 step=int(step),
-                seed=torch.initial_seed(),
                 first_block=self._drawn,
             )
 

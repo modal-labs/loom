@@ -65,7 +65,6 @@ def adamw_bf16_moments(
     eps: float,
     weight_decay: float,
     step: int,
-    seed: int,
     first_block: int,
 ) -> int:
     """Update the master in place and return the Philox blocks consumed."""
@@ -80,7 +79,8 @@ def adamw_bf16_moments(
             exp_avg,
             exp_avg_sq,
             n,
-            (seed + step) & 0x7FFFFFFFFFFFFFFF,
+            # Replicas of a weight must draw alike, so no per-process seed.
+            0x4C4F4F4D << 32 | step,
             first_block,
             lr * weight_decay,
             1 - beta1,
