@@ -21,8 +21,6 @@ def _router_mm(
     rows: tl.tensor,
     N: tl.constexpr,
     K: tl.constexpr,
-    STRIDE_N: tl.constexpr,
-    STRIDE_K: tl.constexpr,
     M_TILE: tl.constexpr,
     N_TILE: tl.constexpr,
     K_TILE: tl.constexpr,
@@ -38,7 +36,7 @@ def _router_mm(
             0.0,
         )
         w = tl.load(
-            W + k[:, None] * STRIDE_K + n[None, :] * STRIDE_N,
+            W + k[:, None] + n[None, :] * K,
             (k[:, None] < K) & (n[None, :] < N),
             0.0,
         )
@@ -48,18 +46,6 @@ def _router_mm(
     )
 
 
-def _project(x: Tensor, weight: Tensor, dtype: torch.dtype) -> Tensor:
-    n, k = weight.shape
-    rows = x.reshape(-1, k).contiguous()
-    out = x.new_empty((*x.shape[:-1], n), dtype=dtype)
-    m_tile, n_tile = 64, 64 if n >= 64 else 16
-    grid = triton.cdiv(len(rows), m_tile), triton.cdiv(n, n_tile)
-    _router_mm[grid](
-        rows, weight, out, len(rows), n, k, *weight.stride(), m_tile, n_tile, 32
-    )
-    return out
-
-
 class _RouterCtx(FunctionCtx[Tensor]):
     dtype: torch.dtype
 
@@ -67,14 +53,22 @@ class _RouterCtx(FunctionCtx[Tensor]):
 class _FrozenProjection(Function):
     @staticmethod
     def forward(ctx: _RouterCtx, x: Tensor, weight: Tensor) -> Tensor:
+        n, k = weight.shape
+        rows = x.reshape(-1, k).contiguous()
+        out = x.new_empty((*x.shape[:-1], n), dtype=torch.float32)
+        m_tile, n_tile = 64, 64 if n >= 64 else 16
+        grid = triton.cdiv(len(rows), m_tile), triton.cdiv(n, n_tile)
+        _router_mm[grid](
+            rows, weight.contiguous(), out, len(rows), n, k, m_tile, n_tile, 32
+        )
         ctx.save_for_backward(weight)
         ctx.dtype = x.dtype
-        return _project(x, weight, torch.float32)
+        return out
 
     @staticmethod
     def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor, None]:
         (weight,) = ctx.saved_tensors
-        return _project(grad, weight.T, ctx.dtype), None
+        return (grad @ weight.float()).to(ctx.dtype), None
 
 
 def router_projection(x: Tensor, weight: Tensor) -> Tensor:

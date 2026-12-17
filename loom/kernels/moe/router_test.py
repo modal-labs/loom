@@ -17,20 +17,16 @@ def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
     bias = torch.randn(experts, device="cuda")
     part = slice(41, 154)
 
-    def run(rows: Tensor, delta: Tensor) -> tuple[Tensor, ...]:
-        scores = router_projection(rows, weight)
-        (dx,) = torch.autograd.grad(scores, rows, delta)
-        probs, ids = sigmoid_topk(rows, weight, bias, 4)
-        (grad,) = torch.autograd.grad(probs, rows, delta[:, :4])
-        return scores, dx, probs, ids, grad
+    def run(rows: Tensor) -> tuple[Tensor, ...]:
+        return router_projection(rows, weight), *sigmoid_topk(rows, weight, bias, 4)
 
-    full = run(x, dy)
-    single = run(x[part], dy[part])
+    full, single = run(x), run(x[part])
     torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)
     reference = x.float() @ weight.float().T
-    (dx,) = torch.autograd.grad(reference, x, dy)
     torch.testing.assert_close(full[0], reference, atol=2e-5, rtol=2e-5)
-    assert (full[1].float() - dx.float()).norm() < 1e-3 * dx.float().norm()
+    (dx,) = torch.autograd.grad(full[0], x, dy)
+    (expected,) = torch.autograd.grad(reference, x, dy)
+    torch.testing.assert_close(dx, expected)
 
 
 @pytest.mark.gpu(sm_min=90)

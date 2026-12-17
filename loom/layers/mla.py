@@ -378,18 +378,12 @@ class MLA(nn.Module):
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
-        lengths = docs if docs is not None else (local,) * batch
-        size = cp.group.size() if cp is not None and docs else 1
-        query_lengths = tuple(n // size for n in lengths)
-        kv_lengths = tuple(n for _, n in (pairs[1::2] if zigzag else pairs)) * batch
         out = sparse_mla(
             q,
             kv.flatten(0, 1).contiguous(),
             indices,
             sinks,
             self.scale,
-            query_lengths=query_lengths,
-            kv_lengths=kv_lengths,
         )
         projected = project_heads(out, wv.mT).view(batch, local, -1)
         return self._output(x, projected), indices

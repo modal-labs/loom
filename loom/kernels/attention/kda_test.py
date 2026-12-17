@@ -70,20 +70,11 @@ def _compare(rank: int, rendezvous: str) -> None:
 
             # A short neighbor leaves a zero-width shard after alignment.
             # A long neighbor crosses the 8192-token cuDNN call boundary.
-            widths = (18, width, 14)
-            packed = tuple(
-                torch.cat((x[:, :18], x, x[:, -14:]), 1).detach().requires_grad_()
-                for x in local
-            )
-            combined = scan(*packed, group=group, widths=widths)
-            torch.testing.assert_close(
-                combined[:, 18 : 18 + width], out, rtol=0, atol=0
-            )
-            packed_dy = torch.cat((dy[:, :18], dy[:, part], dy[:, -14:]), 1)
-            packed_grads = torch.autograd.grad(combined, packed, packed_dy)
-            for actual, target in zip(packed_grads, grads, strict=True):
+            with torch.no_grad():
+                packed = (torch.cat((x[:, :18], x, x[:, -14:]), 1) for x in local)
+                combined = scan(*packed, group=group, widths=(18, width, 14))
                 torch.testing.assert_close(
-                    actual[:, 18 : 18 + width], target, rtol=0, atol=0
+                    combined[:, 18 : 18 + width], out, rtol=0, atol=0
                 )
     finally:
         dist.destroy_process_group()

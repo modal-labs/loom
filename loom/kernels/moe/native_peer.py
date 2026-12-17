@@ -17,7 +17,7 @@ from ...layers.moe import _project_source
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..rounding_rng import RoundingReservation, RoutedRounding, SeedGenerator
+from ..rounding_rng import RoundingReservation, SeedGenerator
 from ..triton_utils import next_power_of_2
 from .activation import _GatedNVFP4, gated_activation
 from .bf16_peer import BF16GateUp, weight_grads
@@ -26,9 +26,8 @@ from .blockscaled import (
     NativePeerWeight,
     _project,
 )
-from .cute_mlp import _values
+from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
-from .grouped_linear import DocumentFactors, FactorGradient, factor_linear
 from .inkling_quant import InklingPackedWeight
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -104,12 +103,8 @@ class NativePeerPlan:
         view._route = copy(route)
         return view
 
-    def reserve_activation_grad(
-        self, bank: NativePeerWeight, num_values: int
-    ) -> RoundingReservation | None:
+    def reserve_activation_grad(self, num_values: int) -> RoundingReservation | None:
         """Allocate draws in backward so forward checkpoint recomputation is RNG-free."""
-        if isinstance(bank.grad_rng, RoutedRounding):
-            return bank.grad_rng.reserve_rounding(num_values)
         if not self.stochastic_rounding:
             return None
         if self.capture is not None:
@@ -259,7 +254,7 @@ def _return_gate_grad(
 
     route = plan.route
     rounding = (
-        plan.reserve_activation_grad(bank, grad.numel())
+        plan.reserve_activation_grad(grad.numel())
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
@@ -337,7 +332,7 @@ class _PeerGateUp(Function):
             from .gated_mxfp8_backward import _launch_gated_backward
 
             assert ctx.activation is not None
-            rounding = ctx.plan.reserve_activation_grad(bank, saved.numel())
+            rounding = ctx.plan.reserve_activation_grad(saved.numel())
             dpre, scales = _launch_gated_backward(
                 saved, saved_scales, dpre, cu, ctx.activation, rounding
             )
@@ -687,7 +682,7 @@ class _PeerDown(Function):
             rounding = (
                 None
                 if isinstance(bank, Tensor)
-                else plan.reserve_activation_grad(bank, source.numel() * plan.hidden)
+                else plan.reserve_activation_grad(source.numel() * plan.hidden)
             )
             if replay:
                 dy, ds = _replay_down_grad(
@@ -780,9 +775,6 @@ def native_peer_moe(
     lora: tuple[Tensor, ...] | None = None,
     plan: NativePeerPlan,
     placement: Placement,
-    documents: DocumentFactors | None = None,
-    route_keys: Tensor | None = None,
-    routed_keys: Tensor | None = None,
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -895,21 +887,19 @@ def native_peer_moe(
                 tensor.record_stream(plan.projection_stream)
             if adapter_slots is not None:
                 adapter_slots.record_stream(plan.projection_stream)
-            low = _project_source(x, lora, adapter_slots, documents)
+            low = _project_source(x, lora, adapter_slots)
             # Match grouped routing's source GEMM shape and BF16 rounding.
             # The grouped B projections need aligned features on the wire.
             if pad:
                 low = F.pad(low.reshape(-1, 2, r), (0, pad)).flatten(1)
-    source, dest = peer_routes(
-        placement, plan.route, ids, route_keys=route_keys, routed_keys=routed_keys
-    )
+    source, dest = peer_routes(placement, plan.route, ids)
     ends = placement.ends
-    lora_cu = (
-        documents.offsets(ends, num_adapters)
-        if documents is not None
-        else F.pad(ends, (1, 0))
+    lora_cu = F.pad(ends, (1, 0))
+    cu = (
+        lora_cu
+        if adapter_slots is None
+        else F.pad(ends[num_adapters - 1 :: num_adapters], (1, 0))
     )
-    cu = lora_cu if adapter_slots is None else lora_cu[::num_adapters].contiguous()
     slots = torch.empty_like(source, dtype=torch.int32)
     _return_slots[(triton.cdiv(source.numel(), 256),)](
         source, slots, source.numel(), plan.slots.stride, 256
@@ -968,8 +958,8 @@ def native_peer_moe(
             .flatten(0, 1)
         )
 
-    def factor(rows: Tensor, weight: Tensor, index: int) -> Tensor:
-        return factor_linear(rows, weight, lora_cu, documents, index)
+    def factor(rows: Tensor, weight: Tensor) -> Tensor:
+        return _FactorProjection.apply(rows.contiguous(), weight.to(x.dtype), lora_cu)
 
     reduced = packed = None
     replay = ()
@@ -977,17 +967,11 @@ def native_peer_moe(
     if recompute:
         from .peer_gate_activation import PeerGateActivation
 
-        weights = (gate_b.to(x.dtype), up_b.to(x.dtype), down_a.to(x.dtype))
-        # PyTorch creates gradient edges only for direct tensor arguments.
-        if documents is None:
-            gradients, edges = (FactorGradient(),) * 3, weights
-        else:
-            gradients = tuple(documents.gradient(i) for i in (1, 3, 4))
-            edges = tuple(documents.edges[i] for i in (1, 3, 4))
         act, reduced, mixed = PeerGateActivation.apply(
             x,
             low,
-            weights,
+            gate_b.to(x.dtype),
+            up_b.to(x.dtype),
             source,
             dest,
             slots,
@@ -998,8 +982,7 @@ def native_peer_moe(
             MoEActivation(activation).value,
             events,
             gate_up_bias,
-            gradients,
-            *edges,
+            down_a.to(x.dtype),
         )
         if plan.replay_down:
             replay = (reduced, down_b, lora_cu, mixed)
@@ -1009,8 +992,8 @@ def native_peer_moe(
                 x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
             )
             gate_r, up_r = shared.chunk(2, dim=-1)
-            gate = factor(gate_r, gate_b, 1)
-            up = factor(up_r, up_b, 3)
+            gate = factor(gate_r, gate_b)
+            up = factor(up_r, up_b)
         with torch.profiler.record_function("Expert activation"):
             if isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
@@ -1033,18 +1016,20 @@ def native_peer_moe(
                     plan.save_preactivation,
                     down_a=down_a,
                     ends=lora_cu[1:],
-                    documents=documents,
                 )
             else:
                 act = gated_activation(pre, gate, up, activation=activation)
     with torch.profiler.record_function("Down projection"):
         if reduced is None:
-            reduced = factor(act, down_a, 4)
+            reduced = factor(act, down_a)
         residual = (
             F.linear(reduced, down_b)
             if adapter_slots is None
-            else factor(reduced, down_b, 5)
+            else factor(reduced, down_b)
         )
+        # Mixed LoRA uses grouped reductions with explicit span boundaries.
+        if plan.capture is not None and adapter_slots is None:
+            plan.capture.defer_shared_gradients(low, reduced, residual)
         if replay_bf16:
             replay = (reduced, down_b, lora_cu, act)
         return _PeerDown.apply(

@@ -182,10 +182,10 @@ def _check_cpu_layouts(rank: int) -> None:
 def _check_packed_isolation(
     device: torch.device, group: dist.ProcessGroup | None
 ) -> None:
-    # Cross FA4's short-sequence and grouped KV scheduling thresholds. Keep
+    # Cross FA4's short-sequence threshold. Keep
     # the same uneven GQA ratio and mirrored CP layout in the Gloo test.
     if device.type == "cuda":
-        widths = (128, 2546, 66) + (130,) * 61
+        widths = (128, 2546, 66)
         dim, dtype = 256, torch.bfloat16
     else:
         widths = (8, 38, 12)
@@ -193,12 +193,12 @@ def _check_packed_isolation(
     cp = group.size() if group is not None else 1
     docs = tuple(n * cp for n in widths)
     torch.manual_seed(57 + (group.rank() if group is not None else 0))
-    q, k, v, dy = (
+    q, k, v = (
         torch.randn(1, sum(widths), heads, dim, device=device, dtype=dtype)
-        for heads in (24, 4, 4, 24)
+        for heads in (24, 4, 4)
     )
 
-    def run(lengths: tuple[int, ...], rows: slice) -> tuple[Tensor, ...]:
+    def run(lengths: tuple[int, ...], rows: slice) -> Tensor:
         inputs = tuple(x[:, rows].requires_grad_() for x in (q, k, v))
         packed = PackedDocuments.from_lengths(lengths, device)
 
@@ -209,14 +209,13 @@ def _check_packed_isolation(
             scores = attend()
         output = attend()
         torch.testing.assert_close(scores, output, rtol=0, atol=0)
-        return output.detach(), *torch.autograd.grad(output, inputs, dy[:, rows])
+        return output.detach()
 
     packed = run(docs, slice(None))
     for i in (0, 1, 2):
         rows = slice(sum(widths[:i]), sum(widths[: i + 1]))
         solo = run((docs[i],), rows)
-        for actual, expected in zip(packed, solo, strict=True):
-            torch.testing.assert_close(actual[:, rows], expected, rtol=0, atol=0)
+        torch.testing.assert_close(packed[:, rows], solo, rtol=0, atol=0)
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))

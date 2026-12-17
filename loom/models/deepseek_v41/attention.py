@@ -170,23 +170,6 @@ def _compression_order(
     return torch.from_numpy(order).to(device, non_blocking=True)
 
 
-@lru_cache(maxsize=32)
-@torch.inference_mode(False)
-def _interleave(
-    windows: tuple[int, ...], sizes: tuple[int, ...], device: torch.device
-) -> Tensor:
-    """Group each document's windows and compressed keys for bounded dKV workspace."""
-    order = np.arange(sum(windows) + sum(sizes))
-    inverse = np.concatenate(
-        (
-            order[: sum(windows)] + np.repeat(np.cumsum((0, *sizes[:-1])), windows),
-            order[: sum(sizes)] + np.repeat(np.cumsum(windows), sizes),
-        )
-    )
-    order[inverse] = np.arange(len(order))
-    return torch.from_numpy(order).to(device, non_blocking=True)
-
-
 class Memory(NamedTuple):
     """The decoder passes immutable source outputs to later layers and their replays."""
 
@@ -286,25 +269,15 @@ class Indexer(nn.Module):
             block_size=c.candidate_block_size,
             topk_blocks=c.candidate_topk_blocks,
         )
-        # Each document's compressed latents follow its window. Move the
-        # indices once at selection, so every consumer reuses the same IDs.
-        window = seq.window
-        prefix = np.cumsum((0, *sizes[:-1]))
-
-        def shift(indices: Tensor, offsets: np.ndarray) -> Tensor:
-            shifts = torch.from_numpy(
-                np.repeat(offsets, seq.query_lengths).astype(np.int32)
-            ).to(x.device, non_blocking=True)
-            return torch.where(indices >= 0, indices + shifts[:, None], -1)
-
-        if len(seq.window_lengths) > 1:
-            window = shift(window, prefix)
-            ids = shift(ids, prefix + np.cumsum(seq.window_lengths))
-        else:
-            ids = shift(ids, prefix + offset)
+        # Compressed keys follow the packed window keys.
+        offsets = np.cumsum((offset, *sizes[:-1]))
+        shifts = torch.from_numpy(
+            np.repeat(offsets, seq.query_lengths).astype(np.int32)
+        ).to(x.device, non_blocking=True)
+        ids = torch.where(ids >= 0, ids + shifts[:, None], -1)
         if updated is not None:
             candidates = updated
-        return torch.cat((window, ids), dim=1), candidates
+        return torch.cat((seq.window, ids), dim=1), candidates
 
 
 class Attention(nn.Module):
@@ -382,28 +355,16 @@ class Attention(nn.Module):
         window = latent_rope(self.kv_norm(self.wkv(x)), rotary, format=DType.MXFP8)
         keys = seq.windows(window)
         indices = seq.window
-        kv_lengths = seq.window_lengths
         if indexed:
             memory = self._memory(x, qr, seq, memory, keys.size(0), routing)
             indices = memory.indices
             keys = torch.cat((keys, memory.kv))
-            if kv_lengths:
-                ratio = c.compress_ratios[self.layer]
-                sizes = tuple(n // ratio for n in seq.documents)
-                kv_lengths = tuple(
-                    n + size for n, size in zip(kv_lengths, sizes, strict=True)
-                )
-                if len(kv_lengths) > 1:
-                    order = _interleave(seq.window_lengths, sizes, keys.device)
-                    keys = keys.index_select(0, order)
         out = sparse_mla(
             q,
             keys,
             indices,
             self.attn_sink,
             c.head_dim**-0.5,
-            query_lengths=seq.query_lengths if kv_lengths else (),
-            kv_lengths=kv_lengths,
         )
         out = latent_rope(out, rotary, inverse=True, format=DType.MXFP8)
         # The first output projection is block-diagonal, one block per head group.

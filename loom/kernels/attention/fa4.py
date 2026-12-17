@@ -37,20 +37,22 @@ def _offsets(lengths: tuple[int, ...], device: torch.device) -> Tensor:
 
 
 def _grouped_backward_config(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    local: bool,
-) -> BwdConfig:
-    """Fix the dK/dV reduction order independently of sequence count and length."""
+    q: Tensor, k: Tensor, v: Tensor, sequences: int, local: bool, deterministic: bool
+) -> BwdConfig | None:
+    """Prefer one KV gradient writer per tile when there is enough parallelism."""
     from flash_attn.cute.config import BwdHeuristicInputs, select_bwd_config
 
-    gpu = torch.cuda.get_device_properties(q.device)
+    # The pinned FA4 accepts even a 128-head pack, but it failed a B300
+    # repeatability check. Leave groups beyond the measured range to FA4.
     group = q.size(-2) // k.size(-2)
-    # Pack a power of two dividing the group. Larger packs than 16 were
-    # not repeatable on B300. Zero disables packing for odd groups.
-    pack = next((n for n in (16, 8, 4, 2) if group % n == 0), 0)
-    return select_bwd_config(
+    if not deterministic or group > 16:
+        return None
+    # Ordered dQ reductions form one chain per sequence and packed head.
+    # Let FA4 choose a smaller pack if full groups would leave SMs idle.
+    gpu = torch.cuda.get_device_properties(q.device)
+    if sequences * k.size(-2) < gpu.multi_processor_count:
+        return None
+    config = select_bwd_config(
         BwdHeuristicInputs(
             device_arch=gpu.major * 10 + gpu.minor,
             head_dim=q.size(-1),
@@ -60,12 +62,13 @@ def _grouped_backward_config(
             dtype=str(q.dtype),
             causal=not local,
             local=local,
-            deterministic=True,
+            deterministic=deterministic,
             has_cu_seqlens=True,
-            requested_pack_gqa=pack,
-            requested_head_loop=False,
+            requested_pack_gqa=group,
         )
     )
+    # FA4 checks the architecture and whether the group divides the tile.
+    return config if config.pack_factor == group else None
 
 
 @triton.jit
@@ -178,7 +181,14 @@ class _GroupedQueryAttention(Function):
             cu_seqlens_k=k_cu,
             window_size_left=left,
             window_size_right=right,
-            config=_grouped_backward_config(q, k, v, left is not None),
+            config=_grouped_backward_config(
+                q,
+                k,
+                v,
+                q_cu.numel() - 1,
+                left is not None,
+                ctx.options["deterministic"],
+            ),
             **ctx.options,
         )
         dsinks = None
@@ -241,7 +251,7 @@ def fa4_attention(
     options = _AttentionOptions(
         softmax_scale=scaling,
         causal=True,
-        deterministic=True,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
         max_seqlen_q=max(max_q, bound),
         max_seqlen_k=max(max_k, bound),
     )

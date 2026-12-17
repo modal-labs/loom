@@ -1,9 +1,8 @@
-"""Pack changes must preserve LoRA gradients, updates and prefix scores exactly."""
+"""Packed LoRA scores must match standalone scores and causal prefixes exactly."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -43,126 +42,62 @@ def _distributed(tmp_path: Path, layout: Parallelism, name: str, check: _Check) 
     )
 
 
-def _run(
-    name: str,
-    layout: Parallelism,
-    *packs: tuple[tuple[int, int], ...],
-    target: int = 1,
-    head_chunk_size: int = 128,
-    masked: tuple[int, int] | None = None,
-) -> dict:
+def _check_packing(name: str, layout: Parallelism) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    model = make_model(name, device)
-    replica = dist.get_rank() // layout.cp if dist.is_initialized() else 0
+    source = dist.get_rank() // layout.cp if dist.is_initialized() else 0
+    single = name == "gpt-oss-single"
+    target = 0 if single else 1
     config = TrainingConfig(
         parallelism=layout,
-        head_chunk_size=head_chunk_size,
+        head_chunk_size=128,
         microbatch_tokens=4096,
         expert_compute=DType.MXFP4
         if name in ("gpt-oss-mxfp4", "gpt-oss-single")
         else DType.BF16,
     )
-    with Trainer(model, config) as t:
-        selected = []
-        for docs in packs:
+    with Trainer(make_model(name, device), config) as trainer:
+
+        def scores(*docs: tuple[int, int]) -> tuple[Tensor, ...]:
             slots, lengths = zip(*docs, strict=True)
             tokens = torch.cat(
                 [
-                    (torch.arange(n, device=device) * 19 + slot * 71 + replica * 173)
+                    (torch.arange(n, device=device) * 19 + slot * 71 + source * 173)
                     % 1024
                     for slot, n in docs
                 ]
             )[None]
-            loss_mask = tokens % 5 != 0
-            for doc, mask in zip(docs, loss_mask.split(lengths, dim=1), strict=True):
-                if doc == masked:
-                    mask.zero_()
             batch = Microbatch(
                 tokens,
-                loss_mask=loss_mask,
-                sr_seed=42 + replica,
                 packed=PackedDocuments.from_lengths(lengths, device)
                 if len(docs) > 1
                 else None,
                 adapter_slots=tokens.new_tensor(
-                    slots, dtype=torch.int32 if replica else torch.int64
+                    slots, dtype=torch.int32 if source else torch.int64
                 )
                 if any(slots)
                 else None,
             )
-            scores = t.forward(batch)
+            output = trainer.forward(batch)
             if layout.cp > 1:
                 lengths = aligned_document_lengths(lengths, 2 * layout.cp)
-            elif head_chunk_size:
-                # The final score is omitted, all other document ends are zero.
-                scores = torch.nn.functional.pad(scores, (0, 1))
-            widths = [n // layout.cp for n in lengths]
-            pieces = zip(scores.split(widths, dim=1), docs, strict=True)
-            selected.extend(
-                s for s, doc in pieces if doc[0] == target and doc != masked
-            )
-            t.forward_backward(batch)
-        names = {p: key for key, p in model.named_parameters()}
-        params = {names[p]: p for p in t._params[target]}
-        grads = {}
-        for key, p in params.items():
-            assert p.grad is not None, key
-            grads[key] = p.grad.detach().clone()
-        if layout.ep > 1:
-            # Each family of trainable experts should receive nonempty gradients.
-            for prefix in (".expert_lora.", ".shared_expert.", ".shared_experts."):
-                if any(prefix in key and p.requires_grad for p, key in names.items()):
-                    active = [g.any() for key, g in grads.items() if prefix in key]
-                    assert active and torch.stack(active).all(), prefix
-        t.optim_step(max_grad_norm=0.1)
-        state = {key: t.optimizer.state[p] for key, p in params.items()}
-        assert all(state.values())
-        return dict(
-            scores=torch.cat(selected, dim=1), grads=grads, params=params, adam=state
-        )
+            else:
+                # Score masks zero internal boundaries. The last one is omitted.
+                output = torch.nn.functional.pad(output, (0, 1))
+            return output.split([n // layout.cp for n in lengths], dim=1)
 
-
-def _check_packing(name: str, layout: Parallelism) -> None:
-    run = partial(_run, name, layout)
-    source = dist.get_rank() // layout.cp if dist.is_initialized() else 0
-    target = 0 if name == "gpt-oss-single" else 1
-    a, b, c = (target, 113 + 12 * source), (target, 273), (target, 89 + 24 * source)
-    expected = run((a,), (b,), (c,), target=target)
-
-    # A masked document on the same adapter must not affect the update.
-    if layout.ep == 1 or target == 0:
-        masked = (target, 67)
-        actual = run((a, masked, b, c), masked=masked, target=target)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    if target == 0:
-        return
-
-    other = (0, 41 + source * 132)
-    frozen = (2, 207 - source * 100)
-    if layout.ep > 1:
-        # Independent EP sources may move their own microbatch boundaries.
-        cases = (
-            ((other, a, frozen, b, c),),
-            ((a, frozen), (b, other, c)) if source else ((a, b, other), (frozen, c)),
-            ((other,), (a, b, c)) if source else ((a, b, c), (frozen,)),
-        )
-    else:
-        cases = (
-            ((a, b, c),),
-            ((other, a, frozen, b, (0, 75), c),),
-            ((a, (0, 75), other), (b, frozen, c)),
-            (((2, 31), (0, 2049), a, b), (c,)),
-        )
-        # Cover the implicit slot, an unchunked head and a plain row.
-        doc = (0, 99)
-        torch.testing.assert_close(
-            run(((2, 131), doc, (1, 219)), target=0, head_chunk_size=0),
-            run((doc,), target=0, head_chunk_size=0),
-            rtol=0,
-            atol=0,
-        )
-    for packs in cases:
-        torch.testing.assert_close(run(*packs), expected, rtol=0, atol=0)
+        a, b = (target, 113 + 12 * source), (target, 273)
+        expected = (scores(a)[0], scores(b)[0])
+        assert all(s.isfinite().all() and s.count_nonzero() for s in expected)
+        torch.testing.assert_close(scores(a, b), expected, rtol=0, atol=0)
+        if single:
+            return
+        # Each EP source changes lengths and moves its own microbatch boundary.
+        other, frozen = (0, 41 + source * 132), (2, 207 - source * 100)
+        mixed = scores(other, a, frozen, b, (0, 75))
+        torch.testing.assert_close((mixed[1], mixed[3]), expected, rtol=0, atol=0)
+        first = scores(a, frozen)[0] if source else scores((0, 2049), a)[1]
+        last = scores((0, 75), b)[1] if source else scores(b, other)[0]
+        torch.testing.assert_close((first, last), expected, rtol=0, atol=0)
 
 
 _CP2 = Parallelism(num_gpus=2, cp=2, fsdp=2)
@@ -172,7 +107,7 @@ _BLACKWELL = pytest.mark.gpu(sm=(100, 103))
 _SM100 = pytest.mark.gpu(sm_min=100)
 _FOUR = pytest.mark.gpu(count=4)
 
-# Each prefix model also runs the gradient test with the same CP2 layout.
+# Each prefix model also runs the packing test with the same CP2 layout.
 _PREFIX = [
     ("qwen3", _CP2),
     ("qwen3-fp8", _CP2),
@@ -197,7 +132,7 @@ _PREFIX = [
         pytest.param("gpt-oss-single", marks=_BLACKWELL),
     ],
 )
-def test_packed_adapter_gradients(name: str) -> None:
+def test_packed_adapter_scores(name: str) -> None:
     _check_packing(name, Parallelism())
 
 

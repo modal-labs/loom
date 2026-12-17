@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import DocumentFactors, factor_linear
+from ..kernels.moe.grouped_linear import grouped_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -72,29 +72,15 @@ def validate_mixed_lora(
         raise ValueError(message)
 
 
-def project_by_adapter(
-    rows: Tensor,
-    weights: Tensor,
-    slots: Tensor,
-    documents: DocumentFactors | None = None,
-) -> Tensor:
+def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
     """Project contiguous source spans directly with their adapter's weight."""
     if not rows.size(0):
-        y = F.linear(rows, weights[0].to(rows.dtype))
-        if documents is not None:
-            for edge in (documents.edges[0], documents.edges[2]):
-                y = y + edge[:0].sum().to(rows.dtype)
-        return y
-    groups = documents.slots.numel() if documents is not None else weights.size(0)
+        return F.linear(rows, weights[0].to(rows.dtype))
     ends = torch.searchsorted(
         slots,
-        torch.arange(1, groups + 1, device=slots.device, dtype=slots.dtype),
+        torch.arange(1, weights.size(0) + 1, device=slots.device, dtype=slots.dtype),
     ).int()
-    groups_cu = F.pad(ends, (1, 0))
-    cu = (
-        documents.offsets(ends, weights.size(0)) if documents is not None else groups_cu
-    )
-    return factor_linear(rows, weights, cu, documents, 0, groups_cu)
+    return grouped_linear(rows, weights, ends, use_cute=True)
 
 
 def mixed_mlp(
@@ -105,7 +91,6 @@ def mixed_mlp(
     *,
     lora: tuple[Tensor, ...],
     adapter_ends: Tensor,
-    documents: DocumentFactors | None = None,
     shared_reduced: Tensor,
     backend: str,
     activation: str,
@@ -129,15 +114,7 @@ def mixed_mlp(
     if not rows.size(0):
         # Preserve every backward edge for empty inputs.
         y = rows
-        factors = lora if documents is None else documents.edges
-        for operand in (
-            shared_reduced,
-            gate_up,
-            down,
-            gate_up_bias,
-            down_bias,
-            *factors,
-        ):
+        for operand in (shared_reduced, gate_up, down, gate_up_bias, down_bias, *lora):
             tensor = getattr(operand, "master", operand)
             if isinstance(tensor, Tensor) and tensor.requires_grad:
                 y = y + tensor.narrow(0, 0, 0).sum().to(rows.dtype)
@@ -170,20 +147,15 @@ def mixed_mlp(
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
-    document_cu = F.pad(adapter_ends, (1, 0))
-    lora_cu = (
-        documents.offsets(adapter_ends, gate_b.size(0))
-        if documents is not None
-        else document_cu
-    )
+    def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:
+        return grouped_linear(
+            x,
+            factors.transpose(0, 1).flatten(0, 1),
+            adapter_ends,
+            use_cute=True,
+        )
 
-    def project_factor(x: Tensor, factors: Tensor, index: int) -> Tensor:
-        return factor_linear(x, factors, lora_cu, documents, index, document_cu)
-
-    def expert_adapter(x: Tensor, factors: Tensor, index: int) -> Tensor:
-        return project_factor(x, factors.transpose(0, 1).flatten(0, 1), index)
-
-    dg, du = expert_adapter(gate_r, gate_b, 1), expert_adapter(up_r, up_b, 3)
+    dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
     z = None
     if save_preactivation is not None:
         from ..kernels.moe.recompute import checkpointed_activation
@@ -195,9 +167,7 @@ def mixed_mlp(
             activation,
             save_preactivation,
             down_a=down_a.transpose(0, 1).flatten(0, 1),
-            ends=lora_cu[1:],
-            documents=documents,
-            document_cu=document_cu,
+            ends=adapter_ends,
         )
     elif backend == "cute":
         from ..kernels.moe.activation import gated_activation
@@ -210,8 +180,8 @@ def mixed_mlp(
     if down_bias is not None:
         y = y + down_bias.index_select(0, experts).to(y.dtype)
     if z is None:
-        z = expert_adapter(act, down_a, 4)
+        z = expert_adapter(act, down_a)
     # Keep large activations in expert order. Only the small shared factors
     # are repeated; autograd sums their gradients over all local experts.
     down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
-    return y + project_factor(z, down_b, 5)
+    return y + grouped_linear(z, down_b, adapter_ends, use_cute=True)

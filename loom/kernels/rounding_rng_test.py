@@ -129,28 +129,12 @@ def test_concurrent_streams_reserve_disjoint_blocks() -> None:
     assert starts == list(range(0, 96, 2))
 
 
-def test_routed_counters_follow_layer_projection_and_logical_position() -> None:
-    from .rounding_rng import RoutedRounding, layer_seed
-
-    seed = torch.tensor([-(1 << 63)])
-    key = layer_seed(seed, 5)
-    assert key != layer_seed(seed, 6)
-    assert key != layer_seed(seed + 1, 5)
-    offsets = torch.tensor([7, (1 << 35) + 7, 7]) << 20
-    routes = torch.stack((key.expand_as(offsets), offsets), 1)
-    down = RoutedRounding(routes, key, rank=1)
-    gate = RoutedRounding(routes, key, rank=1, gate=True)
-    dy = down.reserve_rounding(3 * 64)
-    dg = gate.reserve_rounding(3 * 128)
-    assert torch.equal(dy.seed, key.view(torch.uint64).expand(3))
-    assert torch.equal(dg.seed, dy.seed)
-    assert dy.block_offset.tolist() == offsets.tolist()
-    assert dg.block_offset.tolist() == [i + (1 << 62) for i in offsets.tolist()]
-
-    # Changing EP degree preserves a global expert's weight draws.
-    smaller_shard = RoutedRounding(routes.flip(0), key, rank=2)
-    w = down.reserve_weights(128)
-    same = smaller_shard.reserve_weights(64)
-    assert w.seed == same.seed
-    assert w.block_offset.item() == same.block_offset.item() == (2 << 62) + 8
-    assert gate.reserve_weights(128).block_offset.item() == (3 << 62) + 8
+def test_fork_preserves_training_cursor() -> None:
+    rng = SeedGenerator(182)
+    rng.reserve_rounding(40)
+    before = rng.state_dict()
+    with pytest.raises(RuntimeError, match="interrupted"), rng.fork(2**64 - 1):
+        assert rng.state_dict() == {"seed": 2**64 - 1, "block_offset": 0}
+        rng.reserve_rounding(64)
+        raise RuntimeError("interrupted")
+    assert rng.state_dict() == before

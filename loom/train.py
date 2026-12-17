@@ -25,9 +25,9 @@ from .engine import (
     StepResult,
     _deterministic_training,
     _document_routing,
-    _DocumentGradients,
     _forward_batch,
     _invalid_adapter_slots,
+    _lora_batch,
     _lora_matmul,
     _moe_replay,
     _order_step_documents,
@@ -351,10 +351,6 @@ class Trainer[Batch = dict]:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
-        layout = self.config.parallelism
-        self._documents = _DocumentGradients(
-            self.model, self._params, layout.cp, layout.ep
-        )
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
@@ -462,9 +458,10 @@ class Trainer[Batch = dict]:
                 return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
 
         batch, _, routing = self._prepare_batch(microbatch)
+        assert isinstance(microbatch, Microbatch)
         counts = _count_targets(batch, len(self._params))
         with (
-            self._documents.batch(batch, routing) as model_batch,
+            _lora_batch(self.model, batch, routing, microbatch.sr_seed) as model_batch,
             _moe_replay(self.model),
         ):
             if loss_fn is None:
@@ -478,7 +475,6 @@ class Trainer[Batch = dict]:
             log = _backward(result)
         self._counts.add_(counts)
         if self.loss_reduction == "sum":
-            assert isinstance(microbatch, Microbatch)
             self._native_slots.update(microbatch._slots or (0,))
         return log
 
@@ -497,8 +493,6 @@ class Trainer[Batch = dict]:
         """Discard accumulated gradients and target counts for selected slots."""
         if slot is None:
             self.optimizer.zero_grad(set_to_none=True)
-            if self._documents.experts is not None:
-                self._documents.experts.clear()
             self._counts.zero_()
             self._native_slots.clear()
             return
@@ -508,8 +502,6 @@ class Trainer[Batch = dict]:
             self._reset_counts(i)
 
     def _reset_counts(self, slot: int) -> None:
-        if self._documents.experts is not None:
-            self._documents.experts.clear(slot)
         self._counts[slot] = 0
         self._native_slots.discard(slot)
 

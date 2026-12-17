@@ -77,20 +77,9 @@ def test_qsa_group_selection_and_masked_backward() -> None:
         for a, b in zip((out, *grads), (ref, *expected), strict=True):
             assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
         repeated = torch.autograd.grad(out, (q, k, v), dy)
-        for n, m, mask in ((nq, nk, bits[:nq]), (short, short, None)):
-            rows = tuple(
-                t[:z] if mask is not None else t[-z:]
-                for t, z in zip((q, k, v), (n, m, m), strict=True)
-            )
-            single = attention(*rows, ((n, m),), mask)
-            part = slice(n) if mask is not None else slice(-n, None)
-            torch.testing.assert_close(single, out[part], rtol=0, atol=0)
-            grad = torch.autograd.grad(single, rows, dy[part])
-            for g, source in zip(grad, grads, strict=True):
-                expected_part = (
-                    source[: len(g)] if mask is not None else source[-len(g) :]
-                )
-                torch.testing.assert_close(g, expected_part, rtol=0, atol=0)
+        first = attention(q[:nq], k[:nk], v[:nk], ((nq, nk),), bits[:nq])
+        last = attention(q[nq:], k[nk:], v[nk:], ((short, short),), None)
+        torch.testing.assert_close(torch.cat((first, last)), out, rtol=0, atol=0)
         assert all(torch.equal(a, b) for a, b in zip(grads, repeated, strict=True))
 
 

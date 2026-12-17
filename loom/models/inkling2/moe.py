@@ -12,11 +12,9 @@ from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.inkling_quant import InklingPackedWeight
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
-
-from ..moe import run_experts
 
 if TYPE_CHECKING:
     from safetensors import safe_open
@@ -240,18 +238,9 @@ class MoE(nn.Module):
         )
         return self.plan
 
-    def forward(self, x: Tensor, *, layer_index: int = 0) -> Tensor:
+    def forward(self, x: Tensor) -> Tensor:
         if self.plan is None:
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
         rows = x.reshape(-1, x.size(-1))
         ids, scores = self.gate(rows)
-        return run_experts(
-            self.plan,
-            rows,
-            ids,
-            scores,
-            self.w13,
-            self.w2,
-            layer_index=layer_index,
-            adapter=None,
-        ).view_as(x)
+        return run_moe(self.plan, rows, ids, scores, self.w13, self.w2).view_as(x)

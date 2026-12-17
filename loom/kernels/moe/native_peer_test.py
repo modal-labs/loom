@@ -287,9 +287,9 @@ def _check_peer(
         prepared.close()
 
 
-def _check_owner_rounding(dev: torch.device, *, routed: bool) -> None:
+def _check_owner_rounding(dev: torch.device) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
-    from ..rounding_rng import RoutedRounding, SeedGenerator
+    from ..rounding_rng import SeedGenerator
     from .blockscaled import NativeNVFP4Weight
     from .inkling_quant import InklingPackedWeight
     from .replicas import ReplicaPool, replicate_experts
@@ -309,39 +309,17 @@ def _check_owner_rounding(dev: torch.device, *, routed: bool) -> None:
 
     fresh = weight()
     # Simulate an FSDP reshard. The old forward object is now unusable.
-    shared = SeedGenerator(37, dev)
-    reloaded = replace(fresh, rounding_rng=shared, grad_rng=shared)
-    stale = replace(weight(), reload=lambda: reloaded if routed else fresh)
-    stream = RoutedRounding(
-        ids.view(-1, 2), ids.new_tensor([101 + group.rank()]), group.rank()
-    )
-
-    def bind(bank: NativeNVFP4Weight, gate: bool) -> NativeNVFP4Weight:
-        return bank.with_rounding_rng(replace(stream, gate=gate)) if routed else bank
-
+    stale = replace(weight(), reload=lambda: fresh)
     initial = rng.state_dict()
-    expected = [
-        (bind(fresh, gate).materialize_adjoint(), rng.state_dict())
-        for gate in (False, True)
-    ]
-    pool = ReplicaPool(group, rounding_rng=shared)
+    expected = [(fresh.materialize_adjoint(), rng.state_dict()) for _ in range(2)]
+    pool = ReplicaPool(group)
     try:
         rng.load_state_dict(initial)
-        gate, down, *_ = replicate_experts(
-            ids,
-            pool,
-            bind(stale, True),
-            bind(stale, False),
-            None,
-            None,
-            None,
-        )
+        gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
         assert rng.state_dict() == initial
         for bank, (ref, advanced) in zip((down, gate), expected, strict=True):
             assert isinstance(bank, NativeNVFP4Weight)
             restored = bank.for_backward()()
-            assert isinstance(restored.grad_rng, RoutedRounding) == routed
-            assert shared.state_dict()["block_offset"] == 0
             assert rng.state_dict() == advanced
             assert restored.shape == (6, 256, 128)
             assert restored.cached_adjoint is None
@@ -371,8 +349,7 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
-        _check_owner_rounding(dev, routed=False)
-        _check_owner_rounding(dev, routed=True)
+        _check_owner_rounding(dev)
         _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")

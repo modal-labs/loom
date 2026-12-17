@@ -35,38 +35,20 @@ late chunk (zigzag).
 peer access. The [MoonEP-style planner](../kernels/moe/placement.py) balances
 expert assignments so routing skew doesn't increase saved preactivation memory.
 
-### Batch invariance for LoRA
+### Batch-invariant LoRA scores
 
-`Trainer.forward` preserves scores when other adapters' documents change
-length or order, including when stochastic rounding is enabled. With the
-same rounding draws, `Trainer.forward_backward` also preserves LoRA
-gradients. Keep the target adapter's documents in order with the same masks,
-data-rank assignment, hardware, parallelism and precision. A custom loss
-can couple documents. Standalone SFT uses a global token mean, so changing
-the number of labels changes its scale.
+On CUDA, the native LoRA trainer preserves forward scores when other
+documents change length, order or microbatch placement. Keep the model,
+adapter weights, precision, hardware and parallelism fixed. The decoder and
+expert dispatch stay packed. Projections group adjacent rows by adapter.
 
-For a reproducible single-tenant run, supply an unsigned 64-bit
-`Microbatch(..., sr_seed=42)` and replay each microbatch with its original
-seed. By default each backward call draws a new seed from the checkpointed
-RNG. The seed only affects stochastic rounding in the LoRA expert backward
-pass. To compare different packings, use the same seed across all contributing
-microbatches and expert ranks. Independent tenants changing the pack boundaries
-can otherwise change the gradients.
-
-`Trainer.forward_backward` sorts within one call. Standalone SFT can also
-repack across input microbatches and keeps distinct seeds in separate packs.
-Philox draws depend on the logical layer and projection. Within a microbatch,
-activation draws use document-relative token position and route choice, so
-matching positions in different documents share draws. Each NVFP4 expert
-uses one rounded weight transpose per projection for the entire pack.
-
-Each MoE layer dispatches the pack once and can replay its CUDA graphs
-as the document mix changes. With EP, the expert owner reads routed rows
-from its peers and computes each document's LoRA weight gradients in a
-fixed order. This costs peer bandwidth and temporary storage. FSDP still
-shards the base weights. Loom keeps trainable LoRA parameters local to
-each replica or expert owner until the optimizer step, including for a
-single slot. This increases memory use for single-slot FSDP.
+Backward reduces gradients per adapter. Repacking can change the reduction
+order and stochastic rounding draws. For bitwise replay of single-tenant
+training, keep the microbatches and their order fixed and replay each with
+its original unsigned 64-bit seed, e.g. `Microbatch(..., sr_seed=42)`.
+Stochastic expert backward kernels draw from a temporary Philox stream
+per rank. Omitting the seed uses the checkpointed training stream.
+Standalone SFT keeps distinct explicit seeds in separate packs.
 
 GDN and KDA move context cuts to 64-token
 boundaries within each document and pass FP32 state in rank order. Sliding

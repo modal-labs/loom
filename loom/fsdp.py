@@ -33,17 +33,12 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     """Keep host tables and parameters managed by Loom's reducer outside FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
     # even if different adapters or individual experts were active on each rank.
-    # Keep the leaf identity stable while folding document gradients. FSDP
-    # would replace those leaves on gather and reduce at microbatch boundaries.
-    local_adapters = (
-        (getattr(model, "lora_adapters", ()) and next(model.parameters()).is_cuda)
-        or getattr(model, "num_adapters", 1) > 1
+    multi = (
+        getattr(model, "num_adapters", 1) > 1
         or getattr(model, "max_lora_rank", None) is not None
     )
     local = {
-        p
-        for p in model.parameters()
-        if p.ndim == 0 or (local_adapters and p.requires_grad)
+        p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
     # FSDP2 requires one original dtype per trainable reduction group. Keep
     # small FP32 decay and norm vectors replicated beside BF16 projections.

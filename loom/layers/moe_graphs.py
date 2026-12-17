@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
-from .adapter_routing import DocumentRoutes, ExpertBatch, use_expert_batch
+from .adapter_routing import ExpertBatch, use_expert_batch
 from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
 
@@ -52,6 +52,7 @@ class MoECapture:
         tokens: int,
         hidden: int,
         topk: int,
+        rank: int,
         recompute: bool,
     ) -> None:
         self.recompute = recompute
@@ -60,6 +61,35 @@ class MoECapture:
         self.max_tokens = torch.empty_like(self.live_tokens)
         self.dy = torch.empty(tokens, hidden, device=device, dtype=torch.bfloat16)
         self.topk = topk
+        if rank:
+            rows = tokens * topk
+            self.dlow = self.dy.new_empty(tokens, 2 * rank)
+            self.reduced = self.dlow.new_empty(rows, rank)
+            self.dresidual = self.dlow.new_empty(rows, hidden)
+
+    def defer_shared_gradients(
+        self, low: Tensor, reduced: Tensor, residual: Tensor
+    ) -> None:
+        # Record the copies at the two shared linear edges during capture.
+        # This works whether the peer kernel saves or recomputes W2.
+        def save_gate(grad: Tensor) -> None:
+            self.dlow[: grad.size(0)].copy_(grad)
+
+        def save_down(grad: Tensor) -> None:
+            self.reduced[: grad.size(0)].copy_(reduced)
+            self.dresidual[: grad.size(0)].copy_(grad)
+
+        low.register_hook(save_gate)
+        residual.register_hook(save_down)
+
+    def lora_gradients(self, x: Tensor, rank: int, maximum: int) -> tuple[Tensor, ...]:
+        # Padding the reduction dimension can change cuBLAS's split-K order.
+        n = x.size(0)
+        low = self.dlow[:n].view(n, 2, -1)[:, :, :rank]
+        gate, up = (low.reshape(n, -1).T @ x).float().chunk(2)
+        rows = maximum * self.topk
+        down = self.dresidual[:rows].T @ self.reduced[:rows]
+        return gate, up, down[:, :rank].float()
 
 
 class _Factors:
@@ -73,8 +103,12 @@ class _Factors:
         self,
         lora: tuple[Tensor, ...],
         variable: bool,
+        exact: bool,
+        gradients: tuple[Tensor, ...] | None = None,
     ) -> None:
         self.variable = variable
+        self.mixed = bool(lora) and lora[0].ndim == 3
+        self.deferred = bool(lora) and not self.mixed and not exact
         self.values = tuple(
             # A BF16 .to() must not alias shared staging on the backward tape.
             torch.empty_like(
@@ -83,6 +117,16 @@ class _Factors:
             if variable
             else p.detach()
             for p in lora
+        )
+        # Single-adapter outer reductions run at the original row count.
+        self.grads = (
+            gradients
+            if gradients is not None
+            else tuple(
+                torch.empty_like(p)
+                for p in self.values
+                if not self.deferred or p.ndim == 3
+            )
         )
 
     def stage(self, params: tuple[Tensor, ...]) -> None:
@@ -118,14 +162,15 @@ class _LayerBuffers:
         self.ds = torch.empty_like(self.scores)
         self.slots = self.ids.new_empty(n)
 
-    def forward(
-        self, plan: MoEPlan, n: int, routes: DocumentRoutes | None
-    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+    def forward(self, plan: MoEPlan, n: int) -> tuple[Tensor, tuple[Tensor, ...]]:
         x = self.x[:n].requires_grad_()
         scores = self.scores[:n].requires_grad_()
         w = self.weights.for_capture()
         factors = self.factors
-        documents = routes.factors if routes is not None else None
+        params = tuple(
+            p.detach().requires_grad_(not factors.deferred or p.ndim == 3)
+            for p in factors.values
+        )
         # Establish x's autograd edge before source LoRA forks to its own stream.
         y = run_moe(
             plan,
@@ -136,87 +181,22 @@ class _LayerBuffers:
             w.down,
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
-            lora=factors.values or None,
-            routes=routes,
-            adapter_slots=self.slots[:n] if routes is not None else None,
+            lora=params or None,
+            adapter_slots=self.slots[:n] if factors.mixed else None,
         )
-        inner = documents.edges if documents is not None else ()
+        inner = (p for p in params if p.requires_grad)
         return y, (x, scores, *inner, *w.parameters())
-
-
-@dataclass(slots=True)
-class _RouteBuffers:
-    """Only the routing inputs and adjoint scratch depend on document count.
-
-    Kernels consume the input tables during forward and retain the resulting
-    maps on their own backward tapes. All layers can reuse the staging space.
-    """
-
-    routes: DocumentRoutes
-    gradients: tuple[Tensor, ...]
-
-    @classmethod
-    def allocate(cls, routes: DocumentRoutes, limit: int) -> _RouteBuffers:
-        if routes.seed is not None:
-            routes = replace(
-                routes,
-                seed=torch.empty_like(routes.seed),
-                positions=routes.seed.new_empty(limit),
-            )
-        docs = routes.factors
-        grads = ()
-        if docs is not None:
-            # Grouped BF16 GEMMs return BF16. Only the shared down-B
-            # reduction produces FP32. Widen the rest once when copying
-            # out of replay storage for ordered document accumulation.
-            edges = tuple(
-                p.new_empty((), dtype=torch.float32 if i == 5 else torch.bfloat16)
-                .expand(p.shape)
-                .requires_grad_()
-                for i, p in enumerate(docs.edges)
-            )
-            grads = tuple(
-                torch.empty_like(p, memory_format=torch.contiguous_format)
-                for p in edges
-            )
-            docs = replace(docs, slots=torch.empty_like(docs.slots), edges=edges)
-        return cls(replace(routes, factors=docs), grads)
-
-    def view(self, n: int) -> DocumentRoutes:
-        positions = self.routes.positions
-        return (
-            self.routes
-            if positions is None
-            else replace(self.routes, positions=positions[:n])
-        )
-
-    def stage(self, routes: DocumentRoutes, n: int) -> None:
-        if self.routes.seed is not None:
-            assert routes.seed is not None
-            assert routes.positions is not None and self.routes.positions is not None
-            self.routes.seed.copy_(routes.seed)
-            _stage(self.routes.positions, routes.positions, n)
-        docs = self.routes.factors
-        if docs is not None:
-            assert routes.factors is not None
-            docs.slots.copy_(routes.factors.slots)
 
 
 @dataclass(slots=True)
 class _GraphPair:
     layer: _LayerBuffers
     capacity: int
-    buffers: _RouteBuffers | None
     forward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
     backward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
 
-    @property
-    def gradients(self) -> tuple[Tensor, ...]:
-        return self.buffers.gradients if self.buffers is not None else ()
-
     def run(
         self,
-        routes: DocumentRoutes | None,
         x: Tensor,
         ids: Tensor,
         scores: Tensor,
@@ -228,11 +208,8 @@ class _GraphPair:
         _stage(layer.x, x, n)
         _stage(layer.ids, ids, n)
         _stage(layer.scores, scores, n)
-        if self.buffers is not None:
-            assert routes is not None
-            self.buffers.stage(routes, n)
-            assert slots is not None
-            _stage(layer.slots, slots, n, routes.capacity - 1)
+        if slots is not None:
+            _stage(layer.slots, slots, n, params[0].size(0) - 1)
         factors.stage(params[: len(factors.values)])
         self.forward.replay()
 
@@ -242,8 +219,8 @@ class _ReplayCtx(
 ):
     graphs: _GraphPair
     tokens: int
+    maximum: int
     refresh: Callable[[], None] | None
-    routes: DocumentRoutes | None
 
 
 class _Replay(Function):
@@ -256,16 +233,16 @@ class _Replay(Function):
         ids: Tensor,
         scores: Tensor,
         slots: Tensor | None,
-        routes: DocumentRoutes | None,
+        maximum: int,
         *params: Tensor,
     ) -> Tensor:
         ctx.refresh = refresh
         ctx.graphs = graphs
         ctx.tokens = x.size(0)
-        ctx.routes = routes
+        ctx.maximum = maximum
         if graphs.layer.capture.recompute:
             ctx.save_for_backward(x, ids, scores, slots, *params)
-        graphs.run(routes, x, ids, scores, slots, *params)
+        graphs.run(x, ids, scores, slots, *params)
         y = graphs.layer.y[: ctx.tokens]
         if graphs.layer.capture.recompute:
             graphs.layer.capture.tape_owner = graphs.forward
@@ -283,15 +260,20 @@ class _Replay(Function):
             ctx.refresh()
         if saved is not None:
             if layer.capture.tape_owner is not graphs.forward:
-                graphs.run(ctx.routes, *saved)
+                graphs.run(*saved)
             layer.capture.tape_owner = None
         _stage(layer.capture.dy, dy, graphs.capacity)
         graphs.backward.replay()
         # A variable bank shares gradient scratch across layers. AccumulateGrad
         # may also adopt the first incoming gradient as persistent storage.
-        dw = (None,) * len(factors.values) + tuple(
-            g.to(dtype=torch.float32, copy=True) for g in graphs.gradients
-        )
+        if not factors.deferred:
+            dw = tuple(g.clone() for g in factors.grads)
+        else:
+            gate, up, down = layer.capture.lora_gradients(
+                layer.x[:n], factors.values[0].size(0), ctx.maximum
+            )
+            gb, ub, da = (g.clone() for g in factors.grads)
+            dw = gate, gb, up, ub, da, down
         dx, ds = layer.dx[:n], layer.ds[:n]
         if layer.capture.recompute:
             dx, ds = dx.clone(), ds.clone()
@@ -305,14 +287,13 @@ def _capture_bucket(
     n: int,
     pool: torch.cuda._POOL_HANDLE,
     stream: torch.cuda.Stream,
-    buffers: _RouteBuffers | None,
 ) -> list[_GraphPair]:
     """Capture in execution order, like make_graphed_callables.
 
     That helper retains independent outputs and gradients for every size.
     Copying into layer buffers here lets the pool recycle those allocations.
     """
-    graphs = [_GraphPair(layer, n, buffers) for layer in layers]
+    graphs = [_GraphPair(layer, n) for layer in layers]
     if layers[0].capture.recompute:
         # Checkpointed layers share one tape, so capture each backward
         # immediately after its forward.
@@ -333,8 +314,7 @@ def _capture_group(
     tape = []
     for pair in graphs:
         with torch.cuda.graph(pair.forward, pool=pool, stream=stream):
-            routes = pair.buffers.view(n) if pair.buffers is not None else None
-            y, inputs = pair.layer.forward(plan, n, routes)
+            y, inputs = pair.layer.forward(plan, n)
             pair.layer.y[:n].copy_(y.detach())
         tape.append((y, inputs))
 
@@ -344,7 +324,7 @@ def _capture_group(
         with torch.cuda.graph(pair.backward, pool=pool, stream=stream):
             grads = torch.autograd.grad(y, inputs, layer.capture.dy[:n])
             for dst, src in zip(
-                (layer.dx[:n], layer.ds[:n], *pair.gradients, *layer.base_grads),
+                (layer.dx[:n], layer.ds[:n], *layer.factors.grads, *layer.base_grads),
                 grads,
                 strict=True,
             ):
@@ -357,7 +337,6 @@ def _capture_group(
 class _Bucket:
     tokens: int
     source_lengths: tuple[int, ...]
-    documents: int
 
 
 class MoEGraphs:
@@ -390,7 +369,6 @@ class MoEGraphs:
         self.capture: MoECapture | None = None
         self.pool: torch.cuda._POOL_HANDLE
         self.pending: list[tuple[ExpertWeights, _Factors]] = []
-        self.route_buffers: dict[int, _RouteBuffers] = {}
 
     def bind(self, batch: ExpertBatch) -> ExpertBatch:
         # Only the first training forward can own this microbatch's tape.
@@ -427,7 +405,8 @@ class MoEGraphs:
             return self.pending[0][1]
         if self.layers:
             return self.layers[len(self.pending)].factors
-        return _Factors(lora, self.variable)
+        grads = self.pending[0][1].grads if self.pending else None
+        return _Factors(lora, self.variable, self.exact, grads)
 
     def run(
         self,
@@ -442,7 +421,6 @@ class MoEGraphs:
         gate_up_bias: Tensor | None,
         down_bias: Tensor | None,
         lora: tuple[Tensor, ...] | None,
-        routes: DocumentRoutes | None,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
         weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias)
@@ -465,12 +443,7 @@ class MoEGraphs:
             self.key = _Bucket(
                 tokens if self.exact else graph_capacity(maximum, self.limit),
                 batch.source_lengths,
-                routes.capacity if routes is not None else -1,
             )
-            if routes is not None and routes.capacity not in self.route_buffers:
-                self.route_buffers[routes.capacity] = _RouteBuffers.allocate(
-                    routes, self.limit
-                )
             if self.key in self.buckets:
                 self.buckets.move_to_end(self.key)
                 assert self.capture is not None
@@ -504,13 +477,8 @@ class MoEGraphs:
             ids,
             scores,
             slots,
-            routes,
+            maximum,
             *(lora or ()),
-            *(
-                routes.factors.edges
-                if routes is not None and routes.factors is not None
-                else ()
-            ),
             *weights.parameters(),
         )
 
@@ -519,18 +487,13 @@ class MoEGraphs:
         plan = self.plan
         assert plan is not None
         staging = self.staging
-        # Eager discovery can grow the replica pool in backward. Retire
-        # graphs tied to the old pool, keeping this discovery's inputs.
-        documents = self.key.documents
-        routes = self.route_buffers[documents] if documents >= 0 else None
         self._check_storage(plan)
         self.staging = staging
-        if routes is not None:
-            self.route_buffers[documents] = routes
         peer = plan._peer
         if self.capture is None:
+            rank = peer.rank if peer is not None and self.pending[0][1].deferred else 0
             self.capture = MoECapture(
-                self.device, self.limit, self.hidden, self.topk, self.recompute
+                self.device, self.limit, self.hidden, self.topk, rank, self.recompute
             )
             self.pool = torch.cuda.graph_pool_handle()
             # The caching allocator reuses graph storage on the same stream.
@@ -576,12 +539,7 @@ class MoEGraphs:
                     )
                 ):
                     self.buckets[replace(self.key, tokens=n)] = _capture_bucket(
-                        borrowed,
-                        self.layers,
-                        n,
-                        self.pool,
-                        stream,
-                        routes,
+                        borrowed, self.layers, n, self.pool, stream
                     )
         stream.synchronize()
         if plan._replicas is not None:
@@ -617,7 +575,6 @@ class MoEGraphs:
         if self.buckets:
             self.done.synchronize()
         self.buckets.clear()
-        self.route_buffers.clear()
         self.replica_buffers = ()
         self.layers.clear()
         self.capture = None

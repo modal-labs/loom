@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -227,13 +227,9 @@ class _LinearFactors(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def active_weights(
-        self, overrides: Mapping[Tensor, Tensor] | None = None
-    ) -> tuple[Tensor, Tensor]:
+    def active_weights(self) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
         a, b = self.lora_A.weight, self.lora_B.weight
-        if overrides:
-            a, b = overrides.get(a, a), overrides.get(b, b)
         if self.rank == self.lora_A.out_features:
             return a, b
         if not self.rank:
@@ -315,9 +311,9 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     def packed_weights(self, routing: AdapterRouting) -> tuple[Tensor, Tensor]:
         """One grouped projection bank with a fixed K across changes to the pack."""
         a, b = [], []
-        for i, (slot, _, _) in enumerate(routing.spans):
+        for slot, _, _ in routing.spans:
             factors = self.adapter_for_slot(slot)
-            left, right = factors.active_weights(routing.weights(i))
+            left, right = factors.active_weights()
             pad = self.padded_rank - factors.rank
             a.append(F.pad(left, (0, 0, 0, pad)) if pad else left)
             b.append(F.pad(right, (0, pad)) if pad else right)

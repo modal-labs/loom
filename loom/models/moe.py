@@ -11,9 +11,6 @@ from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule
 from loom.kernels.moe.router import gather_scores, sigmoid_topk
-from loom.layers.adapter_routing import (
-    current_adapter_routing,
-)
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.gated_mlp import gated_mlp
 from loom.layers.linear import Linear, LoRALinear
@@ -24,8 +21,6 @@ from loom.numerics import DType
 from .base import Model
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from loom.kernels.attention.kda import KDAState
     from loom.kernels.moe.cute_mlp import ExpertBank as Operand
     from loom.kernels.rounding_rng import SeedGenerator
@@ -91,11 +86,7 @@ class SigmoidRouter(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         cached = routes.experts if routes is not None else None
         chosen, ids = sigmoid_topk(
-            rows,
-            self.weight,
-            self.e_score_correction_bias,
-            self.top_k,
-            cached,
+            rows, self.weight, self.e_score_correction_bias, self.top_k, cached
         )
         if routes is not None and cached is None:
             # Cache only the top-k probabilities and IDs, never full scores.
@@ -121,7 +112,6 @@ class ExpertBank(BlockScaledModule):
     """Local gate/up and down parameters with an optional expert adapter."""
 
     activation = MoEActivation.SWIGLU
-    layer_index: int = 0
     training_grad_rng: SeedGenerator | None = None
     gate_up_proj: nn.Parameter
     down_proj: nn.Parameter
@@ -188,63 +178,24 @@ class ExpertBank(BlockScaledModule):
                 and x.dtype == torch.bfloat16,
                 save_preactivation=None,
             )
+        factors, slots = (
+            self.expert_lora.routed_factors(indices, plan.group)
+            if self.expert_lora is not None
+            else (None, None)
+        )
         if plan.ordered_bf16_sum:
             # HF accumulates contributions in ascending expert order.
             indices, order = indices.sort(dim=1)
             scores = gather_scores(scores, order)
-        return run_experts(
+        return run_moe(
             plan,
             x,
             indices,
             scores,
             *self.operands(),
-            layer_index=self.layer_index,
-            adapter=self.expert_lora,
+            lora=factors,
+            adapter_slots=slots,
         )
-
-
-def run_experts(
-    plan: MoEPlan,
-    x: Tensor,
-    indices: Tensor,
-    scores: Tensor,
-    gate_up: Operand,
-    down: Operand,
-    *,
-    adapter: ExpertLoRA | None,
-    layer_index: int,
-    gate_up_bias: Tensor | None = None,
-    down_bias: Tensor | None = None,
-) -> Tensor:
-    """Dispatch the entire pack, with document boundaries for dW and SR."""
-    routing = current_adapter_routing()
-    schedule = routing.experts if routing is not None else None
-    factors = documents = slots = None
-    if adapter is not None:
-        if schedule is None:
-            factors, slots = adapter.routed_factors(indices, plan.group)
-        else:
-            # Forward and dX share the projection banks. Document edges carry dW.
-            with torch.no_grad():
-                factors, _ = adapter.routed_factors(indices, plan.group)
-            if factors is not None:
-                assert routing is not None
-                documents = adapter.document_factors(routing, factors)
-    return run_moe(
-        plan,
-        x,
-        indices,
-        scores,
-        gate_up,
-        down,
-        gate_up_bias=gate_up_bias,
-        down_bias=down_bias,
-        lora=factors,
-        adapter_slots=schedule.token_documents if schedule is not None else slots,
-        routes=schedule.routes(documents, layer_index)
-        if schedule is not None
-        else None,
-    )
 
 
 class RoutedModel(Model):
@@ -258,10 +209,6 @@ class RoutedModel(Model):
     _save_preactivation: DType | None = None
     _ordered_sum = False
     _top_k: int
-
-    if TYPE_CHECKING:
-
-        def decoder_layers(self) -> Sequence[nn.Module]: ...
 
     def expert_banks(self) -> tuple[ExpertBank, ...]:
         return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
@@ -292,11 +239,6 @@ class RoutedModel(Model):
         )
 
     def attach_expert_lora(self, configs: tuple[LoRAConfig, ...]) -> None:
-        # Frozen experts also round input gradients for attention-only adapters.
-        for i, layer in enumerate(self.decoder_layers()):
-            for module in layer.modules():
-                if isinstance(module, ExpertBank):
-                    module.layer_index = i
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
         if not any(ranks):
             return

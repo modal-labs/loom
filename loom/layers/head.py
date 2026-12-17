@@ -61,10 +61,8 @@ def _supports_projection(
         return False
     if isinstance(head, LoRALinear):
         return (
-            (
-                states.dtype == torch.bfloat16
-                or (not states.is_cuda and states.dtype == torch.float32)
-            )
+            states.is_cuda
+            and states.dtype == torch.bfloat16
             and head.bias is None
             and not head.weight.requires_grad
             and all(
@@ -116,7 +114,7 @@ class _ChunkedSFTLoss(torch.autograd.Function):
         ctx: Any,
         states: Tensor,
         targets: Tensor,
-        chunk_size: int | tuple[int, ...],
+        chunk_size: int,
         project: Callable,
         routes: Iterator,
         scale: float,
@@ -203,15 +201,13 @@ def chunked_target_logprobs(
         if loss_scale is None:
             raise ValueError("target_mask requires an SFT loss scale")
         targets = targets.masked_fill(~target_mask, -100)
+    states = (hidden[:, :-1] if target_ids is None else hidden).reshape(
+        -1, hidden.size(-1)
+    )
+
     routing = current_adapter_routing() if isinstance(lm_head, LoRALinear) else None
-    pad_last = target_ids is None and routing is not None
-    if pad_last:
-        # Every internal document ends in a masked prediction. Keep the same
-        # projection shape when that document is last or scored on its own.
-        targets = F.pad(targets, (0, 1), value=-100)
-    elif target_ids is None:
-        hidden = hidden[:, :-1]
-    states = hidden.reshape(-1, hidden.size(-1))
+    if routing is not None and target_ids is None:
+        routing = routing.without_last_column(input_ids.size(1))
 
     fast = _supports_projection(lm_head, states)
 
@@ -220,18 +216,7 @@ def chunked_target_logprobs(
     ) -> Tensor:
         # Autograd replays this function after the model forward's context has exited.
         with use_adapter_routing(route):
-            if fast and route is not None and isinstance(lm_head, LoRALinear):
-                # CPU BLAS otherwise changes its base reduction for one-row tails.
-                from ..kernels.moe.grouped_linear import packed_linear
-
-                a, b = lm_head.packed_weights(route)
-                weight = lm_head.weight.expand(len(route.spans), -1, -1)
-                low = packed_linear(rows, a, route.ends)
-                raw = packed_linear(rows, weight, route.ends) + packed_linear(
-                    low, b, route.ends
-                )
-            else:
-                raw = lm_head(rows)
+            raw = lm_head(rows)
             logits = finalize_logits(raw, vocab_size, softcap)
             if logits.is_cuda:
                 from ..kernels.logprobs import logprobs_extract
@@ -261,7 +246,7 @@ def chunked_target_logprobs(
             "invalid target for the LM head",
         )
         project = partial(_project_head, lm_head, vocab_size, softcap)
-    output = _project_chunks(
+    return _project_chunks(
         states,
         targets,
         head_chunk_size,
@@ -270,7 +255,6 @@ def chunked_target_logprobs(
         lm_head,
         loss_scale,
     )
-    return output[:, :-1] if pad_last and loss_scale is None else output
 
 
 def _project_chunks(
@@ -282,27 +266,13 @@ def _project_chunks(
     lm_head: nn.Module,
     loss_scale: float | None,
 ) -> Tensor:
-    widths: int | tuple[int, ...] = chunk_size
-    routes: Iterator[AdapterRouting | None] = repeat(None)
-    if routing is not None:
-        chunks = tuple(routing.chunks(chunk_size))
-        widths = tuple(chunk.slots.numel() for chunk in chunks)
-        routes = iter(chunks)
-
+    routes: Iterator[AdapterRouting | None] = (
+        routing.chunks(chunk_size) if routing is not None else repeat(None)
+    )
     if loss_scale is not None:
         params = tuple(p for p in lm_head.parameters() if p.requires_grad)
-        if routing is not None and routing.document_weights:
-            # A repeated adapter has one gradient edge per document. Request
-            # those edges instead of also traversing their shared parent.
-            params = tuple(
-                leaf
-                for p in params
-                for leaf in (
-                    tuple(w[p] for w in routing.document_weights if p in w) or (p,)
-                )
-            )
         return _ChunkedSFTLoss.apply(
-            states, targets, widths, project, routes, loss_scale, *params
+            states, targets, chunk_size, project, routes, loss_scale, *params
         )
 
     labels_by_row = targets.reshape(states.size(0), *targets.shape[2:])
@@ -310,8 +280,8 @@ def _project_chunks(
     # A single SplitBackward joins chunk gradients. Independent slices would
     # each zero and accumulate a full hidden-state gradient in backward.
     for rows, labels in zip(
-        states.split(widths),
-        labels_by_row.split(widths),
+        states.split(chunk_size),
+        labels_by_row.split(chunk_size),
         strict=True,
     ):
         route = next(routes)

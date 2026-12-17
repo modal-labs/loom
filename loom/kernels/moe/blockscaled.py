@@ -8,7 +8,7 @@ each backward. NVFP4 banks also support caching the transpose at preparation.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import prod
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
@@ -17,7 +17,7 @@ from torch import Tensor
 
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..rounding_rng import RoutedRounding, SeedGenerator
+from ..rounding_rng import SeedGenerator
 from .inkling_quant import InklingPackedWeight
 
 if TYPE_CHECKING:
@@ -147,21 +147,13 @@ class _NativeWeight:
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
     expert_scales: torch.Tensor | None = None
-    grad_rng: SeedGenerator | RoutedRounding | None = field(
-        default=None, kw_only=True, repr=False
-    )
+    grad_rng: SeedGenerator | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
 
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
         return self.reload or (lambda: self)
-
-    def with_rounding_rng(self, rng: RoutedRounding) -> Self:
-        """Preserve the owner's streams when FSDP reloads a bank for backward."""
-        load = self.reload
-        reload = (lambda: load().with_rounding_rng(rng)) if load else None
-        return replace(self, grad_rng=rng, reload=reload)
 
     def __post_init__(self) -> None:
         if self.grad_rng is not None and self.grad_rng.device != self.device:
@@ -375,8 +367,6 @@ class NativeNVFP4Weight(_NativeWeight):
         self, rounding_rng: SeedGenerator | None
     ) -> RoundingReservation:
         """Reserve only the home weights, once per backward projection."""
-        if isinstance(self.grad_rng, RoutedRounding):
-            return self.grad_rng.reserve_weights(prod(self.shape))
         rng = self.rounding_rng or rounding_rng or self._standalone_rng
         assert rng is not None
         if rng.device != self.device:

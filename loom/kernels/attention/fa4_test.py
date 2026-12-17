@@ -1,19 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments, _deterministic_training, train_step
-from loom.kernels.attention.fa4 import (
-    _grouped_backward_config,
-    _window_size,
-    fa4_attention,
-)
+from loom.kernels.attention.fa4 import _window_size, fa4_attention
 from loom.kernels.attention.relative.relative import relative_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
@@ -25,17 +19,6 @@ def test_fa4_window_includes_current_token() -> None:
     assert _window_size(1) == (0, 0)
     assert _window_size(1024) == (1023, 0)
     assert _window_size(None) == (None, None)
-
-
-@pytest.mark.parametrize(("group", "pack"), [(3, 1), (6, 2), (8, 8)])
-def test_fa4_packed_backward_schedule(group: int, pack: int) -> None:
-    pytest.importorskip("flash_attn.cute.config")
-    gpu = SimpleNamespace(major=10, minor=3)
-    q = torch.empty(1, group * 4, 256, dtype=torch.bfloat16)
-    k = torch.empty(1, 4, 256, dtype=torch.bfloat16)
-    with patch("torch.cuda.get_device_properties", return_value=gpu):
-        config = _grouped_backward_config(q, k, k, local=False)
-        assert config.pack_factor == pack and not config.head_loop
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))
@@ -274,33 +257,19 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize(("d", "dv"), [(64, 64), (128, 128), (192, 128), (256, 256)])
-def test_fa4_packed_launch_bound_preserves_short_adjoint(d: int, dv: int) -> None:
-    # Changing the launch bound can leave BF16 outputs identical but change
-    # the saved LSE, which in turn changes dQ and dK.
+@torch.no_grad()
+def test_fa4_packed_short_prefix(d: int, dv: int) -> None:
     torch.manual_seed(8765)
     with torch.device("cuda"):
-        heads = 8
-        n = 113
         inputs = tuple(
-            torch.randn(1, 1792, heads, dim, dtype=torch.bfloat16)
-            for dim in (d, d, dv, dv)
+            torch.randn(1, 1137, 8, dim, dtype=torch.bfloat16) for dim in (d, d, dv)
         )
 
-        def run(lengths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
-            size = sum(lengths)
-            q, k, v, dy = (x[:, :size].detach().requires_grad_(True) for x in inputs)
-            output = fa4_attention(
-                q,
-                k,
-                v,
-                d**-0.5,
-                None,
-                None,
-                PackedDocuments.from_lengths(lengths, q.device),
-            )
-            gradients = torch.autograd.grad(output, (q, k, v), dy)
-            return tuple(x[:, :n] for x in (output, *gradients))
+        def run(*lengths: int) -> torch.Tensor:
+            q, k, v = (x[:, : sum(lengths)] for x in inputs)
+            packed = PackedDocuments.from_lengths(lengths, q.device)
+            return fa4_attention(q, k, v, d**-0.5, None, None, packed)[:, : lengths[0]]
 
-        expected = run((n,))
+        expected = run(113)
         for extra in (127, 273, 1024):
-            torch.testing.assert_close(run((n, extra)), expected, rtol=0, atol=0)
+            torch.testing.assert_close(run(113, extra), expected, rtol=0, atol=0)

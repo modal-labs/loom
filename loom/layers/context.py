@@ -147,7 +147,5 @@ def contiguous_context(cp: ContextShard | None) -> Generator[DecoderContext]:
         local = ContiguousShard(
             cp.group, positions, cp.packed, start, cp.global_length, cp.widths
         )
-    # Each local document keeps its adapter spans. Only the positions used
-    # for stochastic rounding change when its rows move between peers.
-    with use_adapter_routing(routing.contiguous() if routing is not None else None):
-        yield DecoderContext(local, cp, plan, routing)
+    # Both layouts keep each adapter’s rows together on every rank.
+    yield DecoderContext(local, cp, plan, routing)

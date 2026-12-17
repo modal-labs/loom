@@ -12,10 +12,10 @@ from torch import Tensor, nn
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.router import gather_scores
 from loom.layers.expert_lora import ExpertLoRA
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
-from ..moe import expert_operands, run_experts
+from ..moe import expert_operands
 from .packed import PackedExperts, packed_expert_formats
 
 if TYPE_CHECKING:
@@ -30,7 +30,6 @@ class DenseExperts(nn.Module):
     """Checkpoint tensors use [expert, input, output] with interleaved gate and up."""
 
     expert_lora: ExpertLoRA
-    layer_index: int = 0
     moe_plan: MoEPlan | None = None
     expert_group: dist.ProcessGroup | None = None
     grad_rng: SeedGenerator | None = None
@@ -217,6 +216,11 @@ def routed_forward(
             )
         plan = _expert_plan(self)
     adapter = getattr(self, "expert_lora", None)
+    factors, slots = (
+        adapter.routed_factors(router_indices, plan.group)
+        if adapter is not None
+        else (None, None)
+    )
     # HF returns the scores in top-k order. Keep each score paired with
     # its expert when sorting assignments for ordered BF16 accumulation.
     router_indices, choices = router_indices.sort(dim=1)
@@ -230,19 +234,18 @@ def routed_forward(
             getattr(self, "training_grad_rng", None),
         )
     )
-    rows = hidden_states.reshape(-1, self.hidden_size)
     with torch.autocast(hidden_states.device.type, enabled=False):
-        out = run_experts(
+        out = run_moe(
             plan,
-            rows,
+            hidden_states.reshape(-1, self.hidden_size),
             router_indices,
             active_scores,
             gate_up,
             down,
-            layer_index=getattr(self, "layer_index", 0),
-            adapter=adapter,
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
+            lora=factors,
+            adapter_slots=slots,
         )
     # Keep the FSDP bank output a non-view for its pre-backward hook.
     return out if hidden_states.ndim == 2 else out.reshape_as(hidden_states)

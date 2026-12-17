@@ -6,7 +6,8 @@ high 24 bits of one word. A packed FP8 conversion rounds four values per word.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import prod
 from operator import index
@@ -116,11 +117,11 @@ class RoundingReservation:
 
     @property
     def seed(self) -> Tensor:
-        return self._state[..., 0]
+        return self._state[0]
 
     @property
     def block_offset(self) -> Tensor:
-        return self._state[..., 1]
+        return self._state[1]
 
     def device_state(self, num_values: int, device: torch.device) -> Tensor:
         """Return the key/counter pair for a CUDA kernel consuming this reservation."""
@@ -140,7 +141,7 @@ class RoundingReservation:
 
     def uniform(self, shape: Iterable[SupportsIndex] | None = None) -> Tensor:
         """Recreate these FP32 random samples without advancing the generator."""
-        if self._state.ndim != 1 or self.num_values > 4 * self.num_blocks:
+        if self.num_values > 4 * self.num_blocks:
             raise ValueError("FP32 uniform samples require one reserved word per value")
         shape = (self.num_values,) if shape is None else tuple(map(index, shape))
         if any(d < 0 for d in shape) or prod(shape) != self.num_values:
@@ -270,6 +271,25 @@ class SeedGenerator:
                 self._state.record_stream(torch.cuda.current_stream(self.device))
         return RoundingReservation(token, num_values, blocks)
 
+    @contextmanager
+    def fork(self, seed: int) -> Generator[None]:
+        """Replay ordered draws without advancing the training cursor.
+
+        Update the existing allocation so CUDA graphs see the temporary state.
+        The caller owns the generator for the duration of this microbatch.
+        """
+        saved = self._state.clone()
+        try:
+            self._state.copy_(
+                torch.tensor(
+                    [_unsigned64(seed, "seed"), 0], dtype=torch.uint64, device="cpu"
+                ),
+                non_blocking=True,
+            )
+            yield
+        finally:
+            self._state.copy_(saved)
+
     def state_dict(self) -> dict[str, int]:
         with self._lock:
             if self._state.is_cuda:
@@ -283,54 +303,3 @@ class SeedGenerator:
             if self._state.is_cuda:
                 torch.cuda.synchronize(self.device)
             self._state.copy_(torch.tensor(values, dtype=torch.uint64, device="cpu"))
-
-
-def layer_seed(sr_seed: Tensor, layer_index: int) -> Tensor:
-    """Use a different Philox key per layer without touching the RNG cursor."""
-    if (
-        sr_seed.dtype != torch.int64
-        or sr_seed.shape != (1,)
-        or not 0 <= layer_index <= _MASK32
-    ):
-        raise ValueError("expected one int64 microbatch seed and a uint32 layer")
-    # Mix the layer with a Weyl increment. Preserve all 64 supplied seed bits.
-    return sr_seed ^ ((layer_index * 0x9E3779B97F4A7C15) & ((1 << 63) - 1))
-
-
-@dataclass(frozen=True, slots=True)
-class RoutedRounding:
-    """Immutable counters for a native MoE projection.
-
-    Logical route addresses travel with the rows. Weight addresses belong to
-    the home expert. The top two bits select down/gate and activation/weight.
-    """
-
-    route_keys: Tensor
-    weight_seed: Tensor
-    rank: int
-    gate: bool = False
-
-    @property
-    def device(self) -> torch.device:
-        return self.route_keys.device
-
-    def reserve_weights(self, num_values: int) -> RoundingReservation:
-        # The converter adds the home expert's offset within the owner's bank.
-        blocks = num_values // 16
-        if num_values % 16 or (self.rank + 1) * blocks > 1 << 62:
-            raise ValueError("weight draws must fit in 62 bits of complete FP8 blocks")
-        offset = ((int(self.gate) - 2) << 62) + self.rank * blocks
-        seed = self.weight_seed
-        state = torch.cat((seed, seed.new_full((1,), offset))).view(torch.uint64)
-        return RoundingReservation(state, num_values, blocks)
-
-    def reserve_rounding(self, num_values: int) -> RoundingReservation:
-        state = self.route_keys
-        rows = state.size(0)
-        if num_values % (16 * max(1, rows)) or num_values > rows * (16 << 20):
-            raise ValueError("expected complete FP8 blocks for each routed row")
-        if self.gate:
-            state = torch.stack((state[:, 0], state[:, 1] | (1 << 62)), dim=1)
-        return RoundingReservation(
-            state.view(torch.uint64), num_values, num_values // 16
-        )

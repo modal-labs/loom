@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from math import sqrt
 from typing import cast
 
@@ -11,54 +10,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..kernels.autograd import Function, FunctionCtx
-from ..kernels.moe.grouped_linear import DocumentFactors
-from .adapter_routing import (
-    AdapterRouting,
-    ExpertBatch,
-    current_adapter_routing,
-    expert_batch,
-)
-
-_FACTORS = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
-
-
-class _EdgeCtx(FunctionCtx):
-    indices: tuple[int, ...]
-    shapes: tuple[torch.Size, ...]
-    leaves: tuple[bool, ...]
-
-
-class _DocumentEdge(Function):
-    """Route the packed weight adjoint to the original per-document leaves.
-
-    The projection reads the ordinary adapter bank. Only backward needs a
-    document dimension, so the edge itself uses a single scalar of storage.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: _EdgeCtx, shape: torch.Size, indices: tuple[int, ...], *leaves: Tensor
-    ) -> Tensor:
-        ctx.indices = indices
-        ctx.shapes = tuple(p.shape for p in leaves)
-        ctx.leaves = tuple(p.is_leaf for p in leaves)
-        return leaves[0].new_empty(()).expand(shape)
-
-    @staticmethod
-    def backward(ctx: _EdgeCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        values = []
-        for i, shape, leaf in zip(ctx.indices, ctx.shapes, ctx.leaves, strict=True):
-            value = grad[i]
-            if value.shape != shape:
-                value = value[tuple(slice(n) for n in shape)]
-            # AccumulateGrad can adopt a contiguous slice as p.grad, keeping
-            # the entire document bucket alive for every layer. Repeated
-            # slots and narrow views already reduce into separate storage.
-            values.append(
-                value.clone(memory_format=torch.contiguous_format) if leaf else value
-            )
-        return None, None, *values
+from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
 
 
 class ExpertLoRA(nn.Module):
@@ -82,7 +34,6 @@ class ExpertLoRA(nn.Module):
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
-        self._rank_capacity = max(ranks)
         rank = ranks[0]
         self.rank = rank
 
@@ -110,13 +61,9 @@ class ExpertLoRA(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def _factor(
-        self, name: str, weights: Mapping[Tensor, Tensor] | None = None
-    ) -> Tensor:
+    def _factor(self, name: str) -> Tensor:
         """Narrow the rank axis while leaving the registered parameter at capacity."""
         weight: Tensor = getattr(self, name)
-        if weights is not None:
-            weight = weights.get(weight, weight)
         axis = -2 if name.endswith("_A") else -1
         if self.rank == weight.size(axis):
             return weight
@@ -129,43 +76,6 @@ class ExpertLoRA(nn.Module):
         if not 0 <= slot < self.num_adapters:
             raise ValueError("expert LoRA slot out of range")
         return self if slot == 0 else cast(ExpertLoRA, self.extra_adapters[slot - 1])
-
-    def document_factors(
-        self, routing: AdapterRouting, factors: tuple[Tensor, ...]
-    ) -> DocumentFactors:
-        """Read each active bank once and give every document its own gradient."""
-        schedule = routing.experts
-        assert schedule is not None
-        slots = tuple(s for source in schedule.sources for s, _ in source)
-        indices = []
-        leaves = []
-        if torch.is_grad_enabled():
-            for doc, i in enumerate(schedule.order):
-                bank = self.adapter_for_slot(slots[i])
-                if not bank.rank:
-                    continue
-                weights = (
-                    schedule.weights[i] if schedule.weights else routing.weights(i)
-                )
-                indices.append(doc)
-                leaves.append(tuple(bank._factor(name, weights) for name in _FACTORS))
-
-        def edge(j: int, factor: Tensor) -> Tensor:
-            shape = torch.Size((schedule.slots.numel(), *factor.shape[1:]))
-            if not leaves:
-                # A frozen slot on one source must still enter peer adjoints.
-                return (
-                    factor.new_empty(())
-                    .expand(shape)
-                    .requires_grad_(torch.is_grad_enabled())
-                )
-            return _DocumentEdge.apply(
-                shape, tuple(indices), *(parts[j] for parts in leaves)
-            )
-
-        return DocumentFactors(
-            schedule.slots, tuple(edge(i, w) for i, w in enumerate(factors))
-        )
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
@@ -186,12 +96,9 @@ class ExpertLoRA(nn.Module):
         rank = reserved or max((bank.rank for bank in banks), default=0)
         if not rank:
             return None, None
-        if not reserved and group is None and self.num_adapters > 1:
-            # Keep the gate/up split and the per-expert down-B reduction
-            # unchanged even when only one local slot has tokens.
-            rank = self._rank_capacity
-        elif not reserved and len(banks) == 1:
-            return tuple(banks[0]._factor(name) for name in _FACTORS), None
+        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+        if not reserved and len(banks) == 1:
+            return tuple(banks[0]._factor(name) for name in names), None
 
         def stacked(name: str) -> Tensor:
             # Omit inactive leaves entirely so Adam receives None, not a zero
@@ -225,4 +132,4 @@ class ExpertLoRA(nn.Module):
         )
         if not reserved:
             slots = torch.searchsorted(slots.new_tensor(active), slots)
-        return tuple(stacked(name) for name in _FACTORS), slots
+        return tuple(stacked(name) for name in names), slots

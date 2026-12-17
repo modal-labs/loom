@@ -181,7 +181,6 @@ class _Layer(nn.Module):
         mlp_query: Tensor,
         previous: tuple[Tensor, ...],
         message_queries: Tensor | None,
-        layer_index: int,
     ) -> tuple[Tensor, ...]:
         positions, context_parallel = sequence.positions, sequence.context_parallel
         inputs = (
@@ -224,9 +223,7 @@ class _Layer(nn.Module):
             x = self.controllers["mlp"](x, mlp_message, self.mlp_norm)
         else:
             x = self.mlp_norm(x)
-        mlp = self.mlp_sconv(
-            self.mlp(x, layer_index=layer_index), positions, context_parallel
-        )
+        mlp = self.mlp_sconv(self.mlp(x), positions, context_parallel)
         return (*completed, (updated + mlp).to(partial.dtype))
 
 
@@ -267,7 +264,6 @@ class Decoder(nn.Module):
         blocks: tuple[Tensor, ...],
         sequence: _Sequence,
         previous: tuple[Tensor, ...] = (),
-        pass_index: int = 0,
     ) -> tuple[Tensor, ...]:
         for offset, i in enumerate(indices):
             layer = cast(_Layer, self.layers[i])
@@ -288,8 +284,6 @@ class Decoder(nn.Module):
                 self.attn_res.mlp_queries[i],
                 previous,
                 messages,
-                # Separate SR streams across passes and preserve them on replay.
-                i + pass_index * len(self.layers),
                 keep_input=layer.starts_block,
             )
         return blocks
@@ -318,10 +312,10 @@ class Decoder(nn.Module):
             prefix = self._layers(range(loop.core_start), blocks, sequence)
             core = range(loop.core_start, loop.core_end)
             previous = ()
-            for pass_index in range(loop.num_passes):
+            for _ in range(loop.num_passes):
                 # Restart from the same prefix. Only sums written by the last
                 # pass, including its final partial block, supply messages.
-                blocks = self._layers(core, prefix, sequence, previous, pass_index)
+                blocks = self._layers(core, prefix, sequence, previous)
                 previous = blocks[len(prefix) :]
             start = loop.core_end
         blocks = self._layers(range(start, len(self.layers)), blocks, sequence)

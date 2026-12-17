@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
 
     from .cute_mlp import ExpertBank
-    from .grouped_linear import DocumentFactors
     from .placement import Placement
 
 
@@ -406,12 +405,7 @@ class _Combine(Function):
 
 
 def peer_routes(
-    placement: Placement,
-    plan: PeerPlan,
-    ids: Tensor,
-    *,
-    route_keys: Tensor | None = None,
-    routed_keys: Tensor | None = None,
+    placement: Placement, plan: PeerPlan, ids: Tensor
 ) -> tuple[Tensor, Tensor]:
     """Exchange only route indices. Activations still travel directly over NVLink."""
     from .placement import peer_sources
@@ -419,9 +413,7 @@ def peer_routes(
     if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
         raise ValueError("input exceeds the prepared EP microbatch size")
     dest = placement.published if placement.published is not None else placement.dest
-    source = peer_sources(
-        dest, placement.rows, plan.group, route_keys=route_keys, routed_keys=routed_keys
-    )
+    source = peer_sources(dest, placement.rows, plan.group)
     return source, placement.dest.view_as(ids)
 
 
@@ -434,9 +426,6 @@ def peer_moe(
     *,
     plan: PeerPlan,
     placement: Placement,
-    documents: DocumentFactors | None = None,
-    route_keys: Tensor | None = None,
-    routed_keys: Tensor | None = None,
     lora: tuple[Tensor, ...] | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, object],
@@ -450,18 +439,14 @@ def peer_moe(
     width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
     if max(placement.rows, x.size(0)) > plan.max_rows or width > plan.max_width:
         raise ValueError("invalid local geometry for peer routing")
-    source, dest = peer_routes(
-        placement, plan, ids, route_keys=route_keys, routed_keys=routed_keys
-    )
+    source, dest = peer_routes(placement, plan, ids)
     ends = placement.ends
     if adapter_slots is not None:
         assert lora is not None
-        slots = documents.slots.numel() if documents is not None else lora[0].size(0)
+        slots = lora[0].size(0)
         options["adapter_ends"] = ends
         ends = ends[slots - 1 :: slots].contiguous()
-    projected = (
-        _project_source(x, lora, adapter_slots, documents) if lora is not None else None
-    )
+    projected = _project_source(x, lora, adapter_slots) if lora is not None else None
     from ...layers.mixed_lora import mixed_mlp
     from .blockscaled import NativeFP4Weight
     from .cute_mlp import routed_mlp

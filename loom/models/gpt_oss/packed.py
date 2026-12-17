@@ -47,7 +47,6 @@ class PackedExperts(BlockScaledModule):
     """GPT-OSS checkpoint storage with transient or cached expert operands."""
 
     expert_lora: ExpertLoRA
-    layer_index: int
     moe_plan: MoEPlan | None = None
     expert_group: torch.distributed.ProcessGroup | None = None
     gate_up_proj: BlockScaledTensor

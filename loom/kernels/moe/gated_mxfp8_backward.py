@@ -91,7 +91,6 @@ def _gated_mxfp8_backward(
     ACTIVATION: tl.constexpr,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
-    PER_ROW: tl.constexpr,
 ) -> None:
     tiles: tl.constexpr = tl.cdiv(WIDTH, COLS)
     tile = tl.program_id(0)
@@ -159,15 +158,10 @@ def _gated_mxfp8_backward(
     else:
         group_col = tile_k * (COLS // 2) + tl.arange(0, COLS // 2)
         group = row[:, None].to(tl.int64) * (WIDTH // 2) + group_col[None, :]
+        seed, first = tl.load(rounding), tl.load(rounding + 1)
         # Eight gate/up pairs form a row-major 16-element Philox block.
         block_col = tile_k * (COLS // 8) + tl.arange(0, COLS // 8)
-        if PER_ROW:
-            seed = tl.load(rounding + row * 2, row < end, 0)[:, None]
-            first = tl.load(rounding + row * 2 + 1, row < end, 0)[:, None]
-            block = block_col[None, :]
-        else:
-            seed, first = tl.load(rounding), tl.load(rounding + 1)
-            block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
+        block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
         r0, r1, r2, r3 = tl.randint4x(seed, first + block.to(tl.uint64), n_rounds=10)
         random_bytes = tl.join(tl.join(r0, r2), tl.join(r1, r3)).reshape(
             ROWS, COLS // 2
@@ -329,7 +323,6 @@ def _launch_gated_backward(
                 MoEActivation(activation).value,
                 tile_rows,
                 tile_cols,
-                rng_state is not None and rng_state.ndim == 2,
                 num_warps=warps,
             )
     return codes, scales.view(torch.float8_e8m0fnu)

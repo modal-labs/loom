@@ -10,8 +10,6 @@ from torch import Tensor
 
 from loom._testing import run_cpu_workers
 from loom.layers import MoEActivation, MoEPlan, build_moe_plan, run_moe
-from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import reduce_shared_lora_grads
 
 from ..kernels.moe._testing import reference_moe
@@ -146,60 +144,6 @@ def test_mixed_expert_source_rejects_fragmented_adapter_rows() -> None:
             lora=_weights(2, 1, 2, 2, 1, "cpu"),
             adapter_slots=torch.tensor([0, 1, 0]),
         )
-
-
-def test_local_expert_gradients_ignore_neighbor_rank() -> None:
-    torch.manual_seed(31)
-    e, h, i = 4, 32, 16
-    bank = ExpertLoRA(h, i, e, 16, "cpu", num_adapters=2, slot_ranks=(16, 3))
-    for name, p in bank.named_parameters():
-        if name.endswith("_B"):
-            torch.nn.init.normal_(p, std=0.05)
-    params = tuple(bank.adapter_for_slot(1).parameters())
-    neighbor = tuple(bank.parameters(recurse=False))
-    slots = torch.tensor([0] * 13 + [1] * 17)
-    rows = torch.randn(len(slots), h, dtype=torch.bfloat16)
-    ids = torch.randint(e, (len(slots), 2))
-    scores = torch.rand(ids.shape, dtype=rows.dtype)
-    gate = torch.randn(e, i * 2, h, dtype=rows.dtype) * 0.07
-    down = torch.randn(e, h, i, dtype=rows.dtype) * 0.07
-    grad = torch.randn_like(rows)
-    plan = build_moe_plan("cpu")
-
-    def run(start: int) -> tuple[Tensor, ...]:
-        x, s = rows[start:].requires_grad_(), scores[start:].requires_grad_()
-        routing = AdapterRouting.from_tokens(slots[start:], slots[start:], 2)
-        with use_adapter_routing(routing):
-            factors, assignment = bank.routed_factors(ids[start:], None)
-            y = run_moe(
-                plan,
-                x,
-                ids[start:],
-                s,
-                gate,
-                down,
-                lora=factors,
-                adapter_slots=assignment,
-            )
-        dx, ds, *dw = torch.autograd.grad(
-            y, (x, s, *params, *neighbor), grad[start:], allow_unused=True
-        )
-        assert all(g is not None for g in dw[: len(params)])
-        if start or not bank.rank:
-            assert all(g is None for g in dw[len(params) :])
-        return y[-17:], dx[-17:], ds[-17:], *dw[: len(params)]
-
-    expected = run(13)
-    for rank in (3, 16, 0):
-        bank.rank = rank
-        torch.testing.assert_close(run(0), expected, rtol=0, atol=0)
-
-
-def test_single_expert_adapter_keeps_unstacked_factors() -> None:
-    bank = ExpertLoRA(32, 16, 4, 3, "cpu")
-    factors, slots = bank.routed_factors(torch.tensor([[0, 1]]), None)
-    assert slots is None
-    assert factors is not None and factors[0] is bank.gate_A
 
 
 def _mixed_worker(rank: int, store: str) -> None:

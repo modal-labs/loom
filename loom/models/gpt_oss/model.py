@@ -90,8 +90,6 @@ class GptOss(Decoder[GptOssConfig, MLP]):
         from .experts import attach_expert_lora
 
         attach_configured_lora(self, configs, expert_bank=True)
-        for i, layer in enumerate(self.decoder_layers()):
-            layer.mlp.experts.layer_index = i
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
         if any(ranks):
             self._expert_lora_capacity = max(ranks)

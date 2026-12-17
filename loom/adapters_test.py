@@ -13,7 +13,7 @@ from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
-from loom.adapters import parameters_by_slot, scaled_factors
+from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.train import batch_flop_count, sft_step
@@ -22,17 +22,6 @@ A = torch.arange(9)[None] + 40
 B = torch.arange(5)[None] + 120
 # A larger epsilon keeps Adam from amplifying summation-order differences.
 EPS = 1e-4
-
-
-def test_slot_lookup_accepts_an_optimizer_covering_the_frozen_base() -> None:
-    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(4), LoRAConfig(3)])
-    optimizer = torch.optim.AdamW(model.parameters())
-    first, second = parameters_by_slot(model, optimizer)
-    assert first and second and set(first).isdisjoint(second)
-    assert set(first + second) == {p for p in model.parameters() if p.requires_grad}
-    model.backbone.embed_tokens.weight.requires_grad_()
-    with pytest.raises(ValueError, match="frozen base"):
-        parameters_by_slot(model, optimizer)
 
 
 @reference_attention()

@@ -29,7 +29,6 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .layers.adapter_routing import AdapterRouting
-    from .layers.expert_gradients import ExpertGradients
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -757,10 +756,10 @@ def _document_routing(
     prepared: dict,
     context_group: dist.ProcessGroup | None,
 ) -> AdapterRouting | None:
-    """Build one schedule for the whole decoder, including the expert peers."""
+    """Compute local adapter spans once from validated, sorted document lengths."""
     if not getattr(module, "lora_adapters", ()):
         return None
-    from .layers.adapter_routing import AdapterRouting, ExpertDocuments
+    from .layers.adapter_routing import AdapterRouting
 
     degree = context_group.size() if context_group is not None else 1
     ids = prepared["input_ids"]
@@ -769,7 +768,6 @@ def _document_routing(
     if cp is not None and packed is None and ids.size(0) == 1:
         # A plain CP row uses clipped positions on its right padding.
         # Recurrent stacks recover global positions from the pack.
-        # Even masked rows can change expert routing and SR offsets.
         length = batch.input_ids.size(1)
         positions = torch.arange(cp.global_length, device=ids.device)
         packed = PackedDocuments(
@@ -786,71 +784,28 @@ def _document_routing(
         else (ids.size(1),) * ids.size(0)
     )
     slots = prepared["adapter_slots"]
-    routing = AdapterRouting.from_documents(
+    return AdapterRouting.from_documents(
         slots if slots is not None else torch.zeros_like(ids),
         widths,
         batch._slots or (0,) * len(widths),
     )
-    if hasattr(module, "expert_banks"):
-        ep = getattr(module, "expert_parallel", None)
-        routing = replace(
-            routing,
-            experts=ExpertDocuments.prepare(
-                routing,
-                ep.group if ep is not None else None,
-                context_group,
-                getattr(module, "num_adapters"),
-                rounding_rng=getattr(module, "rounding_rng", None),
-                sr_seed=batch.sr_seed,
-            ),
-        )
-    return routing
 
 
-class _DocumentGradients:
-    """Keep local and expert-owner gradients ordered across microbatches."""
-
-    def __init__(
-        self, model: nn.Module, params: list[list[nn.Parameter]], cp: int, ep: int
-    ) -> None:
-        self.params = params
-        self.experts: ExpertGradients | None = None
-        if getattr(model, "lora_adapters", ()) and cp % ep:
-            from .layers.expert_gradients import ExpertGradients
-            from .layers.expert_lora import ExpertLoRA
-
-            # EP spans independent data sources. Expert owners also see
-            # documents from remote packs, unlike the dense projections.
-            experts = {
-                p
-                for m in model.modules()
-                if isinstance(m, ExpertLoRA)
-                for p in m.parameters(recurse=False)
-            }
-            self.params = [[p for p in slot if p not in experts] for slot in params]
-            self.experts = ExpertGradients(
-                [[p for p in slot if p in experts] for slot in params]
-            )
-
-    @contextmanager
-    def batch(self, batch: dict, routing: AdapterRouting | None) -> Generator[dict]:
-        if routing is None:
-            yield batch
-            return
-        # Keep the LoRA reduction policy in force through activation replay
-        # and backward. Full fine-tuning retains the model's native GEMMs.
-        with _lora_matmul(), routing.accumulate_documents(self.params) as route:
-            if self.experts is None:
-                yield dict(batch, adapter_slots=route)
-                return
-            schedule = route.experts
-            assert schedule is not None
-            sources = tuple(
-                tuple(slot for slot, _ in docs) for docs in schedule.sources
-            )
-            with self.experts.accumulate(sources) as weights:
-                route = replace(route, experts=replace(schedule, weights=weights))
-                yield dict(batch, adapter_slots=route)
+@contextmanager
+def _lora_batch(
+    model: nn.Module, batch: dict, routing: AdapterRouting | None, sr_seed: int | None
+) -> Generator[dict]:
+    """Use the same matmul policy during the forward, replay and graph capture."""
+    if routing is None:
+        yield batch
+        return
+    rng = getattr(model, "rounding_rng", None)
+    rounding = nullcontext()
+    if sr_seed is not None and rng is not None:
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        rounding = rng.fork(sr_seed ^ rank)
+    with _lora_matmul(), rounding:
+        yield dict(batch, adapter_slots=routing)
 
 
 def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
@@ -986,17 +941,6 @@ def train_step(
     else:
         measure = timer
 
-    documents = None
-    if getattr(model, "lora_adapters", ()) and device.type == "cuda":
-        from .adapters import parameters_by_slot
-
-        ep = getattr(model, "expert_parallel", None)
-        documents = _DocumentGradients(
-            model,
-            parameters_by_slot(model, optimizer),
-            context_group.size() if context_group is not None else 1,
-            ep.group.size() if ep is not None else 1,
-        )
     optimizer.zero_grad(set_to_none=True)
     losses = []
     for i, batch in enumerate(batches):
@@ -1004,11 +948,7 @@ def train_step(
         routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
-            (
-                documents.batch(batch, routing)
-                if documents is not None
-                else nullcontext(batch)
-            ) as model_batch,
+            _lora_batch(model, batch, routing, microbatches[i].sr_seed) as model_batch,
             _moe_replay(model),
         ):
             with measure("forward"):
