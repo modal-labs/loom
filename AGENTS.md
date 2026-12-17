@@ -18,7 +18,7 @@
   straightforward. `preact` checkpointing is default and should save before
   activation in MoE and MLP, as well as any other bottlenecks on a case-by-case
   basis, like Inkling 2 Mini's recurrent controller.
-- When making onboarding a new model, include details in a table for parallelism
+- When onboarding a new model, include details in a table for parallelism
   configs with: microbatch size (context length), peak GPU memory, MFU, tokens
   per second per GPU, and revenue $/GPU-hr at market price.
 - Use Perfetto traces to find bottlenecks.
@@ -28,3 +28,25 @@
 - Frozen n-gram embeddings (Qwen4 PLE, DeepSeek Engram) should be offloaded to
   pinned host DRAM, one shared copy per host.
 - Head sharding is not ideal, try to keep context parallelism.
+
+## Numerics requirements
+
+All models must satisfy two main properties:
+
+1. **Bitwise determinism:** Given a trainer and fixed microbatch, running a
+   forward-backward should return the exact same bitwise gradients, and
+   optimizer steps should replay bitwise. This requirement originally is from
+   pretraining, but it's also useful for debugging kernels more generally. It
+   would show up in single-tenant SFT with fixed batches.
+2. **Batch invariance (KL0):** On the _forward pass_ only, output logits should
+   for a document should be invariant to any other documents or LoRA adapters in
+   the batch. For example: turn off split-K for consistent reduction order, and
+   set serial blocks in recurrent layers.
+
+Batch invariance allows us to target KL0, or zero train-sampler mismatch. It's
+not _sufficient_ though, and Loom needs to be part of a combined system with
+batch-invariant samplers to achieve KL0.
+
+Numerical strictness costs less than 5% overhead with the right kernels. Loom
+does not offer a "lax" numerics mode. It's much easier to add lax numerics than
+it is to keep things exact.
