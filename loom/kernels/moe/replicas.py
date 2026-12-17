@@ -110,6 +110,11 @@ class ReplicaPool:
         self.group = group
         self.rounding_rng = rounding_rng
         self._buffers: dict[str, _Buffer] = {}
+        self.generation = 0
+
+    def buffers(self) -> tuple[_Buffer, ...]:
+        """Keep the underlying peer mappings alive while a graph uses them."""
+        return tuple(self._buffers.values())
 
     def close(self) -> None:
         self._buffers.clear()
@@ -124,6 +129,7 @@ class ReplicaPool:
                 # every prior peer access before retiring this allocation.
                 dist.barrier(group=self.group, device_ids=[buf.data.get_device()])
                 del self._buffers[key], buf
+                self.generation += 1
             symm.set_backend("NCCL")
             data = symm.empty(size, device=device, dtype=torch.uint8)
             handle = symm.rendezvous(data, self.group.group_name)

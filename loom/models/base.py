@@ -5,13 +5,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
+from ..hardware import training_gpu_family
 from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
+    from loom.layers.moe_graphs import MoEGraphs
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
@@ -102,6 +104,8 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
+    _moe_graphs: MoEGraphs | None = None
+    _expert_lora_capacity = 0
     rounding_rng: SeedGenerator | None = None
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
@@ -175,6 +179,7 @@ class Model(nn.Module, ABC):
                 "target_ids and SFT loss arguments require a chunked output head"
             )
         context = nullcontext()
+        routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
                 raise ValueError("adapter_slots require a model with LoRA adapters")
@@ -188,6 +193,13 @@ class Model(nn.Module, ABC):
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
         with context, ExitStack() as stack:
+            graphs = self._moe_graphs
+            variable = (
+                (self.num_adapters > 1 or self.max_lora_rank is not None)
+                and self._expert_lora_capacity > 0
+                and training_gpu_family(input_ids.device) is not None
+            )
+            batch = None
             if self.expert_parallel is not None:
                 group = self.expert_parallel.group
                 same_pack = (
@@ -200,8 +212,21 @@ class Model(nn.Module, ABC):
                     input_ids.numel(),
                     num_adapters=self.num_adapters,
                     same_pack=same_pack,
+                    exact=graphs is not None and graphs.active and graphs.exact,
                 )
-                stack.enter_context(use_expert_batch(batch))
+            elif variable or (graphs is not None and graphs.active):
+                active = (
+                    tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
+                )
+                batch = ExpertBatch(None, input_ids.numel(), active)
+            if batch is not None:
+                if variable:
+                    batch = replace(batch, reserved_rank=self._expert_lora_capacity)
+                stack.enter_context(
+                    use_expert_batch(
+                        graphs.bind(batch) if graphs is not None else batch
+                    )
+                )
             hidden = self.forward_hidden(
                 input_ids,
                 packed=packed,

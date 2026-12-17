@@ -12,7 +12,6 @@ from torch import Tensor
 
 from loom.numerics import DType
 
-GateUpBackend = Literal["peer", "staged"]
 NativeFormat = Literal["mxfp4", "nvfp4", "mxfp8"]
 
 
@@ -24,9 +23,7 @@ class _ActivationOptions(TypedDict, total=False):
 def _check_peer(
     dev: torch.device,
     *,
-    backend: GateUpBackend = "staged",
     align_experts: bool = False,
-    fuse_gate_grad_cast: bool = False,
     mixed: bool = False,
     biased: NativeFormat | None = None,
 ) -> None:
@@ -79,8 +76,6 @@ def _check_peer(
     try:
         if biased:
             plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
-        plan.gate_up_backend = backend
-        plan.fuse_gate_grad_cast = fuse_gate_grad_cast
         torch.manual_seed(4801 + rank)
 
         def packed_weight(n: int, width: int) -> InklingPackedWeight:
@@ -258,7 +253,7 @@ def _check_peer(
                 for actual, ref in zip(replay, baseline, strict=True):
                     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             prepared.save_preactivation = None
-        if fuse_gate_grad_cast:
+        if not biased:
             plan.stochastic_rounding = True
             gu = NativeNVFP4Weight.prepare(packed_gu)
             down = NativeNVFP4Weight.prepare(packed_down)
@@ -279,16 +274,6 @@ def _check_peer(
             replay = run(True)
             for a, b in zip(first, replay, strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
-            # Exercise local, push and peer-gather casting plus both dX epilogues
-            # using the same random words for the same expert row/column.
-            plan.fuse_gate_grad_cast = False
-            for plan.scatter_dx, plan.gather_dy, plan.push_dy in (
-                (False, False, False),
-                (True, False, True),
-                (True, True, False),
-            ):
-                seed_gen.load_state_dict(state)
-                compare(run(True), first)
     finally:
         prepared.close()
 
@@ -350,12 +335,11 @@ def _worker(rank: int, store: str) -> None:
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
         _check_owner_rounding(dev)
-        _check_peer(dev, backend="peer")
-        _check_peer(dev, fuse_gate_grad_cast=True)
+        _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")
         _check_peer(dev, biased="nvfp4")
-        _check_peer(dev, mixed=True, align_experts=True, fuse_gate_grad_cast=True)
+        _check_peer(dev, mixed=True, align_experts=True)
     finally:
         dist.destroy_process_group()
 

@@ -1,0 +1,105 @@
+"""Graph replay with external routers, shared experts and packed operands."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.distributed as dist
+
+import loom
+from loom._testing import check_moe_replay
+from loom.train import ActivationCheckpointing
+
+from .kimi_k2.checkpoint import KimiK2Config
+from .kimi_k2.model import KimiK2
+from .qwen3_5.sparse import Qwen3_5Moe
+
+
+def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
+    if case == "qwen":
+        from transformers import Qwen3_5MoeTextConfig
+
+        config = Qwen3_5MoeTextConfig(
+            hidden_size=256,
+            vocab_size=128,
+            pad_token_id=127,
+            num_hidden_layers=1,
+            num_experts_per_tok=2,
+            layer_types=["full_attention"],
+            head_dim=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_experts=4,
+            moe_intermediate_size=256,
+            shared_expert_intermediate_size=128,
+        )
+        return Qwen3_5Moe.sparse(config, expert_range=None)
+
+    model = KimiK2(
+        KimiK2Config(
+            hidden_size=256,
+            vocab_size=128,
+            pad_token_id=127,
+            num_hidden_layers=2 if case in ("kimi-layer", "recurrent") else 1,
+            num_experts_per_tok=2,
+            first_k_dense_replace=0,
+            n_routed_experts=4,
+            moe_intermediate_size=128,
+            q_lora_rank=128,
+            kv_lora_rank=128,
+            num_attention_heads=2,
+        )
+    )
+    if case == "recurrent":
+        # Each invocation of the same frozen bank needs its own activations.
+        model.set_submodule("model.layers.1.mlp.experts", model.expert_banks()[0])
+    return model
+
+
+def _worker(rank: int, store: str, case: str) -> None:
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
+    )
+    torch.manual_seed(123)
+    torch.set_default_dtype(torch.bfloat16)
+    model = _tiny_model(case)
+    torch.set_default_dtype(torch.float32)
+    model.attach_adapters((loom.LoRAConfig(16, train_mlp=case != "recurrent"),))
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if isinstance(p, loom.BlockScaledTensor):
+                assert p.expert_scales is not None
+                p.blocks.random_(256)
+                p.scales.fill_(1)
+                p.expert_scales.fill_(1 / 128)
+            elif name.endswith("e_score_correction_bias"):
+                p.zero_()
+            elif p.ndim >= 2:
+                p.normal_(std=0.02)
+
+    config = loom.TrainingConfig(
+        parallelism=loom.Parallelism(num_gpus=2, cp=2, ep=2),
+        ep_backend="peer",
+        expert_compute=loom.DType.BF16 if case == "qwen" else loom.DType.NVFP4,
+        activation_checkpointing=ActivationCheckpointing.LAYER
+        if case == "kimi-layer"
+        else ActivationCheckpointing.PREACT_MXFP8,
+        microbatch_tokens=2048,
+    )
+    with loom.Trainer(model.to(device), config) as trainer:
+        warmup = torch.randint(128, (1, 2048), device=device)
+        trainer.forward_backward(loom.Microbatch(warmup))
+        trainer.zero_grad()
+        mb = loom.Microbatch(torch.randint(128, (1, 260), device=device))
+        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb)["loss_sum"])
+        assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
+    dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+@pytest.mark.parametrize("case", ["qwen", "kimi", "kimi-layer", "recurrent"])
+def test_peer_graphs_match_eager(peer_store: str, case: str) -> None:
+    pytest.importorskip("quack")
+    torch.multiprocessing.spawn(_worker, args=(peer_store, case), nprocs=2)

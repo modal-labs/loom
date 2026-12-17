@@ -257,6 +257,40 @@ class _Move(Function):
 
 
 @triton.jit
+def _peer_sources(
+    Dest: tl.tensor,
+    Source: tl.tensor,
+    rows: tl.tensor,
+    rank: tl.tensor,
+    total: tl.tensor,
+    BLOCK: tl.constexpr,
+) -> None:
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    d = tl.load(Dest + i, i < total, -1)
+    src = ((i // rows).to(tl.int64) << 32) | (i % rows)
+    tl.store(Source + (d & 0xFFFFFFFF), src, (d >> 32) == rank)
+
+
+def peer_sources(dest: Tensor, rows: int, group: dist.ProcessGroup) -> Tensor:
+    """Invert the packed (executor, row) destinations on their owning rank.
+
+    A captured peer write followed by a flag reduction can expose an incomplete
+    table on Hopper. Gather the indices themselves so the local inverse depends
+    directly on the collective that delivers every sender's entries.
+    """
+    source = dest.new_full((rows,), -1)
+    if rows:
+        if dest.numel() < rows:
+            dest = F.pad(dest, (0, rows - dest.numel()), value=-1)
+        routes = _all_gather(dest, group)
+        total = routes.numel()
+        _peer_sources[(triton.cdiv(total, 256),)](
+            routes, source, rows, group.rank(), total, 256
+        )
+    return source
+
+
+@triton.jit
 def _invert(
     push: tl.tensor, pull: tl.tensor, n: tl.tensor, BLOCK: tl.constexpr
 ) -> None:

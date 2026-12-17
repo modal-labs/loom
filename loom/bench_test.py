@@ -117,6 +117,7 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--trace-dir", ".", "--trace-mode", "phases", "--trace-stacks"], "operators"),
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
         (["--global-batch-tokens", "1024"], "--token-file"),
+        (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
     ],
 )
 def test_cli_rejects_incompatible_options(
@@ -154,6 +155,7 @@ def test_microbatch_token_limit_without_global_budget(
     )
     args = parse_args()
     assert args.pack_tokens == 1024
+    assert args.moe_cuda_graph_max_tokens == 16_384
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
 
 
@@ -232,6 +234,8 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
         *"--microbatch-size 2 --microbatches 1".split(),
         "--lora-adapters",
         json.dumps([{"rank": 32, "train_unembed": False}] * 2),
+        "--moe-cuda-graph-max-tokens",
+        "1537",
         *"--head-chunk-size 3 --warmup 0 --steps 2".split(),
         "--output",
         str(output),
@@ -240,7 +244,9 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     baseline = json.loads(output.read_text())
     assert baseline["activation_checkpointing"] == "preact_mxfp8"
-    assert baseline["expert_precision"]["projection_backend"] == "eager"
+    assert baseline["expert_precision"]["projection_backend"] == "torch"
+    assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
+    assert baseline["moe_cuda_graph_max_tokens"] == 0
     assert (
         baseline["lora_adapters"]
         == [

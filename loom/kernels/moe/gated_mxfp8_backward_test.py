@@ -20,7 +20,7 @@ def test_gated_gradient_matches_separate_cast(
 ) -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.moe.activation import gated_activation
-    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_backward
+    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.rounding_rng import SeedGenerator
 
     rng = torch.Generator(device="cuda").manual_seed(7423)
@@ -46,10 +46,11 @@ def test_gated_gradient_matches_separate_cast(
         rounding = generator.reserve_rounding(dpre.numel())
     codes, scales = cast_mxfp8_rows(dpre, cu, rounding=rounding)
 
-    actual = gated_mxfp8_backward(
-        pre, gate, up, dy, cu, activation, grad_lora=lora, rounding=rounding
+    saved = pre + torch.stack((gate, up), dim=-1).flatten(1)
+    actual = gated_mxfp8_replay_backward(
+        saved, None, dy, cu, activation, grad_lora=lora, rounding=rounding
     )
-    for result, ref in zip(actual, (codes, scales, dg, du), strict=True):
+    for result, ref in zip(actual, (codes, scales, dg, du, expected), strict=True):
         assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
 
 
@@ -135,23 +136,22 @@ def test_row_cast_consumes_all_four_philox_words() -> None:
 
 
 def test_stochastic_swiglu_cast_probability_and_replay() -> None:
-    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_backward
+    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.rounding_rng import SeedGenerator
 
     rows, width = 16384, 16
     pre = torch.zeros(rows, width * 2, device="cuda", dtype=torch.bfloat16)
-    gate = pre.new_zeros(rows, width)
-    up = torch.zeros_like(gate)
+    up = pre[:, 1::2]
     # At gate=0 and upstream=1, dGate=up/2. The maxima 448 and 456
     # exercise both sides of the SR scale boundary.
     up[:, :5] = pre.new_tensor([896, 2.0625, -2.0625, 2.0**-9, -(2.0**-9)])
     up[rows // 2 :, 0] = 912
     cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
-    dy = torch.ones_like(gate)
+    dy = torch.ones_like(up)
     generator = SeedGenerator(314159, device=pre.device)
     rounding = generator.reserve_rounding(pre.numel())
-    result = gated_mxfp8_backward(pre, gate, up, dy, cu, "swiglu", rounding=rounding)
-    replay = gated_mxfp8_backward(pre, gate, up, dy, cu, "swiglu", rounding=rounding)
+    result = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
+    replay = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     assert torch.equal(result[0].view(torch.uint8), replay[0].view(torch.uint8))
     assert torch.equal(result[2], up * 0.5)
     assert torch.count_nonzero(result[3]) == 0

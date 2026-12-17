@@ -435,7 +435,7 @@ class LocalGateActivation(Function):
         rng = bank.grad_rng
         rounding = rng.reserve_rounding(pre.numel()) if rng is not None else None
         codes, sf = _launch_gated_backward(
-            pre, None, None, grad, cu, ctx.activation, None, rounding, scales
+            pre, scales, grad, cu, ctx.activation, rounding
         )
         a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
         dx = gemm(a, bank.materialize_adjoint(), cu_seqlens_m=cu, tuned=False)

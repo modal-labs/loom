@@ -1,4 +1,4 @@
-"""Benchmark eager AdamW updates over a fixed set of microbatches."""
+"""Benchmark AdamW updates over a fixed set of microbatches."""
 
 from __future__ import annotations
 
@@ -563,6 +563,7 @@ def _benchmark(
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         ep_backend=args.ep_backend,
+        moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
@@ -870,6 +871,8 @@ def _benchmark(
         "expert_precision": None,
         **precision,
         "ep_backend": ep_backend,
+        "moe_cuda_graph_max_tokens": trainer.moe_cuda_graph_max_tokens,
+        "requested_moe_cuda_graph_max_tokens": config.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,
         "optimizer": "AdamW",
         "fused_optimizer": device.type == "cuda",

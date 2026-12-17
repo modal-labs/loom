@@ -1,12 +1,16 @@
-"""Exercise complete EP groups without launching separate processes."""
+"""Check expert placement and live-route agreement across EP ranks."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
-from .placement import Placement, _place, row_bound
+from .exchange import peer_sources
+from .placement import Placement, _place, place_routes, row_bound
 
 
 def _group(
@@ -50,6 +54,67 @@ def test_split_experts_and_borrow_after_sending() -> None:
         keys = torch.searchsorted(p.ends, dest[mask] & 0xFFFFFFFF, right=True)
         bank = torch.cat((torch.arange(2 * rank, 2 * rank + 2), p.replicas[rank]))
         assert torch.equal(bank[keys // 2] * 2 + keys % 2, torch.cat(ids)[mask])
+
+
+def _prefix_worker(rank: int, store: Path, cuda: bool) -> None:
+    if cuda:
+        torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl" if cuda else "gloo", rank=rank, world_size=2, init_method=store.as_uri()
+    )
+    group = dist.group.WORLD
+    assert group is not None
+    # Split expert 1 across both ranks and three adapter slots.
+    ids = torch.tensor([[1, 0], [1, 2]] * 5)
+    slots = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2, 2])
+    routes = [ids[i : i + 9] * 3 + slots[:, None] for i in range(2)]
+    keys = routes[rank].to("cuda" if cuda else "cpu")
+    live = keys.new_tensor(len(keys))
+    maximum = live.clone()
+
+    def place() -> tuple[Placement, Tensor | None]:
+        plan = place_routes(
+            keys, 4, group, keys.numel(), 3, live_tokens=live, max_tokens=maximum
+        )
+        assert plan.published is not None
+        return plan, peer_sources(plan.published, plan.rows, group) if cuda else None
+
+    if cuda:
+        place()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan, source = place()
+
+    for lengths in [(9, 9), (9, 2), (1, 7), (5, 0), (0, 0), (7, 8), (9, 9)]:
+        live.fill_(lengths[rank])
+        maximum.fill_(max(lengths))
+        if cuda:
+            graph.replay()
+        else:
+            plan, source = place()
+        rows = [routes[i][:n].flatten() for i, n in enumerate(lengths)]
+        ref = _group(rows, home=2, adapters=3, alignment=1, device="cpu")
+        bound = ref[rank].rows
+        assert torch.equal(plan.replicas.cpu(), ref[rank].replicas)
+        assert torch.equal(plan.ends.cpu().clamp_max(bound), ref[rank].ends)
+        assert torch.equal(plan.dest[: len(rows[rank])].cpu(), ref[rank].dest)
+        if source is not None:
+            expected = [-1] * bound
+            for sender, remote in enumerate(ref):
+                for slot, dest in enumerate(remote.dest.tolist()):
+                    if dest >> 32 == rank:
+                        expected[dest & 0xFFFFFFFF] = (sender << 32) | slot
+            assert source[:bound].tolist() == expected
+    if cuda:
+        graph.reset()
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "cuda", [False, pytest.param(True, marks=pytest.mark.gpu(count=2, dedicated=True))]
+)
+def test_live_prefix(tmp_path: Path, cuda: bool) -> None:
+    torch.multiprocessing.spawn(_prefix_worker, (tmp_path / "store", cuda), 2)
 
 
 @pytest.mark.gpu

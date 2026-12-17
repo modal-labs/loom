@@ -545,7 +545,6 @@ def _pointwise_mlp(
             save_preactivation,
             down_a=down_a,
             ends=cu[1:],
-            use_cute=True,
         )
     else:
         act = gated_activation(preactivation, *(deltas or ()), activation=activation)

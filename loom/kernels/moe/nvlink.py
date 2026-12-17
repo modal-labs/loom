@@ -413,37 +413,17 @@ class _Combine(Function):
         return dy, ds, None, None, None, None
 
 
-@triton.jit
-def _write_source(
-    Dest: tl.tensor,
-    Ptrs: tl.tensor,
-    N: tl.tensor,
-    RANK: tl.constexpr,
-    BLOCK: tl.constexpr,
-) -> None:
-    slot = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    d = tl.load(Dest + slot, slot < N, 0)
-    ptr = tl.load(Ptrs + (d >> 32)).to(tl.pointer_type(tl.int64))
-    tl.store(ptr + (d & 0xFFFFFFFF), slot.to(tl.int64) + (RANK * 4294967296), slot < N)
-
-
 def peer_routes(
     placement: Placement, plan: PeerPlan, ids: Tensor
 ) -> tuple[Tensor, Tensor]:
-    """Invert the unique destination map by writing into each executor's route table."""
+    """Exchange only route indices. Activations still travel directly over NVLink."""
+    from .exchange import peer_sources
+
     if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
         raise ValueError("input exceeds the prepared EP microbatch size")
-    plan.synchronize()
-    source = plan.route_buffer[: placement.rows]
-    source.fill_(-1)
-    plan.synchronize()
-    if ids.numel():
-        _write_source[(triton.cdiv(ids.numel(), 256),)](
-            placement.dest, plan.route_pointers, ids.numel(), plan.group.rank(), 256
-        )
-    plan.synchronize()
-    # The shared table is overwritten by the next layer. Autograd owns a snapshot.
-    return source.clone(), placement.dest.view_as(ids)
+    dest = placement.published if placement.published is not None else placement.dest
+    source = peer_sources(dest, placement.rows, plan.group)
+    return source, placement.dest.view_as(ids)
 
 
 def peer_moe(

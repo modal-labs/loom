@@ -206,7 +206,6 @@ class RoutedModel(Model):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    _expert_lora_capacity = 0
 
     _compute = DType.BF16
     _save_preactivation: DType | None = None

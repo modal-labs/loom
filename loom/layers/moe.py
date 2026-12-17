@@ -104,8 +104,6 @@ def _project_source(
     rows: Tensor,
     lora: tuple[Tensor, ...],
     adapter_slots: Tensor | None = None,
-    *,
-    use_cute: bool = True,
 ) -> Tensor:
     gate_a, _, up_a, _, _, _ = lora
     with torch.profiler.record_function("loom.moe.source_lora_A"):
@@ -113,7 +111,7 @@ def _project_source(
             from .mixed_lora import project_by_adapter
 
             return project_by_adapter(
-                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots, use_cute=use_cute
+                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots
             )
         return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
 
@@ -348,17 +346,37 @@ def run_moe(
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
         states = states.detach().requires_grad_()
-    if adapter_slots is not None:
+    # Model.forward checks sorted slots once for the whole batch. Standalone
+    # layer calls can pass hand-built banks and need their own validation.
+    batch = expert_batch(plan.group)
+    if adapter_slots is not None and batch is None:
         validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
+    if batch is not None and batch.replay is not None and torch.is_grad_enabled():
+        if events is not None:
+            raise ValueError("MoE replay requires layer profiling to be disabled")
+        output = batch.replay.run(
+            plan,
+            states,
+            expert_ids,
+            scores,
+            adapter_slots,
+            batch,
+            gate_up,
+            down,
+            gate_up_bias,
+            down_bias,
+            lora,
+        )
+        if output is not None:
+            return output
     placement = None
     if plan.group is not None:
         from ..kernels.moe.placement import place_routes
         from ..kernels.moe.replicas import replicate_experts
 
-        batch = expert_batch(plan.group)
         if batch is not None:
             max_routes = batch.max_tokens * expert_ids.size(1)
         elif plan._peer is not None:
@@ -374,6 +392,7 @@ def run_moe(
             assert lora is not None
             adapters = lora[0].size(0)
             keys = expert_ids.long() * adapters + adapter_slots[:, None]
+        capture = plan._peer.capture if plan._peer is not None else None
         placement = place_routes(
             keys,
             gate_up.shape[0] * plan.group.size(),
@@ -381,6 +400,8 @@ def run_moe(
             max_routes,
             adapters=adapters,
             alignment=128 if plan._peer and plan._peer.align_experts else 1,
+            live_tokens=capture.live_tokens if capture is not None else None,
+            max_tokens=capture.max_tokens if capture is not None else None,
         )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,
@@ -519,7 +540,6 @@ def _grouped_routes(
             states,
             lora,
             adapter_slots,
-            use_cute=plan._backend != "torch",
         )
         mark("A_end")
         return result

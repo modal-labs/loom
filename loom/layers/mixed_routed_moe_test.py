@@ -219,7 +219,8 @@ def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
+@pytest.mark.parametrize("rank", [5, 133])
+def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:
     torch.manual_seed(42)
 
     def w(*shape: int) -> Tensor:
@@ -229,7 +230,7 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
 
     t, e, h, i = 137, 4, 256, 128
     x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
-    lora = _weights(4, e, h, i, 5, "cuda")
+    lora = _weights(4, e, h, i, rank, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
     plan = build_moe_plan(x.device, backend="cute", activation="clipped_swiglu")

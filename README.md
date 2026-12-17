@@ -168,15 +168,7 @@ python -m loom_miles.train \
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
-With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches leave the GPUs waiting on kernel launches, and Loom warns below 16,384. GPT-OSS-20B on two B300s (CP2 EP2, MXFP4 experts, 8,192-token documents):
-
-| Tokens per GPU per microbatch | Peak GiB/GPU | MFU | Tokens/s/GPU |
-| ---: | ---: | ---: | ---: |
-| 4,096 | 23.2 | 8.90% | 11,606 |
-| 8,192 | 29.9 | 17.60% | 22,940 |
-| 16,384 | 43.1 | 29.74% | 38,761 |
-| 32,768 | 69.6 | 35.29% | 46,002 |
-| 65,536 | 122.6 | 37.85% | 49,327 |
+With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches can leave the GPUs waiting on kernel launches.
 
 ## Run ShareGPT SFT
 
@@ -211,6 +203,27 @@ Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. Fo
 The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
 Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head.
+
+### MoE CUDA graphs
+
+Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapter swaps within the reserved slot and rank limits reuse the same graphs. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
+
+We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
+
+| GPUs | Tokens/GPU | MoE execution | Peak allocated GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| 2× B300 | 4,096 | Graph | 26.8 | 21.58% | 28,130 | 13,811 |
+| 2× B300 | 8,192 | Graph | 30.7 | 28.37% | 36,983 | 27,188 |
+| 2× B300 | 16,384 | Graph | 38.3 | 33.09% | 43,123 | 40,680 |
+| 2× B300 | 32,768 | Eager fallback | 76.4 | 37.07% | 48,316 | 48,093 |
+| 2× B300 | 65,536 | Eager fallback | 129.0 | 38.90% | 50,698 | 50,650 |
+| 2× GB200 | 4,096 | Graph | 26.8 | 17.13% | 24,811 | 11,065 |
+| 2× GB200 | 8,192 | Graph | 30.7 | 25.45% | 36,860 | 21,642 |
+| 2× GB200 | 16,384 | Graph | 38.3 | 30.11% | 43,606 | 37,034 |
+| 2× GB200 | 32,768 | Eager fallback | 76.4 | 33.34% | 48,279 | 48,575 |
+| 2× GB200 | 65,536 | Eager fallback | 129.0 | 35.85% | 51,911 | 51,829 |
+
+Each pair used the same host and training state with graphs resident.
 
 ## Configuration
 

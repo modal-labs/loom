@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from torch import nn
     from transformers import GptOssConfig, PretrainedConfig, PreTrainedModel
 
+    from loom import Trainer
     from loom.models.gpt_oss import GptOss
     from loom.models.qwen3 import Qwen3
 
@@ -196,3 +197,56 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
             reference.set_submodule(name, deepcopy(layer))
     reference.load_state_dict(native.state_dict(), strict=True)
     return reference
+
+
+def check_moe_replay(
+    trainer: Trainer,
+    backward: Callable[[], torch.Tensor],
+    *,
+    allow_unused: bool = False,
+    replay_first: bool = False,
+) -> int:
+    """Compare a real graph submission against eager, leaving the second step's gradients."""
+    import torch
+    from torch.cuda.graphs import register_graph_replay_start_hook
+    from torch.distributed.tensor import DTensor
+
+    model = trainer.model
+    graphs = getattr(model, "_moe_graphs")
+    assert graphs is not None
+    rng = getattr(model, "rounding_rng", None)
+    cursor = rng.state_dict() if rng is not None else None
+    replays = []
+
+    def step(replay: bool) -> dict[str, torch.Tensor]:
+        before = len(replays)
+        with (
+            register_graph_replay_start_hook(lambda g: replays.append(id(g))),
+            patch.object(model, "_moe_graphs", graphs if replay else None),
+        ):
+            loss = backward()
+        assert (len(replays) > before) == replay
+        values = {"loss": loss.detach().clone()}
+        for name, p in model.named_parameters():
+            if p.requires_grad and not allow_unused:
+                assert p.grad is not None, name
+            if (grad := p.grad) is not None:
+                if isinstance(grad, DTensor):
+                    grad = grad.to_local()
+                values[name] = grad.clone()
+        return values
+
+    first = step(replay_first)
+    trainer.zero_grad()
+    if rng is not None:
+        end = rng.state_dict()
+        rng.load_state_dict(cursor)
+    second = step(not replay_first)
+    if rng is not None:
+        assert rng.state_dict() == end
+    # Unused adapter leaves must keep grad=None.
+    assert first.keys() == second.keys()
+    for name, value in first.items():
+        lhs, rhs = value.flatten(), second[name].flatten()
+        assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8)), name
+    return len(replays)
