@@ -82,6 +82,12 @@ module-root = ""
 source-exclude = ["*_test.py", "_testing.py"]
 
 [tool.pytest.ini_options]
+addopts = "-v"
+# Show each upstream deprecation once, even when many kernels hit it.
+filterwarnings = [
+    'once::DeprecationWarning:tilelang\.language\.eager\.builder',
+    'once::DeprecationWarning:cudnn\.deepseek_sparse_attention\.',
+]
 testpaths = ["loom", "loom_miles", "examples"]
 markers = [
     "gpu(count=1, sm=None, sm_min=0, dedicated=False): share compatible CUDA devices unless dedicated access is requested",

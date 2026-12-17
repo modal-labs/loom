@@ -15,6 +15,11 @@ from loom.parallelism import Parallelism
 from loom.train import Trainer, sft_step, training_optimizer
 from loom.training_state import TrainingState
 
+# DCP warns about single-process mode even with an explicit no_dist=True.
+_single_process_dcp = pytest.mark.filterwarnings(
+    r"ignore:torch\.distributed is disabled, .* in a single process:UserWarning:torch\.distributed\.checkpoint\."
+)
+
 
 def _cuda_resume(rank: int, root: Path) -> None:
     import torch.distributed as dist
@@ -95,6 +100,7 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
     assert not optimizer.state
 
 
+@_single_process_dcp
 def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
     torch.manual_seed(88)
     batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
@@ -120,6 +126,7 @@ def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
     )
 
 
+@_single_process_dcp
 def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
     torch.manual_seed(91)
     source = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
@@ -157,6 +164,7 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
         )
 
 
+@_single_process_dcp
 @pytest.mark.parametrize("active", [(), (0, 0, 2)])
 @pytest.mark.parametrize(
     "device",
@@ -229,6 +237,7 @@ def test_dcp_restores_lazy_adamw_slots(
     torch.testing.assert_close(moments(restored), expected, rtol=0, atol=0)
 
 
+@_single_process_dcp
 def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> None:
     from torch.distributed.checkpoint.state_dict import get_state_dict
 

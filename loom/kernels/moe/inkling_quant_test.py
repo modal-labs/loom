@@ -516,6 +516,8 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
 
     gate, down = bank(2 * i, h), bank(h, i)
     x = noise((m, h)).requires_grad_()
+    # Join dX on the caller before AccumulateGrad, as in MoE graph capture.
+    rows = x.view_as(x)
     ends = torch.tensor([117, 117, 299], device="cuda", dtype=torch.int32)
     lora = tuple(
         (noise(s, torch.float32) / s[-1] ** 0.5).requires_grad_()
@@ -529,7 +531,7 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
         shared_reduced: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         y = routed_mlp(
-            x,
+            rows,
             ends,
             gate,
             down,
@@ -544,7 +546,7 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
     streamed = run(projection_stream=stream)
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        shared = F.linear(x, torch.cat((lora[0], lora[2])).bfloat16())
+        shared = F.linear(rows, torch.cat((lora[0], lora[2])).bfloat16())
     external = run(projection_stream=stream, shared_reduced=shared)
     for values in (streamed, external):
         for actual, expected in zip(values, ref, strict=True):

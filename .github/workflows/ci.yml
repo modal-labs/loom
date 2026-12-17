@@ -54,4 +54,4 @@ jobs:
       - name: CPU tests
         env:
           HF_HUB_OFFLINE: "1"
-        run: pytest -m 'not gpu' -n 2 -q -rs
+        run: pytest -m 'not gpu' -n 2 -rs
