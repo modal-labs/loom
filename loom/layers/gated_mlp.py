@@ -65,8 +65,8 @@ def gated_mlp(
             return layer(x).reshape(rows.size(0), -1).contiguous()
         return factors.project(rows, tuple(lows) or factors.project_a(rows))
 
-    gate_factors = bf16_adapters(gate, rows.size(0))
-    up_factors = bf16_adapters(up, rows.size(0))
+    gate_factors = bf16_adapters(gate, rows.size(0), allow_fp8_block=True)
+    up_factors = bf16_adapters(up, rows.size(0), allow_fp8_block=True)
     gate_low, up_low = [], []
     if (
         gate_factors is not None
@@ -86,7 +86,7 @@ def gated_mlp(
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
         return down(activate(g, u).view(*x.shape[:-1], -1))
-    factors = bf16_adapters(down, rows.size(0))
+    factors = bf16_adapters(down, rows.size(0), allow_fp8_block=True)
     weight = None if factors else trainable_bf16_weight(down)
     act, *lows = SwiGLU.apply(
         g,
