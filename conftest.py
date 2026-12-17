@@ -6,6 +6,8 @@ import os
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,14 @@ import pytest
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 # Keep Triton 3.9's fusion default for numerical comparisons.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_setupnodes(config: pytest.Config) -> None:
+    # xdist imports warning classes on receiver threads. Concurrent first
+    # imports of CUTLASS can deadlock when two workers report DSL warnings.
+    if config.option.markexpr != "not gpu" and find_spec("cutlass") is not None:
+        import_module("cutlass")
 
 
 def pytest_make_collect_report(collector: pytest.Collector) -> None:
