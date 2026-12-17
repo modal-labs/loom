@@ -268,5 +268,6 @@ FP32 AdamW moments per GPU to pinned host memory between updates.
 
 Adding `--offload-master-weights` fits Flash full fine-tuning on one 8× B300
 node with `--cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144`. It keeps
-3.5 TiB of optimizer state in host memory and adds about 31 seconds to
-every update, so prefer steps of a million tokens or more.
+3.5 TiB of optimizer state in host memory, so the container needs a memory
+request that large; `modal_bench.py` asks for 320 GiB. It adds about 31
+seconds to every update, so prefer steps of a million tokens or more.
