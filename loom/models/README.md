@@ -256,16 +256,17 @@ the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
 Full fine-tuning on Flash updates the router weights. The sparse attention
 indexer and expert selection biases stay frozen because they only choose
-discrete indices. To benchmark BF16 on 32 GB200s, use a Flash token file
-with documents up to 64K tokens.
+discrete indices. To benchmark BF16 with `preact_mxfp8` on 32 GB200s,
+use a Flash token file with documents up to 32K tokens.
 
 ```bash
 LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
-    --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 65536 \
-    --activation-checkpointing layer --warmup 2 --steps 2
+    --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 32768 \
+    --activation-checkpointing preact_mxfp8 --warmup 2 --steps 3
 ```
 
 With 32 GPUs, the two FP32 AdamW moments alone use about 73 GiB of host
 memory per GPU. Allow additional room for layer inputs, allocator overhead
-and model loading.
+and model loading. For higher throughput at 32K, try `--cp 4` with
+`--activation-checkpointing layer --offload-optimizer-state false`.
