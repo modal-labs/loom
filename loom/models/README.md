@@ -35,28 +35,6 @@ late chunk (zigzag).
 peer access. The [MoonEP-style planner](../kernels/moe/placement.py) balances
 expert assignments so routing skew doesn't increase saved preactivation memory.
 
-### Batch-invariant LoRA scores
-
-On CUDA, the native LoRA trainer preserves forward scores when other
-documents change length, order or microbatch placement. Keep the model,
-adapter weights, precision, hardware and parallelism fixed. The decoder and
-expert dispatch stay packed. Projections group adjacent rows by adapter.
-
-Backward reduces gradients per adapter. Repacking can change the reduction
-order and stochastic rounding draws. For bitwise replay of single-tenant
-training, keep the microbatches and their order fixed and replay each with
-its original unsigned 64-bit seed, e.g. `Microbatch(..., sr_seed=42)`.
-Stochastic expert backward kernels draw from a temporary Philox stream
-per rank. Omitting the seed uses the checkpointed training stream.
-Standalone SFT keeps distinct explicit seeds in separate packs.
-
-GDN and KDA move context cuts to 64-token
-boundaries within each document and pass FP32 state in rank order. Sliding
-attention keeps key tiles aligned to the document. [Prefix tests](batch_invariance_test.py)
-compare scores before and after appending text. Exact agreement with an
-external sampler also requires matching its kernels, weights, and log-probability
-calculation.
-
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
