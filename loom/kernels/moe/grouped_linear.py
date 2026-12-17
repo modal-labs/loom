@@ -54,33 +54,36 @@ class _GroupedLinear(Function):
         return dx, dw, None
 
 
-def grouped_linear(
-    x: Tensor, weights: Tensor, ends: Tensor, *, use_cute: bool = False
-) -> Tensor:
-    """Apply [expert, out, in] to sorted rows; never gather a matrix per row."""
-    w = weights.to(x.dtype)
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and hasattr(F, "grouped_mm")
-        and torch.cuda.get_device_capability(x.device)[0] >= 9
-    ):
-        # Grouped BF16 GEMMs require 16-byte aligned strides. Pad odd ranks
-        # inside the operation; the registered parameters retain their real rank.
-        outputs = w.size(1)
-        pad_in, pad_out = (-w.size(2)) % 8, (-outputs) % 8
-        if pad_in or pad_out:
-            w = F.pad(w, (0, pad_in, 0, pad_out))
-        if pad_in:
-            x = F.pad(x, (0, pad_in))
-        if use_cute:
-            from .cute_mlp import _FactorProjection
+def _align(rows: Tensor, bank: Tensor) -> tuple[Tensor, Tensor]:
+    # Grouped BF16 GEMMs require 16-byte aligned strides even for odd LoRA ranks.
+    pad_in, pad_out = -bank.size(2) % 8, -bank.size(1) % 8
+    if pad_in or pad_out:
+        bank = F.pad(bank, (0, pad_in, 0, pad_out))
+    if pad_in:
+        rows = F.pad(rows, (0, pad_in))
+    return rows.contiguous(), bank if bank.stride(0) == 0 else bank.contiguous()
 
-            return _FactorProjection.apply(
-                x.contiguous(), w.contiguous(), F.pad(ends, (1, 0))
-            )[:, :outputs]
-        return _GroupedLinear.apply(x.contiguous(), w.contiguous(), ends)[:, :outputs]
-    return split_mm(x, w.transpose(1, 2), offs=ends)
+
+def _grouped_bf16(rows: Tensor) -> bool:
+    return (
+        rows.is_cuda
+        and rows.dtype == torch.bfloat16
+        and hasattr(F, "grouped_mm")
+        and torch.cuda.get_device_capability(rows.device)[0] >= 9
+    )
+
+
+def packed_linear(x: Tensor, weights: Tensor, ends: Tensor) -> Tensor:
+    """One aligned grouped MM over contiguous spans, including a broadcast bank."""
+    rows, bank = _align(x, weights.to(x.dtype))
+    return _GroupedLinear.apply(rows, bank, ends)[:, : weights.size(1)]
+
+
+def grouped_linear(x: Tensor, weights: Tensor, ends: Tensor) -> Tensor:
+    """Apply [expert, out, in] to sorted rows without gathering a matrix per row."""
+    if _grouped_bf16(x):
+        return packed_linear(x, weights, ends)
+    return split_mm(x, weights.to(x.dtype).mT, offs=ends)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,32 +121,24 @@ class DocumentFactors:
 class FactorGradient:
     """The backward only needs the logical matrix shape and, for EP, its owner."""
 
-    index: int
-    shape: torch.Size
-    owner: OwnerGradients | None
+    index: int | None = None
+    shape: torch.Size | None = None
+    owner: OwnerGradients | None = None
 
-    def project(
-        self, grad: Tensor, x: Tensor, document_cu: Tensor | None = None
-    ) -> Tensor:
-        """Reduce over one document at a time, independent of physical packing."""
+    def project(self, grad: Tensor, x: Tensor, cu: Tensor | None = None) -> Tensor:
+        """One grouped reduction over packed rows, with stable group boundaries."""
         if self.owner is not None:
             dw = self.owner.project(grad, x, shared=self.index == 5)
         else:
-            assert document_cu is not None
+            assert cu is not None
             if x.is_cuda:
                 from ..quack import gemm
 
-                dw = gemm(grad.T, x, cu_seqlens_k=document_cu, tuned=False)
+                dw = gemm(grad.T, x, cu_seqlens_k=cu, tuned=False)
             else:
-                cuts = document_cu[1:-1].tolist()
-                dw = torch.stack(
-                    [
-                        g.T @ a
-                        for g, a in zip(
-                            grad.tensor_split(cuts), x.tensor_split(cuts), strict=True
-                        )
-                    ]
-                )
+                dw = F.grouped_mm(grad.T, x, offs=cu[1:])
+        if self.shape is None:
+            return dw
         m, n = self.shape[-2:]
         if self.index == 0:
             # Gate and up share the source GEMM, including for odd ranks.
@@ -161,67 +156,64 @@ def _project_rows(x: Tensor, bank: Tensor, cu: Tensor) -> Tensor:
         from ..quack import gemm
 
         return gemm(x, bank, cu_seqlens_m=cu, tuned=False)
-    return split_mm(x, bank, offs=cu[1:])
+    return F.grouped_mm(x, bank, offs=cu[1:])
 
 
-class _DocumentCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None]):
+class _FactorCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None]):
     gradient: FactorGradient
 
 
-class _DocumentProjection(Function):
-    """Use adapter offsets for forward/dX, document offsets for dW."""
+class _FactorProjection(Function):
+    """Forward and dX share a matrix per adapter. Only dW needs finer offsets."""
 
     @staticmethod
     def forward(
-        ctx: _DocumentCtx,
+        ctx: _FactorCtx,
         x: Tensor,
         bank: Tensor,
         cu: Tensor,
-        document_cu: Tensor | None,
+        grad_cu: Tensor | None,
         gradient: FactorGradient,
         *edges: Tensor,
     ) -> Tensor:
         ctx.gradient = gradient
-        ctx.save_for_backward(x, bank, cu, document_cu)
+        ctx.save_for_backward(x, bank, cu, grad_cu)
         return _project_rows(x, bank.mT, cu)
 
     @staticmethod
-    def backward(ctx: _DocumentCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        x, bank, cu, document_cu = ctx.saved_tensors
+    def backward(ctx: _FactorCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        x, bank, cu, grad_cu = ctx.saved_tensors
         grad = grad.contiguous()
         dx = _project_rows(grad, bank, cu) if ctx.needs_input_grad[0] else None
-        dw = ctx.gradient.project(grad, x, document_cu)
-        edges = dw.chunk(2, dim=1) if ctx.gradient.index == 0 else (dw,)
+        edges = (None,) * (len(ctx.needs_input_grad) - 5)
+        if any(ctx.needs_input_grad[5:]):
+            dw = ctx.gradient.project(grad, x, grad_cu)
+            edges = dw.chunk(2, dim=1) if ctx.gradient.index == 0 else (dw,)
         return dx, None, None, None, None, *edges
 
 
-def document_linear(
+def factor_linear(
     rows: Tensor,
     weight: Tensor,
     cu: Tensor,
-    documents: DocumentFactors,
-    index: int,
+    documents: DocumentFactors | None = None,
+    index: int = 0,
     document_cu: Tensor | None = None,
 ) -> Tensor:
-    """Project one mixed factor bank without expanding weights by document."""
+    """Project one packed LoRA bank. Only the edges receive weight gradients."""
     bank = weight.to(rows.dtype)
-    outputs = bank.size(1)
-    if rows.is_cuda:
-        pad_in, pad_out = (-bank.size(2)) % 8, (-outputs) % 8
-        if pad_in or pad_out:
-            bank = F.pad(bank, (0, pad_in, 0, pad_out))
-        if pad_in:
-            rows = F.pad(rows, (0, pad_in))
-    edges = (
-        (documents.edges[0], documents.edges[2])
-        if index == 0
-        else (documents.edges[index],)
-    )
-    return _DocumentProjection.apply(
-        rows.contiguous(),
-        bank.detach().contiguous(),
-        cu,
-        document_cu,
-        documents.gradient(index),
-        *edges,
-    )[:, :outputs]
+    if documents is None and not _grouped_bf16(rows):
+        return split_mm(rows, bank.mT, offs=cu[1:])
+    rows, bank = _align(rows, bank)
+    if documents is None:
+        edges, gradient, document_cu = (bank,), FactorGradient(), cu
+    else:
+        gradient = documents.gradient(index)
+        edges = (
+            (documents.edges[0], documents.edges[2])
+            if index == 0
+            else (documents.edges[index],)
+        )
+    return _FactorProjection.apply(
+        rows, bank.detach(), cu, document_cu, gradient, *edges
+    )[:, : weight.size(1)]

@@ -11,12 +11,11 @@ from torch import Tensor, nn
 
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.router import gather_scores
-from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.expert_lora import ExpertLoRA
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan
 from loom.numerics import DType
 
-from ..moe import expert_operands, run_packed_experts
+from ..moe import expert_operands, run_experts
 from .packed import PackedExperts, packed_expert_formats
 
 if TYPE_CHECKING:
@@ -31,7 +30,7 @@ class DenseExperts(nn.Module):
     """Checkpoint tensors use [expert, input, output] with interleaved gate and up."""
 
     expert_lora: ExpertLoRA
-    layer_index: int
+    layer_index: int = 0
     moe_plan: MoEPlan | None = None
     expert_group: dist.ProcessGroup | None = None
     grad_rng: SeedGenerator | None = None
@@ -232,40 +231,19 @@ def routed_forward(
         )
     )
     rows = hidden_states.reshape(-1, self.hidden_size)
-    routing = current_adapter_routing()
     with torch.autocast(hidden_states.device.type, enabled=False):
-        if routing is not None and routing.experts is not None:
-            out = run_packed_experts(
-                plan,
-                routing,
-                rows,
-                router_indices,
-                active_scores,
-                gate_up,
-                down,
-                layer_index=self.layer_index,
-                adapter=adapter,
-                gate_up_bias=self.gate_up_proj_bias,
-                down_bias=self.down_proj_bias,
-            )
-        else:
-            factors, slots = (
-                adapter.routed_factors(router_indices, plan.group)
-                if adapter is not None
-                else (None, None)
-            )
-            out = run_moe(
-                plan,
-                rows,
-                router_indices,
-                active_scores,
-                gate_up,
-                down,
-                gate_up_bias=self.gate_up_proj_bias,
-                down_bias=self.down_proj_bias,
-                lora=factors,
-                adapter_slots=slots,
-            )
+        out = run_experts(
+            plan,
+            rows,
+            router_indices,
+            active_scores,
+            gate_up,
+            down,
+            layer_index=getattr(self, "layer_index", 0),
+            adapter=adapter,
+            gate_up_bias=self.gate_up_proj_bias,
+            down_bias=self.down_proj_bias,
+        )
     # Keep the FSDP bank output a non-view for its pre-backward hook.
     return out if hidden_states.ndim == 2 else out.reshape_as(hidden_states)
 

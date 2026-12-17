@@ -24,7 +24,6 @@ def _reference_attention(
     packed: PackedDocuments | None,
     *,
     query_key_lengths: tuple[tuple[int, int], ...] | None = None,
-    batch_invariant: bool = False,
 ) -> Tensor:
     """Match FA4's bottom-right causal mask over independent query/KV pairs."""
     if query_key_lengths is None:

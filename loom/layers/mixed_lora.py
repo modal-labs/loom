@@ -8,11 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import (
-    DocumentFactors,
-    document_linear,
-    grouped_linear,
-)
+from ..kernels.moe.grouped_linear import DocumentFactors, factor_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -94,16 +90,11 @@ def project_by_adapter(
         slots,
         torch.arange(1, groups + 1, device=slots.device, dtype=slots.dtype),
     ).int()
-    if documents is not None:
-        return document_linear(
-            rows,
-            weights,
-            documents.offsets(ends, weights.size(0)),
-            documents,
-            0,
-            F.pad(ends, (1, 0)),
-        )
-    return grouped_linear(rows, weights, ends, use_cute=True)
+    groups_cu = F.pad(ends, (1, 0))
+    cu = (
+        documents.offsets(ends, weights.size(0)) if documents is not None else groups_cu
+    )
+    return factor_linear(rows, weights, cu, documents, 0, groups_cu)
 
 
 def mixed_mlp(
@@ -179,17 +170,15 @@ def mixed_mlp(
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
-    if documents is not None:
-        lora_cu = documents.offsets(adapter_ends, gate_b.size(0))
-        document_cu = F.pad(adapter_ends, (1, 0))
-    else:
-        lora_cu, document_cu = None, None
+    document_cu = F.pad(adapter_ends, (1, 0))
+    lora_cu = (
+        documents.offsets(adapter_ends, gate_b.size(0))
+        if documents is not None
+        else document_cu
+    )
 
     def project_factor(x: Tensor, factors: Tensor, index: int) -> Tensor:
-        if documents is not None:
-            assert lora_cu is not None
-            return document_linear(x, factors, lora_cu, documents, index, document_cu)
-        return grouped_linear(x, factors, adapter_ends, use_cute=True)
+        return factor_linear(x, factors, lora_cu, documents, index, document_cu)
 
     def expert_adapter(x: Tensor, factors: Tensor, index: int) -> Tensor:
         return project_factor(x, factors.transpose(0, 1).flatten(0, 1), index)
@@ -206,7 +195,7 @@ def mixed_mlp(
             activation,
             save_preactivation,
             down_a=down_a.transpose(0, 1).flatten(0, 1),
-            ends=lora_cu[1:] if lora_cu is not None else adapter_ends,
+            ends=lora_cu[1:],
             documents=documents,
             document_cu=document_cu,
         )

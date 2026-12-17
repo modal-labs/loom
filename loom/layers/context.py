@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import lru_cache
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -14,6 +16,7 @@ from ..kernels.attention.cp_exchange import (
     Redistribute,
     context_exchange,
 )
+from ..multimodal import ImageBatch
 from ..parallelism import ContextShard, ContiguousShard
 from .adapter_routing import (
     AdapterRouting,
@@ -26,44 +29,17 @@ from .adapter_routing import (
 class SegmentedShard(ContiguousShard):
     """One contiguous context shard per document, concatenated in pack order."""
 
-    parts: tuple[ContiguousShard, ...]
+    document_widths: tuple[int, ...]
 
 
-def _segmented_shard(cp: ContextShard) -> SegmentedShard:
-    packed = cp.packed
-    assert packed is not None
-    size, rank = cp.group.size(), cp.group.rank()
-    parts = []
-    positions = packed.position_ids.split(packed.physical_lengths, dim=1)
-    for pos, real in zip(positions, packed.real_lengths, strict=True):
-        length = pos.size(1)
-        document = replace(
-            packed,
-            physical_lengths=(length,),
-            position_ids=pos,
-            real_lengths=(real,),
-        )
-        width = length // size
-        start = rank * width
-        parts.append(
-            ContiguousShard(
-                cp.group,
-                pos[:, start : start + width],
-                document,
-                start,
-                length,
-                (width,) * size,
-            )
-        )
-    return SegmentedShard(
-        cp.group,
-        torch.cat([part.position_ids for part in parts], dim=1),
-        packed,
-        parts[0].start,
-        cp.global_length,
-        cp.widths,
-        parts=tuple(parts),
-    )
+@lru_cache(maxsize=16)
+def _document_rows(
+    widths: tuple[int, ...], size: int, rank: int, device: torch.device
+) -> Tensor:
+    # The document starts advance by size * width in the original pack.
+    shift = np.cumsum((0, *widths[:-1])) * (size - 1) + np.array(widths) * rank
+    rows = np.arange(sum(widths)) + np.repeat(shift, widths)
+    return torch.from_numpy(rows).to(device, non_blocking=True)
 
 
 @dataclass(frozen=True)
@@ -85,6 +61,20 @@ class DecoderContext:
             return
         with use_adapter_routing(self.routing):
             yield self.restore(x), self.original
+
+    def inject(self, hidden: Tensor, images: ImageBatch | None) -> Tensor:
+        """Place image rows on their current owners before residual expansion."""
+        if images is None:
+            return hidden
+        if isinstance(shard := self.shard, SegmentedShard):
+            rows = _document_rows(
+                shard.document_widths,
+                shard.group.size(),
+                shard.group.rank(),
+                hidden.device,
+            )
+            return images.shard(shard.group.rank(), rows).inject(hidden, zigzag=True)
+        return images.inject(hidden)
 
     def to_contiguous(self, x: Tensor) -> Tensor:
         return self._move(x, restore=False)
@@ -109,9 +99,7 @@ class DecoderContext:
 
 
 @contextmanager
-def contiguous_context(
-    cp: ContextShard | None, *, per_document: bool = False
-) -> Generator[DecoderContext]:
+def contiguous_context(cp: ContextShard | None) -> Generator[DecoderContext]:
     """Redistribute once for a recurrent stack, even when it contains attention."""
     if cp is None or isinstance(cp, ContiguousShard):
         yield DecoderContext(cp)
@@ -134,12 +122,21 @@ def contiguous_context(
     if sum(docs) != cp.global_length or cp.widths != (width,) * size:
         raise ValueError("Zigzag requires equal CP shards covering the full pack")
     routing = current_adapter_routing()
-    segmented = per_document and len(docs) > 1
-    plan = context_exchange(
-        docs, size, rank, cp.position_ids.device, per_document=segmented
-    )
-    if segmented:
-        local = _segmented_shard(cp)
+    plan = context_exchange(docs, size, rank, cp.position_ids.device)
+    if len(docs) > 1:
+        packed = cp.packed
+        assert packed is not None
+        widths = tuple(n // size for n in docs)
+        rows = _document_rows(widths, size, rank, cp.position_ids.device)
+        local = SegmentedShard(
+            cp.group,
+            packed.position_ids.index_select(1, rows),
+            packed,
+            rank * widths[0],
+            cp.global_length,
+            cp.widths,
+            document_widths=widths,
+        )
     else:
         start = rank * width
         positions = (
@@ -150,22 +147,7 @@ def contiguous_context(
         local = ContiguousShard(
             cp.group, positions, cp.packed, start, cp.global_length, cp.widths
         )
-    layout = DecoderContext(local, cp, plan, routing)
-    if routing is None:
-        yield layout
-        return
-    if segmented or len(docs) == 1:
-        # Every local document span survives the exchange. Only its global
-        # row numbers change. Keep the zigzag view for attention and replay.
-        with use_adapter_routing(routing.contiguous()):
-            yield layout
-        return
-    ids = layout.to_contiguous(routing.slots.view_as(cp.position_ids)).flatten()
-    slots, counts = torch.unique_consecutive(ids, return_counts=True)
-    spans = []
-    start = 0
-    for slot, count in torch.stack((slots, counts), dim=1).tolist():
-        spans.append((slot, start, start + count))
-        start += count
-    with use_adapter_routing(AdapterRouting(ids, tuple(spans))):
-        yield layout
+    # Each local document keeps its adapter spans. Only the positions used
+    # for stochastic rounding change when its rows move between peers.
+    with use_adapter_routing(routing.contiguous() if routing is not None else None):
+        yield DecoderContext(local, cp, plan, routing)

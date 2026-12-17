@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
 from .autograd import Function, FunctionCtx
 from .logprobs import _adjoint, _logprobs
 
 
-class _HeadContext(FunctionCtx[Tensor | None, Tensor, Tensor, Tensor, Tensor]):
+class _HeadContext(
+    FunctionCtx[
+        Tensor | None,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+    ]
+):
     softcap: float | None
 
 
@@ -24,14 +36,22 @@ class HeadLogprobs(Function):
         bias: Tensor | None,
         labels: Tensor,
         softcap: float | None,
-        packed: Tensor | None,
+        low: Tensor | None,
+        b: Tensor | None,
+        ends: Tensor | None,
     ) -> Tensor:
-        # Plain heads use X and W. LoRA uses [X, X @ A.T] and a detached
-        # [W, B] pack, with B as the weight that receives the gradient.
-        projection = weight if packed is None else packed
-        logits = torch.mm(inputs, projection.T, out_dtype=torch.float32)[
-            :, : weight.size(0)
-        ]
+        logits = torch.mm(inputs, weight.T, out_dtype=torch.float32)
+        if b is not None:
+            from quack.gemm_interface import gemm_add_inplace
+
+            assert low is not None and ends is not None
+            # One FP32 vocabulary buffer, with grouped LoRA updates in place.
+            if b.size(1) != weight.size(0):
+                logits = F.pad(logits, (0, b.size(1) - weight.size(0)))
+            gemm_add_inplace(
+                low, b.mT, logits, cu_seqlens_m=F.pad(ends, (1, 0)), tuned=False
+            )
+            logits = logits[:, : weight.size(0)]
         if bias is not None:
             logits.add_(bias)
         out = logits.new_empty(labels.shape)
@@ -40,24 +60,30 @@ class HeadLogprobs(Function):
             labels = labels[:, None]
         with torch.cuda.device(inputs.device):
             stats = _logprobs(logits, labels, out, softcap=softcap)
-        features = inputs[:, -weight.size(1) :] if ctx.needs_input_grad[1] else None
+        features = inputs if ctx.needs_input_grad[1] else None
         ctx.softcap = softcap
-        ctx.save_for_backward(features, projection, logits, labels, stats)
+        ctx.save_for_backward(features, weight, logits, labels, stats, low, b, ends)
         return out
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(
-        ctx: _HeadContext, upstream: Tensor
-    ) -> tuple[Tensor, Tensor | None, Tensor | None, None, None, None]:
-        features, projection, logits, labels, stats = ctx.saved_tensors
+    def backward(ctx: _HeadContext, upstream: Tensor) -> tuple[Tensor | None, ...]:
+        features, weight, logits, labels, stats, low, b, ends = ctx.saved_tensors
         # The adjoint kernel zeros any aligned vocabulary padding before the GEMMs.
-        grad = projection.new_empty((logits.size(0), projection.size(0)))
+        grad = weight.new_empty(
+            (logits.size(0), b.size(1) if b is not None else weight.size(0))
+        )
         with torch.cuda.device(logits.device):
             _adjoint(
                 logits, labels, stats, upstream.contiguous(), grad, softcap=ctx.softcap
             )
-        dx = grad @ projection
-        dw = (grad.T @ features)[: logits.size(1)] if features is not None else None
+        dlow = db = None
+        if b is not None:
+            assert low is not None
+            dlow = F.grouped_mm(grad, b, offs=ends)
+            db = F.grouped_mm(grad.T, low, offs=ends)
+            grad = grad[:, : weight.size(0)]
+        dx = grad @ weight
+        dw = grad.T @ features if features is not None else None
         dbias = grad.sum(0) if ctx.needs_input_grad[2] else None
-        return dx, dw, dbias, None, None, None
+        return dx, dw, dbias, None, None, dlow, db, None

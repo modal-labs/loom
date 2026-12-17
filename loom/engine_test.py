@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import random
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import replace
@@ -15,7 +14,7 @@ from loom.engine import (
     PackedDocuments,
     _align_packed_batch,
     _deterministic,
-    _invariant_matmul,
+    _deterministic_training,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
@@ -47,49 +46,16 @@ def test_packed_loss_excludes_padding_and_document_boundaries() -> None:
     assert ids[masked.loss_mask].tolist() == [1, 6]
 
 
-def test_document_keys_are_stable_across_layouts_and_cp_padding() -> None:
-    ids = torch.arange(12).view(4, 3)
-    rows = Microbatch(ids, document_ids=("req-1/0", "req-1/1", "7", 7))
-    # Pin the encoding across workers and restarts, including the type tag.
-    assert rows._document_keys == (
-        -319466642643219022,
-        1951622076335447985,
-        -1225447490689758168,
-        7112189425074349470,
+def test_sr_seed_survives_padding() -> None:
+    ids = torch.arange(12).view(1, -1)
+    packed = PackedDocuments.from_lengths((2, 7, 3), "cpu")
+    batch = Microbatch(ids, packed=packed, sr_seed=2**64 - 1)
+    assert (
+        _align_packed_batch(batch, alignment=4, pad_token_id=0).sr_seed == batch.sr_seed
     )
-    packed = Microbatch(
-        ids.view(1, -1),
-        packed=PackedDocuments.from_lengths((2, 7, 3), "cpu"),
-        document_ids=(7, "req-1/0", "req-1/1"),
-    )
-    assert packed._document_keys == tuple(rows._document_keys[i] for i in (3, 0, 1))
-    padded = _align_packed_batch(packed, alignment=4, pad_token_id=0)
-    assert padded.input_ids.shape == (1, 16)
-    assert padded.document_ids == packed.document_ids
-    assert padded._document_keys == packed._document_keys
-
-
-def test_missing_document_ids_are_sampled_once_without_advancing_global_rng() -> None:
-    ids = torch.arange(6).view(2, 3)
-    torch_state = torch.get_rng_state()
-    python_state = random.getstate()
-    batch = Microbatch(ids)
-    masked = replace(batch, loss_mask=ids.ne(3))
-    assert masked.document_ids == batch.document_ids
-    assert masked._document_keys == batch._document_keys
-    assert len(set(batch._document_keys + Microbatch(ids)._document_keys)) == 4
-    assert torch.equal(torch.get_rng_state(), torch_state)
-    assert random.getstate() == python_state
-
-
-def test_document_ids_require_one_string_or_integer_per_document() -> None:
-    ids = torch.arange(6).view(1, -1)
-    packed = PackedDocuments.from_lengths((2, 4), "cpu")
-    for invalid in ((), (1,), ("a", "b", "c"), (True, "b")):
-        with pytest.raises(ValueError, match="document_ids"):
-            Microbatch(ids, packed=packed, document_ids=invalid)
-    with pytest.raises(ValueError, match="document_ids"):
-        Microbatch(ids, document_ids=(1, 2))
+    for invalid in (-1, 2**64, True):
+        with pytest.raises(ValueError, match="sr_seed"):
+            Microbatch(ids, sr_seed=invalid)
 
 
 def test_packed_microbatch_expands_document_slots_including_physical_padding() -> None:
@@ -214,7 +180,7 @@ def test_zero_targets_rejected_before_optimizer_step() -> None:
 
 
 @pytest.mark.gpu
-def test_invariant_matmul_restores_host_options_on_error() -> None:
+def test_deterministic_training_restores_host_options_on_error() -> None:
     cuda = torch.backends.cuda
 
     def settings() -> tuple[object, bool, bool]:
@@ -224,8 +190,9 @@ def test_invariant_matmul_restores_host_options_on_error() -> None:
             cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
         )
 
+    torch.cuda.init()
     previous = settings()
-    with pytest.raises(RuntimeError, match="injected"), _invariant_matmul():
+    with pytest.raises(RuntimeError, match="injected"), _deterministic_training():
         assert settings()[1:] == (False, False)
         raise RuntimeError("injected")
     assert settings() == previous

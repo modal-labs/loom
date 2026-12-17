@@ -146,9 +146,9 @@ def _check_peer(
         # Exercise a frozen pass and an odd rank in the same padded workspace.
         adapters = (None if biased else factors, factors)
 
-        def run(peer: bool, rng: SeedGenerator | None = None) -> list[Tensor]:
+        def run(peer: bool) -> list[Tensor]:
             apply = (
-                partial(run_moe, prepared, rounding_rng=rng)
+                partial(run_moe, prepared)
                 if peer
                 else partial(reference_moe, reference, group=group)
             )
@@ -279,24 +279,17 @@ def _check_peer(
             for name, a, b in zip(names, first, second, strict=True):
                 if name.startswith(("y", "dScores", "dDown")):
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
-            # The two outstanding forwards share the plan but can draw from a
-            # different generator without advancing or reconfiguring it.
-            after = seed_gen.state_dict()
-            call_rng = SeedGenerator(0, dev)
-            call_rng.load_state_dict(state)
-            plan.stochastic_rounding = False
-            replay = run(True, call_rng)
-            assert seed_gen.state_dict() == after
-            assert plan.rounding_rng is seed_gen and not plan.stochastic_rounding
+            seed_gen.load_state_dict(state)
+            replay = run(True)
             for a, b in zip(first, replay, strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
         prepared.close()
 
 
-def _check_owner_rounding(dev: torch.device) -> None:
+def _check_owner_rounding(dev: torch.device, *, routed: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
-    from ..rounding_rng import SeedGenerator
+    from ..rounding_rng import RoutedRounding, SeedGenerator
     from .blockscaled import NativeNVFP4Weight
     from .inkling_quant import InklingPackedWeight
     from .replicas import ReplicaPool, replicate_experts
@@ -318,18 +311,36 @@ def _check_owner_rounding(dev: torch.device) -> None:
     # Simulate an FSDP reshard. The old forward object is now unusable.
     shared = SeedGenerator(37, dev)
     reloaded = replace(fresh, rounding_rng=shared, grad_rng=shared)
-    stale = replace(weight(), reload=lambda: reloaded).with_rounding_rng(rng)
+    stale = replace(weight(), reload=lambda: reloaded if routed else fresh)
+    stream = RoutedRounding(
+        ids.view(-1, 2), ids.new_tensor([101 + group.rank()]), group.rank()
+    )
+
+    def bind(bank: NativeNVFP4Weight, gate: bool) -> NativeNVFP4Weight:
+        return bank.with_rounding_rng(replace(stream, gate=gate)) if routed else bank
+
     initial = rng.state_dict()
-    expected = [(fresh.materialize_adjoint(), rng.state_dict()) for _ in range(2)]
+    expected = [
+        (bind(fresh, gate).materialize_adjoint(), rng.state_dict())
+        for gate in (False, True)
+    ]
     pool = ReplicaPool(group, rounding_rng=shared)
     try:
         rng.load_state_dict(initial)
-        gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
+        gate, down, *_ = replicate_experts(
+            ids,
+            pool,
+            bind(stale, True),
+            bind(stale, False),
+            None,
+            None,
+            None,
+        )
         assert rng.state_dict() == initial
         for bank, (ref, advanced) in zip((down, gate), expected, strict=True):
             assert isinstance(bank, NativeNVFP4Weight)
             restored = bank.for_backward()()
-            assert restored.grad_rng is rng
+            assert isinstance(restored.grad_rng, RoutedRounding) == routed
             assert shared.state_dict()["block_offset"] == 0
             assert rng.state_dict() == advanced
             assert restored.shape == (6, 256, 128)
@@ -360,7 +371,8 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
-        _check_owner_rounding(dev)
+        _check_owner_rounding(dev, routed=False)
+        _check_owner_rounding(dev, routed=True)
         _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")

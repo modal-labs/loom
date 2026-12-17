@@ -129,51 +129,28 @@ def test_concurrent_streams_reserve_disjoint_blocks() -> None:
     assert starts == list(range(0, 96, 2))
 
 
-def test_document_streams_ignore_pack_order_and_root_cursor() -> None:
-    root = SeedGenerator(42)
-    keys = torch.tensor([-(1 << 63), 8, (1 << 63) - 1])
-    a, b, c = root.for_documents(keys, layer_index=7)
-    a.reserve_rounding(123)
-    target = b.reserve_rounding(129).snapshot()
-    assert c.state_dict()["block_offset"] == 0
-    assert root.state_dict() == {"seed": 42, "block_offset": 0}
-    root.reserve(12345)
-    replay, other = root.for_documents(keys[[1, 0]], layer_index=7)
-    assert replay.state_dict()["seed"] == target.seed.item()
-    assert replay.state_dict()["block_offset"] == 0
-    assert other.state_dict()["seed"] == a.state_dict()["seed"]
-    (next_layer,) = root.for_documents(keys[1:2], layer_index=8)
-    assert len({child.state_dict()["seed"] for child in (a, b, c, next_layer)}) == 4
-    root.load_state_dict({"seed": 43, "block_offset": 0})
-    assert root.for_documents(keys, 7)[1].state_dict()["seed"] != target.seed.item()
+def test_routed_counters_follow_layer_projection_and_logical_position() -> None:
+    from .rounding_rng import RoutedRounding, layer_seed
 
+    seed = torch.tensor([-(1 << 63)])
+    key = layer_seed(seed, 5)
+    assert key != layer_seed(seed, 6)
+    assert key != layer_seed(seed + 1, 5)
+    offsets = torch.tensor([7, (1 << 35) + 7, 7]) << 20
+    routes = torch.stack((key.expand_as(offsets), offsets), 1)
+    down = RoutedRounding(routes, key, rank=1)
+    gate = RoutedRounding(routes, key, rank=1, gate=True)
+    dy = down.reserve_rounding(3 * 64)
+    dg = gate.reserve_rounding(3 * 128)
+    assert torch.equal(dy.seed, key.view(torch.uint64).expand(3))
+    assert torch.equal(dg.seed, dy.seed)
+    assert dy.block_offset.tolist() == offsets.tolist()
+    assert dg.block_offset.tolist() == [i + (1 << 62) for i in offsets.tolist()]
 
-@pytest.mark.gpu
-def test_cuda_document_streams_match_cpu() -> None:
-    seed = (1 << 64) - 1
-    keys = torch.arange(-135, 133, dtype=torch.int64) * (1 << 48)
-    reference = SeedGenerator(seed).for_documents(keys, layer_index=299)
-    actual = SeedGenerator(seed, "cuda").for_documents(keys.cuda(), layer_index=299)
-    assert torch.equal(
-        torch.stack([g.reserve(4).seed for g in actual]).cpu(),
-        torch.stack([g.reserve(4).seed for g in reference]),
-    )
-
-
-def test_cp_peers_share_weight_seed_and_disjoint_activation_counters() -> None:
-    leader, peer = SeedGenerator((1 << 64) - 1), SeedGenerator(308)
-    ids = torch.tensor([51, 51, 52])
-    seeds = peer.document_seeds(ids, 5, seed=leader.seed_tensor())
-    assert torch.equal(seeds, leader.document_seeds(ids, 5))
-    assert not torch.equal(seeds, peer.document_seeds(ids, 5))
-    addresses = torch.tensor([(93 << 42) | i for i in (7, (1 << 35) + 7, 7)])
-    rng = peer.for_routes(torch.stack((seeds, addresses), 1))
-    down = rng.reserve_rounding(3 * 64)
-    gate = rng.reserve_rounding(3 * 128)
-    assert torch.equal(down.seed, seeds.view(torch.uint64))
-    assert torch.equal(gate.seed, down.seed)
-    assert down.block_offset.tolist() == [7 << 20, (1 << 55) + (7 << 20), 7 << 20]
-    assert gate.block_offset.tolist() == [
-        i + (1 << 62) for i in down.block_offset.tolist()
-    ]
-    assert peer.state_dict() == {"seed": 308, "block_offset": 0}
+    # Changing EP degree preserves a global expert's weight draws.
+    smaller_shard = RoutedRounding(routes.flip(0), key, rank=2)
+    w = down.reserve_weights(128)
+    same = smaller_shard.reserve_weights(64)
+    assert w.seed == same.seed
+    assert w.block_offset.item() == same.block_offset.item() == (2 << 62) + 8
+    assert gate.reserve_weights(128).block_offset.item() == (3 << 62) + 8

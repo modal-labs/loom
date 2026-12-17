@@ -186,13 +186,13 @@ def relative_fa4_backward(
     lse: Tensor,
     do: Tensor,
     dl: Tensor,
-    lengths: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Differentiate a packed local window with a frozen rank-16 lag table."""
     _, t, h, d = q.shape
     width = bank.size(1)
+    lengths, kv_lengths = zip(*pairs, strict=True)
     g = _groups(t, len(lengths))
-    kv_lengths = (lengths[0] + k.size(1) - t, *lengths[1:])
     cu = _offsets(lengths, q.device)
     ck = _offsets(kv_lengths, q.device)
     # A block-diagonal weight produces adjacent query lanes with the same

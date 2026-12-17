@@ -9,9 +9,9 @@ from tokenizers import Tokenizer, models
 from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments
+from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.layers.context import contiguous_context
-from loom.parallelism import ContextShard, ContiguousShard
+from loom.parallelism import ContiguousShard
 
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -80,13 +80,12 @@ def _check_rows(rank: int, directory: Path) -> None:
         # shard can contain fewer tokens than the rolling n-gram history.
         packed = PackedDocuments.from_lengths((8, 4), "cpu")
         ids = torch.cat((ids[:, :7], ids[:, :1], ids[:, 7:]), dim=1)
-        cols = torch.tensor(
-            [2 * rank, 2 * rank + 1, 6 - 2 * rank, 7 - 2 * rank, 8 + rank, 11 - rank]
-        )
+        batch = Microbatch(torch.arange(ids.size(1))[None], packed=packed)
+        local = prepare_microbatch(batch, group)
+        cols = local["input_ids"][0]
         mask = torch.arange(ids.size(1))[None] == 9
         expected = layer.hash_ids(ids, packed.position_ids, image_mask=mask)
-        zigzag = ContextShard(group, packed.position_ids[:, cols], packed, 2 * rank, 12)
-        with contiguous_context(zigzag, per_document=True) as layout:
+        with contiguous_context(local["context_parallel"]) as layout:
             shard = layout.shard
             assert shard is not None
             rows = layer.hash_ids(

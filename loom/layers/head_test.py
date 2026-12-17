@@ -1,19 +1,13 @@
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from copy import deepcopy
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import (
-    Microbatch,
-    _deterministic_training,
-    _invariant_matmul,
-    train_step,
-)
+from loom.engine import Microbatch, _deterministic_training, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import chunked_target_logprobs
@@ -110,8 +104,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
     head = LoRALinear(
         base.requires_grad_(False), 16, num_adapters=5, slot_ranks=(16, 16, 0, 8, 4)
     )
-    # Reuse the packed base for slots 0 and 1, then handle an omitted head
-    # and a rank change. Slot 4 remains idle.
+    # Exercise an omitted head, a rank change and a completely idle slot.
     slots = torch.tensor([[0] * 7 + [1] * 4 + [2] * 2 + [3] * 4], device="cuda")
     ids = torch.randint(vocab_size, slots.shape, device="cuda")
     route = AdapterRouting.from_tokens(slots, ids, head.num_adapters)
@@ -199,64 +192,23 @@ def test_chunked_head_packed_adapter_matches_standalone(device: str) -> None:
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     base = torch.nn.Linear(width, 2176, bias=False, device=device, dtype=dtype)
     head = LoRALinear(
-        base.requires_grad_(False), 8, num_adapters=3, slot_ranks=(8, 32, 16)
+        base.requires_grad_(False), 8, num_adapters=3, slot_ranks=(8, 7, 32)
     )
-    adapter = head.adapter_for_slot(1)
-    torch.nn.init.normal_(adapter.lora_B.weight, std=0.03)
-    # The prefix shifts chunk boundaries. Omitting the last masked prediction
-    # would also turn the final two-row projection into a matrix-vector product.
-    slots = torch.tensor([[0] * 43 + [1] * 258 + [2] * 17], device=device)
-    ids = torch.randint(2176, slots.shape, device=device)
-    states = torch.randn(*ids.shape, width, device=device, dtype=dtype)
-
-    def evaluate(rows: slice) -> tuple[torch.Tensor, ...]:
-        x = states[:, rows].clone().requires_grad_()
-        labels, layout = ids[:, rows], slots[:, rows]
-        route = AdapterRouting.from_tokens(layout, labels, 3)
-        mask = layout[:, 1:] == layout[:, :-1]
-        with use_adapter_routing(route):
-            scores = chunked_target_logprobs(x, head, labels, 128)
-            loss = chunked_target_logprobs(
-                x, head, labels, 128, target_mask=mask, loss_scale=1.0
-            )
-        selected = scores[mask & (layout[:, 1:] == 1)]
-        # Check both the immediate SFT adjoint and checkpointed score replay
-        # after the model's routing context has exited.
-        inputs = x, adapter.lora_A.weight, adapter.lora_B.weight
-        results = [selected]
-        for objective in (loss, -selected.sum()):
-            dx, da, db = torch.autograd.grad(objective, inputs)
-            results.extend((dx[layout == 1], da, db))
-        return tuple(results)
-
-    with _deterministic_training():
-        packed = evaluate(slice(None))
-        solo = evaluate(slice(43, 43 + 258))
-    torch.testing.assert_close(packed, solo, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=80))]
-)
-def test_repeated_head_slot_keeps_gradients_separate_per_document(device: str) -> None:
-    torch.manual_seed(134)
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    base = torch.nn.Linear(512, 1024, bias=False, device=device, dtype=dtype)
-    head = LoRALinear(base.requires_grad_(False), 7, num_adapters=2, slot_ranks=(7, 8))
     params = []
-    for slot in range(2):
+    for slot in range(3):
         f = head.adapter_for_slot(slot)
         torch.nn.init.normal_(f.lora_B.weight, std=0.03)
         params.append((f.lora_A.weight, f.lora_B.weight))
 
-    # Both ranks have one-row tails, including the cuBLASLt 7 x 1 edge case.
-    spans = ((0, 0, 129), (0, 129, 134), (1, 134, 263))
-    ids = torch.randint(1024, (1, 263), device=device)
-    slots = torch.zeros_like(ids)
-    slots[:, 134:] = 1
-    states = torch.randn(1, 263, 512, device=device, dtype=dtype)
+    # Odd rank, shared slot and both one- and two-row final projections.
+    spans = ((0, 0, 43), (1, 43, 172), (1, 172, 177), (2, 177, 435))
+    ids = torch.randint(2176, (1, 435), device=device)
+    slots = torch.tensor([[0] * 43 + [1] * 134 + [2] * 258], device=device)
+    states = torch.randn(*ids.shape, width, device=device, dtype=dtype)
 
-    def evaluate(parts: tuple[tuple[int, int, int], ...]) -> list[torch.Tensor]:
+    def evaluate(
+        parts: tuple[tuple[int, int, int], ...],
+    ) -> list[tuple[torch.Tensor, ...]]:
         start, stop = parts[0][1], parts[-1][2]
         x = states[:, start:stop].clone().requires_grad_()
         labels = ids[:, start:stop]
@@ -265,20 +217,33 @@ def test_repeated_head_slot_keeps_gradients_separate_per_document(device: str) -
             tuple(hi - lo for _, lo, hi in parts),
             tuple(slot for slot, _, _ in parts),
         )
+        mask = torch.ones_like(labels[:, 1:], dtype=torch.bool)
+        mask[:, [hi - 1 for _, _, hi in route.spans[:-1]]] = False
         with route.accumulate_documents(params) as docs, use_adapter_routing(docs):
+            if parts == spans:
+                # A long document's tail can share a chunk with the next document.
+                widths = [c.slots.numel() for c in docs.chunks(128)]
+                assert widths == [43, 128, 6, 128, 128, 2]
+            scores = chunked_target_logprobs(x, head, labels, 128)
             loss = chunked_target_logprobs(
-                x, head, labels, 128, target_ids=labels, loss_scale=1.0
+                x, head, labels, 128, target_mask=mask, loss_scale=1.0
             )
             inputs = [
                 docs.weights(i).get(p, p)
                 for i, (slot, _, _) in enumerate(parts)
                 for p in params[slot]
             ]
-            return list(torch.autograd.grad(loss, inputs))
+        # Check the immediate SFT adjoint and replay outside the routing context.
+        results = [[scores[0, lo : hi - 1]] for _, lo, hi in route.spans]
+        for objective in (loss, -scores[mask].sum()):
+            dx, *dw = torch.autograd.grad(objective, (x, *inputs))
+            for i, (_, lo, hi) in enumerate(route.spans):
+                results[i].extend((dx[0, lo:hi], *dw[2 * i : 2 * i + 2]))
+        return list(map(tuple, results))
 
-    with _invariant_matmul() if device == "cuda" else nullcontext():
+    with _deterministic_training():
         packed = evaluate(spans)
-        solo = [grad for span in spans for grad in evaluate((span,))]
+        solo = [evaluate((span,))[0] for span in spans]
     torch.testing.assert_close(packed, solo, rtol=0, atol=0)
 
 

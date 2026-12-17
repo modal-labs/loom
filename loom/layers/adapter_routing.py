@@ -16,6 +16,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
+from ..kernels.rounding_rng import layer_seed
 
 if TYPE_CHECKING:
     from ..kernels.moe.grouped_linear import DocumentFactors
@@ -28,8 +29,8 @@ class DocumentRoutes:
     """Inputs to one packed MoE invocation, including its backward graph."""
 
     factors: DocumentFactors | None
-    rng: SeedGenerator | None
-    seeds: Tensor | None  # [local tokens, 2], layer seed and document-relative row
+    seed: Tensor | None
+    positions: Tensor | None
     capacity: int
 
 
@@ -42,8 +43,6 @@ class ExpertDocuments:
     slots: Tensor
     token_documents: Tensor
     weights: tuple[Mapping[Tensor, Tensor], ...] = ()
-    rounding_rng: SeedGenerator | None = None
-    local_keys: Tensor | None = None
     positions: Tensor | None = None
     contiguous_positions: Tensor | None = None
     seed: Tensor | None = None
@@ -51,32 +50,21 @@ class ExpertDocuments:
     def routes(
         self, factors: DocumentFactors | None, layer_index: int
     ) -> DocumentRoutes:
-        rng = self.rounding_rng
-        seeds = None
-        if rng is not None:
-            assert self.local_keys is not None and self.positions is not None
-            seeds = torch.stack(
-                (
-                    rng.document_seeds(self.local_keys, layer_index, seed=self.seed),
-                    self.positions,
-                ),
-                dim=1,
-            )
-        return DocumentRoutes(factors, rng, seeds, self.slots.numel())
+        seed = layer_seed(self.seed, layer_index) if self.seed is not None else None
+        return DocumentRoutes(factors, seed, self.positions, self.slots.numel())
 
     @classmethod
     def prepare(
         cls,
         routing: AdapterRouting,
         group: dist.ProcessGroup | None,
-        cp: int,
+        context_group: dist.ProcessGroup | None,
         adapters: int,
         *,
         rounding_rng: SeedGenerator | None = None,
-        document_keys: Tensor | None = None,
-        seed: Tensor | None = None,
-        cp_rank: int = 0,
+        sr_seed: int | None = None,
     ) -> ExpertDocuments:
+        cp = context_group.size() if context_group is not None else 1
         docs = tuple((slot, stop - start) for slot, start, stop in routing.spans)
         sources = (docs,)
         start = 0
@@ -120,12 +108,27 @@ class ExpertDocuments:
         rows = torch.arange(routing.slots.numel(), device=metadata.device)
         segment = torch.searchsorted(offsets, rows, right=True) - 1
         tokens = ids.index_select(0, segment)
-        keys = positions = contiguous = None
+        seed = positions = contiguous = None
+        if not torch.is_grad_enabled():
+            rounding_rng = None
         if rounding_rng is not None:
-            assert document_keys is not None
-            keys = document_keys.index_select(0, segment)
+            if sr_seed is None:
+                draw = rounding_rng.reserve(4)
+                seed = (
+                    draw.seed.view(torch.int64) + draw.block_offset.view(torch.int64)
+                ).reshape(1)
+            else:
+                seed = (
+                    torch.tensor([sr_seed], dtype=torch.uint64, device="cpu")
+                    .view(torch.int64)
+                    .to(rows.device, non_blocking=True)
+                )
+            if context_group is not None:
+                dist.broadcast(seed, group=context_group, group_src=0)
             positions = rows - offsets.index_select(0, segment)
             if cp > 1:
+                assert context_group is not None
+                cp_rank = context_group.rank()
                 # Undo the document-relative zigzag. Rank r holds the r-th
                 # chunk and its mirror at the other end of each document.
                 halves = offsets.diff(append=offsets.new_tensor([rows.numel()])) // 2
@@ -140,8 +143,6 @@ class ExpertDocuments:
             order,
             padded,
             tokens,
-            rounding_rng=rounding_rng,
-            local_keys=keys,
             positions=positions,
             contiguous_positions=contiguous,
             seed=seed,
@@ -177,11 +178,6 @@ class AdapterRouting:
         """Share the active span boundaries across grouped projections."""
         ends = [stop for _, _, stop in self.spans]
         return self.slots.new_tensor(ends, dtype=torch.int32)
-
-    @cached_property
-    def sizes(self) -> tuple[Tensor, ...]:
-        """One device-side end offset per span for single-group GEMMs."""
-        return self.ends.diff(prepend=self.ends.new_zeros(1)).split(1)
 
     @classmethod
     def from_documents(
@@ -277,15 +273,27 @@ class AdapterRouting:
         return cls(flat, spans)
 
     def chunks(self, width: int) -> Iterator[AdapterRouting]:
-        """Restart head chunks at each span, retaining its document weights."""
+        """Pack adjacent spans without moving any document's own chunk cuts."""
+        spans: list[tuple[int, int, int]] = []
+        start = first = 0
+
+        def chunk() -> AdapterRouting:
+            return AdapterRouting(
+                self.slots[start : start + spans[-1][2]],
+                tuple(spans),
+                self.document_weights[first : first + len(spans)],
+            )
+
         for index, (slot, lo, hi) in enumerate(self.spans):
-            for start in range(lo, hi, width):
-                stop = min(start + width, hi)
-                yield AdapterRouting(
-                    self.slots[start:stop],
-                    ((slot, 0, stop - start),),
-                    self.document_weights[index : index + 1],
-                )
+            for left in range(lo, hi, width):
+                right = min(left + width, hi)
+                if spans and right - start > width:
+                    yield chunk()
+                    start, first = left, index
+                    spans.clear()
+                spans.append((slot, left - start, right - start))
+        if spans:
+            yield chunk()
 
 
 class _DocumentWeights(Function):

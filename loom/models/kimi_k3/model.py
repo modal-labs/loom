@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 from torch import Tensor, nn
 
 from loom.kernels.attention.residual import residual_attention
-from loom.layers.context import DecoderContext, SegmentedShard, contiguous_context
+from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
@@ -190,7 +190,6 @@ class KimiK3(FP4Model):
                     factors.lora_A.to(device)
                     factors.lora_B.to(device)
         self.attach_expert_lora(configs)
-        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
@@ -227,18 +226,10 @@ class KimiK3(FP4Model):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        with contiguous_context(
-            context_parallel, per_document=self.document_lora
-        ) as layout:
-            if images is not None and isinstance(layout.shard, SegmentedShard):
-                # Image offsets refer to the original zigzag owners.
-                x = layout.to_contiguous(
-                    images.inject(self.embed_tokens(input_ids), zigzag=True)
-                )
-            else:
-                x = self.embed_tokens(layout.to_contiguous(input_ids))
-                if images is not None:
-                    x = images.inject(x)
+        with contiguous_context(context_parallel) as layout:
+            x = layout.inject(
+                self.embed_tokens(layout.to_contiguous(input_ids)), images
+            )
             out = self._decode(x, packed, layout)
             return layout.restore(out)
 

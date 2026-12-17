@@ -23,7 +23,6 @@ from .residual import HyperConnection, inject
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.multimodal import ImageBatch
     from loom.train import TrainingConfig
 
 
@@ -71,8 +70,8 @@ class Qwen4Decoder(Decoder):
         self.streams = c.hc_count
         self.hyper_connection_mixer = HyperConnection(c, use_combine=False)
 
-    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
-        return super().embed(ids, images).repeat(1, 1, self.streams)
+    def expand_streams(self, hidden: Tensor) -> Tensor:
+        return hidden.repeat(1, 1, self.streams)
 
     def finish(self, hidden: Tensor) -> Tensor:
         return self.hyper_connection_mixer(hidden)[0]

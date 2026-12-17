@@ -46,15 +46,17 @@ update. Tests hold hardware, parallelism and precision fixed. A custom loss
 that combines documents can couple their gradients. Standalone SFT uses a
 global token mean, so changing the number of labels changes its scale.
 
-Pass a tuple of stable strings or integers as `Microbatch.document_ids`,
-one per packed document or input row. For example, use
-`document_ids=("req-73/0", "req-73/1")` for two repetitions of one request.
-Loom derives independent Philox streams from the document ID, logical layer
-(including repeated passes in Inkling) and the seed on the first rank of the
-document's CP group. With stochastic rounding, reuse IDs to replay a gradient.
-When IDs are omitted, Loom samples fresh ones at microbatch construction
-and preserves them through sorting and splitting. Use explicit IDs to replay
-across separately constructed microbatches and restarts.
+Set `Microbatch(..., sr_seed=42)` to replay stochastic rounding in the
+LoRA expert backward pass. The seed is an unsigned 64-bit integer. By
+default each backward call draws a new seed from the checkpointed RNG.
+For a repacking comparison use the same seed on every contributing
+microbatch, including on other expert ranks. Sorting keeps distinct seeds
+in separate packs. The seed has no effect on forward scores.
+
+Philox draws depend on the logical layer and projection. Within a microbatch,
+activation draws use document-relative token position and route choice, so
+matching positions in different documents share draws. Each NVFP4 expert
+uses one rounded weight transpose per projection for the entire pack.
 
 Each MoE layer dispatches the pack once and can replay its CUDA graphs
 as the document mix changes. With EP, the expert owner reads routed rows
@@ -62,14 +64,11 @@ from its peers and computes each document's LoRA weight gradients in a
 fixed order. This costs peer bandwidth and temporary storage. FSDP still
 shards the base weights. Loom keeps trainable LoRA parameters local to
 each replica or expert owner until the optimizer step, including for a
-single slot. This increases memory use for single-slot FSDP. For NVFP4
-experts with stochastic weight conversion, the backward pass also converts
-a weight transpose for each active expert and document. Short documents
-can make that conversion a significant fraction of the step.
+single slot. This increases memory use for single-slot FSDP.
 
 On Blackwell, the routed GDN and KDA paths move context cuts to 64-token
 boundaries within each document and pass FP32 state in rank order. Sliding
-attention keeps key tiles aligned to the document. [Prefix tests](prefix_test.py)
+attention keeps key tiles aligned to the document. [Prefix tests](batch_invariance_test.py)
 compare scores before and after appending text. Exact agreement with an
 external sampler also requires matching its kernels, weights, and log-probability
 calculation.

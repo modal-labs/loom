@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.attention.cp_exchange import left_halo
+from loom.kernels.attention.cp_exchange import halo_indices, left_halo, prepend_halos
 from loom.layers.context import SegmentedShard
 from loom.layers.host_embedding import MXFP8Embedding
 
@@ -150,35 +150,29 @@ class Engram(nn.Module):
         context_parallel: ContextShard | None = None,
         image_mask: Tensor | None = None,
     ) -> Tensor:
-        if isinstance(context_parallel, SegmentedShard):
-            # Carry each n-gram history across ranks within its own document.
-            rows = []
-            start = 0
-            for shard in context_parallel.parts:
-                end = start + shard.position_ids.size(1)
-                mask = image_mask[:, start:end] if image_mask is not None else None
-                rows.append(
-                    self.hash_ids(ids[:, start:end], shard.position_ids, shard, mask)
-                )
-                start = end
-            return torch.cat(rows, dim=1)
         tokens = self.token_map[ids]
         # Carry the image boundary through the halo, including when an image
         # ends exactly at the start of another context rank's text.
         if image_mask is not None:
             tokens = tokens.masked_fill(image_mask, -1)
         n = self.config.engram_max_ngram_size - 1
-        prefix = left_halo(tokens, n, context_parallel)
-        if prefix is None:
-            prefix = tokens.new_full((tokens.size(0), n), self.pad)
-        history = torch.cat((prefix, tokens), 1)
+        if isinstance(context_parallel, SegmentedShard):
+            widths = context_parallel.document_widths
+            history = prepend_halos(tokens, n, context_parallel, widths)
+            index = halo_indices(widths, n, ids.device)
+        else:
+            prefix = left_halo(tokens, n, context_parallel)
+            if prefix is None:
+                prefix = tokens.new_full((tokens.size(0), n), self.pad)
+            history = torch.cat((prefix, tokens), 1)
+            index = torch.arange(n, history.size(1), device=ids.device)
         blocked = image_mask
         current = tokens if blocked is None else tokens.masked_fill(blocked, self.pad)
         rolling = current * self.multipliers[0]
         hashes = []
         for delay in range(1, n + 1):
             # Discard halo tokens across document boundaries.
-            previous = history[:, n - delay : -delay]
+            previous = history.index_select(1, index - delay)
             discard = positions < delay
             if blocked is not None:
                 blocked = blocked | (previous == -1)

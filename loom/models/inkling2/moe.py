@@ -12,12 +12,11 @@ from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.inkling_quant import InklingPackedWeight
-from loom.layers.adapter_routing import current_adapter_routing
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..moe import run_packed_experts
+from ..moe import run_experts
 
 if TYPE_CHECKING:
     from safetensors import safe_open
@@ -77,7 +76,6 @@ class _Gate(nn.Module):
                 x.is_cuda
                 and x.dtype == self.weight.dtype == torch.bfloat16
                 and not self.weight.requires_grad
-                and current_adapter_routing() is not None
             ):
                 scores = _RouterProjection.apply(x, self.weight).sigmoid()
             else:
@@ -247,17 +245,13 @@ class MoE(nn.Module):
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
         rows = x.reshape(-1, x.size(-1))
         ids, scores = self.gate(rows)
-        routing = current_adapter_routing()
-        if routing is not None and routing.experts is not None:
-            return run_packed_experts(
-                self.plan,
-                routing,
-                rows,
-                ids,
-                scores,
-                self.w13,
-                self.w2,
-                layer_index=layer_index,
-                adapter=None,
-            ).view_as(x)
-        return run_moe(self.plan, rows, ids, scores, self.w13, self.w2).view_as(x)
+        return run_experts(
+            self.plan,
+            rows,
+            ids,
+            scores,
+            self.w13,
+            self.w2,
+            layer_index=layer_index,
+            adapter=None,
+        ).view_as(x)

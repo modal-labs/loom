@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import lru_cache
 from itertools import accumulate
 
@@ -85,15 +86,22 @@ def sparse_mla(
     """
     if pad := -indices.size(-1) % 128:
         indices = F.pad(indices, (0, pad), value=-1)
-    if not query_lengths and not kv_lengths:
-        return _SparseMLA.apply(q, kv, indices, sinks, scale, ())
-    if (
+    if (query_lengths or kv_lengths) and (
         len(query_lengths) != len(kv_lengths)
         or sum(query_lengths) != len(q)
         or sum(kv_lengths) != len(kv)
     ):
         raise ValueError("sparse attention lengths must cover all queries and keys")
 
+    return _SparseMLA.apply(q, kv, indices, sinks, scale, query_lengths, kv_lengths)
+
+
+def _workspace_ranges(
+    query_lengths: tuple[int, ...], kv_lengths: tuple[int, ...]
+) -> Iterator[tuple[slice, slice, tuple[int, ...]]]:
+    if not query_lengths:
+        yield slice(None), slice(None), ()
+        return
     # Cap both padded query rows and 128-plane dKV workspace (~2.25 GiB
     # at D576). A document over the bound keeps its own shape and uses
     # cuDNN's compact records layout.
@@ -103,7 +111,6 @@ def sparse_mla(
         for n, keys in zip(query_lengths, kv_lengths, strict=True)
     )
     q_start = k_start = first = used = 0
-    outputs = []
     for stop, size in enumerate(sizes, 1):
         used += size
         if stop < len(sizes) and used + sizes[stop] <= limit:
@@ -111,21 +118,12 @@ def sparse_mla(
         lengths = query_lengths[first:stop]
         q_end = q_start + sum(lengths)
         k_end = k_start + sum(kv_lengths[first:stop])
-        ids = indices[q_start:q_end]
-        if k_start:
-            ids = torch.where(ids >= 0, ids - k_start, -1)
-        outputs.append(
-            _SparseMLA.apply(
-                q[q_start:q_end],
-                kv[k_start:k_end],
-                ids,
-                sinks,
-                scale,
-                lengths if used <= limit else (),
-            )
+        yield (
+            slice(q_start, q_end),
+            slice(k_start, k_end),
+            lengths if used <= limit else (),
         )
         first, q_start, k_start, used = stop, q_end, k_end, 0
-    return torch.cat(outputs) if len(outputs) > 1 else outputs[0]
 
 
 @lru_cache(maxsize=16)
@@ -151,6 +149,7 @@ class _SparseMLACtx(FunctionCtx):
     scale: float
     deterministic: bool
     query_lengths: tuple[int, ...]
+    kv_lengths: tuple[int, ...]
 
 
 class _SparseMLA(Function):
@@ -164,6 +163,7 @@ class _SparseMLA(Function):
         sinks: Tensor,
         scale: float,
         query_lengths: tuple[int, ...],
+        kv_lengths: tuple[int, ...],
     ) -> Tensor:
         from cudnn.deepseek_sparse_attention import sparse_attention_forward_wrapper
 
@@ -173,60 +173,85 @@ class _SparseMLA(Function):
         out = result["out"]
         ctx.save_for_backward(q, kv, indices, sinks, out, result["lse"])
         ctx.scale = scale
-        ctx.query_lengths = query_lengths
+        ctx.query_lengths, ctx.kv_lengths = query_lengths, kv_lengths
         ctx.deterministic = torch.are_deterministic_algorithms_enabled()
         return out
 
     @staticmethod
     def backward(ctx: _SparseMLACtx, dout: Tensor) -> tuple[Tensor | None, ...]:
-        from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
+        # Forward uses a single packed call. Bound only the much larger
+        # deterministic dKV workspace, with cuts between disjoint KV ranges.
+        saved = ctx.saved_tensors
+        outputs = [
+            _backward(ctx, saved, dout, q, k, lengths)
+            for q, k, lengths in _workspace_ranges(ctx.query_lengths, ctx.kv_lengths)
+        ]
+        if len(outputs) == 1:
+            dq, dkv, ds = outputs[0]
+        else:
+            queries, keys, sinks = zip(*outputs, strict=True)
+            dq, dkv, ds = torch.cat(queries), torch.cat(keys), torch.stack(sinks).sum(0)
+        return dq, dkv, None, ds, None, None, None
 
-        q, kv, indices, sinks, out, lse = ctx.saved_tensors
-        # Many queries select the same keys. On Blackwell, recording dKV
-        # contributions avoids serializing those writers in cuDNN's chain.
-        mode = "records"
-        if ctx.deterministic:
-            sm = torch.cuda.get_device_capability(q.device)[0]
-            if sm == 9:
-                mode = "shards"
-            elif sm == 10 and q.shape[1:] == (96, 576) and kv.size(0) > 16384:
-                # cuDNN's H96 two-CTA kernel ignores "records" and allocates
-                # private dKV planes (54 GiB at 256K). One masked 64-key tile
-                # selects the generic records kernel without changing attention.
-                indices = F.pad(indices, (0, 64), value=-1)
-        restore = None
-        if ctx.query_lengths and ctx.deterministic:
+
+def _backward(
+    ctx: _SparseMLACtx,
+    saved: tuple[Tensor, ...],
+    dout: Tensor,
+    queries: slice,
+    keys: slice,
+    widths: tuple[int, ...],
+) -> tuple[Tensor, Tensor, Tensor]:
+    from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
+
+    q, kv, indices, sinks, out, lse = saved
+    q, kv, indices = q[queries], kv[keys], indices[queries]
+    out, dout, lse = out[queries], dout[queries], lse[queries]
+    if keys.start:
+        indices = torch.where(indices >= 0, indices - keys.start, -1)
+    # Many queries select the same keys. On Blackwell, recording dKV
+    # contributions avoids serializing those writers in cuDNN's chain.
+    mode = "records"
+    if ctx.deterministic:
+        sm = torch.cuda.get_device_capability(q.device)[0]
+        if sm == 9:
             mode = "shards"
-            if sm == 10 and q.size(1) in (96, 128):
-                # Keep the same generic M64 kernel when another document
-                # changes the maximum index count in a pack.
-                indices = F.pad(indices, (0, 64), value=-1)
-            total, restore = _aligned_queries(
-                ctx.query_lengths, torch.cuda.current_stream(q.device)
-            )
-            if restore is not None:
-
-                def pad(x: Tensor, value: int = 0) -> Tensor:
-                    assert restore is not None
-                    return x.new_full((total, *x.shape[1:]), value).index_copy_(
-                        0, restore, x
-                    )
-
-                q, out, dout, lse = pad(q), pad(out), pad(dout), pad(lse)
-                indices = pad(indices, -1)
-        result = sparse_attention_backward_wrapper(
-            q,
-            kv,
-            out,
-            dout,
-            lse,
-            sinks,
-            indices,
-            softmax_scale=ctx.scale,
-            deterministic=ctx.deterministic,
-            deterministic_dkv_mode=mode,
-        )
-        dq = result["dq"]
+        elif sm == 10 and q.shape[1:] == (96, 576) and kv.size(0) > 16384:
+            # cuDNN's H96 two-CTA kernel ignores "records" and allocates
+            # private dKV planes (54 GiB at 256K). One masked 64-key tile
+            # selects the generic records kernel without changing attention.
+            indices = F.pad(indices, (0, 64), value=-1)
+    restore = None
+    if widths and ctx.deterministic:
+        mode = "shards"
+        if sm == 10 and q.size(1) in (96, 128):
+            # Keep the same generic M64 kernel when another document
+            # changes the maximum index count in a pack.
+            indices = F.pad(indices, (0, 64), value=-1)
+        total, restore = _aligned_queries(widths, torch.cuda.current_stream(q.device))
         if restore is not None:
-            dq = dq.index_select(0, restore)
-        return dq, result["dkv"], None, result["d_sink"], None, None
+
+            def pad(x: Tensor, value: int = 0) -> Tensor:
+                assert restore is not None
+                return x.new_full((total, *x.shape[1:]), value).index_copy_(
+                    0, restore, x
+                )
+
+            q, out, dout, lse = pad(q), pad(out), pad(dout), pad(lse)
+            indices = pad(indices, -1)
+    result = sparse_attention_backward_wrapper(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        sinks,
+        indices,
+        softmax_scale=ctx.scale,
+        deterministic=ctx.deterministic,
+        deterministic_dkv_mode=mode,
+    )
+    dq = result["dq"]
+    if restore is not None:
+        dq = dq.index_select(0, restore)
+    return dq, result["dkv"], result["d_sink"]

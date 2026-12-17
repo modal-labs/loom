@@ -111,6 +111,7 @@ def reference_ep() -> Generator[None]:
     def run(plan: MoEPlan, *args: Any, **kwargs: Any) -> torch.Tensor:
         if plan.group is None:
             return run_moe(plan, *args, **kwargs)
+        kwargs.pop("routes", None)
         return reference_moe(
             replace(plan, group=None), *args, group=plan.group, **kwargs
         )
@@ -118,7 +119,7 @@ def reference_ep() -> Generator[None]:
     with (
         patch("loom.hardware.require_peer_access"),
         patch.object(GptOss, "reserve_peer_workspace", reserve),
-        patch.object(experts, "run_moe", run),
+        patch("loom.models.moe.run_moe", run),
     ):
         yield
 

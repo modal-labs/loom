@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from loom.kernels.recurrent_gate import FrozenRecurrentGate
-from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.context import contiguous_context
 
 from ..base import run_layer
 from .attention import Attention, ShortConv
@@ -302,19 +302,12 @@ class Decoder(nn.Module):
         documents: tuple[int, ...] | None = None,
         *,
         images: ImageBatch | None = None,
-        per_document: bool = False,
     ) -> Tensor:
         # All convolutions need adjacent tokens. Switch once around the stack.
-        with contiguous_context(context_parallel, per_document=per_document) as layout:
+        with contiguous_context(context_parallel) as layout:
             cp = layout.shard
-            if images is not None and isinstance(cp, SegmentedShard):
-                # The global image offsets still refer to the zigzag owners.
-                hidden = self.embed_norm(self.embed(ids))
-                hidden = layout.to_contiguous(images.inject(hidden, zigzag=True))
-            else:
-                hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
-                if images is not None:
-                    hidden = images.inject(hidden)
+            hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
+            hidden = layout.inject(hidden, images)
             sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
             return layout.restore(self._decode(hidden, sequence))
 

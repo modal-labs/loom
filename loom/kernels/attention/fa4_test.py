@@ -29,28 +29,13 @@ def test_fa4_window_includes_current_token() -> None:
 
 @pytest.mark.parametrize(("group", "pack"), [(3, 1), (6, 2), (8, 8)])
 def test_fa4_packed_backward_schedule(group: int, pack: int) -> None:
-    # FA4 selects a backward config entirely from host metadata. Cross the
-    # occupancy threshold on a simulated B300 without launching CUDA kernels.
     pytest.importorskip("flash_attn.cute.config")
-    gpu = SimpleNamespace(major=10, minor=3, multi_processor_count=148)
+    gpu = SimpleNamespace(major=10, minor=3)
     q = torch.empty(1, group * 4, 256, dtype=torch.bfloat16)
     k = torch.empty(1, 4, 256, dtype=torch.bfloat16)
     with patch("torch.cuda.get_device_properties", return_value=gpu):
-        solo, mixed = (
-            _grouped_backward_config(
-                q, k, k, n, local=False, deterministic=True, batch_invariant=True
-            )
-            for n in (1, 64)
-        )
-        assert solo is not None and solo == mixed
-        assert solo.pack_factor == pack and not solo.head_loop
-        # Ordinary short packs still get FA4's occupancy-based heuristic.
-        assert (
-            _grouped_backward_config(
-                q, k, k, 1, local=False, deterministic=True, batch_invariant=False
-            )
-            is None
-        )
+        config = _grouped_backward_config(q, k, k, local=False)
+        assert config.pack_factor == pack and not config.head_loop
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))
@@ -129,8 +114,7 @@ def test_fa4_wide_mqa_backward_is_repeatable() -> None:
 def test_gpt_oss_frozen_sink_packed_isolation() -> None:
     pytest.importorskip("flash_attn.cute")
     torch.manual_seed(81)
-    # CP4 rank 1 sees two mirrored chunks per document. One document uses
-    # two dense calls, while packing a neighbor uses one varlen call.
+    # CP4 rank 1 sees two mirrored chunks per document.
     pairs = ((1024, 2048), (1024, 7168), (512, 1024), (512, 3584))
     nq, nk = map(sum, zip(*pairs, strict=True))
     q, k, v = (
@@ -313,7 +297,6 @@ def test_fa4_packed_launch_bound_preserves_short_adjoint(d: int, dv: int) -> Non
                 None,
                 None,
                 PackedDocuments.from_lengths(lengths, q.device),
-                batch_invariant=True,
             )
             gradients = torch.autograd.grad(output, (q, k, v), dy)
             return tuple(x[:, :n] for x in (output, *gradients))

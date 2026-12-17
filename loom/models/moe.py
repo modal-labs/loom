@@ -12,7 +12,6 @@ from torch import Tensor, nn
 from loom.block_scaled_tensor import BlockScaledModule
 from loom.kernels.moe.router import gather_scores, sigmoid_topk
 from loom.layers.adapter_routing import (
-    AdapterRouting,
     current_adapter_routing,
 )
 from loom.layers.expert_lora import ExpertLoRA
@@ -97,7 +96,6 @@ class SigmoidRouter(nn.Module):
             self.e_score_correction_bias,
             self.top_k,
             cached,
-            batch_invariant=current_adapter_routing() is not None,
         )
         if routes is not None and cached is None:
             # Cache only the top-k probabilities and IDs, never full scores.
@@ -123,7 +121,7 @@ class ExpertBank(BlockScaledModule):
     """Local gate/up and down parameters with an optional expert adapter."""
 
     activation = MoEActivation.SWIGLU
-    layer_index: int
+    layer_index: int = 0
     training_grad_rng: SeedGenerator | None = None
     gate_up_proj: nn.Parameter
     down_proj: nn.Parameter
@@ -194,37 +192,19 @@ class ExpertBank(BlockScaledModule):
             # HF accumulates contributions in ascending expert order.
             indices, order = indices.sort(dim=1)
             scores = gather_scores(scores, order)
-        routing = current_adapter_routing()
-        if routing is not None and routing.experts is not None:
-            return run_packed_experts(
-                plan,
-                routing,
-                x,
-                indices,
-                scores,
-                *self.operands(),
-                layer_index=self.layer_index,
-                adapter=self.expert_lora,
-            )
-        factors, slots = (
-            self.expert_lora.routed_factors(indices, plan.group)
-            if self.expert_lora is not None
-            else (None, None)
-        )
-        return run_moe(
+        return run_experts(
             plan,
             x,
             indices,
             scores,
             *self.operands(),
-            lora=factors,
-            adapter_slots=slots,
+            layer_index=self.layer_index,
+            adapter=self.expert_lora,
         )
 
 
-def run_packed_experts(
+def run_experts(
     plan: MoEPlan,
-    routing: AdapterRouting,
     x: Tensor,
     indices: Tensor,
     scores: Tensor,
@@ -237,16 +217,19 @@ def run_packed_experts(
     down_bias: Tensor | None = None,
 ) -> Tensor:
     """Dispatch the entire pack, with document boundaries for dW and SR."""
-    schedule = routing.experts
-    assert schedule is not None
-    factors = documents = None
+    routing = current_adapter_routing()
+    schedule = routing.experts if routing is not None else None
+    factors = documents = slots = None
     if adapter is not None:
-        # The forward and dX use one copy of each active adapter. The
-        # document edges carry dW without copying a bank per document.
-        with torch.no_grad():
-            factors, _ = adapter.routed_factors(indices, plan.group)
-        if factors is not None:
-            documents = adapter.document_factors(routing, factors)
+        if schedule is None:
+            factors, slots = adapter.routed_factors(indices, plan.group)
+        else:
+            # Forward and dX share the projection banks. Document edges carry dW.
+            with torch.no_grad():
+                factors, _ = adapter.routed_factors(indices, plan.group)
+            if factors is not None:
+                assert routing is not None
+                documents = adapter.document_factors(routing, factors)
     return run_moe(
         plan,
         x,
@@ -257,8 +240,10 @@ def run_packed_experts(
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
         lora=factors,
-        adapter_slots=schedule.token_documents,
-        routes=schedule.routes(documents, layer_index),
+        adapter_slots=schedule.token_documents if schedule is not None else slots,
+        routes=schedule.routes(documents, layer_index)
+        if schedule is not None
+        else None,
     )
 
 

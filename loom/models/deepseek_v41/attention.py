@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.attention.cp_exchange import WindowKV
+from loom.kernels.attention.cp_exchange import WindowKV, halo_indices, prepend_halos
 from loom.kernels.attention.cp_gather import GatherKV
 from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
 from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
@@ -68,7 +70,6 @@ class Sequence:
         c: DeepseekV41Config,
         *,
         has_images: bool = False,
-        per_document: bool = False,
     ) -> Sequence:
         batch, length = ids.shape
         if cp is not None:
@@ -85,14 +86,17 @@ class Sequence:
             pos = packed.position_ids
             documents = packed.physical_lengths
             if isinstance(cp, SegmentedShard):
+                rank = cp.group.rank()
                 query_ranges = tuple(
-                    (p.start, p.start + p.position_ids.size(1)) for p in cp.parts
+                    (rank * n, (rank + 1) * n) for n in cp.document_widths
                 )
             else:
                 ranges = []
                 for size in documents:
                     # Each packed document has its own causal coordinate system.
-                    ranges.append((max(0, start), min(size, start + length)))
+                    ranges.append(
+                        (min(size, max(0, start)), max(0, min(size, start + length)))
+                    )
                     start -= size
                 query_ranges = tuple(ranges)
         else:
@@ -101,19 +105,15 @@ class Sequence:
             query_ranges = ((start, start + length),) * batch
         local = pos if cp is None else cp.position_ids
         halo = c.sliding_window - 1 if cp is not None else 0
-        window_lengths = ()
-        if isinstance(cp, SegmentedShard) or (
-            per_document and (len(documents) == 1 or cp is None or packed is None)
-        ):
-            # Give each document its own KV address space, including its halo.
-            window_lengths = tuple(end - start + halo for start, end in query_ranges)
-            last = torch.cat(
-                [
-                    torch.arange(halo, n, device=ids.device, dtype=torch.int32)
-                    for n in window_lengths
-                ]
-            ).view(batch, length)
+        queries = tuple(end - start for start, end in query_ranges)
+        window_lengths = tuple(n + halo for n in queries)
+        if isinstance(cp, SegmentedShard):
+            last = halo_indices(queries, halo, ids.device).int().view_as(ids)
         else:
+            # A manually supplied contiguous shard can straddle documents.
+            # In that case the rank has a single halo for the whole row.
+            if cp is not None and packed is not None and len(documents) > 1:
+                window_lengths = ()
             columns = torch.arange(length, device=ids.device, dtype=torch.int32)
             rows = torch.arange(batch, device=ids.device, dtype=torch.int32)
             last = rows[:, None] * (length + halo) + columns + halo
@@ -137,21 +137,54 @@ class Sequence:
             window_lengths,
         )
 
-    def windows(self, values: Tensor) -> tuple[Tensor, ...]:
+    @property
+    def query_lengths(self) -> tuple[int, ...]:
+        return tuple(end - start for start, end in self.query_ranges)
+
+    def windows(self, values: Tensor) -> Tensor:
         """Prepend each CP shard's own causal history to its local window."""
-
-        def exchange(rows: Tensor, shard: ContextShard) -> Tensor:
-            halves = WindowKV.apply(
-                *rows.chunk(2, dim=-1), self.window.size(1) - 1, shard
-            )
-            return torch.cat(halves, dim=-1).flatten(0, 1)
-
+        halo = self.window.size(1) - 1
         if isinstance(self.cp, SegmentedShard):
-            widths = [end - start for start, end in self.query_ranges]
-            parts = zip(values.split(widths, dim=1), self.cp.parts, strict=True)
-            return tuple(exchange(rows, part) for rows, part in parts)
-        kv = exchange(values, self.cp) if self.cp is not None else values.flatten(0, 1)
-        return kv.split(self.window_lengths) if self.window_lengths else (kv,)
+            values = prepend_halos(values, halo, self.cp, self.query_lengths)
+        elif self.cp is not None:
+            halves = WindowKV.apply(*values.chunk(2, dim=-1), halo, self.cp)
+            values = torch.cat(halves, dim=-1)
+        return values.flatten(0, 1)
+
+
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _compression_order(
+    documents: tuple[int, ...], world: int, ratio: int, device: torch.device
+) -> Tensor | None:
+    """Restore document order after rank-major gather and skip incomplete pairs."""
+    if world == 1 and all(n % ratio == 0 for n in documents):
+        return None
+    lengths = np.asarray(documents)
+    complete = lengths - lengths % ratio
+    start = lengths.cumsum() - lengths
+    doc = np.repeat(np.arange(len(lengths)), complete)
+    pos = np.arange(sum(complete)) - (complete.cumsum() - complete)[doc]
+    width = lengths[doc] // world
+    order = pos // width * (sum(documents) // world) + start[doc] // world + pos % width
+    return torch.from_numpy(order).to(device, non_blocking=True)
+
+
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _interleave(
+    windows: tuple[int, ...], sizes: tuple[int, ...], device: torch.device
+) -> Tensor:
+    """Group each document's windows and compressed keys for bounded dKV workspace."""
+    order = np.arange(sum(windows) + sum(sizes))
+    inverse = np.concatenate(
+        (
+            order[: sum(windows)] + np.repeat(np.cumsum((0, *sizes[:-1])), windows),
+            order[: sum(sizes)] + np.repeat(np.cumsum(windows), sizes),
+        )
+    )
+    order[inverse] = np.arange(len(order))
+    return torch.from_numpy(order).to(device, non_blocking=True)
 
 
 class Memory(NamedTuple):
@@ -160,7 +193,7 @@ class Memory(NamedTuple):
     kv: Tensor
     keys: Tensor
     indices: Tensor
-    candidates: tuple[Tensor | None, ...]
+    candidates: Tensor | None
 
 
 class Compressor(nn.Module):
@@ -178,12 +211,8 @@ class Compressor(nn.Module):
         # Gather projections before pooling. A CP cut can bisect a pair,
         # and an odd document's final token must never pair with the next one.
         if self.wgate is not None:
-            value = router_projection(
-                x, self.wkv.weight, batch_invariant=bool(seq.window_lengths)
-            )
-            gate = router_projection(
-                x, self.wgate.weight, batch_invariant=bool(seq.window_lengths)
-            )
+            value = router_projection(x, self.wkv.weight)
+            gate = router_projection(x, self.wgate.weight)
         else:
             value, gate = self.wkv(x).chunk(2, dim=-1)
         if cp is not None:
@@ -196,31 +225,21 @@ class Compressor(nn.Module):
                 cp.group,
             )
             value, gate = value.squeeze(-2), gate.squeeze(-2)
-            if isinstance(cp, SegmentedShard):
-                # All-gather returns rank-major rows. Pool in document order.
-                widths = [end - start for start, end in seq.query_ranges]
-                world = cp.group.size()
-
-                def ordered(t: Tensor) -> Tensor:
-                    docs = t.unflatten(1, (world, -1)).split(widths, dim=2)
-                    return torch.cat([doc.flatten(1, 2) for doc in docs], dim=1)
-
-                value, gate = ordered(value), ordered(gate)
+        value, gate = value.flatten(0, 1), gate.flatten(0, 1)
+        pos = seq.global_positions.flatten()
+        world = cp.group.size() if isinstance(cp, SegmentedShard) else 1
+        order = _compression_order(seq.documents, world, self.ratio, x.device)
+        if order is not None:
+            value = value.index_select(0, order)
+            gate = gate.index_select(0, order)
+            if world == 1:
+                pos = pos.index_select(0, order)
         if self.wgate is None:
-            return self.norm(
-                torch.cat((value, gate), dim=-1).flatten(0, 1)
-            ), seq.global_positions.flatten()
-
-        def pairs(t: Tensor) -> Tensor:
-            parts = t.flatten(0, 1).split(seq.documents, dim=0)
-            return torch.cat([part[: len(part) // 2 * 2] for part in parts]).unflatten(
-                0, (-1, 2)
-            )
-
-        latent = (pairs(value) * pairs(gate).softmax(1)).sum(1)
-        return self.norm(latent.to(x.dtype)), pairs(seq.global_positions.unsqueeze(-1))[
-            :, 0, 0
-        ]
+            return self.norm(torch.cat((value, gate), dim=-1)), pos
+        latent = (
+            value.unflatten(0, (-1, 2)) * gate.unflatten(0, (-1, 2)).softmax(1)
+        ).sum(1)
+        return self.norm(latent.to(x.dtype)), pos[::2]
 
 
 class Indexer(nn.Module):
@@ -243,9 +262,9 @@ class Indexer(nn.Module):
         qr: Tensor,
         keys: Tensor,
         seq: Sequence,
-        candidates: tuple[Tensor | None, ...],
+        candidates: Tensor | None,
         offset: int,
-    ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
+    ) -> tuple[Tensor, Tensor | None]:
         ratio = c.compress_ratios[layer]
         q = self.wq_b(qr).reshape(-1, c.index_n_heads, c.index_head_dim)
         q = latent_rope(q, seq.indexed_rotary, format=DType.MXFP4)
@@ -253,35 +272,39 @@ class Indexer(nn.Module):
             self.weights_proj(x.flatten(0, 1))
             * (c.index_head_dim * c.index_n_heads) ** -0.5
         )
-        ids = seq.window.new_full((q.size(0), c.index_topk), -1)
-        updated = []
-        q_pos = k_pos = 0
-        for i, (start, end) in enumerate(seq.query_ranges):
-            n = seq.documents[i]
-            size = n // ratio
-            previous = candidates[i] if candidates else None
-            if start < end:
-                part = slice(q_pos, q_pos + end - start)
-                idx, new = select_indices(
-                    q[part],
-                    keys[k_pos : k_pos + size],
-                    weights[part],
-                    ratio=ratio,
-                    start=start,
-                    topk=c.index_topk,
-                    candidate_blocks=previous,
-                    produce_candidates=layer == c.candidate_source_layer_id,
-                    block_size=c.candidate_block_size,
-                    topk_blocks=c.candidate_topk_blocks,
-                )
-                base = seq.window_lengths[i] if seq.window_lengths else offset + k_pos
-                ids[part, : idx.size(-1)] = torch.where(idx >= 0, idx + base, -1)
-                if layer == c.candidate_source_layer_id:
-                    previous = new
-                q_pos += end - start
-            updated.append(previous)
-            k_pos += size
-        return torch.cat((seq.window, ids), dim=1), tuple(updated)
+        sizes = tuple(n // ratio for n in seq.documents)
+        ids, updated = select_indices(
+            q,
+            keys,
+            weights,
+            ratio=ratio,
+            ranges=seq.query_ranges,
+            key_lengths=sizes,
+            topk=c.index_topk,
+            candidate_blocks=candidates,
+            produce_candidates=layer == c.candidate_source_layer_id,
+            block_size=c.candidate_block_size,
+            topk_blocks=c.candidate_topk_blocks,
+        )
+        # Each document's compressed latents follow its window. Move the
+        # indices once at selection, so every consumer reuses the same IDs.
+        window = seq.window
+        prefix = np.cumsum((0, *sizes[:-1]))
+
+        def shift(indices: Tensor, offsets: np.ndarray) -> Tensor:
+            shifts = torch.from_numpy(
+                np.repeat(offsets, seq.query_lengths).astype(np.int32)
+            ).to(x.device, non_blocking=True)
+            return torch.where(indices >= 0, indices + shifts[:, None], -1)
+
+        if len(seq.window_lengths) > 1:
+            window = shift(window, prefix)
+            ids = shift(ids, prefix + np.cumsum(seq.window_lengths))
+        else:
+            ids = shift(ids, prefix + offset)
+        if updated is not None:
+            candidates = updated
+        return torch.cat((window, ids), dim=1), candidates
 
 
 class Attention(nn.Module):
@@ -327,7 +350,7 @@ class Attention(nn.Module):
                 keys = self.indexer.k_norm(self.indexer.wk(latent))
                 keys = latent_rope(keys, rotary, format=DType.MXFP4)
             kv = latent_rope(latent, rotary, format=DType.NVFP4)
-            candidates = ()
+            candidates = None
         else:
             assert memory is not None
             kv, keys, _, candidates = memory
@@ -357,40 +380,29 @@ class Attention(nn.Module):
             self.wq_b(qr).reshape(-1, c.num_attention_heads, c.head_dim), rotary
         )
         window = latent_rope(self.kv_norm(self.wkv(x)), rotary, format=DType.MXFP8)
-        windows = seq.windows(window)
+        keys = seq.windows(window)
         indices = seq.window
         kv_lengths = seq.window_lengths
-        keys = windows
         if indexed:
-            memory = self._memory(x, qr, seq, memory, windows[0].size(0), routing)
+            memory = self._memory(x, qr, seq, memory, keys.size(0), routing)
             indices = memory.indices
-            ratio = c.compress_ratios[self.layer]
-            latents = (memory.kv,)
+            keys = torch.cat((keys, memory.kv))
             if kv_lengths:
-                sizes = [n // ratio for n in seq.documents]
-                latents = memory.kv.split(sizes)
+                ratio = c.compress_ratios[self.layer]
+                sizes = tuple(n // ratio for n in seq.documents)
                 kv_lengths = tuple(
                     n + size for n, size in zip(kv_lengths, sizes, strict=True)
                 )
-            # Each document's compressed latents follow its own window keys.
-            keys = tuple(t for pair in zip(windows, latents, strict=True) for t in pair)
-        query_lengths = ()
-        if kv_lengths:
-            query_lengths = tuple(end - start for start, end in seq.query_ranges)
-        if len(windows) > 1:
-            offset = 0
-            shifted = []
-            for ids, n in zip(indices.split(query_lengths), kv_lengths, strict=True):
-                shifted.append(torch.where(ids >= 0, ids + offset, -1))
-                offset += n
-            indices = torch.cat(shifted)
+                if len(kv_lengths) > 1:
+                    order = _interleave(seq.window_lengths, sizes, keys.device)
+                    keys = keys.index_select(0, order)
         out = sparse_mla(
             q,
-            keys[0] if len(keys) == 1 else torch.cat(keys),
+            keys,
             indices,
             self.attn_sink,
             c.head_dim**-0.5,
-            query_lengths=query_lengths,
+            query_lengths=seq.query_lengths if kv_lengths else (),
             kv_lengths=kv_lengths,
         )
         out = latent_rope(out, rotary, inverse=True, format=DType.MXFP8)

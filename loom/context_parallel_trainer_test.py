@@ -117,9 +117,8 @@ def _compare_updates(rank: int, directory: Path) -> None:
         assert dist.get_rank(cp_group) == cp_rank
         _check_padded_rows(cp_group, cp_rank)
         _check_recurrent_exchange(cp_group, torch.device("cpu"))
-        _check_segmented_exchange(cp_group, (0, 0, 2, 3))
         assert dist.group.WORLD is not None
-        _check_segmented_exchange(dist.group.WORLD, (2, 2, 2, 2))
+        _check_recurrent_exchange(dist.group.WORLD, torch.device("cpu"))
 
         def new_model() -> GptOss:
             return build_test_gpt_oss(
@@ -349,95 +348,70 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
 
 
 def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) -> None:
-    # A contiguous partition cuts the second document. Rank one has no rows
-    # for the first adapter, even though both adapters appear on every zigzag.
-    tokens = torch.arange(24, device=device)[None]
-    batch = Microbatch(
-        tokens,
-        packed=PackedDocuments.from_lengths((8, 16), device),
-        adapter_slots=torch.tensor([0, 1], device=device),
-    )
-    local = prepare_microbatch(batch, group)
-    ids = local["input_ids"]
-    cp = local["context_parallel"]
-    routing = AdapterRouting.from_tokens(local["adapter_slots"], ids, 2)
-    owned = tokens.chunk(2, dim=1)[group.rank()]
-    x = ids.unsqueeze(-1).expand(-1, -1, 512).to(torch.bfloat16).requires_grad_()
-    with use_adapter_routing(routing):
-        with contiguous_context(cp) as layout:
-            inner = current_adapter_routing()
-            assert inner is not None
-            torch.testing.assert_close(inner.slots, owned.ge(8).long().flatten())
-            assert inner.spans == (
-                ((0, 0, 8), (1, 8, 12)) if group.rank() == 0 else ((1, 0, 12),)
-            )
-            ordered = layout.to_contiguous(x)
-            torch.testing.assert_close(ordered[..., 0], owned.bfloat16())
-            with layout.attention_input(ordered) as (queries, shard):
-                assert current_adapter_routing() is routing
-                assert shard is cp
-                torch.testing.assert_close(queries, x)
-            assert current_adapter_routing() is inner
-            update = layout.to_contiguous(queries)
-            y = layout.restore(update * (1 + group.rank()))
-            # Only adapter zero trains this projection. Its contiguous
-            # shard still needs gradient contributions from both ranks.
-            projected = ordered.detach().requires_grad_(group.rank() == 0)
-            mixed = layout.restore(projected)
-        assert current_adapter_routing() is routing
-    factor = (1 + ids // 12).unsqueeze(-1)
-    torch.testing.assert_close(y, x * factor)
-    y.backward(x.detach())
-    torch.testing.assert_close(x.grad, x * factor)
-    mixed.backward(x.detach())
-    if group.rank() == 0:
-        torch.testing.assert_close(projected.grad, ordered)
+    from loom.kernels.attention.cp_exchange import halo_indices, prepend_halos
 
-
-def _check_segmented_exchange(group: dist.ProcessGroup, slots: tuple[int, ...]) -> None:
     # Even adjacent documents with the same slot need independent CP cuts.
     # Use custom positions so a reset or a missing segment offset is visible.
     rank, size = group.rank(), group.size()
     lengths, real = (8, 16, 8, 24), (7, 13, 6, 21)
-    ids = torch.arange(sum(lengths))[None]
+    slots = (0, 0, 2, 3) if size == 2 else (2, 2, 2, 2)
+    ids = torch.arange(sum(lengths), device=device)[None]
     packed = PackedDocuments(lengths, 3 * ids + 7, real_lengths=real)
-    batch = Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+    batch = Microbatch(
+        ids, packed=packed, adapter_slots=torch.tensor(slots, device=device)
+    )
     local = prepare_microbatch(batch, group)
     zigzag, cp = local["input_ids"], local["context_parallel"]
     routing = AdapterRouting.from_tokens(local["adapter_slots"], zigzag, 4)
-    x = zigzag.float().requires_grad_()
+    x = zigzag.unsqueeze(-1).expand(-1, -1, 512).to(torch.bfloat16).requires_grad_()
     with (
         use_adapter_routing(routing),
-        contiguous_context(cp, per_document=True) as layout,
+        contiguous_context(cp) as layout,
     ):
         shard = layout.shard
         assert isinstance(shard, SegmentedShard)
         assert current_adapter_routing() is routing
         expected = []
-        for part, n, tokens in zip(
-            shard.parts, real, ids.split(lengths, dim=1), strict=True
-        ):
+        history, uses = [], []
+        assert shard.document_widths == tuple(n // size for n in lengths)
+        assert shard.packed is packed
+        for tokens in ids.split(lengths, dim=1):
+            start = rank * (tokens.size(1) // size)
             owned = tokens.chunk(size, dim=1)[rank]
             expected.append(owned)
-            assert part.start == rank * owned.size(1)
-            assert part.global_length == tokens.size(1)
-            assert part.widths == (owned.size(1),) * size
-            assert part.packed is not None
-            assert part.packed.physical_lengths == (tokens.size(1),)
-            assert part.packed.real_lengths == (n,)
-            torch.testing.assert_close(part.packed.position_ids, 3 * tokens + 7)
-            torch.testing.assert_close(part.position_ids, 3 * owned + 7)
+            # Five preceding tokens can span several ranks.
+            left = torch.arange(owned.size(1), device=device)
+            history.append(
+                torch.nn.functional.pad(tokens, (5, 0))[
+                    :, start : start + 5 + owned.size(1)
+                ]
+            )
+            uses.append(1 + ((left + 5) // owned.size(1)).clamp_max(size - rank - 1))
         ordered = layout.to_contiguous(x)
+        values = ordered.detach().requires_grad_()
+        halos = prepend_halos(values, 5, shard, shard.document_widths)
+        rows = halo_indices(shard.document_widths, 5, device)
+        torch.testing.assert_close(halos.index_select(1, rows), ordered)
+        torch.testing.assert_close(halos[..., 0], torch.cat(history, 1).bfloat16())
+        (grad,) = torch.autograd.grad(halos.sum(), values)
+        torch.testing.assert_close(grad[0, :, 0], torch.cat(uses).bfloat16())
         ordered.retain_grad()
         target = torch.cat(expected, dim=1)
-        torch.testing.assert_close(ordered, target.float())
+        torch.testing.assert_close(ordered[..., 0], target.bfloat16())
         torch.testing.assert_close(shard.position_ids, 3 * target + 7)
         with layout.attention_input(ordered) as (restored, original):
             assert original is cp
             torch.testing.assert_close(restored, x)
+        assert current_adapter_routing() is routing
+        # Peers with frozen projections still owe the reverse exchange.
+        projected = ordered.detach().requires_grad_(rank == 0)
+        mixed = layout.restore(projected)
     restored.backward(x.detach())
-    torch.testing.assert_close(ordered.grad, target.float())
+    torch.testing.assert_close(ordered.grad, ordered)
     torch.testing.assert_close(x.grad, x)
+    mixed.backward(x.detach())
+    if rank == 0:
+        torch.testing.assert_close(projected.grad, ordered)
 
 
 def _cuda_update_parity(rank: int, init: str) -> None:

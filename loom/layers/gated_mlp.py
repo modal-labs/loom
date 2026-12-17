@@ -52,31 +52,22 @@ def gated_mlp(
     rows = x.reshape(-1, x.size(-1))
 
     def project(
-        layer: nn.Module, factors: BF16Adapters | None, lows: list[Tensor]
+        layer: nn.Module, factors: BF16Adapters | None, low: Tensor | None
     ) -> Tensor:
         if factors is None:
             return layer(x).reshape(rows.size(0), -1).contiguous()
-        return factors.project(rows, tuple(lows) or factors.project_a(rows))
+        return factors.project(
+            rows, low if low is not None else factors.project_a(rows)
+        )
 
     gate_factors = bf16_adapters(gate, rows.size(0), allow_fp8_block=True)
     up_factors = bf16_adapters(up, rows.size(0), allow_fp8_block=True)
-    gate_low, up_low = [], []
-    if (
-        gate_factors is not None
-        and up_factors is not None
-        and gate_factors.widths == up_factors.widths
-        and bool(gate_factors.ends) == bool(up_factors.ends)
-    ):
-        # Always share the dX reduction, even if a neighbor has an odd rank.
-        for low, ga, ua in zip(
-            gate_factors.project_a(rows, up_factors),
-            gate_factors.a,
-            up_factors.a,
-            strict=True,
-        ):
-            g, u = low.split((ga.size(-2), ua.size(-2)), dim=-1)
-            gate_low.append(g)
-            up_low.append(u)
+    gate_low = up_low = None
+    if gate_factors is not None and up_factors is not None:
+        low = gate_factors.project_a(rows, up_factors)
+        gate_low, up_low = low.split(
+            (gate_factors.a.size(-2), up_factors.a.size(-2)), dim=-1
+        )
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
@@ -88,14 +79,13 @@ def gated_mlp(
         u,
         save_preactivation or DType.BF16,
         activation.value,
-        factors.widths if factors else (),
-        factors.ends if factors else (),
+        factors.ends if factors else None,
         weight,
-        *(factors.a if factors else ()),
+        factors.a if factors else None,
     )
     del g, u
     if weight is not None:
         return act.view(*x.shape[:-1], -1)
     if factors is None:
         return down(act.view(*x.shape[:-1], -1))
-    return factors.project(act, tuple(lows)).view(*x.shape[:-1], -1)
+    return factors.project(act, lows[0]).view(*x.shape[:-1], -1)

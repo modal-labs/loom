@@ -10,7 +10,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.numerics import DType
@@ -91,9 +91,8 @@ class Decoder(nn.Module):
         self.rotary_dim = int(config.head_dim * rope["partial_rotary_factor"])
         self.theta = rope["rope_theta"]
 
-    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
-        x = self.embed_tokens(ids)
-        return x if images is None else images.inject(x)
+    def expand_streams(self, hidden: Tensor) -> Tensor:
+        return hidden
 
     def finish(self, hidden: Tensor) -> Tensor:
         raise NotImplementedError
@@ -105,21 +104,14 @@ class Decoder(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
         images: ImageBatch | None = None,
-        *,
-        per_document: bool = False,
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
-        with contiguous_context(cp, per_document=per_document) as layout:
+        with contiguous_context(cp) as layout:
             local_ids = layout.to_contiguous(ids)
-            if images is not None and isinstance(layout.shard, SegmentedShard):
-                # Image offsets are global. Inject on the known zigzag owners
-                # before the independent per-document redistribution.
-                hidden = layout.to_contiguous(
-                    images.inject(self.embed(ids), zigzag=True)
-                )
-            else:
-                hidden = self.embed(local_ids, images)
+            hidden = self.expand_streams(
+                layout.inject(self.embed_tokens(local_ids), images)
+            )
             rotary = rotary_tables(
                 images.rotary_positions() if images is not None else positions,
                 self.rotary_dim,
@@ -202,7 +194,6 @@ class Qwen3_5(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         policy = config.activation_checkpointing
@@ -245,7 +236,6 @@ class Qwen3_5(Model):
             packed,
             context_parallel,
             images,
-            per_document=self.document_lora,
         )
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:

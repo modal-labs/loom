@@ -78,7 +78,6 @@ class Inkling2(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
@@ -179,7 +178,6 @@ class Inkling2(Model):
                 context_parallel.position_ids,
                 context_parallel,
                 images=images,
-                per_document=self.document_lora,
             )
         if packed is not None:
             positions = packed.position_ids

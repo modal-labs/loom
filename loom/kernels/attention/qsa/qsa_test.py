@@ -28,7 +28,19 @@ def test_qsa_group_selection_and_masked_backward() -> None:
         outlier = prefix // 4 - 1
         keys[outlier, 0] = 256
         bits = torch.full((nq, (nk + 127) // 128), -1, dtype=torch.int32)
-        select_groups(queries, keys, bits, prefix, budget)
+        select_groups(queries, keys, bits, ((nq, nk),), budget)
+        # Two indexed prefixes with different offsets and an unaligned short
+        # neighbor must share the same launch and keep their own mask bits.
+        packed = torch.full((nq * 2 + 13, bits.size(1)), -1, dtype=torch.int32)
+        select_groups(
+            torch.cat((queries, queries[:13], queries)),
+            torch.cat((keys, keys[:3], keys)),
+            packed,
+            ((nq, nk), (13, 13), (nq, nk)),
+            budget,
+        )
+        assert torch.equal(bits, packed[:nq]) and torch.equal(bits, packed[-nq:])
+        assert packed[nq:-nq].eq(-1).all()
         col = torch.arange(nk)
         visible = col[None] <= torch.arange(prefix, nk)[:, None]
         visible &= ((bits[:, col // 128] >> (col // 4 % 32)) & 1).bool()
@@ -65,6 +77,20 @@ def test_qsa_group_selection_and_masked_backward() -> None:
         for a, b in zip((out, *grads), (ref, *expected), strict=True):
             assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
         repeated = torch.autograd.grad(out, (q, k, v), dy)
+        for n, m, mask in ((nq, nk, bits[:nq]), (short, short, None)):
+            rows = tuple(
+                t[:z] if mask is not None else t[-z:]
+                for t, z in zip((q, k, v), (n, m, m), strict=True)
+            )
+            single = attention(*rows, ((n, m),), mask)
+            part = slice(n) if mask is not None else slice(-n, None)
+            torch.testing.assert_close(single, out[part], rtol=0, atol=0)
+            grad = torch.autograd.grad(single, rows, dy[part])
+            for g, source in zip(grad, grads, strict=True):
+                expected_part = (
+                    source[: len(g)] if mask is not None else source[-len(g) :]
+                )
+                torch.testing.assert_close(g, expected_part, rtol=0, atol=0)
         assert all(torch.equal(a, b) for a, b in zip(grads, repeated, strict=True))
 
 

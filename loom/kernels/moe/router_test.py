@@ -18,9 +18,9 @@ def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
     part = slice(41, 154)
 
     def run(rows: Tensor, delta: Tensor) -> tuple[Tensor, ...]:
-        scores = router_projection(rows, weight, batch_invariant=True)
+        scores = router_projection(rows, weight)
         (dx,) = torch.autograd.grad(scores, rows, delta)
-        probs, ids = sigmoid_topk(rows, weight, bias, 4, batch_invariant=True)
+        probs, ids = sigmoid_topk(rows, weight, bias, 4)
         (grad,) = torch.autograd.grad(probs, rows, delta[:, :4])
         return scores, dx, probs, ids, grad
 
@@ -77,7 +77,7 @@ def test_frozen_sigmoid_router_replay(width: int, experts: int, k: int) -> None:
     x[0].zero_()
     x[1:32].mul_(100)
     x.requires_grad_()
-    p = (x.float() @ router.weight.float().T).sigmoid()
+    p = router_projection(x, router.weight).sigmoid()
     ids = (p + router.e_score_correction_bias).topk(k, sorted=False).indices
     chosen = p.gather(1, ids)
     ref = chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * 2.5

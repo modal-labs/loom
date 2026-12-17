@@ -10,9 +10,8 @@ from torch import Tensor
 from ..autograd import Function, FunctionCtx
 from ..quack import gemm
 from .blockscaled import NativePeerWeight
-from .cute_mlp import _factor_gradients
 from .gated_mxfp8_backward import gated_mxfp8_replay_backward
-from .grouped_linear import DocumentFactors, FactorGradient
+from .grouped_linear import FactorGradient
 from .native_peer import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
 from .recompute import activate_and_save
 
@@ -40,26 +39,11 @@ class _PeerGateActivationCtx(
 
 class PeerGateActivation(Function):
     @staticmethod
-    def run(
-        *args: object, documents: DocumentFactors | None
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        # PyTorch only creates gradient edges for direct tensor inputs.
-        if documents is None:
-            return PeerGateActivation.apply(*args)
-        factors = (1, 3, 4)
-        return PeerGateActivation.apply(
-            *args,
-            tuple(documents.gradient(i) for i in factors),
-            *(documents.edges[i] for i in factors),
-        )
-
-    @staticmethod
     def forward(
         ctx: _PeerGateActivationCtx,
         x: Tensor,
         low: Tensor,
-        gate_b: Tensor,
-        up_b: Tensor,
+        weights: tuple[Tensor, Tensor, Tensor],
         source: Tensor,
         dest: Tensor,
         slots: Tensor,
@@ -70,10 +54,10 @@ class PeerGateActivation(Function):
         activation: str,
         events: dict[str, torch.cuda.Event] | None,
         bias: Tensor | None,
-        down_a: Tensor,
-        gradients: tuple[FactorGradient, ...] = (),
+        gradients: tuple[FactorGradient, ...],
         *edges: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        gate_b, up_b, down_a = weights
         ctx.gradients = gradients
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = _dispatch_gate_up(
@@ -107,11 +91,16 @@ class PeerGateActivation(Function):
         gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots = projection
         # Reserve owner weight draws before activation draws.
         bank = ctx.load_bank()
-        dda = down_edge = None
+
+        def weight_grad(index: int, g: Tensor, x: Tensor) -> Tensor | None:
+            if not ctx.needs_input_grad[index - 3]:
+                return None
+            return ctx.gradients[index].project(g, x, lora_cu)
+
         with torch.profiler.record_function(
             "Expert activation backward and MXFP8 cast"
         ):
-            rounding = ctx.plan.reserve_activation_grad(pre.numel())
+            rounding = ctx.plan.reserve_activation_grad(bank, pre.numel())
             dlow = grad_lora.contiguous() if grad_lora is not None else None
             dr = (
                 gemm(dlow, down_a, cu_seqlens_m=lora_cu, tuned=False)
@@ -131,39 +120,13 @@ class PeerGateActivation(Function):
                 rounding=rounding,
                 reuse_grad_lora=dr is not None,
             )
-            if dlow is not None and ctx.needs_input_grad[-1]:
-                if ctx.gradients:
-                    down_edge = ctx.gradients[2].project(dlow, act)
-                else:
-                    dda = gemm(dlow.T, act, cu_seqlens_k=lora_cu, tuned=False)
+            dda = weight_grad(2, dlow, act) if dlow is not None else None
             del dr, act
         with torch.profiler.record_function("Gate/up projection backward"):
-            dgr, dgb = _factor_gradients(
-                dg,
-                gate_r,
-                gate_b,
-                lora_cu,
-                input_grad=True,
-                weight_grad=ctx.needs_input_grad[2] and not ctx.gradients,
-            )
-            dur, dub = _factor_gradients(
-                du,
-                up_r,
-                up_b,
-                lora_cu,
-                input_grad=True,
-                weight_grad=ctx.needs_input_grad[3] and not ctx.gradients,
-            )
-            extra = ()
-            if ctx.gradients:
-                extra = (
-                    None,
-                    ctx.gradients[0].project(dg, gate_r),
-                    ctx.gradients[1].project(du, up_r),
-                    down_edge,
-                )
+            dgr = gemm(dg, gate_b, cu_seqlens_m=lora_cu, tuned=False)
+            dur = gemm(du, up_b, cu_seqlens_m=lora_cu, tuned=False)
+            dgb, dub = weight_grad(0, dg, gate_r), weight_grad(1, du, up_r)
             del dg, du
-            assert dgr is not None and dur is not None
             dx, dlow = _return_gate_grad(
                 codes,
                 scales,
@@ -174,4 +137,4 @@ class PeerGateActivation(Function):
                 bank,
                 ctx.plan,
             )
-        return (dx, dlow, dgb, dub) + (None,) * 10 + (dda,) + extra
+        return (dx, dlow) + (None,) * 12 + (dgb, dub, dda)

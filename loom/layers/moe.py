@@ -277,7 +277,6 @@ def run_moe(
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
-    rounding_rng: SeedGenerator | None = None,
     routes: DocumentRoutes | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
@@ -288,8 +287,7 @@ def run_moe(
     execution and reduces guest gradients to those owners. Gate/up A and down B
     are shared across experts. For mixed LoRA, stack all six factors on their
     leading adapter axis and pass a nondecreasing slot ID per source token.
-    Pass rounding_rng to isolate this call's stochastic activation gradients
-    and dynamic NVFP4 adjoints from other calls using the same plan or weights.
+    Document routes carry the boundaries for gradient reductions and rounding.
     """
     local_mlp = plan._local_mlp
     if local_mlp is None:
@@ -318,13 +316,7 @@ def run_moe(
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
-    if (
-        rounding_rng is None
-        and batch is not None
-        and batch.replay is not None
-        and torch.is_grad_enabled()
-    ):
-        # Shared graph replay captures the original generator's device address.
+    if batch is not None and batch.replay is not None and torch.is_grad_enabled():
         if events is not None:
             raise ValueError("MoE replay requires layer profiling to be disabled")
         output = batch.replay.run(
@@ -344,18 +336,19 @@ def run_moe(
         if output is not None:
             return output
     documents = routes.factors if routes is not None else None
-    # Frozen experts also group the CP shards of a document together to
-    # share the stochastic weight transpose. They have no adapter GEMMs.
-    placement_slots = adapter_slots
     if lora is None:
         adapter_slots = None
     route_keys = routed_keys = None
-    if routes is not None and routes.rng is not None:
+    if routes is not None and routes.seed is not None:
+        from ..kernels.moe.blockscaled import NativePeerWeight
         from ..kernels.moe.placement import row_bound
         from ..kernels.moe.route_keys import source_route_keys
+        from ..kernels.rounding_rng import RoutedRounding
 
-        assert routes.seeds is not None
-        route_keys = source_route_keys(expert_ids, routes.seeds)
+        assert routes.positions is not None
+        route_keys = source_route_keys(
+            routes.seed, routes.positions, expert_ids.size(1)
+        )
         rows = expert_ids.numel()
         if plan._peer is not None:
             assert batch is not None
@@ -365,18 +358,18 @@ def run_moe(
                 128 if plan._peer.align_experts else 1,
             )
         routed_keys = route_keys.new_empty(rows, 2)
-        # Stable sorting creates at most one run of a document's rows per
-        # source and expert. Leave room for a rotated prefix and padding.
-        rounding_rng = routes.rng.for_routes(
-            routed_keys, max_runs_per_expert=routes.capacity + 2
+        # Graph replay overwrites its shared seed staging buffer before
+        # backward. Each owner retains the layer seed with its routed rows.
+        rounding_rng = RoutedRounding(
+            routed_keys,
+            routes.seed.clone(),
+            plan.group.rank() if plan.group is not None else 0,
         )
-    if rounding_rng is not None:
-        from ..kernels.moe.torch_mlp import is_native_weight
 
         # Bind the owner before replication so guests receive its Philox state.
-        if is_native_weight(gate_up):
-            gate_up = gate_up.with_rounding_rng(rounding_rng)
-        if is_native_weight(down):
+        if isinstance(gate_up, NativePeerWeight):
+            gate_up = gate_up.with_rounding_rng(replace(rounding_rng, gate=True))
+        if isinstance(down, NativePeerWeight):
             down = down.with_rounding_rng(rounding_rng)
     if plan.group is not None:
         from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
@@ -387,9 +380,6 @@ def run_moe(
         peer, pool = plan._peer, plan._replicas
         assert peer is not None and pool is not None
         view = peer.for_tokens(states.size(0))
-        if rounding_rng is not None:
-            view.rounding_rng = rounding_rng
-            view.stochastic_rounding = True
         view.save_preactivation = (
             plan.save_preactivation if torch.is_grad_enabled() else None
         )
@@ -399,8 +389,8 @@ def run_moe(
             else peer.route.max_slots
         )
         adapters = 1
-        if routes is not None:
-            adapters = routes.capacity
+        if documents is not None:
+            adapters = documents.slots.numel()
         elif adapter_slots is not None:
             assert lora is not None
             adapters = lora[0].size(0)
@@ -412,15 +402,11 @@ def run_moe(
             max_routes,
             adapters=adapters,
             owner_gradients=documents is not None and torch.is_grad_enabled(),
-            adapter_slots=placement_slots,
+            adapter_slots=adapter_slots,
             alignment=128 if peer.align_experts else 1,
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
-        if routes is not None and documents is None:
-            placement = replace(
-                placement, ends=placement.ends[adapters - 1 :: adapters].contiguous()
-            )
         if documents is not None and torch.is_grad_enabled():
             from ..kernels.moe.owner_gradients import OwnerGradients
 

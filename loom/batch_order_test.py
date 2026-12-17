@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -22,20 +23,19 @@ def test_stable_step_order_keeps_cap_even_when_it_requires_an_extra_call() -> No
 
 
 def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -> None:
-    def packed(
-        start: int, document_ids: tuple[str | int, ...] | None = None
-    ) -> Microbatch:
+    def packed(start: int) -> Microbatch:
         ids = torch.arange(start, start + 10).unsqueeze(0)
         layout = PackedDocuments.from_lengths((7, 3), "cpu")
         layout.position_ids.clamp_max_(3)
         mask = torch.ones_like(ids, dtype=torch.bool)
         mask[:, 2::3] = False
-        return Microbatch(
-            ids, mask, layout, torch.tensor([0, 1]), document_ids=document_ids
-        )
+        return Microbatch(ids, mask, layout, torch.tensor([0, 1]), sr_seed=8)
 
-    original = [packed(5, ("first", 2)), packed(25)]
-    keys = [key for b in original for key in b._document_keys]
+    original = [packed(5), packed(25)]
+    separated, _ = order_adapter_microbatches(
+        [original[0], replace(original[1], sr_seed=9)]
+    )
+    assert [b.sr_seed for b in separated] == [8, 9, 8, 9]
     ordered, groups = order_adapter_microbatches(original)
     assert groups == [(0,), (2, 1), (3,)]
     slot_rows = []
@@ -56,7 +56,7 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
             fields[k].extend(t.flatten().split((7, 3)))
     for batch, indices in zip(ordered, groups, strict=True):
         assert batch.packed is not None
-        assert batch._document_keys == tuple(keys[i] for i in indices)
+        assert batch.sr_seed == 8
         assert batch.input_ids.numel() <= 10
         for key, chunks in fields.items():
             actual = (
@@ -79,12 +79,12 @@ def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     slots = torch.tensor([2, 0, 1])
     mask = ids % 2 == 0
     reordered, idx = order_adapter_microbatches(
-        [Microbatch(ids, mask, adapter_slots=slots, document_ids=(12, 10, 11))]
+        [Microbatch(ids, mask, adapter_slots=slots, sr_seed=9)]
     )
     assert idx == [(1, 2, 0)]
     b = reordered[0]
     assert b.packed is None
-    assert b.document_ids == (10, 11, 12)
+    assert b.sr_seed == 9
     assert b.adapter_slots is not None and b.loss_mask is not None
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])

@@ -114,7 +114,7 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
     q, k, v = rows(1, tokens, 8, 128), rows(1, tokens, 2, 128), rows(1, tokens, 2, 128)
     r, bank = rows(1, tokens, 8, 16), rows(16, 1024) * 0.25
     reference = relative.relative_attention(
-        q, k, v, r, bank, pos, window=window, documents=(tokens,), batch_invariant=True
+        q, k, v, r, bank, pos, window=window, documents=(tokens,)
     )
     for length in (127, 1025):
         prefix = relative.relative_attention(
@@ -126,7 +126,6 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
             pos[:, :length],
             window=window,
             documents=(length,),
-            batch_invariant=True,
         )
         for actual, expected in zip(prefix, reference, strict=True):
             torch.testing.assert_close(actual, expected[:, :length], rtol=0, atol=0)
@@ -151,7 +150,6 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
             cp.position_ids,
             window=window,
             context_parallel=cp,
-            batch_invariant=True,
         )
     for actual, expected in zip(local, reference, strict=True):
         torch.testing.assert_close(actual, expected[:, start:], rtol=0, atol=0)

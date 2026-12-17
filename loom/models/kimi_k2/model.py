@@ -113,7 +113,6 @@ class KimiK2(FP4Model):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
-        self.document_lora = bool(configs)
 
     def expert_row_counts(
         self,

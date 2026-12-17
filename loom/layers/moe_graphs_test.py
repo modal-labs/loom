@@ -16,7 +16,7 @@ from loom_miles.forward import miles_forward
 
 
 @pytest.mark.gpu(sm_min=90)
-def test_switch_between_token_and_document_graphs() -> None:
+def test_graph_replay_across_direct_and_trainer_calls() -> None:
     pytest.importorskip("quack")
     from loom.models.gpt_oss.model import GptOss
 

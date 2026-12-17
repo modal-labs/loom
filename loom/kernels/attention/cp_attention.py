@@ -28,7 +28,6 @@ def context_parallel_attention(
     sliding_window: int | None = None,
     sinks: Tensor | None = None,
     expand_kv: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] | None = None,
-    batch_invariant: bool = False,
 ) -> Tensor:
     """Attend over mirrored chunks of each document.
 
@@ -39,8 +38,6 @@ def context_parallel_attention(
     on the token owner.
     For MLA, pass the latent and shared key channels as K and V. expand_kv
     projects each visible prefix locally after the collective.
-    With batch_invariant, use the same packed kernels and reduction order
-    for a single document and for a pack containing other documents.
     Sum replicated parameter gradients over CP when applying the optimizer update.
     """
     world = dist.get_world_size(group) if group is not None else 1
@@ -85,36 +82,29 @@ def context_parallel_attention(
     if group is None or world == 1:
         if expand_kv is not None:
             k, v = expand_kv(k, v)
-        return fa4_attention(
-            q,
-            k,
-            v,
-            scale,
-            sliding_window,
-            sinks,
-            packed,
-            batch_invariant=batch_invariant,
-        )
+        return fa4_attention(q, k, v, scale, sliding_window, sinks, packed)
 
+    # Treat each row as a document so both mirrored prefixes use one
+    # packed gather and one varlen FA4 call, even for a single sequence.
+    docs = packed.physical_lengths if packed else (local * world,) * batch
+    lengths = (batch * local,) * world
+    q, k, v = (x.flatten(0, 1).unsqueeze(0) for x in (q, k, v))
     regions = query_regions(
         lengths,
         rank,
         ContextLayout.ZIGZAG,
-        packed.physical_lengths if packed is not None else None,
+        docs,
         sliding_window,
-        # A growing prefix moves the CP cut. Trim only whole FA4 key tiles
-        # so a sliding window retains its document-relative softmax order.
-        kv_alignment=128 if batch_invariant else 1,
-    )
-    batched_prefixes = packed is not None and (
-        batch_invariant or len(packed.physical_lengths) > 1
+        # Trim only whole FA4 key tiles so a change in CP cuts preserves
+        # the document-relative softmax reduction order.
+        kv_alignment=128,
     )
     # A peer can need remote KV gradients even if the inputs on this
     # rank are frozen. All ranks must enter the reduce-scatter backward.
     if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
         k = k.detach().requires_grad_()
     with torch.profiler.record_function("loom.cp.all_gather_kv"):
-        views = GatherKV.apply(
+        keys, values = GatherKV.apply(
             k,
             v,
             lengths,
@@ -122,43 +112,19 @@ def context_parallel_attention(
             tuple(span for span, _ in regions),
             group,
             True,
-            packed.physical_lengths if batched_prefixes else None,
+            docs,
         )
-    outputs = []
     with torch.profiler.record_function("loom.cp.attention"):
-        if batched_prefixes:
-            # Local queries follow document order. The gather packed the
-            # corresponding visible KV prefixes for one varlen FA4 call.
-            keys, values = views
-            if expand_kv is not None:
-                keys, values = expand_kv(keys, values)
-            return fa4_attention(
-                q,
-                keys,
-                values,
-                scale,
-                sliding_window,
-                sinks,
-                packed=None,
-                query_key_lengths=tuple(pair for _, pairs in regions for pair in pairs),
-                batch_invariant=batch_invariant,
-            )
-        # A single document contributes two equal query chunks per rank.
-        for query, (_, pairs), keys, values in zip(
-            q.chunk(2, dim=1), regions, views[::2], views[1::2], strict=True
-        ):
-            if expand_kv is not None:
-                keys, values = expand_kv(keys, values)
-            outputs.append(
-                fa4_attention(
-                    query,
-                    keys,
-                    values,
-                    scale,
-                    sliding_window,
-                    sinks,
-                    packed=None,
-                    query_key_lengths=pairs,
-                )
-            )
-    return torch.cat(outputs, dim=1)
+        if expand_kv is not None:
+            keys, values = expand_kv(keys, values)
+        out = fa4_attention(
+            q,
+            keys,
+            values,
+            scale,
+            sliding_window,
+            sinks,
+            packed=None,
+            query_key_lengths=tuple(pair for _, pairs in regions for pair in pairs),
+        )
+        return out.reshape(batch, local, heads, -1)

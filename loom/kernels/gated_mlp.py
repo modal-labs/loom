@@ -72,8 +72,9 @@ def _dense_swiglu_backward(
         tl.store(Replay + idx, gate * up, valid)
 
 
-class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None, *tuple[Tensor, ...]]):
-    widths: tuple[int, ...]
+class _SwiGLUContext(
+    FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
+):
     compressed: bool
     activation: str
 
@@ -88,12 +89,10 @@ class SwiGLU(Function):
         up: Tensor,
         save: DType,
         activation: str,
-        widths: tuple[int, ...],
-        ends: tuple[Tensor, ...],
+        ends: Tensor | None,
         down: Tensor | None,
-        *down_a: Tensor,
+        down_a: Tensor | None,
     ) -> tuple[Tensor, ...]:
-        ctx.widths = widths
         rows, width = gate.shape
         ctx.activation = activation
         ctx.compressed = save == DType.MXFP8
@@ -103,9 +102,9 @@ class SwiGLU(Function):
                 raise ValueError("MXFP8 saves require a multiple of 16 gate/up pairs")
             values = gate.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn)
             scales = gate.new_empty((rows, width // 16), dtype=torch.uint8)
-            ctx.save_for_backward(values, scales, down, *down_a, *ends)
+            ctx.save_for_backward(values, scales, down, down_a, ends)
         else:
-            ctx.save_for_backward(gate, up, down, *down_a, *ends)
+            ctx.save_for_backward(gate, up, down, down_a, ends)
         act = torch.empty_like(gate)
         with torch.cuda.device(gate.device):
             _dense_swiglu[(triton.cdiv(act.numel(), 512),)](
@@ -121,34 +120,29 @@ class SwiGLU(Function):
             )
         if down is not None:
             return (F.linear(act, down),)
-        if ends:
-            lows = (
-                F.grouped_mm(x, a.transpose(1, 2), offs=offsets)
-                for x, a, offsets in zip(act.split(widths), down_a, ends, strict=True)
-            )
-            return act, *lows
-        return (act, act @ down_a[0].T) if down_a else (act,)
+        if down_a is None:
+            return (act,)
+        low = (
+            F.grouped_mm(act, down_a.mT, offs=ends)
+            if ends is not None
+            else act @ down_a.T
+        )
+        return act, low
 
     @staticmethod
     def backward(
         ctx: _SwiGLUContext, grad: Tensor, *dlows: Tensor
     ) -> tuple[Tensor | None, ...]:
-        first, second, down, *saved = ctx.saved_tensors
-        n = len(ctx.widths)
-        down_a, ends = saved[:n], saved[n:]
+        first, second, down, down_a, ends = ctx.saved_tensors
         dy, grad = grad, (grad if down is None else grad @ down).contiguous()
         dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
         delta = None
-        if ends:
-            parts = [
-                F.grouped_mm(dl.contiguous(), a, offs=offsets)
-                for dl, a, offsets in zip(dlows, down_a, ends, strict=True)
-            ]
-            delta = parts[0] if len(parts) == 1 else torch.cat(parts)
-            del parts
-        elif down_a:
-            delta = dlows[0] @ down_a[0]
-        replay = torch.empty_like(grad) if any(ctx.needs_input_grad[6:]) else None
+        if down_a is not None:
+            dl = dlows[0].contiguous()
+            delta = (
+                F.grouped_mm(dl, down_a, offs=ends) if ends is not None else dl @ down_a
+            )
+        replay = torch.empty_like(grad) if any(ctx.needs_input_grad[5:]) else None
         with torch.cuda.device(grad.device):
             _dense_swiglu_backward[(triton.cdiv(grad.numel(), 512),)](
                 first,
@@ -163,17 +157,15 @@ class SwiGLU(Function):
                 ctx.activation,
                 512,
             )
-        if replay is None:
-            return dgate, dup, None, None, None, None, None, *[None] * len(down_a)
-        if down is not None:
-            return dgate, dup, None, None, None, None, dy.T @ replay
-        if ends:
-            da = [
-                F.grouped_mm(dl.T, x, offs=offsets)
-                for dl, x, offsets in zip(
-                    dlows, replay.split(ctx.widths), ends, strict=True
+        dw = da = None
+        if replay is not None:
+            if down is not None:
+                dw = dy.T @ replay
+            else:
+                dl = dlows[0]
+                da = (
+                    F.grouped_mm(dl.T, replay, offs=ends)
+                    if ends is not None
+                    else dl.T @ replay
                 )
-            ]
-        else:
-            da = [dlows[0].T @ replay]
-        return dgate, dup, None, None, None, None, None, *da
+        return dgate, dup, None, None, None, dw, da

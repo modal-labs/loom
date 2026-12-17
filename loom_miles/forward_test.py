@@ -141,16 +141,23 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
                 self.hidden.retain_grad()
                 with contiguous_context(cp) as layout:
                     local = layout.shard
-                    assert local is not None and local.start == rank * 12
+                    assert local is not None
                     rows = layout.to_contiguous(ids)
-                    torch.testing.assert_close(rows[0], torch.arange(24).chunk(2)[rank])
+                    expected = torch.tensor(
+                        (
+                            [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 20, 21],
+                            [4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 22, 23],
+                        )[rank]
+                    )
+                    torch.testing.assert_close(rows[0], expected)
                     torch.testing.assert_close(local.position_ids, positions[rows])
                     ordered = layout.to_contiguous(self.hidden)
                     return layout.restore(ordered + rank)
 
         model = Probe()
         output = miles_forward(model, batch, cp_group=group)
-        torch.testing.assert_close(output[..., 0], tokens.float() + tokens // 12)
+        owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
+        torch.testing.assert_close(output[..., 0], tokens.float() + owners[tokens])
         output.backward(output.detach())
         torch.testing.assert_close(model.hidden.grad, output)
     finally:

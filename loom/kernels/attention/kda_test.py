@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from loom.layers.gated_delta import _context
-
-from .kda import KDAState, kimi_delta_rule
+from .kda import KDAState
+from .recurrent import delta_rule
 
 
 def _compare(rank: int, rendezvous: str) -> None:
@@ -44,46 +44,20 @@ def _compare(rank: int, rendezvous: str) -> None:
                 dist.broadcast(x, 0)
             for x in full:
                 x.requires_grad_()
-            expected = kimi_delta_rule(
-                *full, decay, bias, -5.0, None, None, None, batch_invariant=True
-            )
+            scan = partial(delta_rule, log_decay=decay, dt_bias=bias, lower_bound=-5.0)
+            expected = scan(*full)
             ref = torch.autograd.grad(expected, full, dy)
 
             # A short last chunk is also a valid prefix of the longer prefill.
             n = length - 13
-            prefix = kimi_delta_rule(
-                *(x[:, :n] for x in full),
-                log_decay=decay,
-                dt_bias=bias,
-                lower_bound=-5.0,
-                cu=None,
-                cpu=None,
-                context=None,
-                batch_invariant=True,
-            )
+            prefix = scan(*(x[:, :n] for x in full))
             torch.testing.assert_close(prefix, expected[:, :n], rtol=0, atol=0)
 
             width = length // 2
             part = slice(rank * width, (rank + 1) * width)
             local = tuple(x[:, part].detach().requires_grad_() for x in full)
-            cp = _context(
-                (length,), (width, width), group, torch.cuda.current_stream(), False
-            )
             state = KDAState()
-
-            def local_scan() -> Tensor:
-                return kimi_delta_rule(
-                    *local,
-                    log_decay=decay,
-                    dt_bias=bias,
-                    lower_bound=-5.0,
-                    cu=cp.cu_seqlens,
-                    cpu=cp.cu_seqlens_cpu,
-                    context=cp,
-                    state=state,
-                    batch_invariant=True,
-                )
-
+            local_scan = partial(scan, *local, group=group, state=state)
             out = local_scan()
             torch.testing.assert_close(out, expected[:, part], rtol=0, atol=0)
             assert state.initial is not None and state.initial.dtype == torch.float32
@@ -101,17 +75,7 @@ def _compare(rank: int, rendezvous: str) -> None:
                 torch.cat((x[:, :18], x, x[:, -14:]), 1).detach().requires_grad_()
                 for x in local
             )
-            combined = kimi_delta_rule(
-                *packed,
-                log_decay=decay,
-                dt_bias=bias,
-                lower_bound=-5.0,
-                cu=None,
-                cpu=None,
-                context=cp,
-                widths=widths,
-                batch_invariant=True,
-            )
+            combined = scan(*packed, group=group, widths=widths)
             torch.testing.assert_close(
                 combined[:, 18 : 18 + width], out, rtol=0, atol=0
             )

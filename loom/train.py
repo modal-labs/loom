@@ -6,7 +6,7 @@ import atexit
 import math
 import os
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,7 +28,6 @@ from .engine import (
     _DocumentGradients,
     _forward_batch,
     _invalid_adapter_slots,
-    _invariant_matmul,
     _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
@@ -429,17 +428,11 @@ class Trainer[Batch = dict]:
         batch, order, routing = self._prepare_batch(microbatch)
         if routing is not None:
             batch["adapter_slots"] = routing
-        with self._matmul_context(batch):
-            output = _forward_batch(self.model, batch, self.head_chunk_size)
+        output = _forward_batch(self.model, batch, self.head_chunk_size)
         if order is None:
             return output
         assert isinstance(microbatch, Microbatch)
         return _restore_scores(output, microbatch, order, self.config.parallelism.cp)
-
-    def _matmul_context(self, batch: dict) -> AbstractContextManager[None]:
-        if batch["input_ids"].is_cuda and getattr(self.model, "document_lora", False):
-            return _invariant_matmul()
-        return nullcontext()
 
     @_deterministic_training()
     def forward_backward(
@@ -469,7 +462,6 @@ class Trainer[Batch = dict]:
         batch, _, routing = self._prepare_batch(microbatch)
         counts = _count_targets(batch, len(self._params))
         with (
-            self._matmul_context(batch),
             _moe_replay(self.model),
             self._documents.batch(batch, routing) as model_batch,
         ):

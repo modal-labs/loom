@@ -18,7 +18,6 @@ from ..kernels.attention.sparse_mla.latent_rope import latent_rope
 from ..kernels.attention.sparse_mla.mla_indexer import select_indices
 from ..kernels.attention.sparse_mla.sparse_mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout, context_documents
-from .adapter_routing import current_adapter_routing
 from .linear import Linear, linear_flops
 
 if TYPE_CHECKING:
@@ -87,53 +86,16 @@ def _index_rope(t: Tensor, table: Tensor | None) -> Tensor:
     return latent_rope(t.roll(-table.size(1), -1), table)
 
 
-def _expand_pools(ids: Tensor, pool: int, start: int) -> Tensor:
-    """Expand selected pools and append the visible tokens in the open pool."""
+def _expand_pools(ids: Tensor, pool: int, visible: Tensor, capacity: Tensor) -> Tensor:
+    """Expand complete pools and put the open pool after this run's own slots."""
     steps = torch.arange(pool, device=ids.device, dtype=torch.int32)
-    expanded = ids[..., None] * pool + steps
-    lengths = torch.arange(
-        start + 1, start + 1 + len(ids), device=ids.device, dtype=torch.int32
+    expanded = (ids[..., None] * pool + steps).flatten(1).clamp_min_(-1)
+    expanded = F.pad(expanded, (0, pool - 1), value=-1)
+    tail = (visible - visible % pool)[:, None] + steps[:-1]
+    where = capacity.clamp_max(ids.size(1))[:, None] * pool + steps[:-1]
+    return expanded.scatter_(
+        1, where.long(), torch.where(tail < visible[:, None], tail, -1)
     )
-    tail = (lengths - lengths % pool)[:, None] + steps[:-1]
-    return torch.cat(
-        (
-            expanded.flatten(1).clamp_min_(-1),
-            torch.where(tail < lengths[:, None], tail, -1),
-        ),
-        dim=1,
-    )
-
-
-def _causal_indices(
-    lengths: tuple[tuple[int, int], ...],
-    rows: int,
-    width: int,
-    pool: int,
-    zigzag: bool,
-    device: torch.device,
-) -> Tensor:
-    """Build a short pack in one pass when every visible key fits the budget."""
-    q, k = torch.tensor(lengths, dtype=torch.int32).to(device, non_blocking=True).T
-    ends = q.cumsum(0, dtype=torch.int32)
-    prefixes = k[1::2] if zigzag else k
-    starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
-    row = torch.arange(rows, dtype=torch.int32, device=device)
-    run = torch.bucketize(row, ends, right=True)
-    first = starts[run // 2 if zigzag else run]
-    visible = (k - ends)[run] + row + 1
-    col = torch.arange(width, dtype=torch.int32, device=device)
-    indices = first[:, None] + col
-    complete = visible - visible % pool
-    indices.masked_fill_(col >= complete[:, None], -1)
-    if pool > 1:
-        # Match _expand_pools: the incomplete tail follows the space reserved
-        # for all complete pools in this query run.
-        steps = col[: pool - 1]
-        tail = complete[:, None] + steps
-        where = (k - k % pool)[run, None] + steps
-        ids = torch.where(tail < visible[:, None], first[:, None] + tail, -1)
-        indices.scatter_(1, where.long(), ids)
-    return indices
 
 
 class _Indexer(nn.Module):
@@ -166,7 +128,7 @@ class _Indexer(nn.Module):
 
     def _pool(self, k: Tensor) -> Tensor:
         pool = self.pool
-        keys, gate = k[: len(k) // pool * pool].unflatten(0, (-1, pool)).chunk(2, -1)
+        keys, gate = k.unflatten(0, (-1, pool)).chunk(2, -1)
         logits = gate.float() + self.index_kpool_compress_ape.float()
         return (logits.softmax(1).to(keys.dtype) * keys).sum(1)
 
@@ -181,44 +143,55 @@ class _Indexer(nn.Module):
         *,
         zigzag: bool = False,
     ) -> Tensor:
-        # Incomplete tails start *after* all selected pools, even on the
-        # first rows where all the pool positions are still masked out.
-        pools = min(self.topk, max(n for _, n in lengths)) // self.pool
-        width = pools * self.pool + self.pool - 1
-        if keys.size(-1) == 0:
-            return _causal_indices(
-                lengths, x.size(0) * x.size(1), width, self.pool, zigzag, x.device
-            )
-        q = _index_rope(self.wq_b(qr).reshape(-1, self.heads, self.width), rotary)
-        weights = (
-            self.weights_proj(x.flatten(0, 1)).float()
-            * (self.heads * self.width) ** -0.5
+        rows = x.size(0) * x.size(1)
+        pool = self.pool
+        sizes = tuple(n // pool for _, n in lengths)
+        qlen, klen = (
+            torch.tensor(lengths, device="cpu", dtype=torch.int32)
+            .to(x.device, non_blocking=True)
+            .T
         )
-        keys = keys.flatten(0, 1)
-        indices = torch.full((len(q), width), -1, device=x.device, dtype=torch.int32)
-        q0 = k0 = 0
-        for i, (queries, visible) in enumerate(lengths):
-            rows = slice(q0, q0 + queries)
-            start = visible - queries
-            k = keys[k0 : k0 + visible]
+        ends = qlen.cumsum(0, dtype=torch.int32)
+        row = torch.arange(rows, dtype=torch.int32, device=x.device)
+        run = torch.bucketize(row, ends, right=True)
+        visible = row + 1 + (klen - ends)[run]
+        # Both zigzag runs read the same prefix of a document.
+        prefixes = klen[1::2] if zigzag else klen
+        starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
+        if zigzag:
+            starts = starts.repeat_interleave(2)
+        if keys.size(-1) == 0:
+            col = torch.arange(max(sizes), dtype=torch.int32, device=x.device)
+            selected = torch.where(col < (visible // pool)[:, None], col, -1)
+        else:
+            # cuDNN's THD indexer takes one packed K prefix per Q run.
+            # Trim incomplete pools before projecting the whole pack at once.
+            keys = keys.flatten(0, 1)
+            if zigzag or pool > 1:
+                widths = klen - klen % pool
+                total = sum(sizes) * pool
+                shifts = starts - (widths.cumsum(0) - widths)
+                columns = torch.arange(
+                    total, device=x.device
+                ) + shifts.repeat_interleave(widths, output_size=total)
+                keys = keys.index_select(0, columns)
+            q = _index_rope(self.wq_b(qr).reshape(-1, self.heads, self.width), rotary)
+            weights = (
+                self.weights_proj(x.flatten(0, 1)).float()
+                * (self.heads * self.width) ** -0.5
+            )
             selected, _ = select_indices(
-                q[rows],
-                self._pool(k) if self.pool > 1 else k,
-                weights[rows],
-                ratio=self.pool,
-                start=start,
-                topk=self.topk // self.pool,
+                q,
+                self._pool(keys) if pool > 1 else keys,
+                weights,
+                ratio=pool,
+                ranges=tuple((n - m, n) for m, n in lengths),
+                key_lengths=sizes,
+                topk=min(self.topk // pool, max(sizes)),
             )
-            if self.pool > 1:
-                selected = _expand_pools(selected, self.pool, start)
-            indices[rows, : selected.size(1)] = torch.where(
-                selected >= 0, selected + k0, -1
-            )
-            q0 += queries
-            # Both zigzag runs use the same document prefix.
-            if not zigzag or i % 2:
-                k0 += visible
-        return indices
+        if pool > 1:
+            selected = _expand_pools(selected, pool, visible, (klen // pool)[run])
+        return torch.where(selected >= 0, selected + starts[run, None], -1)
 
 
 class MLA(nn.Module):
@@ -344,7 +317,6 @@ class MLA(nn.Module):
                 packed=packed,
                 scaling=self.scale,
                 expand_kv=self._expand_kv,
-                batch_invariant=current_adapter_routing() is not None,
             )
             return self._output(x, out.flatten(2)), None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
@@ -406,12 +378,10 @@ class MLA(nn.Module):
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
-        query_lengths = kv_lengths = ()
-        if current_adapter_routing() is not None:
-            lengths = docs if docs is not None else (local,) * batch
-            size = cp.group.size() if cp is not None and docs else 1
-            query_lengths = tuple(n // size for n in lengths)
-            kv_lengths = tuple(n for _, n in (pairs[1::2] if zigzag else pairs)) * batch
+        lengths = docs if docs is not None else (local,) * batch
+        size = cp.group.size() if cp is not None and docs else 1
+        query_lengths = tuple(n // size for n in lengths)
+        kv_lengths = tuple(n for _, n in (pairs[1::2] if zigzag else pairs)) * batch
         out = sparse_mla(
             q,
             kv.flatten(0, 1).contiguous(),

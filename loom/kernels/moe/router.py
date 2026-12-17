@@ -77,9 +77,9 @@ class _FrozenProjection(Function):
         return _project(grad, weight.T, ctx.dtype), None
 
 
-def router_projection(x: Tensor, weight: Tensor, *, batch_invariant: bool) -> Tensor:
+def router_projection(x: Tensor, weight: Tensor) -> Tensor:
     """Keep FP32 dot products in the same order across pack sizes and replays."""
-    if batch_invariant and x.is_cuda and x.numel() and not weight.requires_grad:
+    if x.is_cuda and x.numel() and not weight.requires_grad:
         return _FrozenProjection.apply(x, weight)
     return F.linear(x.float(), weight.float())
 
@@ -220,12 +220,11 @@ class _SigmoidTopK(Function):
         bias: Tensor,
         k: int,
         cached: tuple[Tensor, Tensor] | None,
-        batch_invariant: bool,
     ) -> tuple[Tensor, Tensor]:
         if cached is None:
             # Keep the FP32 projection. A BF16 tensor-core reduction can
             # change near ties even with FP32 output.
-            logits = router_projection(x, weight, batch_invariant=batch_invariant)
+            logits = router_projection(x, weight)
             rows, experts = logits.shape
             probs = logits.new_empty((rows, k))
             ids = logits.new_empty((rows, k), dtype=torch.int64)
@@ -251,7 +250,7 @@ class _SigmoidTopK(Function):
     @staticmethod
     def backward(
         ctx: FunctionCtx, grad: Tensor, _ids: Tensor | None
-    ) -> tuple[Tensor, None, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None]:
         weight, probs, ids = ctx.saved_tensors
         # Sum only the nonzero contributions, in the dense GEMM's expert order.
         ids, order = ids.sort(1)
@@ -269,7 +268,7 @@ class _SigmoidTopK(Function):
             512,
             num_warps=2,
         )
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None
 
 
 def sigmoid_topk(
@@ -278,8 +277,6 @@ def sigmoid_topk(
     bias: Tensor,
     k: int,
     cached: tuple[Tensor, Tensor] | None = None,
-    *,
-    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
@@ -295,8 +292,8 @@ def sigmoid_topk(
         and 1 <= k <= 16
         and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached, batch_invariant)
-    scores = router_projection(x, weight, batch_invariant=batch_invariant).sigmoid()
+        return _SigmoidTopK.apply(x, weight, bias, k, cached)
+    scores = router_projection(x, weight).sigmoid()
     if cached is None:
         ids = (scores.detach() + bias.detach()).topk(k, sorted=False).indices
     else:

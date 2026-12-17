@@ -13,10 +13,10 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
-from ..hardware import training_gpu_family
 from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
+    ExpertDocuments,
     checkpoint_adapter_context,
     current_adapter_routing,
     use_adapter_routing,
@@ -126,7 +126,6 @@ class Model(nn.Module, ABC):
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
     max_lora_rank: int | None = None
     num_adapters = 0
-    document_lora = False
     pad_token_id = 0
     # Bound vocabulary workspace on long context shards.
     cp_head_chunk_size = 4096
@@ -197,7 +196,7 @@ class Model(nn.Module, ABC):
         # Keep a single plain document on the same variable-length attention
         # and scan paths it takes when packed with other adapters.
         if (
-            self.document_lora
+            self.num_adapters
             and input_ids.is_cuda
             and input_ids.size(0) == 1
             and packed is None
@@ -216,7 +215,6 @@ class Model(nn.Module, ABC):
                         (context_parallel.global_length,), input_ids.device
                     ),
                 )
-        context = nullcontext()
         routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
@@ -231,32 +229,45 @@ class Model(nn.Module, ABC):
             for slot, _, _ in routing.spans:
                 if self.lora_adapters and self.lora_adapters[slot] is None:
                     raise ValueError(f"LoRA adapter slot {slot} is unloaded")
-            context = use_adapter_routing(routing)
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
-        elif self.document_lora:
-            # A direct model call with the implicit slot should use the
-            # same projection path as an explicit slot zero.
-            rows = input_ids.numel()
-            routing = AdapterRouting(input_ids.new_zeros(rows), ((0, 0, rows),))
-            context = use_adapter_routing(routing)
-        with context, ExitStack() as stack:
-            graphs = self._moe_graphs
-            variable = (
-                (self.num_adapters > 1 or self.max_lora_rank is not None)
-                and self._expert_lora_capacity > 0
-                and training_gpu_family(input_ids.device) is not None
+        elif self.num_adapters:
+            docs = context_parallel.packed if context_parallel is not None else packed
+            cp = context_parallel.group.size() if context_parallel is not None else 1
+            widths = (
+                tuple(n // cp for n in docs.physical_lengths)
+                if docs is not None
+                else (input_ids.size(1),) * input_ids.size(0)
             )
+            routing = AdapterRouting.from_documents(
+                torch.zeros_like(input_ids), widths, (0,) * len(widths)
+            )
+        group = self.expert_parallel.group if self.expert_parallel is not None else None
+        if (
+            routing is not None
+            and routing.experts is None
+            and input_ids.is_cuda
+            and hasattr(self, "expert_banks")
+        ):
+            routing = replace(
+                routing,
+                experts=ExpertDocuments.prepare(
+                    routing,
+                    group,
+                    context_parallel.group if context_parallel is not None else None,
+                    self.num_adapters,
+                    rounding_rng=self.rounding_rng,
+                ),
+            )
+        with ExitStack() as stack:
+            if routing is not None:
+                stack.enter_context(use_adapter_routing(routing))
+            graphs = self._moe_graphs
             batch = None
             if routing is not None and routing.experts is not None:
                 # The document schedule already contains each EP source's
                 # token count and active adapters. No second exchange needed.
                 sources = routing.experts.sources
-                group = (
-                    self.expert_parallel.group
-                    if self.expert_parallel is not None
-                    else None
-                )
                 batch = ExpertBatch(
                     group,
                     max(sum(n for _, n in docs) for docs in sources),
@@ -277,14 +288,12 @@ class Model(nn.Module, ABC):
                     same_pack=same_pack,
                     exact=graphs is not None and graphs.active and graphs.exact,
                 )
-            elif variable or (graphs is not None and graphs.active):
+            elif graphs is not None and graphs.active:
                 active = (
                     tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
                 )
                 batch = ExpertBatch(None, input_ids.numel(), active)
             if batch is not None:
-                if variable:
-                    batch = replace(batch, reserved_rank=self._expert_lora_capacity)
                 stack.enter_context(
                     use_expert_batch(
                         graphs.bind(batch) if graphs is not None else batch

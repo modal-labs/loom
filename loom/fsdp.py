@@ -36,7 +36,7 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     # Keep the leaf identity stable while folding document gradients. FSDP
     # would replace those leaves on gather and reduce at microbatch boundaries.
     local_adapters = (
-        getattr(model, "document_lora", False)
+        (getattr(model, "lora_adapters", ()) and next(model.parameters()).is_cuda)
         or getattr(model, "num_adapters", 1) > 1
         or getattr(model, "max_lora_rank", None) is not None
     )

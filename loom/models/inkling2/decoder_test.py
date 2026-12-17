@@ -28,22 +28,10 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
     torch.manual_seed(12)
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
     try:
-        config = Inkling2Config(
-            vocab_size=64,
-            unpadded_vocab_size=64,
-            hidden_size=32,
-            num_hidden_layers=6,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            n_routed_experts=4,
-            num_experts_per_tok=2,
-            intermediate_size=32,
-            sliding_window_size=4,
-            rel_extent=4,
+        config = replace(
+            _small_config(), loop_config=None, sliding_window_size=4, rel_extent=4
         )
         model = Inkling2(config)
-        model.document_lora = True
         # Both images and convolution histories cross rank boundaries.
         ids = torch.arange(20)[None]
         packed = PackedDocuments.from_lengths((4, 16), "cpu")
@@ -118,11 +106,8 @@ def test_recurrent_gates_and_input_gradients() -> None:
         assert (actual.float() - ref.float()).norm() < 0.002 * ref.float().norm()
 
 
-def test_loop_restarts_from_prefix_and_preserves_message_gradients(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch.manual_seed(71)
-    config = Inkling2Config(
+def _small_config() -> Inkling2Config:
+    return Inkling2Config(
         vocab_size=64,
         unpadded_vocab_size=64,
         hidden_size=32,
@@ -136,6 +121,13 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
         n_layers_per_attn_res_block=2,
         loop_config=LoopConfig(core_start=2, core_end=6, num_passes=3, gate_rank=4),
     )
+
+
+def test_loop_restarts_from_prefix_and_preserves_message_gradients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(71)
+    config = _small_config()
     model = Inkling2(config)
     decoder = model.backbone
     # Keep the MLP message active without requiring packed expert weights.

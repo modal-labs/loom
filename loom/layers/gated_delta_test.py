@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from inspect import unwrap
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from loom.engine import PackedDocuments, _deterministic_training, _invariant_matmul
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.parallelism import ContextShard, ContiguousShard
 
@@ -134,15 +133,13 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         assert (got.float() - want.float()).norm() < 0.015 * want.float().norm()
 
     if group is not None:
-        # Cover intra-GPU cuts on long documents, ragged packs, and a
-        # target whose first half is shorter than the convolution history.
-        _compare_packing(layer, group, (68, 4284))
-        _compare_packing(layer, group, (4, 68, 252, 1024))
-        _compare_packing(layer, group, (128, 68, 72, 4))
+        # Long and short partial chunks, a complete chunk, and a shard
+        # shorter than the convolution history, with mixed LoRA ranks.
+        for target in (4284, 68, 1024, 4):
+            _compare_packing(layer, group, (4, 252, target))
 
 
 @_deterministic_training()
-@_invariant_matmul()
 def _compare_packing(
     layer: GatedDeltaNet, group: dist.ProcessGroup, sizes: tuple[int, ...]
 ) -> None:
@@ -231,9 +228,7 @@ def test_gated_norm_is_independent_of_packed_row_count(activation: str) -> None:
     def compute(tokens: int) -> tuple[torch.Tensor, ...]:
         rows = x[:, -tokens:].requires_grad_()
         gate = z[:, -tokens:].requires_grad_()
-        ids = (torch.arange(tokens, device=x.device) >= tokens - target).long()
-        with use_adapter_routing(AdapterRouting.from_tokens(ids, ids, 2)):
-            output = gated_norm(rows, gate, norm, activation)
+        output = gated_norm(rows, gate, norm, activation)
         dx, dz = torch.autograd.grad(output, (rows, gate), dy[:, -tokens:])
         return output[:, -target:], dx[:, -target:], dz[:, -target:]
 
@@ -250,96 +245,17 @@ def test_gated_norm_is_independent_of_packed_row_count(activation: str) -> None:
         torch.testing.assert_close(got.float(), want, rtol=0.005, atol=1e-5)
 
 
-@pytest.mark.gpu(sm_min=90)
-@_deterministic_training()
-@_invariant_matmul()
-def test_input_projections_are_independent_of_neighbor_adapter() -> None:
-    from transformers import Qwen3_5TextConfig
-
-    torch.manual_seed(42)
-    config = Qwen3_5TextConfig(
-        hidden_size=512, linear_num_key_heads=2, linear_num_value_heads=8
-    )
-    layer = GatedDeltaNet(config).to("cuda", torch.bfloat16).requires_grad_(False)
-    for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"):
-        projection = LoRALinear(getattr(layer, name), rank=32, num_adapters=3)
-        for i, rank in enumerate((32, 16, 0)):
-            factors = projection.adapter_for_slot(i)
-            factors.rank = rank
-            torch.nn.init.normal_(factors.lora_B.weight, std=0.05)
-        setattr(layer, name, projection)
-
-    x = torch.randn(
-        1, 257, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True
-    )
-    target = 137
-    neighbor = (torch.arange(x.size(1), device=x.device) >= target).long()
-
-    def project(slot: int) -> tuple[torch.Tensor, ...]:
-        ids = neighbor * slot
-        with use_adapter_routing(AdapterRouting.from_tokens(ids, ids, 3)):
-            qkv, decay, update, gate = layer._inputs(x)
-        assert gate is not None
-        return tuple(t[:, :target] for t in (qkv, decay, update, gate))
-
-    reference = project(0)
-    probes = tuple(torch.randn_like(t) for t in reference)
-    (expected_dx,) = torch.autograd.grad(reference, x, probes)
-    for slot in (1, 2):
-        outputs = project(slot)
-        (dx,) = torch.autograd.grad(outputs, x, probes)
-        torch.testing.assert_close(outputs, reference, rtol=0, atol=0)
-        torch.testing.assert_close(dx, expected_dx, rtol=0, atol=0)
-
-
-def _compare_direct(_rank: int, group: dist.ProcessGroup) -> None:
-    from transformers import Qwen3_5TextConfig
-
-    from . import gated_delta
-
-    torch.manual_seed(127)
-    config = Qwen3_5TextConfig(
-        hidden_size=128, linear_num_key_heads=2, linear_num_value_heads=8
-    )
-    layer = GatedDeltaNet(config).to("cuda", torch.bfloat16).requires_grad_(False)
-    layer.A_log.fill_(-6)
-    layer.recompute_gate = True
-    for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
-        projection = LoRALinear(getattr(layer, name), rank=16, num_adapters=2)
-        for slot in range(2):
-            torch.nn.init.normal_(
-                projection.adapter_for_slot(slot).lora_B.weight, std=0.05
-            )
-        setattr(layer, name, projection)
-    # The first target is shorter than two full chunks. The second ends
-    # in a partial chunk after several backward windows.
-    with patch.object(
-        gated_delta, "direct_delta_rule", wraps=gated_delta.direct_delta_rule
-    ) as direct:
-        for target in (68, 4284):
-            direct.reset_mock()
-            _compare_packing(layer, group, (4, 252, target))
-            direct.assert_called()
-
-
-def _worker(
-    rank: int, rendezvous: str, compare: Callable[[int, dist.ProcessGroup], None]
-) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous)
     try:
         assert dist.group.WORLD is not None
-        compare(rank, dist.group.WORLD)
+        _compare(rank, dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
 def test_gated_delta_uneven_context_parallel(tmp_path: Path) -> None:
-    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), _compare), nprocs=2)
-
-
-@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
-def test_direct_handoff_repacking(tmp_path: Path) -> None:
-    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), _compare_direct), nprocs=2)
+    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)

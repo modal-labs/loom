@@ -23,33 +23,6 @@ from .adapter_routing import (
 from .context import contiguous_context
 
 
-def test_expert_document_positions() -> None:
-    rng = SeedGenerator(123)
-    for rank, expected in enumerate(([0, 1, 6, 7], [2, 3, 4, 5])):
-        keys = []
-        for widths, slots in (((4,), (1,)), ((6, 4, 2), (0, 1, 1))):
-            ids = torch.repeat_interleave(torch.tensor(slots), torch.tensor(widths))
-            routing = AdapterRouting.from_documents(ids, widths, slots)
-            target = slots.index(1)
-            docs = ExpertDocuments.prepare(
-                routing,
-                None,
-                cp=2,
-                adapters=2,
-                rounding_rng=rng,
-                document_keys=torch.tensor([92] if target == 0 else [55, 92, 11]),
-                cp_rank=rank,
-            )
-            assert torch.equal(docs.slots[docs.token_documents], ids)
-            assert docs.slots.numel() > len(slots)
-            seeds = docs.routes(None, 7).seeds
-            assert seeds is not None
-            rows = seeds[docs.token_documents == target]
-            assert rows[:, 1].tolist() == expected
-            keys.append(rows)
-        assert torch.equal(*keys)
-
-
 def _check_contiguous_positions(
     group: dist.ProcessGroup, lengths: tuple[int, ...], *, packed: bool
 ) -> None:
@@ -67,19 +40,17 @@ def _check_contiguous_positions(
     docs = ExpertDocuments.prepare(
         routing,
         group,
-        cp=group.size(),
+        context_group=group,
         adapters=2,
         rounding_rng=SeedGenerator(123),
-        document_keys=torch.arange(len(lengths)),
-        cp_rank=group.rank(),
+        sr_seed=123,
     )
     routing = replace(routing, experts=docs)
-    seeds = docs.routes(None, 7).seeds
-    assert seeds is not None
-    zigzag = seeds.view(*cp.position_ids.shape, 2)
+    assert docs.positions is not None
+    zigzag = docs.positions.view(*cp.position_ids.shape, 1)
     calls = []
     with use_adapter_routing(routing):
-        with contiguous_context(cp, per_document=packed) as layout:
+        with contiguous_context(cp) as layout:
             # The real exchange of per-token descriptors is the reference.
             expected = layout.to_contiguous(zigzag)
 
@@ -87,8 +58,10 @@ def _check_contiguous_positions(
                 current = current_adapter_routing()
                 assert current is not None and current.experts is not None
                 assert current.experts.token_documents is docs.token_documents
-                keys = current.experts.routes(None, 7).seeds
-                assert keys is not None and torch.equal(keys, expected.view(-1, 2))
+                positions = current.experts.positions
+                assert positions is not None and torch.equal(
+                    positions, expected.view(-1)
+                )
                 with layout.attention_input(expected) as (restored, original):
                     assert original is cp and current_adapter_routing() is routing
                     assert torch.equal(restored, zigzag)

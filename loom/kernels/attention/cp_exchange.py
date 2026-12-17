@@ -78,43 +78,38 @@ def _peer_order(
     return maps[0], maps[1]
 
 
+def _plan(
+    dst: np.ndarray, src: np.ndarray, size: int, device: torch.device
+) -> ContextExchange:
+    send = tuple(np.bincount(dst, minlength=size).tolist())
+    receive = tuple(np.bincount(src, minlength=size).tolist())
+    return ContextExchange(
+        send, receive, *_peer_order(src, device), *_peer_order(dst, device)
+    )
+
+
 @lru_cache(maxsize=16)
 def context_exchange(
-    documents: tuple[int, ...],
-    size: int,
-    rank: int,
-    device: torch.device,
-    *,
-    per_document: bool = False,
+    documents: tuple[int, ...], size: int, rank: int, device: torch.device
 ) -> ContextExchange:
-    """Build static row maps for a contiguous split of the pack or each document."""
+    """Redistribute each document from zigzag to contiguous shards."""
     if any(n % (2 * size) or n <= 0 for n in documents):
         raise ValueError("each physical document length must be divisible by 2 × CP")
-    # Zigzag rank r owns chunk r and its mirror in every document.
-    ranks = np.arange(size)
-    zigzag = np.concatenate((ranks, ranks[::-1]))
-    chunks = np.asarray(documents) // (2 * size)
-    if per_document and len(documents) > 1:
-        # Contiguous rank r owns chunks 2r and 2r+1 of every document.
-        # Each source sends its two chunks to the same pair of destinations.
-        widths = np.repeat(chunks, 2)
-        destinations = np.repeat(
-            np.tile((rank // 2, size - 1 - rank // 2), len(documents)), widths
-        )
-        sources = zigzag[2 * rank : 2 * rank + 2]
-        peers = np.repeat(np.tile(sources, len(documents)), widths)
-        send = tuple(np.bincount(destinations, minlength=size).tolist())
-        send_order, send_inverse = _peer_order(destinations, device)
-    else:
-        owners = np.repeat(
-            np.tile(zigzag, len(documents)), np.repeat(chunks, 2 * size)
-        ).reshape(size, -1)
-        send = tuple((owners == rank).sum(axis=1).tolist())
-        send_order = send_inverse = None
-        peers = owners[rank]
-    receive = tuple(np.bincount(peers, minlength=size).tolist())
-    order, inverse = _peer_order(peers, device)
-    return ContextExchange(send, receive, order, inverse, send_order, send_inverse)
+    # Rank r sends chunks r and 2P-1-r, and receives 2r and 2r+1.
+    widths = np.repeat(np.asarray(documents) // (2 * size), 2)
+
+    def owners(pair: tuple[int, int]) -> np.ndarray:
+        return np.repeat(np.tile(pair, len(documents)), widths)
+
+    def zigzag(i: int) -> int:
+        return min(i, 2 * size - 1 - i)
+
+    return _plan(
+        owners((rank // 2, size - 1 - rank // 2)),
+        owners((zigzag(2 * rank), zigzag(2 * rank + 1))),
+        size,
+        device,
+    )
 
 
 @lru_cache(maxsize=32)
@@ -140,12 +135,7 @@ def aligned_context_exchange(
         sources.append(np.arange(start, end) // width)
         local.append(int(end - start))
 
-    dst, src = np.concatenate(destinations), np.concatenate(sources)
-    send = tuple(np.bincount(dst, minlength=size).tolist())
-    receive = tuple(np.bincount(src, minlength=size).tolist())
-    send_order, send_inverse = _peer_order(dst, device)
-    order, inverse = _peer_order(src, device)
-    plan = ContextExchange(send, receive, order, inverse, send_order, send_inverse)
+    plan = _plan(np.concatenate(destinations), np.concatenate(sources), size, device)
     return plan, tuple(local)
 
 
@@ -193,10 +183,21 @@ def _halo_splits(
     )
 
 
-def left_halo(x: Tensor, size: int, shard: ContextShard | None) -> Tensor | None:
+def left_halo(
+    x: Tensor, size: int, shard: ContextShard | None, widths: tuple[int, ...] = ()
+) -> Tensor | None:
     """Exchange the preceding rows of contiguous [B, T, ...] shards."""
     if shard is None or not size or shard.group.size() == 1:
         return None
+    if widths:
+        group = shard.group
+        send, recv, src, dst = _packed_halo_plan(
+            widths, size, group.size(), group.rank(), x.device
+        )
+        wire = _exchange(x[0].index_select(0, src), recv, send, group)
+        out = x.new_zeros(len(widths), size, *x.shape[2:])
+        out.flatten(0, 1).index_copy_(0, dst, wire)
+        return out
     lengths = shard.contiguous_lengths
     send, recv = _halo_splits(lengths, shard.group.rank(), size)
     # Normally only one neighbor needs a tail. Tiny shards can span multiple peers.
@@ -216,10 +217,24 @@ def left_halo(x: Tensor, size: int, shard: ContextShard | None) -> Tensor | None
     return halo
 
 
-def add_left_halo_grad(dx: Tensor, dhalo: Tensor, shard: ContextShard) -> None:
+def add_left_halo_grad(
+    dx: Tensor, dhalo: Tensor, shard: ContextShard, widths: tuple[int, ...] = ()
+) -> None:
     """Add the adjoint of left_halo to a private [B, T, ...] gradient in place."""
     size = dhalo.size(1)
     if size == 0 or shard.group.size() == 1:
+        return
+    if widths:
+        group = shard.group
+        send, recv, src, dst = _packed_halo_plan(
+            widths, size, group.size(), group.rank(), dx.device
+        )
+        rows = _exchange(dhalo.flatten(0, 1).index_select(0, dst), send, recv, group)
+        # A short shard can feed multiple successors. Add once per peer
+        # in rank order, without atomics or a second full-sized dX.
+        for indices, values in zip(src.split(send), rows.split(send), strict=True):
+            if len(indices):
+                dx[0].index_copy_(0, indices, dx[0].index_select(0, indices) + values)
         return
     send, recv = _halo_splits(shard.contiguous_lengths, shard.group.rank(), size)
     wire = dhalo[:, size - sum(recv) :].transpose(0, 1).contiguous()
@@ -231,6 +246,90 @@ def add_left_halo_grad(dx: Tensor, dhalo: Tensor, shard: ContextShard) -> None:
         if n:
             dx[:, -n:].add_(tails[:, offset : offset + n])
             offset += n
+
+
+@lru_cache(maxsize=64)
+def _packed_halo_plan(
+    widths: tuple[int, ...], size: int, world: int, rank: int, device: torch.device
+) -> tuple[tuple[int, ...], tuple[int, ...], Tensor, Tensor]:
+    # A short document may need rows from several predecessors. Compute
+    # the intersection of every shard with the receiver's left window.
+    local = np.asarray(widths)[:, None]
+    ends = local.cumsum(axis=0)
+    delay = np.arange(-size, 0)
+    send, receive = [], []
+    for peer in range(world):
+        row = (peer - rank) * local + delay
+        send.append((ends - local + row)[(row >= 0) & (row < local)])
+        row = (rank - peer) * local + delay
+        receive.append(np.flatnonzero((row >= 0) & (row < local)))
+    src = torch.from_numpy(np.concatenate(send)).to(device, non_blocking=True)
+    dst = torch.from_numpy(np.concatenate(receive)).to(device, non_blocking=True)
+    return tuple(map(len, send)), tuple(map(len, receive)), src, dst
+
+
+class _PackedHaloCtx(FunctionCtx):
+    shard: ContextShard
+    widths: tuple[int, ...]
+
+
+class PackedHalo(Function):
+    """One CP exchange of left histories for all documents in a packed row."""
+
+    @staticmethod
+    def forward(
+        ctx: _PackedHaloCtx,
+        x: Tensor,
+        size: int,
+        shard: ContextShard,
+        widths: tuple[int, ...],
+    ) -> Tensor:
+        ctx.shard, ctx.widths = shard, widths
+        halo = left_halo(x, size, shard, widths)
+        return (
+            halo if halo is not None else x.new_zeros(len(widths), size, *x.shape[2:])
+        )
+
+    @staticmethod
+    def backward(ctx: _PackedHaloCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
+        dx = grad.new_zeros(1, sum(ctx.widths), *grad.shape[2:])
+        add_left_halo_grad(dx, grad, ctx.shard, ctx.widths)
+        return dx, None, None, None
+
+
+@lru_cache(maxsize=64)
+def _halo_order(
+    widths: tuple[int, ...], size: int, device: torch.device, _inference: bool
+) -> tuple[Tensor, Tensor]:
+    # Concatenated [tokens, histories] -> [history, tokens] for each document.
+    index = np.arange(sum(widths))
+    tokens = index + size * np.repeat(np.arange(1, len(widths) + 1), widths)
+    order = np.empty(sum(widths) + len(widths) * size, dtype=np.int64)
+    order[tokens] = index
+    starts = np.cumsum((0, *widths[:-1])) + size * np.arange(len(widths))
+    history = (starts[:, None] + np.arange(size)).ravel()
+    order[history] = sum(widths) + np.arange(len(history))
+    return (
+        torch.from_numpy(order).to(device, non_blocking=True),
+        torch.from_numpy(tokens).to(device, non_blocking=True),
+    )
+
+
+def halo_indices(widths: tuple[int, ...], size: int, device: torch.device) -> Tensor:
+    """Indices of all original tokens after inserting per-document halos."""
+    return _halo_order(widths, size, device, torch.is_inference_mode_enabled())[1]
+
+
+def prepend_halos(
+    x: Tensor, size: int, shard: ContextShard, widths: tuple[int, ...]
+) -> Tensor:
+    """Fetch and insert each document's left context without splitting the pack."""
+    if torch.is_grad_enabled() and x.is_floating_point() and not x.requires_grad:
+        x = x.detach().requires_grad_()
+    halo = PackedHalo.apply(x, size, shard, widths)
+    rows = torch.cat((x[0], halo.flatten(0, 1)))
+    order, _ = _halo_order(widths, size, x.device, torch.is_inference_mode_enabled())
+    return rows.index_select(0, order).unsqueeze(0)
 
 
 class _WindowKVCtx(FunctionCtx):

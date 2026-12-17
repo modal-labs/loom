@@ -81,35 +81,6 @@ def _project(
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
 
 
-def _project_adjoint(
-    grad: Tensor,
-    cu: Tensor,
-    bank: _NativeWeight,
-    *,
-    rounding: RoundingReservation | None,
-    weight_rng: SeedGenerator | None = None,
-    scales: Tensor | None = None,
-    gate: bool = False,
-) -> Tensor:
-    from quack.blockscaled.operand import BlockScaledOperand
-
-    from ..quack import gemm
-    from .inkling_dequant_cuda import cast_mxfp8_rows
-
-    codes, sf = (
-        cast_mxfp8_rows(grad.contiguous(), cu, rounding=rounding)
-        if scales is None
-        else (grad, scales)
-    )
-    if isinstance(bank, NativeNVFP4Weight) and bank.routed_rng is not None:
-        from .nvfp4_routed_adjoint import routed_nvfp4_adjoint
-
-        return routed_nvfp4_adjoint(codes, sf, cu, bank, bank.routed_rng, gate=gate)
-    act = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
-    weight = bank.materialize_adjoint(rounding_rng=weight_rng)
-    return gemm(act, weight, cu_seqlens_m=cu, tuned=False)
-
-
 class _NativeProjectionCtx(FunctionCtx):
     load_bank: Callable[[], _NativeWeight]
     input_width: int
@@ -159,10 +130,9 @@ class _NativeProjection(Function):
         bank = ctx.load_bank()
         # Reserve in backward: forward checkpoint recomputation consumes no draws.
         rng = bank.grad_rng
-        gate = isinstance(rng, RoutedRounding) and rng.gate
         rounding = rng.reserve_rounding(grad.numel()) if rng is not None else None
         return (
-            _project_adjoint(grad, cu, bank, rounding=rounding, gate=gate),
+            _project(grad, cu, bank.materialize_adjoint(), rounding=rounding),
             None,
             None,
             None,
@@ -177,7 +147,9 @@ class _NativeWeight:
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
     expert_scales: torch.Tensor | None = None
-    grad_rng: SeedGenerator | None = field(default=None, kw_only=True, repr=False)
+    grad_rng: SeedGenerator | RoutedRounding | None = field(
+        default=None, kw_only=True, repr=False
+    )
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
 
@@ -185,12 +157,10 @@ class _NativeWeight:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
         return self.reload or (lambda: self)
 
-    def with_rounding_rng(self, rng: SeedGenerator) -> Self:
-        """Bind one call's draws, retaining only the loader across an FSDP reshard."""
+    def with_rounding_rng(self, rng: RoutedRounding) -> Self:
+        """Preserve the owner's streams when FSDP reloads a bank for backward."""
         load = self.reload
-        reload = (lambda: load().with_rounding_rng(rng)) if load is not None else None
-        if isinstance(self, NativeNVFP4Weight):
-            return replace(self, grad_rng=rng, rounding_rng=rng, reload=reload)
+        reload = (lambda: load().with_rounding_rng(rng)) if load else None
         return replace(self, grad_rng=rng, reload=reload)
 
     def __post_init__(self) -> None:
@@ -362,14 +332,6 @@ class NativeNVFP4Weight(_NativeWeight):
     _standalone_rng: SeedGenerator | None = field(default=None, repr=False)
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
-    @property
-    def routed_rng(self) -> RoutedRounding | None:
-        if self.adjoint_mode == "dynamic-sr" and isinstance(
-            self.rounding_rng, RoutedRounding
-        ):
-            return self.rounding_rng
-        return None
-
     @classmethod
     @torch.no_grad()
     def prepare(
@@ -413,6 +375,8 @@ class NativeNVFP4Weight(_NativeWeight):
         self, rounding_rng: SeedGenerator | None
     ) -> RoundingReservation:
         """Reserve only the home weights, once per backward projection."""
+        if isinstance(self.grad_rng, RoutedRounding):
+            return self.grad_rng.reserve_weights(prod(self.shape))
         rng = self.rounding_rng or rounding_rng or self._standalone_rng
         assert rng is not None
         if rng.device != self.device:
@@ -478,6 +442,9 @@ class LocalGateActivation(Function):
 
     @staticmethod
     def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        from quack.blockscaled.operand import BlockScaledOperand
+
+        from ..quack import gemm
         from .gated_mxfp8_backward import _launch_gated_backward
         from .routed_gather import gather_sum
 
@@ -488,5 +455,6 @@ class LocalGateActivation(Function):
         codes, sf = _launch_gated_backward(
             pre, scales, grad, cu, ctx.activation, rounding
         )
-        dx = _project_adjoint(codes, cu, bank, rounding=None, scales=sf, gate=True)
+        a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
+        dx = gemm(a, bank.materialize_adjoint(), cu_seqlens_m=cu, tuned=False)
         return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

@@ -196,7 +196,6 @@ class Glm5(RoutedModel):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
-        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:
@@ -245,9 +244,7 @@ class Glm5(RoutedModel):
             if images is not None:
                 raise ValueError("Only GLM-5.3-Flash has a vision tower")
             return self._decode(input_ids, packed, DecoderContext(context_parallel))
-        with contiguous_context(
-            context_parallel, per_document=self.document_lora
-        ) as layout:
+        with contiguous_context(context_parallel) as layout:
             out = self._decode(input_ids, packed, layout, images)
             return layout.restore(out)
 
@@ -258,12 +255,9 @@ class Glm5(RoutedModel):
         layout: DecoderContext,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        if images is None:
-            x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
-        else:
-            x = layout.to_contiguous(
-                images.inject(self.backbone.embed_tokens(input_ids), zigzag=True)
-            )
+        x = layout.inject(
+            self.backbone.embed_tokens(layout.to_contiguous(input_ids)), images
+        )
         streams = self.config.hc_mult
         if streams > 1:
             x = x.unsqueeze(2).expand(-1, -1, streams, -1).contiguous()

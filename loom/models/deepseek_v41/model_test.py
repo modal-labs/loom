@@ -18,7 +18,6 @@ from loom.engine import (
     Microbatch,
     PackedDocuments,
     _deterministic_training,
-    _invariant_matmul,
     prepare_microbatch,
 )
 from loom.flops import FlopBatch
@@ -124,8 +123,8 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
             window = layer.attn.wkv(x[..., 0, :])
             assert window.requires_grad
             keys = seq.windows(window)
-            assert tuple(k.size(0) for k in keys) == seq.window_lengths
-            previous = torch.cat([k[-3:-1] for k in keys]).sum(-1)
+            assert len(keys) == sum(seq.window_lengths)
+            previous = keys.view(2, -1, keys.size(-1))[:, -3:-1].flatten(0, 1).sum(-1)
             return x + previous[None, :, None, None], pre, None
 
         group = dist.group.WORLD
@@ -244,16 +243,8 @@ def _check_latents(rank: int) -> None:
             )
         x = torch.randn(1, 174, c.hidden_size, dtype=torch.bfloat16, requires_grad=True)
 
-    def run(
-        x: Tensor, cp: ContextShard | None = None, *, per_document: bool = False
-    ) -> Tensor:
-        seq = Sequence.prepare(
-            x.new_zeros(x.shape[:2], dtype=torch.long),
-            None,
-            cp,
-            c,
-            per_document=per_document,
-        )
+    def run(x: Tensor, cp: ContextShard | None = None) -> Tensor:
+        seq = Sequence.prepare(x.new_zeros(x.shape[:2], dtype=torch.long), None, cp, c)
         if cp is None:
             out, memory = source(x, seq, None)
         else:
@@ -290,18 +281,20 @@ def _check_latents(rank: int) -> None:
     zigzag = prepare_microbatch(batch, group)["context_parallel"]
     with (
         _deterministic_training(),
-        _invariant_matmul(),
-        contiguous_context(zigzag, per_document=True) as layout,
+        contiguous_context(zigzag) as layout,
     ):
         assert isinstance(layout.shard, SegmentedShard)
         rows = torch.randn(
             1, 648, c.hidden_size, device=x.device, dtype=x.dtype, requires_grad=True
         )
         target = rows[:, 130:].detach().requires_grad_()
-        actual = run(rows, layout.shard, per_document=True)
-        expected = run(target, layout.shard.parts[1], per_document=True)
-        torch.testing.assert_close(actual[:, 130:], expected, rtol=0, atol=0)
+        actual = run(rows, layout.shard)
+        solo = ContiguousShard(
+            group, layout.shard.position_ids[:, 130:], None, rank * 518, 1036
+        )
+        expected = run(target, solo)
         delta = torch.randn_like(actual)
         (packed_grad,) = torch.autograd.grad(actual, rows, delta)
         (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])
+        torch.testing.assert_close(actual[:, 130:], expected, rtol=0, atol=0)
         torch.testing.assert_close(packed_grad[:, 130:], solo_grad, rtol=0, atol=0)

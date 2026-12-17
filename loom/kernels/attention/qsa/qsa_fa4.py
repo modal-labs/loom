@@ -7,7 +7,7 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 import torch
-from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+from flash_attn.cute import flash_attn_varlen_func
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
@@ -94,7 +94,7 @@ def attention(
 ) -> Tensor:
     mask = aux = None
     # Hopper's FA4 score callbacks do not support 32-wide vectors.
-    grouped = flags is not None and training_gpu_family(q.device) == "blackwell"
+    grouped = training_gpu_family(q.device) == "blackwell"
     if flags is not None:
         mask = _group_mask if grouped else _scalar_mask
         aux = [flags]
@@ -106,14 +106,13 @@ def attention(
             aux.append(flags.T.contiguous())
     options: dict[str, Any] = dict(
         causal=True,
-        deterministic=torch.are_deterministic_algorithms_enabled(),
+        deterministic=True,
+        num_splits=1,
         pack_gqa=grouped,
         score_mod=mask,
         score_mod_bwd=_backward if flags is not None else None,
         aux_tensors=aux,
     )
-    if len(lengths) == 1:
-        return flash_attn_func(q[None], k[None], v[None], **options)[0][0]
     q_lengths, k_lengths = zip(*lengths, strict=True)
     return flash_attn_varlen_func(
         q,

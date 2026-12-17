@@ -59,21 +59,19 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
     return model
 
 
-@pytest.mark.parametrize("document_lora", [False, True])
-def test_nvfp4_rounding_survives_operand_reload(document_lora: bool) -> None:
+@pytest.mark.parametrize("ranks", [(), (8, 16)])
+def test_nvfp4_rounding_survives_operand_reload(ranks: tuple[int, ...]) -> None:
     pytest.importorskip("quack")
     from loom.kernels.moe.blockscaled import NativeNVFP4Weight
 
-    model = _tiny_model("kimi-layer" if document_lora else "kimi")
-    if document_lora:
+    model = _tiny_model("kimi-layer" if ranks else "kimi")
+    if ranks:
         # Even frozen experts need layer-specific rounding for input gradients.
         model.attach_adapters(
             tuple(
-                loom.LoRAConfig(r, train_mlp=False, train_unembed=False)
-                for r in (8, 16)
+                loom.LoRAConfig(r, train_mlp=False, train_unembed=False) for r in ranks
             )
         )
-        assert model.document_lora
         assert [bank.layer_index for bank in model.expert_banks()] == [0, 1]
     bank = model.expert_banks()[0]
     assert isinstance(bank, NVFP4ExpertBank)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import secrets
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -131,35 +129,29 @@ _deterministic = cast(
 
 
 @contextmanager
-def _invariant_matmul() -> Generator[None]:
-    """Keep a single FP32 accumulation over K regardless of the BF16 row count."""
-    cuda = torch.backends.cuda
-    previous = cuda.preferred_blas_library()
-    reduction = (
-        cuda.matmul.allow_bf16_reduced_precision_reduction,
-        cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
-    )
-    try:
-        # Even deterministic cuBLAS can select split-K for shorter packs.
-        cuda.preferred_blas_library("cublaslt")
-        cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
-        yield
-    finally:
-        cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
-        cuda.preferred_blas_library(previous)
-
-
-@contextmanager
 def _deterministic_training() -> Generator[None]:
-    """Require ordered reductions, including FA4 backward, within the runner."""
+    """Keep FA4 and GEMM reductions ordered independently of the pack size."""
     previous = torch.get_deterministic_debug_mode()
     fill = _deterministic.fill_uninitialized_memory
+    cuda = torch.backends.cuda
+    blas = cuda.preferred_blas_library() if torch.cuda.is_initialized() else None
     try:
+        if blas is not None:
+            reduction = (
+                cuda.matmul.allow_bf16_reduced_precision_reduction,
+                cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+            )
+            # Even deterministic cuBLAS can select split-K for shorter packs.
+            cuda.preferred_blas_library("cublaslt")
+            cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
         torch.use_deterministic_algorithms(True)
         # Kernels write their outputs before use. Avoid filling every empty buffer.
         _deterministic.fill_uninitialized_memory = False
         yield
     finally:
+        if blas is not None:
+            cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
+            cuda.preferred_blas_library(blas)
         # A host application may use warn-only mode outside Loom.
         _deterministic.fill_uninitialized_memory = fill
         torch.set_deterministic_debug_mode(previous)
@@ -324,13 +316,6 @@ class PackedDocuments:
         )
 
 
-def _document_key(document_id: str | int) -> int:
-    """Stable across processes and distinct for strings and integers."""
-    tagged = f"i{document_id:x}" if isinstance(document_id, int) else f"s{document_id}"
-    digest = hashlib.blake2b(tagged.encode(), digest_size=8, person=b"loom.sr.doc")
-    return int.from_bytes(digest.digest(), "little", signed=True)
-
-
 @dataclass(frozen=True)
 class Microbatch:
     """Independent rows or one packed row, with optional per-document adapters and images.
@@ -338,9 +323,8 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Give each packed document or independent row a stable document ID to
-    replay its stochastic rounding stream. Include the repetition in the ID
-    for independent draws. Omitted IDs are sampled once at construction.
+    Set sr_seed to replay stochastic rounding in backward. By default,
+    training draws a fresh seed from the checkpointed rounding generator.
     """
 
     input_ids: Tensor
@@ -348,10 +332,7 @@ class Microbatch:
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
     images: tuple[ImageFeatures | None, ...] | None = None
-    document_ids: tuple[str | int, ...] | None = field(
-        default=None, kw_only=True, repr=False
-    )
-    _document_keys: tuple[int, ...] = field(init=False, repr=False, compare=False)
+    sr_seed: int | None = field(default=None, kw_only=True)
     _images: ImageBatch | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -395,21 +376,10 @@ class Microbatch:
             valid = self.packed.target_mask()
         widths = self.packed.physical_lengths if self.packed else None
         count = len(widths or ids)
-        document_ids = self.document_ids
-        if document_ids is None:
-            # Resolve before sorting, splitting or padding. Copies made with
-            # dataclasses.replace also retain the original document streams.
-            document_ids = tuple(secrets.randbits(128) for _ in range(count))
-            object.__setattr__(self, "document_ids", document_ids)
-        elif (
-            not isinstance(document_ids, tuple)
-            or len(document_ids) != count
-            or any(type(d) not in (str, int) for d in document_ids)
+        if self.sr_seed is not None and (
+            type(self.sr_seed) is not int or not 0 <= self.sr_seed < 2**64
         ):
-            raise ValueError("document_ids requires one string or integer per document")
-        object.__setattr__(
-            self, "_document_keys", tuple(map(_document_key, document_ids))
-        )
+            raise ValueError("sr_seed must be an unsigned 64-bit integer")
         if self.images is not None:
             if len(self.images) != count:
                 raise ValueError("Expected one image entry per document")
@@ -488,7 +458,7 @@ def _align_packed_batch(
         ),
         batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
         images=batch.images,
-        document_ids=batch.document_ids,
+        sr_seed=batch.sr_seed,
     )
 
 
@@ -779,7 +749,7 @@ def _document_routing(
     context_group: dist.ProcessGroup | None,
 ) -> AdapterRouting | None:
     """Build one schedule for the whole decoder, including the expert peers."""
-    if not getattr(module, "document_lora", False):
+    if not getattr(module, "lora_adapters", ()):
         return None
     from .layers.adapter_routing import AdapterRouting, ExpertDocuments
 
@@ -799,6 +769,8 @@ def _document_routing(
             real_lengths=(length,),
         )
         prepared["context_parallel"] = replace(cp, packed=packed)
+    if not ids.is_cuda:
+        return None
     widths = (
         tuple(n // degree for n in packed.physical_lengths)
         if packed is not None
@@ -810,31 +782,17 @@ def _document_routing(
         widths,
         batch._slots or (0,) * len(widths),
     )
-    ep: ExpertParallel | None = getattr(module, "expert_parallel", None)
-    rng = getattr(module, "rounding_rng", None) if torch.is_grad_enabled() else None
-    keys = seed = None
-    if rng is not None:
-        keys = torch.tensor(batch._document_keys, dtype=torch.int64, device="cpu").to(
-            ids.device, non_blocking=True
-        )
-        if context_group is not None:
-            # CP peers share one weight draw per document. Only the
-            # token position differs between their activation draws.
-            wire = torch.cat((rng.seed_tensor()[None], keys))
-            dist.broadcast(wire, group=context_group, group_src=0)
-            seed, keys = wire[0], wire[1:]
-    if ep is not None or hasattr(module, "expert_banks") or rng is not None:
+    if hasattr(module, "expert_banks"):
+        ep = getattr(module, "expert_parallel", None)
         routing = replace(
             routing,
             experts=ExpertDocuments.prepare(
                 routing,
                 ep.group if ep is not None else None,
-                degree,
+                context_group,
                 getattr(module, "num_adapters"),
-                rounding_rng=rng,
-                document_keys=keys,
-                seed=seed,
-                cp_rank=context_group.rank() if context_group is not None else 0,
+                rounding_rng=getattr(module, "rounding_rng", None),
+                sr_seed=batch.sr_seed,
             ),
         )
     return routing
@@ -848,7 +806,7 @@ class _DocumentGradients:
     ) -> None:
         self.params = params
         self.experts: ExpertGradients | None = None
-        if getattr(model, "document_lora", False) and cp % ep:
+        if getattr(model, "lora_adapters", ()) and cp % ep:
             from .layers.expert_gradients import ExpertGradients
             from .layers.expert_lora import ExpertLoRA
 
@@ -1018,7 +976,7 @@ def train_step(
         measure = timer
 
     documents = None
-    if getattr(model, "document_lora", False):
+    if getattr(model, "lora_adapters", ()) and device.type == "cuda":
         from .adapters import parameters_by_slot
 
         ep = getattr(model, "expert_parallel", None)
@@ -1035,9 +993,6 @@ def train_step(
         routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
-            _invariant_matmul()
-            if documents is not None and device.type == "cuda"
-            else nullcontext(),
             _moe_replay(model),
             (
                 documents.batch(batch, routing)

@@ -244,16 +244,16 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     gate, down = bank(448, 352), bank(352, 224)
     plan = build_moe_plan(x.device, activation="softcapped_swiglu")
     seed = rng.state_dict()
-    call_rng = SeedGenerator(19, x.device)
-    actual = run_moe(plan, x, ids, scores, gate, down, rounding_rng=call_rng)
-    assert call_rng.state_dict() == seed
-    grads = torch.autograd.grad(actual, (x, scores), dy)
+    actual = run_moe(plan, x, ids, scores, gate, down)
     assert rng.state_dict() == seed
-    activation_draws = ids.numel() * (448 + 352)
-    weight_draws = 4 * (448 * 352 + 352 * 224) if fmt == "nvfp4" else 0
-    assert (
-        call_rng.state_dict()["block_offset"] == (activation_draws + weight_draws) // 16
-    )
+    grads = torch.autograd.grad(actual, (x, scores), dy)
+    if fmt == "nvfp4":
+        activation_draws = ids.numel() * (448 + 352)
+        weight_draws = 4 * (448 * 352 + 352 * 224)
+        assert (
+            rng.state_dict()["block_offset"] == (activation_draws + weight_draws) // 16
+        )
+    rng.load_state_dict(seed)
     keys, order = ids.flatten().sort(stable=True)
     inverse = order.argsort()
     rows = DispatchRows.apply(x, order // 2, inverse, 2)

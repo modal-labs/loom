@@ -119,7 +119,7 @@ def torch_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    from .grouped_linear import grouped_linear
+    from .grouped_linear import factor_linear
 
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))
@@ -138,8 +138,9 @@ def torch_mlp(
             else F.linear(x, torch.cat((ga, ua)).to(x.dtype))
         )
         rg, ru = shared.chunk(2, dim=1)
-        dg = grouped_linear(rg, gb, ends, use_cute=True)
-        du = grouped_linear(ru, ub, ends, use_cute=True)
+        cu = F.pad(ends, (1, 0))
+        dg = factor_linear(rg, gb, cu)
+        du = factor_linear(ru, ub, cu)
     z = None
     if save_preactivation is not None and gu.size(0):
         from .recompute import checkpointed_activation
@@ -161,6 +162,6 @@ def torch_mlp(
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if lora is not None:
         if z is None:
-            z = grouped_linear(act, da, ends, use_cute=True)
+            z = factor_linear(act, da, cu)
         y = y + F.linear(z, db.to(x.dtype))
     return y

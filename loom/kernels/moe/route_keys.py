@@ -9,8 +9,8 @@ from torch import Tensor
 
 @triton.jit
 def _keys(
-    Ids: tl.tensor,
-    Seeds: tl.tensor,
+    Seed: tl.tensor,
+    Positions: tl.tensor,
     Out: tl.tensor,
     n: tl.tensor,
     K: tl.constexpr,
@@ -18,17 +18,17 @@ def _keys(
 ) -> None:
     route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     token = route // K
-    seed = tl.load(Seeds + 2 * token, route < n, 0)
-    position = tl.load(Seeds + 2 * token + 1, route < n, 0)
-    expert = tl.load(Ids + route, route < n, 0).to(tl.int64)
-    address = (expert << 42) | (position * K + route % K)
+    seed = tl.load(Seed)
+    position = tl.load(Positions + token, route < n, 0)
+    # Leave 20 low counter bits for the FP8 blocks in each row.
+    address = (position.to(tl.int64) * K + route % K) << 20
     tl.store(Out + 2 * route, seed, route < n)
     tl.store(Out + 2 * route + 1, address, route < n)
 
 
-def source_route_keys(ids: Tensor, seeds: Tensor) -> Tensor:
-    keys = seeds.new_empty((ids.numel(), 2))
-    _keys[(triton.cdiv(ids.numel(), 256),)](
-        ids.contiguous(), seeds, keys, ids.numel(), ids.size(1), 256
-    )
+def source_route_keys(seed: Tensor, positions: Tensor, topk: int) -> Tensor:
+    n = positions.numel() * topk
+    keys = seed.new_empty((n, 2))
+    if n:
+        _keys[(triton.cdiv(n, 256),)](seed, positions.contiguous(), keys, n, topk, 256)
     return keys

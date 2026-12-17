@@ -203,9 +203,7 @@ def _check_packed_isolation(
         packed = PackedDocuments.from_lengths(lengths, device)
 
         def attend() -> Tensor:
-            return context_parallel_attention(
-                *inputs, group=group, packed=packed, batch_invariant=True
-            )
+            return context_parallel_attention(*inputs, group=group, packed=packed)
 
         with torch.inference_mode():
             scores = attend()
@@ -242,7 +240,6 @@ def _check_sliding_prefix(device: torch.device, group: dist.ProcessGroup) -> Non
         packed=PackedDocuments.from_lengths((1548,), device),
         sliding_window=128,
         sinks=sinks,
-        batch_invariant=True,
     )
     # The packed prefix starts off a KV tile boundary. Its second query
     # span discards a different number of sliding-window keys on each rank.
@@ -256,7 +253,6 @@ def _check_sliding_prefix(device: torch.device, group: dist.ProcessGroup) -> Non
         packed=PackedDocuments.from_lengths(docs, device),
         sliding_window=128,
         sinks=sinks,
-        batch_invariant=True,
     )
     rows = owned[owned >= 84] - 84
     torch.testing.assert_close(prefix[:, -len(rows) :], full[:, rows], rtol=0, atol=0)

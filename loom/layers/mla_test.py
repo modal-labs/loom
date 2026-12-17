@@ -20,7 +20,9 @@ def test_pooled_indices_include_visible_tail() -> None:
     # An incomplete pool must never enter the learned competition. Even
     # when the next complete pool loses, its unpooled suffix stays visible.
     chosen = torch.tensor([[1, 2], [0, 1], [0, 1]], dtype=torch.int32)
-    result = _expand_pools(chosen, pool=4, start=14)
+    result = _expand_pools(
+        chosen, 4, torch.arange(15, 18, dtype=torch.int32), torch.full((3,), 2)
+    )
     assert result[0].tolist() == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     assert result[1].tolist() == [0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1]
     assert result[2].tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 16, -1, -1]

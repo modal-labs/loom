@@ -67,7 +67,6 @@ def rotate(x: Tensor, tables: Rotary) -> Tensor:
 
 class Attention(nn.Module):
     sinks: nn.Parameter | None
-    batch_invariant = False
 
     def __init__(
         self, config: PretrainedConfig, index: int, dtype: torch.dtype
@@ -112,8 +111,6 @@ class Attention(nn.Module):
                 packed=cp.packed if cp else packed,
                 sliding_window=self.sliding_window,
                 sinks=self.sinks,
-                batch_invariant=self.batch_invariant
-                and torch.are_deterministic_algorithms_enabled(),
             )
         return self.o_proj(out.flatten(-2))
 

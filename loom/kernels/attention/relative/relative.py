@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import cast
 
+import numpy as np
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention.flex_attention import (
     AuxOutput,
@@ -101,8 +102,7 @@ def _attend(
     relative: Tensor,
     bank: Tensor,
     mask: BlockMask | Tensor,
-    lengths: tuple[int, ...] = (),
-    batch_invariant: bool = False,
+    pairs: tuple[tuple[int, int], ...] = (),
 ) -> tuple[Tensor, Tensor]:
     # One contiguous row per (query, head), indexed by *distance*, not key.
     rows = relative.contiguous().view(-1, relative.size(-1))
@@ -116,8 +116,7 @@ def _attend(
             rows,
             bank,
             mask,
-            lengths,
-            batch_invariant,
+            pairs,
         )
     extent = bank.size(-1)
     bias = (rows @ bank).view(*relative.shape[:-1], extent)
@@ -146,13 +145,36 @@ def _attend(
     return out.transpose(1, 2), aux.lse.transpose(1, 2)
 
 
+def _indices(
+    widths: tuple[int, ...], starts: np.ndarray, device: torch.device
+) -> Tensor:
+    """Map packed row ranges to one gather without splitting the tensors."""
+    src = np.arange(sum(widths)) + np.repeat(
+        starts - np.cumsum((0, *widths[:-1])), widths
+    )
+    return torch.from_numpy(src).to(device, non_blocking=True)
+
+
+@lru_cache(maxsize=32)
+def _prefix_rows(
+    widths: tuple[int, ...],
+    rank: int,
+    device: torch.device,
+    inference: bool,
+) -> Tensor:
+    # GatherKV returns rank-major rows. Interleave the ranks within each document.
+    starts = np.cumsum((0, *widths[:-1]))[:, None] + sum(widths) * np.arange(rank + 1)
+    return _indices(
+        tuple(n for n in widths for _ in range(rank + 1)), starts.ravel(), device
+    )
+
+
 def _distant_attention(
     q: Tensor,
     k: Tensor,
     v: Tensor,
     pairs: tuple[tuple[int, int], ...],
     extent: int,
-    batch_invariant: bool,
 ) -> tuple[Tensor, Tensor]:
     """Causal FA4 on the part of each document beyond the learned bias."""
     from flash_attn.cute import flash_attn_varlen_func
@@ -164,39 +186,28 @@ def _distant_attention(
     widths = tuple(max(0, min(qn, kn - extent)) for qn, kn in pairs)
     far_q = tuple(n for n in widths if n)
     far_k = tuple(n - extent for n in k_sizes if n > extent)
-    queries = torch.cat(
-        [x[-n:] for x, n in zip(q[0].split(q_sizes), widths, strict=True) if n]
+    qi = _indices(widths, np.cumsum(q_sizes) - widths, q.device)
+    ki = _indices(
+        tuple(max(0, k - extent) for k in k_sizes),
+        np.cumsum((0, *k_sizes[:-1])),
+        q.device,
     )
-
-    def keys(x: Tensor) -> Tensor:
-        return torch.cat(
-            [part[:-extent] for part in x[0].split(k_sizes) if part.size(0) > extent]
-        )
-
-    bound = 512 if batch_invariant else 0
     out, lse = flash_attn_varlen_func(
-        queries,
-        keys(k),
-        keys(v),
+        q[0].index_select(0, qi),
+        k[0].index_select(0, ki),
+        v[0].index_select(0, ki),
         cu_seqlens_q=_offsets(far_q, q.device),
         cu_seqlens_k=_offsets(far_k, q.device),
-        max_seqlen_q=max(bound, *far_q),
-        max_seqlen_k=max(bound, *far_k),
+        max_seqlen_q=max(512, *far_q),
+        max_seqlen_k=max(512, *far_k),
         causal=True,
-        disable_scheduler_metadata=batch_invariant,
+        disable_scheduler_metadata=True,
         deterministic=torch.are_deterministic_algorithms_enabled(),
         return_lse=True,
     )
 
     def restore(x: Tensor, fill: float) -> Tensor:
-        return torch.cat(
-            [
-                F.pad(
-                    part, (0, 0) * (x.ndim - 1) + (size - part.size(0), 0), value=fill
-                )
-                for part, size in zip(x.split(widths), q_sizes, strict=True)
-            ]
-        )[None]
+        return x.new_full((q.size(1), *x.shape[1:]), fill).index_copy_(0, qi, x)[None]
 
     return restore(out, 0.0), restore(lse.T, -torch.inf)
 
@@ -226,48 +237,92 @@ def relative_attention(
     context_parallel: ContextShard | None = None,
     max_local_tokens: int | None = None,
     documents: tuple[int, ...] | None = None,
-    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return local [B,T,H,D] output and differentiable [B,T,H] log normalizers."""
     pairs = tuple((n, n) for n in documents or ())
-    origin = None
     if context_parallel is not None and context_parallel.group.size() > 1:
         cp = context_parallel
         lengths = cp.contiguous_lengths
         # Every peer must enter the adjoint even if its own K/V are frozen.
         if torch.is_grad_enabled() and not (key.requires_grad or value.requires_grad):
             key = key.detach().requires_grad_()
-        documents = cp.packed.physical_lengths if cp.packed is not None else None
-        if batch_invariant and (documents is None or len(documents) == 1):
-            origin = cp.start
-        ((span, pairs),) = query_regions(
-            lengths, cp.group.rank(), cp.sequence_layout, documents, window
-        )
-        if window is not None and 1 < window < sum(lengths):
-            # FA4 reduces 128-column KV tiles. Keep the first tile aligned
-            # to the document so a different CP split cannot change the sum.
-            halo = window - 1 + (127 if origin is not None else 0)
-            key, value = WindowKV.apply(key, value, halo, cp)
+        rank = cp.group.rank()
+        widths = getattr(cp, "document_widths", ())
+        if widths:
+            # Each rank owns one contiguous range of every document.
+            pairs = tuple((n, n * (rank + 1)) for n in widths)
+            span = (0, (rank + 1) * sum(widths))
+        else:
+            documents = cp.packed.physical_lengths if cp.packed is not None else None
+            ((span, pairs),) = query_regions(
+                lengths, rank, cp.sequence_layout, documents, window, kv_alignment=128
+            )
+        if not widths and window is not None and 1 < window < sum(lengths):
+            key, value = WindowKV.apply(key, value, window - 1 + 127, cp)
+            visible = span[1] - span[0]
+            key, value = key[:, -visible:], value[:, -visible:]
         else:
             key, value = GatherKV.apply(
                 key, value, lengths, cp.sequence_layout, (span,), cp.group, True
             )
+            if widths:
+                index = _prefix_rows(
+                    widths, rank, query.device, torch.is_inference_mode_enabled()
+                )
+                key, value = key.index_select(1, index), value.index_select(1, index)
     extent = bank.size(-1)
     far = None
     if window is None and query.is_cuda and query.size(0) == 1 and pairs:
         if any(kn > extent for _, kn in pairs):
-            far = _distant_attention(query, key, value, pairs, extent, batch_invariant)
+            far = _distant_attention(query, key, value, pairs, extent)
         window = extent
-    # A fixed halo can include tokens of a previous document. A packed
-    # varlen call must start its first KV sequence at the first visible key.
-    if pairs and window is not None:
-        prefix = min(window - 1, pairs[0][1] - pairs[0][0])
-        if origin is not None:
-            first_key = max(0, origin + 1 - window)
-            prefix = origin - first_key // 128 * 128
-        visible = query.size(1) + prefix
-        if key.size(1) > visible:
-            key, value = key[:, -visible:], value[:, -visible:]
+    # FA4 accepts independent query and key offsets. The dense window
+    # kernels need matching columns and a fixed tile origin per document.
+    restore = None
+    if pairs and query.size(0) == 1:
+        qs, ks = zip(*pairs, strict=True)
+        fa4 = (
+            query.is_cuda
+            and torch.cuda.get_device_capability(query.device)[0] == 10
+            and window == extent
+            and extent >= 128
+            and extent & (extent - 1) == 0
+            and query.size(-1) == key.size(-1) == 128
+            and query.dtype == torch.bfloat16
+            and bank.size(0) == 16
+            and not bank.requires_grad
+        )
+        if fa4:
+            from .relative_fa4_backward import supports_relative_fa4_backward
+
+            fa4 = supports_relative_fa4_backward(query, bank, qs)
+        if fa4:
+            # Use physical positions for lag rotation, including padded rows.
+            idx = torch.arange(query.size(1), device=query.device, dtype=torch.int32)
+            ends = _offsets(qs, query.device)[1:]
+            offsets = ends - torch.tensor(ks, device=query.device, dtype=torch.int32)
+            positions = (
+                idx - offsets.index_select(0, torch.searchsorted(ends, idx, right=True))
+            )[None]
+        elif len(pairs) > 1 or qs != ks:
+            aligned = tuple((k + 127) // 128 * 128 for k in ks)
+            starts = np.cumsum((0, *aligned[:-1]))
+            restore = _indices(qs, starts + np.asarray(ks) - qs, query.device)
+            kv = _indices(ks, starts, query.device)
+
+            def pad(x: Tensor, rows: Tensor) -> Tensor:
+                return x.new_zeros(1, sum(aligned), *x.shape[2:]).index_copy_(
+                    1, rows, x
+                )
+
+            query, relative, positions = (
+                pad(x, restore) for x in (query, relative, positions)
+            )
+            key, value = pad(key, kv), pad(value, kv)
+        if not fa4:
+            pairs = ()
+    else:
+        pairs = ()
     out, lse = _local_attention(
         query,
         key,
@@ -277,9 +332,10 @@ def relative_attention(
         positions,
         window,
         max_local_tokens,
-        tuple(n for n, _ in pairs),
-        batch_invariant,
+        pairs,
     )
+    if restore is not None:
+        out, lse = out.index_select(1, restore), lse.index_select(1, restore)
     return (out, lse) if far is None else _merge_attention(out, lse, *far)
 
 
@@ -292,8 +348,7 @@ def _local_attention(
     positions: Tensor,
     window: int | None,
     max_local_tokens: int | None,
-    lengths: tuple[int, ...] = (),
-    batch_invariant: bool = False,
+    pairs: tuple[tuple[int, int], ...] = (),
 ) -> tuple[Tensor, Tensor]:
     # The window kernel covers one 64-column tile at a time. Other layouts
     # use the sparse Flex mask.
@@ -324,16 +379,14 @@ def _local_attention(
     budget = 2**31 if isinstance(mask, Tensor) else 2**28
     chunk = max(1, budget // elements)
     if groups <= chunk:
-        return _attend(
-            query, key, value, relative, bank, mask, lengths, batch_invariant
-        )
+        return _attend(query, key, value, relative, bank, mask, pairs)
     # Balance the groups across calls to avoid compiling an extra head count
     # when equal splits fit the same workspace budget.
     calls = (groups + chunk - 1) // chunk
     chunk = (groups + calls - 1) // calls
     split = chunk * heads_per_group
     parts = [
-        _attend(q, k, v, r, bank, mask, lengths, batch_invariant)
+        _attend(q, k, v, r, bank, mask, pairs)
         if isinstance(mask, Tensor)
         else checkpoint(
             _attend,

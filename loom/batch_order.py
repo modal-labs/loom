@@ -65,7 +65,6 @@ class _Document:
     slot: int
     real_length: int
     images: ImageFeatures | None
-    document_id: str | int
 
     @property
     def width(self) -> int:
@@ -119,7 +118,7 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         layout,
         adapter_slots,
         images=images,
-        document_ids=tuple(d.document_id for d in docs),
+        sr_seed=docs[0].source.sr_seed,
     )
 
 
@@ -162,13 +161,8 @@ def order_adapter_microbatches(
         original.append(tuple(range(len(documents), len(documents) + len(widths))))
         real = batch.packed.real_lengths if batch.packed is not None else widths
         images = batch.images or (None,) * len(widths)
-        assert batch.document_ids is not None
-        for width, n, slot, doc, document_id in zip(
-            widths, real, slots, images, batch.document_ids, strict=True
-        ):
-            documents.append(
-                _Document(batch, start, start + width, slot, n, doc, document_id)
-            )
+        for width, n, slot, doc in zip(widths, real, slots, images, strict=True):
+            documents.append(_Document(batch, start, start + width, slot, n, doc))
             start += width
 
     packed = any(b.packed is not None for b in batches)
@@ -194,6 +188,14 @@ def order_adapter_microbatches(
             if len(packs) < len(batches):
                 packs = _split_packs(packs, len(batches))
 
+    # A physical microbatch has one rounding seed. Keep distinct explicit
+    # seeds apart when sorting adapters across input microbatches.
+    if len({b.sr_seed for b in batches}) > 1:
+        packs = [
+            tuple(run)
+            for pack in packs
+            for _, run in groupby(pack, key=lambda i: documents[i].source.sr_seed)
+        ]
     count = len(packs)
     if group is not None:
         calls = torch.tensor(count, device=batches[0].input_ids.device)

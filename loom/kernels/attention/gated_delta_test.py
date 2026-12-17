@@ -10,8 +10,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from .gated_delta import direct_delta_rule, gated_delta_rule
 from .gated_norm import GatedDeltaL2Norm
+from .recurrent import delta_rule
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -99,55 +99,13 @@ def _assert_bits(actual: Tensor, expected: Tensor) -> None:
     )
 
 
-def _check_long_backward(group: dist.ProcessGroup) -> None:
-    """Cross several reverse windows, including a partial final chunk."""
-    tokens = 8304
-    inputs = _inputs(tokens)
-    for x in inputs:
-        dist.broadcast(x, 0)
-    full = tuple(x.requires_grad_() for x in inputs[:5])
-    decay, bias = inputs[5:]
-    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cpu")
-    expected = gated_delta_rule(
-        *full, decay, bias, cu.cuda(), cu, None, batch_invariant=True
-    )
-    dy = torch.randn_like(expected)
-    dist.broadcast(dy, 0)
-    gradients = torch.autograd.grad(expected, full, dy)
-    width = tokens // group.size()
-    start = group.rank() * width
-    part = slice(start, start + width)
-    local = tuple(x[:, part].detach().requires_grad_() for x in full)
-    output = direct_delta_rule(*local, log_decay=decay, dt_bias=bias, group=group)
-    _assert_bits(output, expected[:, part])
-    actual = torch.autograd.grad(output, local, dy[:, part])
-    for grad, reference in zip(actual, gradients, strict=True):
-        target = reference[:, part].float()
-        error = (grad.float() - target).norm()
-        assert error <= 0.015 * target.norm()
-
-
 @pytest.mark.gpu(sm=(100, 103))
 def test_streaming_gdn_replays_unfinished_chunk() -> None:
     from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 
     tokens = 3 * CHUNK_SIZE + 14
     inputs = _inputs(tokens)
-    q, k, v, a, b, decay, bias = inputs
-    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cpu")
-    expected = gated_delta_rule(
-        q.requires_grad_(),
-        k,
-        v,
-        a,
-        b,
-        decay,
-        bias,
-        cu.cuda(),
-        cu,
-        None,
-        batch_invariant=True,
-    )
+    expected = delta_rule(*inputs[:5], log_decay=inputs[5], dt_bias=inputs[6])
     _assert_bits(expected, _decode(inputs, tokens))
 
 
@@ -155,63 +113,48 @@ def _compare_cp(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", rank=rank, world_size=4, init_method=rendezvous)
     try:
-        # Give the trainer 16 complete chunks, including 24 random padding
-        # tokens. The decoder sees only 15 complete chunks and 40 more tokens.
-        tokens = 1000
-        inputs = _inputs(1024)
-        for x in inputs:
-            dist.broadcast(x, 0)
-        q, k, v, a, b, decay, bias = inputs
-        reference = (
-            _decode(inputs, tokens) if rank == 0 else torch.empty_like(v[:, :tokens])
-        )
-        dist.broadcast(reference, 0)
-
-        # Send loss only from the final chunk so early ranks must receive
-        # the terminal state gradient. Use the unsplit scan as an oracle.
-        full = tuple(x[:, :tokens].contiguous().requires_grad_() for x in inputs[:5])
-        cu = torch.tensor([0, tokens], dtype=torch.int32, device="cpu")
-        unsharded = gated_delta_rule(
-            *full, decay, bias, cu.cuda(), cu, None, batch_invariant=True
-        )
-        dy = torch.zeros_like(unsharded)
-        dy[:, -40:] = 1
-        gradients = torch.autograd.grad(unsharded, full, dy)
         pair, _ = dist.new_subgroups(group_size=2)
-        for group in (dist.group.WORLD, pair):
-            assert group is not None
-            width = q.size(1) // group.size()
-            start = group.rank() * width
-            part = slice(start, start + width)
-            output = direct_delta_rule(
-                q[:, part].requires_grad_(),
-                k[:, part],
-                v[:, part],
-                a[:, part],
-                b[:, part],
-                decay,
-                bias,
-                group,
+        for tokens, padded in ((1000, 1024), (8304, 8304)):
+            inputs = _inputs(padded)
+            for x in inputs:
+                dist.broadcast(x, 0)
+            full = tuple(
+                x[:, :tokens].contiguous().requires_grad_() for x in inputs[:5]
             )
-            expected = reference[:, part]
-            _assert_bits(output[:, : expected.size(1)], expected)
+            decay, bias = inputs[5:]
+            reference = delta_rule(*full, log_decay=decay, dt_bias=bias)
+            if tokens < padded:
+                # The decoder never sees the trainer's random final padding.
+                if rank == 0:
+                    _assert_bits(reference, _decode(inputs, tokens))
+                # Only the final chunk has a loss. All earlier ranks must
+                # receive the adjoint of their leaving state.
+                dy = torch.zeros_like(reference)
+                dy[:, -40:] = 1
+            else:
+                dy = torch.randn_like(reference)
+                dist.broadcast(dy, 0)
+            gradients = torch.autograd.grad(reference, full, dy)
 
-            # With physical length 1,000 the original cuts at 250 or 500
-            # are inside chunks. The layer must move and restore those rows.
-            width = tokens // group.size()
-            start = group.rank() * width
-            part = slice(start, start + width)
-            local = tuple(x[:, part].detach().requires_grad_() for x in full)
-            output = direct_delta_rule(
-                *local, log_decay=decay, dt_bias=bias, group=group
-            )
-            _assert_bits(output, reference[:, part])
-            actual = torch.autograd.grad(output, local, dy[:, part])
-            for grad, expected in zip(actual, gradients, strict=True):
-                target = expected[:, part].float()
-                error = (grad.float() - target).norm()
-                assert error <= 0.015 * target.norm()
-            _check_long_backward(group)
+            for group in (dist.group.WORLD, pair):
+                assert group is not None
+                for length in (tokens, padded) if padded != tokens else (tokens,):
+                    width = length // group.size()
+                    start = group.rank() * width
+                    part = slice(start, start + width)
+                    local = tuple(
+                        x[:, part].detach().requires_grad_() for x in inputs[:5]
+                    )
+                    output = delta_rule(
+                        *local, log_decay=decay, dt_bias=bias, group=group
+                    )
+                    target = reference[:, part]
+                    _assert_bits(output[:, : target.size(1)], target)
+                    if length == tokens:
+                        actual = torch.autograd.grad(output, local, dy[:, part])
+                        for grad, expected in zip(actual, gradients, strict=True):
+                            want = expected[:, part].float()
+                            assert (grad.float() - want).norm() <= 0.015 * want.norm()
     finally:
         dist.destroy_process_group()
 

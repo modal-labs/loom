@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.engine import _deterministic_training, _invariant_matmul
+from loom.engine import _deterministic_training
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.linear import LoRALinear, project_attention_qkv, project_lora_qkv
 
@@ -49,16 +49,20 @@ def _run(
     return outputs, grads
 
 
-def test_stacked_adapter_projections_read_input_once_per_slot() -> None:
+def test_stacked_adapter_projections_read_input_once_per_pack() -> None:
     torch.manual_seed(47)
     device = torch.device("cpu")
     layers = _projections(device, torch.float64)
     reference = deepcopy(layers)
     x = torch.randn(1, 8, 32, dtype=torch.float64, requires_grad=True)
     probes = [torch.randn(1, 8, p.out_features, dtype=x.dtype) for p in layers]
-    with patch.object(F, "linear", wraps=F.linear) as linear:
+    from loom.kernels.moe.grouped_linear import grouped_linear
+
+    with patch(
+        "loom.kernels.moe.grouped_linear.grouped_linear", wraps=grouped_linear
+    ) as linear:
         outs, grads = _run(x, layers, probes, stacked=True)
-        assert linear.call_count == 3 + 2 * (1 + 3)
+        assert linear.call_count == 1 + 3
     expected, ref_grads = _run(x, reference, probes, stacked=False)
     for t, ref in zip((*outs, *grads), (*expected, *ref_grads), strict=True):
         torch.testing.assert_close(t, ref)
@@ -124,7 +128,6 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
 
 @pytest.mark.gpu
 @_deterministic_training()
-@_invariant_matmul()
 def test_stacked_qkv_with_disabled_neighbor() -> None:
     torch.manual_seed(41)
     device = torch.device("cuda")
@@ -201,7 +204,6 @@ def test_many_adapters_group_uneven_spans() -> None:
 
 @pytest.mark.gpu(sm_min=90)
 @_deterministic_training()
-@_invariant_matmul()
 def test_mixed_rank_projections_match_standalone() -> None:
     torch.manual_seed(93)
     # Short spans and a long reduction trigger different cuBLAS split-K choices.

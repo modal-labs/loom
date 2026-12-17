@@ -123,13 +123,6 @@ def test_qwen3_presets(name: str, parameters: int, tied: bool) -> None:
     attention = layers * 4 * 32 * 128 * (6 + 15)
     assert model.flop_count(batch).total == 3 * (dense + attention)
 
-    model.attach_adapters((LoRAConfig(4), LoRAConfig(8)))
-    assert model.document_lora
-    assert all(
-        layer.self_attn.batch_invariant == model.document_lora
-        for layer in model.decoder_layers()
-    )
-
 
 @reference_attention()
 def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:

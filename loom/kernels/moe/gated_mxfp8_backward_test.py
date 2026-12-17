@@ -9,23 +9,23 @@ pytestmark = pytest.mark.gpu(sm=(100, 103))
 def test_routed_gradient_cast_survives_repacking_and_graph_replay() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.moe.route_keys import source_route_keys
+    from loom.kernels.rounding_rng import RoutedRounding, layer_seed
 
     device = torch.device("cuda", torch.cuda.current_device())
-    gen = SeedGenerator(0xFEDCBA9876543210, device)
-    keys = torch.tensor([55, 55, 55, 88, 88, 88, 88], device=device)
-    routes = torch.arange(len(keys), device=device) | (12 << 42)
-    metadata = torch.stack((gen.document_seeds(keys, 3), routes), 1)
+    seed = layer_seed(torch.tensor([-1], device=device), 3)
+    metadata = source_route_keys(seed, torch.arange(7, device=device), 1)
     # Use repeated values so only the stream identity distinguishes rows.
-    pre = torch.zeros(len(keys), 416, dtype=torch.bfloat16, device=device)
+    pre = torch.zeros(len(metadata), 416, dtype=torch.bfloat16, device=device)
     pre[:, 1::2] = 2.125
     dy = torch.ones_like(pre[:, ::2])
     cu = torch.tensor([0, 3, 3, 7], device=device, dtype=torch.int32)
 
     def casts() -> tuple[torch.Tensor, ...]:
-        rng = gen.for_routes(metadata)
-        first = rng.reserve_rounding(pre.numel())
-        second = rng.reserve_rounding(pre.numel())
+        first = RoutedRounding(metadata, seed, 0).reserve_rounding(pre.numel())
+        second = RoutedRounding(metadata, seed, 0, gate=True).reserve_rounding(
+            pre.numel()
+        )
         codes, _, dg, du, _ = gated_mxfp8_replay_backward(
             pre, None, dy, cu, "swiglu", rounding=first
         )
@@ -37,7 +37,7 @@ def test_routed_gradient_cast_survives_repacking_and_graph_replay() -> None:
     expected = casts()
     assert torch.equal(expected[0], expected[1])
     assert not torch.equal(expected[0], expected[2])
-    assert expected[0].unique(dim=0).shape[0] == len(keys)
+    assert expected[0].unique(dim=0).shape[0] == len(metadata)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = casts()
@@ -45,7 +45,6 @@ def test_routed_gradient_cast_survives_repacking_and_graph_replay() -> None:
     graph.replay()
     for value, reference in zip(actual, expected, strict=True):
         assert torch.equal(value, reference.flip(0))
-    assert gen.state_dict()["block_offset"] == 0
 
 
 @pytest.mark.parametrize(
