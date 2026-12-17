@@ -76,7 +76,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 | 30.39% | 5,238 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 18.87% | 5,510 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 92.1 | 17.28% | 1,844 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.1 | 16.55% | 1,766 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 116.1 | 28.46% | 1,392 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 | 21.29% | 653 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
