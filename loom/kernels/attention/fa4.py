@@ -283,6 +283,7 @@ def fa4_attention(
     )
     window = _window_size(sliding_window)
     q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+    # Kimi K2.6 MLA avoids deterministic dQ stalls by splitting the two zigzag ranges.
     kv_cut = None
     if (
         family == "blackwell"
