@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -163,16 +163,17 @@ class Model(nn.Module, ABC):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
         target_ids: Tensor | None = None,
+        logits_fn: Callable[[Tensor, slice], Tensor] | None = None,
         loss_scale: float | None = None,
         target_mask: Tensor | None = None,
     ) -> Tensor:
         if context_parallel is not None and packed is not None:
             raise ValueError("pass global packed offsets in context_parallel.packed")
         if not head_chunk_size and any(
-            arg is not None for arg in (target_ids, loss_scale, target_mask)
+            arg is not None for arg in (target_ids, logits_fn, loss_scale, target_mask)
         ):
             raise ValueError(
-                "target_ids and SFT loss arguments require a chunked output head"
+                "target_ids, logits_fn and SFT loss arguments require a chunked output head"
             )
         context = nullcontext()
         if adapter_slots is not None:
@@ -215,6 +216,7 @@ class Model(nn.Module, ABC):
                     input_ids,
                     head_chunk_size,
                     target_ids=target_ids,
+                    logits_fn=logits_fn,
                     loss_scale=loss_scale,
                     target_mask=target_mask,
                     softcap=self.logit_softcap,

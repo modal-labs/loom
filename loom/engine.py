@@ -792,17 +792,49 @@ def _validate_inputs(
     return total
 
 
+def _chunk_callback(
+    batch: dict[str, Any], chunk_fn: Callable[[Tensor, dict], Tensor]
+) -> Callable[[Tensor, slice], Tensor]:
+    """Bind local prediction rows once, before checkpointing the projection."""
+    width = batch["target_ids"].size(1)
+    fields = {
+        key: value[:, :width].flatten(0, 1)
+        if (value := batch[key]) is not None
+        else None
+        for key in (
+            "input_ids",
+            "adapter_slots",
+            "target_ids",
+            "score_mask",
+            "target_mask",
+        )
+    }
+    aux = {k: v.flatten(0, 1) for k, v in batch["aux"].items()}
+
+    def evaluate(logits: Tensor, rows: slice) -> Tensor:
+        chunk = {k: v[rows] if v is not None else None for k, v in fields.items()}
+        chunk["aux"] = {k: v[rows] for k, v in aux.items()}
+        return chunk_fn(logits, chunk)
+
+    return evaluate
+
+
 def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
     head_chunk_size: int,
     *,
     loss_scale: float | None = None,
+    chunk_fn: Callable[[Tensor, dict], Tensor] | None = None,
 ) -> Tensor:
     """Score local targets, optionally folding the SFT loss into each head chunk."""
     kwargs: dict[str, Any] = (
         {"head_chunk_size": head_chunk_size} if head_chunk_size else {}
     )
+    if chunk_fn is not None:
+        if not head_chunk_size:
+            raise ValueError("chunk_fn requires a positive head_chunk_size")
+        kwargs["logits_fn"] = _chunk_callback(batch, chunk_fn)
     if loss_scale is not None:
         kwargs.update(loss_scale=loss_scale, target_mask=batch["target_mask"])
     if batch["context_parallel"] is not None:
@@ -817,7 +849,14 @@ def _forward_batch(
         kwargs["images"] = batch["images"]
     output = model(batch["input_ids"], **kwargs)
     if head_chunk_size and loss_scale is None and batch["score_mask"] is not None:
-        output = output.masked_fill(~batch["score_mask"], 0)
+        mask = batch["score_mask"]
+        if chunk_fn is not None:
+            # Custom features can have any trailing shape. Suppress invalid
+            # positions here and let the objective mask individual candidates.
+            if mask.ndim == 3:
+                mask = mask.any(-1)
+            mask = mask.view(*mask.shape, *([1] * (output.ndim - 2)))
+        output = output.masked_fill(~mask, 0)
     return output
 
 

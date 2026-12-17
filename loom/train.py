@@ -362,14 +362,23 @@ class Trainer[Batch = dict]:
 
     @torch.no_grad()
     @_deterministic_training()
-    def forward(self, microbatch: Microbatch | Batch) -> Tensor:
-        """Score one hardware microbatch without modifying accumulated gradients."""
+    def forward(
+        self,
+        microbatch: Microbatch | Batch,
+        *,
+        chunk_fn: Callable[[Tensor, dict], Tensor] | None = None,
+    ) -> Tensor:
+        """Score one microbatch, optionally transforming logit chunks as in forward_backward."""
         if not self._active:
             raise RuntimeError("Enter the Trainer context before scoring")
         if self.forward_fn is not None:
+            if chunk_fn is not None:
+                raise ValueError("chunk_fn requires a native Microbatch forward")
             return self.forward_fn(self.model, cast(Batch, microbatch))
         batch, order = self._prepare_batch(microbatch)
-        output = _forward_batch(self.model, batch, self.head_chunk_size)
+        output = _forward_batch(
+            self.model, batch, self.head_chunk_size, chunk_fn=chunk_fn
+        )
         if order is None:
             return output
         assert isinstance(microbatch, Microbatch)
@@ -380,6 +389,8 @@ class Trainer[Batch = dict]:
         self,
         microbatch: Microbatch | Batch,
         loss_fn: Callable[[Tensor, Batch], Tensor | tuple[Tensor, dict]] | None = None,
+        *,
+        chunk_fn: Callable[[Tensor, dict], Tensor] | None = None,
     ) -> dict:
         """Accumulate one backward pass and return local, detached loss metrics.
 
@@ -387,6 +398,9 @@ class Trainer[Batch = dict]:
         (output, local_batch) and returns a sum over the valid local targets.
         A custom forward_fn owns layout and scaling. Its loss_fn gets the original
         input. Either loss can return a log dictionary alongside its scalar.
+        With a chunked head, chunk_fn receives FP32 logits [N,V] and aligned
+        local rows. Return a loss per target, or features [N,...] to reduce
+        with loss_fn. Backward can replay chunk_fn, so keep it free of side effects.
         All ranks make the same sequence of calls between updates.
         """
         if not self._active or self._optimizer is None:
@@ -395,6 +409,8 @@ class Trainer[Batch = dict]:
         # Local gradients wait for their slot's update. FSDP reduces its
         # DTensor parameters in backward.
         if self.forward_fn is not None:
+            if chunk_fn is not None:
+                raise ValueError("chunk_fn requires a native Microbatch forward")
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
@@ -402,14 +418,29 @@ class Trainer[Batch = dict]:
         else:
             batch, _ = self._prepare_batch(microbatch)
             counts = _count_targets(batch, len(self._params))
-            if loss_fn is None:
+            if loss_fn is None and chunk_fn is None:
                 loss, value = _sft_objective(
                     self.model, batch, self.head_chunk_size, 1.0
                 )
                 result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
             else:
-                output = _forward_batch(self.model, batch, self.head_chunk_size)
-                result = loss_fn(output, cast(Batch, batch))
+                output = _forward_batch(
+                    self.model, batch, self.head_chunk_size, chunk_fn=chunk_fn
+                )
+                if loss_fn is not None:
+                    result = loss_fn(output, cast(Batch, batch))
+                else:
+                    if output.shape != batch["target_ids"].shape:
+                        raise ValueError(
+                            "chunk_fn must return one loss per target without loss_fn"
+                        )
+                    if (mask := batch["target_mask"]) is not None:
+                        output = output.masked_fill(~mask, 0)
+                    loss = output.sum()
+                    result = (
+                        loss,
+                        {"loss_sum": loss.detach(), "target_tokens": counts.sum()},
+                    )
         loss, log = (
             result if isinstance(result, tuple) else (result, {"loss": result.detach()})
         )
@@ -744,7 +775,7 @@ def _restore_scores(
     # the final document with a masked value before permuting it back.
     size = output.size(1)
     if size < sum(widths):
-        output = torch.nn.functional.pad(output, (0, 1))
+        output = torch.cat((output, torch.zeros_like(output[:, :1])), dim=1)
     pieces = output.split(widths, 1)
     return torch.cat([pieces[i] for i in inverse], 1)[:, :size]
 

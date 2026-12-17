@@ -119,6 +119,19 @@ Auxiliary tensors have shape `[B, S, ...]`. Loom sorts, pads and shards them wit
 
 The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
 
+For custom objectives that need logits, set a positive `head_chunk_size` and pass a `chunk_fn`. This example uses one label and weight per position.
+
+```python
+def weighted_nll(logits, chunk):
+    nll = torch.nn.functional.cross_entropy(logits, chunk["target_ids"], reduction="none")
+    return nll * chunk["aux"]["weights"]
+
+batch = Microbatch(ids, target_ids=labels, aux={"weights": weights})
+metrics = trainer.forward_backward(batch, chunk_fn=weighted_nll)
+```
+
+The callback uses the regular head projection, trims the vocabulary, applies any softcap and receives FP32 logits `[N, vocab]`. A BF16 head rounds its output before conversion, so scores can differ slightly from the optimized FP32 projection. Its local rows include `input_ids`, `adapter_slots`, `target_ids`, `score_mask`, `target_mask` and `aux`. Backward can replay the callback, so avoid side effects. Return one loss per target and Loom masks and sums it. For other reductions, return features `[N, ...]` and pass a `loss_fn` to reduce the reassembled `[B, S, ...]` values using the local target mask. Use `trainer.forward(batch, chunk_fn=...)` to score features in the original document order.
+
 By default `optim_step` averages each adapter's gradients over its valid targets. Use `Trainer(model, config, loss_reduction="sum")` to sum across microbatches and ranks before clipping. This also works for hosts calling `loss.backward()` directly. Use one accumulation method per slot between updates. All ranks must choose the same reduction.
 
 For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.

@@ -207,6 +207,7 @@ def chunked_target_logprobs(
     head_chunk_size: int,
     *,
     target_ids: Tensor | None = None,
+    logits_fn: Callable[[Tensor, slice], Tensor] | None = None,
     loss_scale: float | None = None,
     target_mask: Tensor | None = None,
     vocab_size: int | None = None,
@@ -217,9 +218,13 @@ def chunked_target_logprobs(
     Without explicit targets, score the next token in each row. Pass [B,S]
     or [B,S,K] IDs to score aligned tokens or sets of candidates. Only the
     one-target SFT objective can compute its adjoint immediately in forward.
+    logits_fn can replace logprob extraction with a row-wise transformation
+    of the finalized logits. Its slice indexes flattened prediction rows.
     """
     if head_chunk_size <= 0:
         raise ValueError("head_chunk_size must be positive")
+    if logits_fn is not None and loss_scale is not None:
+        raise ValueError("logits_fn cannot be combined with the fused SFT loss")
     if target_ids is not None and target_ids.shape != hidden.shape[:-1]:
         if (
             target_ids.shape[:-1] != hidden.shape[:-1]
@@ -242,7 +247,7 @@ def chunked_target_logprobs(
     if routing is not None and target_ids is None:
         routing = routing.without_last_column(input_ids.size(1))
 
-    if _supports_projection(lm_head, states):
+    if logits_fn is None and _supports_projection(lm_head, states):
         vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
         if (
             targets.dtype not in (torch.int32, torch.int64)
@@ -276,11 +281,18 @@ def chunked_target_logprobs(
         )
 
     def project_linear(
-        rows: Tensor, labels: Tensor, route: AdapterRouting | None
+        rows: Tensor, labels: Tensor, chunk: tuple[int, AdapterRouting | None]
     ) -> Tensor:
+        index, route = chunk
         # Autograd replays this function after the model forward's context has exited.
         with use_adapter_routing(route):
             logits = finalize_logits(lm_head(rows), vocab_size, softcap)
+            if logits_fn is not None:
+                start = index * head_chunk_size
+                values = logits_fn(logits.float(), slice(start, start + rows.size(0)))
+                if values.ndim == 0 or values.size(0) != rows.size(0):
+                    raise ValueError("Expected one output row per logit row")
+                return values
             if logits.is_cuda:
                 from ..kernels.logprobs import logprobs_extract
 
@@ -301,7 +313,7 @@ def chunked_target_logprobs(
         targets,
         head_chunk_size,
         project_linear,
-        linear_routes,
+        enumerate(linear_routes),
         lm_head,
         loss_scale,
     )
@@ -323,7 +335,7 @@ def _project_chunks[Route](
         )
 
     labels_by_row = targets.reshape(states.size(0), *targets.shape[2:])
-    logprobs = []
+    outputs = []
     # A single SplitBackward joins chunk gradients. Independent slices would
     # each zero and accumulate a full hidden-state gradient in backward.
     for rows, labels in zip(
@@ -336,5 +348,5 @@ def _project_chunks[Route](
             values = checkpoint(project, rows, labels, route, use_reentrant=False)
         else:
             values = project(rows, labels, route)
-        logprobs.append(values)
-    return torch.cat(logprobs).view_as(targets)
+        outputs.append(values)
+    return torch.cat(outputs).unflatten(0, targets.shape[:2])
