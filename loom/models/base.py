@@ -24,7 +24,7 @@ from ..layers.adapter_routing import (
 )
 from ..layers.head import chunked_target_logprobs, finalize_logits
 from ..numerics import DType
-from ..train import ActivationCheckpointing
+from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -132,8 +132,8 @@ class Model(nn.Module, ABC):
     max_lora_rank: int | None = None
     num_adapters = 0
     pad_token_id = 0
-    # Bound vocabulary workspace on long context shards.
-    cp_head_chunk_size = 4096
+    # Bound vocabulary projection memory independently of the local sequence length.
+    default_head_chunk_size = DEFAULT_HEAD_CHUNK_SIZE
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
 

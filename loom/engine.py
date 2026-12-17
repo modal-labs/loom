@@ -881,7 +881,7 @@ def train_step(
     All contributing ranks must enter the step with the same positive number of
     microbatches. Counts and sequence lengths may differ, including zero
     selected targets on some ranks. Inputs must already be on the model device.
-    CP presets chunk the vocabulary projection by default. Zero selects full logits.
+    Loom models chunk the vocabulary projection by default. Zero selects full logits.
     CP ranks receive identical logical microbatches within each context group.
     Configure EP and FSDP before training_optimizer, which also registers replicas.
     """
@@ -898,9 +898,7 @@ def train_step(
         raise ValueError("all microbatches must be on the same device")
     group = _training_group(model)
     if head_chunk_size is None:
-        head_chunk_size = (
-            getattr(model, "cp_head_chunk_size", 0) if context_group is not None else 0
-        )
+        head_chunk_size = getattr(model, "default_head_chunk_size", 0)
     if head_chunk_size < 0:
         raise ValueError("head_chunk_size must be nonnegative")
     world_size = dist.get_world_size(group) if group is not None else 1
