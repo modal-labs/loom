@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - gpu: "H200:2"
-            shards: 3
+            shards: 2
           - gpu: "B300:4"
             shards: 3
     steps:
