@@ -388,18 +388,17 @@ def run_moe(
             batch = ExpertBatch.prepare(plan.group, states, states.size(0))
             max_routes = batch.max_tokens * expert_ids.size(1)
         adapters = 1
-        keys = expert_ids
         if adapter_slots is not None:
             assert lora is not None
             adapters = lora[0].size(0)
-            keys = expert_ids.long() * adapters + adapter_slots[:, None]
         capture = plan._peer.capture if plan._peer is not None else None
         placement = place_routes(
-            keys,
+            expert_ids,
             gate_up.shape[0] * plan.group.size(),
             plan.group,
             max_routes,
             adapters=adapters,
+            adapter_slots=adapter_slots,
             alignment=128 if plan._peer and plan._peer.align_experts else 1,
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,

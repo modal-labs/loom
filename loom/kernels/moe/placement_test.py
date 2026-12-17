@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from .exchange import peer_sources
-from .placement import Placement, _place, place_routes, row_bound
+from .placement import Placement, _place, _route_keys, place_routes, row_bound
 
 
 def _group(
@@ -56,6 +56,25 @@ def test_split_experts_and_borrow_after_sending() -> None:
         assert torch.equal(bank[keys // 2] * 2 + keys % 2, torch.cat(ids)[mask])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_stable_route_keys(device: str) -> None:
+    # An out-of-range ID must not wrap to a valid key in the narrow sort.
+    for groups in (255, 256, 32767, 32768):
+        ids = torch.tensor([groups - 1, 0, 2**32, 0, -1, groups, 0], device=device)
+        live = torch.tensor(6, device=device)
+        keys = _route_keys(ids, groups, 1, None, live)
+        values, order = keys.sort(stable=True)
+        assert values.tolist() == [0, 0, groups - 1, groups, groups, groups, groups]
+        assert order.tolist() == [1, 3, 0, 2, 4, 5, 6]
+        boundaries = torch.arange(groups + 1, device=device, dtype=values.dtype)
+        assert torch.searchsorted(values, boundaries)[-1].item() == 3
+
+    ids = torch.tensor([[1, 1], [2**63 - 1, 0], [0, 2]], device=device)
+    slots = torch.tensor([3, 1, 2], device=device)
+    keys = _route_keys(ids, 3, 3, slots, None)
+    assert keys.tolist() == [9, 9, 9, 1, 2, 8]
+
+
 def _prefix_worker(rank: int, store: Path, cuda: bool) -> None:
     if cuda:
         torch.cuda.set_device(rank)
@@ -68,13 +87,22 @@ def _prefix_worker(rank: int, store: Path, cuda: bool) -> None:
     ids = torch.tensor([[1, 0], [1, 2]] * 5)
     slots = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2, 2])
     routes = [ids[i : i + 9] * 3 + slots[:, None] for i in range(2)]
-    keys = routes[rank].to("cuda" if cuda else "cpu")
-    live = keys.new_tensor(len(keys))
+    local_ids = ids[rank : rank + 9].to("cuda" if cuda else "cpu")
+    # Exercise a strided view into a larger source-token table.
+    local_slots = slots.to(local_ids.device).repeat_interleave(2)[::2]
+    live = local_ids.new_tensor(len(local_ids))
     maximum = live.clone()
 
     def place() -> tuple[Placement, Tensor | None]:
         plan = place_routes(
-            keys, 4, group, keys.numel(), 3, live_tokens=live, max_tokens=maximum
+            local_ids,
+            4,
+            group,
+            local_ids.numel(),
+            3,
+            adapter_slots=local_slots,
+            live_tokens=live,
+            max_tokens=maximum,
         )
         assert plan.published is not None
         return plan, peer_sources(plan.published, plan.rows, group) if cuda else None
@@ -97,7 +125,13 @@ def _prefix_worker(rank: int, store: Path, cuda: bool) -> None:
         bound = ref[rank].rows
         assert torch.equal(plan.replicas.cpu(), ref[rank].replicas)
         assert torch.equal(plan.ends.cpu().clamp_max(bound), ref[rank].ends)
-        assert torch.equal(plan.dest[: len(rows[rank])].cpu(), ref[rank].dest)
+        n = len(rows[rank])
+        assert torch.equal(plan.dest[:n].cpu(), ref[rank].dest)
+        padding = torch.arange(n, local_ids.numel()) + (rank << 32)
+        assert torch.equal(plan.dest[n:].cpu(), padding)
+        assert plan.published is not None
+        padding[: bound - n] = -1
+        assert torch.equal(plan.published[n:].cpu(), padding)
         if source is not None:
             expected = [-1] * bound
             for sender, remote in enumerate(ref):
