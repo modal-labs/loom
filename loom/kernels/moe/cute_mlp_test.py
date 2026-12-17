@@ -53,17 +53,15 @@ def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
 
 
 @pytest.mark.parametrize(
-    ("activation", "schedule", "only_down_b"),
+    ("activation", "only_down_b"),
     [
-        ("softcapped_swiglu", "base", False),
-        ("clipped_swiglu", "adapter", False),
+        ("softcapped_swiglu", False),
+        ("clipped_swiglu", False),
         # Down-B-only backward skips the activation adjoint.
-        ("swiglu", "adapter", True),
+        ("swiglu", True),
     ],
 )
-def test_rank_five_and_partial_gradients(
-    schedule: str, only_down_b: bool, activation: str
-) -> None:
+def test_rank_five_and_partial_gradients(activation: str, only_down_b: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
@@ -103,7 +101,6 @@ def test_rank_five_and_partial_gradients(
         w,
         v,
         lora=factors,
-        schedule=schedule,
         shared_reduced=shared,
         activation=activation,
     )

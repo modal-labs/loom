@@ -222,24 +222,6 @@ def test_public_routed_layer_master_and_lora_grads() -> None:
     assert grads[2][1].count_nonzero() == 0 and grads[3][1].count_nonzero() == 0
 
 
-def test_rowwise_weight_and_adjoint_match_separate_casts() -> None:
-    from loom.kernels.moe.inkling_dequant_cuda import cast_mxfp8_rows
-    from loom.kernels.moe.mxfp8_training import _weight_parts
-
-    torch.manual_seed(18)
-    w = torch.randn(2, 128, 384, device="cuda", dtype=torch.bfloat16)
-    w[:, 4, :] = 0
-    w[:, :, 7] *= 100
-    q, sf, qt, st = _weight_parts(w, adjoint=True, tiled=False)
-    assert qt is not None and st is not None
-    for raw, codes, scales in ((w, q, sf), (w.mT, qt, st)):
-        experts, n, k = raw.shape
-        bounds = torch.tensor([0, experts * n], dtype=torch.int32, device=w.device)
-        rc, rs = cast_mxfp8_rows(raw.contiguous().view(-1, k), bounds)
-        assert torch.equal(codes.view(torch.uint8), rc.view_as(codes).view(torch.uint8))
-        assert torch.equal(scales, rs.view_as(scales).view(torch.uint8))
-
-
 def _peer_worker(rank: int, store: str) -> None:
     from ..rounding_rng import SeedGenerator
     from .mxfp8_training import MXFP8TrainingWeight

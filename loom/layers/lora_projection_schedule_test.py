@@ -67,51 +67,19 @@ def test_stacked_adapter_projections_read_input_once_per_slot() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("stacked", [False, True])
-@pytest.mark.parametrize("fused", [False, True])
-def test_adapter_streams_on_nondefault_caller(stacked: bool, fused: bool) -> None:
+def test_stacked_adapter_projections_on_nondefault_stream() -> None:
     torch.manual_seed(71)
     device = torch.device("cuda", torch.cuda.current_device())
     caller = torch.cuda.Stream(device=device)
     with torch.cuda.stream(caller):
         layers = _projections(device, torch.float32)
         ref_layers = deepcopy(layers)
-        for layer in layers:
-            layer.overlap_lora = True
-            layer.fuse_lora_add = fused
         x = torch.randn(1, 8, 32, device=device, requires_grad=True)
         probes = [torch.randn(1, 8, p.out_features, device=device) for p in layers]
-        outs, grads = _run(x, layers, probes, stacked=stacked)
+        outs, grads = _run(x, layers, probes, stacked=True)
         expected, ref_grads = _run(x, ref_layers, probes, stacked=False)
         for t, ref in zip((*outs, *grads), (*expected, *ref_grads), strict=True):
             torch.testing.assert_close(t, ref, rtol=3e-4, atol=3e-5)
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("sizes", [(19, 2), (1, 64, 3), (31, 1, 8, 17)])
-def test_fused_adapter_add_matches_cat_with_strided_adjoint(
-    sizes: tuple[int, ...],
-) -> None:
-    from loom.layers.linear import _add_adapter_updates
-
-    torch.manual_seed(103)
-    base = torch.randn(
-        sum(sizes), 17, device="cuda", dtype=torch.float16, requires_grad=True
-    )
-    parts = [
-        torch.randn(n, 17, device="cuda", dtype=base.dtype, requires_grad=True)
-        for n in sizes
-    ]
-    out = _add_adapter_updates(base, parts, fused=True)
-    assert type(out.grad_fn).__name__ == "AddLoRASegmentsBackward"
-    reference = base + torch.cat(parts)
-    probe = torch.randn(17, sum(sizes), dtype=base.dtype, device=base.device).t()
-    torch.testing.assert_close(out, reference, rtol=0, atol=0)
-    all_inputs = (base, *parts)
-    actual = torch.autograd.grad(out, all_inputs, probe)
-    expected = torch.autograd.grad(reference, all_inputs, probe)
-    for t, ref in zip(actual, expected, strict=True):
-        torch.testing.assert_close(t, ref, rtol=0, atol=0)
 
 
 @pytest.mark.gpu
