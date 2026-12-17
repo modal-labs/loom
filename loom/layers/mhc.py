@@ -50,9 +50,7 @@ def hc_read(
         or sinkhorn_iters < 1
     ):
         raise ValueError("Invalid mHC projection, coefficients or Sinkhorn iterations")
-    if _fused(x) and not (
-        fn.requires_grad or scale.requires_grad or base.requires_grad
-    ):
+    if _fused(x):
         from loom.kernels.mhc import Read
 
         return Read.apply(

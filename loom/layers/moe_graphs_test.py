@@ -1,0 +1,220 @@
+"""Compare training with actual MoE graph submissions against eager execution."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._testing import check_moe_replay, small_gpt_oss_config
+from loom.adapters import set_adapter_layout
+from loom.engine import PackedDocuments
+from loom.train import ActivationCheckpointing
+from loom.training_state import TrainingState
+from loom_miles.forward import miles_forward
+
+
+def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) -> None:
+    from torch.cuda.graphs import register_graph_capture_start_hook
+
+    trainer.add_adapter(LoRAConfig(8), slot=0, seed=13)
+    trainer.add_adapter(LoRAConfig(12), slot=1, seed=17)
+    trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
+
+    # Discover one slot. Exact graphs keep the same total as spans change.
+    initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
+    trainer.forward_backward(initial)
+    trainer.optim_step()
+
+    def check(*slots: int) -> None:
+        lengths = (76, 212, 116)[: len(slots)]
+        if not peer:
+            lengths = (*lengths[:-1], 384 - sum(lengths[:-1]))
+        mb = Microbatch(
+            torch.randint(vocab, (1, sum(lengths)), device=device),
+            packed=PackedDocuments.from_lengths(lengths, device),
+            adapter_slots=torch.tensor(slots, device=device),
+        )
+        check_moe_replay(
+            trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
+        )
+        for i, params in enumerate(trainer._params):
+            if i not in slots:
+                assert all(p.grad is None for p in params)
+        trainer.optim_step()
+
+    if peer:
+        # Exercise a second forward before the graph backward.
+        def loss(first: torch.Tensor, inputs: dict) -> torch.Tensor:
+            ids = inputs["input_ids"]
+            slots = torch.zeros_like(ids)
+            slots[:, ids.size(1) // 2 :] = 1
+            second = trainer.model(
+                ids, adapter_slots=slots, context_parallel=inputs["context_parallel"]
+            )
+            return first.float().sum() + second.float().square().sum()
+
+        def backward() -> torch.Tensor:
+            return trainer.forward_backward(initial, loss)["loss"]
+
+        check_moe_replay(trainer, backward, allow_unused=True, replay_first=True)
+        trainer.zero_grad()
+
+    # A new adapter mix or rank must reuse the graphs warmed by slot zero.
+    with register_graph_capture_start_hook(lambda _: pytest.fail("recaptured MoE")):
+        for mix in [(0,), (0, 1), (1, 2), (0, 1, 2), (2,)]:
+            check(*mix)
+        trainer.remove_adapter(slot=0)
+        trainer.add_adapter(LoRAConfig(36 if peer else 4), slot=0, seed=23)
+        check(0, 1)
+        check(0)
+
+
+def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> None:
+    def loss(logits: torch.Tensor, inputs: dict) -> torch.Tensor:
+        return torch.nn.functional.cross_entropy(
+            logits[0, :-1].float(), inputs["tokens"][0, 1:]
+        )
+
+    # Swap the shorter sender, then reuse that layout with fresh tokens.
+    for i, lengths in enumerate(((248, 450), (248, 450), (450, 248), (450, 248))):
+        n = lengths[rank]
+        tokens = torch.randint(vocab, (1, n), device=device)
+        batch = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
+        if i:
+            check_moe_replay(
+                trainer, lambda: trainer.forward_backward(batch, loss)["loss"]
+            )
+        else:
+            trainer.forward_backward(batch, loss)
+        trainer.optim_step()
+
+
+def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
+    from loom.models.gpt_oss.model import GptOss
+    from loom.models.gpt_oss.packed_test import make_packed
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    layout = config.parallelism
+    url = f"file://{store}"
+    dist.init_process_group(
+        "nccl", init_method=url, rank=rank, world_size=layout.num_gpus, device_id=device
+    )
+    torch.manual_seed(123)
+    cfg = small_gpt_oss_config()
+    cfg.hidden_size = cfg.intermediate_size = 256
+    cfg.head_dim = 64
+    model = GptOss(cfg, device=device, dtype=torch.bfloat16)
+    if config.expert_compute == DType.MXFP4:
+        for block in model.decoder_layers():
+            block.mlp.experts = make_packed(cfg).to(device)
+        if case == "multi":
+            capacity = 64 if layout.ep > 1 else 16
+            model.attach_adapters((LoRAConfig(capacity),) * 3)
+            model.max_lora_rank = capacity
+            set_adapter_layout(model, (None,) * 3)
+        else:
+            model.attach_adapters((LoRAConfig(12),))
+
+    def batch(n: int) -> Microbatch:
+        return Microbatch(torch.randint(cfg.vocab_size, (1, n), device=device))
+
+    forward = miles_forward if case == "miles" else None
+    with Trainer(model, config, forward_fn=forward) as trainer:
+        torch.manual_seed(271 + rank // layout.cp)
+        if case == "multi":
+            _multi_lora(trainer, device, cfg.vocab_size, layout.ep > 1)
+        elif case == "miles":
+            _miles(trainer, device, cfg.vocab_size, rank)
+        elif case == "buckets":
+            graphs = model._moe_graphs
+            assert graphs is not None
+            trainer.forward_backward(batch(2080))
+            trainer.zero_grad()
+            assert not graphs.buckets
+            state = TrainingState(model, trainer.optimizer)
+            saved = state.state_dict()
+            trainer.forward_backward(batch(2048))
+            trainer.zero_grad()
+            assert sorted(b.tokens for b in graphs.buckets) == [1024, 1032]
+            state.load_state_dict(saved)
+            assert not graphs.buckets
+            trainer.forward_backward(batch(2048))
+            trainer.optim_step()
+            model.reserve_peer_workspace(1100)
+            trainer.forward_backward(batch(2048))
+            trainer.zero_grad()
+            batches = [batch(n) for n in (260, 2064, 2080)]
+
+            def accumulate() -> torch.Tensor:
+                losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
+                return torch.stack(losses)
+
+            assert check_moe_replay(trainer, accumulate) == 4 * cfg.num_hidden_layers
+        else:
+            # Exact EP replay needs the whole shape even if only one rank is shorter.
+            n = 252 if layout.ep > layout.cp and rank else 512
+            trainer.forward_backward(batch(n))
+            trainer.optim_step()
+            sizes = (496, 900) if case == "efsdp" else (n, n)
+            if case == "full" and layout.ep > 1:
+                # Capture a second exact shape, then revisit both in the shared pool.
+                trainer.forward_backward(batch(384))
+                trainer.zero_grad()
+                sizes = n, 384
+            for size in sizes:
+                inputs = batch(size)
+                check_moe_replay(
+                    trainer, lambda: trainer.forward_backward(inputs)["loss_sum"]
+                )
+                trainer.optim_step()
+    assert model._moe_graphs is None
+    dist.destroy_process_group()
+
+
+_CP_EP = Parallelism(num_gpus=2, cp=2, ep=2)
+_FSDP = Parallelism(num_gpus=2, cp=2, fsdp=2)
+_EP = Parallelism(num_gpus=2, ep=2)
+_MILES = Parallelism(num_gpus=2, ep=2, fsdp=2)
+_EFSDP = Parallelism(num_gpus=4, cp=2, ep=2, fsdp=4)
+_BLACKWELL = pytest.mark.gpu(sm=(100, 103))
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(90, 100, 103))
+@pytest.mark.parametrize(
+    ("case", "layout"),
+    [
+        ("full", _FSDP),
+        ("full", _EP),
+        pytest.param("mxfp8", _EP, marks=_BLACKWELL),
+        ("multi", _FSDP),
+        ("multi", _CP_EP),
+        pytest.param("buckets", _CP_EP, marks=_BLACKWELL),
+        pytest.param("miles", _MILES, marks=_BLACKWELL),
+        pytest.param("efsdp", _EFSDP, marks=[_BLACKWELL, pytest.mark.gpu(count=4)]),
+        pytest.param("full", _EFSDP, id="efsdp-bf16", marks=pytest.mark.gpu(count=4)),
+        pytest.param(
+            "mxfp8",
+            _EFSDP,
+            id="efsdp-mxfp8",
+            marks=[_BLACKWELL, pytest.mark.gpu(count=4)],
+        ),
+    ],
+)
+def test_moe_replay(peer_store: str, case: str, layout: Parallelism) -> None:
+    pytest.importorskip("quack")
+    config = TrainingConfig(
+        parallelism=layout,
+        expert_compute=DType.BF16 if case in ("full", "mxfp8") else DType.MXFP4,
+        training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
+        microbatch_tokens=2080 if case == "buckets" else 1024,
+        moe_cuda_graph_max_tokens=1032 if case == "buckets" else 16384,
+        activation_checkpointing=ActivationCheckpointing.LAYER
+        if case == "miles"
+        else ActivationCheckpointing.PREACT_MXFP8,
+    )
+    torch.multiprocessing.spawn(
+        _worker, args=(peer_store, case, config), nprocs=layout.num_gpus
+    )

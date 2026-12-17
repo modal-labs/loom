@@ -114,15 +114,21 @@ def test_discover_packed_and_trainable_storage() -> None:
         == DType.FP16
     )
 
-    rules = {"mlp.experts.gate_proj.lora_B.weight": {"forward": "fp32"}}
-    policies = configure_parameter_numerics(model, rules)
-    assert bank.expert_lora.compute_dtypes == {"gate_B": torch.float32}
-    assert policies["mlp.experts.gate_proj.lora_B.weight"].backward == DType.FP32
-    assert configure_parameter_numerics(model) == policies
+    name = "mlp.experts.gate_proj.lora_B.weight"
+    with pytest.raises(
+        ValueError, match="gate_proj.lora_B.weight: forward=fp32 is unsupported"
+    ):
+        configure_parameter_numerics(model, {name: {"forward": "fp32"}})
+    with pytest.raises(ValueError, match="backward=fp16 is unsupported"):
+        configure_parameter_numerics(model, {name: {"backward": "fp16"}})
 
     layout = Parallelism(num_gpus=2, fsdp=2)
     sharded = configure_parameter_numerics(model, parallelism=layout)
     assert sharded["mlp.experts.down_proj"].forward_all_gather == DType.MXFP4
+    assert configure_parameter_numerics(model, sharded, parallelism=layout) == sharded
+    transport = configure_fsdp_transport(model, layout, all_gather="mxfp8")
+    assert transport[name].forward_all_gather == DType.MXFP8
+    assert transport[name].forward == transport[name].backward == DType.BF16
     bank.forward_dtype = DType.MXFP4
     native = configure_parameter_numerics(model, parallelism=layout)[
         "mlp.experts.down_proj"

@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 
 def _worker(rank: int, store: str) -> None:
+    from loom.kernels.moe._testing import reference_moe
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
     torch.cuda.set_device(rank)
@@ -58,13 +59,13 @@ def _worker(rank: int, store: str) -> None:
                     compute=None,
                 ),
             )
-            reference = build_moe_plan(
-                dev, group=group, backend="torch", save_preactivation=None
-            )
+            reference = build_moe_plan(dev, backend="torch", save_preactivation=None)
 
             def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:
                 if not peer and provider != "mxfp8":
-                    return run_moe(reference, x, routes, scores, *weights)
+                    return reference_moe(
+                        reference, x, routes, scores, *weights, group=group
+                    )
                 assert plan._peer is not None
                 # Compare trainable MXFP8 to a single wave in the same order.
                 plan._peer.gate_chunk_rows = 237 if peer else None

@@ -18,10 +18,25 @@ from .moe import ExpertBank, GatedMLP, RoutedModel
 
 if TYPE_CHECKING:
     from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeNVFP4Weight
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.train import TrainingConfig
 
     FP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
+
+
+def nvfp4_operand(
+    packed: InklingPackedWeight, grad_rng: SeedGenerator | None
+) -> NativeNVFP4Weight:
+    """Use the model's checkpointed stream for both MXFP8 backward casts."""
+    from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+
+    return NativeNVFP4Weight.prepare(
+        packed,
+        adjoint_mode="dynamic-sr" if grad_rng is not None else "dynamic-rne",
+        rounding_rng=grad_rng,
+        grad_rng=grad_rng,
+    )
 
 
 class FP4ExpertBank(ExpertBank):
@@ -54,16 +69,14 @@ class FP4ExpertBank(ExpertBank):
         self.__dict__.pop("_prepared", None)
 
     def _operand(self, name: str) -> FP4Weight:
-        from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeNVFP4Weight
+        from loom.kernels.moe.blockscaled import NativeMXFP4Weight
         from loom.kernels.moe.inkling_quant import InklingPackedWeight
 
         def load() -> FP4Weight:
             weight: BlockScaledTensor = getattr(self, name)
             if weight.format == DType.NVFP4:
-                return NativeNVFP4Weight.prepare(
-                    InklingPackedWeight(weight.format, *weight.parts),
-                    adjoint_mode="dynamic-rne",
-                    grad_rng=self.grad_rng,
+                return nvfp4_operand(
+                    InklingPackedWeight(weight.format, *weight.parts), self.grad_rng
                 )
             return NativeMXFP4Weight.from_checkpoint(
                 *weight.parts, grad_rng=self.grad_rng

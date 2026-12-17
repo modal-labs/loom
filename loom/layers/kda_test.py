@@ -50,7 +50,9 @@ def _reference(m: KDA, x: Tensor) -> Tensor:
     return m.o_proj(m.o_norm(out).flatten(-2) * z.sigmoid())
 
 
-def _compare(rank: int, group: dist.ProcessGroup, full_gate: bool) -> None:
+def _compare(
+    rank: int, group: dist.ProcessGroup, full_gate: bool, *, train_base: bool = False
+) -> None:
     torch.manual_seed(17)
     config = SimpleNamespace(
         hidden_size=128,
@@ -71,10 +73,13 @@ def _compare(rank: int, group: dist.ProcessGroup, full_gate: bool) -> None:
     # Give the state a long enough memory to expose boundary errors.
     layer.dt_bias.fill_(-4)
     layer.A_log[2:].fill_(float("nan"))
-    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-        adapter = LoRALinear(getattr(layer, name), rank=8)
-        torch.nn.init.normal_(adapter.lora_B.weight, std=0.05)
-        setattr(layer, name, adapter)
+    if train_base:
+        layer.requires_grad_(True)
+    else:
+        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            adapter = LoRALinear(getattr(layer, name), rank=8)
+            torch.nn.init.normal_(adapter.lora_B.weight, std=0.05)
+            setattr(layer, name, adapter)
 
     docs, widths = (65, 2, 128), (98, 97)
     x = torch.randn(1, sum(docs), 128, dtype=torch.bfloat16).float().requires_grad_()
@@ -104,16 +109,18 @@ def _compare(rank: int, group: dist.ProcessGroup, full_gate: bool) -> None:
         layer.recompute_gate = True
         torch.testing.assert_close(run(), (out, *grads), rtol=0, atol=0)
     assert x.grad is not None
-    pairs = [(out, expected[:, owned]), (grads[0], x.grad[:, owned])]
-    for grad, param in zip(
-        grads[1:], (p for p in ref.parameters() if p.requires_grad), strict=True
+    pairs = {"out": (out, expected[:, owned]), "dx": (grads[0], x.grad[:, owned])}
+    for grad, (name, param) in zip(
+        grads[1:],
+        ((n, p) for n, p in ref.named_parameters() if p.requires_grad),
+        strict=True,
     ):
         dist.all_reduce(grad, group=group)
         assert param.grad is not None
-        pairs.append((grad, param.grad))
-    for got, want in pairs:
+        pairs[name] = grad, param.grad
+    for name, (got, want) in pairs.items():
         err = (got.detach().float().cpu() - want).norm() / want.norm()
-        assert err < 0.045, f"relative L2 {err.item()}"
+        assert err < 0.045, f"{name} relative L2 {err.item()}"
 
     if not full_gate:
         _check_zigzag(layer, group, device)
@@ -158,6 +165,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         assert dist.group.WORLD is not None
         for full_gate in (False, True):
             _compare(rank, dist.group.WORLD, full_gate)
+        _compare(rank, dist.group.WORLD, full_gate=False, train_base=True)
     finally:
         dist.destroy_process_group()
 

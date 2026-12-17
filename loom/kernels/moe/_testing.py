@@ -1,0 +1,93 @@
+"""Test-only expert parallelism reference independent of peer placement and transport."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+import torch.distributed as dist
+from torch import Tensor
+from torch.distributed._functional_collectives import wait_tensor
+
+from loom.layers.moe import MoEPlan, run_moe
+
+from .routed_rows import CombineRows, DispatchRows
+
+if TYPE_CHECKING:
+    from .cute_mlp import ExpertBank
+
+
+def reference_moe(
+    plan: MoEPlan,
+    states: Tensor,
+    expert_ids: Tensor,
+    scores: Tensor,
+    gate_up: ExpertBank,
+    down: ExpertBank,
+    *,
+    group: dist.ProcessGroup,
+    gate_up_bias: Tensor | None = None,
+    down_bias: Tensor | None = None,
+    lora: tuple[Tensor, ...] | None = None,
+    adapter_slots: Tensor | None = None,
+) -> Tensor:
+    """Send each route to its owner, run a local MoE, then combine at the source."""
+    assert plan.group is None
+    if torch.is_grad_enabled() and not states.requires_grad:
+        # Even a frozen source must participate in both collective adjoints.
+        states = states.detach().requires_grad_()
+
+    experts = gate_up.shape[0]
+    ids = expert_ids.flatten().long()
+    owners = ids // experts
+    order = owners.argsort(stable=True)
+    inverse = order.argsort()
+    counts = torch.bincount(owners, minlength=group.size())
+    received = torch.empty_like(counts)
+    dist.all_to_all_single(received, counts, group=group)
+    send, recv = counts.tolist(), received.tolist()
+
+    def exchange(x: Tensor, src: list[int], dst: list[int]) -> Tensor:
+        return wait_tensor(
+            torch.ops._c10d_functional.all_to_all_single(
+                x.contiguous(), dst, src, group.group_name
+            )
+        )
+
+    k = expert_ids.size(1)
+    tokens = order // k
+    rows = exchange(DispatchRows.apply(states, tokens, inverse, k), send, recv)
+    local_ids = exchange((ids[order] % experts)[:, None], send, recv)
+    slots = None
+    if adapter_slots is not None:
+        slots, by_slot = exchange(adapter_slots[tokens], send, recv).sort(stable=True)
+        rows, local_ids = rows[by_slot], local_ids[by_slot]
+
+    if rows.size(0):
+        y = run_moe(
+            plan,
+            rows,
+            local_ids,
+            torch.ones_like(local_ids, dtype=scores.dtype),
+            gate_up,
+            down,
+            gate_up_bias=gate_up_bias,
+            down_bias=down_bias,
+            lora=lora,
+            adapter_slots=slots,
+        )
+    else:
+        # No GEMM on an idle owner, but keep its zero gradients and dispatch edge.
+        y = rows
+        for param in (gate_up, down, gate_up_bias, down_bias, *(lora or ())):
+            if isinstance(param, Tensor) and param.requires_grad:
+                y = y + param[:0].sum().to(rows.dtype)
+
+    if adapter_slots is not None:
+        y = y[by_slot.argsort()]
+    returned = exchange(y, recv, send)
+    if plan.ordered_bf16_sum:
+        from .expert_mix import ordered_sum
+
+        return ordered_sum(returned, scores, order, inverse)
+    return CombineRows.apply(returned, order, inverse, scores)

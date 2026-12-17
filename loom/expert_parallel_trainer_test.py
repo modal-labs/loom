@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, train_step
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
@@ -58,7 +58,7 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
             if p.requires_grad:
                 p.normal_(0, 0.04)
     if mesh is not None:
-        mesh.configure_experts(model)
+        mesh.configure_experts(model, tokens_per_rank=16)
     return TrainingState(
         model,
         torch.optim.AdamW(
@@ -102,6 +102,7 @@ def _compare_local_shard(
 
 
 @reference_attention()
+@reference_ep()
 def _train_resume(rank: int, root: str, world: int, context: int) -> None:
     torch.set_num_threads(1)
     path = Path(root)

@@ -38,7 +38,7 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 
 ### Full fine-tuning
 
-Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on [supported models](loom/models/README.md). Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -115,6 +115,8 @@ Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for te
 
 The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
 
+By default `optim_step` averages each adapter's gradients over its valid targets. Use `Trainer(model, config, loss_reduction="sum")` to sum across microbatches and ranks before clipping. This also works for hosts calling `loss.backward()` directly. Use one accumulation method per slot between updates. All ranks must choose the same reduction.
+
 For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.
 
 ### Checkpoints
@@ -166,15 +168,7 @@ python -m loom_miles.train \
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
-With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches leave the GPUs waiting on kernel launches, and Loom warns below 16,384. GPT-OSS-20B on two B300s (CP2 EP2, MXFP4 experts, 8,192-token documents):
-
-| Tokens per GPU per microbatch | Peak GiB/GPU | MFU | Tokens/s/GPU |
-| ---: | ---: | ---: | ---: |
-| 4,096 | 23.2 | 8.90% | 11,606 |
-| 8,192 | 29.9 | 17.60% | 22,940 |
-| 16,384 | 43.1 | 29.74% | 38,761 |
-| 32,768 | 69.6 | 35.29% | 46,002 |
-| 65,536 | 122.6 | 37.85% | 49,327 |
+With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches can leave the GPUs waiting on kernel launches.
 
 ## Run ShareGPT SFT
 
@@ -210,6 +204,27 @@ The [generator](examples/prepare_data.py) samples lengths roughly uniformly from
 
 Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head.
 
+### MoE CUDA graphs
+
+Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapter swaps within the reserved slot and rank limits reuse the same graphs. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
+
+We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
+
+| GPUs | Tokens/GPU | MoE | Peak GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| 2× B300 | 4,096 | Graph | 26.8 | 21.58% | 28,130 | 13,811 |
+| 2× B300 | 8,192 | Graph | 30.7 | 28.37% | 36,983 | 27,188 |
+| 2× B300 | 16,384 | Graph | 38.3 | 33.09% | 43,123 | 40,680 |
+| 2× B300 | 32,768 | Eager | 76.4 | 37.07% | 48,316 | 48,093 |
+| 2× B300 | 65,536 | Eager | 129.0 | 38.90% | 50,698 | 50,650 |
+| 2× GB200 | 4,096 | Graph | 26.8 | 17.13% | 24,811 | 11,065 |
+| 2× GB200 | 8,192 | Graph | 30.7 | 25.45% | 36,860 | 21,642 |
+| 2× GB200 | 16,384 | Graph | 38.3 | 30.11% | 43,606 | 37,034 |
+| 2× GB200 | 32,768 | Eager | 76.4 | 33.34% | 48,279 | 48,575 |
+| 2× GB200 | 65,536 | Eager | 129.0 | 35.85% | 51,911 | 51,829 |
+
+Each pair used the same host and training state with graphs resident.
+
 ## Configuration
 
 Models define architecture and checkpoint layout using shared [layers](loom/layers/) and [kernels](loom/kernels/). A custom [factory](loom/models/factory.py) accepts `device` and `dtype` and returns an `nn.Module` with `vocab_size`. Its forward pass maps `[B, S]` IDs to `[B, S, V]` logits. Set `LOOM_MODEL_PACKAGE` to include the package on Modal.
@@ -218,16 +233,18 @@ Models define architecture and checkpoint layout using shared [layers](loom/laye
 
 The [packer](loom/token_file.py) keeps documents whole, resets positions and masks attention and loss across boundaries. Data ranks run equal numbers of backward passes. CP peers exchange keys and values.
 
-For EP groups with mutual GPU access, Loom defaults to `--ep-backend peer`. Across hosts this requires a single verified NVLink fabric. Use `--ep-backend torch` for all-to-all.
+EP requires mutual GPU peer access within each group. Groups spanning hosts require a single verified NVLink fabric. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts.
 
 Both transports use a [MoonEP-style planner](loom/kernels/moe/placement.py). It balances expert assignments across ranks without dropping routes or requiring a capacity factor. Temporary replicas send gradients back to the original owners.
+
+LoRA training with block-scaled experts uses stochastic rounding by default when casting activation gradients and transposed NVFP4 weights to MXFP8. Both casts draw fresh values each backward pass from the same seeded, checkpointed stream. Set `--expert-grad-rounding nearest` for nearest-even rounding on both casts.
 
 With `--fsdp` greater than one, configure each direction independently.
 
 - `--fsdp-all-gather native` (default) preserves stored formats. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen weights. Rounding can change routing. Packed experts stay intact.
 - `--fsdp-reduce-scatter fp32` is the default and recommended for LoRA. `mxfp8_a2a` uses stochastic rounding, MXFP8 all-to-all and FP32 accumulation. Replica all-reduces stay in FP32.
 
-LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32. For full fine-tuning, `--optimizer-moments bf16` or `TrainingConfig(optimizer_moments=DType.BF16)` stores both moments in BF16 with stochastic rounding, which saves 4 bytes per trained weight.
+LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32. For full fine-tuning, `--optimizer-moments bf16` or `TrainingConfig(optimizer_moments=DType.BF16)` stores both moments in BF16 with stochastic rounding, which saves 4 bytes per trained weight. With optimizer offload it halves the host memory and the transfer per update.
 
 Benchmarks report the resolved [per-parameter policies](loom/parameter_policy.py) under `numerics`.
 
@@ -252,6 +269,13 @@ Custom models select kernels via `configure_training(config)` and expose blocks 
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
+### Optimizer offload
+
+LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
+`--offload-optimizer-state` or `TrainingConfig(offload_optimizer_state=True)`
+to store them in pinned host memory between updates. FP32 master weights
+stay on the GPU. Use `--no-offload-optimizer-state` to disable offload.
+
 ### Mixture of experts
 
 There is a shared MoE runner: [`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and sets up reusable communication buffers. Pass weights to `run_moe` each time so FSDP can release them after forward.
@@ -267,7 +291,7 @@ finally:
     plan.close()
 ```
 
-Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. Use `group` for EP and `peer=MoEWorkspace(...)` for NVLink. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
+Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
 
 Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
 
@@ -307,7 +331,7 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 uv sync --extra dev
 uv run pytest
 uv run pytest -m 'not gpu' -n 4
-LOOM_GPU=B300:2 uv run modal run modal_test.py --shards 4 -m gpu -n 6 --maxschedchunk=1 -q -rs
+LOOM_GPU=B300:4 uv run modal run modal_test.py --shards 2 -m gpu -n 6 --maxschedchunk=1 -rs
 uv run ruff format
 uv run ruff check
 uv run ty check
@@ -315,9 +339,9 @@ uv run ty check
 
 Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
 
-Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests use devices in local rank order. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
+Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests can reserve any free set of compatible devices. Use `torch.multiprocessing.spawn` so each rank sees the reserved GPUs numbered from zero. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
 
-The [Modal runner](modal_test.py) defaults to one shard. Each shard requests its own `LOOM_GPU` allocation and runs the forwarded pytest arguments. The example above can use eight GPUs. Shards take turns picking tests from the sorted collection. The runner checks that all shards collected the same list and reports the slowest pytest time. GPU CI uses two `H200:2` shards and four `B300:2` shards. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
+The [Modal runner](modal_test.py) defaults to one shard. Each shard requests its own `LOOM_GPU` allocation and runs the forwarded pytest arguments. The example above can use eight GPUs. Shards take turns picking tests from the sorted collection. The runner checks that all shards collected the same list and reports the slowest pytest time. GPU CI uses two `H200:2` shards and two `B300:4` shards. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
 
 The runner shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Each shard publishes a separate TileLang snapshot. Triton tuning results can be reused across CPU feature sets.
 

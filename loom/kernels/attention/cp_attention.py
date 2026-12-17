@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
 
 
 def context_parallel_attention(
-    q: Tensor | Callable[[], Tensor],
+    q: Tensor,
     k: Tensor,
     v: Tensor,
     *,
@@ -28,7 +27,6 @@ def context_parallel_attention(
     scaling: float | None = None,
     sliding_window: int | None = None,
     sinks: Tensor | None = None,
-    gather_stream: torch.cuda.Stream | None = None,
     expand_kv: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]] | None = None,
 ) -> Tensor:
     """Attend over mirrored chunks of each document.
@@ -41,31 +39,9 @@ def context_parallel_attention(
     For MLA, pass the latent and shared key channels as K and V. expand_kv
     projects each visible prefix locally after the collective.
     Sum replicated parameter gradients over CP when applying the optimizer update.
-
-    To overlap Q projection with the KV exchange, produce K/V on the caller's
-    stream, then pass a Q factory and a dedicated CUDA gather_stream. Attention
-    joins the branches before consuming their results. PyTorch autograd runs
-    the gather's adjoint on the same dedicated stream.
     """
     world = dist.get_world_size(group) if group is not None else 1
     rank = dist.get_rank(group) if group is not None else 0
-    if gather_stream is not None:
-        if (
-            world < 2
-            or isinstance(q, Tensor)
-            or not k.is_cuda
-            or gather_stream.device != k.device
-        ):
-            raise ValueError(
-                "gather_stream requires distributed KV all-gather, a Q factory and a stream on K's CUDA device"
-            )
-        caller = torch.cuda.current_stream(k.device)
-        # Only the work producing K/V precedes the event. Q can now execute
-        # concurrently with KV packing, all-gather and the final zigzag reorder.
-        gather_stream.wait_stream(caller)
-    if not isinstance(q, Tensor):
-        with torch.profiler.record_function("loom.cp.query_projection"):
-            q = q()
     if (
         q.ndim != 4
         or k.ndim != 4
@@ -120,15 +96,7 @@ def context_parallel_attention(
     # rank are frozen. All ranks must enter the reduce-scatter backward.
     if torch.is_grad_enabled() and not (k.requires_grad or v.requires_grad):
         k = k.detach().requires_grad_()
-    with (
-        torch.profiler.record_function("loom.cp.all_gather_kv"),
-        torch.cuda.stream(gather_stream)
-        if gather_stream is not None
-        else nullcontext(),
-    ):
-        if gather_stream is not None:
-            k.record_stream(gather_stream)
-            v.record_stream(gather_stream)
+    with torch.profiler.record_function("loom.cp.all_gather_kv"):
         views = GatherKV.apply(
             k,
             v,
@@ -139,10 +107,6 @@ def context_parallel_attention(
             True,
             packed.physical_lengths if batched_prefixes else None,
         )
-    if gather_stream is not None:
-        caller.wait_stream(gather_stream)
-        for view in views:
-            view.record_stream(caller)
     outputs = []
     with torch.profiler.record_function("loom.cp.attention"):
         if batched_prefixes:

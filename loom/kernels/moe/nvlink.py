@@ -14,7 +14,7 @@ from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
-from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, stage_waves
+from .peer_pipeline import GateWaves, stage_waves
 
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
@@ -156,8 +156,7 @@ class PeerPlan:
     max_width: int
     max_slots: int
     route_pointers: torch.Tensor
-    barrier_flag: torch.Tensor
-    gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
+    gate_chunk_rows: int | None = None
     gather_stream: torch.cuda.Stream | None = None
 
     @property
@@ -165,7 +164,9 @@ class PeerPlan:
         return self.buffers[2][0]
 
     def synchronize(self) -> None:
-        dist.all_reduce(self.barrier_flag, group=self.group)
+        # The shared signal pad fences all preceding peer accesses on this
+        # stream, including writes to the separate score and route buffers.
+        self.buffers[0][1].barrier()
 
     def stage(
         self, rows: Tensor, scores: Tensor | None = None, extra: Tensor | None = None
@@ -189,18 +190,13 @@ def prepare_peer_plan(
     max_rows: int,
     max_width: int,
     max_slots: int,
-    max_routes: int | None = None,
-    gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
+    max_routes: int,
 ) -> PeerPlan:
     """Collectively allocate one reusable scratch area per EP rank on NVLink."""
     import torch.distributed._symmetric_memory as symm
 
-    if max_routes is None:
-        max_routes = max_rows
     if group is None or min(max_rows, max_width, max_slots, max_routes) <= 0:
         raise ValueError("an EP group and positive buffer capacities are required")
-    if gate_chunk_rows is not None and gate_chunk_rows < 1:
-        raise ValueError("gate_chunk_rows must be positive or None")
     device = (
         torch.device("cuda", device)
         if isinstance(device, int)
@@ -231,11 +227,6 @@ def prepare_peer_plan(
         max_width,
         max_slots,
         rptrs,
-        torch.zeros(1, device=device),
-        gate_chunk_rows=gate_chunk_rows,
-        gather_stream=torch.cuda.Stream(device)
-        if gate_chunk_rows is not None
-        else None,
     )
 
 
@@ -413,37 +404,17 @@ class _Combine(Function):
         return dy, ds, None, None, None, None
 
 
-@triton.jit
-def _write_source(
-    Dest: tl.tensor,
-    Ptrs: tl.tensor,
-    N: tl.tensor,
-    RANK: tl.constexpr,
-    BLOCK: tl.constexpr,
-) -> None:
-    slot = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    d = tl.load(Dest + slot, slot < N, 0)
-    ptr = tl.load(Ptrs + (d >> 32)).to(tl.pointer_type(tl.int64))
-    tl.store(ptr + (d & 0xFFFFFFFF), slot.to(tl.int64) + (RANK * 4294967296), slot < N)
-
-
 def peer_routes(
     placement: Placement, plan: PeerPlan, ids: Tensor
 ) -> tuple[Tensor, Tensor]:
-    """Invert the unique destination map by writing into each executor's route table."""
+    """Exchange only route indices. Activations still travel directly over NVLink."""
+    from .placement import peer_sources
+
     if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
         raise ValueError("input exceeds the prepared EP microbatch size")
-    plan.synchronize()
-    source = plan.route_buffer[: placement.rows]
-    source.fill_(-1)
-    plan.synchronize()
-    if ids.numel():
-        _write_source[(triton.cdiv(ids.numel(), 256),)](
-            placement.dest, plan.route_pointers, ids.numel(), plan.group.rank(), 256
-        )
-    plan.synchronize()
-    # The shared table is overwritten by the next layer. Autograd owns a snapshot.
-    return source.clone(), placement.dest.view_as(ids)
+    dest = placement.published if placement.published is not None else placement.dest
+    source = peer_sources(dest, placement.rows, plan.group)
+    return source, placement.dest.view_as(ids)
 
 
 def peer_moe(

@@ -14,9 +14,12 @@ _allocator = os.environ.get(
     "PYTORCH_ALLOC_CONF", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
 )
 if "expandable_segments" not in _allocator:
-    os.environ["PYTORCH_ALLOC_CONF"] = f"{_allocator},expandable_segments:True".lstrip(
-        ","
-    )
+    _allocator += ",expandable_segments:True"
+# Large AdamW shards live for the entire run. Power-of-two rounding would
+# reserve 1 GiB for each 576 MiB expert moment on a 32-way GLM Flash run.
+if "pinned_max_round_threshold_mb" not in _allocator:
+    _allocator += ",pinned_max_round_threshold_mb:256"
+os.environ["PYTORCH_ALLOC_CONF"] = _allocator.lstrip(",")
 
 if TYPE_CHECKING:
     from .block_scaled_tensor import BlockScaledTensor

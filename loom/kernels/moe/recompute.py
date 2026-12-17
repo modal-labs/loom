@@ -78,19 +78,6 @@ def activate_and_save(
 
 class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
     activation: str
-    use_cute: bool
-
-
-def _adapter_mm(
-    a: Tensor, b: Tensor, offsets: Tensor, use_cute: bool, *, wgrad: bool = False
-) -> Tensor:
-    if use_cute:
-        from ..quack import gemm
-
-        if wgrad:
-            return gemm(a, b, cu_seqlens_k=offsets, tuned=False)
-        return gemm(a, b, cu_seqlens_m=offsets, tuned=False)
-    return F.grouped_mm(a, b, offs=offsets)
 
 
 class _CheckpointedActivation(Function):
@@ -106,15 +93,16 @@ class _CheckpointedActivation(Function):
         dtype: DType,
         down_a: Tensor | None,
         offsets: Tensor | None,
-        use_cute: bool,
     ) -> tuple[Tensor, Tensor | None]:
-        ctx.activation, ctx.use_cute = activation, use_cute
+        ctx.activation = activation
         act, saved, scales = activate_and_save(pre, gate, up, activation, dtype)
         ctx.save_for_backward(saved, scales, down_a, offsets)
         low = None
         if down_a is not None:
+            from ..quack import gemm
+
             assert offsets is not None
-            low = _adapter_mm(act, down_a.mT, offsets, use_cute)
+            low = gemm(act, down_a.mT, cu_seqlens_m=offsets, tuned=False)
         return act, low
 
     @staticmethod
@@ -124,9 +112,11 @@ class _CheckpointedActivation(Function):
         saved, scales, down_a, offsets = ctx.saved_tensors
         dr = replay = dda = None
         if dlow is not None:
+            from ..quack import gemm
+
             assert down_a is not None and offsets is not None
             dlow = dlow.contiguous()
-            dr = _adapter_mm(dlow, down_a, offsets, ctx.use_cute)
+            dr = gemm(dlow, down_a, cu_seqlens_m=offsets, tuned=False)
             if ctx.needs_input_grad[5]:
                 replay = torch.empty_like(dr)
         dpre = torch.empty_like(saved, dtype=grad.dtype)
@@ -153,8 +143,8 @@ class _CheckpointedActivation(Function):
             )
         if replay is not None:
             assert dlow is not None and offsets is not None
-            dda = _adapter_mm(dlow.T, replay, offsets, ctx.use_cute, wgrad=True)
-        return dpre, dg, du, None, None, dda, None, None
+            dda = gemm(dlow.T, replay, cu_seqlens_k=offsets, tuned=False)
+        return dpre, dg, du, None, None, dda, None
 
 
 def checkpointed_activation(
@@ -166,7 +156,6 @@ def checkpointed_activation(
     *,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
-    use_cute: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     """Save one interleaved gate/up tensor and replay the down adapter input."""
     if dtype not in (DType.MXFP8, DType.BF16):
@@ -188,13 +177,13 @@ def checkpointed_activation(
     if down_a is not None:
         if ends is None:
             raise ValueError("a down adapter requires expert offsets")
-        offsets = F.pad(ends, (1, 0)) if use_cute else ends
+        offsets = F.pad(ends, (1, 0))
         rank = down_a.size(1)
         down_a = down_a.to(pre.dtype).contiguous()
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, dtype, down_a, offsets, use_cute
+            pre.contiguous(), gate, up, activation, dtype, down_a, offsets
         )
     return act, low[:, :rank] if low is not None else None

@@ -8,13 +8,15 @@ import torch
 from safetensors.torch import save_file
 
 from loom.flops import FlopBatch
+from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
-from loom.layers.linear import LoRALinear
+from loom.layers.linear import LoRALinear, MXFP8Linear
 from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA
 from loom.models import build_model
 from loom.models.moe import LayerRouting
+from loom.models.mxfp8 import configure_mxfp8_training
 
 from .checkpoint import Glm5Config
 from .loader import load_weights
@@ -59,6 +61,27 @@ def test_text_layout_and_adapter_coverage(flash: bool) -> None:
         model.flop_count(FlopBatch(lengths=(n,), lora=adapter)) for n in (2003, 3073)
     )
     assert together == a + b and together.backward_weight > 0
+
+
+def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = build_model("glm-5.3-flash", device="meta", weights="pretrained")
+    assert isinstance(model, Glm5)
+    for name, param in model.named_parameters():
+        selector = ".indexer." in name or name.endswith(".e_score_correction_bias")
+        assert param.requires_grad != selector, name
+
+    monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
+    model.rounding_rng = SeedGenerator(42)
+    configure_mxfp8_training(model, enabled=True)
+    assert all(
+        bank.training_grad_rng is model.rounding_rng for bank in model.expert_banks()
+    )
+    assert isinstance(model.decoder_layers()[0].self_attn.o_proj, MXFP8Linear)
+    model.lm_head.weight.requires_grad_(False)
+    with pytest.raises(ValueError, match="fully trainable"):
+        configure_mxfp8_training(model, enabled=True)
+    with pytest.raises(ValueError, match="requires LoRA"):
+        build_model("glm-5.3", device="cpu")
 
 
 def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
@@ -106,6 +129,7 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     assert bank.down_proj[:, 0, 0].tolist() == [8, 12]
     gate = layer.mlp.gate
     gate.weight[:, 0].copy_(torch.tensor([-2.0, -1.0, 0.0, 1.0]))
+    gate.weight.requires_grad_(True)
     gate.e_score_correction_bias[0] = 10
     x = torch.ones(1, 128, requires_grad=True)
     routes = LayerRouting()
@@ -116,5 +140,6 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     gate.e_score_correction_bias.zero_()
     replay, _ = gate(x, routes)
     torch.testing.assert_close(replay, scores)
-    (dx,) = torch.autograd.grad(replay[0, 0], x)
+    dx, dw = torch.autograd.grad(replay[0, 0], (x, gate.weight))
     assert dx[0, 0] != 0
+    assert dw[:, 0].nonzero().flatten().tolist() == [0, 3]

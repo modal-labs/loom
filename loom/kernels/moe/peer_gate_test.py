@@ -42,12 +42,9 @@ def test_gate_waves_clip_boundaries_during_ramp() -> None:
 def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
-    from loom.kernels.moe.nvfp4_peer_gather import (
-        publish_mxfp8_rows,
-        publish_nvfp4_rows,
-    )
     from loom.kernels.moe.nvlink import PeerPlan
     from loom.kernels.moe.peer_gate import gather_gate_up
+    from loom.kernels.moe.peer_rows import pack_source_rows
 
     torch.manual_seed(652)
     # Two full waves and a two-row tail below QuACK's small-M threshold.
@@ -59,13 +56,11 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     packed = InklingPackedWeight.quantize(w, fmt)
     if fmt == "mxfp8":
         bank = NativeMXFP8Weight.prepare(packed)
-        publish = publish_mxfp8_rows
         bias = torch.randn((e, n), device=x.device, dtype=x.dtype)
         # RNE rounds 464 to the top finite code, then raises the scale above it.
         x[0, 0], x[1, -1] = 464, 466
     else:
         bank = NativeNVFP4Weight.prepare(packed)
-        publish = publish_nvfp4_rows
         bias = None
     width = 32
     features = torch.randn(t, width, device=x.device, dtype=x.dtype)
@@ -84,7 +79,7 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     producer = torch.cuda.Stream(x.device)
 
     def gate() -> torch.Tensor:
-        publish(x, plan)
+        pack_source_rows(x, bank.weight_format, plan)
         return gather_gate_up(
             source,
             cu,

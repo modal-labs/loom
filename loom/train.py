@@ -8,11 +8,11 @@ import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 import torch
 import torch.distributed as dist
@@ -26,6 +26,7 @@ from .engine import (
     _deterministic_training,
     _forward_batch,
     _invalid_adapter_slots,
+    _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
     _sft_objective,
@@ -35,7 +36,7 @@ from .engine import (
     train_step,
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
-from .hardware import require_training_gpu
+from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
@@ -43,7 +44,6 @@ from .parallelism import (
     ExpertParallel,
     Parallelism,
     SupportsContextParallel,
-    default_ep_backend,
     expert_shards,
 )
 
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
+DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
 class ActivationCheckpointing(StrEnum):
@@ -86,14 +87,15 @@ class TrainingConfig:
     training_precision: DType = DType.BF16
     expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
-    ep_backend: str | None = None
+    moe_cuda_graph_max_tokens: int = DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
+    offload_optimizer_state: bool = False
+    optimizer_moments: DType = DType.FP32
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
-    optimizer_moments: DType = DType.FP32
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
@@ -109,12 +111,16 @@ class TrainingConfig:
             )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
+        if not isinstance(self.offload_optimizer_state, bool):
+            raise TypeError("offload_optimizer_state must be a boolean")
         if self.activation_checkpointing is not None:
             object.__setattr__(
                 self,
                 "activation_checkpointing",
                 ActivationCheckpointing(self.activation_checkpointing),
             )
+        if self.moe_cuda_graph_max_tokens < 0:
+            raise ValueError("moe_cuda_graph_max_tokens must be nonnegative")
         if self.head_chunk_size is not None and self.head_chunk_size < 0:
             raise ValueError("head_chunk_size must be nonnegative")
 
@@ -124,7 +130,7 @@ def prepare_model(
     config: TrainingConfig,
     *,
     expert_parallel: ExpertParallel | None = None,
-) -> str | None:
+) -> None:
     """Install model kernels and partition the experts before FSDP or optimizer setup.
 
     A host runtime can supply its existing EP group and reserve peer memory
@@ -132,11 +138,6 @@ def prepare_model(
     """
     layout = config.parallelism
     layout.validate_runtime(dist.get_world_size() if dist.is_initialized() else 1)
-    backend = config.ep_backend or default_ep_backend(layout.ep)
-    if config.ep_backend is None:
-        # Expert kernel selection needs the resolved transport, including when
-        # the host runtime supplies the EP group and defers workspace sizing.
-        config = replace(config, ep_backend=backend)
     mxfp8 = config.training_precision == DType.MXFP8
     if mxfp8 or getattr(model, "mxfp8_training", False):
         from .models.mxfp8 import configure_mxfp8_training
@@ -161,25 +162,55 @@ def prepare_model(
             raise ValueError("model does not support context parallelism")
 
     tokens = config.microbatch_tokens
-    if backend != "torch" and tokens is None and expert_parallel is None:
+    if layout.ep > 1 and tokens is None and expert_parallel is None:
         raise ValueError("peer training requires microbatch_tokens per context group")
-    ep_backend = layout.configure_experts(
+    layout.configure_experts(
         model,
-        backend=backend,
         tokens_per_rank=(tokens + layout.cp - 1) // layout.cp
-        if tokens is not None and backend != "torch"
+        if tokens is not None
         else None,
         expert_parallel=expert_parallel,
     )
-    return ep_backend
+    if hasattr(model, "configure_expert_parallel"):
+        _prepare_moe_graphs(model, config)
+
+
+def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
+    from .models.base import Model
+
+    limit = config.moe_cuda_graph_max_tokens
+    if (
+        not limit
+        or not isinstance(model, Model)
+        or training_gpu_family(next(model.parameters()).device) is None
+    ):
+        return
+    from .layers.moe_graphs import MoEGraphs
+
+    # A host runtime like Miles can supply its workspace lazily.
+    if config.microbatch_tokens is not None:
+        cp = config.parallelism.cp
+        limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
+    if limit:
+        policy = config.activation_checkpointing
+        model._moe_graphs = MoEGraphs(
+            limit,
+            variable=model.num_adapters > 1 or model.max_lora_rank is not None,
+            recompute=bool(policy and policy.whole_layer),
+            exact=config.parallelism.ep == 1 or not model.lora_adapters,
+            sharded=config.parallelism.efsdp > 1
+            and bool(getattr(model, "expert_banks", None)),
+        )
 
 
 class Trainer[Batch = dict]:
     """Execute one microbatch at a time and independently update LoRA adapters.
 
-    Native losses are sums over valid targets. Each slot is normalized by
-    its own global target count at optim_step. A custom forward_fn can accept
-    any batch type and pairs with a loss_fn that owns its own normalization.
+    By default, optim_step averages native losses over each slot's global
+    valid targets. With a custom forward_fn it averages across ranks and
+    leaves token normalization to loss_fn. Set loss_reduction="sum" to sum
+    gradients across ranks before clipping in either case. In this mode a
+    host can also call backward() directly and then optim_step().
 
     Without an existing process group, the context creates one for the rest of
     the process, so later contexts need the same num_gpus. Expert-parallel
@@ -200,7 +231,11 @@ class Trainer[Batch = dict]:
         lr: float = 1e-3,
         broadcast_buffers: bool = True,
         forward_fn: Callable[[nn.Module, Batch], Tensor] | None = None,
+        loss_reduction: Literal["mean", "sum"] = "mean",
     ) -> None:
+        if loss_reduction not in ("mean", "sum"):
+            raise ValueError("loss_reduction must be 'mean' or 'sum'")
+        self.loss_reduction = loss_reduction
         self.model = model
         self.config = config
         self.forward_fn = forward_fn
@@ -211,7 +246,6 @@ class Trainer[Batch = dict]:
         self._optimizer: torch.optim.AdamW | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
-        self.ep_backend: str | None = None
         self.policies: dict[str, ParameterNumerics] | None = None
         self.numerics_unavailable: str | None = None
 
@@ -236,7 +270,7 @@ class Trainer[Batch = dict]:
             )
             atexit.register(_destroy_process_group)
         try:
-            self.ep_backend = prepare_model(model, config)
+            prepare_model(model, config)
             self.context_group = layout.create_context_group()
             try:
                 self.policies = configure_fsdp_transport(
@@ -255,6 +289,7 @@ class Trainer[Batch = dict]:
                 self._lr,
                 parallelism=layout,
                 broadcast_buffers=self._broadcast_buffers,
+                offload_optimizer_state=config.offload_optimizer_state,
                 moments=config.optimizer_moments,
             )
             self._bind(optimizer)
@@ -287,8 +322,12 @@ class Trainer[Batch = dict]:
         close = getattr(self.model, "close_expert_parallel", None)
         if failed:
             atexit.unregister(_destroy_process_group)
-        elif self.config.parallelism.ep > 1 and close is not None:
-            close()
+        else:
+            if (graphs := getattr(self.model, "_moe_graphs", None)) is not None:
+                graphs.close()
+                delattr(self.model, "_moe_graphs")
+            if self.config.parallelism.ep > 1 and close is not None:
+                close()
 
     @classmethod
     def _from_prepared(
@@ -311,6 +350,7 @@ class Trainer[Batch = dict]:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
+        self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
             dtype=torch.long,
@@ -325,6 +365,12 @@ class Trainer[Batch = dict]:
                 "An active training context with an optimizer is required"
             )
         return self._optimizer
+
+    @property
+    def moe_cuda_graph_max_tokens(self) -> int:
+        """Effective per-GPU limit for a prepared model. Zero means eager."""
+        graphs = getattr(self.model, "_moe_graphs", None)
+        return graphs.max_tokens if graphs is not None else 0
 
     @property
     def head_chunk_size(self) -> int:
@@ -386,17 +432,18 @@ class Trainer[Batch = dict]:
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
-        counts = None
         # Local gradients wait for their slot's update. FSDP reduces its
         # DTensor parameters in backward.
         if self.forward_fn is not None:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            result = loss_fn(self.forward_fn(self.model, inputs), inputs)
-        else:
-            batch, _ = self._prepare_batch(microbatch)
-            counts = _count_targets(batch, len(self._params))
+            with _moe_replay(self.model):
+                return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
+
+        batch, _ = self._prepare_batch(microbatch)
+        counts = _count_targets(batch, len(self._params))
+        with _moe_replay(self.model):
             if loss_fn is None:
                 loss, value = _sft_objective(
                     self.model, batch, self.head_chunk_size, 1.0
@@ -405,12 +452,11 @@ class Trainer[Batch = dict]:
             else:
                 output = _forward_batch(self.model, batch, self.head_chunk_size)
                 result = loss_fn(output, cast(Batch, batch))
-        loss, log = (
-            result if isinstance(result, tuple) else (result, {"loss": result.detach()})
-        )
-        loss.backward()
-        if counts is not None:
-            self._counts.add_(counts)
+            log = _backward(result)
+        self._counts.add_(counts)
+        if self.loss_reduction == "sum":
+            assert isinstance(microbatch, Microbatch)
+            self._native_slots.update(microbatch._slots or (0,))
         return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
@@ -429,26 +475,52 @@ class Trainer[Batch = dict]:
         if slot is None:
             self.optimizer.zero_grad(set_to_none=True)
             self._counts.zero_()
+            self._native_slots.clear()
             return
         for i in self._select(slot):
             for p in self._params[i]:
                 p.grad = None
-            self._counts[i] = 0
+            self._reset_counts(i)
+
+    def _reset_counts(self, slot: int) -> None:
+        self._counts[slot] = 0
+        self._native_slots.discard(slot)
 
     def _step_scales(self, selected: tuple[int, ...]) -> dict[int, float]:
         """Agree on the slot set and visit it in the same order on every rank."""
         world = 1
-        if self._group is not None:
-            world = dist.get_world_size(self._group)
+        if self._group is not None or self.loss_reduction == "sum":
             # A fixed shape prevents a collective mismatch even when another
             # rank requested different slots or rejected its arguments.
             chosen = set(selected)
-            mask = [int(i in chosen) for i in range(len(self._params))]
-            counts = torch.stack((self._counts, self._counts.new_tensor(mask)))
-            dist.all_reduce(counts, group=self._group)
-            targets, votes = counts.tolist()
+            slots = range(len(self._params))
+            flags = [[i in chosen for i in slots]]
+            if self.loss_reduction == "sum":
+                # A fully masked native slot can materialize zero gradients
+                # even on a peer that saw no documents for that slot.
+                flags.append([i in self._native_slots for i in slots])
+                flags.append(
+                    [
+                        i in chosen and any(p.grad is not None for p in self._params[i])
+                        for i in slots
+                    ]
+                )
+            counts = torch.cat((self._counts[None], self._counts.new_tensor(flags)))
+            if self._group is not None:
+                world = dist.get_world_size(self._group)
+                dist.all_reduce(counts, group=self._group)
+            targets, votes, *activity = counts.tolist()
             if selected and any(v not in (0, world) for v in votes):
                 raise ValueError("Inconsistent adapter selections across ranks")
+            if self.loss_reduction == "sum":
+                # Undo world averaging before clipping. External backward
+                # has no target counts, so use gradient presence instead.
+                native, gradients = activity
+                return {
+                    i: float(world)
+                    for i in sorted(selected)
+                    if (targets[i] if native[i] else gradients[i])
+                }
         elif self.forward_fn is None:
             targets = self._counts.tolist()
         if self.forward_fn is not None:
@@ -560,7 +632,7 @@ class Trainer[Batch = dict]:
         if self._writer is not None:
             self._writer.fence((slot,))
         AdapterSlot(self.model, slot).initialize(config, self.optimizer, seed=seed)
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def remove_adapter(self, *, slot: int = 0) -> None:
         """Clear one adapter and its optimizer state, retaining the reserved capacity."""
@@ -574,7 +646,7 @@ class Trainer[Batch = dict]:
         if self._writer is not None:
             self._writer.fence((slot,))
         adapter.reset(None, self.optimizer)
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def load_adapter(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
@@ -600,7 +672,7 @@ class Trainer[Batch = dict]:
             if self._group is not None:
                 agree_on_adapter(self._counts.device, request, "load")
         commit()
-        self._counts[slot] = 0
+        self._reset_counts(slot)
 
     def save_adapter_async(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
@@ -643,6 +715,14 @@ class Trainer[Batch = dict]:
             collective=dist.is_initialized(),
         )
         _finish_snapshot(self._counts.device, write)
+
+
+def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:
+    loss, log = (
+        result if isinstance(result, tuple) else (result, {"loss": result.detach()})
+    )
+    loss.backward()
+    return log
 
 
 def _step_by_scale(
@@ -786,6 +866,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
+    offload_optimizer_state: bool = False,
     moments: DType = DType.FP32,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters in FP32."""
@@ -827,16 +908,24 @@ def training_optimizer(
         )
         if group
     ]
-    fused = device.type == "cuda"
-    if any(p.dtype in (torch.float16, torch.bfloat16) for p in params):
-        return model, MasterAdamW(
-            groups, lr=lr, fused=fused, foreach=False, moments=moments
-        )
-    if moments != DType.FP32:
+    cuda = device.type == "cuda"
+    low_precision = any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
+    if moments != DType.FP32 and not (moments == DType.BF16 and low_precision):
         raise ValueError(
-            "BF16 optimizer moments require BF16 or FP16 trainable weights"
+            "Optimizer moments are fp32, or bf16 with BF16 or FP16 trainable weights"
         )
-    return model, torch.optim.AdamW(groups, lr=lr, fused=fused, foreach=False)
+    if (cuda and offload_optimizer_state) or low_precision:
+        optimizer = MasterAdamW(
+            groups,
+            lr=lr,
+            fused=cuda,
+            foreach=False,
+            offload_optimizer_state=cuda and offload_optimizer_state,
+            bf16_moments=moments == DType.BF16,
+        )
+    else:
+        optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
+    return model, optimizer
 
 
 def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
@@ -879,7 +968,9 @@ def temporary_update(
     ]
     saved = [p.detach().clone() for p in params]
     # Keep warmup on the same optimizer path, including any FP32 masters.
-    scratch = type(optimizer)([dict(group) for group in optimizer.param_groups])
+    from .optimizer.adam import fresh_optimizer
+
+    scratch = fresh_optimizer(optimizer)
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device

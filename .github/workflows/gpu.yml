@@ -2,6 +2,8 @@ name: GPU CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -14,8 +16,7 @@ concurrency:
 jobs:
   test:
     name: GPU tests (${{ matrix.gpu }})
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: modal-ubuntu-latest
     environment:
       name: gpu-ci
       deployment: false
@@ -26,8 +27,8 @@ jobs:
         include:
           - gpu: "H200:2"
             shards: 2
-          - gpu: "B300:2"
-            shards: 4
+          - gpu: "B300:4"
+            shards: 2
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -56,4 +57,4 @@ jobs:
 
           # Loom's pinned Modal 1.7.0 predates OIDC token file support.
           uvx --python 3.14 --from modal==1.7.1.dev13 modal run modal_test.py \
-            --shards "$SHARDS" -m gpu -n 6 --maxschedchunk=1 -q -rs --durations=5
+            --shards "$SHARDS" -m gpu -n 6 --maxschedchunk=1 -rs --durations=5

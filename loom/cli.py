@@ -7,7 +7,12 @@ import argparse
 from .kernels.attention.cp_layout import aligned_document_lengths
 from .numerics import DType
 from .parallelism import Parallelism
-from .train import DEFAULT_MICROBATCH_TOKENS, ActivationCheckpointing
+from .train import (
+    DEFAULT_MICROBATCH_TOKENS,
+    DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
+    ActivationCheckpointing,
+    TrainingConfig,
+)
 
 DEFAULT_LORA_RANK = 32
 
@@ -17,12 +22,10 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
         "--cp", type=int, default=1, help="ranks splitting each logical microbatch"
     )
     parser.add_argument(
-        "--ep", type=int, default=1, help="ranks distributing the model's experts"
-    )
-    parser.add_argument(
-        "--ep-backend",
-        choices=("torch", "peer"),
-        help="defaults to peer on Hopper or Blackwell GPUs sharing an NVLink fabric",
+        "--ep",
+        type=int,
+        default=1,
+        help="expert ranks with mutual GPU peer access on one host or NVLink fabric",
     )
     parser.add_argument(
         "--fsdp",
@@ -44,7 +47,10 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallelism:
+    from .hardware import require_peer_access
+
     layout = Parallelism(num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp)
+    require_peer_access(layout.ep)
     if layout.fsdp > 1:
         args.fsdp_reduce_scatter = args.fsdp_reduce_scatter or "fp32"
     elif args.fsdp_all_gather != "native" or args.fsdp_reduce_scatter is not None:
@@ -76,6 +82,13 @@ def aligned_document_width(context: int, cp: int) -> int:
     return aligned_document_lengths((context,), 2 * cp if cp > 1 else 1)[0]
 
 
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
+
+
 def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--lr",
@@ -95,6 +108,26 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         choices=(DType.FP32, DType.BF16),
         default=DType.FP32,
         help="AdamW moments of BF16 weights (bf16 rounds stochastically and saves 4 bytes per weight)",
+    )
+    parser.add_argument(
+        "--offload-optimizer-state",
+        action=argparse.BooleanOptionalAction,
+        default=TrainingConfig.offload_optimizer_state,
+        help="keep AdamW moments in pinned host memory between updates (default: off)",
+    )
+    add_moe_graph_argument(parser)
+
+
+def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--moe-cuda-graph-max-tokens",
+        metavar="TOKENS",
+        type=_nonnegative_int,
+        default=DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
+        help=(
+            "maximum tokens per GPU for MoE CUDA graphs (default %(default)s, "
+            "0 disables). Larger microbatches and unsupported models run eagerly."
+        ),
     )
 
 

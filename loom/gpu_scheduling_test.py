@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -68,11 +69,8 @@ def test_compiled_cache_separates_host_instructions(tmp_path: Path) -> None:
 def test_gpu_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Separate file opens contend even in one process. Fail instead of waiting
     # when the test deliberately requests an incompatible reservation.
-    fcntl = pytest.importorskip("fcntl")
-    flock = fcntl.flock
-    monkeypatch.setattr(
-        fcntl, "flock", lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB)
-    )
+    pytest.importorskip("fcntl")
+    monkeypatch.setattr("loom._testing.sleep", Mock(side_effect=BlockingIOError))
 
     with reserve_gpus(tmp_path, [0], 1):
         with reserve_gpus(tmp_path, [0, 1], 2) as shared:
@@ -94,3 +92,25 @@ def test_gpu_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
                 reserve_gpus(tmp_path, [i], 1),
             ):
                 pytest.fail("a shared test overlapped a dedicated test")
+
+
+def test_disjoint_gpu_pairs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from conftest import _visible_devices
+
+    pytest.importorskip("fcntl")
+    with ExitStack() as busy, reserve_gpus(tmp_path, [0, 2], 2, dedicated=True):
+        busy.enter_context(reserve_gpus(tmp_path, [3], 1, dedicated=True))
+
+        def release_gpu(_: float) -> None:
+            monkeypatch.setattr("loom._testing.sleep", Mock(side_effect=AssertionError))
+            # While our pair waits for GPU 3, GPU 1 must still be available.
+            with reserve_gpus(tmp_path, [1], 1, dedicated=True):
+                busy.close()
+
+        monkeypatch.setattr("loom._testing.sleep", release_gpu)
+        with reserve_gpus(tmp_path, [0, 1, 2, 3], 2, dedicated=True) as pair:
+            assert pair == [1, 3]
+            monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+            assert _visible_devices(pair) == "1,3"
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-b,GPU-c,GPU-d")
+            assert _visible_devices(pair) == "GPU-b,GPU-d"

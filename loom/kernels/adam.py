@@ -17,15 +17,15 @@ def _round_bf16(x: tl.tensor, noise: tl.tensor) -> tl.tensor:
     return bits.to(tl.float32, bitcast=True)
 
 
-@triton.jit(do_not_specialize=["n", "seed", "offset"])
+@triton.jit(do_not_specialize=["n", "seed", "first"])
 def _adamw(
     master: tl.tensor,
     grad: tl.tensor,
     exp_avg: tl.tensor,
     exp_avg_sq: tl.tensor,
     n: tl.int64,
-    seed: tl.int32,
-    offset: tl.int64,
+    seed: tl.int64,
+    first: tl.int64,
     decay: tl.float32,
     lerp: tl.float32,
     beta2: tl.float32,
@@ -35,6 +35,10 @@ def _adamw(
     correction: tl.float32,
     BLOCK: tl.constexpr,
 ) -> None:
+    # One Philox4x32-10 block rounds both moments of four weights.
+    block = tl.program_id(0).to(tl.int64) * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
+    a, b, c, d = tl.randint4x(seed, (first + block).to(tl.uint64), n_rounds=10)
+    noise = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = i < n
     g = tl.load(grad + i, valid, 0.0).to(tl.float32)
@@ -46,7 +50,6 @@ def _adamw(
     v = beta2 * v + square * g * g
     w -= step_size * m / (tl.sqrt(v) * correction + eps)
     tl.store(master + i, w, valid)
-    noise = tl.randint(seed, (offset + i).to(tl.int32)).to(tl.uint32, bitcast=True)
     tl.store(exp_avg + i, _round_bf16(m, noise & 0xFFFF), valid)
     tl.store(exp_avg_sq + i, _round_bf16(v, noise >> 16), valid)
 
@@ -63,12 +66,12 @@ def adamw_bf16_moments(
     weight_decay: float,
     step: int,
     seed: int,
-    offset: int,
-) -> None:
-    """Update the master in place, rounding both moments without bias."""
+    first_block: int,
+) -> int:
+    """Update the master in place and return the Philox blocks consumed."""
     n, block = master.numel(), 1024
     if not n:
-        return
+        return 0
     beta1, beta2 = betas
     with torch.cuda.device(master.device):
         _adamw[(triton.cdiv(n, block),)](
@@ -77,8 +80,8 @@ def adamw_bf16_moments(
             exp_avg,
             exp_avg_sq,
             n,
-            (seed + step) & 0x7FFFFFFF,
-            offset,
+            (seed + step) & 0x7FFFFFFFFFFFFFFF,
+            first_block,
             lr * weight_decay,
             1 - beta1,
             beta2,
@@ -88,3 +91,4 @@ def adamw_bf16_moments(
             (1 - beta2**step) ** -0.5,
             block,
         )
+    return triton.cdiv(n, 4)

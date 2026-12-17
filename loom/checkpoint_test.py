@@ -245,19 +245,25 @@ def _random_step(
 ) -> None:
     generator = torch.Generator().manual_seed(seed)
     for p in params:
-        p.grad = torch.randn(p.shape, generator=generator).to(p.dtype)
+        p.grad = torch.randn(p.shape, generator=generator).to(p)
     optimizer.step()
     optimizer.zero_grad()
 
 
-def test_saved_optimizer_state_resumes_fp32_masters(tmp_path: Path) -> None:
-    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(2, train_unembed=False)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_saved_optimizer_state_resumes_fp32_masters(
+    tmp_path: Path, device: str
+) -> None:
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(2, train_unembed=False)]).to(
+        device
+    )
     params = [p for p in model.parameters() if p.requires_grad]
     for p in params:
         # Loom's own adapters are FP32. A custom model may train BF16 leaves.
         p.data = p.data.bfloat16()
     idle, *stepped = params
-    optimizer = MasterAdamW(params, lr=0.01)
+    cuda = device == "cuda"
+    optimizer = MasterAdamW(params, lr=0.01, fused=cuda, offload_optimizer_state=cuda)
     _random_step(optimizer, stepped, 0)
     save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
     saved = safetensors.load_file(tmp_path / "loom_optimizer.safetensors")
@@ -273,6 +279,11 @@ def test_saved_optimizer_state_resumes_fp32_masters(tmp_path: Path) -> None:
     # A leaf that had not stepped is as fresh as it was when saved.
     assert idle not in optimizer.state
     assert {int(optimizer.state[p]["step"]) for p in stepped} == {1}
+    if cuda:
+        for p in stepped:
+            state = optimizer.state[p]
+            assert state["master"].is_cuda and state["step"].is_cuda
+            assert state["exp_avg"].is_pinned() and state["exp_avg_sq"].is_pinned()
     _random_step(optimizer, params, 1)
     for p, weight, master in zip(params, expected, masters, strict=True):
         assert torch.equal(p, weight)
