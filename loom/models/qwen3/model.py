@@ -57,7 +57,6 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
         if config.parallelism.ep > 1 or config.expert_compute != DType.BF16:
             raise ValueError("Dense Qwen3 requires EP1 and no expert kernels")
         policy = config.activation_checkpointing
-        self.offload_activations = config.offload_activations
         self.checkpointing = policy
         for layer in self.decoder_layers():
             layer.mlp.save_preactivation = policy.preactivation if policy else None

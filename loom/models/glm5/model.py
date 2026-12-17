@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
-from loom.activation_offload import save_layer_input
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA, kda_flops
@@ -107,10 +106,8 @@ class Layer(nn.Module):
         layout: DecoderContext,
         routing: LayerRouting,
     ) -> Tensor:
-        inputs = save_layer_input(x)
-        with inputs:
-            hidden, hc = self._read(x, "attn")
-            hidden = self.input_layernorm(hidden)
+        hidden, hc = self._read(x, "attn")
+        hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
             update = self.self_attn(
                 hidden,
@@ -124,8 +121,7 @@ class Layer(nn.Module):
                     rows, packed, cp, routing.attention
                 )
             update = layout.to_contiguous(update)
-        with inputs:
-            x = hc_post(update, *hc) if hc else x + update
+        x = hc_post(update, *hc) if hc else x + update
         hidden, hc = self._read(x, "ffn")
         hidden = self.post_attention_layernorm(hidden)
         update = (
@@ -205,7 +201,6 @@ class Glm5(RoutedModel):
         if config.expert_compute != DType.BF16:
             raise ValueError("GLM-5.3 uses BF16 experts")
         policy = config.activation_checkpointing
-        self.offload_activations = config.offload_activations
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
         for module in self.modules():

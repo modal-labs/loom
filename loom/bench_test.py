@@ -8,7 +8,7 @@ import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import _unpacked_capacity, summarize
-from loom.train import ActivationCheckpointing, ActivationOffload, TrainingConfig
+from loom.train import ActivationCheckpointing, TrainingConfig
 
 
 def test_unpacked_capacity_aligns_each_row_for_cp() -> None:
@@ -118,11 +118,7 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
         (["--global-batch-tokens", "1024"], "--token-file"),
         (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
-        (["--offload-optimizer-state", "maybe"], "expected true or false"),
-        (["--offload-activations", "preact"], "--offload-activations"),
-        (["--offload-activations", "none,layer"], "--offload-activations"),
-        (["--offload-activations", "layer,layer"], "duplicate targets"),
-        (["--activation-checkpointing", "layer_offload"], "--activation-checkpointing"),
+        (["--offload-optimizer-state", "false"], "unrecognized arguments: false"),
     ],
 )
 def test_cli_rejects_incompatible_options(
@@ -162,15 +158,8 @@ def test_microbatch_token_limit_without_global_budget(
     assert args.pack_tokens == 1024
     assert args.moe_cuda_graph_max_tokens == 16_384
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-
-
-def test_activation_offload_json() -> None:
-    for targets in ([], ["layer"]):
-        options = json.loads(json.dumps({"offload_activations": targets}))
-        config = TrainingConfig(**options)
-        assert isinstance(config.offload_activations, tuple)
-        assert all(isinstance(t, ActivationOffload) for t in config.offload_activations)
-        assert json.loads(json.dumps(config.offload_activations)) == targets
+    assert args.offload_optimizer_state is False
+    assert TrainingConfig().offload_optimizer_state is False
 
 
 def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -179,24 +168,12 @@ def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     base = ["loom.bench", "--model", "gpt-oss-20b", "--activation-checkpointing"]
     for policy in ActivationCheckpointing:
         monkeypatch.setattr(sys, "argv", [*base, policy.value])
-        args = parse_args()
-        assert args.activation_checkpointing is policy
-        assert args.offload_activations == (ActivationOffload.LAYER,)
-        assert args.offload_optimizer_state is True
+        assert parse_args().activation_checkpointing is policy
     custom = ["loom.bench", "--model", "custom:factory"]
     monkeypatch.setattr(sys, "argv", [*custom, "--no-offload-optimizer-state"])
     args = parse_args()
     assert args.activation_checkpointing is None
-    assert args.offload_activations == (ActivationOffload.LAYER,)
     assert args.offload_optimizer_state is False
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [*custom, "--offload-activations", "none", "--offload-optimizer-state", "true"],
-    )
-    args = parse_args()
-    assert args.offload_activations == ()
-    assert args.offload_optimizer_state is True
     monkeypatch.setattr(sys, "argv", [*custom, "--activation-checkpointing", "layer"])
     with pytest.raises(SystemExit):
         parse_args()
@@ -275,8 +252,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["expert_precision"]["projection_backend"] == "torch"
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
-    assert baseline["offload_activations"] == ["layer"]
-    assert baseline["offload_optimizer_state"] is True
+    assert baseline["offload_optimizer_state"] is False
     assert (
         baseline["lora_adapters"]
         == [
@@ -311,17 +287,12 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            *command,
-            *"--activation-checkpointing layer".split(),
-            *"--offload-activations none --offload-optimizer-state false".split(),
-        ],
+        [*command, "--activation-checkpointing", "layer", "--offload-optimizer-state"],
     )
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     checkpointed = json.loads(output.read_text())
     assert checkpointed["activation_checkpointing"] == "layer"
-    assert checkpointed["offload_activations"] == []
-    assert checkpointed["offload_optimizer_state"] is False
+    assert checkpointed["offload_optimizer_state"] is True
     for actual, expected in zip(checkpointed["steps"], baseline["steps"], strict=True):
         assert actual["target_tokens"] == expected["target_tokens"]
         assert actual["loss"] == pytest.approx(expected["loss"], abs=1e-6)

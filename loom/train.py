@@ -55,31 +55,20 @@ DEFAULT_MICROBATCH_TOKENS = 1 << 16
 DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
-class ActivationOffload(StrEnum):
-    """Which saved activations to keep in pinned host memory."""
-
-    LAYER = "layer"
-
-    @classmethod
-    def normalize(cls, names: Sequence[str]) -> tuple[Self, ...]:
-        if not isinstance(names, (list, tuple)):
-            raise TypeError("offload_activations must be a tuple or list of targets")
-        targets = tuple(cls(name) for name in names)
-        if len(set(targets)) != len(targets):
-            raise ValueError("offload_activations contains duplicate targets")
-        return targets
-
-
 class ActivationCheckpointing(StrEnum):
-    """Choose what to recompute in backward."""
+    """Recompute the whole layer or save gate/up for selective SwiGLU replay."""
 
     LAYER = "layer"
+    LAYER_OFFLOAD = "layer_offload"
     PREACT_BF16 = "preact_bf16"
     PREACT_MXFP8 = "preact_mxfp8"
 
     @property
     def whole_layer(self) -> bool:
-        return self is ActivationCheckpointing.LAYER
+        return self in (
+            ActivationCheckpointing.LAYER,
+            ActivationCheckpointing.LAYER_OFFLOAD,
+        )
 
     @property
     def preactivation(self) -> DType | None:
@@ -104,8 +93,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    offload_activations: tuple[ActivationOffload, ...] = (ActivationOffload.LAYER,)
-    offload_optimizer_state: bool = True
+    offload_optimizer_state: bool = False
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
@@ -123,11 +111,6 @@ class TrainingConfig:
             )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
-        object.__setattr__(
-            self,
-            "offload_activations",
-            ActivationOffload.normalize(self.offload_activations),
-        )
         if not isinstance(self.offload_optimizer_state, bool):
             raise TypeError("offload_optimizer_state must be a boolean")
         if self.activation_checkpointing is not None:
@@ -166,11 +149,11 @@ def prepare_model(
 
         configure_mxfp8_training(model, enabled=mxfp8)
     configure = getattr(model, "configure_training", None)
-    policy = config.activation_checkpointing
     if configure is not None:
         configure(config)
     elif (
-        policy is not None and policy.whole_layer
+        config.activation_checkpointing is not None
+        and config.activation_checkpointing.whole_layer
     ) or config.expert_compute != DType.BF16:
         raise ValueError(
             "model must implement configure_training() for these execution settings"
@@ -891,7 +874,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    offload_optimizer_state: bool = True,
+    offload_optimizer_state: bool = False,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters

@@ -124,7 +124,6 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             raise ValueError("Attention LoRA requires all Q/K/V/O projections")
 
     def configure_training(self, config: TrainingConfig) -> None:
-        self.offload_activations = config.offload_activations
         configure_gpt_oss_training(
             self,
             expert_compute=config.expert_compute,

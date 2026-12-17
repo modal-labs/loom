@@ -15,7 +15,7 @@ from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.numerics import DType
-from loom.train import ActivationCheckpointing, ActivationOffload, TrainingConfig
+from loom.train import ActivationCheckpointing, TrainingConfig
 
 from . import Qwen3, load_pretrained
 
@@ -302,47 +302,3 @@ def test_bf16_qwen3_matches_stock_forward_and_gradients() -> None:
         torch.testing.assert_close(
             native.get_parameter(name).grad, param.grad, atol=0, rtol=0, msg=name
         )
-
-
-@pytest.mark.gpu(sm_min=90)
-@_deterministic_training()
-def test_layer_input_offload_preserves_gradients() -> None:
-    from transformers import Qwen3Config
-
-    from loom.activation_offload import _pinned_slab
-
-    config = Qwen3Config(
-        hidden_size=512,
-        intermediate_size=1024,
-        head_dim=128,
-        num_hidden_layers=3,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        vocab_size=256,
-        use_cache=False,
-    )
-    model = Qwen3(config, device="cuda", dtype=torch.bfloat16)
-    ids = torch.randint(config.vocab_size, (1, 1024), device="cuda")
-    dy = torch.randn(1, 1024, config.vocab_size, device="cuda", dtype=torch.bfloat16)
-
-    def run(
-        policy: ActivationCheckpointing, offload: tuple[ActivationOffload, ...]
-    ) -> tuple[torch.Tensor, ...]:
-        model.configure_training(
-            TrainingConfig(
-                activation_checkpointing=policy,
-                offload_activations=offload,
-            )
-        )
-        with patch("loom.activation_offload._pinned_slab", wraps=_pinned_slab) as save:
-            out = model(ids)
-        assert save.call_count == (
-            config.num_hidden_layers if ActivationOffload.LAYER in offload else 0
-        )
-        params = tuple(p for p in model.parameters() if p.requires_grad)
-        return out, *torch.autograd.grad(out, params, dy)
-
-    for policy in ActivationCheckpointing:
-        reference = run(policy, ())
-        actual = run(policy, (ActivationOffload.LAYER,))
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)

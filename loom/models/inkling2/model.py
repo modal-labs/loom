@@ -87,12 +87,11 @@ class Inkling2(Model):
         if config.expert_compute != DType.BF16:
             raise ValueError("Inkling 2 selects expert kernels by checkpoint layer")
         policy = config.activation_checkpointing
-        self.offload_activations = config.offload_activations
         cp = config.parallelism.cp
         tokens = config.microbatch_tokens
         for layer in self.decoder_layers():
             layer.attn.max_local_tokens = (tokens + cp - 1) // cp if tokens else None
-        self.checkpointing = self.backbone.checkpointing = policy
+        self.backbone.checkpointing = policy
         self.save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
