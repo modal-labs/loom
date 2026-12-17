@@ -286,3 +286,38 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     assert losses[0] == pytest.approx(losses[1], rel=0.003)
     for packed_grad, ref in zip(*grads, strict=True):
         assert (packed_grad - ref).norm() / ref.norm().clamp_min(1e-8) < 0.08
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize(("d", "dv"), [(64, 64), (128, 128), (192, 128), (256, 256)])
+def test_fa4_packed_launch_bound_preserves_short_adjoint(d: int, dv: int) -> None:
+    # Changing the launch bound can leave BF16 outputs identical but change
+    # the saved LSE, which in turn changes dQ and dK.
+    torch.manual_seed(8765)
+    with torch.device("cuda"):
+        heads = 8
+        n = 113
+        inputs = tuple(
+            torch.randn(1, 1792, heads, dim, dtype=torch.bfloat16)
+            for dim in (d, d, dv, dv)
+        )
+
+        def run(lengths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
+            size = sum(lengths)
+            q, k, v, dy = (x[:, :size].detach().requires_grad_(True) for x in inputs)
+            output = fa4_attention(
+                q,
+                k,
+                v,
+                d**-0.5,
+                None,
+                None,
+                PackedDocuments.from_lengths(lengths, q.device),
+                batch_invariant=True,
+            )
+            gradients = torch.autograd.grad(output, (q, k, v), dy)
+            return tuple(x[:, :n] for x in (output, *gradients))
+
+        expected = run((n,))
+        for extra in (127, 273, 1024):
+            torch.testing.assert_close(run((n, extra)), expected, rtol=0, atol=0)

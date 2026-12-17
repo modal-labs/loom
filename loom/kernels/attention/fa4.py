@@ -303,11 +303,11 @@ def fa4_attention(
             q, k, v, window_size=window, learnable_sink=sinks, **common
         )[0]
     if family == "blackwell" and batch_invariant:
-        # The short-sequence kernel rounds LSE differently at <=128 tokens.
-        # Raise only the scheduling bound. Disable dynamic varlen scheduling
-        # in both forward paths too, since it can change GQA packing when
-        # the mean sequence length drops below the query tile size.
-        max_q, max_k = max(max_q, 256), max(max_k, 256)
+        # The short and persistent kernels can round LSE differently even
+        # when their BF16 outputs agree. Keep the scheduling bound above
+        # two 128-row tiles. Disable dynamic scheduling too, since the mean
+        # sequence length can change GQA packing.
+        max_q, max_k = max(max_q, 512), max(max_k, 512)
     if grouped_backward:
         return _GroupedQueryAttention.apply(
             q[0],
