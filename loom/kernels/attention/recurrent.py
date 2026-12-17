@@ -191,7 +191,7 @@ def delta_rule(
             from .kda import kimi_delta_rule
 
             out = kimi_delta_rule(
-                q, k, v, g, beta, log_decay, dt_bias, lower_bound, group, lengths, state
+                q, k, v, g, beta, log_decay, dt_bias, lower_bound, group, cu, state
             )
         return restore(out)
 

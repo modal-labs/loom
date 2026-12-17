@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from .recurrent import document_offsets, handoff, terminal_gradient
+from .recurrent import handoff, terminal_gradient
 
 
 def _options(log_decay: Tensor, dt_bias: Tensor, lower_bound: float) -> dict[str, Any]:
@@ -89,14 +89,12 @@ def kimi_delta_rule(
     dt_bias: Tensor,
     lower_bound: float,
     group: dist.ProcessGroup | None,
-    local: tuple[int, ...],
+    cu: Tensor,
     state: KDAState | None,
 ) -> Tensor:
     from cudnn.linear_attention.ops import kimi_delta_attention
 
     inputs = tuple(x.flatten(0, 1) for x in (q, k, v, g, beta))
-
-    cu, _ = document_offsets(local, q.device)
 
     def advance(initial: Tensor | None) -> tuple[Tensor, Tensor]:
         # Frost cuts long sequences only at checkpoint boundaries. Put the
@@ -120,7 +118,7 @@ def kimi_delta_rule(
         # Replay from the entering state, including rank zero's empty marker.
         out, final = advance(state.initial if state.initial.numel() else None)
     else:
-        shape = (len(local), v.size(2), v.size(-1), k.size(-1))
+        shape = (len(cu) - 1, v.size(2), v.size(-1), k.size(-1))
         (out, final), initial = handoff(group, shape, q.device, advance)
         if state is not None:
             state.initial = (

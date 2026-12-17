@@ -297,6 +297,12 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             return a[0].unsqueeze(0), b[0].unsqueeze(0)
         return torch.stack(a), torch.stack(b)
 
+    def _has_overrides(self) -> bool:
+        # Use the same projection path regardless of which slots are in this pack.
+        return bool(self.compute_dtypes) or (
+            self.num_adapters > 1 and any(f.compute_dtypes for f in self.extra_adapters)
+        )
+
     def _update(self, x: Tensor, factors: _LinearFactors) -> Tensor:
         if not factors.rank:
             return x.new_zeros(()).expand(*x.shape[:-1], self.out_features)
@@ -324,10 +330,20 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
 
     def forward(self, x: Tensor) -> Tensor:
         routing = current_adapter_routing()
-        if routing is not None and x.numel():
+        if routing is not None and x.numel() and not self._has_overrides():
             return _packed_projections(x, (self,), routing)[0]
         base = _project(x, self.weight, self.bias, self.compute_dtypes.get("weight"))
-        return base + self._update(x, self)
+        if routing is None or not x.numel():
+            return base + self._update(x, self)
+        # A grouped GEMM has one operand dtype. Explicit factor policies can
+        # differ across adapters, so project each contiguous adapter span once.
+        spans = routing.spans
+        chunks = x.flatten(0, -2).split([stop - start for _, start, stop in spans])
+        updates = [
+            self._update(rows, self.adapter_for_slot(slot))
+            for rows, (slot, _, _) in zip(chunks, spans, strict=True)
+        ]
+        return base + torch.cat(updates).view_as(base)
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,7 +384,11 @@ def _plain_bf16(
     return not (
         layer.weight.dtype != torch.bfloat16
         or layer.bias is not None
-        or getattr(layer, "compute_dtypes", None)
+        or (
+            layer._has_overrides()
+            if isinstance(layer, LoRALinear)
+            else getattr(layer, "compute_dtypes", None)
+        )
         or "forward" in vars(layer)
         or layer._forward_hooks
         or layer._forward_pre_hooks
@@ -426,37 +446,21 @@ def _packed_projections(
 
     if x.numel() // x.size(-1) != routing.slots.numel():
         raise ValueError("dense LoRA requires one adapter slot per input row")
-    bases = tuple(
-        _project(x, layer.weight, layer.bias, layer.compute_dtypes.get("weight"))
-        for layer in layers
-    )
+    bases = tuple(_project(x, layer.weight, layer.bias) for layer in layers)
     banks = [layer.packed_weights(routing) for layer in layers]
     weights = [a for a, _ in banks]
     left = torch.cat(weights, dim=1) if len(weights) > 1 else weights[0]
-    dtypes = layers[0].compute_dtypes
-    a_dtype = dtypes.get("lora_A", x.dtype)
-    b_dtype = dtypes.get("lora_B", x.dtype)
-    override = "lora_A" in dtypes or "lora_B" in dtypes
-    with torch.autocast(x.device.type, enabled=False) if override else nullcontext():
-        name = "qkv" if len(layers) > 1 else layers[0].projection
-        with adapter_range(f"{name}.A"):
-            rows = x.flatten(0, -2).to(a_dtype)
-            low = grouped_linear(
-                rows, left, routing.ends, replay=_replay_input(rows, left)
-            )
-        parts = low.split([a.size(1) for a in weights], dim=1)
-        results = []
-        for layer, base, part, (_, b) in zip(layers, bases, parts, banks, strict=True):
-            with adapter_range(f"{layer.projection}.B"):
-                if override:
-                    delta = grouped_linear(part.to(b_dtype), b, routing.ends)
-                    result = base + delta.to(x.dtype).view_as(base)
-                else:
-                    result = grouped_linear(
-                        part, b, routing.ends, residual=base.flatten(0, -2)
-                    ).view_as(base)
-            results.append(result)
-        return tuple(results)
+    name = "qkv" if len(layers) > 1 else layers[0].projection
+    with adapter_range(f"{name}.A"):
+        rows = x.flatten(0, -2)
+        low = grouped_linear(rows, left, routing.ends, replay=_replay_input(rows, left))
+    parts = low.split([a.size(1) for a in weights], dim=1)
+    results = []
+    for layer, base, part, (_, b) in zip(layers, bases, parts, banks, strict=True):
+        with adapter_range(f"{layer.projection}.B"):
+            result = grouped_linear(part, b, routing.ends, residual=base.flatten(0, -2))
+            results.append(result.view_as(base))
+    return tuple(results)
 
 
 def project_lora_qkv(
@@ -478,7 +482,7 @@ def project_lora_qkv(
                 or p._forward_pre_hooks
                 or p._backward_hooks
                 or p._backward_pre_hooks
-                or p.compute_dtypes
+                or p._has_overrides()
             )
             for p in projections
         )

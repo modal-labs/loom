@@ -2,7 +2,9 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.layers.linear import LoRALinear
+from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
+from loom.layers.linear import LoRALinear, project_lora_qkv
+from loom.parameter_policy import configure_parameter_numerics
 
 
 @pytest.mark.parametrize(
@@ -60,3 +62,34 @@ def test_default_dense_path_inherits_ambient_autocast() -> None:
     assert not layer.compute_dtypes
     assert actual.dtype == torch.bfloat16
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_packed_factor_precision_is_per_adapter() -> None:
+    torch.manual_seed(3737)
+    base = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16).requires_grad_(
+        False
+    )
+    layer = LoRALinear(base, rank=8, num_adapters=2)
+    configure_parameter_numerics(
+        layer, {"extra_adapters.0.lora_*.weight": {"forward": "fp32"}}
+    )
+    x = torch.randn(1, 8, 32, dtype=torch.bfloat16, requires_grad=True)
+    slots = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1]])
+    deltas = []
+    for slot, dtype in enumerate((torch.bfloat16, torch.float32)):
+        a, b = layer.adapter_for_slot(slot).active_weights()
+        torch.nn.init.normal_(b)
+        low = F.linear(x[slots == slot].to(dtype), a.to(dtype))
+        deltas.append(F.linear(low, b.to(dtype)).to(x.dtype))
+    expected = base(x) + torch.cat(deltas).view_as(x)
+    with use_adapter_routing(AdapterRouting.from_tokens(slots, slots, 2)):
+        (actual,) = project_lora_qkv(x, (layer,))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    inputs = (x, *(p for p in layer.parameters() if p.requires_grad))
+    probe = torch.randn_like(x)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, inputs, probe),
+        torch.autograd.grad(expected, inputs, probe),
+        rtol=0,
+        atol=0,
+    )

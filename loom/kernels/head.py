@@ -9,6 +9,7 @@ from torch.nn import functional as F
 from .autograd import Function, FunctionCtx
 from .logprobs import _adjoint, _logprobs
 from .lora import weight_gradient
+from .moe.grouped_linear import grouped_weight_gradient
 
 
 class _HeadContext(
@@ -96,15 +97,13 @@ class HeadLogprobs(Function):
             )
         dlow = db = None
         if b is not None:
-            assert low is not None
+            assert low is not None and ends is not None
             if len(b) == 1 and not torch.is_autocast_enabled("cuda"):
-                # Both products benefit from split-K. Even a one-row tail
-                # reduces the entire vocabulary when differentiating low.
+                # Even a one-row tail reduces the entire vocabulary for dlow.
                 dlow = weight_gradient(grad.T, b[0])
-                db = weight_gradient(grad, low).unsqueeze(0)
             else:
                 dlow = F.grouped_mm(grad, b, offs=ends)
-                db = F.grouped_mm(grad.T, low, offs=ends)
+            db = grouped_weight_gradient(grad, low, ends)
         grad = grad[:, : weight.size(0)]
         if ctx.use_quack and weight.size(0) % 8:
             # cuBLASLt may reject a one-row gradient with an unaligned K.

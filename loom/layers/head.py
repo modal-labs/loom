@@ -48,7 +48,8 @@ def _supports_projection(
 ) -> TypeGuard[nn.Linear | LoRALinear]:
     # Calling the kernel directly would bypass custom forward logic and hooks.
     if (
-        torch.is_autocast_enabled(states.device.type)
+        not states.is_cuda
+        or torch.is_autocast_enabled(states.device.type)
         or type(head) not in (nn.Linear, Linear, LoRALinear)
         or "forward" in vars(head)
         or head._forward_hooks
@@ -61,8 +62,7 @@ def _supports_projection(
         return False
     if isinstance(head, LoRALinear):
         return (
-            states.is_cuda
-            and states.dtype == torch.bfloat16
+            states.dtype == torch.bfloat16
             and head.bias is None
             and not head.weight.requires_grad
             and all(
@@ -71,10 +71,8 @@ def _supports_projection(
                 for dtype in head.adapter_for_slot(i).compute_dtypes.values()
             )
         )
-    return (
-        states.is_cuda
-        and states.dtype in (torch.bfloat16, torch.float16)
-        and (not isinstance(head, Linear) or not head.compute_dtypes)
+    return states.dtype in (torch.bfloat16, torch.float16) and (
+        not isinstance(head, Linear) or not head.compute_dtypes
     )
 
 
@@ -209,15 +207,12 @@ def chunked_target_logprobs(
     if routing is not None and target_ids is None:
         routing = routing.without_last_column(input_ids.size(1))
 
-    fast = _supports_projection(lm_head, states)
-
     def project_linear(
         rows: Tensor, labels: Tensor, route: AdapterRouting | None
     ) -> Tensor:
         # Autograd replays this function after the model forward's context has exited.
         with use_adapter_routing(route):
-            raw = lm_head(rows)
-            logits = finalize_logits(raw, vocab_size, softcap)
+            logits = finalize_logits(lm_head(rows), vocab_size, softcap)
             if logits.is_cuda:
                 from ..kernels.logprobs import logprobs_extract
 
@@ -231,8 +226,7 @@ def chunked_target_logprobs(
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
     project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
-    if states.is_cuda and fast:
-        assert isinstance(lm_head, (nn.Linear, LoRALinear))
+    if _supports_projection(lm_head, states):
         vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
         if (
             targets.dtype not in (torch.int32, torch.int64)
