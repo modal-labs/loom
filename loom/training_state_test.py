@@ -324,6 +324,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
                 1e-3,
                 parallelism=layout,
                 offload_optimizer_state=fsdp > 1,
+                offload_master_weights=fsdp > 1,
             )
         )
 
@@ -344,7 +345,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
             if (
                 device.type == "cuda"
                 and isinstance(p, DTensor)
-                and name.startswith("exp_avg")
+                and name not in ("weight", "step")
             ):
                 assert isinstance(t, DTensor) and t.to_local().is_pinned()
                 assert t.device_mesh == p.device_mesh and t.placements == p.placements

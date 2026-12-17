@@ -21,6 +21,7 @@ def adam_state(
     master: bool,
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
+    offload_master_weights: bool = False,
 ) -> dict[str, Tensor]:
     """Allocate live Adam state or a dormant DCP destination with step -1."""
     offload = offload_optimizer_state and param.is_cuda
@@ -38,11 +39,20 @@ def adam_state(
         )
     }
     if master and param.dtype in (torch.float16, torch.bfloat16):
-        param = (
-            param.detach().float()
-            if staging is None
-            else torch.zeros_like(param, device=device, dtype=torch.float32)
-        )
+        if offload and offload_master_weights:
+            with local_memory(param_device):
+                host = torch.zeros_like(
+                    param.detach(), device="cpu", dtype=torch.float32, pin_memory=True
+                )
+            if staging is None:
+                _local(host).copy_(_local(param.detach()))
+            param = host
+        else:
+            param = (
+                param.detach().float()
+                if staging is None
+                else torch.zeros_like(param, device=device, dtype=torch.float32)
+            )
         state["master"] = param
     names = ["exp_avg", "exp_avg_sq"]
     if group["amsgrad"]:
@@ -63,6 +73,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
     kwargs: dict[str, Any] = {}
     if isinstance(optimizer, MasterAdamW):
         kwargs["offload_optimizer_state"] = optimizer.offload_optimizer_state
+        kwargs["offload_master_weights"] = optimizer.offload_master_weights
     return type(optimizer)(groups, **kwargs)
 
 
@@ -74,15 +85,23 @@ class MasterAdamW(torch.optim.AdamW):
     """Keep model parameters in the optimizer groups for replicas, FSDP and DCP.
 
     AdamW updates a private FP32 master on the same mesh as each BF16/FP16
-    leaf. Offloaded moments live in pinned host memory between updates.
+    leaf. Offloaded moments, and optionally the master, live in pinned host
+    memory between updates.
     Parameters without a gradient keep their previous state untouched.
     """
 
     def __init__(
-        self, *args: Any, offload_optimizer_state: bool = False, **kwargs: Any
+        self,
+        *args: Any,
+        offload_optimizer_state: bool = False,
+        offload_master_weights: bool = False,
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if offload_master_weights and not offload_optimizer_state:
+            raise ValueError("offload_master_weights needs offload_optimizer_state")
         self.offload_optimizer_state = offload_optimizer_state
+        self.offload_master_weights = offload_master_weights
         self._writeback: torch.cuda.Stream | None = None
 
     def synchronize_offload(self) -> None:
@@ -143,13 +162,13 @@ class MasterAdamW(torch.optim.AdamW):
         device = params[0].device
         offload = self.offload_optimizer_state and params[0].is_cuda
 
-        def moments(name: str) -> list[Tensor]:
+        def staged(name: str) -> list[Tensor]:
             values = [_local(s[name]) for s in states]
-            if not offload:
+            if not offload or values[0].is_cuda:
                 return values
-            staged = [v.to(device, non_blocking=True) for v in values]
-            copies.extend(zip(values, staged, strict=True))
-            return staged
+            gpu = [v.to(device, non_blocking=True) for v in values]
+            copies.extend(zip(values, gpu, strict=True))
+            return gpu
 
         states, grads = [], []
         for p in params:
@@ -159,7 +178,11 @@ class MasterAdamW(torch.optim.AdamW):
                 raise RuntimeError("AdamW does not support sparse gradients")
             if not self.state.get(p):
                 self.state[p] = adam_state(
-                    p, group, master=True, offload_optimizer_state=offload
+                    p,
+                    group,
+                    master=True,
+                    offload_optimizer_state=offload,
+                    offload_master_weights=self.offload_master_weights,
                 )
             states.append(self.state[p])
             grads.append(_local(grad).to(states[-1]["exp_avg"].dtype))
@@ -167,16 +190,14 @@ class MasterAdamW(torch.optim.AdamW):
         # All arithmetic is pointwise on the local shard. Keep DTensors in
         # optimizer.state so DCP can redistribute the master and both moments.
         leaves = [_local(p) for p in params]
-        weights = (
-            [_local(s["master"]) for s in states] if "master" in states[0] else leaves
-        )
+        weights = staged("master") if "master" in states[0] else leaves
         beta1, beta2 = group["betas"]
         adamw(
             weights,
             grads,
-            moments("exp_avg"),
-            moments("exp_avg_sq"),
-            moments("max_exp_avg_sq") if group["amsgrad"] else [],
+            staged("exp_avg"),
+            staged("exp_avg_sq"),
+            staged("max_exp_avg_sq") if group["amsgrad"] else [],
             [s["step"] for s in states],
             foreach=group["foreach"],
             capturable=group["capturable"],
@@ -220,7 +241,7 @@ class MasterAdamW(torch.optim.AdamW):
                 for name, value in entry.items():
                     if name == "step":
                         continue
-                    if offload and name != "master":
+                    if offload and (name != "master" or self.offload_master_weights):
                         if not _local(value).is_pinned():
                             with local_memory(p.device):
                                 value = torch.empty_like(

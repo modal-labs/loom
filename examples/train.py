@@ -77,6 +77,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
+        offload_master_weights=args.offload_master_weights,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
