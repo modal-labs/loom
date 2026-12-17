@@ -189,6 +189,20 @@ class ReplicaPool:
         return outputs
 
 
+@dataclass(frozen=True, slots=True)
+class ExpertReload:
+    """Rebuild the BF16 replicas for dX, keeping the original dW reduction edge."""
+
+    pool: ReplicaPool
+    ids: Tensor
+    gate_up: Tensor
+    down: Tensor
+
+    def load(self, home: Tensor) -> Tensor:
+        # This projection consumes the scratch before the next pool operation.
+        return self.pool._stage("parameters", [home], self.ids)[0]
+
+
 class _ReplicaCtx(FunctionCtx[Tensor]):
     pool: ReplicaPool
 

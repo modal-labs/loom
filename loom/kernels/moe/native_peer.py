@@ -48,6 +48,7 @@ from .torch_mlp import ReloadableWeight
 
 if TYPE_CHECKING:
     from ...layers.moe_graphs import MoECapture
+    from .replicas import ExpertReload
 
 PeerBank = (
     Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight | NativePeerWeight
@@ -71,6 +72,7 @@ class NativePeerPlan:
     align_experts: bool = False
     save_preactivation: DType | None = None
     replay_down: bool = True
+    reload: ExpertReload | None = None
     _owns_workspace: bool = True
     capture: MoECapture | None = None
 
@@ -652,12 +654,13 @@ class _PeerDown(Function):
             )
         else:
             _consume_slots(plan, y, scores, saved)
+        saved_weight = bank if isinstance(bank, Tensor) else None
         ctx.save_for_backward(
             scores,
             source,
             cu,
             saved,
-            bank if isinstance(bank, Tensor) else None,
+            plan.reload.down if plan.reload is not None else saved_weight,
             act if ctx.needs_input_grad[6] else None,
             *replay,
         )
@@ -673,7 +676,11 @@ class _PeerDown(Function):
         with torch.profiler.record_function("Down projection backward"):
             plan = ctx.plan
             residual_grad = ctx.needs_input_grad[1]
-            bank = ctx.load_bank() if ctx.load_bank is not None else weight
+            if plan.reload is not None:
+                assert weight is not None
+                bank = plan.reload.load(weight)
+            else:
+                bank = ctx.load_bank() if ctx.load_bank is not None else weight
             assert bank is not None
             grad = grad.contiguous()
             rounding = (

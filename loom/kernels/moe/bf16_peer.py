@@ -87,11 +87,12 @@ class BF16GateUp(Function):
             events["gate_up_end"].record()
         ctx.plan = plan
         ctx.packed = None if isinstance(bank, Tensor) else bank
+        saved_weight = bank if isinstance(bank, Tensor) else None
         ctx.save_for_backward(
             cu,
             dest,
             slots,
-            bank if isinstance(bank, Tensor) else None,
+            plan.reload.gate_up if plan.reload is not None else saved_weight,
             rows if ctx.needs_input_grad[6] else None,
         )
         return pre, local_low
@@ -103,7 +104,11 @@ class BF16GateUp(Function):
         from .native_peer import _return_gate_grad
 
         cu, dest, slots, weight, rows = ctx.saved_tensors
-        bank = weight if weight is not None else ctx.packed
+        if ctx.plan.reload is not None:
+            assert weight is not None
+            bank = ctx.plan.reload.load(weight)
+        else:
+            bank = weight if weight is not None else ctx.packed
         assert bank is not None
         grad = dpre.contiguous()
         dx, dshared = _return_gate_grad(
