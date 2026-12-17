@@ -14,7 +14,7 @@ from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
-from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, stage_waves
+from .peer_pipeline import GateWaves, stage_waves
 
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
@@ -156,7 +156,7 @@ class PeerPlan:
     max_width: int
     max_slots: int
     route_pointers: torch.Tensor
-    gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
+    gate_chunk_rows: int | None = None
     gather_stream: torch.cuda.Stream | None = None
 
     @property
@@ -190,18 +190,13 @@ def prepare_peer_plan(
     max_rows: int,
     max_width: int,
     max_slots: int,
-    max_routes: int | None = None,
-    gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
+    max_routes: int,
 ) -> PeerPlan:
     """Collectively allocate one reusable scratch area per EP rank on NVLink."""
     import torch.distributed._symmetric_memory as symm
 
-    if max_routes is None:
-        max_routes = max_rows
     if group is None or min(max_rows, max_width, max_slots, max_routes) <= 0:
         raise ValueError("an EP group and positive buffer capacities are required")
-    if gate_chunk_rows is not None and gate_chunk_rows < 1:
-        raise ValueError("gate_chunk_rows must be positive or None")
     device = (
         torch.device("cuda", device)
         if isinstance(device, int)
@@ -232,10 +227,6 @@ def prepare_peer_plan(
         max_width,
         max_slots,
         rptrs,
-        gate_chunk_rows=gate_chunk_rows,
-        gather_stream=torch.cuda.Stream(device)
-        if gate_chunk_rows is not None
-        else None,
     )
 
 

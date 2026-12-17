@@ -237,6 +237,8 @@ EP requires mutual GPU peer access within each group. Groups spanning hosts requ
 
 Both transports use a [MoonEP-style planner](loom/kernels/moe/placement.py). It balances expert assignments across ranks without dropping routes or requiring a capacity factor. Temporary replicas send gradients back to the original owners.
 
+LoRA training with block-scaled experts uses stochastic rounding by default when casting activation gradients and transposed NVFP4 weights to MXFP8. Both casts draw fresh values each backward pass from the same seeded, checkpointed stream. Set `--expert-grad-rounding nearest` for nearest-even rounding on both casts.
+
 With `--fsdp` greater than one, configure each direction independently.
 
 - `--fsdp-all-gather native` (default) preserves stored formats. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen weights. Rounding can change routing. Packed experts stay intact.

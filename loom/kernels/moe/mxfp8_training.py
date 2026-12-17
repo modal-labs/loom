@@ -79,34 +79,26 @@ def _cast_weight(
     WS1: tl.constexpr,
     WS2: tl.constexpr,
     ADJOINT: tl.constexpr,
-    TILED: tl.constexpr,
 ) -> None:
     nb, kb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
     n = nb.to(tl.int64) * 32 + tl.arange(0, 32)
     k = kb.to(tl.int64) * 32 + tl.arange(0, 32)
     x = tl.load(W + expert * WS0 + n[:, None] * WS1 + k[None, :] * WS2).to(tl.float32)
     row_max = tl.max(tl.abs(x), 1)
-    if TILED:
-        p = _power(tl.max(row_max, 0))
-        q = _codes(x, p)
-    else:
-        p = _power(row_max)
-        q = _codes(x, p[:, None])
+    p = _power(tl.max(row_max, 0))
+    q = _codes(x, p)
     tl.store(Q + expert * N * K + n[:, None] * K + k[None, :], q)
     sk = tl.cdiv(K, 128)
     sn = tl.cdiv(N, 128)
     sf_base = expert * sn * sk * 512
     tl.store(S + sf_base + _scale_index(n, kb, sk), (p + 127).to(tl.uint8))
     if ADJOINT:
-        if not TILED:
-            p = _power(tl.max(tl.abs(x), 0))
-            q = _codes(x, p[None, :])
         tl.store(QT + expert * K * N + k[None, :] * N + n[:, None], q)
         tl.store(ST + sf_base + _scale_index(k, nb, sn), (p + 127).to(tl.uint8))
 
 
 def _weight_parts(
-    master: Tensor, adjoint: bool, *, tiled: bool = True
+    master: Tensor, adjoint: bool
 ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
     e, n, k = master.shape
     q = torch.empty((e, n, k), dtype=torch.float8_e4m3fn, device=master.device)
@@ -115,7 +107,7 @@ def _weight_parts(
     qt = torch.empty((e, k, n), dtype=q.dtype, device=q.device) if adjoint else None
     st = _scales((e, sk, sn), master.device) if adjoint else None
     _cast_weight[(n // 32, k // 32, e)](
-        master, q, qt, sf, st, n, k, *master.stride(), adjoint, tiled, num_warps=1
+        master, q, qt, sf, st, n, k, *master.stride(), adjoint, num_warps=1
     )
     return q, sf, qt, st
 

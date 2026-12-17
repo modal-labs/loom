@@ -68,6 +68,7 @@ def _encode_adjoint_rows(
     dest: gl.tensor,
     dstsf: gl.tensor,
     expert: gl.tensor,
+    home: gl.tensor,
     group_n: gl.tensor,
     group_k: gl.tensor,
     lane: gl.constexpr,
@@ -128,8 +129,9 @@ def _encode_adjoint_rows(
         output_quartet = (
             (expert * K + pair_rows[:, None] * 2 + lane) * (N // 4) + quart[None, :]
         ).to(gl.uint64)
-        # The four words round quartets in rows 0,2,4,6 (or 1,3,5,7)
-        # of one eight-row group. One thread owns all four words.
+        # One thread uses all four Philox words for quartets in rows
+        # 0,2,4,6 (or 1,3,5,7). E4M3x4 uses each 16-bit half for two
+        # values, reversing the bits for the second value of each pair.
         random_layout: gl.constexpr = BlockedLayout(
             [2, 1], [4, 8], [gl.num_warps(), 1], [1, 0]
         )
@@ -139,15 +141,20 @@ def _encode_adjoint_rows(
         col_quartet = group_n * (BN // 4) + gl.arange(
             0, BN // 4, layout=gl.constexpr(SliceLayout(0, random_layout))
         )
-        counter = ((expert * (K // 8) + row_group[:, None]) * 2 + lane) * (
+        counter = ((home * (K // 8) + row_group[:, None]) * 2 + lane) * (
             N // 4
         ) + col_quartet[None, :]
-        a, b, c, d = _philox4x32(
-            gl.load(rounding), gl.load(rounding + 1) + counter.to(gl.uint64)
-        )
-        words = gl.join(gl.join(a, c), gl.join(b, d)).reshape(BK // 8, BN // 4, 4)
-        noise = words.permute(0, 2, 1).reshape(BK // 2, BN // 4)
-        noise = gl.convert_layout(noise, w0.type.layout)
+        # Empty guest slots have zero outer scale. Their padding still needs
+        # valid output bytes, but every weight is exact and needs no Philox.
+        if outer == 0.0:
+            noise = gl.full((BK // 2, BN // 4), 0, gl.uint32, layout=w0.type.layout)
+        else:
+            a, b, c, d = _philox4x32(
+                gl.load(rounding), gl.load(rounding + 1) + counter.to(gl.uint64)
+            )
+            words = gl.join(gl.join(a, c), gl.join(b, d)).reshape(BK // 8, BN // 4, 4)
+            noise = words.permute(0, 2, 1).reshape(BK // 2, BN // 4)
+            noise = gl.convert_layout(noise, w0.type.layout)
         codes = gl.inline_asm_elementwise(
             "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
             constraints="=r,f,f,f,f,r",
@@ -194,6 +201,7 @@ def _requantize_nvfp4_adjoint(
     N: gl.constexpr,
     K: gl.constexpr,
     BK: gl.constexpr,
+    HOME_EXPERTS: gl.constexpr,
 ) -> None:
     warps: gl.constexpr = gl.num_warps()
     BN: gl.constexpr = 32
@@ -205,6 +213,12 @@ def _requantize_nvfp4_adjoint(
     group_n = gl.program_id(1)
     group_k = gl.program_id(0)
     expert = gl.program_id(2).to(gl.int64)
+    home = expert
+    if HOME_EXPERTS:
+        # Guest slot E+i holds the donor's expert i. Only the Philox
+        # counter uses its home index, all tensor accesses use the slot.
+        home = gl.where(expert < HOME_EXPERTS, expert, expert - HOME_EXPERTS)
+        rounding = rounding + 2 * expert
     n = group_n * BN + gl.arange(
         0, BN, layout=gl.constexpr(SliceLayout(1, input_layout))
     )
@@ -258,6 +272,7 @@ def _requantize_nvfp4_adjoint(
             out,
             dstsf,
             expert,
+            home,
             group_n,
             group_k,
             lane,
@@ -275,11 +290,13 @@ def requantize_nvfp4_adjoint(
     expert_scales: Tensor,
     *,
     rounding: RoundingReservation | None = None,
+    replica_rounding: Tensor | None = None,
 ) -> BlockScaledOperand:
     """Decode the forward bank directly into a transposed, block-scaled MXFP8 operand.
 
     Supply SeedGenerator.reserve_rounding(E*K*N) for stochastic rounding of the
     full-precision decoded values. Each Philox counter covers 16 weights.
+    Replicated banks instead supply the owner's (seed, start block) per slot.
     Omitting the reservation uses the cached weight path's BF16 decoding and
     nearest-even rounding.
     """
@@ -308,9 +325,28 @@ def requantize_nvfp4_adjoint(
             "expected contiguous native NVFP4 weights, block scales and per-expert scales on CUDA"
         )
     device = values.device
-    rng = (
-        rounding.device_state(experts * k * n, device) if rounding is not None else None
-    )
+    home_experts = 0
+    if replica_rounding is not None:
+        if (
+            rounding is not None
+            or experts % 2
+            or replica_rounding.shape != (experts, 2)
+            or replica_rounding.dtype != torch.uint64
+            or replica_rounding.device != device
+            or not replica_rounding.is_contiguous()
+        ):
+            raise ValueError(
+                "expected one Philox seed and offset per home and guest slot"
+            )
+        rng = replica_rounding
+        home_experts = experts // 2
+        rng.record_stream(torch.cuda.current_stream(device))
+    else:
+        rng = (
+            rounding.device_state(experts * k * n, device)
+            if rounding is not None
+            else None
+        )
     out = torch.empty((experts, k, n), device=device, dtype=torch.float8_e4m3fn)
     sf_shape = (experts, triton.cdiv(k, 128), triton.cdiv(n, 128), 32, 4, 4)
     allocate = torch.zeros if k % 128 or n % 128 else torch.empty
@@ -331,6 +367,7 @@ def requantize_nvfp4_adjoint(
             n,
             k,
             bk,
+            home_experts,
             num_warps=4,
         )
     return BlockScaledOperand.from_parts(

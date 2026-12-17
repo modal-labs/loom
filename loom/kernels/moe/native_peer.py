@@ -173,7 +173,6 @@ def prepare_native_peer_moe(
         max_routes=capacity,
         max_width=width,
         max_slots=tokens * topk,
-        gate_chunk_rows=None,
     )
     # The GEMM uses its activation row count for the local view of the VMM
     # tensor. Padded experts can exceed the number of physical route slots.
@@ -642,14 +641,11 @@ class _PeerDown(Function):
                 owner,
                 scores,
                 None,
-                None,
-                None,
                 y,
                 plan.hidden,
                 plan.topk,
                 next_power_of_2(plan.hidden),
-                False,
-                saved,
+                SNAPSHOT=saved,
                 enable_fp_fusion=False,
             )
         else:

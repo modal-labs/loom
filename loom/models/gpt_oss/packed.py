@@ -127,11 +127,7 @@ class PackedExperts(BlockScaledModule):
     def _native_projection(
         self, name: str
     ) -> NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight:
-        from loom.kernels.moe.blockscaled import (
-            NativeMXFP4Weight,
-            NativeMXFP8Weight,
-            NativeNVFP4Weight,
-        )
+        from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeMXFP8Weight
         from loom.kernels.moe.inkling_quant import InklingPackedWeight
 
         # Resolve the parameter on each invocation. FSDP gathers it again before
@@ -151,9 +147,9 @@ class PackedExperts(BlockScaledModule):
                     *weight.parts, grad_rng=self.grad_rng
                 )
             if self.forward_dtype == DType.NVFP4:
-                return NativeNVFP4Weight.prepare(
-                    packed(), adjoint_mode="dynamic-rne", grad_rng=self.grad_rng
-                )
+                from ..fp4 import nvfp4_operand
+
+                return nvfp4_operand(packed(), self.grad_rng)
             raise ValueError("unsupported native expert format")
 
         operand = prepare_fp4()

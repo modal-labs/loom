@@ -212,32 +212,6 @@ class _GatherGate(Function):
         return gather_sum(dx, inverse, ctx.top_k), None, None, None, None
 
 
-class _InterleaveFactors(Function):
-    """Combine two rank-r expands into one rank-2r interleaved expansion."""
-
-    @staticmethod
-    def forward(
-        ctx: FunctionCtx,
-        gate: Tensor,
-        up: Tensor,
-        dtype: torch.dtype,
-    ) -> Tensor:
-        experts, intermediate, rank = gate.shape
-        w = torch.zeros(
-            (experts, 2 * intermediate, 2 * rank), device=gate.device, dtype=dtype
-        )
-        w[:, ::2, :rank].copy_(gate)
-        w[:, 1::2, rank:].copy_(up)
-        return w
-
-    @staticmethod
-    def backward(
-        ctx: FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None]:
-        rank = grad.size(-1) // 2
-        return grad[:, ::2, :rank], grad[:, 1::2, rank:], None
-
-
 class _RoutedMLPCtx(FunctionCtx[Tensor, Tensor, *tuple[Tensor | None, ...]]):
     packed_gate_up: DecodableWeight | None
     packed_down: DecodableWeight | None
@@ -249,17 +223,14 @@ class _RoutedMLP(Function):
     @staticmethod
     def forward(
         ctx: _RoutedMLPCtx,
-        rows: Tensor | None,
+        rows: Tensor,
         cu: Tensor,
-        gate_up: Tensor | DecodableWeight | None,
+        gate_up: Tensor | DecodableWeight,
         down: Tensor | DecodableWeight,
         gate_delta: Tensor | None,
         down_a: Tensor | None,
         down_b: Tensor | None,
         config: GemmConfig | None,
-        shared: Tensor | None,
-        factor_bank: Tensor | None,
-        projection_stream: torch.cuda.Stream | None,
         activation: str | MoEActivation,
     ) -> Tensor:
         from ..quack import gemm
@@ -268,42 +239,19 @@ class _RoutedMLP(Function):
         gate_up_act, gate_up_lora_act, _, _ = expert_epilogues(activation)
         ctx.activation = activation
 
-        if factor_bank is not None:
-            assert shared is not None
-            # The base result is available as C; the completed shared-A program
-            # and its expansion are first consumed by this fused activation.
-            if projection_stream is not None:
-                main = torch.cuda.current_stream(shared.device)
-                main.wait_stream(projection_stream)
-                shared.record_stream(main)
-            activations = gate_up_lora_act(
-                shared,
-                factor_bank.mT,
-                gate_delta,
-                cu_seqlens_m=cu,
-                config=config,
-                tuned=False,
-            )
-        else:
-            assert gate_up is not None and rows is not None
-            epilogue = gate_up_act if gate_delta is None else gate_up_lora_act
-            activations = epilogue(
-                rows,
-                _values(gate_up).mT,
-                gate_delta,
-                cu_seqlens_m=cu,
-                config=config,
-                tuned=False,
-            )
+        epilogue = gate_up_act if gate_delta is None else gate_up_lora_act
+        activations = epilogue(
+            rows,
+            _values(gate_up).mT,
+            gate_delta,
+            cu_seqlens_m=cu,
+            config=config,
+            tuned=False,
+        )
         act = activations["activated"]
         reduced = None
         if down_a is None:
             out = _project(act, _values(down).mT, cu, config)
-        elif factor_bank is not None:
-            assert down_b is not None
-            base = _project(act, _values(down).mT, cu, config)
-            reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
-            out = torch.addmm(base, reduced, down_b.T)
         else:
             assert down_b is not None
             reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
@@ -324,8 +272,6 @@ class _RoutedMLP(Function):
             down_a,
             down_b,
             reduced if ctx.needs_input_grad[6] else None,
-            shared if ctx.needs_input_grad[9] else None,
-            factor_bank if ctx.needs_input_grad[8] else None,
         )
         return out
 
@@ -346,8 +292,6 @@ class _RoutedMLP(Function):
             down_a,
             down_b,
             reduced,
-            shared,
-            factor_bank,
         ) = ctx.saved_tensors
         grad = grad.contiguous()
         if gate_up is None:
@@ -357,7 +301,7 @@ class _RoutedMLP(Function):
         assert down is not None
         kwargs = {"cu_seqlens_m": cu, "config": ctx.config, "tuned": False}
         need = ctx.needs_input_grad
-        need_preact = any(need[j] for j in (0, 2, 4, 8, 9))
+        need_preact = need[0] or need[2] or need[4]
         dpre = d_down_a = d_down_b = None
         if down_a is not None:
             assert down_b is not None
@@ -375,17 +319,13 @@ class _RoutedMLP(Function):
                     )["D"]
         elif need_preact:
             dpre = down_dgrad_act(grad, _values(down), preact, **kwargs)["D"]
-        dx = d_gate_up = d_down = d_shared = d_factor_bank = None
+        dx = d_gate_up = d_down = None
         if dpre is not None:
             if need[0]:
                 assert gate_up is not None
                 dx = _project(dpre, _values(gate_up), cu, ctx.config)
             if rows is not None:
                 d_gate_up = gemm(dpre.T, rows, cu_seqlens_k=cu, tuned=False)
-            if factor_bank is not None:
-                d_shared = gemm(dpre, factor_bank, cu_seqlens_m=cu, tuned=False)
-            if shared is not None:
-                d_factor_bank = gemm(dpre.T, shared, cu_seqlens_k=cu, tuned=False)
         if need[3]:
             assert act is not None
             d_down = gemm(grad.T, act, cu_seqlens_k=cu, tuned=False)
@@ -397,9 +337,6 @@ class _RoutedMLP(Function):
             dpre if need[4] else None,
             d_down_a,
             d_down_b,
-            None,
-            d_shared,
-            d_factor_bank,
             None,
             None,
         )
@@ -603,8 +540,6 @@ def routed_mlp(
     activation: str | MoEActivation = MoEActivation.SWIGLU,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    schedule: str = "base",
-    projection_stream: torch.cuda.Stream | None = None,
     tile_m: int = 128,
     tile_n: int | None = None,
     cluster_m: int = 1,
@@ -632,13 +567,8 @@ def routed_mlp(
     gate-A/up-A result already computed before dispatch; gradients flow back
     through it to the source inputs and shared factors.
 
-    For BF16 GEMMs, the base schedule fuses gating into the wide W13 projection.
-    The adapter schedule runs W13 first and gates inside a rank-2r expansion GEMM.
-    An optional CUDA projection_stream overlaps the shared-A projection with
-    W13 on the caller's stream; with a precomputed shared_reduced the stream
-    identifies its producer. The native block-scaled base schedule also overlaps
-    W13 and shared A; its pointwise kernel combines LoRA residuals and activation,
-    and its adjoint computes all three input gradients in one launch.
+    BF16 GEMMs can fuse gating into the wide W13 projection. Native block-scaled
+    GEMMs use a pointwise kernel to combine LoRA residuals and activation.
     """
     activation = MoEActivation(activation).value
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
@@ -682,20 +612,6 @@ def routed_mlp(
     )
     if native != is_native_weight(down) or (native and type(gate_up) is not type(down)):
         raise ValueError("both expert banks must use the same native block-scaled path")
-    if native and schedule != "base":
-        raise ValueError("native block-scaled MMA currently uses the base schedule")
-    if schedule not in ("base", "adapter"):
-        raise ValueError("schedule must be 'base' or 'adapter'")
-    if schedule == "adapter" and lora is None:
-        raise ValueError("the adapter schedule requires LoRA factors")
-    if projection_stream is not None and (
-        (schedule != "adapter" and not pointwise)
-        or lora is None
-        or projection_stream.device != rows.device
-    ):
-        raise ValueError(
-            "projection_stream requires LoRA, the adapter or separate activation schedule, and the input device"
-        )
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None:
@@ -723,10 +639,6 @@ def routed_mlp(
     if not rows.size(0):
         # Retain zero gradients for every differentiable input without
         # launching a zero-tile GEMM.
-        if projection_stream is not None and shared_reduced is not None:
-            stream = torch.cuda.current_stream(rows.device)
-            stream.wait_stream(projection_stream)
-            shared_reduced.record_stream(stream)
         out = rows
         tensors = [
             gate_up,
@@ -752,7 +664,7 @@ def routed_mlp(
     config = (
         None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
     )
-    delta = deltas = down_a = down_b = factor_bank = shared = preactivation = None
+    delta = deltas = down_a = down_b = preactivation = None
     if local_routes is not None:
         from .blockscaled import (
             LocalGateActivation,
@@ -785,8 +697,6 @@ def routed_mlp(
             and save_preactivation is not None
             and gate_up_bias is None
             and down_bias is None
-            and projection_stream is None
-            and schedule == "base"
         ):
             preactivation = _GatherGate.apply(rows, gate_up, cu, local_routes, config)
         else:
@@ -800,56 +710,25 @@ def routed_mlp(
         )
     if lora is not None:
         gate_a, gate_b, up_a, up_b, down_a, down_b = lora
-        if not gate_waves and (
-            schedule == "adapter" or (pointwise and projection_stream is not None)
-        ):
-            if projection_stream is not None and shared_reduced is None:
-                # Capture input readiness BEFORE enqueuing W13. Waiting on
-                # the main stream after the base launch would serialize A.
-                projection_stream.wait_stream(torch.cuda.current_stream(rows.device))
-            if native_gate is not None:
-                preactivation = native_gate.project(rows, cu)
-            elif pointwise:
-                preactivation = _ExpertProjection.apply(rows, gate_up, cu, config)
-            else:
-                delta = _ExpertProjection.apply(rows, gate_up, cu, config)
         if shared_reduced is None:
-            with torch.cuda.stream(projection_stream):
-                shared_reduced = F.linear(
-                    rows, torch.cat((gate_a, up_a)).to(rows.dtype)
-                )
-                if projection_stream is not None:
-                    for tensor in (rows, gate_a, up_a):
-                        tensor.record_stream(projection_stream)
+            shared_reduced = F.linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
         # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
         # Pad operands only; checkpoint tensors and their gradients retain r.
         extra = -rank % 8
         if extra:
-            with torch.cuda.stream(projection_stream):
-                shared_reduced = F.pad(
-                    shared_reduced.reshape(-1, 2, rank), (0, extra)
-                ).flatten(1)
+            shared_reduced = F.pad(
+                shared_reduced.reshape(-1, 2, rank), (0, extra)
+            ).flatten(1)
             gate_b, up_b = F.pad(gate_b, (0, extra)), F.pad(up_b, (0, extra))
             down_a = F.pad(down_a, (0, 0, 0, extra))
             down_b = F.pad(down_b, (0, extra))
-        if schedule == "adapter" and not pointwise:
-            shared = shared_reduced
-            factor_bank = _InterleaveFactors.apply(gate_b, up_b, rows.dtype)
+        gate_r, up_r = shared_reduced.chunk(2, dim=-1)
+        gate = _FactorProjection.apply(gate_r.contiguous(), gate_b.to(rows.dtype), cu)
+        up = _FactorProjection.apply(up_r.contiguous(), up_b.to(rows.dtype), cu)
+        if pointwise:
+            deltas = gate, up
         else:
-            if projection_stream is not None:
-                # W13 has already launched; only the low-rank expansions need A.
-                stream = torch.cuda.current_stream(rows.device)
-                stream.wait_stream(projection_stream)
-                shared_reduced.record_stream(stream)
-            gate_r, up_r = shared_reduced.chunk(2, dim=-1)
-            gate = _FactorProjection.apply(
-                gate_r.contiguous(), gate_b.to(rows.dtype), cu
-            )
-            up = _FactorProjection.apply(up_r.contiguous(), up_b.to(rows.dtype), cu)
-            if pointwise:
-                deltas = gate, up
-            else:
-                delta = torch.stack((gate, up), dim=-1).flatten(1)
+            delta = torch.stack((gate, up), dim=-1).flatten(1)
         down_a = down_a.to(shared_reduced.dtype)
         down_b = down_b.to(shared_reduced.dtype)
     if pointwise:
@@ -869,18 +748,6 @@ def routed_mlp(
             save_preactivation,
             combine,
         )
-    # With a factor bank the wide projection's gradients flow through _ExpertProjection.
     return _RoutedMLP.apply(
-        rows if factor_bank is None else None,
-        cu,
-        gate_up if factor_bank is None else None,
-        down,
-        delta,
-        down_a,
-        down_b,
-        config,
-        shared,
-        factor_bank,
-        projection_stream,
-        activation,
+        rows, cu, gate_up, down, delta, down_a, down_b, config, activation
     )

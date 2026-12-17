@@ -493,7 +493,7 @@ def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> No
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
+def test_native_shared_lora_precomputed_input(fmt: str) -> None:
     from torch.nn import functional as F
 
     from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
@@ -524,10 +524,8 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
         for s in [(r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r)]
     )
     dy = noise(x.shape)
-    stream = torch.cuda.Stream()
 
     def run(
-        projection_stream: torch.cuda.Stream | None = None,
         shared_reduced: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         y = routed_mlp(
@@ -537,17 +535,12 @@ def test_native_shared_lora_stream_and_precomputed_input(fmt: str) -> None:
             down,
             lora=lora,
             activation="softcapped_swiglu",
-            projection_stream=projection_stream,
             shared_reduced=shared_reduced,
         )
         return (y.detach(), *torch.autograd.grad(y, (x, *lora), dy))
 
     ref = run()
-    streamed = run(projection_stream=stream)
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        shared = F.linear(rows, torch.cat((lora[0], lora[2])).bfloat16())
-    external = run(projection_stream=stream, shared_reduced=shared)
-    for values in (streamed, external):
-        for actual, expected in zip(values, ref, strict=True):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    shared = F.linear(rows, torch.cat((lora[0], lora[2])).bfloat16())
+    external = run(shared_reduced=shared)
+    for actual, expected in zip(external, ref, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

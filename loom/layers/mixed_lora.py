@@ -98,8 +98,6 @@ def mixed_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     gate_waves: GateWaves | None = None,
-    schedule: str = "base",
-    projection_stream: torch.cuda.Stream | None = None,
     tile_m: int = 128,
     tile_n: int = 128,
     cluster_m: int = 1,
@@ -113,8 +111,6 @@ def mixed_mlp(
         is_native_weight,
     )
 
-    if schedule not in ("base", "adapter"):
-        raise ValueError("unknown MoE kernel schedule")
     if not rows.size(0):
         # Preserve every backward edge for empty inputs.
         y = rows
@@ -149,8 +145,6 @@ def mixed_mlp(
         )
     if gate_up_bias is not None:
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
-    if projection_stream is not None:
-        torch.cuda.current_stream(rows.device).wait_stream(projection_stream)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
     def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:

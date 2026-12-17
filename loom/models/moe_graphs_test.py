@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -10,6 +12,7 @@ import loom
 from loom._testing import check_moe_replay
 from loom.train import ActivationCheckpointing
 
+from .fp4 import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
 from .qwen3_5.sparse import Qwen3_5Moe
@@ -56,6 +59,32 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
     return model
 
 
+def test_nvfp4_rounding_survives_operand_reload() -> None:
+    pytest.importorskip("quack")
+    from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+
+    model = _tiny_model("kimi")
+    bank = model.expert_banks()[0]
+    assert isinstance(bank, NVFP4ExpertBank)
+    bank.prepare_for_fsdp()
+    for config, mode in (
+        (loom.TrainingConfig(), "dynamic-sr"),
+        (loom.TrainingConfig(expert_grad_rounding="nearest"), "dynamic-rne"),
+    ):
+        model.configure_training(config)
+        rng = model.rounding_rng
+        assert (rng is not None) == (mode == "dynamic-sr")
+        # Preparing and reloading the packed views works on CPU without a GEMM.
+        with patch.object(NativeNVFP4Weight, "_validate"):
+            for operand in bank.operands():
+                for weight in (operand, operand.for_backward()()):
+                    assert isinstance(weight, NativeNVFP4Weight)
+                    assert weight.adjoint_mode == mode
+                    assert weight.rounding_rng is weight.grad_rng is rng
+        if rng is not None:
+            assert rng.state_dict()["block_offset"] == 0
+
+
 def _worker(rank: int, store: str, case: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -73,7 +102,8 @@ def _worker(rank: int, store: str, case: str) -> None:
                 assert p.expert_scales is not None
                 p.blocks.random_(256)
                 p.scales.fill_(1)
-                p.expert_scales.fill_(1 / 128)
+                # A power-of-two scale would make every FP4 code exact in MXFP8.
+                p.expert_scales.fill_(1.067 / 128)
             elif name.endswith("e_score_correction_bias"):
                 p.zero_()
             elif p.ndim >= 2:

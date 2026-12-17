@@ -57,7 +57,6 @@ def _check_case(
     sink_mode: Literal["trainable", "frozen"] | None = None,
     mixed_requires_grad: bool = False,
     deterministic: bool = False,
-    schedule_query: bool = False,
 ) -> None:
     cuda = device.type == "cuda"
     dtype = torch.bfloat16 if cuda else torch.float64
@@ -101,14 +100,10 @@ def _check_case(
         else None
     )
     local_upstream = upstream.index_select(1, positions)
-    gather_stream = torch.cuda.Stream(device) if cuda and schedule_query else None
-
-    def produce_query() -> Tensor:
-        return local_qkv[0].clone()
 
     def compute() -> Tensor:
         output = context_parallel_attention(
-            produce_query if schedule_query else local_qkv[0],
+            local_qkv[0],
             local_qkv[1],
             local_qkv[2],
             group=dist.group.WORLD,
@@ -116,7 +111,6 @@ def _check_case(
             scaling=scale,
             sliding_window=window,
             sinks=local_sinks,
-            gather_stream=gather_stream,
         )
         if torch.is_grad_enabled():
             output.backward(local_upstream)
@@ -215,7 +209,6 @@ def _worker(rank: int, rendezvous: str, cuda: bool) -> None:
                 sink_mode="frozen",
                 window=window,
                 deterministic=True,
-                schedule_query=True,
             )
     finally:
         dist.destroy_process_group()

@@ -206,6 +206,11 @@ class _Replica(Function):
         return ctx.pool.reduce(grad, ids), None, None, None
 
 
+def _replica_bytes(home_bytes: int) -> int:
+    """One aligned buffer for the home and guest halves."""
+    return (2 * home_bytes + 255) // 256 * 256
+
+
 @dataclass(slots=True)
 class _Replicas:
     ids: Tensor
@@ -229,7 +234,7 @@ class _Replicas:
             for x in parts
         ):
             raise ValueError("expected one nonempty weight or factor per home expert")
-        sizes = [(2 * x.nbytes + 255) // 256 * 256 for x in parts]
+        sizes = [_replica_bytes(x.nbytes) for x in parts]
         buf = self.pool._reserve(key, max(sum(sizes), min_bytes), ids.device)
         if self.pending is None:
             # All ranks use one stream for the whole batch. Fence prior readers
@@ -290,15 +295,21 @@ class _Replicas:
         parts = [operand.qdata.mT, operand.scale]
         if bank.expert_scales is not None:
             parts.append(bank.expert_scales)
+        min_bytes = 0
+        sr = isinstance(bank, NativeNVFP4Weight) and bank.adjoint_mode == "dynamic-sr"
+        if sr:
+            experts = bank.shape[0]
+            if backward:
+                # Publish the owner's seed and starting block with each packed
+                # expert. Each executor can now reproduce the same transpose.
+                draws = bank.reserve_adjoint_rounding(self.pool.rounding_rng)
+                state = draws.device_state(draws.num_values, bank.device)
+                parts.append(state.expand(experts, 2))
+            else:
+                # Leave room for backward without growing a captured buffer.
+                min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
+                min_bytes += _replica_bytes(16 * experts)
         adjoint = bank.cached_adjoint if backward else None
-        if (
-            backward
-            and isinstance(bank, NativeNVFP4Weight)
-            and bank.adjoint_mode == "dynamic-sr"
-        ):
-            # Only the home rank advances the weight RNG. All replicas
-            # consume the same rounded transpose, even across FSDP reloads.
-            adjoint = bank.materialize_adjoint(rounding_rng=self.pool.rounding_rng)
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM
             # to recover router gradients. For dX alone, transfer just the
@@ -310,7 +321,9 @@ class _Replicas:
             parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
-        staged = self.stage(key, parts, defer=not backward)
+        staged = self.stage(key, parts, defer=not backward, min_bytes=min_bytes)
+        if backward and sr:
+            bank = replace(bank, _replica_rounding=staged.pop())
         if adjoint is not None:
             adjoint = replace(adjoint, qdata=staged[-2].mT, scale=staged[-1])
         # Capture the owner's loader, never its transient gathered weights.
