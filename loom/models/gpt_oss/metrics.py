@@ -43,7 +43,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             "resident_format": dtype,
             "forward_arithmetic": dtype,
             "input_gradient_arithmetic": dtype,
-            "projection_backend": plan.backend if plan is not None else "eager",
+            "projection_backend": plan.backend if plan is not None else "torch",
         }
         if getattr(banks[0], "training_grad_rng", None) is not None:
             metadata.update(
@@ -55,7 +55,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             )
     ep = model.expert_parallel
     if (
-        model.ep_backend == "peer"
+        ep is not None
         and training_gpu_family(banks[0].down_proj_bias.device) == "hopper"
     ):
         metadata["projection_backend"] = (

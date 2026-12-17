@@ -120,6 +120,7 @@ def load_pretrained(
     *,
     expert_weights: str | None = "bf16",
     parallelism: Parallelism | None = None,
+    directory: str | Path | None = None,
 ) -> GptOss:
     if dtype != torch.bfloat16:
         raise ValueError(
@@ -127,17 +128,18 @@ def load_pretrained(
         )
     if expert_weights not in (None, "bf16", "mxfp4"):
         raise ValueError("GPT-OSS expert weights must be mxfp4 or bf16")
-    from huggingface_hub import snapshot_download
+    if directory is None:
+        from huggingface_hub import snapshot_download
 
-    directory = snapshot_download(
-        preset.checkpoint,
-        revision=preset.revision,
-        allow_patterns=[
-            "config.json",
-            "model.safetensors.index.json",
-            "model-*.safetensors",
-        ],
-    )
+        directory = snapshot_download(
+            preset.checkpoint,
+            revision=preset.revision,
+            allow_patterns=[
+                "config.json",
+                "model.safetensors.index.json",
+                "model-*.safetensors",
+            ],
+        )
     if expert_weights == "mxfp4":
         owned = owned_expert_range(preset.num_local_experts, parallelism)
         return load_packed_snapshot(directory, device, expert_range=owned)

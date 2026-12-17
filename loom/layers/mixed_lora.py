@@ -72,9 +72,7 @@ def validate_mixed_lora(
         raise ValueError(message)
 
 
-def project_by_adapter(
-    rows: Tensor, weights: Tensor, slots: Tensor, *, use_cute: bool = True
-) -> Tensor:
+def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
     """Project contiguous source spans directly with their adapter's weight."""
     if not rows.size(0):
         return F.linear(rows, weights[0].to(rows.dtype))
@@ -82,7 +80,7 @@ def project_by_adapter(
         slots,
         torch.arange(1, weights.size(0) + 1, device=slots.device, dtype=slots.dtype),
     ).int()
-    return grouped_linear(rows, weights, ends, use_cute=use_cute)
+    return grouped_linear(rows, weights, ends, use_cute=True)
 
 
 def mixed_mlp(
@@ -100,8 +98,6 @@ def mixed_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     gate_waves: GateWaves | None = None,
-    schedule: str = "base",
-    projection_stream: torch.cuda.Stream | None = None,
     tile_m: int = 128,
     tile_n: int = 128,
     cluster_m: int = 1,
@@ -115,10 +111,8 @@ def mixed_mlp(
         is_native_weight,
     )
 
-    if schedule not in ("base", "adapter"):
-        raise ValueError("unknown MoE kernel schedule")
     if not rows.size(0):
-        # Preserve every backward edge, including both incoming all-to-alls.
+        # Preserve every backward edge for empty inputs.
         y = rows
         for operand in (shared_reduced, gate_up, down, gate_up_bias, down_bias, *lora):
             tensor = getattr(operand, "master", operand)
@@ -151,8 +145,6 @@ def mixed_mlp(
         )
     if gate_up_bias is not None:
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
-    if projection_stream is not None:
-        torch.cuda.current_stream(rows.device).wait_stream(projection_stream)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
     def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:
@@ -160,7 +152,7 @@ def mixed_mlp(
             x,
             factors.transpose(0, 1).flatten(0, 1),
             adapter_ends,
-            use_cute=backend == "cute",
+            use_cute=True,
         )
 
     dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
@@ -176,7 +168,6 @@ def mixed_mlp(
             save_preactivation,
             down_a=down_a.transpose(0, 1).flatten(0, 1),
             ends=adapter_ends,
-            use_cute=backend == "cute",
         )
     elif backend == "cute":
         from ..kernels.moe.activation import gated_activation
@@ -193,4 +184,4 @@ def mixed_mlp(
     # Keep large activations in expert order. Only the small shared factors
     # are repeated; autograd sums their gradients over all local experts.
     down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
-    return y + grouped_linear(z, down_b, adapter_ends, use_cute=backend == "cute")
+    return y + grouped_linear(z, down_b, adapter_ends, use_cute=True)

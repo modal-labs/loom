@@ -87,9 +87,8 @@ def miles_forward(
     # padded count. Only EP groups spanning data ranks need a collective max.
     if (
         isinstance(model, (GptOss, Inkling2, RoutedModel))
-        and model.ep_backend == "peer"
+        and model.expert_parallel is not None
     ):
-        assert model.expert_parallel is not None
         group = model.expert_parallel.group
         count = tokens.numel()
         if cp_group is None or cp_group.size() % group.size():

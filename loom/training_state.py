@@ -25,7 +25,7 @@ from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
-from .optimizer.adam import MasterAdamW, adam_state
+from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
 from .parallelism import expert_shards
 
 if TYPE_CHECKING:
@@ -70,9 +70,11 @@ class TrainingState:
     def _adam_template(self, *, moments: bool) -> Adam:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
-        shadow = type(self.optimizer)(
-            [dict(group) for group in self.optimizer.param_groups]
-        )
+        if moments and isinstance(self.optimizer, MasterAdamW):
+            # DCP reads pinned moments directly, outside the CUDA streams.
+            self.optimizer.synchronize_offload()
+        shadow = fresh_optimizer(self.optimizer)
+        offload = isinstance(shadow, MasterAdamW) and shadow.offload_optimizer_state
         sharded = bool(FullyShardedDataParallel.fsdp_modules(self.model))
         for group in shadow.param_groups:
             for param in group["params"]:
@@ -99,6 +101,7 @@ class TrainingState:
                         group,
                         master=isinstance(shadow, MasterAdamW),
                         staging=device,
+                        offload_optimizer_state=offload,
                     )
                 )
         return shadow
@@ -135,6 +138,17 @@ class TrainingState:
                 assert isinstance(value, DTensor)
                 local = value.to_local()
                 if isinstance(owner, DTensor) and not scalar:
+                    # from_local moves data to the mesh device. Reuse the
+                    # owner's layout for CPU moments without a GPU copy.
+                    if local.device.type != owner.device_mesh.device_type:
+                        spec = owner._spec
+                        assert spec.tensor_meta is not None
+                        meta = spec.tensor_meta._replace(dtype=local.dtype)
+                        return DTensor(
+                            local,
+                            spec.shallow_copy_with_tensor_meta(meta),
+                            requires_grad=False,
+                        )
                     return DTensor.from_local(
                         local,
                         owner.device_mesh,
@@ -242,8 +256,7 @@ class TrainingState:
         model_state.update(self._shared_readers())
         set_model_state_dict(self.model, model_state)
         opt = self._adam_template(moments=False)
-        # Drop dormant placeholders before Adam moves restored moments to
-        # the parameter's device. Only active adapters need GPU memory.
+        # Drop dormant placeholders before Adam installs the restored tensors.
         active = {
             key: entry
             for key, entry in saved["state"].items()
@@ -268,3 +281,7 @@ class TrainingState:
                     "restoring per-rank rounding cursors requires the saved world size"
                 )
             generator.load_state_dict(rngs[str(rank)])
+        # Restoring frozen expert weights invalidates the prepared operands
+        # referenced by captured kernels. Discover them again on the next step.
+        if (graphs := getattr(model, "_moe_graphs", None)) is not None:
+            graphs.close()

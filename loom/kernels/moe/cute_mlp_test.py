@@ -53,17 +53,15 @@ def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
 
 
 @pytest.mark.parametrize(
-    ("activation", "schedule", "only_down_b"),
+    ("activation", "only_down_b"),
     [
-        ("softcapped_swiglu", "base", False),
-        ("clipped_swiglu", "adapter", False),
+        ("softcapped_swiglu", False),
+        ("clipped_swiglu", False),
         # Down-B-only backward skips the activation adjoint.
-        ("swiglu", "adapter", True),
+        ("swiglu", True),
     ],
 )
-def test_rank_five_and_partial_gradients(
-    schedule: str, only_down_b: bool, activation: str
-) -> None:
+def test_rank_five_and_partial_gradients(activation: str, only_down_b: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
@@ -103,7 +101,6 @@ def test_rank_five_and_partial_gradients(
         w,
         v,
         lora=factors,
-        schedule=schedule,
         shared_reduced=shared,
         activation=activation,
     )
@@ -241,16 +238,21 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
         weight = torch.randn(4, n, k, device=x.device) * 0.02
         packed = InklingPackedWeight.quantize(weight, fmt)
         if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(
-                packed, adjoint_mode="dynamic-rne", grad_rng=rng
-            )
+            return NativeNVFP4Weight.prepare(packed, rounding_rng=rng, grad_rng=rng)
         return NativeMXFP8Weight.prepare(packed, grad_rng=rng)
 
     gate, down = bank(448, 352), bank(352, 224)
     plan = build_moe_plan(x.device, activation="softcapped_swiglu")
     seed = rng.state_dict()
     actual = run_moe(plan, x, ids, scores, gate, down)
+    assert rng.state_dict() == seed
     grads = torch.autograd.grad(actual, (x, scores), dy)
+    if fmt == "nvfp4":
+        activation_draws = ids.numel() * (448 + 352)
+        weight_draws = 4 * (448 * 352 + 352 * 224)
+        assert (
+            rng.state_dict()["block_offset"] == (activation_draws + weight_draws) // 16
+        )
     rng.load_state_dict(seed)
     keys, order = ids.flatten().sort(stable=True)
     inverse = order.argsort()

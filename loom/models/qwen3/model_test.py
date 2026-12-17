@@ -147,9 +147,25 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     ids = torch.randint(config.vocab_size, (1, 7))
     torch.testing.assert_close(loaded(ids), stock(ids).logits)
 
-    with patch("loom.models.qwen3.build_qwen3", return_value=loaded):
-        model = build_model("qwen3-4b", device="cpu", max_lora_rank=4, num_adapters=2)
+    with (
+        patch("loom.models.qwen3.model.require_training_gpu"),
+        patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
+    ):
+        model = build_model(
+            "qwen3-4b",
+            device="cpu",
+            dtype=torch.float32,
+            weights="pretrained",
+            directory=str(tmp_path),
+            max_lora_rank=4,
+            num_adapters=2,
+        )
     assert isinstance(model, Qwen3)
+    assert model.base_model_name_or_path == str(tmp_path)
+    assert not hasattr(model, "base_model_revision")
+    torch.testing.assert_close(
+        model.backbone.embed_tokens.weight, loaded.backbone.embed_tokens.weight
+    )
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     assert len(model.lora_targets) == 7 * config.num_hidden_layers + 1
     optimizer = torch.optim.AdamW(model.parameters())

@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.parallelism import Parallelism
 from loom.train import training_optimizer
 
@@ -55,6 +55,7 @@ def test_miles_rollout_buckets() -> None:
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)
 
 
+@reference_ep()
 def _ep_round_trip(rank: int, root: Path) -> None:
     from miles.backends.training_utils.weight_update.hf_weight_iterator import (
         WeightUpdatePlacement,

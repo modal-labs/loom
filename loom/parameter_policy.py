@@ -24,7 +24,7 @@ from .parallelism import Parallelism, expert_shards
 class _Weight:
     tensor: torch.Tensor
     policy: ParameterNumerics
-    layer: Linear | LoRALinear | _LinearFactors | ExpertLoRA | None = None
+    layer: Linear | LoRALinear | _LinearFactors | None = None
     operand: str | None = None
 
 
@@ -62,18 +62,14 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                     operands[name] = (name, factors, factor, module.weight.dtype)
         expert = getattr(module, "expert_lora", None)
         if isinstance(expert, ExpertLoRA):
+            # Expert factors use the bank's activation dtype, even for packed weights.
             for slot in range(expert.num_adapters):
-                factors = expert.adapter_for_slot(slot)
                 group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
                 for factor in ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B"):
                     projection, letter = factor.split("_")
                     name = f"{prefix}{group}{projection}_proj.lora_{letter}.weight"
-                    operands[f"{prefix}expert_lora.{group}{factor}"] = (
-                        name,
-                        factors,
-                        factor,
-                        module.down_proj.dtype,
-                    )
+                    key = f"{prefix}expert_lora.{group}{factor}"
+                    operands[key] = (name, None, None, module.down_proj.dtype)
         if isinstance(module, (BlockScaledModule, MXFP8Embedding)):
             for param in module.parameters(recurse=False):
                 packed_owners[param] = module

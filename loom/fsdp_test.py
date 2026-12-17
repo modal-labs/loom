@@ -14,7 +14,7 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
@@ -161,6 +161,7 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
 
 
 @reference_attention()
+@reference_ep()
 def _compare(rank: int, root: Path) -> None:
     mesh = Parallelism(num_gpus=4, fsdp=4, cp=2, ep=2)
     dist.init_process_group(
@@ -187,7 +188,7 @@ def _compare(rank: int, root: Path) -> None:
                 layer.mlp.router.weight.zero_()
                 layer.mlp.router.weight[:2, 0] = 1
                 layer.mlp.router.weight[2:, 0] = -1
-        mesh.configure_experts(model)
+        mesh.configure_experts(model, tokens_per_rank=16)
         assert model.expert_parallel is not None
         undeclared = _CustomModel(model.expert_parallel)
         with pytest.raises(ValueError, match="expert_banks"):

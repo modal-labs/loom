@@ -47,30 +47,35 @@ def _single_fabric(hosts: int, local: int) -> bool:
     )
 
 
-def peer_gpu_family(ep: int) -> TrainingGPU | None:
+def require_peer_access(ep: int) -> None:
     """Check local P2P and require one confirmed NVLink fabric for remote EP."""
     if ep <= 1:
-        return None
+        return
     visible = torch.cuda.device_count()
     world = int(os.environ.get("WORLD_SIZE", ep))
     local = int(os.environ.get("LOCAL_WORLD_SIZE", world))
     if world < ep or world % ep or not 1 <= local <= visible or world % local:
-        return None
-    family = training_gpu_family(0)
-    if family is None:
-        return None
+        raise ValueError(
+            f"EP{ep} requires all local GPUs to be visible to each rank "
+            f"(world size {world}, local size {local}, visible GPUs {visible})"
+        )
     if local % ep and (ep % local or not _single_fabric(world // local, local)):
-        return None
+        raise ValueError(
+            f"EP{ep} spans hosts and requires one verified NVLink fabric. "
+            f"Choose an EP size that divides the {local} GPUs per host."
+        )
+    family = require_training_gpu(torch.device("cuda", 0))
     for i in range(1, local):
         if training_gpu_family(i) != family:
-            return None
+            raise ValueError("Peer EP requires GPUs of the same supported family")
         for j in range(i // ep * ep, i):
             if not (
                 torch.cuda.can_device_access_peer(i, j)
                 and torch.cuda.can_device_access_peer(j, i)
             ):
-                return None
-    return family
+                raise ValueError(
+                    f"EP{ep} requires mutual P2P access between GPUs {i} and {j}"
+                )
 
 
 def require_training_gpu(device: torch.device) -> TrainingGPU:

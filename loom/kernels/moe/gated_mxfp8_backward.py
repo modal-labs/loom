@@ -75,8 +75,6 @@ def _save_preact_mxfp8(
 @triton.jit
 def _gated_mxfp8_backward(
     pre: tl.tensor,
-    gate_delta: tl.tensor,
-    up_delta: tl.tensor,
     grad: tl.tensor,
     grad_lora: tl.tensor,
     cu: tl.tensor,
@@ -125,17 +123,6 @@ def _gated_mxfp8_backward(
         exponent = tl.load(pre_scales + offsets, valid_group, 0).to(tl.int32)
         values = _decode_blocks(values.reshape(ROWS, COLS // 16, 32), exponent)
     g, u = tl.split(values.reshape(ROWS, COLS, 2))
-    if gate_delta is not None:
-        g = (
-            (g + tl.load(gate_delta + off, valid, 0).to(tl.float32))
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        u = (
-            (u + tl.load(up_delta + off, valid, 0).to(tl.float32))
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
     gate, up, dg, du = _gate_terms(g, u, ACTIVATION, True)
     dy = tl.load(grad + off, valid, 0).to(tl.float32)
     if grad_lora is not None:
@@ -208,38 +195,6 @@ def _gated_mxfp8_backward(
     tl.store(scales + scale_index, (power + 127).to(tl.uint8), valid_group)
 
 
-def gated_mxfp8_backward(
-    pre: Tensor,
-    gate_delta: Tensor,
-    up_delta: Tensor,
-    grad: Tensor,
-    cu: Tensor,
-    activation: str | MoEActivation,
-    *,
-    grad_lora: Tensor | None = None,
-    rounding: RoundingReservation | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Return interleaved E4M3 codes, ragged E8M0 scales and BF16 gate/up gradients.
-
-    Supply a separate LoRA adjoint to accumulate the two branches in BF16 before
-    differentiating the gate. Supply a reservation for stochastic MXFP8
-    encoding. Both modes preserve the BF16 gradients used by the LoRA factors.
-    """
-    deltas = grad.new_empty(grad.shape), grad.new_empty(grad.shape)
-    result = _launch_gated_backward(
-        pre,
-        gate_delta,
-        up_delta,
-        grad,
-        cu,
-        activation,
-        grad_lora,
-        rounding,
-        deltas=deltas,
-    )
-    return *result, *deltas
-
-
 def gated_mxfp8_replay_backward(
     pre: Tensor,
     pre_scales: Tensor | None,
@@ -269,16 +224,14 @@ def gated_mxfp8_replay_backward(
     deltas = grad.new_empty(grad.shape), grad.new_empty(grad.shape)
     result = _launch_gated_backward(
         pre,
-        None,
-        None,
+        pre_scales,
         grad,
         cu,
         activation,
-        grad_lora,
         rounding,
-        pre_scales,
-        replay,
-        deltas,
+        grad_lora=grad_lora,
+        replay=replay,
+        deltas=deltas,
     )
     return *result, *deltas, replay
 
@@ -304,14 +257,13 @@ def _validate_preactivation(pre: Tensor, pre_scales: Tensor | None) -> None:
 
 def _launch_gated_backward(
     pre: Tensor,
-    gate_delta: Tensor | None,
-    up_delta: Tensor | None,
+    pre_scales: Tensor | None,
     grad: Tensor,
     cu: Tensor,
     activation: str | MoEActivation,
-    grad_lora: Tensor | None,
     rounding: RoundingReservation | None,
-    pre_scales: Tensor | None = None,
+    *,
+    grad_lora: Tensor | None = None,
     replay: Tensor | None = None,
     deltas: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
@@ -320,17 +272,14 @@ def _launch_gated_backward(
         grad.dtype != torch.bfloat16
         or grad.shape != (pre.size(0), pre.size(1) // 2)
         or grad.device != pre.device
-        or (gate_delta is None) != (up_delta is None)
-        or any(
-            t is not None
+        or (
+            grad_lora is not None
             and (
-                t.dtype != grad.dtype
-                or t.device != grad.device
-                or t.shape != grad.shape
+                grad_lora.dtype != grad.dtype
+                or grad_lora.device != grad.device
+                or grad_lora.shape != grad.shape
             )
-            for t in (gate_delta, up_delta, grad_lora)
         )
-        or any(t is not None and not t.is_contiguous() for t in (gate_delta, up_delta))
     ):
         raise ValueError(
             "Expected interleaved BF16 or MXFP8 preactivations and matching BF16 gradients"
@@ -344,22 +293,20 @@ def _launch_gated_backward(
     dg, du = deltas or (None, None)
     rows, width = grad.shape
     if rows:
-        # SR uses eight pairs per Philox block. A narrower two-warp tile
-        # keeps that ratio and leaves more room for the extra replay store.
-        tile_rows = 4 if rng_state is not None else 2
-        tile_cols, warps = (
-            (128, 2) if replay is not None and rng_state is not None else (256, 4)
-        )
         if deltas is None:
             # One warp covers 4 x 128 gate/up pairs without BF16 LoRA stores.
             tile_rows, tile_cols, warps = 4, 128, 1
+        elif rng_state is not None:
+            # SR uses eight pairs per Philox block. A narrower two-warp tile
+            # keeps that ratio and leaves room for the extra replay store.
+            tile_rows, tile_cols, warps = 4, 128, 2
+        else:
+            tile_rows, tile_cols, warps = 2, 256, 4
         experts = cu.numel() - 1
         grid = ((rows // tile_rows + experts) * triton.cdiv(width, tile_cols),)
         with torch.cuda.device(pre.device):
             _gated_mxfp8_backward[grid](
                 pre,
-                gate_delta,
-                up_delta,
                 grad.contiguous(),
                 None if grad_lora is None else grad_lora.contiguous(),
                 cu,

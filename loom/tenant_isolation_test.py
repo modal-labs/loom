@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 from torch import Tensor
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.train import sft_step
@@ -139,6 +139,7 @@ def _failed_load(t: Trainer, rank: int, path: Path) -> None:
 
 
 @reference_attention()
+@reference_ep()
 def _faults(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -155,9 +156,7 @@ def _faults(rank: int, root: Path) -> None:
             torch.manual_seed(10)
             model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
             model.base_model_name_or_path = "unit-test"
-            config = TrainingConfig(
-                parallelism=layout, head_chunk_size=4, ep_backend="torch"
-            )
+            config = TrainingConfig(parallelism=layout, head_chunk_size=4)
             with Trainer(model, config) as t:
                 with pytest.raises(RuntimeError, match="Inconsistent"):
                     t.add_adapter(LoRAConfig(3), slot=rank)

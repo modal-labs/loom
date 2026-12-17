@@ -717,6 +717,14 @@ def _validate_inputs(
     return total
 
 
+def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
+    """Lease the shared graph pool for one complete training microbatch."""
+    graphs = getattr(model, "_moe_graphs", None)
+    if graphs is None or not model.training:
+        return nullcontext()
+    return graphs.activate()
+
+
 def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
@@ -846,11 +854,17 @@ def train_step(
     losses = []
     for i, batch in enumerate(batches):
         last = i + 1 == len(batches)
-        with nullcontext() if last else _accumulate_gradients(model):
+        with (
+            nullcontext() if last else _accumulate_gradients(model),
+            _moe_replay(model),
+        ):
             with measure("forward"):
                 loss, value = _sft_objective(model, batch, head_chunk_size, scale)
             with measure("backward"):
                 loss.backward()
+        # Release AccumulateGrad before the next forward. The shared expert
+        # projections switch streams when crossing the graph size limit.
+        del loss
         losses.append(value)
     with measure("optimizer"):
         parameters = [

@@ -1,4 +1,4 @@
-"""One CUDA-mapped copy of a frozen CPU tensor per host."""
+"""Pinned CPU memory for per-GPU transfers and host-shared frozen tensors."""
 
 from __future__ import annotations
 
@@ -6,11 +6,41 @@ import ctypes
 import mmap
 import os
 import weakref
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from functools import lru_cache
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+
+@lru_cache
+def _local_cpus(device: torch.device) -> set[int]:
+    # Use torchrun's NUMA topology lookup without binding the whole process.
+    from torch.numa.binding import _node_get_logical_cpus_to_bind_to
+
+    assert device.index is not None
+    return _node_get_logical_cpus_to_bind_to(device_index=device.index)
+
+
+@contextmanager
+def local_memory(device: torch.device) -> Generator[None]:
+    """Prefer the GPU's NUMA node for first touch of a pinned allocation."""
+    original = None
+    # Containers may hide PCI topology or restrict affinity changes.
+    with suppress(OSError, RuntimeError, ValueError, AttributeError, ImportError):
+        allowed = os.sched_getaffinity(0)
+        local = allowed & _local_cpus(device)
+        if local and local != allowed:
+            os.sched_setaffinity(0, local)
+            original = allowed
+    try:
+        yield
+    finally:
+        if original is not None:
+            os.sched_setaffinity(0, original)
 
 
 def _mapping(size: int) -> tuple[mmap.mmap, bool]:

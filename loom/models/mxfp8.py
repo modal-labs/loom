@@ -20,7 +20,8 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
     banks = getattr(model, "expert_banks", lambda: ())()
     rng = None
     if enabled:
-        if any(not p.requires_grad for p in model.parameters()):
+        excluded = model.full_finetuning_exclusions()
+        if any(not p.requires_grad and p not in excluded for p in model.parameters()):
             raise ValueError(
                 "MXFP8 training requires a fully trainable decoder without LoRA"
             )
@@ -47,6 +48,7 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
                 elif (
                     rng is not None
                     and type(child) in (nn.Linear, Linear)
+                    and child.weight.requires_grad
                     and min(child.weight.shape) >= minimum
                     and all(d % 32 == 0 for d in child.weight.shape)
                 ):

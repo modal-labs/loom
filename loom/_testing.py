@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from torch import nn
     from transformers import GptOssConfig, PretrainedConfig, PreTrainedModel
 
+    from loom import Trainer
     from loom.models.gpt_oss import GptOss
     from loom.models.qwen3 import Qwen3
 
@@ -24,30 +26,35 @@ if TYPE_CHECKING:
 def reserve_gpus(
     directory: Path, devices: list[int], count: int, *, dedicated: bool = False
 ) -> Generator[list[int]]:
-    """Reserve one compatible GPU or the first `count` local ranks until teardown."""
+    """Reserve any compatible set, releasing partial reservations before waiting."""
     import fcntl
 
+    if not 1 <= count <= len(devices):
+        raise ValueError("GPU count must fit the available devices")
     mode = fcntl.LOCK_EX if dedicated else fcntl.LOCK_SH
+    if count == 1:
+        # Spread shared workers over the host instead of always picking GPU 0.
+        start = os.getpid() % len(devices)
+        devices = devices[start:] + devices[:start]
     with ExitStack() as stack:
         locks = {
             i: stack.enter_context((directory / f"gpu-{i}.lock").open("a"))
             for i in devices
         }
-        if count == 1:
-            # Spread workers over the devices and try alternatives before waiting.
-            start = os.getpid() % len(devices)
-            devices = devices[start:] + devices[:start]
-            for i in devices:
+        while True:
+            assigned = []
+            for i, lock in locks.items():
                 try:
-                    fcntl.flock(locks[i], mode | fcntl.LOCK_NB)
+                    fcntl.flock(lock, mode | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                yield [i]
-                return
-        # Distributed tests map rank i to cuda:i. Always lock in rank order.
-        for i in devices[:count]:
-            fcntl.flock(locks[i], mode)
-        yield devices[:count]
+                assigned.append(i)
+                if len(assigned) == count:
+                    yield assigned
+                    return
+            for i in assigned:
+                fcntl.flock(locks[i], fcntl.LOCK_UN)
+            sleep(0.05)
 
 
 def small_gpt_oss_config() -> GptOssConfig:
@@ -82,6 +89,37 @@ def use_small_gpt_oss() -> Generator[None]:
         return GptOss(small_gpt_oss_config(), device=device, dtype=dtype)
 
     with patch("loom.models.gpt_oss.build_gpt_oss", build), reference_attention():
+        yield
+
+
+@contextmanager
+def reference_ep() -> Generator[None]:
+    """Keep real GPT-OSS expert shards on Gloo, replacing only the GPU transport."""
+    from dataclasses import replace
+
+    from loom.kernels.moe._testing import reference_moe
+    from loom.layers.moe import MoEPlan, run_moe
+    from loom.models.gpt_oss import GptOss, experts
+
+    def reserve(model: GptOss, tokens_per_rank: int) -> None:
+        assert model.expert_parallel is not None and tokens_per_rank > 0
+        assert next(model.parameters()).device.type == "cpu"
+        plan = experts.prepare_expert_plan(model.backbone)
+        plan.group = model.expert_parallel.group
+        model.peer_tokens_per_rank = tokens_per_rank
+
+    def run(plan: MoEPlan, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if plan.group is None:
+            return run_moe(plan, *args, **kwargs)
+        return reference_moe(
+            replace(plan, group=None), *args, group=plan.group, **kwargs
+        )
+
+    with (
+        patch("loom.hardware.require_peer_access"),
+        patch.object(GptOss, "reserve_peer_workspace", reserve),
+        patch.object(experts, "run_moe", run),
+    ):
         yield
 
 
@@ -196,3 +234,56 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
             reference.set_submodule(name, deepcopy(layer))
     reference.load_state_dict(native.state_dict(), strict=True)
     return reference
+
+
+def check_moe_replay(
+    trainer: Trainer,
+    backward: Callable[[], torch.Tensor],
+    *,
+    allow_unused: bool = False,
+    replay_first: bool = False,
+) -> int:
+    """Compare a real graph submission against eager, leaving the second step's gradients."""
+    import torch
+    from torch.cuda.graphs import register_graph_replay_start_hook
+    from torch.distributed.tensor import DTensor
+
+    model = trainer.model
+    graphs = getattr(model, "_moe_graphs")
+    assert graphs is not None
+    rng = getattr(model, "rounding_rng", None)
+    cursor = rng.state_dict() if rng is not None else None
+    replays = []
+
+    def step(replay: bool) -> dict[str, torch.Tensor]:
+        before = len(replays)
+        with (
+            register_graph_replay_start_hook(lambda g: replays.append(id(g))),
+            patch.object(model, "_moe_graphs", graphs if replay else None),
+        ):
+            loss = backward()
+        assert (len(replays) > before) == replay
+        values = {"loss": loss.detach().clone()}
+        for name, p in model.named_parameters():
+            if p.requires_grad and not allow_unused:
+                assert p.grad is not None, name
+            if (grad := p.grad) is not None:
+                if isinstance(grad, DTensor):
+                    grad = grad.to_local()
+                values[name] = grad.clone()
+        return values
+
+    first = step(replay_first)
+    trainer.zero_grad()
+    if rng is not None:
+        end = rng.state_dict()
+        rng.load_state_dict(cursor)
+    second = step(not replay_first)
+    if rng is not None:
+        assert rng.state_dict() == end
+    # Unused adapter leaves must keep grad=None.
+    assert first.keys() == second.keys()
+    for name, value in first.items():
+        lhs, rhs = value.flatten(), second[name].flatten()
+        assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8)), name
+    return len(replays)

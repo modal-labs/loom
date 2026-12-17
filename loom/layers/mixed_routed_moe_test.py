@@ -12,6 +12,8 @@ from loom._testing import run_cpu_workers
 from loom.layers import MoEActivation, MoEPlan, build_moe_plan, run_moe
 from loom.layers.moe import reduce_shared_lora_grads
 
+from ..kernels.moe._testing import reference_moe
+
 
 def _weights(
     adapters: int, experts: int, hidden: int, inner: int, rank: int, device: str
@@ -149,6 +151,8 @@ def _mixed_worker(rank: int, store: str) -> None:
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2
     )
     try:
+        group = dist.group.WORLD
+        assert group is not None
         torch.manual_seed(413)
         e, h, i = 4, 5, 7
         slots = torch.tensor([0, 2, 2, 0, 1, 1])
@@ -162,7 +166,7 @@ def _mixed_worker(rank: int, store: str) -> None:
         exp = slice(2 * rank, 2 * rank + 2)
         tokens = slice(3 * rank, 3 * rank + 3)
         local = build_moe_plan(x.device, activation="softcapped_swiglu")
-        for schedule, routes in (("serial", ids), ("packed", ids % 2)):
+        for routes in (ids, ids % 2):
             expected = _separate_calls(local, x, routes, scores, gu, down, lora, slots)
             want = torch.autograd.grad(expected, (x, scores, gu, down, *lora), dy)
             xx, ss, gg, dd = (
@@ -173,19 +177,14 @@ def _mixed_worker(rank: int, store: str) -> None:
                 (w[:, exp] if j in (1, 3, 4) else w).detach().requires_grad_()
                 for j, w in enumerate(lora)
             )
-            plan = build_moe_plan(
-                xx.device,
-                activation=local.activation,
-                schedule=schedule,
-                group=dist.group.WORLD,
-            )
-            out = run_moe(
-                plan,
+            out = reference_moe(
+                local,
                 xx,
                 routes[tokens],
                 ss,
                 gg,
                 dd,
+                group=group,
                 lora=factors,
                 adapter_slots=slots[tokens],
             )
@@ -197,7 +196,7 @@ def _mixed_worker(rank: int, store: str) -> None:
             view = storage[..., 0]
             view.copy_(old_grad)
             factors[0].grad = view
-            reduce_shared_lora_grads(factors, dist.group.WORLD)
+            reduce_shared_lora_grads(factors, group)
             assert factors[0].grad is view
             torch.testing.assert_close(out, expected[tokens])
             for w, v in zip(
@@ -214,12 +213,13 @@ def _mixed_worker(rank: int, store: str) -> None:
         dist.destroy_process_group()
 
 
-def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
+def test_mixed_ep_routes_adapter_slots(tmp_path: Path) -> None:
     run_cpu_workers(_mixed_worker, str(tmp_path / "mixed"))
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
+@pytest.mark.parametrize("rank", [5, 133])
+def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:
     torch.manual_seed(42)
 
     def w(*shape: int) -> Tensor:
@@ -229,7 +229,7 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
 
     t, e, h, i = 137, 4, 256, 128
     x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
-    lora = _weights(4, e, h, i, 5, "cuda")
+    lora = _weights(4, e, h, i, rank, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
     plan = build_moe_plan(x.device, backend="cute", activation="clipped_swiglu")

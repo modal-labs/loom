@@ -12,13 +12,14 @@ import torch.distributed as dist
 from safetensors.torch import load_file
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.checkpoint import _write_snapshot
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 
 
 @reference_attention()
+@reference_ep()
 def _save_distributed(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -33,7 +34,6 @@ def _save_distributed(rank: int, root: Path) -> None:
     cfg = TrainingConfig(
         parallelism=Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2),
         head_chunk_size=4,
-        ep_backend="torch",
     )
     batch = Microbatch(
         torch.tensor([[2, 4, 6, 8, 10, 12, 14, 16]]),

@@ -136,19 +136,23 @@ def build_qwen3(
     device: torch.device | str,
     dtype: torch.dtype,
     weights: str,
+    *,
+    directory: Path | None = None,
 ) -> Qwen3:
     device = torch.device(device)
     preset = PRESETS[name]
     if preset.fp8:
         if dtype != torch.bfloat16:
             raise ValueError("Qwen3 FP8 requires BF16 activations")
-        if device.type == "meta":
+        if device.type == "meta" and directory is None:
             return fp8_model(preset.config(), device, preset.checkpoint)
         if weights != "pretrained":
             raise ValueError("Qwen3 FP8 requires pretrained weights")
     if device.type != "meta":
         require_training_gpu(device)
     if weights == "pretrained":
+        if directory is not None:
+            return load_pretrained(directory, device, dtype)
         return load_pretrained(
             preset.checkpoint, device, dtype, revision=preset.revision
         )

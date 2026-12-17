@@ -159,7 +159,7 @@ class _ContextScan(Function):
                 **options,
             )
         grad, transition = _exchange(cp, q, summary, backward=True)
-        dq, dk, dv, dg, dbeta, *_ = torch.ops.cudnn.kimi_delta_attention_bwd(
+        dq, dk, dv, dg, dbeta, _, da, dbias = torch.ops.cudnn.kimi_delta_attention_bwd(
             dy,
             q,
             k,
@@ -176,7 +176,8 @@ class _ContextScan(Function):
             context_from_forward=bool(context.numel()),
             **options,
         )
-        return dq, dk, dv, dg, dbeta, None, None, None, None, None, None
+        # cuDNN sees [heads, dim]. The checkpoint stores a flat bias.
+        return dq, dk, dv, dg, dbeta, None, da, dbias.view_as(dt_bias), None, None, None
 
 
 def kimi_delta_rule(
@@ -196,8 +197,6 @@ def kimi_delta_rule(
     if (
         q.size(-1) == 128
         and q.dtype == torch.bfloat16
-        and not log_decay.requires_grad
-        and not dt_bias.requires_grad
         and training_gpu_family(q.device) == "blackwell"
     ):
         from cudnn.linear_attention.ops import kimi_delta_attention

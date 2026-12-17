@@ -14,6 +14,7 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
+from ..snapshot import prepare_snapshot
 from .checkpoint import KimiPreset
 
 if TYPE_CHECKING:
@@ -93,6 +94,7 @@ def build_kimi(
     dtype: torch.dtype,
     weights: str,
     parallelism: Parallelism | None,
+    directory: Path | None = None,
 ) -> KimiK3:
     from .model import KimiK3
 
@@ -113,21 +115,10 @@ def build_kimi(
             model = KimiK3(c, owned_expert_range(c.num_experts, parallelism))
     finally:
         torch.set_default_dtype(previous)
-    model.base_model_name_or_path = preset.checkpoint
-    model.base_model_revision = preset.revision
-    if device.type != "meta":
-        from huggingface_hub import snapshot_download
-
-        directory = Path(
-            snapshot_download(
-                preset.checkpoint,
-                revision=preset.revision,
-                allow_patterns=["model*.safetensors", "model.safetensors.index.json"],
-            )
-        )
+    if snapshot := prepare_snapshot(model, preset, device, directory):
         load_weights(
             model,
-            directory,
+            snapshot,
             device,
             stage_dense=parallelism is not None and parallelism.fsdp > 1,
         )
