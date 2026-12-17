@@ -116,10 +116,10 @@ class Layer(nn.Module):
                 states=routing.recurrent,
             )
         else:
-            with layout.attention_input(hidden) as (rows, cp):
-                update, routing.attention = self.self_attn(
-                    rows, packed, cp, routing.attention
-                )
+            rows, cp = layout.attention_input(hidden)
+            update, routing.attention = self.self_attn(
+                rows, packed, cp, routing.attention
+            )
             update = layout.to_contiguous(update)
         x = hc_post(update, *hc) if hc else x + update
         hidden, hc = self._read(x, "ffn")
@@ -244,9 +244,9 @@ class Glm5(RoutedModel):
             if images is not None:
                 raise ValueError("Only GLM-5.3-Flash has a vision tower")
             return self._decode(input_ids, packed, DecoderContext(context_parallel))
-        with contiguous_context(context_parallel) as layout:
-            out = self._decode(input_ids, packed, layout, images)
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        out = self._decode(input_ids, packed, layout, images)
+        return layout.restore(out)
 
     def _decode(
         self,

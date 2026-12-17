@@ -50,10 +50,10 @@ class Layer(nn.Module):
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
-            with inputs.layout.attention_input(x) as (rows, shard):
-                update = self.self_attn(
-                    rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
-                )
+            rows, shard = inputs.layout.attention_input(x)
+            update = self.self_attn(
+                rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
+            )
             update = inputs.layout.to_contiguous(update)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)

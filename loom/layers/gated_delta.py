@@ -322,11 +322,11 @@ class GatedDeltaNet(nn.Module):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
-            out = self._contiguous(
-                layout.to_contiguous(hidden_states), packed, layout.shard
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        out = self._contiguous(
+            layout.to_contiguous(hidden_states), packed, layout.shard
+        )
+        return layout.restore(out)
 
     def _contiguous(
         self,

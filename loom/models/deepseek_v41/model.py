@@ -160,16 +160,16 @@ class DeepseekV41(FP4Model):
         images: ImageBatch | None = None,
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
-        with contiguous_context(context_parallel) as layout:
-            seq = Sequence.prepare(
-                layout.to_contiguous(input_ids),
-                packed,
-                layout.shard,
-                self.config,
-                has_images=images is not None,
-            )
-            x = layout.inject(self.embed(seq.ids), images)
-            return layout.restore(self._decode(x, seq))
+        layout = contiguous_context(context_parallel)
+        seq = Sequence.prepare(
+            layout.to_contiguous(input_ids),
+            packed,
+            layout.shard,
+            self.config,
+            has_images=images is not None,
+        )
+        x = layout.inject(self.embed(seq.ids), images)
+        return layout.restore(self._decode(x, seq))
 
     def _decode(self, x: Tensor, seq: Sequence) -> Tensor:
         input_ids = seq.ids

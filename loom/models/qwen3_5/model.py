@@ -44,8 +44,8 @@ class SequenceInputs:
     image_positions: Tensor | None = None
 
     def attend(self, attention: GatedAttention, x: Tensor) -> Tensor:
-        with self.layout.attention_input(x) as (rows, cp):
-            update = attention(rows, self.rotary, self.packed, cp)
+        rows, cp = self.layout.attention_input(x)
+        update = attention(rows, self.rotary, self.packed, cp)
         return self.layout.to_contiguous(update)
 
 
@@ -107,29 +107,29 @@ class Decoder(nn.Module):
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
-        with contiguous_context(cp) as layout:
-            local_ids = layout.to_contiguous(ids)
-            hidden = self.expand_streams(
-                layout.inject(self.embed_tokens(local_ids), images)
-            )
-            rotary = rotary_tables(
-                images.rotary_positions() if images is not None else positions,
-                self.rotary_dim,
-                self.theta,
-                hidden.dtype,
-            )
-            local = layout.shard.position_ids if layout.shard is not None else positions
-            inputs = SequenceInputs(
-                local_ids,
-                local,
-                packed,
-                layout,
-                rotary,
-                images.position_ids if images is not None else None,
-            )
-            for layer in self.layers:
-                hidden = run_layer(self.checkpointing, layer, hidden, inputs)
-            return layout.restore(self.finish(hidden))
+        layout = contiguous_context(cp)
+        local_ids = layout.to_contiguous(ids)
+        hidden = self.expand_streams(
+            layout.inject(self.embed_tokens(local_ids), images)
+        )
+        rotary = rotary_tables(
+            images.rotary_positions() if images is not None else positions,
+            self.rotary_dim,
+            self.theta,
+            hidden.dtype,
+        )
+        local = layout.shard.position_ids if layout.shard is not None else positions
+        inputs = SequenceInputs(
+            local_ids,
+            local,
+            packed,
+            layout,
+            rotary,
+            images.position_ids if images is not None else None,
+        )
+        for layer in self.layers:
+            hidden = run_layer(self.checkpointing, layer, hidden, inputs)
+        return layout.restore(self.finish(hidden))
 
 
 class TextDecoder(Decoder):

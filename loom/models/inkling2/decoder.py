@@ -298,12 +298,12 @@ class Decoder(nn.Module):
         images: ImageBatch | None = None,
     ) -> Tensor:
         # All convolutions need adjacent tokens. Switch once around the stack.
-        with contiguous_context(context_parallel) as layout:
-            cp = layout.shard
-            hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
-            hidden = layout.inject(hidden, images)
-            sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
-            return layout.restore(self._decode(hidden, sequence))
+        layout = contiguous_context(context_parallel)
+        cp = layout.shard
+        hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
+        hidden = layout.inject(hidden, images)
+        sequence = _Sequence(cp.position_ids if cp else positions, cp, documents)
+        return layout.restore(self._decode(hidden, sequence))
 
     def _decode(self, hidden: Tensor, sequence: _Sequence) -> Tensor:
         blocks = (hidden,)

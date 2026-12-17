@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
+from torch.utils.checkpoint import checkpoint
 
 from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
@@ -23,6 +24,7 @@ from loom.kernels.attention._testing import reference_attention
 from loom.kernels.attention.cp_exchange import HaloExchange
 from loom.layers.adapter_routing import (
     AdapterRouting,
+    checkpoint_adapter_context,
     current_adapter_routing,
     use_adapter_routing,
 )
@@ -363,10 +365,8 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
     zigzag, cp = local["input_ids"], local["context_parallel"]
     routing = AdapterRouting.from_tokens(local["adapter_slots"], zigzag, 4)
     x = zigzag.unsqueeze(-1).expand(-1, -1, 512).to(torch.bfloat16).requires_grad_()
-    with (
-        use_adapter_routing(routing),
-        contiguous_context(cp) as layout,
-    ):
+    layout = contiguous_context(cp)
+    with use_adapter_routing(routing):
         shard = layout.shard
         assert isinstance(shard, SegmentedShard)
         assert current_adapter_routing() is routing
@@ -420,14 +420,27 @@ def _check_recurrent_exchange(group: dist.ProcessGroup, device: torch.device) ->
         target = torch.cat(expected, dim=1)
         torch.testing.assert_close(ordered[..., 0], target.bfloat16())
         torch.testing.assert_close(shard.position_ids, 3 * target + 7)
-        with layout.attention_input(ordered) as (restored, original):
+        # Recompute attention after the forward's routing context has exited.
+        visits = []
+
+        def attention(rows: torch.Tensor) -> torch.Tensor:
+            restored, original = layout.attention_input(rows)
             assert original is cp
+            visits.append(current_adapter_routing() is routing)
             torch.testing.assert_close(restored, x)
-        assert current_adapter_routing() is routing
+            return restored.float().square().sum() / 2
+
+        loss = checkpoint(
+            attention,
+            ordered,
+            use_reentrant=False,
+            context_fn=checkpoint_adapter_context,
+        )
         # Peers with frozen projections still owe the reverse exchange.
         projected = ordered.detach().requires_grad_(rank == 0)
         mixed = layout.restore(projected)
-    restored.backward(x.detach())
+    loss.backward()
+    assert visits == [True, True]
     torch.testing.assert_close(ordered.grad, ordered)
     torch.testing.assert_close(x.grad, x)
     mixed.backward(x.detach())

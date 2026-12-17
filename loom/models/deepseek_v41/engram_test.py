@@ -85,16 +85,16 @@ def _check_rows(rank: int, directory: Path) -> None:
         cols = local["input_ids"][0]
         mask = torch.arange(ids.size(1))[None] == 9
         expected = layer.hash_ids(ids, packed.position_ids, image_mask=mask)
-        with contiguous_context(local["context_parallel"]) as layout:
-            shard = layout.shard
-            assert shard is not None
-            rows = layer.hash_ids(
-                layout.to_contiguous(ids[:, cols]),
-                shard.position_ids,
-                shard,
-                layout.to_contiguous(mask[:, cols]),
-            )
-            torch.testing.assert_close(layout.restore(rows), expected[:, cols])
+        layout = contiguous_context(local["context_parallel"])
+        shard = layout.shard
+        assert shard is not None
+        rows = layer.hash_ids(
+            layout.to_contiguous(ids[:, cols]),
+            shard.position_ids,
+            shard,
+            layout.to_contiguous(mask[:, cols]),
+        )
+        torch.testing.assert_close(layout.restore(rows), expected[:, cols])
     finally:
         dist.destroy_process_group()
 

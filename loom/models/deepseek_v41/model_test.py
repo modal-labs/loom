@@ -123,7 +123,7 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
             window = layer.attn.wkv(x[..., 0, :])
             assert window.requires_grad
             keys = seq.windows(window)
-            assert len(keys) == sum(seq.window_lengths)
+            assert len(keys) == window.size(1) + 2 * (model.config.sliding_window - 1)
             previous = keys.view(2, -1, keys.size(-1))[:, -3:-1].flatten(0, 1).sum(-1)
             return x + previous[None, :, None, None], pre, None
 
@@ -279,10 +279,8 @@ def _check_latents(rank: int) -> None:
     docs = PackedDocuments.from_lengths((260, 1036), x.device)
     batch = Microbatch(docs.position_ids, packed=docs)
     zigzag = prepare_microbatch(batch, group)["context_parallel"]
-    with (
-        _deterministic_training(),
-        contiguous_context(zigzag) as layout,
-    ):
+    with _deterministic_training():
+        layout = contiguous_context(zigzag)
         assert isinstance(layout.shard, SegmentedShard)
         rows = torch.randn(
             1, 648, c.hidden_size, device=x.device, dtype=x.dtype, requires_grad=True

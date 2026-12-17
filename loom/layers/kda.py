@@ -78,11 +78,9 @@ class KDA(nn.Module):
         context_parallel: ContextShard | None = None,
         states: list[KDAState] | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
-            out = self._contiguous(
-                layout.to_contiguous(x), packed, layout.shard, states
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        out = self._contiguous(layout.to_contiguous(x), packed, layout.shard, states)
+        return layout.restore(out)
 
     def _contiguous(
         self,

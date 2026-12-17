@@ -113,10 +113,10 @@ class Layer(nn.Module):
                 states=routes.recurrent,
             )
         else:
-            with layout.attention_input(hidden) as (rows, cp):
-                update, routes.attention = self.self_attn(
-                    rows, packed, cp, routes.attention
-                )
+            rows, cp = layout.attention_input(hidden)
+            update, routes.attention = self.self_attn(
+                rows, packed, cp, routes.attention
+            )
             update = layout.to_contiguous(update)
         if self.new_block:
             blocks = (*blocks, x)
@@ -226,12 +226,10 @@ class KimiK3(FP4Model):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
-            x = layout.inject(
-                self.embed_tokens(layout.to_contiguous(input_ids)), images
-            )
-            out = self._decode(x, packed, layout)
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        x = layout.inject(self.embed_tokens(layout.to_contiguous(input_ids)), images)
+        out = self._decode(x, packed, layout)
+        return layout.restore(out)
 
     def _decode(
         self, x: Tensor, packed: PackedDocuments | None, layout: DecoderContext

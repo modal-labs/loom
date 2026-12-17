@@ -98,17 +98,17 @@ class PLE(nn.Module):
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
         # The n-gram hash and dilated filter both consume left halos.
-        with contiguous_context(context_parallel) as layout:
-            cp = layout.shard
-            hidden = layout.to_contiguous(hidden)
-            input_ids = layout.to_contiguous(input_ids)
-            out = self._embed(
-                hidden,
-                input_ids,
-                cp.position_ids if cp is not None else positions,
-                cp,
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        cp = layout.shard
+        hidden = layout.to_contiguous(hidden)
+        input_ids = layout.to_contiguous(input_ids)
+        out = self._embed(
+            hidden,
+            input_ids,
+            cp.position_ids if cp is not None else positions,
+            cp,
+        )
+        return layout.restore(out)
 
     def _embed(
         self,

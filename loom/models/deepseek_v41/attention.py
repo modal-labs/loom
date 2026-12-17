@@ -60,7 +60,6 @@ class Sequence:
     indexed_rotary: Tensor
     global_positions: Tensor
     image_mask: Tensor | None = None
-    window_lengths: tuple[int, ...] = ()
 
     @classmethod
     def prepare(
@@ -106,17 +105,11 @@ class Sequence:
             query_ranges = ((start, start + length),) * batch
         local = pos if cp is None else cp.position_ids
         halo = c.sliding_window - 1 if cp is not None else 0
-        queries = tuple(end - start for start, end in query_ranges)
-        window_lengths = tuple(n + halo for n in queries)
         history = HaloExchange(cp, halo)
         indices = history.indices(ids.device)
         if indices is not None:
             last = indices.int().view_as(ids)
         else:
-            # A manually supplied contiguous shard can straddle documents.
-            # In that case the rank has a single halo for the whole row.
-            if cp is not None and packed is not None and len(documents) > 1:
-                window_lengths = ()
             columns = torch.arange(length, device=ids.device, dtype=torch.int32)
             rows = torch.arange(batch, device=ids.device, dtype=torch.int32)
             last = rows[:, None] * (length + halo) + columns + halo
@@ -138,7 +131,6 @@ class Sequence:
             _table(local, c, compressed=True),
             pos,
             ids == c.image_token_id if has_images else None,
-            window_lengths,
         )
 
     @property

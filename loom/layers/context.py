@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -19,11 +17,7 @@ from ..kernels.attention.cp_exchange import (
 )
 from ..multimodal import ImageBatch
 from ..parallelism import ContextShard, ContiguousShard
-from .adapter_routing import (
-    AdapterRouting,
-    current_adapter_routing,
-    use_adapter_routing,
-)
+from .adapter_routing import current_adapter_routing
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -82,18 +76,10 @@ class DecoderContext:
     shard: ContextShard | None
     original: ContextShard | None = None
     plan: ContextExchange | None = None
-    routing: AdapterRouting | None = None
 
-    @contextmanager
-    def attention_input(
-        self, x: Tensor
-    ) -> Generator[tuple[Tensor, ContextShard | None]]:
-        """Restore token and adapter order together, including on checkpoint replay."""
-        if self.plan is None:
-            yield x, self.shard
-            return
-        with use_adapter_routing(self.routing):
-            yield self.restore(x), self.original
+    def attention_input(self, x: Tensor) -> tuple[Tensor, ContextShard | None]:
+        """Restore attention rows. Both layouts preserve the same adapter spans."""
+        return self.restore(x), self.original or self.shard
 
     def inject(self, hidden: Tensor, images: ImageBatch | None) -> Tensor:
         """Place image rows on their current owners before residual expansion."""
@@ -122,24 +108,22 @@ class DecoderContext:
         # A contiguous shard can contain only frozen adapters. It still
         # owes its peers gradients in the reverse exchange.
         if (
-            self.routing is not None
-            and torch.is_grad_enabled()
+            torch.is_grad_enabled()
             and x.is_floating_point()
             and not x.requires_grad
+            and current_adapter_routing() is not None
         ):
             x = x.detach().requires_grad_()
         return Redistribute.apply(x, self.plan, self.shard.group, restore)
 
 
-@contextmanager
-def contiguous_context(cp: ContextShard | None) -> Generator[DecoderContext]:
+def contiguous_context(cp: ContextShard | None) -> DecoderContext:
     """Redistribute once for a recurrent stack, even when it contains attention."""
     if cp is None or isinstance(cp, ContiguousShard):
-        yield DecoderContext(cp)
-        return
+        return DecoderContext(cp)
     size, rank = cp.group.size(), cp.group.rank()
     if size == 1:
-        yield DecoderContext(
+        return DecoderContext(
             ContiguousShard(
                 cp.group,
                 cp.position_ids,
@@ -149,12 +133,10 @@ def contiguous_context(cp: ContextShard | None) -> Generator[DecoderContext]:
                 cp.sequence_lengths,
             )
         )
-        return
     docs = cp.packed.physical_lengths if cp.packed else (cp.global_length,)
     width = cp.global_length // size
     if sum(docs) != cp.global_length or cp.widths != (width,) * size:
         raise ValueError("Zigzag requires equal CP shards covering the full pack")
-    routing = current_adapter_routing()
     plan = context_exchange(docs, size, rank, cp.position_ids.device)
     if len(docs) > 1:
         packed = cp.packed
@@ -180,5 +162,4 @@ def contiguous_context(cp: ContextShard | None) -> Generator[DecoderContext]:
         local = ContiguousShard(
             cp.group, positions, cp.packed, start, cp.global_length, cp.widths
         )
-    # Both layouts keep each adapter’s rows together on every rank.
-    yield DecoderContext(local, cp, plan, routing)
+    return DecoderContext(local, cp, plan)
