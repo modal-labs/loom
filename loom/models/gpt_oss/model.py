@@ -91,8 +91,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
 
         attach_configured_lora(self, configs, expert_bank=True)
         self.document_lora = (
-            len(configs) > 1
-            and self.backbone.embed_tokens.weight.dtype == torch.bfloat16
+            bool(configs) and self.backbone.embed_tokens.weight.dtype == torch.bfloat16
         )
         for i, layer in enumerate(self.decoder_layers()):
             layer.self_attn.batch_invariant = self.document_lora
@@ -335,7 +334,8 @@ def configure_gpt_oss_training(
             rng = SeedGenerator(
                 torch.initial_seed() ^ rank, model.backbone.embed_tokens.weight.device
             )
-            model.rounding_rng = rng
+    if not model.mxfp8_training:
+        model.rounding_rng = rng
     for layer in model.backbone.layers:
         layer.mlp.experts.grad_rng = rng
     model.checkpointing = activation_checkpointing

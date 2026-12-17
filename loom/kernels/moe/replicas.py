@@ -17,6 +17,7 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
+from ..rounding_rng import RoutedRounding
 from ..triton_utils import next_power_of_2
 from .blockscaled import NativeMXFP8Weight, NativeNVFP4Weight, _NativeWeight
 from .fp8_block import FP8BlockWeight
@@ -296,7 +297,12 @@ class _Replicas:
         if bank.expert_scales is not None:
             parts.append(bank.expert_scales)
         min_bytes = 0
-        sr = isinstance(bank, NativeNVFP4Weight) and bank.adjoint_mode == "dynamic-sr"
+        # Packed training takes each document's seed from the routed rows.
+        sr = (
+            isinstance(bank, NativeNVFP4Weight)
+            and bank.adjoint_mode == "dynamic-sr"
+            and not isinstance(bank.grad_rng, RoutedRounding)
+        )
         if sr:
             experts = bank.shape[0]
             if backward:

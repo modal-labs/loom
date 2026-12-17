@@ -48,8 +48,23 @@ if triton is not None:
             tl.full((BLOCK,), layer, tl.uint32),
             tl.full((BLOCK,), 1, tl.uint32),
         )
-        tl.store(Out + 2 * i, lo.to(tl.uint64) | (hi.to(tl.uint64) << 32), i < count)
-        tl.store(Out + 2 * i + 1, 0, i < count)
+        tl.store(Out + i, lo.to(tl.uint64) | (hi.to(tl.uint64) << 32), i < count)
+
+    @triton.jit
+    def _route_states(
+        Keys: tl.tensor,
+        Out: tl.tensor,
+        count: tl.tensor,
+        site: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        seed = tl.load(Keys + 2 * i, i < count, 0)
+        route = tl.load(Keys + 2 * i + 1, i < count, 0).to(tl.uint64)
+        # The high two bits separate down, gate and both weight streams.
+        first = (site << 62) | ((route & ((1 << 42) - 1)) << 20)
+        tl.store(Out + 2 * i, seed, i < count)
+        tl.store(Out + 2 * i + 1, first, i < count)
 
     @triton.jit
     def _reserve(
@@ -144,11 +159,11 @@ class RoundingReservation:
 
     @property
     def seed(self) -> Tensor:
-        return self._state[0]
+        return self._state[..., 0]
 
     @property
     def block_offset(self) -> Tensor:
-        return self._state[1]
+        return self._state[..., 1]
 
     def device_state(self, num_values: int, device: torch.device) -> Tensor:
         """Return the key/counter pair for a CUDA kernel consuming this reservation."""
@@ -168,7 +183,7 @@ class RoundingReservation:
 
     def uniform(self, shape: Iterable[SupportsIndex] | None = None) -> Tensor:
         """Recreate these FP32 random samples without advancing the generator."""
-        if self.num_values > 4 * self.num_blocks:
+        if self._state.ndim != 1 or self.num_values > 4 * self.num_blocks:
             raise ValueError("FP32 uniform samples require one reserved word per value")
         shape = (self.num_values,) if shape is None else tuple(map(index, shape))
         if any(d < 0 for d in shape) or prod(shape) != self.num_values:
@@ -230,11 +245,28 @@ class SeedGenerator:
         Neither pack position nor the root cursor enters the Philox counter.
         Recomputing a layer regenerates exactly the same initial cursors.
         """
+        seeds = self.document_seeds(keys, layer_index)
+        states = torch.stack((seeds, torch.zeros_like(seeds)), 1).view(torch.uint64)
+        return tuple(self._from_state(state) for state in states.unbind())
+
+    def seed_tensor(self) -> Tensor:
+        """Snapshot all 64 seed bits in the document keys' wire dtype."""
+        return self._state.view(torch.int64)[0].clone()
+
+    def document_seeds(
+        self, keys: Tensor, layer_index: int, *, seed: Tensor | None = None
+    ) -> Tensor:
+        """Derive one seed per source row before experts are placed on peers."""
+        if seed is None:
+            seed = self._state.view(torch.int64)[0]
         if (
             keys.device != self.device
             or keys.dtype != torch.int64
             or keys.ndim != 1
             or not keys.is_contiguous()
+            or seed.device != self.device
+            or seed.dtype != torch.int64
+            or seed.numel() != 1
             or not 0 <= layer_index <= _MASK32
         ):
             raise ValueError(
@@ -242,25 +274,29 @@ class SeedGenerator:
             )
         n = keys.numel()
         if not n:
-            return ()
+            return torch.empty_like(keys)
         if keys.is_cuda:
             assert triton is not None
-            states = self._state.new_empty((n, 2))
+            seeds = torch.empty_like(keys)
             with torch.cuda.device(self.device):
                 _document_states[(triton.cdiv(n, 128),)](
-                    self._state, keys, states, layer_index, n, BLOCK=128
+                    seed, keys, seeds, layer_index, n, BLOCK=128
                 )
+            return seeds
         else:
             lo, hi, _, _ = _cpu_philox(
-                int(self._state[0].item()),
+                int(seed.item()) & _MASK64,
                 keys,
                 torch.full_like(keys, layer_index),
                 torch.ones_like(keys),
             )
-            states = torch.stack((lo | (hi << 32), torch.zeros_like(lo)), 1).view(
-                torch.uint64
-            )
-        return tuple(self._from_state(state) for state in states.unbind())
+            return lo | (hi << 32)
+
+    def for_routes(
+        self, route_keys: Tensor, *, max_runs_per_expert: int | None = None
+    ) -> RoutedRounding:
+        """Bind a single MoE call's routed rows, filled after peer placement."""
+        return RoutedRounding(self, route_keys, max_runs_per_expert)
 
     @classmethod
     def _from_state(cls, state: Tensor) -> Self:
@@ -358,3 +394,78 @@ class SeedGenerator:
             if self._state.is_cuda:
                 torch.cuda.synchronize(self.device)
             self._state.copy_(torch.tensor(values, dtype=torch.uint64, device="cpu"))
+
+
+class RoutedRounding(SeedGenerator):
+    """Philox blocks indexed by logical route, independent of expert placement.
+
+    The two columns hold the source document's layer seed and
+    (global expert << 42) | (document-local token * topk + choice).
+    Each projection owns a fixed counter range. CUDA graphs reread the
+    route table on every replay, without consuming the model's RNG cursor.
+    """
+
+    def __init__(
+        self, root: SeedGenerator, route_keys: Tensor, max_runs_per_expert: int | None
+    ) -> None:
+        if (
+            route_keys.device != root.device
+            or route_keys.dtype != torch.int64
+            or route_keys.ndim != 2
+            or route_keys.size(1) != 2
+            or not route_keys.is_contiguous()
+        ):
+            raise ValueError("expected a contiguous [routes, 2] int64 key table")
+        if max_runs_per_expert is not None and max_runs_per_expert <= 0:
+            raise ValueError("max_runs_per_expert must be positive")
+        self._state = root._state
+        self._lock = root._lock
+        self.route_keys = route_keys
+        self.max_runs_per_expert = max_runs_per_expert or route_keys.size(0)
+        self._site = 0
+
+    @property
+    def gate(self) -> bool:
+        """The first backward projection is down and the second is gate/up."""
+        return self._site == 1
+
+    def reserve_rounding_prefix(
+        self, num_values: int, capacity: int, live_rows: Tensor
+    ) -> RoundingReservation:
+        # Graph padding and EP alignment can change the physical row count.
+        # The metadata already identifies every live row independently.
+        return self.reserve_rounding(num_values)
+
+    def _reserve_blocks(
+        self,
+        num_values: SupportsIndex,
+        values_per_block: int,
+        capacity: int = 1,
+        live_rows: Tensor | None = None,
+    ) -> RoundingReservation:
+        values = index(num_values)
+        rows = self.route_keys.size(0)
+        if (
+            self._site > 1
+            or values_per_block != 16
+            or values < 0
+            or values % (16 * max(1, rows))
+            or values > rows * (16 << 20)
+        ):
+            raise ValueError(
+                "expected down and gate gradients with complete FP8 blocks"
+            )
+        state = torch.empty_like(self.route_keys, dtype=torch.uint64)
+        if rows and self.route_keys.is_cuda:
+            assert triton is not None
+            with torch.cuda.device(self.device):
+                _route_states[(triton.cdiv(rows, 128),)](
+                    self.route_keys, state, rows, self._site, BLOCK=128
+                )
+                self.route_keys.record_stream(torch.cuda.current_stream(self.device))
+        elif rows:
+            state[:, 0].copy_(self.route_keys[:, 0])
+            routes = self.route_keys[:, 1] & ((1 << 42) - 1)
+            state[:, 1].copy_((self._site << 62) | (routes << 20))
+        self._site += 1
+        return RoundingReservation(state, values, values // 16)

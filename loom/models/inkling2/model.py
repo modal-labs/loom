@@ -45,7 +45,6 @@ class Inkling2(Model):
     lora_unembed_target = "model.llm.unembed"
     peer_tokens_per_rank = 0
     rounding_rng: SeedGenerator | None = None
-    _grad_rng: SeedGenerator | None = None
     save_preactivation: DType | None = None
 
     def __init__(
@@ -79,7 +78,7 @@ class Inkling2(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-        self.document_lora = len(configs) > 1
+        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
@@ -95,7 +94,6 @@ class Inkling2(Model):
         self.save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
-        self._grad_rng = None
         device = self.lm_head.weight.device
         if (
             config.expert_grad_rounding == "stochastic"
@@ -105,7 +103,8 @@ class Inkling2(Model):
             if self.rounding_rng is None:
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 self.rounding_rng = SeedGenerator(torch.initial_seed() ^ rank, device)
-            self._grad_rng = self.rounding_rng
+        else:
+            self.rounding_rng = None
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
@@ -117,7 +116,7 @@ class Inkling2(Model):
                 peer_tokens=peer_tokens,
                 plan=self.moe_plan,
                 save_preactivation=self.save_preactivation,
-                grad_rng=self._grad_rng,
+                grad_rng=self.rounding_rng,
             )
 
     def configure_expert_parallel(

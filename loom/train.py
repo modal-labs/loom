@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -21,10 +21,11 @@ from torch.distributed.tensor import DTensor
 
 from .engine import (
     Microbatch,
-    PackedDocuments,
     StepMetrics,
     StepResult,
     _deterministic_training,
+    _document_routing,
+    _DocumentGradients,
     _forward_batch,
     _invalid_adapter_slots,
     _invariant_matmul,
@@ -40,8 +41,7 @@ from .engine import (
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
-from .layers.adapter_routing import AdapterRouting, ExpertDocuments
-from .layers.expert_gradients import ExpertGradients
+from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .parallelism import (
@@ -351,26 +351,10 @@ class Trainer[Batch = dict]:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
-        self._document_params = self._params
-        self._expert_gradients: ExpertGradients | None = None
         layout = self.config.parallelism
-        if getattr(self.model, "document_lora", False) and layout.cp % layout.ep:
-            from .layers.expert_lora import ExpertLoRA
-
-            # EP spans independent data sources. Expert owners also see
-            # documents from remote packs, unlike the dense projections.
-            experts = {
-                p
-                for m in self.model.modules()
-                if isinstance(m, ExpertLoRA)
-                for p in m.parameters(recurse=False)
-            }
-            self._document_params = [
-                [p for p in slot if p not in experts] for slot in self._params
-            ]
-            self._expert_gradients = ExpertGradients(
-                [[p for p in slot if p in experts] for slot in self._params]
-            )
+        self._documents = _DocumentGradients(
+            self.model, self._params, layout.cp, layout.ep
+        )
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
@@ -390,8 +374,6 @@ class Trainer[Batch = dict]:
     @property
     def moe_cuda_graph_max_tokens(self) -> int:
         """Effective per-GPU limit for a prepared model. Zero means eager."""
-        if self.forward_fn is None and getattr(self.model, "document_lora", False):
-            return 0
         graphs = getattr(self.model, "_moe_graphs", None)
         return graphs.max_tokens if graphs is not None else 0
 
@@ -424,60 +406,12 @@ class Trainer[Batch = dict]:
             length=prepared["input_ids"].numel() * self.config.parallelism.cp,
             cap=self.config.microbatch_tokens,
         )
-        routing = None
-        if getattr(module, "document_lora", False):
-            ids = prepared["input_ids"]
-            cp = prepared["context_parallel"]
-            packed = cp.packed if cp is not None else prepared["packed"]
-            if cp is not None and packed is None and ids.size(0) == 1:
-                # A plain CP row uses clipped positions on its right padding.
-                # Recurrent stacks recover global positions from the pack.
-                # Even masked rows can change expert routing and SR offsets.
-                length = batch.input_ids.size(1)
-                positions = torch.arange(cp.global_length, device=ids.device)
-                packed = PackedDocuments(
-                    (cp.global_length,),
-                    positions.clamp_max_(length - 1)[None],
-                    real_lengths=(length,),
-                )
-                prepared["context_parallel"] = replace(cp, packed=packed)
-            widths = (
-                tuple(n // self.config.parallelism.cp for n in packed.physical_lengths)
-                if packed is not None
-                else (ids.size(1),) * ids.size(0)
-            )
-            slots = prepared["adapter_slots"]
-            routing = AdapterRouting.from_documents(
-                slots if slots is not None else torch.zeros_like(ids),
-                widths,
-                batch._slots or (0,) * len(widths),
-            )
-            ep: ExpertParallel | None = getattr(module, "expert_parallel", None)
-            rng = (
-                getattr(module, "rounding_rng", None)
-                if self.config.expert_grad_rounding == "stochastic"
-                and torch.is_grad_enabled()
-                else None
-            )
-            keys = None
-            if rng is not None:
-                keys = torch.tensor(
-                    batch._document_keys, dtype=torch.int64, device="cpu"
-                ).to(ids.device, non_blocking=True)
-                # CP peers can construct their own batches with randomly assigned IDs.
-                if self.context_group is not None:
-                    dist.broadcast(keys, group=self.context_group, group_src=0)
-            if ep is not None or hasattr(module, "expert_banks") or rng is not None:
-                routing = replace(
-                    routing,
-                    experts=ExpertDocuments.prepare(
-                        routing,
-                        ep.group if ep is not None else None,
-                        self.config.parallelism.cp,
-                        rounding_rng=rng,
-                        document_keys=keys,
-                    ),
-                )
+        routing = _document_routing(
+            module,
+            batch,
+            prepared,
+            self.context_group,
+        )
         return (
             prepared,
             order[0] if order and batch is not microbatch else None,
@@ -506,26 +440,6 @@ class Trainer[Batch = dict]:
         if batch["input_ids"].is_cuda and getattr(self.model, "document_lora", False):
             return _invariant_matmul()
         return nullcontext()
-
-    @contextmanager
-    def _document_batch(
-        self, batch: dict, routing: AdapterRouting | None
-    ) -> Generator[dict]:
-        if routing is None:
-            yield batch
-            return
-        with routing.accumulate_documents(self._document_params) as route:
-            if self._expert_gradients is None:
-                yield dict(batch, adapter_slots=route)
-                return
-            schedule = route.experts
-            assert schedule is not None
-            sources = tuple(
-                tuple(slot for slot, _ in docs) for docs in schedule.sources
-            )
-            with self._expert_gradients.accumulate(sources) as weights:
-                route = replace(route, experts=replace(schedule, weights=weights))
-                yield dict(batch, adapter_slots=route)
 
     @_deterministic_training()
     def forward_backward(
@@ -556,8 +470,8 @@ class Trainer[Batch = dict]:
         counts = _count_targets(batch, len(self._params))
         with (
             self._matmul_context(batch),
-            _moe_replay(self.model) if routing is None else nullcontext(),
-            self._document_batch(batch, routing) as model_batch,
+            _moe_replay(self.model),
+            self._documents.batch(batch, routing) as model_batch,
         ):
             if loss_fn is None:
                 loss, value = _sft_objective(
@@ -589,8 +503,8 @@ class Trainer[Batch = dict]:
         """Discard accumulated gradients and target counts for selected slots."""
         if slot is None:
             self.optimizer.zero_grad(set_to_none=True)
-            if self._expert_gradients is not None:
-                self._expert_gradients.clear()
+            if self._documents.experts is not None:
+                self._documents.experts.clear()
             self._counts.zero_()
             self._native_slots.clear()
             return
@@ -600,8 +514,8 @@ class Trainer[Batch = dict]:
             self._reset_counts(i)
 
     def _reset_counts(self, slot: int) -> None:
-        if self._expert_gradients is not None:
-            self._expert_gradients.clear(slot)
+        if self._documents.experts is not None:
+            self._documents.experts.clear(slot)
         self._counts[slot] = 0
         self._native_slots.discard(slot)
 

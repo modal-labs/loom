@@ -17,7 +17,7 @@ from torch import Tensor
 
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..rounding_rng import SeedGenerator
+from ..rounding_rng import RoutedRounding, SeedGenerator
 from .inkling_quant import InklingPackedWeight
 
 if TYPE_CHECKING:
@@ -81,6 +81,35 @@ def _project(
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
 
 
+def _project_adjoint(
+    grad: Tensor,
+    cu: Tensor,
+    bank: _NativeWeight,
+    *,
+    rounding: RoundingReservation | None,
+    weight_rng: SeedGenerator | None = None,
+    scales: Tensor | None = None,
+    gate: bool = False,
+) -> Tensor:
+    from quack.blockscaled.operand import BlockScaledOperand
+
+    from ..quack import gemm
+    from .inkling_dequant_cuda import cast_mxfp8_rows
+
+    codes, sf = (
+        cast_mxfp8_rows(grad.contiguous(), cu, rounding=rounding)
+        if scales is None
+        else (grad, scales)
+    )
+    if isinstance(bank, NativeNVFP4Weight) and bank.routed_rng is not None:
+        from .nvfp4_routed_adjoint import routed_nvfp4_adjoint
+
+        return routed_nvfp4_adjoint(codes, sf, cu, bank, bank.routed_rng, gate=gate)
+    act = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
+    weight = bank.materialize_adjoint(rounding_rng=weight_rng)
+    return gemm(act, weight, cu_seqlens_m=cu, tuned=False)
+
+
 class _NativeProjectionCtx(FunctionCtx):
     load_bank: Callable[[], _NativeWeight]
     input_width: int
@@ -130,9 +159,10 @@ class _NativeProjection(Function):
         bank = ctx.load_bank()
         # Reserve in backward: forward checkpoint recomputation consumes no draws.
         rng = bank.grad_rng
+        gate = isinstance(rng, RoutedRounding) and rng.gate
         rounding = rng.reserve_rounding(grad.numel()) if rng is not None else None
         return (
-            _project(grad, cu, bank.materialize_adjoint(), rounding=rounding),
+            _project_adjoint(grad, cu, bank, rounding=rounding, gate=gate),
             None,
             None,
             None,
@@ -332,6 +362,14 @@ class NativeNVFP4Weight(_NativeWeight):
     _standalone_rng: SeedGenerator | None = field(default=None, repr=False)
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
+    @property
+    def routed_rng(self) -> RoutedRounding | None:
+        if self.adjoint_mode == "dynamic-sr" and isinstance(
+            self.rounding_rng, RoutedRounding
+        ):
+            return self.rounding_rng
+        return None
+
     @classmethod
     @torch.no_grad()
     def prepare(
@@ -440,9 +478,6 @@ class LocalGateActivation(Function):
 
     @staticmethod
     def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        from quack.blockscaled.operand import BlockScaledOperand
-
-        from ..quack import gemm
         from .gated_mxfp8_backward import _launch_gated_backward
         from .routed_gather import gather_sum
 
@@ -453,6 +488,5 @@ class LocalGateActivation(Function):
         codes, sf = _launch_gated_backward(
             pre, scales, grad, cu, ctx.activation, rounding
         )
-        a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
-        dx = gemm(a, bank.materialize_adjoint(), cu_seqlens_m=cu, tuned=False)
+        dx = _project_adjoint(codes, cu, bank, rounding=None, scales=sf, gate=True)
         return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

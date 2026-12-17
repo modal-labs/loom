@@ -25,6 +25,8 @@ def _group(
     adapters: int,
     alignment: int,
     device: str,
+    *,
+    owner_gradients: bool = False,
 ) -> list[Placement]:
     groups = len(ids) * home * adapters
     hist = torch.stack([torch.bincount(x, minlength=groups) for x in ids]).to(
@@ -36,8 +38,44 @@ def _group(
         keys, order = routes.to(device).sort(stable=True)
         boundaries = torch.arange(groups + 1, device=device, dtype=keys.dtype)
         starts = torch.searchsorted(keys, boundaries, out_int32=True)
-        plans.append(_place(keys, order, starts, hist, rank, rows, adapters, alignment))
+        plans.append(
+            _place(
+                keys,
+                order,
+                starts,
+                hist,
+                rank,
+                rows,
+                adapters,
+                alignment,
+                owner_gradients=owner_gradients,
+            )
+        )
     return plans
+
+
+def test_owner_routes_follow_source_order_across_splits() -> None:
+    # Three ranks, two home experts each, three documents. The busiest
+    # expert is split across all three ranks, even inside a document.
+    ids = [
+        torch.tensor([1, 0, 2, 1, 0, 9, 1]),
+        torch.tensor([1, 1, 5, 1, 1]),
+        torch.tensor([1, 1, 1, 0, 1]),
+    ]
+    plans = _group(ids, 2, 3, 8, "cpu", owner_gradients=True)
+    dest = torch.cat([p.dest for p in plans])
+    for rank, plan in enumerate(plans):
+        owner = plan.owner
+        assert owner is not None
+        for e in range(2):
+            start = 0
+            for doc, end in enumerate(owner.ends[e].tolist()):
+                logical = torch.arange(start, end)
+                executor = torch.searchsorted(owner.prefix[e], logical, right=True)
+                row = logical + owner.base[e, executor]
+                mask = torch.cat(ids) == (rank * 2 + e) * 3 + doc
+                assert torch.equal((executor << 32) | row, dest[mask])
+                start = end
 
 
 def test_split_experts_and_borrow_after_sending() -> None:
@@ -174,3 +212,141 @@ def test_device_placement_matches_cpu() -> None:
                 assert torch.equal(expected.dest, actual.dest.cpu())
                 assert torch.equal(expected.ends, actual.ends.cpu())
                 assert torch.equal(expected.replicas, actual.replicas.cpu())
+
+
+def _owner_worker(rank: int, store: Path) -> None:
+    from .owner_gradients import OwnerGradients
+    from .replicas import ReplicaPool
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", rank=rank, world_size=2, init_method=store.as_uri(), device_id=device
+    )
+    group = dist.group.WORLD
+    assert group is not None
+    pool = ReplicaPool(group)
+    tokens, topk, docs = 257, 2, 3
+    # Exercise down B with two experts contributing to the same partial.
+    home, width = 17, 4096
+    rows = tokens * topk
+    ids = torch.zeros(tokens, topk, device=device, dtype=torch.long)
+    slots = torch.zeros(tokens, device=device, dtype=torch.long)
+    live = ids.new_zeros(())
+    maximum = live.clone()
+    route_keys = ids.new_zeros(rows, 2)
+    routed_keys = torch.empty_like(route_keys)
+
+    torch.manual_seed(314)
+    grad = torch.randn(2 * rows, width, dtype=torch.bfloat16, device=device)
+    x = torch.randn(2 * rows, 16, dtype=torch.bfloat16, device=device)
+
+    def schedule(a: int, b: int) -> None:
+        # Expert 0 alternates between several split points across owners.
+        # The target routes are the same. Keep an empty document slot too.
+        n = (a, b)[rank]
+        length = 97 + rank
+        live.fill_(n + length)
+        maximum.fill_(max(a + 97, b + 98))
+        ids[:n] = ids.new_tensor([home, 2 * home - 1])
+        ids[n:] = ids.new_tensor([0, home - 1])
+        slots[:n].zero_()
+        slots[n:].fill_(1)
+        route_keys.zero_()
+        route_keys[: (n + length) * topk, 0] = rank + 1
+        route_keys[: (n + length) * topk, 1] = torch.arange(
+            -n * topk, length * topk, device=device
+        )
+
+    def evaluate() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        placement = place_routes(
+            ids,
+            2 * home,
+            group,
+            rows,
+            docs,
+            adapter_slots=slots,
+            live_tokens=live,
+            max_tokens=maximum,
+            owner_gradients=True,
+        )
+        assert placement.published is not None
+        source = peer_sources(
+            placement.published,
+            rows,
+            group,
+            route_keys=route_keys,
+            routed_keys=routed_keys,
+        )
+        owner = OwnerGradients.prepare(
+            placement, pool, max_rows=rows, max_width=width + 16
+        )
+        ordinal = ((routed_keys[:, 0] - 1) * rows + routed_keys[:, 1]).remainder(
+            2 * rows
+        )
+        g, y = grad[ordinal], x[ordinal]
+        return (
+            source,
+            owner.project(g, y),
+            owner.project(y, g),
+            owner.project(g, y, shared=True),
+            placement.replicas,
+        )
+
+    schedule(39, 0)
+    evaluate()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        source, dw, transpose, shared, replicas = evaluate()
+
+    expected = None
+    placements = set()
+    for a, b in ((39, 0), (0, 0), (120, 140), (25, 154), (39, 0)):
+        schedule(a, b)
+        graph.replay()
+        placements.add(tuple(replicas.flatten().tolist()))
+        keys = route_keys.new_zeros(rows, 2)
+        for i, length in enumerate((a, b)):
+            match = (source >> 32 == i) & (
+                (source & 0xFFFFFFFF) < (97 + i + length) * topk
+            )
+            keys[match, 0] = i + 1
+            keys[match, 1] = (source[match] & 0xFFFFFFFF) - length * topk
+        assert torch.equal(routed_keys, keys)
+        per_expert = dw.view(home, docs, width, 16)
+        target = per_expert[:, 1]
+        if expected is None:
+            expected = target.clone()
+        assert torch.equal(expected, target)
+        assert not dw[2::docs].count_nonzero()
+        assert torch.equal(transpose, dw.mT)
+        assert torch.equal(
+            shared.view(-1, docs, width, 16).sum(0), per_expert.float().sum(0)
+        )
+        for e in range(2):
+            counts = (97, 98) if rank == 0 else (a, b)
+            k = torch.cat(
+                [
+                    torch.arange(count, device=device) * topk
+                    + e
+                    + i * rows
+                    - (count * topk if rank else 0)
+                    for i, count in enumerate(counts)
+                ]
+            ).remainder(2 * rows)
+            ref = grad[k].float().T @ x[k].float()
+            torch.testing.assert_close(
+                per_expert[e * (home - 1), 1 - rank],
+                ref.bfloat16(),
+                atol=0.02,
+                rtol=0.01,
+            )
+    assert len(placements) > 1
+    graph.reset()
+    pool.close()
+    dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
+def test_owner_gradients_and_route_keys(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_owner_worker, (tmp_path / "store",), 2)

@@ -352,14 +352,13 @@ def _cast_mxfp8(
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
+    per_row: c.Constexpr,
     v: c.Constexpr,
     tx: c.Constexpr,
     rows: c.Constexpr,
     stages: c.Constexpr,
 ) -> None:
     xout, qout, sout, cu, src, srcptr, wptr, rng = p
-    if c.const_expr(stochastic):
-        seed, first_block = view(rng, 0, 2)[0], view(rng, 0, 2)[1]
     tiles = cute.ceil_div(width, tx * v * stages)
     waves = cute.ceil_div(m, experts * rows)
     block, _, _ = cute.arch.block_idx()
@@ -371,6 +370,10 @@ def _cast_mxfp8(
     block_base = (Int64(start) // 128 + expert) * 128
     for local in c.range(first, end - start, waves * rows, unroll=1):
         row = start + local
+        if c.const_expr(stochastic):
+            start_rng = row * 2 if c.const_expr(per_row) else 0
+            seed = view(rng, start_rng, 2)[0]
+            first_block = view(rng, start_rng, 2)[1]
         pm = block_base + local
         lane = tid % tx
         for st in c.range_constexpr(stages):
@@ -427,7 +430,8 @@ def _cast_mxfp8(
                     inv_scale = Int32((127 - power) << 23).bitcast(Float32)
                     # A lane owns 16 consecutive elements and consumes all four
                     # words in register order. The fused SwiGLU uses this order too.
-                    counter = first_block + c.Uint64(idx // 16)
+                    pos = col if c.const_expr(per_row) else idx
+                    counter = first_block + c.Uint64(pos // 16)
                     words = philox(c.Uint64(counter), c.Uint64(seed), n_rounds=10)
                     for j in c.range_constexpr(v // 4):
                         qp[j] = cvt_f32x4_f8x4_rs(
@@ -475,6 +479,7 @@ def _launch_mxfp8(
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
+    per_row: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     # Each warp covers 512 columns, with two lanes per MXFP8 block.
@@ -489,6 +494,7 @@ def _launch_mxfp8(
         experts,
         topk,
         stochastic,
+        per_row,
         values,
         lanes,
         rows,
@@ -657,6 +663,12 @@ def cast_mxfp8_rows(
         _launch_mxfp8,
         x,
         (x, q, scales, cu, src, data, weights, rng),
-        (width, cu.numel() - 1, topk, rounding is not None),
+        (
+            width,
+            cu.numel() - 1,
+            topk,
+            rng is not None,
+            rng is not None and rng.ndim == 2,
+        ),
     )
     return q, scales.view(torch.float8_e8m0fnu)

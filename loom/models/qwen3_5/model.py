@@ -202,7 +202,7 @@ class Qwen3_5(Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-        self.document_lora = len(configs) > 1
+        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         policy = config.activation_checkpointing

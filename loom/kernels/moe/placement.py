@@ -20,6 +20,20 @@ from ..triton_utils import next_power_of_2
 
 
 @dataclass(frozen=True, slots=True)
+class OwnerRows:
+    """Map rows of each home expert to their physical location after balancing.
+
+    Each document covers a range of logical rows, ordered by source then
+    token. For row i, the executor is the first rank with prefix > i.
+    Add that rank's base to i to address its activation buffers.
+    """
+
+    ends: Tensor  # [home expert, document], excluding padding
+    prefix: Tensor  # [home expert, executor]
+    base: Tensor  # [home expert, executor]
+
+
+@dataclass(frozen=True, slots=True)
 class Placement:
     """One executable rank and offset for every original route.
 
@@ -34,6 +48,7 @@ class Placement:
     # The exchange skips gaps between unequal senders. Local gathers
     # still need an in-bounds address for every physical slot in dest.
     published: Tensor | None = None
+    owner: OwnerRows | None = None
 
 
 def row_bound(max_routes: int, local_experts: int, alignment: int = 1) -> int:
@@ -281,6 +296,7 @@ def _destinations(
     ADAPTERS: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROTATE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     key = tl.load(Keys + row, row < N, 0).to(tl.int32)
@@ -298,22 +314,20 @@ def _destinations(
         lo = tl.where(right, mid + 1, lo)
         hi = tl.where(right, hi, mid)
     addr = lo * EXPERTS + expert
-    # Stagger simultaneous reads of a popular expert. Each rank starts in
-    # a different part of its group, without crossing an adapter boundary.
-    begin = tl.load(Prefix + addr - EXPERTS, live & (lo > 0), 0)
-    end = tl.load(Prefix + addr, live, 0)
-    if ADAPTERS > 1:
-        begin = tl.maximum(
-            begin, tl.load(AdapterEnds + key - 1, live & (key % ADAPTERS != 0), 0)
-        )
-        end = tl.minimum(end, tl.load(AdapterEnds + key, live, 0))
-    size = end - begin
-    shift = lo * (size // WORLD)
-    pos = (
-        tl.load(Base + addr, live, 0)
-        + ordinal
-        + tl.where(ordinal - begin < shift, size - shift, -shift)
-    )
+    pos = tl.load(Base + addr, live, 0) + ordinal
+    if ROTATE:
+        # Stagger simultaneous reads of a popular expert. The owner dW
+        # kernel instead reads each slice in logical document order.
+        begin = tl.load(Prefix + addr - EXPERTS, live & (lo > 0), 0)
+        end = tl.load(Prefix + addr, live, 0)
+        if ADAPTERS > 1:
+            begin = tl.maximum(
+                begin, tl.load(AdapterEnds + key - 1, live & (key % ADAPTERS != 0), 0)
+            )
+            end = tl.minimum(end, tl.load(AdapterEnds + key, live, 0))
+        size = end - begin
+        shift = lo * (size // WORLD)
+        pos += tl.where(ordinal - begin < shift, size - shift, -shift)
     # Slots past the negotiated bound own unused local rows. Earlier gaps
     # have in-bounds gather addresses but must never be published.
     dest = tl.where(live, (lo.to(tl.int64) << 32) + pos, source + slot)
@@ -332,6 +346,7 @@ def _cpu(
     adapters: int,
     alignment: int,
     bound: Tensor | None,
+    owner_gradients: bool,
 ) -> Placement:
     """CPU/Gloo implementation, using the same lowest-index tie breaking."""
     world, groups = histogram.shape
@@ -368,6 +383,8 @@ def _cpu(
     slots = torch.arange(order.numel())
     dest = slots + (rank << 32)
     ends = []
+    allocated = histogram.new_zeros(home, world)
+    base = torch.zeros_like(allocated)
     for dst, bank in enumerate(banks):
         row = 0
         for expert, n in bank:
@@ -378,6 +395,9 @@ def _cpu(
             lo = offsets[expert]
             hi = lo + n
             offsets[expert] = hi
+            if owner_gradients and expert // home == rank:
+                allocated[expert % home, dst] = n
+                base[expert % home, dst] = row - lo
             for a, size in enumerate(totals[expert]):
                 start = max(lo, 0)
                 count = max(0, min(hi, size) - start)
@@ -386,7 +406,7 @@ def _cpu(
                 begin = max(boundaries[key], first)
                 stop = min(boundaries[key + 1], first + count)
                 if begin < stop:
-                    shift = dst * (count // world)
+                    shift = 0 if owner_gradients else dst * (count // world)
                     within = (torch.arange(begin, stop) - first - shift) % count
                     dest[order[begin:stop]] = (dst << 32) + row + within
                 row += count
@@ -401,12 +421,20 @@ def _cpu(
     published = None
     if bound is not None:
         published = torch.where((slots < starts[-1]) | (slots >= bound), dest, -1)
+    owner = None
+    if owner_gradients:
+        owner = OwnerRows(
+            counts[rank].cumsum(1, dtype=torch.int32),
+            allocated.cumsum(1, dtype=torch.int32),
+            base,
+        )
     return Placement(
         dest,
         torch.tensor(ends, dtype=torch.int32),
         torch.tensor(replicas),
         rows,
         published,
+        owner,
     )
 
 
@@ -420,11 +448,22 @@ def _place(
     adapters: int,
     alignment: int,
     bound: Tensor | None = None,
+    owner_gradients: bool = False,
 ) -> Placement:
     world, groups = histogram.shape
     home = groups // (world * adapters)
     if keys.device.type == "cpu":
-        return _cpu(histogram, rank, order, starts, rows, adapters, alignment, bound)
+        return _cpu(
+            histogram,
+            rank,
+            order,
+            starts,
+            rows,
+            adapters,
+            alignment,
+            bound,
+            owner_gradients,
+        )
     W = next_power_of_2(world)
     A = min(16, next_power_of_2(adapters))
     adapter_ends = histogram.new_empty(world * home, adapters)
@@ -496,8 +535,18 @@ def _place(
             adapters,
             world,
             256,
+            not owner_gradients,
         )
-    return Placement(dest, ends, replicas, rows, published)
+    owner = None
+    if owner_gradients:
+        # Keep only this rank's logical rows on the backward tape.
+        local = slice(rank * home, (rank + 1) * home)
+        owner = OwnerRows(
+            adapter_ends[local].clone(),
+            prefix[:, local].T.contiguous(),
+            base[:, local].T.contiguous(),
+        )
+    return Placement(dest, ends, replicas, rows, published, owner)
 
 
 def place_routes(
@@ -511,6 +560,7 @@ def place_routes(
     adapter_slots: Tensor | None = None,
     live_tokens: Tensor | None = None,
     max_tokens: Tensor | None = None,
+    owner_gradients: bool = False,
 ) -> Placement:
     """Balance routes over an EP group.
 
@@ -523,6 +573,8 @@ def place_routes(
     Supply the negotiated max_tokens when ranks may differ. Slots between
     these lengths have no source to publish. Padding after the maximum stays
     on its own rank, extending only the final expert/adapter end.
+    With owner_gradients, each adapter slot denotes a document. Keep the
+    balanced execution slices in order and record their logical row ranges.
     """
     world = group.size()
     if max_routes < ids.numel():
@@ -587,7 +639,16 @@ def place_routes(
         "Invalid route, unequal live prefixes or incorrect maximum",
     )
     return _place(
-        keys, order, starts, hist, group.rank(), rows, adapters, alignment, bound
+        keys,
+        order,
+        starts,
+        hist,
+        group.rank(),
+        rows,
+        adapters,
+        alignment,
+        bound,
+        owner_gradients,
     )
 
 
@@ -595,32 +656,68 @@ def place_routes(
 def _peer_sources(
     Dest: tl.tensor,
     Source: tl.tensor,
+    RoutedKeys: tl.tensor,
     rows: tl.tensor,
     rank: tl.tensor,
     total: tl.tensor,
     BLOCK: tl.constexpr,
 ) -> None:
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    d = tl.load(Dest + i, i < total, -1)
+    if RoutedKeys is None:
+        d = tl.load(Dest + i, i < total, -1)
+    else:
+        address = Dest + i.to(tl.int64) * 3
+        d = tl.load(address, i < total, -1)
     src = ((i // rows).to(tl.int64) << 32) | (i % rows)
-    tl.store(Source + (d & 0xFFFFFFFF), src, (d >> 32) == rank)
+    row = d & 0xFFFFFFFF
+    local = (d >> 32) == rank
+    tl.store(Source + row, src, local)
+    if RoutedKeys is not None:
+        for k in tl.static_range(2):
+            value = tl.load(address + 1 + k, local, 0)
+            tl.store(RoutedKeys + row * 2 + k, value, local)
 
 
-def peer_sources(dest: Tensor, rows: int, group: dist.ProcessGroup) -> Tensor:
+def peer_sources(
+    dest: Tensor,
+    rows: int,
+    group: dist.ProcessGroup,
+    *,
+    route_keys: Tensor | None = None,
+    routed_keys: Tensor | None = None,
+) -> Tensor:
     """Invert the packed (executor, row) destinations on their owning rank.
 
     A captured peer write followed by a flag reduction can expose an incomplete
     table on Hopper. Gather the indices themselves so the local inverse depends
-    directly on the collective that delivers every sender's entries.
+    directly on the collective that delivers every sender's entries. Send
+    optional rounding keys alongside destinations in the same collective.
     """
+    dest = dest.flatten()
     source = dest.new_full((rows,), -1)
+    if route_keys is not None or routed_keys is not None:
+        if (
+            route_keys is None
+            or routed_keys is None
+            or route_keys.shape != (dest.numel(), 2)
+            or routed_keys.shape != (rows, 2)
+            or route_keys.device != dest.device
+            or routed_keys.device != dest.device
+            or route_keys.dtype != torch.int64
+            or routed_keys.dtype != torch.int64
+            or not routed_keys.is_contiguous()
+        ):
+            raise ValueError("expected a pair of int64 keys per source and routed row")
+        routed_keys.zero_()
+        dest = torch.cat((dest[:, None], route_keys), dim=1).flatten()
     if rows:
-        if dest.numel() < rows:
-            dest = F.pad(dest, (0, rows - dest.numel()), value=-1)
-        routes = dest.new_empty(rows * group.size())
+        capacity = rows * (3 if route_keys is not None else 1)
+        if dest.numel() < capacity:
+            dest = F.pad(dest, (0, capacity - dest.numel()), value=-1)
+        total = rows * group.size()
+        routes = dest.new_empty(capacity * group.size())
         dist.all_gather_single(routes, dest.contiguous(), group=group)
-        total = routes.numel()
         _peer_sources[(triton.cdiv(total, 256),)](
-            routes, source, rows, group.rank(), total, 256
+            routes, source, routed_keys, rows, group.rank(), total, 256
         )
     return source

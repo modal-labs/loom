@@ -134,29 +134,31 @@ def contiguous_context(
     if sum(docs) != cp.global_length or cp.widths != (width,) * size:
         raise ValueError("Zigzag requires equal CP shards covering the full pack")
     routing = current_adapter_routing()
-    if per_document and len(docs) > 1:
-        # Each rank still owns the same number of rows in every document,
-        # preserving all adapter spans without exchanging the routing IDs.
-        plan = context_exchange(
-            docs, size, rank, cp.position_ids.device, per_document=True
+    segmented = per_document and len(docs) > 1
+    plan = context_exchange(
+        docs, size, rank, cp.position_ids.device, per_document=segmented
+    )
+    if segmented:
+        local = _segmented_shard(cp)
+    else:
+        start = rank * width
+        positions = (
+            cp.packed.position_ids[:, start : start + width]
+            if cp.packed is not None
+            else plan.move(cp.position_ids, cp.group, restore=False)
         )
-        yield DecoderContext(_segmented_shard(cp), cp, plan, routing)
-        return
-    plan = context_exchange(docs, size, rank, cp.position_ids.device)
-    start = rank * width
-    positions = (
-        cp.packed.position_ids[:, start : start + width]
-        if cp.packed is not None
-        else plan.move(cp.position_ids, cp.group, restore=False)
-    )
-    local = ContiguousShard(
-        cp.group, positions, cp.packed, start, cp.global_length, cp.widths
-    )
+        local = ContiguousShard(
+            cp.group, positions, cp.packed, start, cp.global_length, cp.widths
+        )
     layout = DecoderContext(local, cp, plan, routing)
-    if routing is None or len(docs) == 1:
-        # A plain batch moves columns within each row, so the adapter
-        # boundaries and expert schedule also survive rectangular packs.
+    if routing is None:
         yield layout
+        return
+    if segmented or len(docs) == 1:
+        # Every local document span survives the exchange. Only its global
+        # row numbers change. Keep the zigzag view for attention and replay.
+        with use_adapter_routing(routing.contiguous()):
+            yield layout
         return
     ids = layout.to_contiguous(routing.slots.view_as(cp.position_ids)).flatten()
     slots, counts = torch.unique_consecutive(ids, return_counts=True)

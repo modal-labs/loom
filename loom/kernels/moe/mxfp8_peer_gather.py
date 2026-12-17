@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import torch
-from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
-from ..quack import gemm
 from ..rounding_rng import RoundingReservation, SeedGenerator
-from .blockscaled import NativePeerWeight
+from .blockscaled import NativePeerWeight, _project_adjoint
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvlink import PeerPlan
 
@@ -34,6 +32,6 @@ def gather_down_grad(
         gather=(route.pointers, route.weight_pointers, source, topk),
         rounding=rounding,
     )
-    act = BlockScaledOperand.from_parts(q, scales, "mxfp8_e4m3")
-    weight = bank.materialize_adjoint(rounding_rng=weight_rng)
-    return gemm(act, weight, cu_seqlens_m=cu, tuned=False), dy
+    return _project_adjoint(
+        q, cu, bank, scales=scales, rounding=None, weight_rng=weight_rng
+    ), dy

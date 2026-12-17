@@ -191,17 +191,21 @@ def _encode_adjoint_rows(
 
 
 @gluon.jit
-def _requantize_nvfp4_adjoint(
+def _requantize_tile(
     packed: gl.tensor,
     sf: gl.tensor,
     outer: gl.tensor,
     out: gl.tensor,
     dstsf: gl.tensor,
     rounding: gl.tensor,
+    source: gl.tensor,
+    expert: gl.tensor,
+    home: gl.tensor,
+    group_n: gl.tensor,
+    group_k: gl.tensor,
     N: gl.constexpr,
     K: gl.constexpr,
     BK: gl.constexpr,
-    HOME_EXPERTS: gl.constexpr,
 ) -> None:
     warps: gl.constexpr = gl.num_warps()
     BN: gl.constexpr = 32
@@ -210,15 +214,6 @@ def _requantize_nvfp4_adjoint(
     input_layout: gl.constexpr = BlockedLayout([1, 4], [4, 8], [1, warps], [1, 0])
     output_layout: gl.constexpr = BlockedLayout([8, 4], [4, 8], [warps, 1], [1, 0])
     quartet_layout: gl.constexpr = BlockedLayout([8, 1], [4, 8], [warps, 1], [1, 0])
-    group_n = gl.program_id(1)
-    group_k = gl.program_id(0)
-    expert = gl.program_id(2).to(gl.int64)
-    home = expert
-    if HOME_EXPERTS:
-        # Guest slot E+i holds the donor's expert i. Only the Philox
-        # counter uses its home index, all tensor accesses use the slot.
-        home = gl.where(expert < HOME_EXPERTS, expert, expert - HOME_EXPERTS)
-        rounding = rounding + 2 * expert
     n = group_n * BN + gl.arange(
         0, BN, layout=gl.constexpr(SliceLayout(1, input_layout))
     )
@@ -228,7 +223,7 @@ def _requantize_nvfp4_adjoint(
     if (N * K) // 2 >= 2**31:
         n = n.to(gl.int64)
     packed_pairs = gl.load(
-        packed + expert * N * (K // 2) + n[:, None] * (K // 2) + k[None, :],
+        packed + source * N * (K // 2) + n[:, None] * (K // 2) + k[None, :],
         mask=k[None, :] < K // 2 if K % BK else None,
         other=0 if K % BK else None,
     )
@@ -244,7 +239,7 @@ def _requantize_nvfp4_adjoint(
         cols = cols.to(gl.int64)
     block_scale = gl.load(
         sf
-        + expert * gl.cdiv(N, 128) * gl.cdiv(K, 64) * 512
+        + source * gl.cdiv(N, 128) * gl.cdiv(K, 64) * 512
         + _scale_offset(cols[None, :], pair_rows[:, None] // 8, gl.cdiv(K, 64)),
         mask=pair_rows[:, None] < K // 2 if K % BK else None,
         other=0.0 if K % BK else None,
@@ -267,7 +262,7 @@ def _requantize_nvfp4_adjoint(
         _encode_adjoint_rows(
             products,
             maximum,
-            gl.load(outer + expert),
+            gl.load(outer + source),
             rounding,
             out,
             dstsf,
@@ -283,6 +278,46 @@ def _requantize_nvfp4_adjoint(
             output_layout,
             quartet_layout,
         )
+
+
+@gluon.jit
+def _requantize_nvfp4_adjoint(
+    packed: gl.tensor,
+    sf: gl.tensor,
+    outer: gl.tensor,
+    out: gl.tensor,
+    dstsf: gl.tensor,
+    rounding: gl.tensor,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    BK: gl.constexpr,
+    HOME_EXPERTS: gl.constexpr,
+) -> None:
+    group_n = gl.program_id(1)
+    group_k = gl.program_id(0)
+    expert = gl.program_id(2).to(gl.int64)
+    home = expert
+    if HOME_EXPERTS:
+        # Guest slot E+i holds the donor's expert i. Only the Philox
+        # counter uses its home index, all tensor accesses use the slot.
+        home = gl.where(expert < HOME_EXPERTS, expert, expert - HOME_EXPERTS)
+        rounding = rounding + 2 * expert
+    _requantize_tile(
+        packed,
+        sf,
+        outer,
+        out,
+        dstsf,
+        rounding,
+        expert,
+        expert,
+        home,
+        group_n,
+        group_k,
+        N,
+        K,
+        BK,
+    )
 
 
 def requantize_nvfp4_adjoint(

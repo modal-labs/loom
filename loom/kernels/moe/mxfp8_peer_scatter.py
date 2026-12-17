@@ -10,7 +10,7 @@ from torch import Tensor
 
 from ...numerics import DType
 from ..rounding_rng import RoundingReservation, SeedGenerator
-from .blockscaled import NativePeerWeight
+from .blockscaled import NativeNVFP4Weight, NativePeerWeight
 from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvfp4_peer_scatter import _compile
 
@@ -68,6 +68,25 @@ def scatter_input_grad(
     if m == 0:
         return
     with torch.cuda.device(grad.device):
+        q, scales = (
+            cast_mxfp8_rows(grad, cu, rounding=rounding)
+            if scales is None
+            else (grad, scales)
+        )
+        if isinstance(bank, NativeNVFP4Weight) and bank.routed_rng is not None:
+            from .nvfp4_routed_adjoint import routed_nvfp4_adjoint
+
+            routed_nvfp4_adjoint(
+                q,
+                scales,
+                cu,
+                bank,
+                bank.routed_rng,
+                gate=True,
+                slots=slots,
+                out=peer_tensor,
+            )
+            return
         capability = torch.cuda.get_device_capability(grad.device)
         config = blockscaled_default_config(m, n, capability[0])
         # A 192-column tile reduces scatter4 epilogue time on large, aligned
@@ -81,11 +100,6 @@ def scatter_input_grad(
             config.cluster_m,
             False,
             fmt=DType.MXFP8,
-        )
-        q, scales = (
-            cast_mxfp8_rows(grad, cu, rounding=rounding)
-            if scales is None
-            else (grad, scales)
         )
         weight = bank.materialize_adjoint(rounding_rng=weight_rng)
         fn(

@@ -158,3 +158,22 @@ def test_cuda_document_streams_match_cpu() -> None:
         torch.stack([g.reserve(4).seed for g in actual]).cpu(),
         torch.stack([g.reserve(4).seed for g in reference]),
     )
+
+
+def test_cp_peers_share_weight_seed_and_disjoint_activation_counters() -> None:
+    leader, peer = SeedGenerator((1 << 64) - 1), SeedGenerator(308)
+    ids = torch.tensor([51, 51, 52])
+    seeds = peer.document_seeds(ids, 5, seed=leader.seed_tensor())
+    assert torch.equal(seeds, leader.document_seeds(ids, 5))
+    assert not torch.equal(seeds, peer.document_seeds(ids, 5))
+    addresses = torch.tensor([(93 << 42) | i for i in (7, (1 << 35) + 7, 7)])
+    rng = peer.for_routes(torch.stack((seeds, addresses), 1))
+    down = rng.reserve_rounding(3 * 64)
+    gate = rng.reserve_rounding(3 * 128)
+    assert torch.equal(down.seed, seeds.view(torch.uint64))
+    assert torch.equal(gate.seed, down.seed)
+    assert down.block_offset.tolist() == [7 << 20, (1 << 55) + (7 << 20), 7 << 20]
+    assert gate.block_offset.tolist() == [
+        i + (1 << 62) for i in down.block_offset.tolist()
+    ]
+    assert peer.state_dict() == {"seed": 308, "block_offset": 0}

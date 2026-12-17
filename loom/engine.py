@@ -8,7 +8,7 @@ import secrets
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import accumulate, repeat
 from time import perf_counter
 from typing import Any, cast
@@ -22,6 +22,8 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp_layout import aligned_document_lengths, document_zigzag_spans
+from .layers.adapter_routing import AdapterRouting, ExpertDocuments
+from .layers.expert_gradients import ExpertGradients
 from .multimodal import ImageBatch, ImageFeatures
 from .parallelism import (
     ContextShard,
@@ -768,6 +770,115 @@ def _validate_inputs(
     return total
 
 
+def _document_routing(
+    module: nn.Module,
+    batch: Microbatch,
+    prepared: dict,
+    context_group: dist.ProcessGroup | None,
+) -> AdapterRouting | None:
+    """Build one schedule for the whole decoder, including the expert peers."""
+    if not getattr(module, "document_lora", False):
+        return None
+    degree = context_group.size() if context_group is not None else 1
+    ids = prepared["input_ids"]
+    cp = prepared["context_parallel"]
+    packed = cp.packed if cp is not None else prepared["packed"]
+    if cp is not None and packed is None and ids.size(0) == 1:
+        # A plain CP row uses clipped positions on its right padding.
+        # Recurrent stacks recover global positions from the pack.
+        # Even masked rows can change expert routing and SR offsets.
+        length = batch.input_ids.size(1)
+        positions = torch.arange(cp.global_length, device=ids.device)
+        packed = PackedDocuments(
+            (cp.global_length,),
+            positions.clamp_max_(length - 1)[None],
+            real_lengths=(length,),
+        )
+        prepared["context_parallel"] = replace(cp, packed=packed)
+    widths = (
+        tuple(n // degree for n in packed.physical_lengths)
+        if packed is not None
+        else (ids.size(1),) * ids.size(0)
+    )
+    slots = prepared["adapter_slots"]
+    routing = AdapterRouting.from_documents(
+        slots if slots is not None else torch.zeros_like(ids),
+        widths,
+        batch._slots or (0,) * len(widths),
+    )
+    ep: ExpertParallel | None = getattr(module, "expert_parallel", None)
+    rng = getattr(module, "rounding_rng", None) if torch.is_grad_enabled() else None
+    keys = seed = None
+    if rng is not None:
+        keys = torch.tensor(batch._document_keys, dtype=torch.int64, device="cpu").to(
+            ids.device, non_blocking=True
+        )
+        if context_group is not None:
+            # CP peers share one weight draw per document. Only the
+            # token position differs between their activation draws.
+            wire = torch.cat((rng.seed_tensor()[None], keys))
+            dist.broadcast(wire, group=context_group, group_src=0)
+            seed, keys = wire[0], wire[1:]
+    if ep is not None or hasattr(module, "expert_banks") or rng is not None:
+        routing = replace(
+            routing,
+            experts=ExpertDocuments.prepare(
+                routing,
+                ep.group if ep is not None else None,
+                degree,
+                getattr(module, "num_adapters"),
+                rounding_rng=rng,
+                document_keys=keys,
+                seed=seed,
+                cp_rank=context_group.rank() if context_group is not None else 0,
+            ),
+        )
+    return routing
+
+
+class _DocumentGradients:
+    """Keep local and expert-owner gradients ordered across microbatches."""
+
+    def __init__(
+        self, model: nn.Module, params: list[list[nn.Parameter]], cp: int, ep: int
+    ) -> None:
+        self.params = params
+        self.experts: ExpertGradients | None = None
+        if getattr(model, "document_lora", False) and cp % ep:
+            from .layers.expert_lora import ExpertLoRA
+
+            # EP spans independent data sources. Expert owners also see
+            # documents from remote packs, unlike the dense projections.
+            experts = {
+                p
+                for m in model.modules()
+                if isinstance(m, ExpertLoRA)
+                for p in m.parameters(recurse=False)
+            }
+            self.params = [[p for p in slot if p not in experts] for slot in params]
+            self.experts = ExpertGradients(
+                [[p for p in slot if p in experts] for slot in params]
+            )
+
+    @contextmanager
+    def batch(self, batch: dict, routing: AdapterRouting | None) -> Generator[dict]:
+        if routing is None:
+            yield batch
+            return
+        with routing.accumulate_documents(self.params) as route:
+            if self.experts is None:
+                yield dict(batch, adapter_slots=route)
+                return
+            schedule = route.experts
+            assert schedule is not None
+            sources = tuple(
+                tuple(slot for slot, _ in docs) for docs in schedule.sources
+            )
+            with self.experts.accumulate(sources) as weights:
+                route = replace(route, experts=replace(schedule, weights=weights))
+                yield dict(batch, adapter_slots=route)
+
+
 def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
     """Lease the shared graph pool for one complete training microbatch."""
     graphs = getattr(model, "_moe_graphs", None)
@@ -901,16 +1012,36 @@ def train_step(
     else:
         measure = timer
 
+    documents = None
+    if getattr(model, "document_lora", False):
+        from .adapters import parameters_by_slot
+
+        ep = getattr(model, "expert_parallel", None)
+        documents = _DocumentGradients(
+            model,
+            parameters_by_slot(model, optimizer),
+            context_group.size() if context_group is not None else 1,
+            ep.group.size() if ep is not None else 1,
+        )
     optimizer.zero_grad(set_to_none=True)
     losses = []
     for i, batch in enumerate(batches):
         last = i + 1 == len(batches)
+        routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
+            _invariant_matmul()
+            if documents is not None and device.type == "cuda"
+            else nullcontext(),
             _moe_replay(model),
+            (
+                documents.batch(batch, routing)
+                if documents is not None
+                else nullcontext(batch)
+            ) as model_batch,
         ):
             with measure("forward"):
-                loss, value = _sft_objective(model, batch, head_chunk_size, scale)
+                loss, value = _sft_objective(model, model_batch, head_chunk_size, scale)
             with measure("backward"):
                 loss.backward()
         # Release AccumulateGrad before the next forward. The shared expert

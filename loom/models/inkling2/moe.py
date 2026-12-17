@@ -17,7 +17,7 @@ from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..moe import run_document_experts
+from ..moe import run_packed_experts
 
 if TYPE_CHECKING:
     from safetensors import safe_open
@@ -249,7 +249,7 @@ class MoE(nn.Module):
         ids, scores = self.gate(rows)
         routing = current_adapter_routing()
         if routing is not None and routing.experts is not None:
-            return run_document_experts(
+            return run_packed_experts(
                 self.plan,
                 routing,
                 rows,

@@ -12,6 +12,7 @@ from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .activation import _gate_terms, _swiglu
 from .gated_mxfp8_backward import _save_preact_mxfp8
+from .grouped_linear import DocumentFactors, FactorGradient
 
 
 @triton.jit
@@ -76,8 +77,11 @@ def activate_and_save(
     return act, mixed, scales
 
 
-class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
+class _ActivationCtx(
+    FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None]
+):
     activation: str
+    gradient: FactorGradient | None
 
 
 class _CheckpointedActivation(Function):
@@ -93,10 +97,14 @@ class _CheckpointedActivation(Function):
         dtype: DType,
         down_a: Tensor | None,
         offsets: Tensor | None,
+        gradient: FactorGradient | None,
+        document_cu: Tensor | None,
+        edge: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
         ctx.activation = activation
+        ctx.gradient = gradient
         act, saved, scales = activate_and_save(pre, gate, up, activation, dtype)
-        ctx.save_for_backward(saved, scales, down_a, offsets)
+        ctx.save_for_backward(saved, scales, down_a, offsets, document_cu)
         low = None
         if down_a is not None:
             from ..quack import gemm
@@ -109,15 +117,15 @@ class _CheckpointedActivation(Function):
     def backward(
         ctx: _ActivationCtx, grad: Tensor, dlow: Tensor | None
     ) -> tuple[Tensor | None, ...]:
-        saved, scales, down_a, offsets = ctx.saved_tensors
-        dr = replay = dda = None
+        saved, scales, down_a, offsets, document_cu = ctx.saved_tensors
+        dr = replay = dda = edge = None
         if dlow is not None:
             from ..quack import gemm
 
             assert down_a is not None and offsets is not None
             dlow = dlow.contiguous()
             dr = gemm(dlow, down_a, cu_seqlens_m=offsets, tuned=False)
-            if ctx.needs_input_grad[5]:
+            if ctx.needs_input_grad[5] or ctx.needs_input_grad[-1]:
                 replay = torch.empty_like(dr)
         dpre = torch.empty_like(saved, dtype=grad.dtype)
         dg = du = None
@@ -143,8 +151,11 @@ class _CheckpointedActivation(Function):
             )
         if replay is not None:
             assert dlow is not None and offsets is not None
-            dda = gemm(dlow.T, replay, cu_seqlens_k=offsets, tuned=False)
-        return dpre, dg, du, None, None, dda, None
+            if ctx.gradient is not None:
+                edge = ctx.gradient.project(dlow, replay, document_cu)
+            else:
+                dda = gemm(dlow.T, replay, cu_seqlens_k=offsets, tuned=False)
+        return dpre, dg, du, None, None, dda, None, None, None, edge
 
 
 def checkpointed_activation(
@@ -156,6 +167,8 @@ def checkpointed_activation(
     *,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
+    documents: DocumentFactors | None = None,
+    document_cu: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Save one interleaved gate/up tensor and replay the down adapter input."""
     if dtype not in (DType.MXFP8, DType.BF16):
@@ -172,7 +185,7 @@ def checkpointed_activation(
     # caller's ordinary adapter projection on the returned activation.
     if pre.dtype != torch.bfloat16:
         down_a = None
-    offsets = None
+    offsets = gradient = edge = None
     rank = 0
     if down_a is not None:
         if ends is None:
@@ -182,8 +195,21 @@ def checkpointed_activation(
         down_a = down_a.to(pre.dtype).contiguous()
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
+        if documents is not None:
+            down_a = down_a.detach()
+            gradient = documents.gradient(4)
+            edge = documents.edges[4]
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, dtype, down_a, offsets
+            pre.contiguous(),
+            gate,
+            up,
+            activation,
+            dtype,
+            down_a,
+            offsets,
+            gradient,
+            document_cu,
+            edge,
         )
     return act, low[:, :rank] if low is not None else None

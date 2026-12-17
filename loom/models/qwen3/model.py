@@ -52,7 +52,7 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-        self.document_lora = len(configs) > 1
+        self.document_lora = bool(configs)
         for layer in self.decoder_layers():
             layer.self_attn.batch_invariant = self.document_lora
 

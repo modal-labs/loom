@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -20,9 +20,11 @@ from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
+    from ..kernels.moe.grouped_linear import DocumentFactors
     from ..kernels.moe.native_peer import NativePeerPlan
     from ..kernels.moe.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
+    from .adapter_routing import DocumentRoutes
 
 
 def gated_moe_flops(
@@ -85,6 +87,7 @@ def _project_source(
     rows: Tensor,
     lora: tuple[Tensor, ...],
     adapter_slots: Tensor | None = None,
+    documents: DocumentFactors | None = None,
 ) -> Tensor:
     gate_a, _, up_a, _, _, _ = lora
     with torch.profiler.record_function("loom.moe.source_lora_A"):
@@ -92,7 +95,10 @@ def _project_source(
             from .mixed_lora import project_by_adapter
 
             return project_by_adapter(
-                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots
+                rows,
+                torch.cat((gate_a, up_a), dim=1),
+                adapter_slots,
+                documents=documents,
             )
         return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
 
@@ -272,6 +278,7 @@ def run_moe(
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
     rounding_rng: SeedGenerator | None = None,
+    routes: DocumentRoutes | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
     """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
@@ -311,15 +318,12 @@ def run_moe(
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
-    if rounding_rng is not None:
-        from ..kernels.moe.torch_mlp import is_native_weight
-
-        # Bind the owner before replication so guests receive its Philox state.
-        if is_native_weight(gate_up):
-            gate_up = gate_up.with_rounding_rng(rounding_rng)
-        if is_native_weight(down):
-            down = down.with_rounding_rng(rounding_rng)
-    elif batch is not None and batch.replay is not None and torch.is_grad_enabled():
+    if (
+        rounding_rng is None
+        and batch is not None
+        and batch.replay is not None
+        and torch.is_grad_enabled()
+    ):
         # Shared graph replay captures the original generator's device address.
         if events is not None:
             raise ValueError("MoE replay requires layer profiling to be disabled")
@@ -335,9 +339,45 @@ def run_moe(
             gate_up_bias,
             down_bias,
             lora,
+            routes,
         )
         if output is not None:
             return output
+    documents = routes.factors if routes is not None else None
+    # Frozen experts also group the CP shards of a document together to
+    # share the stochastic weight transpose. They have no adapter GEMMs.
+    placement_slots = adapter_slots
+    if lora is None:
+        adapter_slots = None
+    route_keys = routed_keys = None
+    if routes is not None and routes.rng is not None:
+        from ..kernels.moe.placement import row_bound
+        from ..kernels.moe.route_keys import source_route_keys
+
+        assert routes.seeds is not None
+        route_keys = source_route_keys(expert_ids, routes.seeds)
+        rows = expert_ids.numel()
+        if plan._peer is not None:
+            assert batch is not None
+            rows = row_bound(
+                batch.max_tokens * expert_ids.size(1),
+                plan._peer.experts_per_rank,
+                128 if plan._peer.align_experts else 1,
+            )
+        routed_keys = route_keys.new_empty(rows, 2)
+        # Stable sorting creates at most one run of a document's rows per
+        # source and expert. Leave room for a rotated prefix and padding.
+        rounding_rng = routes.rng.for_routes(
+            routed_keys, max_runs_per_expert=routes.capacity + 2
+        )
+    if rounding_rng is not None:
+        from ..kernels.moe.torch_mlp import is_native_weight
+
+        # Bind the owner before replication so guests receive its Philox state.
+        if is_native_weight(gate_up):
+            gate_up = gate_up.with_rounding_rng(rounding_rng)
+        if is_native_weight(down):
+            down = down.with_rounding_rng(rounding_rng)
     if plan.group is not None:
         from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
         from ..kernels.moe.native_peer import PeerBank, native_peer_moe
@@ -359,7 +399,9 @@ def run_moe(
             else peer.route.max_slots
         )
         adapters = 1
-        if adapter_slots is not None:
+        if routes is not None:
+            adapters = routes.capacity
+        elif adapter_slots is not None:
             assert lora is not None
             adapters = lora[0].size(0)
         capture = peer.capture
@@ -369,11 +411,28 @@ def run_moe(
             plan.group,
             max_routes,
             adapters=adapters,
-            adapter_slots=adapter_slots,
+            owner_gradients=documents is not None and torch.is_grad_enabled(),
+            adapter_slots=placement_slots,
             alignment=128 if peer.align_experts else 1,
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
+        if routes is not None and documents is None:
+            placement = replace(
+                placement, ends=placement.ends[adapters - 1 :: adapters].contiguous()
+            )
+        if documents is not None and torch.is_grad_enabled():
+            from ..kernels.moe.owner_gradients import OwnerGradients
+
+            documents = replace(
+                documents,
+                owner=OwnerGradients.prepare(
+                    placement,
+                    pool,
+                    max_rows=peer.route.route_buffer.numel(),
+                    max_width=max(peer.hidden, down.shape[-1]) + peer.rank,
+                ),
+            )
         if not plan._kernel_options:
             view.reload = ExpertReload.for_trainable(
                 pool, placement.replicas, gate_up, down
@@ -406,6 +465,9 @@ def run_moe(
                 down,
                 plan=view,
                 placement=placement,
+                documents=documents,
+                route_keys=route_keys,
+                routed_keys=routed_keys,
                 activation=plan.activation,
                 ordered_bf16_sum=plan.ordered_bf16_sum,
                 lora=lora,
@@ -420,6 +482,8 @@ def run_moe(
     if adapter_slots is not None and plan._mixed_mlp is not None:
         options["backend"] = plan._backend
         local_mlp = plan._mixed_mlp
+    if documents is not None:
+        options["documents"] = documents
     if gate_up_bias is not None:
         options["gate_up_bias"] = gate_up_bias
     if down_bias is not None:
@@ -437,6 +501,9 @@ def run_moe(
             down,
             plan=view.route,
             placement=placement,
+            documents=documents,
+            route_keys=route_keys,
+            routed_keys=routed_keys,
             lora=lora,
             local_mlp=local_mlp,
             options=options,
@@ -453,6 +520,9 @@ def run_moe(
         lora=lora,
         adapter_slots=adapter_slots,
         local_mlp=local_mlp,
+        documents=documents,
+        route_keys=route_keys,
+        routed_keys=routed_keys,
         options=options,
         events=events,
     )
@@ -470,6 +540,9 @@ def _grouped_routes(
     adapter_slots: Tensor | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, Any],
+    documents: DocumentFactors | None,
+    route_keys: Tensor | None,
+    routed_keys: Tensor | None,
     events: dict[str, torch.cuda.Event] | None,
 ) -> Tensor:
     """Group local rows by expert and adapter, then restore token order."""
@@ -481,6 +554,8 @@ def _grouped_routes(
             events[name] = event
 
     adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
+    if documents is not None:
+        adapters = documents.slots.numel()
     top_k = expert_ids.size(1)
     keys = (
         expert_ids
@@ -488,6 +563,9 @@ def _grouped_routes(
         else expert_ids.long() * adapters + adapter_slots[:, None]
     )
     values, order = keys.flatten().sort(stable=True)
+    if route_keys is not None:
+        assert routed_keys is not None
+        torch.index_select(route_keys, 0, order, out=routed_keys)
     boundaries = torch.arange(
         1, gate_up.shape[0] * adapters + 1, device=expert_ids.device
     )
@@ -510,7 +588,7 @@ def _grouped_routes(
     reduced = None
     if lora is not None:
         mark("A_start")
-        reduced = _project_source(states, lora, adapter_slots)
+        reduced = _project_source(states, lora, adapter_slots, documents)
         mark("A_end")
     fuse_local = False
     if plan._backend == "cute":

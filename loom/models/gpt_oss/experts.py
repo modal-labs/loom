@@ -16,7 +16,7 @@ from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
 
-from ..moe import expert_operands, run_document_experts
+from ..moe import expert_operands, run_packed_experts
 from .packed import PackedExperts, packed_expert_formats
 
 if TYPE_CHECKING:
@@ -235,7 +235,7 @@ def routed_forward(
     routing = current_adapter_routing()
     with torch.autocast(hidden_states.device.type, enabled=False):
         if routing is not None and routing.experts is not None:
-            out = run_document_experts(
+            out = run_packed_experts(
                 plan,
                 routing,
                 rows,

@@ -248,10 +248,22 @@ class Model(nn.Module, ABC):
                 and training_gpu_family(input_ids.device) is not None
             )
             batch = None
-            # Document-wise EP supplies each call's own width and adapter.
-            # The whole-pack graph has a different placement and reduction.
-            whole_pack = routing is None or routing.experts is None
-            if whole_pack and self.expert_parallel is not None:
+            if routing is not None and routing.experts is not None:
+                # The document schedule already contains each EP source's
+                # token count and active adapters. No second exchange needed.
+                sources = routing.experts.sources
+                group = (
+                    self.expert_parallel.group
+                    if self.expert_parallel is not None
+                    else None
+                )
+                batch = ExpertBatch(
+                    group,
+                    max(sum(n for _, n in docs) for docs in sources),
+                    tuple(sorted({s for docs in sources for s, _ in docs})),
+                    reserved_rank=self._expert_lora_capacity,
+                )
+            elif self.expert_parallel is not None:
                 group = self.expert_parallel.group
                 same_pack = (
                     context_parallel is not None
@@ -265,7 +277,7 @@ class Model(nn.Module, ABC):
                     same_pack=same_pack,
                     exact=graphs is not None and graphs.active and graphs.exact,
                 )
-            elif whole_pack and (variable or (graphs is not None and graphs.active)):
+            elif variable or (graphs is not None and graphs.active):
                 active = (
                     tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
                 )

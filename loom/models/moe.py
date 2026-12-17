@@ -13,9 +13,7 @@ from loom.block_scaled_tensor import BlockScaledModule
 from loom.kernels.moe.router import gather_scores, sigmoid_topk
 from loom.layers.adapter_routing import (
     AdapterRouting,
-    ExpertBatch,
     current_adapter_routing,
-    use_expert_batch,
 )
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.gated_mlp import gated_mlp
@@ -198,7 +196,7 @@ class ExpertBank(BlockScaledModule):
             scores = gather_scores(scores, order)
         routing = current_adapter_routing()
         if routing is not None and routing.experts is not None:
-            return run_document_experts(
+            return run_packed_experts(
                 plan,
                 routing,
                 x,
@@ -224,7 +222,7 @@ class ExpertBank(BlockScaledModule):
         )
 
 
-def run_document_experts(
+def run_packed_experts(
     plan: MoEPlan,
     routing: AdapterRouting,
     x: Tensor,
@@ -238,54 +236,30 @@ def run_document_experts(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    """Keep placement, replication and gradient reductions local to a document."""
+    """Dispatch the entire pack, with document boundaries for dW and SR."""
     schedule = routing.experts
     assert schedule is not None
-    generators = schedule.generators(layer_index)
-    results = []
-    widths = [width for _, width in schedule.sources[schedule.local]]
-    local_rows = zip(
-        x.split(widths), indices.split(widths), scores.split(widths), strict=True
+    factors = documents = None
+    if adapter is not None:
+        # The forward and dX use one copy of each active adapter. The
+        # document edges carry dW without copying a bank per document.
+        with torch.no_grad():
+            factors, _ = adapter.routed_factors(indices, plan.group)
+        if factors is not None:
+            documents = adapter.document_factors(routing, factors)
+    return run_moe(
+        plan,
+        x,
+        indices,
+        scores,
+        gate_up,
+        down,
+        gate_up_bias=gate_up_bias,
+        down_bias=down_bias,
+        lora=factors,
+        adapter_slots=schedule.token_documents,
+        routes=schedule.routes(documents, layer_index),
     )
-    index = 0
-    for source, documents in enumerate(schedule.sources):
-        for slot, width in documents:
-            local = source == schedule.local
-            if local:
-                rows, ids, gates = next(local_rows)
-            else:
-                # The peer kernels require a nonempty source. These
-                # fixed zero rows contribute neither loss nor gradients.
-                n = min(width, 2)
-                rows = x.new_zeros((n, x.size(1)))
-                ids = indices.new_zeros((n, indices.size(1)))
-                gates = scores.new_zeros(ids.shape)
-            factors = None
-            if adapter is not None:
-                weights = (
-                    schedule.weights[index]
-                    if schedule.weights
-                    else routing.weights(index)
-                )
-                factors = adapter.document_factors(slot, weights)
-            with use_expert_batch(ExpertBatch(plan.group, width, (slot,))):
-                out = run_moe(
-                    plan,
-                    rows,
-                    ids,
-                    gates,
-                    gate_up,
-                    down,
-                    gate_up_bias=gate_up_bias,
-                    down_bias=down_bias,
-                    lora=factors,
-                    rounding_rng=generators[index] if generators else None,
-                )
-            # Retain every peer's backward collectives, even when it
-            # owns experts but has no local rows in this call.
-            results.append(out if local else out[:0])
-            index += 1
-    return torch.cat(results) if len(results) > 1 else results[0]
 
 
 class RoutedModel(Model):

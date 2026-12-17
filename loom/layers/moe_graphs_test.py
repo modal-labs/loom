@@ -9,23 +9,47 @@ import torch.distributed as dist
 from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import check_moe_replay, small_gpt_oss_config
 from loom.adapters import set_adapter_layout
-from loom.engine import PackedDocuments, _forward_batch, _loss_sum, prepare_microbatch
+from loom.engine import PackedDocuments, _moe_replay
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
 from loom_miles.forward import miles_forward
 
 
-def _token_forward(model: torch.nn.Module, batch: dict) -> torch.Tensor:
-    # A custom forward with token slots uses the whole-pack graph. Native
-    # multi-LoRA supplies a document schedule with separate rounding streams.
-    return _forward_batch(model, batch, head_chunk_size=0)
+@pytest.mark.gpu(sm_min=90)
+def test_switch_between_token_and_document_graphs() -> None:
+    pytest.importorskip("quack")
+    from loom.models.gpt_oss.model import GptOss
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    cfg = small_gpt_oss_config()
+    cfg.hidden_size = cfg.intermediate_size = 256
+    cfg.head_dim = 64
+    model = GptOss(cfg, device=device, dtype=torch.bfloat16)
+    model.attach_adapters((LoRAConfig(8),))
+    ids = torch.randint(cfg.vocab_size, (1, 256), device=device)
+    batch = Microbatch(ids, packed=PackedDocuments.from_lengths((96, 160), device))
+    with Trainer(model, TrainingConfig(microbatch_tokens=256)) as trainer:
+
+        def tokens() -> torch.Tensor:
+            with _moe_replay(model):
+                loss = model(ids).float().square().mean()
+                loss.backward()
+            return loss.detach()
+
+        def documents() -> torch.Tensor:
+            return trainer.forward_backward(batch)["loss_sum"]
+
+        # The token count and adapter slot stay the same across transitions.
+        for backward in (tokens, documents, tokens):
+            backward()
+            trainer.zero_grad()
+            assert check_moe_replay(trainer, backward) == 2 * cfg.num_hidden_layers
+            trainer.zero_grad()
 
 
-def _token_loss(logits: torch.Tensor, batch: dict) -> torch.Tensor:
-    return _loss_sum(logits, batch, head_chunk_size=0)
-
-
-def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) -> None:
+def _multi_lora(
+    trainer: Trainer, device: torch.device, vocab: int, peer: bool, layers: int
+) -> None:
     from torch.cuda.graphs import register_graph_capture_start_hook
 
     trainer.add_adapter(LoRAConfig(8), slot=0, seed=13)
@@ -33,10 +57,8 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
     trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
 
     # Discover one slot. Exact graphs keep the same total as spans change.
-    initial = prepare_microbatch(
-        Microbatch(torch.randint(vocab, (1, 384), device=device)), trainer.context_group
-    )
-    trainer.forward_backward(initial, _token_loss)
+    initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
+    trainer.forward_backward(initial)
     trainer.optim_step()
 
     def check(*slots: int) -> None:
@@ -48,12 +70,11 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
             packed=PackedDocuments.from_lengths(lengths, device),
             adapter_slots=torch.tensor(slots, device=device),
         )
-        batch = prepare_microbatch(mb, trainer.context_group)
-        check_moe_replay(
-            trainer,
-            lambda: trainer.forward_backward(batch, _token_loss)["loss"],
-            allow_unused=True,
+        replays = check_moe_replay(
+            trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
         )
+        # One forward and one backward submission per layer, even for repeated slots.
+        assert replays == 2 * layers
         for i, params in enumerate(trainer._params):
             if i not in slots:
                 assert all(p.grad is None for p in params)
@@ -78,7 +99,7 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
 
     # A new adapter mix or rank must reuse the graphs warmed by slot zero.
     with register_graph_capture_start_hook(lambda _: pytest.fail("recaptured MoE")):
-        for mix in [(0,), (0, 1), (1, 2), (0, 1, 2), (2,)]:
+        for mix in [(0,), (0, 0, 1), (0, 1), (1, 2), (0, 1, 2), (2,)]:
             check(*mix)
         trainer.remove_adapter(slot=0)
         trainer.add_adapter(LoRAConfig(36 if peer else 4), slot=0, seed=23)
@@ -136,11 +157,13 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     def batch(n: int) -> Microbatch:
         return Microbatch(torch.randint(cfg.vocab_size, (1, n), device=device))
 
-    forward = {"miles": miles_forward, "multi": _token_forward}.get(case)
+    forward = miles_forward if case == "miles" else None
     with Trainer(model, config, forward_fn=forward) as trainer:
         torch.manual_seed(271 + rank // layout.cp)
         if case == "multi":
-            _multi_lora(trainer, device, cfg.vocab_size, layout.ep > 1)
+            _multi_lora(
+                trainer, device, cfg.vocab_size, layout.ep > 1, cfg.num_hidden_layers
+            )
         elif case == "miles":
             _miles(trainer, device, cfg.vocab_size, rank)
         elif case == "buckets":

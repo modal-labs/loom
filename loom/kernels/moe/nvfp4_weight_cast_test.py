@@ -162,3 +162,70 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
         in_counter_order(actual.qdata.mT.view(torch.uint8)),
         expected.view(torch.uint8),
     )
+
+
+@pytest.mark.parametrize("k,n", [(128, 256), (224, 160)])
+def test_routed_adjoint_matches_document_transposes(
+    k: int, n: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.moe import nvfp4_routed_adjoint
+    from loom.kernels.moe.blockscaled import NativeNVFP4Weight, _project
+    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.rounding_rng import SeedGenerator
+
+    # Force multiple workspace tiles and a partially occupied final tile.
+    monkeypatch.setattr(nvfp4_routed_adjoint, "_WORKSPACE_BYTES", 4 * k * n)
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(3837)
+    rng = SeedGenerator(1023, device)
+    w = torch.randn(3, k, n, device=device, generator=generator)
+    data = InklingPackedWeight.quantize(w, DType.NVFP4)
+    bank = NativeNVFP4Weight.prepare(data)
+    cu = torch.tensor([0, 182, 182, 356], device=device, dtype=torch.int32)
+    routes = torch.arange(356, device=device)
+    # The executor has three guest slots from a different rank.
+    expert = 47 + (routes >= 182).long() * 2
+    seeds = rng.document_seeds(routes[:3], 43)
+    keys = torch.stack((seeds[routes // 120], (expert << 42) | routes), 1)
+    grad = torch.randn(356, k, device=device, dtype=torch.bfloat16, generator=generator)
+    q, scales = cast_mxfp8_rows(grad, cu)
+    slots = torch.randperm(len(grad), device=device, dtype=torch.int32)
+    unused = slots[-1].clone()
+    slots[-1] = -1
+    for gate in (False, True):
+        dst = grad.new_full((len(grad), n), 17) if gate else None
+
+        def project() -> torch.Tensor:
+            return nvfp4_routed_adjoint.routed_nvfp4_adjoint(
+                q,
+                scales,
+                cu,
+                bank,
+                rng.for_routes(keys, max_runs_per_expert=5),
+                gate=gate,
+                slots=slots if gate else None,
+                out=dst,
+            )
+
+        project()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = project()
+        # Replay with different run boundaries, short runs at partial tiles
+        # and one document spanning multiple complete rows of tiles.
+        keys[:, 0] = seeds[((routes % 178 - 134).clamp_min(0) // 17 + gate) % 3]
+        if gate:
+            keys[-1] = 0  # EP padding has a zero key and no scatter destination.
+        graph.replay()
+        if gate:
+            assert (actual[unused] == 17).all()
+            actual = actual[slots]
+        for seed in seeds:
+            ref_rng = SeedGenerator(int(seed.item()) % (1 << 64), device)
+            ref_rng.reserve_rounding(16 * ((2 + gate) << 62) + 47 * k * n)
+            reference = _project(
+                grad, cu, bank.materialize_adjoint(rounding_rng=ref_rng)
+            )
+            pick = keys[:, 0] == seed
+            torch.testing.assert_close(actual[pick], reference[pick], rtol=0, atol=0)

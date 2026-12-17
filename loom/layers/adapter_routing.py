@@ -18,25 +18,51 @@ from torch import Tensor
 from ..kernels.autograd import Function, FunctionCtx
 
 if TYPE_CHECKING:
+    from ..kernels.moe.grouped_linear import DocumentFactors
     from ..kernels.rounding_rng import SeedGenerator
     from .moe_graphs import MoEGraphs
 
 
+@dataclass(frozen=True, slots=True)
+class DocumentRoutes:
+    """Inputs to one packed MoE invocation, including its backward graph."""
+
+    factors: DocumentFactors | None
+    rng: SeedGenerator | None
+    seeds: Tensor | None  # [local tokens, 2], layer seed and document-relative row
+    capacity: int
+
+
 @dataclass(frozen=True)
 class ExpertDocuments:
-    """Ordered (slot, local width) pairs for each CP group sharing the experts."""
+    """EP-wide document numbers and local token positions shared by all layers."""
 
     sources: tuple[tuple[tuple[int, int], ...], ...]
-    local: int
+    order: tuple[int, ...]
+    slots: Tensor
+    token_documents: Tensor
     weights: tuple[Mapping[Tensor, Tensor], ...] = ()
     rounding_rng: SeedGenerator | None = None
-    document_keys: Tensor | None = None
+    local_keys: Tensor | None = None
+    positions: Tensor | None = None
+    contiguous_positions: Tensor | None = None
+    seed: Tensor | None = None
 
-    def generators(self, layer_index: int) -> tuple[SeedGenerator, ...] | None:
-        if self.rounding_rng is None or not torch.is_grad_enabled():
-            return None
-        assert self.document_keys is not None
-        return self.rounding_rng.for_documents(self.document_keys, layer_index)
+    def routes(
+        self, factors: DocumentFactors | None, layer_index: int
+    ) -> DocumentRoutes:
+        rng = self.rounding_rng
+        seeds = None
+        if rng is not None:
+            assert self.local_keys is not None and self.positions is not None
+            seeds = torch.stack(
+                (
+                    rng.document_seeds(self.local_keys, layer_index, seed=self.seed),
+                    self.positions,
+                ),
+                dim=1,
+            )
+        return DocumentRoutes(factors, rng, seeds, self.slots.numel())
 
     @classmethod
     def prepare(
@@ -44,43 +70,81 @@ class ExpertDocuments:
         routing: AdapterRouting,
         group: dist.ProcessGroup | None,
         cp: int,
+        adapters: int,
         *,
         rounding_rng: SeedGenerator | None = None,
         document_keys: Tensor | None = None,
+        seed: Tensor | None = None,
+        cp_rank: int = 0,
     ) -> ExpertDocuments:
         docs = tuple((slot, stop - start) for slot, start, stop in routing.spans)
-        if group is None or cp % group.size() == 0:
-            # Peers share a pack and each owns equal widths of every document.
-            return cls(
-                (docs,), 0, rounding_rng=rounding_rng, document_keys=document_keys
+        sources = (docs,)
+        start = 0
+        if group is not None and cp % group.size():
+            # Independent data sources need a common numbering. The source
+            # sends the layer seed with the route, so exchange only geometry.
+            size = routing.slots.new_tensor(len(docs), dtype=torch.int64)
+            dist.all_reduce(size, op=dist.ReduceOp.MAX, group=group)
+            local = size.new_zeros((int(size), 2))
+            local[: len(docs)] = local.new_tensor(docs)
+            gathered = local.new_empty((group.size(), *local.shape))
+            dist.all_gather_single(gathered.flatten(0, 1), local, group=group)
+            layouts = {}
+            ranks = dist.get_process_group_ranks(group)
+            for rank, rows in zip(ranks, gathered.tolist(), strict=True):
+                layouts.setdefault(
+                    rank // cp, tuple((slot, width) for slot, width in rows if width)
+                )
+            sources = tuple(layouts.values())
+            start = sum(
+                len(s) for s in sources[: list(layouts).index(dist.get_rank() // cp)]
             )
 
-        # Carry each source's document keys in the same collective as its
-        # expert schedule. Local pack offsets can differ across EP ranks.
-        size = routing.slots.new_tensor(len(docs), dtype=torch.int64)
-        dist.all_reduce(size, op=dist.ReduceOp.MAX, group=group)
-        local = size.new_zeros((int(size), 3))
-        local[: len(docs), :2] = local.new_tensor(docs)
-        if document_keys is not None:
-            local[: len(docs), 2] = document_keys
-        gathered = local.new_empty((group.size(), *local.shape))
-        dist.all_gather_single(gathered.flatten(0, 1), local, group=group)
-        sources = {}
-        keys = []
-        ranks = dist.get_process_group_ranks(group)
-        for i, (rank, rows) in enumerate(
-            zip(ranks, gathered[:, :, :2].tolist(), strict=True)
-        ):
-            if rank // cp not in sources:
-                source = tuple((slot, width) for slot, width in rows if width)
-                sources[rank // cp] = source
-                if document_keys is not None:
-                    keys.append(gathered[i, : len(source), 2])
+        # Stable sort by adapter. Each source's documents stay in input order
+        # and the grouped projections can share one matrix per adapter.
+        all_slots = [s for source in sources for s, _ in source]
+        order = tuple(sorted(range(len(all_slots)), key=all_slots.__getitem__))
+        inverse = [0] * len(order)
+        for i, doc in enumerate(order):
+            inverse[doc] = i
+        # Leave an empty segment for the CUDA graph's padded token rows.
+        capacity = 1 + max(4, 1 << (len(order) - 1).bit_length())
+        slots = [all_slots[i] for i in order]
+        slots.extend([adapters - 1] * (capacity - len(slots)))
+        numbers = inverse[start : start + len(docs)]
+        starts = [lo for _, lo, _ in routing.spans]
+        metadata = torch.tensor(
+            [*slots, *numbers, *starts], dtype=torch.int64, device="cpu"
+        ).to(routing.slots.device, non_blocking=True)
+        padded, ids, offsets = metadata.split((capacity, len(docs), len(docs)))
+        rows = torch.arange(routing.slots.numel(), device=metadata.device)
+        segment = torch.searchsorted(offsets, rows, right=True) - 1
+        tokens = ids.index_select(0, segment)
+        keys = positions = contiguous = None
+        if rounding_rng is not None:
+            assert document_keys is not None
+            keys = document_keys.index_select(0, segment)
+            positions = rows - offsets.index_select(0, segment)
+            if cp > 1:
+                # Undo the document-relative zigzag. Rank r holds the r-th
+                # chunk and its mirror at the other end of each document.
+                halves = offsets.diff(append=offsets.new_tensor([rows.numel()])) // 2
+                half = halves.index_select(0, segment)
+                # Recurrent stacks own adjacent pairs of chunks instead.
+                contiguous = positions + (2 * cp_rank) * half
+                positions += (
+                    torch.where(positions < half, cp_rank, 2 * cp - 2 - cp_rank) * half
+                )
         return cls(
-            tuple(sources.values()),
-            list(sources).index(dist.get_rank() // cp),
+            sources,
+            order,
+            padded,
+            tokens,
             rounding_rng=rounding_rng,
-            document_keys=torch.cat(keys) if keys else None,
+            local_keys=keys,
+            positions=positions,
+            contiguous_positions=contiguous,
+            seed=seed,
         )
 
 
@@ -98,6 +162,15 @@ class AdapterRouting:
 
     def weights(self, index: int) -> Mapping[Tensor, Tensor]:
         return self.document_weights[index] if self.document_weights else {}
+
+    def contiguous(self) -> AdapterRouting:
+        """Keep the same spans, with rounding keyed by contiguous document rows."""
+        experts = self.experts
+        if experts is None or experts.contiguous_positions is None:
+            return self
+        return replace(
+            self, experts=replace(experts, positions=experts.contiguous_positions)
+        )
 
     @cached_property
     def ends(self) -> Tensor:

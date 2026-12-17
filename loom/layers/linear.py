@@ -362,7 +362,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         return update
 
     def forward(self, x: Tensor) -> Tensor:
-        routing = current_adapter_routing() if self.num_adapters > 1 else None
+        routing = current_adapter_routing()
         if x.is_cuda and routing is not None:
             result = _contiguous_projections(x, (self,))
             if result is not None:
@@ -490,7 +490,7 @@ def bf16_adapters(
         or not _plain_bf16(layer, allow_fp8_block=allow_fp8_block)
     ):
         return None
-    routing = current_adapter_routing() if layer.num_adapters > 1 else None
+    routing = current_adapter_routing()
     if routing is None:
         if not layer.rank:
             return None
@@ -578,7 +578,7 @@ def _contiguous_projections(
         for layer in layers
     ):
         return None
-    routing = current_adapter_routing() if layers[0].num_adapters > 1 else None
+    routing = current_adapter_routing()
     nrows = x.numel() // x.shape[-1]
     if routing is None:
         spans = ((0, 0, nrows),)
@@ -696,7 +696,6 @@ def project_attention_qkv(
         and x.dtype == torch.bfloat16
         and all(
             type(p) is LoRALinear
-            and p.num_adapters > 1
             and p.weight.dtype == torch.bfloat16
             and not p.weight.requires_grad
             for p in projections

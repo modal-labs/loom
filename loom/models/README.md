@@ -35,29 +35,37 @@ late chunk (zigzag).
 peer access. The [MoonEP-style planner](../kernels/moe/placement.py) balances
 expert assignments so routing skew doesn't increase saved preactivation memory.
 
-### Multi-adapter training
+### Batch invariance for LoRA
 
-With multiple LoRA slots, the native `Trainer.forward` and
-`Trainer.forward_backward` paths keep a document's scores and its adapter's
-gradients independent of other adapters' packing. Keep the same ordered
-documents, masks and data-rank assignment for the target adapter between
-optimizer steps. Tests use fixed hardware, parallelism and precision. A custom
-loss that combines documents can still couple their gradients.
+The native `Trainer.forward` and `Trainer.forward_backward` paths use
+document boundaries by default, including with a single LoRA slot.
+Reordering or resizing other adapters' documents preserves a document's
+scores and its adapter's gradients. Keep the target adapter's own documents
+in the same order, with the same masks and data-rank assignment for each
+update. Tests hold hardware, parallelism and precision fixed. A custom loss
+that combines documents can couple their gradients. Standalone SFT uses a
+global token mean, so changing the number of labels changes its scale.
 
 Pass a tuple of stable strings or integers as `Microbatch.document_ids`,
 one per packed document or input row. For example, use
 `document_ids=("req-73/0", "req-73/1")` for two repetitions of one request.
-Loom derives independent Philox streams from the model's rank-local seed,
-document ID and logical layer, including repeated passes in Inkling. With
-stochastic rounding, reuse IDs to replay a gradient. Omitting them samples
-fresh IDs once per microbatch, which Loom preserves when it sorts or splits
-the documents. Use explicit IDs to replay across separately constructed
-microbatches and restarts.
+Loom derives independent Philox streams from the document ID, logical layer
+(including repeated passes in Inkling) and the seed on the first rank of the
+document's CP group. With stochastic rounding, reuse IDs to replay a gradient.
+When IDs are omitted, Loom samples fresh ones at microbatch construction
+and preserves them through sorting and splitting. Use explicit IDs to replay
+across separately constructed microbatches and restarts.
 
-All models run the decoder on the pack. Routed layers still dispatch experts
-separately for each document to keep expert placement, stochastic rounding
-and the order of gradient additions stable. This disables whole-pack MoE
-graph replay and costs throughput on packs of many short documents.
+Each MoE layer dispatches the pack once and can replay its CUDA graphs
+as the document mix changes. With EP, the expert owner reads routed rows
+from its peers and computes each document's LoRA weight gradients in a
+fixed order. This costs peer bandwidth and temporary storage. FSDP still
+shards the base weights. Loom keeps trainable LoRA parameters local to
+each replica or expert owner until the optimizer step, including for a
+single slot. This increases memory use for single-slot FSDP. For NVFP4
+experts with stochastic weight conversion, the backward pass also converts
+a weight transpose for each active expert and document. Short documents
+can make that conversion a significant fraction of the step.
 
 On Blackwell, the routed GDN and KDA paths move context cuts to 64-token
 boundaries within each document and pass FP32 state in rank order. Sliding

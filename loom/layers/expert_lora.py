@@ -11,9 +11,54 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
+from ..kernels.autograd import Function, FunctionCtx
+from ..kernels.moe.grouped_linear import DocumentFactors
+from .adapter_routing import (
+    AdapterRouting,
+    ExpertBatch,
+    current_adapter_routing,
+    expert_batch,
+)
 
 _FACTORS = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+
+
+class _EdgeCtx(FunctionCtx):
+    indices: tuple[int, ...]
+    shapes: tuple[torch.Size, ...]
+    leaves: tuple[bool, ...]
+
+
+class _DocumentEdge(Function):
+    """Route the packed weight adjoint to the original per-document leaves.
+
+    The projection reads the ordinary adapter bank. Only backward needs a
+    document dimension, so the edge itself uses a single scalar of storage.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: _EdgeCtx, shape: torch.Size, indices: tuple[int, ...], *leaves: Tensor
+    ) -> Tensor:
+        ctx.indices = indices
+        ctx.shapes = tuple(p.shape for p in leaves)
+        ctx.leaves = tuple(p.is_leaf for p in leaves)
+        return leaves[0].new_empty(()).expand(shape)
+
+    @staticmethod
+    def backward(ctx: _EdgeCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        values = []
+        for i, shape, leaf in zip(ctx.indices, ctx.shapes, ctx.leaves, strict=True):
+            value = grad[i]
+            if value.shape != shape:
+                value = value[tuple(slice(n) for n in shape)]
+            # AccumulateGrad can adopt a contiguous slice as p.grad, keeping
+            # the entire document bucket alive for every layer. Repeated
+            # slots and narrow views already reduce into separate storage.
+            values.append(
+                value.clone(memory_format=torch.contiguous_format) if leaf else value
+            )
+        return None, None, *values
 
 
 class ExpertLoRA(nn.Module):
@@ -86,12 +131,41 @@ class ExpertLoRA(nn.Module):
         return self if slot == 0 else cast(ExpertLoRA, self.extra_adapters[slot - 1])
 
     def document_factors(
-        self, slot: int, weights: Mapping[Tensor, Tensor]
-    ) -> tuple[Tensor, ...] | None:
-        bank = self.adapter_for_slot(slot)
-        if not bank.rank:
-            return None
-        return tuple(bank._factor(name, weights) for name in _FACTORS)
+        self, routing: AdapterRouting, factors: tuple[Tensor, ...]
+    ) -> DocumentFactors:
+        """Read each active bank once and give every document its own gradient."""
+        schedule = routing.experts
+        assert schedule is not None
+        slots = tuple(s for source in schedule.sources for s, _ in source)
+        indices = []
+        leaves = []
+        if torch.is_grad_enabled():
+            for doc, i in enumerate(schedule.order):
+                bank = self.adapter_for_slot(slots[i])
+                if not bank.rank:
+                    continue
+                weights = (
+                    schedule.weights[i] if schedule.weights else routing.weights(i)
+                )
+                indices.append(doc)
+                leaves.append(tuple(bank._factor(name, weights) for name in _FACTORS))
+
+        def edge(j: int, factor: Tensor) -> Tensor:
+            shape = torch.Size((schedule.slots.numel(), *factor.shape[1:]))
+            if not leaves:
+                # A frozen slot on one source must still enter peer adjoints.
+                return (
+                    factor.new_empty(())
+                    .expand(shape)
+                    .requires_grad_(torch.is_grad_enabled())
+                )
+            return _DocumentEdge.apply(
+                shape, tuple(indices), *(parts[j] for parts in leaves)
+            )
+
+        return DocumentFactors(
+            schedule.slots, tuple(edge(i, w) for i, w in enumerate(factors))
+        )
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None

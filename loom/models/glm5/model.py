@@ -196,7 +196,7 @@ class Glm5(RoutedModel):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs, expert_bank=True)
         self.attach_expert_lora(configs)
-        self.document_lora = len(configs) > 1
+        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:

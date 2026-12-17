@@ -7,15 +7,18 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 
-from .._batch_invariance import check_distributed_packing, check_packing
+from .._batch_invariance import _run, check_distributed_packing, check_packing
 from .model import GptOss, gpt_oss_config
 from .packed import PackedExperts
 
 
-def _model(device: torch.device, *, packed: bool = False) -> GptOss:
+def _model(
+    device: torch.device, *, packed: bool = False, single: bool = False
+) -> GptOss:
     torch.manual_seed(305)
     config = gpt_oss_config("gpt-oss-20b")
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
@@ -35,9 +38,8 @@ def _model(device: torch.device, *, packed: bool = False) -> GptOss:
     for bank in model.expert_banks():
         torch.nn.init.normal_(bank.gate_up_proj_bias, std=0.02)
         torch.nn.init.normal_(bank.down_proj_bias, std=0.02)
-    model.attach_adapters(
-        (LoRAConfig(7), LoRAConfig(16), LoRAConfig(8, train_mlp=False))
-    )
+    configs = (LoRAConfig(7), LoRAConfig(16), LoRAConfig(8, train_mlp=False))
+    model.attach_adapters(configs[:1] if single else configs)
     for name, param in model.named_parameters():
         if "lora_B" in name or name.endswith("_B"):
             torch.nn.init.normal_(param, std=0.02)
@@ -47,6 +49,43 @@ def _model(device: torch.device, *, packed: bool = False) -> GptOss:
 @pytest.mark.gpu(sm_min=90)
 def test_packed_adapter_gradients() -> None:
     check_packing(Parallelism(), _model)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_single_adapter_repacked_with_stochastic_rounding() -> None:
+    _single_adapter(Parallelism())
+
+
+def _single_worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2
+    )
+    try:
+        _single_adapter(Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_single_adapter_repacked_with_fsdp(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_single_worker, args=(peer_store,), nprocs=2)
+
+
+def _single_adapter(layout: Parallelism) -> None:
+    run = partial(
+        _run,
+        layout,
+        factory=partial(_model, packed=True, single=True),
+        target=0,
+        expert_compute=DType.MXFP4,
+    )
+    a, b, c = (0, 113), (0, 273), (0, 89)
+    expected = run((a,), (b,), (c,))
+    masked = (0, 77)
+    torch.testing.assert_close(
+        run((a, masked, b, c), masked=masked), expected, rtol=0, atol=0
+    )
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -73,7 +112,7 @@ def test_expert_rounding_replays_by_request_and_repetition(rounding: str) -> Non
     )
     ids = torch.arange(113, device=device)[None]
     with Trainer(model, config) as trainer:
-        assert trainer.moe_cuda_graph_max_tokens == 0
+        assert trainer.moe_cuda_graph_max_tokens == 256
         assert (
             model.precision_metrics(config, pretrained=False)["expert_grad_rounding"]
             == rounding

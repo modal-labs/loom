@@ -190,7 +190,7 @@ class KimiK3(FP4Model):
                     factors.lora_A.to(device)
                     factors.lora_B.to(device)
         self.attach_expert_lora(configs)
-        self.document_lora = len(configs) > 1
+        self.document_lora = bool(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
