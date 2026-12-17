@@ -40,6 +40,8 @@ def _single_fabric(hosts: int, local: int) -> bool:
         return False
     from cuda.bindings import driver as drv
 
+    # The driver query fails with NOT_INITIALIZED before any CUDA call.
+    torch.cuda.init()
     attr = drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
     return all(
         drv.cuDeviceGetAttribute(attr, i) == (drv.CUresult.CUDA_SUCCESS, 1)

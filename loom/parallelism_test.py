@@ -137,6 +137,7 @@ def test_peer_ep_needs_one_fabric_to_cross_hosts(
     monkeypatch.setenv("WORLD_SIZE", "16")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (10, 0))
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
