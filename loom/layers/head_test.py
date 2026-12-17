@@ -184,9 +184,10 @@ def test_combined_head_mixed_adapters_and_updated_weights(
 
 
 @pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("adapted", [True, False])
 @_deterministic_training()
 @_lora_matmul()
-def test_chunked_head_packed_adapter_matches_standalone() -> None:
+def test_chunked_head_packed_adapter_matches_standalone(adapted: bool) -> None:
     torch.manual_seed(441)
     base = torch.nn.Linear(6144, 2176, bias=False, device="cuda", dtype=torch.bfloat16)
     head = LoRALinear(
@@ -202,10 +203,13 @@ def test_chunked_head_packed_adapter_matches_standalone() -> None:
         labels = ids[:, start:stop]
         route = AdapterRouting.from_tokens(slots[:, start:stop], labels, 3)
         with use_adapter_routing(route):
-            return chunked_target_logprobs(states[:, start:stop], head, labels, 128)
+            return chunked_target_logprobs(
+                states[:, start:stop], head if adapted else base, labels, 128
+            )
 
     packed = scores(0, 435)
-    for lo, hi in ((0, 43), (43, 172), (172, 177), (177, 435)):
+    # Cover a single prediction and a one-row tail after two full chunks.
+    for lo, hi in ((0, 43), (43, 45), (43, 172), (172, 177), (177, 435)):
         torch.testing.assert_close(
             packed[:, lo : hi - 1], scores(lo, hi), rtol=0, atol=0
         )

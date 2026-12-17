@@ -40,7 +40,12 @@ class HeadLogprobs(Function):
         b: Tensor | None,
         ends: Tensor | None,
     ) -> Tensor:
-        logits = torch.mm(inputs, weight.T, out_dtype=torch.float32)
+        # A one-row tail can select GEMV with a different reduction order.
+        # Keep this token on the same GEMM path as its packed counterpart.
+        rows = inputs
+        if inputs.size(0) == 1:
+            rows = inputs.expand(2, -1).contiguous()
+        logits = torch.mm(rows, weight.T, out_dtype=torch.float32)[: inputs.size(0)]
         if b is not None:
             from quack.gemm_interface import gemm_add_inplace
 
