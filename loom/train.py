@@ -6,7 +6,7 @@ import atexit
 import math
 import os
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,6 +28,7 @@ from .engine import (
     _forward_batch,
     _invalid_adapter_slots,
     _lora_batch,
+    _lora_matmul,
     _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
@@ -413,6 +414,12 @@ class Trainer[Batch = dict]:
             routing,
         )
 
+    def _custom_matmul(self) -> AbstractContextManager[None]:
+        # A host-provided forward bypasses _lora_batch, including its split-K guard.
+        return (
+            _lora_matmul() if getattr(self.model, "num_adapters", 0) else nullcontext()
+        )
+
     @torch.no_grad()
     @_deterministic_training()
     def forward(self, microbatch: Microbatch | Batch) -> Tensor:
@@ -420,7 +427,8 @@ class Trainer[Batch = dict]:
         if not self._active:
             raise RuntimeError("Enter the Trainer context before scoring")
         if self.forward_fn is not None:
-            return self.forward_fn(self.model, cast(Batch, microbatch))
+            with self._custom_matmul():
+                return self.forward_fn(self.model, cast(Batch, microbatch))
         batch, order, routing = self._prepare_batch(microbatch)
         with _lora_batch(self.model, batch, routing, sr_seed=None) as model_batch:
             output = _forward_batch(self.model, model_batch, self.head_chunk_size)
@@ -451,7 +459,7 @@ class Trainer[Batch = dict]:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            with _moe_replay(self.model):
+            with self._custom_matmul(), _moe_replay(self.model):
                 return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
 
         batch, _, routing = self._prepare_batch(microbatch)

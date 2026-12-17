@@ -168,6 +168,10 @@ python -m loom_miles.train \
 
 Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
 
+For synchronous multi-LoRA training, add `--multi-lora-n-adapters 2` alongside `--lora-rank`. Set `"metadata": {"adapter_slot": 0}` or `"metadata": {"adapter_slot": 1}` on each training prompt. The default single-turn text rollout selects `miles_lora` or `miles_lora_1` in SGLang and carries the same slot through packed training, including zigzag CP. Evaluation defaults to slot 0.
+
+Slots share the rank, targets, loss normalization, learning rate schedule and published weight version. Loom clips gradients and maintains Adam state separately for each slot. Use the default weight transfer protocol. Custom generation and conversion hooks must set the request's `lora_path` and the training batch's `adapter_slots` consistently. See [the default hooks](loom_miles/rollout.py).
+
 With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches can leave the GPUs waiting on kernel launches.
 
 ## Run ShareGPT SFT
