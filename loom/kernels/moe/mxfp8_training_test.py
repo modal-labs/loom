@@ -274,6 +274,8 @@ def _peer_worker(rank: int, store: str) -> None:
         for x, w, y, ref, ref_w, owner, slot in pending:
             dy = torch.randn_like(y)
             actual = y, *torch.autograd.grad(y, (x, w), dy)
+            # dW stays in the transposed master's storage order.
+            assert actual[2].mT.is_contiguous()
             dx, dw = torch.autograd.grad(ref, (x, ref_w), dy)
             total = dw[slot].float().contiguous()
             dist.all_reduce(total)

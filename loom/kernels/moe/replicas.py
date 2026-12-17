@@ -120,6 +120,9 @@ class ReplicaPool:
 
     def reduce(self, grad: Tensor, ids: Tensor) -> Tensor:
         """Reuse the guest scratch, returning a gradient owned by the home rank."""
+        # Reduce a transposed bank's gradient in its own storage order.
+        if grad.ndim > 2 and not grad.is_contiguous() and grad.mT.is_contiguous():
+            return self.reduce(grad.mT, ids).mT
         home, guest = grad.chunk(2)
         home = home.contiguous()
         buf = self._reserve("parameters", guest.nbytes, guest.device)
@@ -203,10 +206,7 @@ class _Replica(Function):
     @staticmethod
     def backward(ctx: _ReplicaCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
         (ids,) = ctx.saved_tensors
-        # Reduce a transposed bank's gradient in its own storage order.
-        flip = grad.ndim > 2 and not grad.is_contiguous() and grad.mT.is_contiguous()
-        out = ctx.pool.reduce(grad.mT if flip else grad, ids)
-        return out.mT if flip else out, None, None, None
+        return ctx.pool.reduce(grad, ids), None, None, None
 
 
 def _replica_bytes(home_bytes: int) -> int:

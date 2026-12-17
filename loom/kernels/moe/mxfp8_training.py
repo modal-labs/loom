@@ -253,6 +253,7 @@ class _ProjectionCtx(
 ):
     replicas: _Replicas | None
     weight_shape: tuple[int, ...]
+    transposed: bool
     weight_dtype: torch.dtype
     grad_rng: SeedGenerator | None
 
@@ -272,6 +273,7 @@ class _Projection(Function):
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         ctx.weight_shape = tuple(master.shape)
+        ctx.transposed = not master.is_contiguous() and master.mT.is_contiguous()
         ctx.weight_dtype = master.dtype
         ctx.grad_rng = grad_rng
         ctx.replicas = replicas
@@ -359,13 +361,19 @@ class _Projection(Function):
                     cu // 32
                     + torch.arange(cu.numel(), device=cu.device, dtype=cu.dtype)
                 ) * 32
+                # Match a transposed master's storage so dW accumulates contiguously.
+                (a, sa), (b, sb) = (vy, ys), (vx, vs)
+                if ctx.transposed:
+                    (a, sa), (b, sb) = (b, sb), (a, sa)
                 dw = gemm(
-                    _operand(vy.T, ys, -1),
-                    _operand(vx, vs, -2),
+                    _operand(a.T, sa, -1),
+                    _operand(b, sb, -2),
                     cu_seqlens_k=padded,
                     out_dtype=ctx.weight_dtype,
                     tuned=False,
                 )
+                if ctx.transposed:
+                    dw = dw.mT
                 if replicas is not None:
                     dw = replicas.pool.reduce(dw, replicas.ids)
         return dx, dw, None, None, None, None
