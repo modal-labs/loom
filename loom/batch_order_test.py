@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -89,6 +90,18 @@ def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])
     assert b.adapter_slots.tolist() == [0, 1, 2]
+
+
+def test_padding_call_preserves_rounding_seed() -> None:
+    batch = Microbatch(torch.arange(4)[None], sr_seed=42)
+    # A peer needs a second call. This rank has no more documents to split.
+    with patch(
+        "torch.distributed.all_reduce", side_effect=lambda calls, **_: calls.fill_(2)
+    ):
+        batches, packs = order_adapter_microbatches([batch], group=Mock())
+    assert packs == [(0,), ()]
+    assert [b.sr_seed for b in batches] == [42, 42]
+    assert batches[1].loss_mask is not None and not batches[1].loss_mask.any()
 
 
 @reference_attention()

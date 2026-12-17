@@ -803,7 +803,7 @@ def _lora_batch(
     rounding = nullcontext()
     if sr_seed is not None and rng is not None:
         rank = dist.get_rank() if dist.is_initialized() else 0
-        rounding = rng.fork(sr_seed ^ rank)
+        rounding = rng.fork(sr_seed, rank=rank)
     with _lora_matmul(), rounding:
         yield dict(batch, adapter_slots=routing)
 

@@ -221,7 +221,10 @@ def order_adapter_microbatches(
             else None
         )
         empty = Microbatch(
-            ids, torch.zeros_like(ids, dtype=torch.bool), adapter_slots=slots
+            ids,
+            torch.zeros_like(ids, dtype=torch.bool),
+            adapter_slots=slots,
+            sr_seed=last.source.sr_seed,
         )
         result.extend([empty] * (count - len(result)))
         packs.extend([()] * (count - len(packs)))

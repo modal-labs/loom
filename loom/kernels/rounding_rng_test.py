@@ -133,6 +133,12 @@ def test_fork_preserves_training_cursor() -> None:
     rng = SeedGenerator(182)
     rng.reserve_rounding(40)
     before = rng.state_dict()
+    with rng.fork(42, rank=1):
+        draws = rng.reserve(16).uniform()
+    with rng.fork(43):
+        assert not torch.equal(draws, rng.reserve(16).uniform())
+    with rng.fork(42, rank=1):
+        assert torch.equal(draws, rng.reserve(16).uniform())
     with pytest.raises(RuntimeError, match="interrupted"), rng.fork(2**64 - 1):
         assert rng.state_dict() == {"seed": 2**64 - 1, "block_offset": 0}
         rng.reserve_rounding(64)

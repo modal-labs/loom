@@ -272,17 +272,22 @@ class SeedGenerator:
         return RoundingReservation(token, num_values, blocks)
 
     @contextmanager
-    def fork(self, seed: int) -> Generator[None]:
+    def fork(self, seed: int, *, rank: int = 0) -> Generator[None]:
         """Replay ordered draws without advancing the training cursor.
 
         Update the existing allocation so CUDA graphs see the temporary state.
         The caller owns the generator for the duration of this microbatch.
         """
+        # Give each rank 2**48 Philox blocks per microbatch. XORing rank
+        # into the seed would reuse draws for (seed=42, rank=1) and (43, 0).
+        offset = _unsigned64(rank << 48, "rank offset")
         saved = self._state.clone()
         try:
             self._state.copy_(
                 torch.tensor(
-                    [_unsigned64(seed, "seed"), 0], dtype=torch.uint64, device="cpu"
+                    [_unsigned64(seed, "seed"), offset],
+                    dtype=torch.uint64,
+                    device="cpu",
                 ),
                 non_blocking=True,
             )
