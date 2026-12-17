@@ -19,15 +19,31 @@ def _validate_lora(args: argparse.Namespace) -> None:
 
     from . import inkling2, qwen, routed
 
-    if args.multi_lora_n_adapters:
+    slots = args.multi_lora_n_adapters
+    if slots < 0 or (slots and not args.lora_rank):
         raise ValueError(
-            "Loom's Miles actor supports a single adapter per training job"
+            "--multi-lora-n-adapters requires a nonnegative count and --lora-rank"
         )
     if args.lora_adapter_path or args.lora_adapter_convert_save:
         raise ValueError("Use --load to resume a Loom training checkpoint")
     if args.lora_rank < 0:
         raise ValueError("--lora-rank must be nonnegative")
+    # Miles' multi_lora flag selects Tinker, disabling live weight updates
+    # and ordinary RL loss normalization. Loom uses its slot count directly.
     args.multi_lora = False
+    if slots > 1:
+        if args.update_weight_transfer_mode == "http-lora":
+            raise ValueError("http-lora supports a single rollout adapter")
+        if args.allgather_cp:
+            raise ValueError(
+                "Miles adapter slots require zigzag CP. Remove --allgather-cp"
+            )
+        if not args.custom_generate_function_path:
+            args.custom_generate_function_path = "loom_miles.rollout.generate"
+        if not args.custom_convert_samples_to_train_data_path:
+            args.custom_convert_samples_to_train_data_path = (
+                "loom_miles.rollout.convert_samples_to_train_data"
+            )
     args.lora_type = args.lora_type or "canonical_lora"
     if not args.lora_rank:
         return
@@ -173,6 +189,7 @@ def patch_miles() -> None:
     detect = arguments.parse_args_train_backend
     load = fsdp_args.load_fsdp_args
     validate = arguments.validate_lora_args
+    parse_sglang = arguments.SglangConfig.parse_args
     blockers = arguments._compute_skip_actor_forward_only_blockers
     create = TrainerSpec.create
 
@@ -244,6 +261,20 @@ def patch_miles() -> None:
             )
         args.train_env_vars = env
 
+    def rollout_config(cls: type, args: argparse.Namespace) -> tuple[Any, Any]:
+        config, scaling = parse_sglang(args)
+        env = getattr(args, "train_env_vars", None) or {}
+        if env.get("LOOM_MILES_BACKEND") == "1" and args.multi_lora_n_adapters > 1:
+            # Miles hardcodes one live adapter unless a server group overrides
+            # it. Attention DP pins all adapters and needs one unpinned slot.
+            for model in config.models:
+                if model.update_weights:
+                    for group in model.server_groups:
+                        pinned = config.get_value("attn_dp_size", group) > 1
+                        capacity = args.multi_lora_n_adapters + int(pinned)
+                        group.overrides.setdefault("max_loras_per_batch", capacity)
+        return config, scaling
+
     @wraps(blockers)
     def skip_blockers(args: argparse.Namespace) -> list[str]:
         # validate_backend has already renamed the backend and marked the run.
@@ -267,6 +298,7 @@ def patch_miles() -> None:
     setattr(arguments, "parse_args_train_backend", detect_backend)
     setattr(fsdp_args, "load_fsdp_args", load_backend)
     setattr(arguments, "validate_lora_args", validate_backend)
+    setattr(arguments.SglangConfig, "parse_args", classmethod(rollout_config))
     setattr(arguments, "_compute_skip_actor_forward_only_blockers", skip_blockers)
     setattr(TrainerSpec, "create", classmethod(create_spec))
     setattr(TrainerSpec, "_loom_patched", True)

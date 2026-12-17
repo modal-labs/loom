@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import aligned_document_lengths
+from loom.layers.adapter_routing import AdapterRouting
 from loom.models.gpt_oss import GptOss
 from loom.models.inkling2 import Inkling2
 from loom.models.moe import RoutedModel
@@ -26,9 +27,8 @@ def _context_shard(
         or batch.get("cu_seqlens_host") is None
         or batch.get("position_ids") is None
         or batch.get("cu_seqlens") is None
-        or batch.get("adapter_slots") is not None
     ):
-        raise ValueError("Loom CP requires single-policy zigzag THD with positions")
+        raise ValueError("Loom CP requires zigzag THD with positions")
     lengths = tuple(batch["total_lengths"])
     # Each document is padded before splitting into two chunks per rank.
     # Miles may also append an independent, fully masked alignment segment.
@@ -97,16 +97,18 @@ def miles_forward(
             count = int(bound.item())
         if count > model.peer_tokens_per_rank:
             model.reserve_peer_workspace(1 << (count - 1).bit_length())
-    if cp_group is not None:
-        shard = _context_shard(batch, tokens, cp_group)
-        return model(tokens, context_parallel=shard)
 
-    slots = batch.get("adapter_slots")
+    # Miles sends the same batch to the policy and the unadapted reference.
+    adapters = getattr(model, "num_adapters", 0)
+    slots = batch.get("adapter_slots") if adapters else None
+    if adapters > 1 and slots is None:
+        raise ValueError("Multi-LoRA Miles batches require adapter_slots")
+    ids: tuple[int, ...] = ()
     order = list(range(len(lengths)))
     restore: list[int] | None = None
     if slots is not None:
-        # Miles supplies one adapter ID per document, including in THD layout.
-        slots = torch.as_tensor(slots, device=tokens.device)
+        # Miles supplies one host adapter ID per document, including in THD layout.
+        slots = torch.as_tensor(slots, device="cpu")
         if slots.shape != (len(lengths),) or slots.dtype not in (
             torch.int32,
             torch.int64,
@@ -114,18 +116,35 @@ def miles_forward(
             raise ValueError(
                 "Miles adapter_slots must contain one integer ID per document"
             )
-        slot_ids = slots.tolist()
-        order = sorted(order, key=slot_ids.__getitem__)
+        ids = tuple(slots.tolist())
+        if min(ids) < 0 or max(ids) >= adapters:
+            raise ValueError(f"Miles adapter_slots must be in [0, {adapters})")
+        order = sorted(order, key=ids.__getitem__)
         if any(i != doc for i, doc in enumerate(order)):
+            if cp_group is not None:
+                raise ValueError("Miles zigzag CP requires sorted adapter_slots")
             restore = [0] * len(order)
             for sorted_row, original_row in enumerate(order):
                 restore[original_row] = sorted_row
-            slots = slots[order]
+            ids = tuple(ids[i] for i in order)
 
-    def forward(rows: Tensor) -> Tensor:
-        if slots is None:
-            return model(rows)
-        return model(rows, adapter_slots=slots[:, None].expand_as(rows))
+    def routing(widths: tuple[int, ...]) -> AdapterRouting:
+        # The masked alignment tail belongs to the last adapter in Miles.
+        owners = (*ids, ids[-1]) if len(widths) > len(ids) else ids
+        rows = torch.repeat_interleave(
+            tokens.new_tensor(owners),
+            tokens.new_tensor(widths),
+            output_size=sum(widths),
+        )
+        return AdapterRouting.from_documents(rows, widths, owners)
+
+    if cp_group is not None:
+        shard = _context_shard(batch, tokens, cp_group)
+        if not ids:
+            return model(tokens, context_parallel=shard)
+        assert shard.packed is not None
+        widths = tuple(n // cp_group.size() for n in shard.packed.physical_lengths)
+        return model(tokens, context_parallel=shard, adapter_slots=routing(widths))
 
     width = tokens.size(1)
     boundaries = batch.get("cu_seqlens_host")
@@ -138,9 +157,11 @@ def miles_forward(
             raise ValueError(
                 "Expected complete CP=1 Miles BSHD rows or THD cu_seqlens_host"
             )
-        if restore is None:
-            return forward(tokens)
-        return forward(tokens[order])[restore]
+        if not ids:
+            return model(tokens)
+        rows = tokens[order] if restore is not None else tokens
+        logits = model(rows, adapter_slots=routing((width,) * len(lengths)))
+        return logits[restore] if restore is not None else logits
 
     ends = tuple(accumulate(lengths, initial=0))
     padding = width - ends[-1]
@@ -149,24 +170,34 @@ def miles_forward(
         raise ValueError(
             "Expected CP=1 Miles THD boundaries for whole documents and any tail padding"
         )
-    if slots is None:
-        if positions is None:
+    # Miles already sorts documents. Only direct callers with unsorted slots
+    # need a permutation and its inverse. Leave the masked tail at the end.
+    widths = (*lengths, padding) if padding else tuple(lengths)
+    if positions is None:
+        if not ids:
             raise ValueError("Packed Miles input requires position_ids")
-        # Preserve Miles' alignment tail as a separate masked document.
-        widths = (*lengths, padding) if padding else tuple(lengths)
-        packed = PackedDocuments(widths, positions.to(tokens.device))
+        starts = torch.repeat_interleave(
+            tokens.new_tensor(expected[:-1]),
+            tokens.new_tensor(widths),
+            output_size=width,
+        )
+        positions = (torch.arange(width, device=tokens.device) - starts)[None]
+    else:
+        positions = positions.to(tokens.device)
+    if restore is not None:
+        if padding:
+            order.append(len(lengths))
+            restore.append(len(lengths))
+        columns = torch.arange(width, device=tokens.device).split(widths)
+        permutation = torch.cat([columns[i] for i in order])
+        tokens = tokens.index_select(1, permutation)
+        positions = positions.index_select(1, permutation)
+        widths = tuple(widths[i] for i in order)
+    packed = PackedDocuments(widths, positions)
+    if not ids:
         return model(tokens, packed=packed)
-
-    # Group whole documents for the adapter kernels, then undo the permutation
-    # before Miles selects response tokens. Never expand a pack to B x max_len.
-    documents = tokens[0, : ends[-1]].split(lengths)
-    widths = tuple(lengths[i] for i in order)
-    rows = torch.cat([documents[i] for i in order]).unsqueeze(0)
-    ids = torch.cat([slot.expand(n) for slot, n in zip(slots, widths, strict=True)])
-    packed = PackedDocuments.from_lengths(widths, tokens.device)
-    logits = model(rows, packed=packed, adapter_slots=ids.unsqueeze(0))
-    pieces = logits[0].split(widths)
-    result = [pieces[i] for i in restore] if restore is not None else list(pieces)
-    if padding:
-        result.append(logits.new_zeros((padding, logits.size(-1))))
-    return torch.cat(result).unsqueeze(0)
+    logits = model(tokens, packed=packed, adapter_slots=routing(widths))
+    if restore is None:
+        return logits
+    pieces = logits.split(widths, dim=1)
+    return torch.cat([pieces[i] for i in restore], dim=1)
