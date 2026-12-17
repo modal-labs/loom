@@ -156,7 +156,6 @@ class PeerPlan:
     max_width: int
     max_slots: int
     route_pointers: torch.Tensor
-    barrier_flag: torch.Tensor
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
     gather_stream: torch.cuda.Stream | None = None
 
@@ -165,7 +164,9 @@ class PeerPlan:
         return self.buffers[2][0]
 
     def synchronize(self) -> None:
-        dist.all_reduce(self.barrier_flag, group=self.group)
+        # The shared signal pad fences all preceding peer accesses on this
+        # stream, including writes to the separate score and route buffers.
+        self.buffers[0][1].barrier()
 
     def stage(
         self, rows: Tensor, scores: Tensor | None = None, extra: Tensor | None = None
@@ -231,7 +232,6 @@ def prepare_peer_plan(
         max_width,
         max_slots,
         rptrs,
-        torch.zeros(1, device=device),
         gate_chunk_rows=gate_chunk_rows,
         gather_stream=torch.cuda.Stream(device)
         if gate_chunk_rows is not None

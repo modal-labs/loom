@@ -121,6 +121,10 @@ class Model(nn.Module, ABC):
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
 
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        """Checkpoint parameters outside the differentiable language model."""
+        return set()
+
     def precision_metrics(
         self, config: TrainingConfig, *, pretrained: bool
     ) -> dict[str, object]:

@@ -374,6 +374,8 @@ def _check_bf16(dev: torch.device) -> None:
     prepared._peer.gate_chunk_rows = 73
     row = torch.arange(t, device=dev)
     ids = torch.stack(((row + rank) % e, torch.full_like(row, e + 1)), dim=-1).int()
+    # Both routes belong to rank 0, so rank 1 must reload guest weights for dX.
+    hot_ids = torch.stack((row % e, (row + 1) % e), dim=-1).int()
     x = torch.randn(t, h, device=dev, dtype=torch.bfloat16, requires_grad=True)
     dy = torch.randn_like(x)
     scores = torch.rand(t, k, device=dev, requires_grad=True)
@@ -440,7 +442,7 @@ def _check_bf16(dev: torch.device) -> None:
                 y = run_moe(
                     prepared if peer else reference,
                     x,
-                    ids,
+                    hot_ids if train else ids,
                     scores,
                     w1,
                     w2,

@@ -11,6 +11,7 @@ from .train import (
     DEFAULT_MICROBATCH_TOKENS,
     DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
     ActivationCheckpointing,
+    TrainingConfig,
 )
 
 DEFAULT_LORA_RANK = 32
@@ -99,6 +100,12 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         choices=(DType.BF16, DType.MXFP8),
         default=DType.BF16,
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
+    )
+    parser.add_argument(
+        "--offload-optimizer-state",
+        action=argparse.BooleanOptionalAction,
+        default=TrainingConfig.offload_optimizer_state,
+        help="keep AdamW moments in pinned host memory between updates (default: off)",
     )
     add_moe_graph_argument(parser)
 

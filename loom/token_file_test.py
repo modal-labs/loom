@@ -16,6 +16,7 @@ from loom.token_file import (
     load_token_file,
     pack_file_rows,
     plan_file_batches,
+    plan_packed_batches,
     plan_ragged_batches,
 )
 from loom.train import ActivationCheckpointing
@@ -77,11 +78,17 @@ def test_ordered_file_packing_keeps_source_tokens_and_labels_across_dp() -> None
     doc_lengths = [n for pack in layout for n in pack]
     recovered = []
     for rank in range(2):
-        packs, physical, (start, stop) = pack_file_rows(
-            doc_lengths, widths, 12, 2, rank
+        packs, physical, (start, stop), sources_order = plan_packed_batches(
+            doc_lengths, widths, 12, 2, rank, document_order=order
         )
         batches = file_microbatches(
-            rows, packs, start, 32, "cpu", packed_widths=physical, document_order=order
+            rows,
+            packs,
+            start,
+            32,
+            "cpu",
+            packed_widths=physical,
+            document_order=sources_order,
         )
         sources = iter(order[start:stop])
         for batch, lengths in zip(batches, packs, strict=True):
@@ -282,13 +289,43 @@ def test_ragged_cli_reports_real_work(
     )
 
 
+def test_simultaneous_packs_balance_aligned_documents_and_preserve_targets() -> None:
+    # In source order the two large documents cannot share a pack. Pairing
+    # each with a short one fits this entire update into one call per rank.
+    lengths = [7, 8, 3, 2]
+    raw = _ragged_rows(lengths)
+    rows = RaggedRows(raw.tokens, raw.offsets, raw.tokens % 2 == 1)
+    seen = []
+    for rank in range(2):
+        layout, widths, (start, _), order = plan_packed_batches(
+            lengths, lengths, 13, 2, rank, alignment=4
+        )
+        assert widths == [(8, 4)] and order is not None
+        (batch,) = file_microbatches(
+            rows, layout, start, 32, "cpu", packed_widths=widths, document_order=order
+        )
+        assert batch.loss_mask is not None
+        expected = batch.input_ids % 2 == 1
+        expected[0, [0, 8]] = False  # The first token of each document has no target.
+        assert torch.equal(batch.loss_mask, expected)
+        for i, tokens in zip(order, batch.input_ids[0].split(widths[0]), strict=True):
+            assert tokens[: lengths[i]].tolist() == list(
+                range(raw.offsets[i], raw.offsets[i + 1])
+            )
+        seen.extend(order)
+    assert sorted(seen) == list(range(len(lengths)))
+
+
 def test_partial_packs_balance_concurrent_calls_across_dp() -> None:
     # Three greedy packs need four nonempty calls, with six tokens per pack possible.
     lengths = [2] * 6 + [6, 6]
     loads = []
     seen = []
     for rank in range(2):
-        layout, widths, (start, stop) = pack_file_rows(lengths, lengths, 10, 2, rank)
+        layout, widths, (start, stop), order = plan_packed_batches(
+            lengths, lengths, 10, 2, rank
+        )
+        assert order is None  # Already balanced in source order.
         assert start == len(seen)
         seen.extend(n for pack in layout for n in pack)
         assert stop == len(seen)

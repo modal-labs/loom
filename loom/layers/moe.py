@@ -373,9 +373,10 @@ def run_moe(
         if output is not None:
             return output
     placement = None
+    reload = None
     if plan.group is not None:
         from ..kernels.moe.placement import place_routes
-        from ..kernels.moe.replicas import replicate_experts
+        from ..kernels.moe.replicas import ExpertReload, replicate_experts
 
         if batch is not None:
             max_routes = batch.max_tokens * expert_ids.size(1)
@@ -403,6 +404,16 @@ def run_moe(
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
+        if (
+            plan._replicas is not None
+            and plan.save_preactivation is not None
+            and torch.is_grad_enabled()
+            and isinstance(gate_up, Tensor)
+            and isinstance(down, Tensor)
+            and gate_up.requires_grad
+            and down.requires_grad
+        ):
+            reload = ExpertReload(plan._replicas, placement.replicas, gate_up, down)
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,
             plan.group,
@@ -433,6 +444,7 @@ def run_moe(
             and isinstance(gate_up, PeerBank)
             and isinstance(down, PeerBank)
         ):
+            view.reload = reload
             return native_peer_moe(
                 states,
                 expert_ids,

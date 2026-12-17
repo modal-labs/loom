@@ -10,12 +10,13 @@ from torch.distributed.tensor import DTensor
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.layers.lora_config import LoRAConfig
+from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
 from loom.train import Trainer, sft_step, training_optimizer
 from loom.training_state import TrainingState
 
 
-def _shared_table(rank: int, root: Path) -> None:
+def _cuda_resume(rank: int, root: Path) -> None:
     import torch.distributed as dist
 
     from loom.host_memory import host_writer, shared_pinned_like
@@ -31,6 +32,7 @@ def _shared_table(rank: int, root: Path) -> None:
         device_id=device,
     )
     try:
+        _check_master_resharding(root, device)
         for fsdp in (1, 2):
             model = torch.nn.Linear(4, 4, device=device)
             table = shared_pinned_like(
@@ -64,8 +66,8 @@ def _shared_table(rank: int, root: Path) -> None:
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm_min=90)
-def test_dcp_shared_table_single_writer(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(_shared_table, args=(tmp_path,), nprocs=2)
+def test_dcp_offloaded_moments_and_shared_table_single_writer(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_cuda_resume, args=(tmp_path,), nprocs=2)
 
 
 @pytest.mark.parametrize("optimizer", [torch.optim.Adam, torch.optim.AdamW])
@@ -158,7 +160,7 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
 @pytest.mark.parametrize("active", [(), (0, 0, 2)])
 @pytest.mark.parametrize(
     "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)],
+    ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90))],
 )
 def test_dcp_restores_lazy_adamw_slots(
     tmp_path: Path, active: tuple[int, ...], device: str
@@ -299,29 +301,48 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
     run_cpu_workers(_rounding_resume, str(tmp_path / "store"), str(tmp_path / "ckpt"))
 
 
-def _check_master_resharding(root: Path) -> None:
+def _check_master_resharding(root: Path, device: torch.device) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
     def state(fsdp: int) -> TrainingState:
-        model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16)
+        model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16, device=device)
         torch.nn.init.ones_(model.weight)
         layout = Parallelism(num_gpus=2, fsdp=fsdp)
         return TrainingState(
-            *training_optimizer(model, torch.device("cpu"), 1e-3, parallelism=layout)
+            *training_optimizer(
+                model,
+                device,
+                1e-3,
+                parallelism=layout,
+                offload_optimizer_state=fsdp > 1,
+            )
         )
 
     def update(job: TrainingState) -> None:
         job.optimizer.zero_grad(set_to_none=True)
-        job.model(torch.ones(1, 3, dtype=torch.bfloat16)).sum().backward()
+        job.model(
+            torch.ones(1, 3, dtype=torch.bfloat16, device=device)
+        ).sum().backward()
         job.optimizer.step()
         job.step += 1
 
     def full(job: TrainingState) -> dict[str, torch.Tensor]:
         p = next(job.model.parameters())
-        return {
-            name: t.full_tensor() if isinstance(t, DTensor) else t
-            for name, t in {"weight": p, **job.optimizer.state[p]}.items()
-        }
+        assert isinstance(job.optimizer, MasterAdamW)
+        job.optimizer.synchronize_offload()
+        tensors = {}
+        for name, t in {"weight": p, **job.optimizer.state[p]}.items():
+            if (
+                device.type == "cuda"
+                and isinstance(p, DTensor)
+                and name.startswith("exp_avg")
+            ):
+                assert isinstance(t, DTensor) and t.to_local().is_pinned()
+                assert t.device_mesh == p.device_mesh and t.placements == p.placements
+                t = t.to(device)
+            assert t.device == device
+            tensors[name] = t.full_tensor() if isinstance(t, DTensor) else t
+        return tensors
 
     source = state(1)
     update(source)
@@ -349,7 +370,7 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
     )
     try:
-        _check_master_resharding(root)
+        _check_master_resharding(root, torch.device("cpu"))
 
         def state(*, sharded: bool) -> TrainingState:
             # Odd adapter ranks exercise uneven parameter and moment shards.

@@ -38,7 +38,7 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
 
 ### Full fine-tuning
 
-Use `lora_rank=0` with `weights="pretrained"` to update all decoder weights on [supported models](loom/models/README.md). Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
@@ -266,6 +266,13 @@ Custom models select kernels via `configure_training(config)` and expose blocks 
 `layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
+
+### Optimizer offload
+
+LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
+`--offload-optimizer-state` or `TrainingConfig(offload_optimizer_state=True)`
+to store them in pinned host memory between updates. FP32 master weights
+stay on the GPU. Use `--no-offload-optimizer-state` to disable offload.
 
 ### Mixture of experts
 

@@ -63,6 +63,7 @@ def _worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2)
     try:
         _compare(rank, sparse=True)
+        _compare(rank, sparse=True, flash=True)
         _compare(rank, sparse=False)
     finally:
         dist.destroy_process_group()
@@ -82,7 +83,7 @@ def _expanded(layer: MLA, x: Tensor) -> Tensor:
 
     query = layer.q_b_proj(layer.q_a_layernorm(layer.q_a_proj(x)))
     q, qp = query.unflatten(-1, (layer.heads, -1)).split((layer.nope, layer.extra), -1)
-    latent, kp = layer.kv_a_proj_with_mqa(x).split((512, 64), -1)
+    latent, kp = layer.kv_a_proj_with_mqa(x).split((512, layer.extra), -1)
     kv = layer.kv_b_proj(layer.kv_a_layernorm(latent))
     k, v = kv.unflatten(-1, (layer.heads, -1)).split((layer.nope, layer.value), -1)
     q = torch.cat((q, rotate(qp)), -1)
@@ -96,13 +97,13 @@ def _expanded(layer: MLA, x: Tensor) -> Tensor:
     return layer.o_proj(projected)
 
 
-def _compare(rank: int, *, sparse: bool) -> None:
+def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
     torch.manual_seed(193)
     config = SimpleNamespace(
         num_attention_heads=64 if sparse else 96,
         kv_lora_rank=512,
-        qk_nope_head_dim=192 if sparse else 128,
-        qk_rope_head_dim=64,
+        qk_nope_head_dim=256 if flash else 192 if sparse else 128,
+        qk_rope_head_dim=0 if flash else 64,
         v_head_dim=256 if sparse else 128,
         mla_use_output_gate=not sparse,
         mla_use_nope=not sparse,
@@ -110,6 +111,7 @@ def _compare(rank: int, *, sparse: bool) -> None:
         q_lora_rank=64,
         index_n_heads=32,
         index_head_dim=128,
+        index_kpool=4 if flash else 1,
         index_topk=2048 if sparse else 0,
         indexer_types=["full", "shared"],
         rope_parameters={"rope_theta": 8_000_000.0},
@@ -118,7 +120,15 @@ def _compare(rank: int, *, sparse: bool) -> None:
     layers = [
         MLA(config, i).requires_grad_(False).to(device, torch.bfloat16) for i in (0, 1)
     ]
+    if flash:
+        # GLM-5.3-Flash trains the absorbed key and value projections jointly.
+        # The hard index selection has no gradient from the token loss.
+        first = layers[0].requires_grad_(True)
+        assert first.indexer is not None
+        first.indexer.requires_grad_(False)
     refs = [deepcopy(layer).float() for layer in layers]
+    params = [p for p in layers[0].parameters() if p.requires_grad]
+    ref_params = [p for p in refs[0].parameters() if p.requires_grad]
     docs, widths = (20, 64, 24), (54, 54)
     part = torch.cat(
         [
@@ -137,7 +147,7 @@ def _compare(rank: int, *, sparse: bool) -> None:
     expected = torch.cat(
         [_expanded(refs[1], _expanded(refs[0], row)) for row in x.split(docs, 1)], 1
     )
-    (reference,) = torch.autograd.grad(expected, x, dy.float())
+    reference, *ref_grads = torch.autograd.grad(expected, (x, *ref_params), dy.float())
 
     packed = PackedDocuments.from_lengths(docs, device)
     group = dist.group.WORLD
@@ -158,6 +168,10 @@ def _compare(rank: int, *, sparse: bool) -> None:
         out, shared = layers[1](y, None, shard, cached)
         assert (cached is not None) == sparse
         assert shared is cached
-        (dx,) = torch.autograd.grad(out, local, dy[:, part])
+        dx, *grads = torch.autograd.grad(out, (local, *params), dy[:, part])
     for actual, wanted in ((out, expected[:, part]), (dx, reference[:, part])):
         assert (actual.float() - wanted).norm() < 0.03 * wanted.norm()
+    for local_grad, wanted in zip(grads, ref_grads, strict=True):
+        actual = local_grad.float()
+        dist.all_reduce(actual)
+        assert (actual - wanted).norm() < 0.03 * wanted.norm()

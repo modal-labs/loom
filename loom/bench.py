@@ -44,8 +44,8 @@ from .token_file import (
     RaggedRows,
     file_microbatches,
     load_token_file,
-    pack_file_rows,
     plan_file_batches,
+    plan_packed_batches,
     plan_ragged_batches,
     selected_ragged_rows,
 )
@@ -562,6 +562,7 @@ def _benchmark(
         expert_compute=DType(args.expert_compute),
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
+        offload_optimizer_state=args.offload_optimizer_state,
         ep_backend=args.ep_backend,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
@@ -634,13 +635,14 @@ def _benchmark(
             document_order=document_order,
         )
         if args.pack_tokens:
-            layout, packed_widths, row_range = pack_file_rows(
+            layout, packed_widths, row_range, document_order = plan_packed_batches(
                 [doc[0] for doc in layout],
                 widths,
                 args.pack_tokens,
                 dp,
                 dp_rank,
                 alignment=cp_alignment,
+                document_order=document_order,
             )
             widths = None
     real_lengths = [length for microbatch in layout for length in microbatch]
@@ -761,7 +763,7 @@ def _benchmark(
             )
         ]
     if document_order is not None:
-        local["source_row_indices"] = local_sources
+        local["source_row_indices"] = document_order[row_range[0] : row_range[1]]
     elif rows is not None:
         local["source_row_range"] = row_range
     if packed_widths is not None:
@@ -874,6 +876,7 @@ def _benchmark(
         "moe_cuda_graph_max_tokens": trainer.moe_cuda_graph_max_tokens,
         "requested_moe_cuda_graph_max_tokens": config.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,
+        "offload_optimizer_state": config.offload_optimizer_state,
         "optimizer": "AdamW",
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,

@@ -93,6 +93,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
+    offload_optimizer_state: bool = False
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
@@ -110,6 +111,8 @@ class TrainingConfig:
             )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
+        if not isinstance(self.offload_optimizer_state, bool):
+            raise TypeError("offload_optimizer_state must be a boolean")
         if self.activation_checkpointing is not None:
             object.__setattr__(
                 self,
@@ -295,6 +298,7 @@ class Trainer[Batch = dict]:
                 self._lr,
                 parallelism=layout,
                 broadcast_buffers=self._broadcast_buffers,
+                offload_optimizer_state=config.offload_optimizer_state,
             )
             self._bind(optimizer)
         except BaseException:
@@ -870,6 +874,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
+    offload_optimizer_state: bool = False,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters
@@ -910,12 +915,19 @@ def training_optimizer(
         )
         if group
     ]
-    optimizer_cls = (
-        MasterAdamW
-        if any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
-        else torch.optim.AdamW
-    )
-    optimizer = optimizer_cls(groups, lr=lr, fused=device.type == "cuda", foreach=False)
+    cuda = device.type == "cuda"
+    if (cuda and offload_optimizer_state) or any(
+        p.dtype in (torch.float16, torch.bfloat16) for p in params
+    ):
+        optimizer = MasterAdamW(
+            groups,
+            lr=lr,
+            fused=cuda,
+            foreach=False,
+            offload_optimizer_state=cuda and offload_optimizer_state,
+        )
+    else:
+        optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
     return model, optimizer
 
 
@@ -959,7 +971,9 @@ def temporary_update(
     ]
     saved = [p.detach().clone() for p in params]
     # Keep warmup on the same optimizer path, including any FP32 masters.
-    scratch = type(optimizer)([dict(group) for group in optimizer.param_groups])
+    from .optimizer.adam import fresh_optimizer
+
+    scratch = fresh_optimizer(optimizer)
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device

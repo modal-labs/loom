@@ -22,7 +22,7 @@ Hugging Face revision.
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
-| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image |  |
+| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -247,7 +247,22 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For Flash, use `--model glm-5.3-flash` with its own token file and omit
+For Flash LoRA, use `--model glm-5.3-flash` with its own token file and omit
 `--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
+
+Full fine-tuning on Flash updates the router weights. The sparse attention
+indexer and expert selection biases stay frozen because they only choose
+discrete indices. To benchmark BF16 full fine-tuning on 32 GB200s,
+use a Flash token file with documents up to 32K tokens.
+
+```bash
+LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
+    --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
+    --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 32768 \
+    --activation-checkpointing layer --warmup 2 --steps 3
+```
+
+With EP32 and FSDP32, `--offload-optimizer-state` moves about 73 GiB of
+FP32 AdamW moments per GPU to pinned host memory between updates.
