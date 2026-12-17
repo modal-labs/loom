@@ -18,7 +18,8 @@ def test_gpu_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return item
 
     items = [
-        case("pair", count=2, dedicated=True),
+        case("blackwell", count=2, dedicated=True, sm=(100, 103)),
+        case("pair", count=2, dedicated=True, sm_min=90),
         case("a"),
         case("b"),
         case("single", dedicated=True),
@@ -27,7 +28,9 @@ def test_gpu_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "collection"
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setenv("LOOM_TEST_COLLECTION", str(path))
-    for i, expected in enumerate((["a", "shared_pair", "pair"], ["b", "single"])):
+    for i, expected in enumerate(
+        (["a", "shared_pair", "pair"], ["b", "single", "blackwell"])
+    ):
         monkeypatch.setenv("LOOM_TEST_SHARD", f"{i}/2")
         selected = items.copy()
         pytest_collection_modifyitems(Mock(), selected)
@@ -38,6 +41,7 @@ def test_gpu_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             "shared_pair",
             "single",
             "pair",
+            "blackwell",
         ]
 
 
