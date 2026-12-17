@@ -97,7 +97,7 @@ class ExpertBatch:
     group: dist.ProcessGroup | None
     max_tokens: int
     adapters: tuple[int, ...]
-    adapter_ranks: Tensor | None = None
+    reserved_rank: int = 0
     replay: MoEGraphs | None = None
     source_lengths: tuple[int, ...] = ()
 

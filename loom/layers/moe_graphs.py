@@ -107,12 +107,8 @@ class _Factors:
         gradients: tuple[Tensor, ...] | None = None,
     ) -> None:
         self.variable = variable
-        self.ranks = (
-            lora[0].new_empty(lora[0].size(0), dtype=torch.int32)
-            if lora and lora[0].ndim == 3
-            else None
-        )
-        self.deferred = bool(lora) and self.ranks is None and not exact
+        self.mixed = bool(lora) and lora[0].ndim == 3
+        self.deferred = bool(lora) and not self.mixed and not exact
         self.values = tuple(
             # A BF16 .to() must not alias shared staging on the backward tape.
             torch.empty_like(
@@ -186,8 +182,7 @@ class _LayerBuffers:
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
             lora=params or None,
-            adapter_slots=self.slots[:n] if factors.ranks is not None else None,
-            adapter_ranks=factors.ranks,
+            adapter_slots=self.slots[:n] if factors.mixed else None,
         )
         inner = (p for p in params if p.requires_grad)
         return y, (x, scores, *inner, *w.parameters())
@@ -424,7 +419,6 @@ class MoEGraphs:
         gate_up_bias: Tensor | None,
         down_bias: Tensor | None,
         lora: tuple[Tensor, ...] | None,
-        adapter_ranks: Tensor | None,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
         weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias)
@@ -453,11 +447,6 @@ class MoEGraphs:
                 assert self.capture is not None
                 self.capture.live_tokens.fill_(tokens)
                 self.capture.max_tokens.fill_(maximum)
-                if adapter_ranks is not None:
-                    # The same ranks apply to every layer and its backward.
-                    ranks = self.layers[0].factors.ranks
-                    assert ranks is not None
-                    ranks.copy_(adapter_ranks)
         if self.plan is not plan and plan.group is not None:
             raise RuntimeError("MoE replay requires one peer workspace")
         self.index += 1
@@ -542,7 +531,6 @@ class MoEGraphs:
                         plan.group,
                         self.maximum if self.exact else n,
                         (0,),
-                        adapter_ranks=self.layers[0].factors.ranks,
                     )
                 ):
                     self.buckets[replace(self.key, tokens=n)] = _capture_bucket(

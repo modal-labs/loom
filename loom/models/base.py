@@ -221,18 +221,7 @@ class Model(nn.Module, ABC):
                 batch = ExpertBatch(None, input_ids.numel(), active)
             if batch is not None:
                 if variable:
-                    # All MoE layers see the same active slots, including remote
-                    # sources. Transfer their logical ranks once per microbatch.
-                    ranks = [
-                        c.rank
-                        if i in batch.adapters and c is not None and c.train_mlp
-                        else 0
-                        for i, c in enumerate(self.lora_adapters)
-                    ]
-                    batch = replace(
-                        batch,
-                        adapter_ranks=input_ids.new_tensor(ranks, dtype=torch.int32),
-                    )
+                    batch = replace(batch, reserved_rank=self._expert_lora_capacity)
                 stack.enter_context(
                     use_expert_batch(
                         graphs.bind(batch) if graphs is not None else batch

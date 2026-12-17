@@ -138,8 +138,8 @@ def torch_mlp(
             else F.linear(x, torch.cat((ga, ua)).to(x.dtype))
         )
         rg, ru = shared.chunk(2, dim=1)
-        dg = grouped_linear(rg, gb, ends)
-        du = grouped_linear(ru, ub, ends)
+        dg = grouped_linear(rg, gb, ends, use_cute=True)
+        du = grouped_linear(ru, ub, ends, use_cute=True)
     z = None
     if save_preactivation is not None and gu.size(0):
         from .recompute import checkpointed_activation
@@ -161,6 +161,6 @@ def torch_mlp(
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if lora is not None:
         if z is None:
-            z = grouped_linear(act, da, ends)
+            z = grouped_linear(act, da, ends, use_cute=True)
         y = y + F.linear(z, db.to(x.dtype))
     return y

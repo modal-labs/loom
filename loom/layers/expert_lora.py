@@ -34,7 +34,6 @@ class ExpertLoRA(nn.Module):
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
-        self.capacity = max(ranks)
         rank = ranks[0]
         self.rank = rank
 
@@ -80,7 +79,7 @@ class ExpertLoRA(nn.Module):
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
-    ) -> tuple[tuple[Tensor, ...] | None, Tensor | None, Tensor | None]:
+    ) -> tuple[tuple[Tensor, ...] | None, Tensor | None]:
         """Stack active parameters, keeping GPU slot IDs and rank capacity stable."""
         routing = current_adapter_routing() if self.num_adapters > 1 else None
         batch = expert_batch(group)
@@ -88,22 +87,18 @@ class ExpertLoRA(nn.Module):
             batch = ExpertBatch.prepare(
                 group, expert_ids, expert_ids.size(0), num_adapters=self.num_adapters
             )
-        active = tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
-        ranks = None
         if batch is not None:
             active = batch.adapters
-            ranks = batch.adapter_ranks
+        else:
+            active = tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
         banks = [self.adapter_for_slot(slot) for slot in active]
-        rank = (
-            self.capacity
-            if ranks is not None
-            else max((bank.rank for bank in banks), default=0)
-        )
+        reserved = batch.reserved_rank if batch else 0
+        rank = reserved or max((bank.rank for bank in banks), default=0)
         if not rank:
-            return None, None, None
+            return None, None
         names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
-        if ranks is None and len(banks) == 1:
-            return tuple(banks[0]._factor(name) for name in names), None, None
+        if not reserved and len(banks) == 1:
+            return tuple(banks[0]._factor(name) for name in names), None
 
         def stacked(name: str) -> Tensor:
             # Omit inactive leaves entirely so Adam receives None, not a zero
@@ -119,7 +114,7 @@ class ExpertLoRA(nn.Module):
                     )
                     tensor = F.pad(tensor, pad)
                 factors.append(tensor)
-            if ranks is not None and len(active) < self.num_adapters:
+            if reserved and len(active) < self.num_adapters:
                 shape = list(getattr(self, name).shape)
                 shape[-2 if name.endswith("_A") else -1] = rank
                 full = [self.gate_A.new_zeros(shape)] * self.num_adapters
@@ -135,6 +130,6 @@ class ExpertLoRA(nn.Module):
             if routing is not None
             else expert_ids.new_zeros(expert_ids.size(0))
         )
-        if ranks is None:
+        if not reserved:
             slots = torch.searchsorted(slots.new_tensor(active), slots)
-        return tuple(stacked(name) for name in names), slots, ranks
+        return tuple(stacked(name) for name in names), slots

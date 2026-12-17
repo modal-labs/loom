@@ -12,7 +12,6 @@ from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .activation import _gate_terms, _swiglu
 from .gated_mxfp8_backward import _save_preact_mxfp8
-from .grouped_linear import FactorGroups
 
 
 @triton.jit
@@ -77,9 +76,8 @@ def activate_and_save(
     return act, mixed, scales
 
 
-class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None]):
+class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
     activation: str
-    groups: FactorGroups | None
 
 
 class _CheckpointedActivation(Function):
@@ -94,28 +92,31 @@ class _CheckpointedActivation(Function):
         activation: str,
         dtype: DType,
         down_a: Tensor | None,
-        groups: FactorGroups | None,
+        offsets: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
-        ctx.activation, ctx.groups = activation, groups
+        ctx.activation = activation
         act, saved, scales = activate_and_save(pre, gate, up, activation, dtype)
-        ctx.save_for_backward(saved, scales, down_a)
+        ctx.save_for_backward(saved, scales, down_a, offsets)
         low = None
         if down_a is not None:
-            assert groups is not None
-            low = groups.project(act, down_a, expand=False)
+            from ..quack import gemm
+
+            assert offsets is not None
+            low = gemm(act, down_a.mT, cu_seqlens_m=offsets, tuned=False)
         return act, low
 
     @staticmethod
     def backward(
         ctx: _ActivationCtx, grad: Tensor, dlow: Tensor | None
     ) -> tuple[Tensor | None, ...]:
-        saved, scales, down_a = ctx.saved_tensors
-        groups = ctx.groups
+        saved, scales, down_a, offsets = ctx.saved_tensors
         dr = replay = dda = None
         if dlow is not None:
-            assert down_a is not None and groups is not None
+            from ..quack import gemm
+
+            assert down_a is not None and offsets is not None
             dlow = dlow.contiguous()
-            dr = groups.project(dlow, down_a.mT, expand=True)
+            dr = gemm(dlow, down_a, cu_seqlens_m=offsets, tuned=False)
             if ctx.needs_input_grad[5]:
                 replay = torch.empty_like(dr)
         dpre = torch.empty_like(saved, dtype=grad.dtype)
@@ -141,8 +142,8 @@ class _CheckpointedActivation(Function):
                 dr,
             )
         if replay is not None:
-            assert dlow is not None and groups is not None
-            dda = groups.weight_grad(dlow, replay, expand=False)
+            assert dlow is not None and offsets is not None
+            dda = gemm(dlow.T, replay, cu_seqlens_k=offsets, tuned=False)
         return dpre, dg, du, None, None, dda, None
 
 
@@ -155,8 +156,6 @@ def checkpointed_activation(
     *,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
-    use_cute: bool = False,
-    ranks: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Save one interleaved gate/up tensor and replay the down adapter input."""
     if dtype not in (DType.MXFP8, DType.BF16):
@@ -173,18 +172,18 @@ def checkpointed_activation(
     # caller's ordinary adapter projection on the returned activation.
     if pre.dtype != torch.bfloat16:
         down_a = None
-    groups = None
+    offsets = None
     rank = 0
     if down_a is not None:
         if ends is None:
             raise ValueError("a down adapter requires expert offsets")
-        groups = FactorGroups(F.pad(ends, (1, 0)), ranks, use_cute)
+        offsets = F.pad(ends, (1, 0))
         rank = down_a.size(1)
         down_a = down_a.to(pre.dtype).contiguous()
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, dtype, down_a, groups
+            pre.contiguous(), gate, up, activation, dtype, down_a, offsets
         )
     return act, low[:, :rank] if low is not None else None

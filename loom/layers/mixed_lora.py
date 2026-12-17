@@ -22,7 +22,6 @@ def validate_mixed_lora(
     down: ExpertWeight,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor,
-    adapter_ranks: Tensor | None = None,
 ) -> None:
     """Check the adapter-major banks and the source-token slot assignment."""
     if (
@@ -39,13 +38,6 @@ def validate_mixed_lora(
             "adapter_slots requires six stacked adapter-major LoRA factors"
         )
     adapters, rank, hidden = lora[0].shape
-    if adapter_ranks is not None and (
-        adapter_ranks.shape != (adapters,)
-        or adapter_ranks.dtype != torch.int32
-        or adapter_ranks.device != states.device
-        or not adapter_ranks.is_contiguous()
-    ):
-        raise ValueError("expected one device rank per LoRA slot")
     experts, width, base_hidden = gate_up.shape
     inner = width // 2
     shapes = (
@@ -74,41 +66,21 @@ def validate_mixed_lora(
         adapter_slots[1:] >= adapter_slots[:-1]
     ).all()
     message = "source adapter slots must be sorted and inside the stacked LoRA bank"
-    if adapter_ranks is not None:
-        valid = valid & ((adapter_ranks >= 0) & (adapter_ranks <= rank)).all()
-        message += " and ranks must fit the reserved capacity"
     if states.is_cuda:
         torch._assert_async(valid, message)
     elif not valid:
         raise ValueError(message)
 
 
-def project_by_adapter(
-    rows: Tensor,
-    gate: Tensor,
-    up: Tensor,
-    slots: Tensor,
-    *,
-    use_cute: bool = True,
-    ranks: Tensor | None = None,
-) -> Tensor:
+def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
     """Project contiguous source spans directly with their adapter's weight."""
-    ends = torch.searchsorted(
-        slots,
-        torch.arange(1, gate.size(0) + 1, device=slots.device, dtype=slots.dtype),
-    ).int()
-    if ranks is not None:
-        return torch.cat(
-            [
-                grouped_linear(rows, w, ends, ranks=ranks, expand=False)
-                for w in (gate, up)
-            ],
-            dim=1,
-        )
-    weights = torch.cat((gate, up), dim=1)
     if not rows.size(0):
         return F.linear(rows, weights[0].to(rows.dtype))
-    return grouped_linear(rows, weights, ends, use_cute=use_cute)
+    ends = torch.searchsorted(
+        slots,
+        torch.arange(1, weights.size(0) + 1, device=slots.device, dtype=slots.dtype),
+    ).int()
+    return grouped_linear(rows, weights, ends, use_cute=True)
 
 
 def mixed_mlp(
@@ -119,7 +91,6 @@ def mixed_mlp(
     *,
     lora: tuple[Tensor, ...],
     adapter_ends: Tensor,
-    adapter_ranks: Tensor | None = None,
     shared_reduced: Tensor,
     backend: str,
     activation: str,
@@ -182,14 +153,12 @@ def mixed_mlp(
         torch.cuda.current_stream(rows.device).wait_stream(projection_stream)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
-    def expert_adapter(x: Tensor, factors: Tensor, *, expand: bool = True) -> Tensor:
+    def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:
         return grouped_linear(
             x,
             factors.transpose(0, 1).flatten(0, 1),
             adapter_ends,
-            ranks=adapter_ranks,
-            expand=expand,
-            use_cute=backend == "cute",
+            use_cute=True,
         )
 
     dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
@@ -205,8 +174,6 @@ def mixed_mlp(
             save_preactivation,
             down_a=down_a.transpose(0, 1).flatten(0, 1),
             ends=adapter_ends,
-            ranks=adapter_ranks,
-            use_cute=backend == "cute",
         )
     elif backend == "cute":
         from ..kernels.moe.activation import gated_activation
@@ -219,9 +186,8 @@ def mixed_mlp(
     if down_bias is not None:
         y = y + down_bias.index_select(0, experts).to(y.dtype)
     if z is None:
-        z = expert_adapter(act, down_a, expand=False)
-    if adapter_ranks is None:
-        down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
-    return y + grouped_linear(
-        z, down_b, adapter_ends, use_cute=backend == "cute", ranks=adapter_ranks
-    )
+        z = expert_adapter(act, down_a)
+    # Keep large activations in expert order. Only the small shared factors
+    # are repeated; autograd sums their gradients over all local experts.
+    down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
+    return y + grouped_linear(z, down_b, adapter_ends, use_cute=True)

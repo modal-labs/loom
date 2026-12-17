@@ -440,7 +440,6 @@ def peer_moe(
     options: dict[str, object],
     ordered_bf16_sum: bool = False,
     adapter_slots: Tensor | None = None,
-    adapter_ranks: Tensor | None = None,
 ) -> Tensor:
     from loom.layers.moe import _project_source
 
@@ -456,11 +455,7 @@ def peer_moe(
         slots = lora[0].size(0)
         options["adapter_ends"] = ends
         ends = ends[slots - 1 :: slots].contiguous()
-    projected = (
-        _project_source(x, lora, adapter_slots, adapter_ranks=adapter_ranks)
-        if lora is not None
-        else None
-    )
+    projected = _project_source(x, lora, adapter_slots) if lora is not None else None
     from ...layers.mixed_lora import mixed_mlp
     from .blockscaled import NativeFP4Weight
     from .cute_mlp import routed_mlp

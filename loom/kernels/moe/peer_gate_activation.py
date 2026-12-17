@@ -8,9 +8,10 @@ import torch
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
+from ..quack import gemm
 from .blockscaled import NativePeerWeight
+from .cute_mlp import _factor_gradients
 from .gated_mxfp8_backward import gated_mxfp8_replay_backward
-from .grouped_linear import FactorGroups
 from .native_peer import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
 from .recompute import activate_and_save
 
@@ -27,9 +28,9 @@ class _PeerGateActivationCtx(
         Tensor,
         Tensor,
         Tensor,
+        Tensor,
     ]
 ):
-    groups: FactorGroups
     load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
     activation: str
@@ -47,7 +48,7 @@ class PeerGateActivation(Function):
         dest: Tensor,
         slots: Tensor,
         cu: Tensor,
-        groups: FactorGroups,
+        lora_cu: Tensor,
         bank: NativePeerWeight,
         plan: NativePeerPlan,
         activation: str,
@@ -60,21 +61,20 @@ class PeerGateActivation(Function):
                 x, low, source, cu, bank, plan, events, bias
             )
             gate_r, up_r = (t.contiguous() for t in shared.chunk(2, dim=-1))
-            gate = groups.project(gate_r, gate_b, expand=True)
-            up = groups.project(up_r, up_b, expand=True)
-        ctx.groups = groups
+            gate = gemm(gate_r, gate_b.mT, cu_seqlens_m=lora_cu, tuned=False)
+            up = gemm(up_r, up_b.mT, cu_seqlens_m=lora_cu, tuned=False)
         ctx.load_bank, ctx.plan, ctx.activation = bank.for_backward(), plan, activation
         with torch.profiler.record_function("Expert activation"):
             assert plan.save_preactivation is not None
             act, mixed, scales = activate_and_save(
                 pre, gate, up, activation, plan.save_preactivation
             )
-            projection = gate_r, up_r, gate_b, up_b, cu, dest, slots
+            projection = gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots
             ctx.save_for_backward(mixed, scales, down_a, *projection)
             # The down projection reuses the saved values without gradients.
             ctx.mark_non_differentiable(mixed)
             ctx.set_materialize_grads(False)
-            reduced = groups.project(act, down_a, expand=False)
+            reduced = gemm(act, down_a.mT, cu_seqlens_m=lora_cu, tuned=False)
             return act, reduced, mixed
 
     @staticmethod
@@ -85,9 +85,8 @@ class PeerGateActivation(Function):
         _grad_mixed: None,
     ) -> tuple[Tensor | None, ...]:
         pre, pre_scales, down_a, *projection = ctx.saved_tensors
-        gate_r, up_r, gate_b, up_b, cu, dest, slots = projection
+        gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots = projection
         # Reserve owner weight draws before activation draws.
-        groups = ctx.groups
         bank = ctx.load_bank()
         dda = None
         with torch.profiler.record_function(
@@ -96,7 +95,7 @@ class PeerGateActivation(Function):
             rounding = ctx.plan.reserve_activation_grad(pre.numel())
             dlow = grad_lora.contiguous() if grad_lora is not None else None
             dr = (
-                groups.project(dlow, down_a.mT, expand=True)
+                gemm(dlow, down_a, cu_seqlens_m=lora_cu, tuned=False)
                 if dlow is not None
                 else None
             )
@@ -114,22 +113,27 @@ class PeerGateActivation(Function):
                 reuse_grad_lora=dr is not None,
             )
             if dlow is not None and ctx.needs_input_grad[-1]:
-                dda = groups.weight_grad(dlow, act, expand=False)
+                dda = gemm(dlow.T, act, cu_seqlens_k=lora_cu, tuned=False)
             del dr, act
         with torch.profiler.record_function("Gate/up projection backward"):
-            dgr = groups.project(dg, gate_b.mT, expand=False)
-            dgb = (
-                groups.weight_grad(dg, gate_r, expand=True)
-                if ctx.needs_input_grad[2]
-                else None
+            dgr, dgb = _factor_gradients(
+                dg,
+                gate_r,
+                gate_b,
+                lora_cu,
+                input_grad=True,
+                weight_grad=ctx.needs_input_grad[2],
             )
-            dur = groups.project(du, up_b.mT, expand=False)
-            dub = (
-                groups.weight_grad(du, up_r, expand=True)
-                if ctx.needs_input_grad[3]
-                else None
+            dur, dub = _factor_gradients(
+                du,
+                up_r,
+                up_b,
+                lora_cu,
+                input_grad=True,
+                weight_grad=ctx.needs_input_grad[3],
             )
             del dg, du
+            assert dgr is not None and dur is not None
             dx, dlow = _return_gate_grad(
                 codes,
                 scales,

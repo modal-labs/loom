@@ -26,9 +26,8 @@ from .blockscaled import (
     NativePeerWeight,
     _project,
 )
-from .cute_mlp import _values
+from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
-from .grouped_linear import FactorGroups
 from .inkling_quant import InklingPackedWeight
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -468,7 +467,6 @@ def _replay_down_grad(
     reduced: Tensor | None,
     down_b: Tensor | None,
     lora_cu: Tensor | None,
-    ranks: Tensor | None,
     bias: Tensor | None,
     operand: Tensor,
     scales: Tensor | None,
@@ -487,11 +485,10 @@ def _replay_down_grad(
         if down_b.ndim == 2:
             residual = F.linear(reduced, down_b)
         else:
+            from ..quack import gemm
+
             assert lora_cu is not None
-            groups = FactorGroups(
-                lora_cu, ranks, torch.cuda.get_device_capability(grad.device)[0] == 10
-            )
-            residual = groups.project(reduced, down_b, expand=True)
+            residual = gemm(reduced, down_b.mT, cu_seqlens_m=lora_cu, tuned=False)
     dy = (
         residual
         if residual is not None
@@ -543,7 +540,6 @@ def _replay_down_grad(
 
 # Optional LoRA inputs and bias, followed by the W2 operand and its scales.
 type _DownReplay = tuple[
-    Tensor | None,
     Tensor | None,
     Tensor | None,
     Tensor | None,
@@ -611,13 +607,13 @@ class _PeerDown(Function):
         if replay:
             # MXFP8 reconstruction changes FP4 rounding decisions. Keep the exact
             # original packed W2 input in that case so dScores still matches.
-            reduced, down_b, lora_cu, ranks, mixed = replay
+            reduced, down_b, lora_cu, mixed = replay
             operand = (
                 packed
                 if plan.save_preactivation == DType.MXFP8 and packed is not None
                 else (mixed, None, None)
             )
-            replay = reduced, down_b, lora_cu, ranks, bias, *operand
+            replay = reduced, down_b, lora_cu, bias, *operand
         elif (
             residual is None
             and isinstance(bank, NativePeerWeight)
@@ -626,7 +622,7 @@ class _PeerDown(Function):
         ):
             # A frozen expert needs only the original packed input for dScores.
             # Empty owners have no packed operand but must join the same exchanges.
-            replay = None, None, None, None, bias, *(packed or (act, None, None))
+            replay = None, None, None, bias, *(packed or (act, None, None))
         plan.route.synchronize()
         y = act.new_empty((plan.tokens, plan.hidden))
         # Even a frozen router can propagate score gradients to earlier adapters.
@@ -777,7 +773,6 @@ def native_peer_moe(
     plan: NativePeerPlan,
     placement: Placement,
     adapter_slots: Tensor | None = None,
-    adapter_ranks: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     ordered_bf16_sum: bool = False,
@@ -880,7 +875,6 @@ def native_peer_moe(
         and down_bias is None
         and i < h
     )
-    use_cute = torch.cuda.get_device_capability(x.device)[0] == 10
     if lora is None:
         low = x.new_empty((plan.tokens, 0))
     else:
@@ -890,11 +884,7 @@ def native_peer_moe(
                 tensor.record_stream(plan.projection_stream)
             if adapter_slots is not None:
                 adapter_slots.record_stream(plan.projection_stream)
-            if adapter_ranks is not None:
-                adapter_ranks.record_stream(plan.projection_stream)
-            low = _project_source(
-                x, lora, adapter_slots, use_cute=use_cute, adapter_ranks=adapter_ranks
-            )
+            low = _project_source(x, lora, adapter_slots)
             # Match grouped routing's source GEMM shape and BF16 rounding.
             # The grouped B projections need aligned features on the wire.
             if pad:
@@ -942,7 +932,7 @@ def native_peer_moe(
             down_bias,
             ordered_bf16_sum,
             MoEActivation(activation).value,
-            (None, None, None, None, act) if replay_bf16 else (),
+            (None, None, None, act) if replay_bf16 else (),
         )
 
     gate_b, up_b, down_a, down_b = (lora[idx] for idx in (1, 3, 4, 5))
@@ -957,13 +947,17 @@ def native_peer_moe(
             .flatten(0, 1)
             for w in (gate_b, up_b, down_a)
         )
-        if adapter_ranks is None:
-            down_b = (
-                down_b.expand(e, -1, -1, -1)
-                .to(x.dtype, memory_format=torch.contiguous_format)
-                .flatten(0, 1)
-            )
-    groups = FactorGroups(lora_cu, adapter_ranks, use_cute)
+        # Repeating the small down-B bank keeps the much wider routed
+        # activations in expert order all the way to the peer scatter.
+        down_b = (
+            down_b.expand(e, -1, -1, -1)
+            .to(x.dtype, memory_format=torch.contiguous_format)
+            .flatten(0, 1)
+        )
+
+    def factor(rows: Tensor, weight: Tensor) -> Tensor:
+        return _FactorProjection.apply(rows.contiguous(), weight.to(x.dtype), lora_cu)
+
     reduced = packed = None
     replay = ()
     down_b = down_b.to(x.dtype)
@@ -979,7 +973,7 @@ def native_peer_moe(
             dest,
             slots,
             cu,
-            groups,
+            lora_cu,
             gate_up,
             plan,
             MoEActivation(activation).value,
@@ -988,15 +982,15 @@ def native_peer_moe(
             down_a.to(x.dtype),
         )
         if plan.replay_down:
-            replay = (reduced, down_b, lora_cu, adapter_ranks, mixed)
+            replay = (reduced, down_b, lora_cu, mixed)
     else:
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = gate_op.apply(
                 x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
             )
             gate_r, up_r = shared.chunk(2, dim=-1)
-            gate = groups.linear(gate_r, gate_b.to(x.dtype))
-            up = groups.linear(up_r, up_b.to(x.dtype))
+            gate = factor(gate_r, gate_b)
+            up = factor(up_r, up_b)
         with torch.profiler.record_function("Expert activation"):
             if isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
@@ -1019,24 +1013,22 @@ def native_peer_moe(
                     plan.save_preactivation,
                     down_a=down_a,
                     ends=lora_cu[1:],
-                    ranks=adapter_ranks,
-                    use_cute=use_cute,
                 )
             else:
                 act = gated_activation(pre, gate, up, activation=activation)
     with torch.profiler.record_function("Down projection"):
         if reduced is None:
-            reduced = groups.linear(act, down_a.to(x.dtype), expand=False)
+            reduced = factor(act, down_a)
         residual = (
             F.linear(reduced, down_b)
             if adapter_slots is None
-            else groups.linear(reduced, down_b)
+            else factor(reduced, down_b)
         )
         # Mixed LoRA uses grouped reductions with explicit span boundaries.
         if plan.capture is not None and adapter_slots is None:
             plan.capture.defer_shared_gradients(low, reduced, residual)
         if replay_bf16:
-            replay = (reduced, down_b, lora_cu, adapter_ranks, act)
+            replay = (reduced, down_b, lora_cu, act)
         return _PeerDown.apply(
             act,
             residual,
