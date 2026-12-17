@@ -9,10 +9,20 @@ import torch.distributed as dist
 from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import check_moe_replay, small_gpt_oss_config
 from loom.adapters import set_adapter_layout
-from loom.engine import PackedDocuments
+from loom.engine import PackedDocuments, _forward_batch, _loss_sum, prepare_microbatch
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
 from loom_miles.forward import miles_forward
+
+
+def _token_forward(model: torch.nn.Module, batch: dict) -> torch.Tensor:
+    # A custom forward with token slots uses the whole-pack graph. Native
+    # multi-LoRA supplies a document schedule with separate rounding streams.
+    return _forward_batch(model, batch, head_chunk_size=0)
+
+
+def _token_loss(logits: torch.Tensor, batch: dict) -> torch.Tensor:
+    return _loss_sum(logits, batch, head_chunk_size=0)
 
 
 def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) -> None:
@@ -23,8 +33,10 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
     trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
 
     # Discover one slot. Exact graphs keep the same total as spans change.
-    initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
-    trainer.forward_backward(initial)
+    initial = prepare_microbatch(
+        Microbatch(torch.randint(vocab, (1, 384), device=device)), trainer.context_group
+    )
+    trainer.forward_backward(initial, _token_loss)
     trainer.optim_step()
 
     def check(*slots: int) -> None:
@@ -36,8 +48,11 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
             packed=PackedDocuments.from_lengths(lengths, device),
             adapter_slots=torch.tensor(slots, device=device),
         )
+        batch = prepare_microbatch(mb, trainer.context_group)
         check_moe_replay(
-            trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
+            trainer,
+            lambda: trainer.forward_backward(batch, _token_loss)["loss"],
+            allow_unused=True,
         )
         for i, params in enumerate(trainer._params):
             if i not in slots:
@@ -121,7 +136,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     def batch(n: int) -> Microbatch:
         return Microbatch(torch.randint(cfg.vocab_size, (1, n), device=device))
 
-    forward = miles_forward if case == "miles" else None
+    forward = {"miles": miles_forward, "multi": _token_forward}.get(case)
     with Trainer(model, config, forward_fn=forward) as trainer:
         torch.manual_seed(271 + rank // layout.cp)
         if case == "multi":

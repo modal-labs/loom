@@ -73,6 +73,7 @@ def test_expert_rounding_replays_by_request_and_repetition(rounding: str) -> Non
     )
     ids = torch.arange(113, device=device)[None]
     with Trainer(model, config) as trainer:
+        assert trainer.moe_cuda_graph_max_tokens == 0
         assert (
             model.precision_metrics(config, pretrained=False)["expert_grad_rounding"]
             == rounding
