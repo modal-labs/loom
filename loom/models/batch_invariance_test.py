@@ -19,7 +19,7 @@ from loom.kernels.attention.cp_layout import (
     document_zigzag_spans,
 )
 
-from ._batch_invariance import make_model
+from ._testing_batch_invariance import make_model
 
 type _Check = Callable[[str, Parallelism], None]
 
