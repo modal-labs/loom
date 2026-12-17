@@ -16,38 +16,37 @@ from loom_miles.forward import miles_forward
 
 
 def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) -> None:
+    from torch.cuda.graphs import register_graph_capture_start_hook
+
     trainer.add_adapter(LoRAConfig(8), slot=0, seed=13)
     trainer.add_adapter(LoRAConfig(12), slot=1, seed=17)
     trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
 
-    def check(*slots: int) -> None:
-        def pack(lengths: tuple[int, ...]) -> Microbatch:
-            return Microbatch(
-                torch.randint(vocab, (1, sum(lengths)), device=device),
-                packed=PackedDocuments.from_lengths(lengths, device),
-                adapter_slots=torch.tensor(slots, device=device),
-            )
+    # Discover one slot. Exact graphs keep the same total as spans change.
+    initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
+    trainer.forward_backward(initial)
+    trainer.optim_step()
 
-        trainer.forward_backward(pack((128,) * len(slots)))
-        trainer.optim_step()
-        # Move document boundaries. Peer buckets also allow a new total.
+    def check(*slots: int) -> None:
         lengths = (76, 212, 116)[: len(slots)]
         if not peer:
-            lengths = (*lengths[:-1], 128 * len(slots) - sum(lengths[:-1]))
-        batch = pack(lengths)
-        check_moe_replay(
-            trainer,
-            lambda: trainer.forward_backward(batch)["loss_sum"],
-            allow_unused=True,
+            lengths = (*lengths[:-1], 384 - sum(lengths[:-1]))
+        mb = Microbatch(
+            torch.randint(vocab, (1, sum(lengths)), device=device),
+            packed=PackedDocuments.from_lengths(lengths, device),
+            adapter_slots=torch.tensor(slots, device=device),
         )
-        trainer.zero_grad()
+        check_moe_replay(
+            trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
+        )
+        for i, params in enumerate(trainer._params):
+            if i not in slots:
+                assert all(p.grad is None for p in params)
+        trainer.optim_step()
 
     if peer:
-        check(0)
-        batch = Microbatch(torch.randint(vocab, (1, 256), device=device))
-
+        # Exercise a second forward before the graph backward.
         def loss(first: torch.Tensor, inputs: dict) -> torch.Tensor:
-            # Grow peer mappings while backward still needs the first forward.
             ids = inputs["input_ids"]
             slots = torch.zeros_like(ids)
             slots[:, ids.size(1) // 2 :] = 1
@@ -56,22 +55,20 @@ def _multi_lora(trainer: Trainer, device: torch.device, vocab: int, peer: bool) 
             )
             return first.float().sum() + second.float().square().sum()
 
-        check_moe_replay(
-            trainer,
-            lambda: trainer.forward_backward(batch, loss)["loss"],
-            allow_unused=True,
-            replay_first=True,
-        )
+        def backward() -> torch.Tensor:
+            return trainer.forward_backward(initial, loss)["loss"]
+
+        check_moe_replay(trainer, backward, allow_unused=True, replay_first=True)
         trainer.zero_grad()
 
-    check(0, 1)
-    check(1, 2)
-    check(0, 1, 2)
-    check(2)
-    trainer.remove_adapter(slot=0)
-    trainer.add_adapter(LoRAConfig(4), slot=0, seed=23)
-    check(0, 1)
-    check(0)
+    # A new adapter mix or rank must reuse the graphs warmed by slot zero.
+    with register_graph_capture_start_hook(lambda _: pytest.fail("recaptured MoE")):
+        for mix in [(0,), (0, 1), (1, 2), (0, 1, 2), (2,)]:
+            check(*mix)
+        trainer.remove_adapter(slot=0)
+        trainer.add_adapter(LoRAConfig(36 if peer else 4), slot=0, seed=23)
+        check(0, 1)
+        check(0)
 
 
 def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> None:
@@ -101,12 +98,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     layout = config.parallelism
+    url = f"file://{store}"
     dist.init_process_group(
-        "nccl",
-        init_method=f"file://{store}",
-        rank=rank,
-        world_size=layout.num_gpus,
-        device_id=device,
+        "nccl", init_method=url, rank=rank, world_size=layout.num_gpus, device_id=device
     )
     torch.manual_seed(123)
     cfg = small_gpt_oss_config()
@@ -117,8 +111,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         for block in model.decoder_layers():
             block.mlp.experts = make_packed(cfg).to(device)
         if case == "multi":
-            model.attach_adapters((LoRAConfig(16),) * 3)
-            model.max_lora_rank = 16
+            capacity = 64 if config.ep_backend == "peer" else 16
+            model.attach_adapters((LoRAConfig(capacity),) * 3)
+            model.max_lora_rank = capacity
             set_adapter_layout(model, (None,) * 3)
         else:
             model.attach_adapters((LoRAConfig(12),))
@@ -154,9 +149,8 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             batches = [batch(n) for n in (260, 2064, 2080)]
 
             def accumulate() -> torch.Tensor:
-                return torch.stack(
-                    [trainer.forward_backward(b)["loss_sum"] for b in batches]
-                )
+                losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
+                return torch.stack(losses)
 
             assert check_moe_replay(trainer, accumulate) == 4 * cfg.num_hidden_layers
         else:

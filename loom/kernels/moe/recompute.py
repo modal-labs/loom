@@ -12,6 +12,7 @@ from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .activation import _gate_terms, _swiglu
 from .gated_mxfp8_backward import _save_preact_mxfp8
+from .grouped_linear import FactorGroups
 
 
 @triton.jit
@@ -76,21 +77,9 @@ def activate_and_save(
     return act, mixed, scales
 
 
-class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
+class _ActivationCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None]):
     activation: str
-    use_cute: bool
-
-
-def _adapter_mm(
-    a: Tensor, b: Tensor, offsets: Tensor, use_cute: bool, *, wgrad: bool = False
-) -> Tensor:
-    if use_cute:
-        from ..quack import gemm
-
-        if wgrad:
-            return gemm(a, b, cu_seqlens_k=offsets, tuned=False)
-        return gemm(a, b, cu_seqlens_m=offsets, tuned=False)
-    return F.grouped_mm(a, b, offs=offsets)
+    groups: FactorGroups | None
 
 
 class _CheckpointedActivation(Function):
@@ -105,28 +94,28 @@ class _CheckpointedActivation(Function):
         activation: str,
         dtype: DType,
         down_a: Tensor | None,
-        offsets: Tensor | None,
-        use_cute: bool,
+        groups: FactorGroups | None,
     ) -> tuple[Tensor, Tensor | None]:
-        ctx.activation, ctx.use_cute = activation, use_cute
+        ctx.activation, ctx.groups = activation, groups
         act, saved, scales = activate_and_save(pre, gate, up, activation, dtype)
-        ctx.save_for_backward(saved, scales, down_a, offsets)
+        ctx.save_for_backward(saved, scales, down_a)
         low = None
         if down_a is not None:
-            assert offsets is not None
-            low = _adapter_mm(act, down_a.mT, offsets, use_cute)
+            assert groups is not None
+            low = groups.project(act, down_a, expand=False)
         return act, low
 
     @staticmethod
     def backward(
         ctx: _ActivationCtx, grad: Tensor, dlow: Tensor | None
     ) -> tuple[Tensor | None, ...]:
-        saved, scales, down_a, offsets = ctx.saved_tensors
+        saved, scales, down_a = ctx.saved_tensors
+        groups = ctx.groups
         dr = replay = dda = None
         if dlow is not None:
-            assert down_a is not None and offsets is not None
+            assert down_a is not None and groups is not None
             dlow = dlow.contiguous()
-            dr = _adapter_mm(dlow, down_a, offsets, ctx.use_cute)
+            dr = groups.project(dlow, down_a.mT, expand=True)
             if ctx.needs_input_grad[5]:
                 replay = torch.empty_like(dr)
         dpre = torch.empty_like(saved, dtype=grad.dtype)
@@ -152,9 +141,9 @@ class _CheckpointedActivation(Function):
                 dr,
             )
         if replay is not None:
-            assert dlow is not None and offsets is not None
-            dda = _adapter_mm(dlow.T, replay, offsets, ctx.use_cute, wgrad=True)
-        return dpre, dg, du, None, None, dda, None, None
+            assert dlow is not None and groups is not None
+            dda = groups.weight_grad(dlow, replay, expand=False)
+        return dpre, dg, du, None, None, dda, None
 
 
 def checkpointed_activation(
@@ -167,6 +156,7 @@ def checkpointed_activation(
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
     use_cute: bool = False,
+    ranks: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Save one interleaved gate/up tensor and replay the down adapter input."""
     if dtype not in (DType.MXFP8, DType.BF16):
@@ -183,18 +173,18 @@ def checkpointed_activation(
     # caller's ordinary adapter projection on the returned activation.
     if pre.dtype != torch.bfloat16:
         down_a = None
-    offsets = None
+    groups = None
     rank = 0
     if down_a is not None:
         if ends is None:
             raise ValueError("a down adapter requires expert offsets")
-        offsets = F.pad(ends, (1, 0)) if use_cute else ends
+        groups = FactorGroups(F.pad(ends, (1, 0)), ranks, use_cute)
         rank = down_a.size(1)
         down_a = down_a.to(pre.dtype).contiguous()
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, dtype, down_a, offsets, use_cute
+            pre.contiguous(), gate, up, activation, dtype, down_a, groups
         )
     return act, low[:, :rank] if low is not None else None

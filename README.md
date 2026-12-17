@@ -204,7 +204,7 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 ### MoE CUDA graphs
 
-Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
+Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapter swaps within the reserved slot and rank limits reuse the same graphs. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
 
 We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 

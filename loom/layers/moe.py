@@ -106,6 +106,7 @@ def _project_source(
     adapter_slots: Tensor | None = None,
     *,
     use_cute: bool = True,
+    adapter_ranks: Tensor | None = None,
 ) -> Tensor:
     gate_a, _, up_a, _, _, _ = lora
     with torch.profiler.record_function("loom.moe.source_lora_A"):
@@ -113,7 +114,12 @@ def _project_source(
             from .mixed_lora import project_by_adapter
 
             return project_by_adapter(
-                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots, use_cute=use_cute
+                rows,
+                gate_a,
+                up_a,
+                adapter_slots,
+                use_cute=use_cute,
+                ranks=adapter_ranks,
             )
         return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
 
@@ -319,6 +325,7 @@ def run_moe(
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
+    adapter_ranks: Tensor | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
     """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
@@ -328,6 +335,8 @@ def run_moe(
     execution and reduces guest gradients to those owners. Gate/up A and down B
     are shared across experts. For mixed LoRA, stack all six factors on their
     leading adapter axis and pass a nondecreasing slot ID per source token.
+    With adapter_ranks, zero unused columns of each reserved factor. The
+    same grouped projections then handle every mix within that capacity.
     """
     local_mlp = plan._local_mlp
     if local_mlp is None:
@@ -342,18 +351,26 @@ def run_moe(
         )
     if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
         raise ValueError("ordered BF16 accumulation requires BF16 states")
-    if adapter_slots is None and lora and lora[0].ndim == 3:
+    if adapter_slots is None and (
+        adapter_ranks is not None or (lora and lora[0].ndim == 3)
+    ):
         raise ValueError("stacked LoRA factors require one adapter slot per token")
     if plan.group is not None and torch.is_grad_enabled() and not states.requires_grad:
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
         states = states.detach().requires_grad_()
-    if adapter_slots is not None:
-        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
+    batch = expert_batch(plan.group)
+    # Model.forward validated the source slots and supplied their ranks once.
+    # Standalone calls also accept hand-built banks and need device checks.
+    if adapter_slots is not None and (
+        batch is None
+        or adapter_ranks is None
+        or adapter_ranks is not batch.adapter_ranks
+    ):
+        validate_mixed_lora(states, gate_up, down, lora, adapter_slots, adapter_ranks)
     if events is not None:
         events["start"] = torch.cuda.Event(enable_timing=True)
         events["start"].record()
-    batch = expert_batch(plan.group)
     if batch is not None and batch.replay is not None and torch.is_grad_enabled():
         if events is not None:
             raise ValueError("MoE replay requires layer profiling to be disabled")
@@ -369,9 +386,20 @@ def run_moe(
             gate_up_bias,
             down_bias,
             lora,
+            adapter_ranks,
         )
         if output is not None:
             return output
+    # A Blackwell bank fitting in one rank tile has no spare tiles to skip.
+    # Keep its faster QuACK projections with fixed, zero-padded slot strides.
+    if (
+        adapter_ranks is not None
+        and lora
+        and lora[0].size(1) <= 32
+        and states.is_cuda
+        and torch.cuda.get_device_capability(states.device)[0] == 10
+    ):
+        adapter_ranks = None
     placement = None
     if plan.group is not None:
         from ..kernels.moe.placement import place_routes
@@ -445,6 +473,7 @@ def run_moe(
                 ordered_bf16_sum=plan.ordered_bf16_sum,
                 lora=lora,
                 adapter_slots=adapter_slots,
+                adapter_ranks=adapter_ranks,
                 gate_up_bias=gate_up_bias,
                 down_bias=down_bias,
                 events=events,
@@ -455,6 +484,7 @@ def run_moe(
     if adapter_slots is not None:
         if plan._mixed_mlp is not None:
             options["backend"] = plan._backend
+            options["adapter_ranks"] = adapter_ranks
             local_mlp = plan._mixed_mlp
     if gate_up_bias is not None:
         options["gate_up_bias"] = gate_up_bias
@@ -479,6 +509,7 @@ def run_moe(
             options=options,
             ordered_bf16_sum=plan.ordered_bf16_sum,
             adapter_slots=adapter_slots,
+            adapter_ranks=adapter_ranks,
         )
     return _grouped_routes(
         states,
@@ -490,6 +521,7 @@ def run_moe(
         placement=placement,
         lora=lora,
         adapter_slots=adapter_slots,
+        adapter_ranks=adapter_ranks,
         local_mlp=local_mlp,
         options=options,
         events=events,
@@ -507,6 +539,7 @@ def _grouped_routes(
     placement: Placement | None,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor | None,
+    adapter_ranks: Tensor | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, Any],
     events: dict[str, torch.cuda.Event] | None,
@@ -541,6 +574,7 @@ def _grouped_routes(
             lora,
             adapter_slots,
             use_cute=plan._backend != "torch",
+            adapter_ranks=adapter_ranks,
         )
         mark("A_end")
         return result
@@ -631,6 +665,8 @@ def _grouped_routes(
                 tensor.record_stream(projection_stream)
             if adapter_slots is not None:
                 adapter_slots.record_stream(projection_stream)
+            if adapter_ranks is not None:
+                adapter_ranks.record_stream(projection_stream)
             reduced = project(lora)
             if pipeline:
                 # The narrow exchange can run alongside the main-stream W13 GEMM.

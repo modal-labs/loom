@@ -97,7 +97,7 @@ class ExpertBatch:
     group: dist.ProcessGroup | None
     max_tokens: int
     adapters: tuple[int, ...]
-    slot_map: Tensor | None = None
+    adapter_ranks: Tensor | None = None
     replay: MoEGraphs | None = None
     source_lengths: tuple[int, ...] = ()
 
@@ -138,11 +138,8 @@ class ExpertBatch:
         else:
             dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
             maximum, *mask = sizes.tolist()
-            used_slots = sizes[1:]
         active = tuple(i for i, used in enumerate(mask) if used) or (0,)
-        # Reuse the device mask. No per-layer host copy of the active IDs.
-        slot_map = used_slots.cumsum(0) - 1 if len(active) > 1 else None
-        return cls(group, maximum, active, slot_map, source_lengths=lengths)
+        return cls(group, maximum, active, source_lengths=lengths)
 
 
 type _Layout = tuple[AdapterRouting | None, ExpertBatch | None]

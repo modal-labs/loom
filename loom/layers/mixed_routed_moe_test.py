@@ -219,7 +219,8 @@ def test_mixed_all_to_all_routes_adapter_slots(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_mixed_native_cute_with_bias_and_odd_rank(dynamic: bool) -> None:
     torch.manual_seed(42)
 
     def w(*shape: int) -> Tensor:
@@ -229,7 +230,8 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
 
     t, e, h, i = 137, 4, 256, 128
     x, scores, gate, down = w(t, h), w(t, 2), w(e, 2 * i, h), w(e, h, i)
-    lora = _weights(4, e, h, i, 5, "cuda")
+    rank = 37 if dynamic else 5
+    lora = _weights(4, e, h, i, rank, "cuda")
     ids = torch.randint(e - 1, (t, 2), device="cuda")
     slots = torch.randint(3, (t,), device="cuda").sort().values
     plan = build_moe_plan(x.device, backend="cute", activation="clipped_swiglu")
@@ -237,10 +239,10 @@ def test_mixed_native_cute_with_bias_and_odd_rank() -> None:
         gate_up_bias=w(e, 2 * i).detach().float().requires_grad_(),
         down_bias=w(e, h).detach().float().requires_grad_(),
     )
-    y = run_moe(
-        plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
-    )
-    ref = _separate_calls(plan, x, ids, scores, gate, down, lora, slots, **opts)
+    ranks = slots.new_full((4,), rank, dtype=torch.int32) if dynamic else None
+    args = plan, x, ids, scores, gate, down
+    y = run_moe(*args, lora=lora, adapter_slots=slots, adapter_ranks=ranks, **opts)
+    ref = _separate_calls(*args, lora, slots, **opts)
     dy = torch.randn_like(x)
     leaves = (x, scores, gate, down, *lora, opts["gate_up_bias"], opts["down_bias"])
     for actual, expected in zip(

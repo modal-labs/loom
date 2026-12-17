@@ -178,10 +178,10 @@ class ExpertBank(BlockScaledModule):
                 and x.dtype == torch.bfloat16,
                 save_preactivation=None,
             )
-        factors, slots = (
+        factors, slots, ranks = (
             self.expert_lora.routed_factors(indices, plan.group)
             if self.expert_lora is not None
-            else (None, None)
+            else (None, None, None)
         )
         if plan.ordered_bf16_sum:
             # HF accumulates contributions in ascending expert order.
@@ -195,6 +195,7 @@ class ExpertBank(BlockScaledModule):
             *self.operands(),
             lora=factors,
             adapter_slots=slots,
+            adapter_ranks=ranks,
         )
 
 
@@ -206,7 +207,6 @@ class RoutedModel(Model):
     expert_parallel: ExpertParallel | None = None
     ep_backend: str | None = None
     peer_tokens_per_rank = 0
-    _expert_lora_capacity = 0
 
     _compute = DType.BF16
     _save_preactivation: DType | None = None

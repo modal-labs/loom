@@ -247,8 +247,6 @@ def check_moe_replay(
     # Unused adapter leaves must keep grad=None.
     assert first.keys() == second.keys()
     for name, value in first.items():
-        assert torch.equal(
-            value.flatten().view(torch.uint8),
-            second[name].flatten().view(torch.uint8),
-        ), name
+        lhs, rhs = value.flatten(), second[name].flatten()
+        assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8)), name
     return len(replays)

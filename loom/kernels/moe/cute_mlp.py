@@ -22,6 +22,7 @@ from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
+from .grouped_linear import FactorGroups
 from .torch_mlp import is_native_weight
 
 if TYPE_CHECKING:
@@ -67,47 +68,6 @@ def _project(
     out = x.new_empty((x.size(0), weights.size(-1)))
     gemm_tuned.fn(x, weights, out, C=residual, cu_seqlens_m=cu, config=config)
     return out
-
-
-class _FactorProjection(Function):
-    @staticmethod
-    def forward(ctx: FunctionCtx, x: Tensor, bank: Tensor, cu: Tensor) -> Tensor:
-        from ..quack import gemm
-
-        ctx.save_for_backward(x, bank, cu)
-        return gemm(x, bank.mT, cu_seqlens_m=cu, tuned=False)
-
-    @staticmethod
-    def backward(
-        ctx: FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None]:
-        x, bank, cu = ctx.saved_tensors
-        dx, dw = _factor_gradients(
-            grad,
-            x,
-            bank,
-            cu,
-            input_grad=ctx.needs_input_grad[0],
-            weight_grad=ctx.needs_input_grad[1],
-        )
-        return dx, dw, None
-
-
-def _factor_gradients(
-    grad: Tensor,
-    x: Tensor,
-    bank: Tensor,
-    cu: Tensor,
-    *,
-    input_grad: bool,
-    weight_grad: bool,
-) -> tuple[Tensor | None, Tensor | None]:
-    from ..quack import gemm
-
-    grad = grad.contiguous()
-    dx = gemm(grad, bank, cu_seqlens_m=cu, tuned=False) if input_grad else None
-    dw = gemm(grad.T, x, cu_seqlens_k=cu, tuned=False) if weight_grad else None
-    return dx, dw
 
 
 class _ExpertProjectionCtx(FunctionCtx[Tensor | None, Tensor | None, Tensor]):
@@ -584,7 +544,7 @@ def _pointwise_mlp(
     if down_a is not None:
         assert down_b is not None
         if low is None:
-            low = _FactorProjection.apply(act, down_a, cu)
+            low = FactorGroups(cu).linear(act, down_a, expand=False)
         out = out + F.linear(low, down_b)
     return out
 
@@ -843,10 +803,8 @@ def routed_mlp(
                 stream.wait_stream(projection_stream)
                 shared_reduced.record_stream(stream)
             gate_r, up_r = shared_reduced.chunk(2, dim=-1)
-            gate = _FactorProjection.apply(
-                gate_r.contiguous(), gate_b.to(rows.dtype), cu
-            )
-            up = _FactorProjection.apply(up_r.contiguous(), up_b.to(rows.dtype), cu)
+            gate = FactorGroups(cu).linear(gate_r, gate_b.to(rows.dtype))
+            up = FactorGroups(cu).linear(up_r, up_b.to(rows.dtype))
             if pointwise:
                 deltas = gate, up
             else:

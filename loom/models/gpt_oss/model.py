@@ -92,9 +92,13 @@ class GptOss(Decoder[GptOssConfig, MLP]):
         attach_configured_lora(self, configs, expert_bank=True)
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
         if any(ranks):
+            self._expert_lora_capacity = max(ranks)
             for bank in self.expert_banks():
                 attach_expert_lora(
-                    bank, max(ranks), num_adapters=len(ranks), slot_ranks=ranks
+                    bank,
+                    self._expert_lora_capacity,
+                    num_adapters=len(ranks),
+                    slot_ranks=ranks,
                 )
             self.lora_targets += (
                 "experts.gate_proj",
@@ -173,19 +177,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             return
         bank = self.backbone.layers[0].mlp.experts
         self.close_expert_parallel()
-        adapter = getattr(bank, "expert_lora", None)
         training_rng = getattr(bank, "training_grad_rng", None)
-        rank = (
-            max(
-                (
-                    adapter.adapter_for_slot(i).gate_A.size(0)
-                    for i in range(adapter.num_adapters)
-                ),
-                default=0,
-            )
-            if adapter is not None
-            else 0
-        )
         prepare_expert_plan(
             self.backbone,
             ep.group,
@@ -194,7 +186,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 topk=self.backbone.config.num_experts_per_tok,
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
-                lora_rank=rank,
+                lora_rank=self._expert_lora_capacity,
                 compute=DType.MXFP8
                 if training_rng is not None
                 else getattr(bank, "forward_dtype", DType.BF16),

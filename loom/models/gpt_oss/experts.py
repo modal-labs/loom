@@ -205,10 +205,10 @@ def routed_forward(
 ) -> Tensor:
     plan = self.moe_plan or _expert_plan(self)
     adapter = getattr(self, "expert_lora", None)
-    factors, slots = (
+    factors, slots, ranks = (
         adapter.routed_factors(router_indices, plan.group)
         if adapter is not None
-        else (None, None)
+        else (None, None, None)
     )
     # HF returns the scores in top-k order. Keep each score paired with
     # its expert when sorting assignments for ordered BF16 accumulation.
@@ -235,6 +235,7 @@ def routed_forward(
             down_bias=self.down_proj_bias,
             lora=factors,
             adapter_slots=slots,
+            adapter_ranks=ranks,
         )
     # Keep the FSDP bank output a non-view for its pre-backward hook.
     return out if hidden_states.ndim == 2 else out.reshape_as(hidden_states)

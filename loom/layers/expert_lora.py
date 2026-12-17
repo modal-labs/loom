@@ -34,6 +34,7 @@ class ExpertLoRA(nn.Module):
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
+        self.capacity = max(ranks)
         rank = ranks[0]
         self.rank = rank
 
@@ -79,28 +80,34 @@ class ExpertLoRA(nn.Module):
 
     def routed_factors(
         self, expert_ids: Tensor, group: dist.ProcessGroup | None
-    ) -> tuple[tuple[Tensor, ...] | None, Tensor | None]:
-        """Select active adapters and align heterogeneous ranks for grouped GEMMs."""
+    ) -> tuple[tuple[Tensor, ...] | None, Tensor | None, Tensor | None]:
+        """Stack active parameters, keeping GPU slot IDs and rank capacity stable."""
         routing = current_adapter_routing() if self.num_adapters > 1 else None
-        active = [slot for slot, _, _ in routing.spans] if routing is not None else [0]
-        slot_map = None
-        if group is not None and self.num_adapters > 1:
-            # Every executor needs the same adapter order, even if the local
-            # input contains only a subset. Direct layer calls have no model context.
-            batch = expert_batch(group) or ExpertBatch.prepare(
+        batch = expert_batch(group)
+        if batch is None and group is not None and self.num_adapters > 1:
+            batch = ExpertBatch.prepare(
                 group, expert_ids, expert_ids.size(0), num_adapters=self.num_adapters
             )
-            active = list(batch.adapters)
-            slot_map = batch.slot_map
+        active = tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
+        ranks = None
+        if batch is not None:
+            active = batch.adapters
+            ranks = batch.adapter_ranks
         banks = [self.adapter_for_slot(slot) for slot in active]
-        rank = max((bank.rank for bank in banks), default=0)
-        if rank == 0:
-            return None, None
+        rank = (
+            self.capacity
+            if ranks is not None
+            else max((bank.rank for bank in banks), default=0)
+        )
+        if not rank:
+            return None, None, None
         names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
-        if len(banks) == 1:
-            return tuple(banks[0]._factor(name) for name in names), None
+        if ranks is None and len(banks) == 1:
+            return tuple(banks[0]._factor(name) for name in names), None, None
 
         def stacked(name: str) -> Tensor:
+            # Omit inactive leaves entirely so Adam receives None, not a zero
+            # gradient. A shared zero placeholder occupies each unused slot.
             factors = []
             for bank in banks:
                 tensor = bank._factor(name)
@@ -112,16 +119,22 @@ class ExpertLoRA(nn.Module):
                     )
                     tensor = F.pad(tensor, pad)
                 factors.append(tensor)
-            return torch.stack(factors)
+            if ranks is not None and len(active) < self.num_adapters:
+                shape = list(getattr(self, name).shape)
+                shape[-2 if name.endswith("_A") else -1] = rank
+                full = [self.gate_A.new_zeros(shape)] * self.num_adapters
+                for slot, value in zip(active, factors, strict=True):
+                    full[slot] = value
+                factors = full
+            return (
+                factors[0].unsqueeze(0) if len(factors) == 1 else torch.stack(factors)
+            )
 
-        source = (
+        slots = (
             routing.slots
             if routing is not None
             else expert_ids.new_zeros(expert_ids.size(0))
         )
-        slots = (
-            slot_map.index_select(0, source)
-            if slot_map is not None
-            else torch.searchsorted(source.new_tensor(active), source)
-        )
-        return tuple(stacked(name) for name in names), slots
+        if ranks is None:
+            slots = torch.searchsorted(slots.new_tensor(active), slots)
+        return tuple(stacked(name) for name in names), slots, ranks
