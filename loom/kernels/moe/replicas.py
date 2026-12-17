@@ -118,6 +118,23 @@ class ReplicaPool:
     def close(self) -> None:
         self._buffers.clear()
 
+    def reduce(self, grad: Tensor, ids: Tensor) -> Tensor:
+        """Reuse the guest scratch, returning a gradient owned by the home rank."""
+        home, guest = grad.chunk(2)
+        home = home.contiguous()
+        buf = self._reserve("parameters", guest.nbytes, guest.device)
+        buf.handle.barrier()
+        buf.data[: guest.nbytes].view(guest.dtype).view_as(guest).copy_(guest)
+        buf.handle.barrier()
+        world, experts = ids.shape
+        n = home.numel() // experts
+        tile = min(1024, next_power_of_2(n))
+        out = torch.empty_like(home)
+        _reduce[(triton.cdiv(n, tile) * experts,)](
+            home, out, ids, buf.pointers, self.group.rank(), world, experts, n, tile
+        )
+        return out
+
     def _reserve(self, key: str, size: int, device: torch.device) -> _Buffer:
         import torch.distributed._symmetric_memory as symm
 
@@ -159,8 +176,7 @@ class ExpertReload:
         if (
             isinstance(gate_up, Tensor)
             and isinstance(down, Tensor)
-            and gate_up.requires_grad
-            and down.requires_grad
+            and (gate_up.requires_grad or down.requires_grad)
         ):
             return cls(pool, ids, gate_up, down)
         return None
@@ -182,28 +198,12 @@ class _Replica(Function):
     ) -> Tensor:
         ctx.pool = pool
         ctx.save_for_backward(ids)
-        # Autograd may keep the factors until backward. Never save a view
-        # into the scratch used again by the next layer.
-        return staged.clone()
+        return staged
 
     @staticmethod
     def backward(ctx: _ReplicaCtx, grad: Tensor) -> tuple[Tensor, None, None, None]:
         (ids,) = ctx.saved_tensors
-        pool = ctx.pool
-        home, guest = grad.chunk(2)
-        home = home.contiguous()
-        buf = pool._reserve("parameters", guest.nbytes, guest.device)
-        buf.handle.barrier()
-        buf.data[: guest.nbytes].view(guest.dtype).view_as(guest).copy_(guest)
-        buf.handle.barrier()
-        world, experts = ids.shape
-        n = home.numel() // experts
-        tile = min(1024, next_power_of_2(n))
-        out = torch.empty_like(home)
-        _reduce[(triton.cdiv(n, tile) * experts,)](
-            home, out, ids, buf.pointers, pool.group.rank(), world, experts, n, tile
-        )
-        return out, None, None, None
+        return ctx.pool.reduce(grad, ids), None, None, None
 
 
 @dataclass(slots=True)
@@ -218,7 +218,7 @@ class _Replicas:
             self.pending = None
 
     def stage(
-        self, key: str, parts: list[Tensor], *, defer: bool = False
+        self, key: str, parts: list[Tensor], *, defer: bool = False, min_bytes: int = 0
     ) -> list[Tensor]:
         ids = self.ids
         # Share fences across codes and scale grids. Copy bytes, including
@@ -230,7 +230,7 @@ class _Replicas:
         ):
             raise ValueError("expected one nonempty weight or factor per home expert")
         sizes = [(2 * x.nbytes + 255) // 256 * 256 for x in parts]
-        buf = self.pool._reserve(key, sum(sizes), ids.device)
+        buf = self.pool._reserve(key, max(sum(sizes), min_bytes), ids.device)
         if self.pending is None:
             # All ranks use one stream for the whole batch. Fence prior readers
             # of every buffer before the first local or remote overwrite.
@@ -271,13 +271,15 @@ class _Replicas:
             self.finish()
         return outputs
 
-    def parameters(self, parts: list[Tensor]) -> list[Tensor]:
+    def parameters(self, parts: list[Tensor], *, borrow: bool = False) -> list[Tensor]:
         # Native forward operands and these parameters occupy disjoint bytes.
         # Complete all their peer writes before cloning even the first bias.
         staged = self.stage("parameters", parts, defer=True) if parts else []
         self.finish()
+        # Only a projection that reloads for backward may borrow a view.
+        # Biases and adapter factors can outlive the next use of the pool.
         return [
-            _Replica.apply(x, y, self.ids, self.pool)
+            _Replica.apply(x, y if borrow else y.clone(), self.ids, self.pool)
             for x, y in zip(parts, staged, strict=True)
         ]
 
@@ -352,7 +354,7 @@ class _Replicas:
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
             return MXFP8TrainingWeight(
-                self.parameters([bank.master])[0], grad_rng=bank.grad_rng
+                bank.master, grad_rng=bank.grad_rng, replicas=self
             )
         if isinstance(bank, Tensor) and bank.requires_grad:
             return self.parameters([bank])[0]
@@ -391,6 +393,8 @@ def replicate_experts(
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
+    *,
+    reload: ExpertReload | None = None,
 ) -> tuple[
     ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
 ]:
@@ -401,12 +405,16 @@ def replicate_experts(
     ):
         raise ValueError("expected a placement per local expert and EP rank")
     replicas = _Replicas(replica_ids.contiguous(), pool)
-    gate_up = replicas.weight("gate", gate_up)
-    down = replicas.weight("down", down)
+    if reload is None:
+        gate_up = replicas.weight("gate", gate_up)
+        down = replicas.weight("down", down)
     parts = [x for x in (gate_up_bias, down_bias) if x is not None]
     if lora is not None:
         parts.append(_pack_lora(lora))
     params = iter(replicas.parameters(parts))
+    if reload is not None:
+        # Stage both projections last so the two views stay valid through forward.
+        gate_up, down = replicas.parameters([reload.gate_up, reload.down], borrow=True)
     return (
         gate_up,
         down,

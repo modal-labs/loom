@@ -462,20 +462,38 @@ def _check_bf16(dev: torch.device) -> None:
                     down_bias=b2 if peer else b2.float(),
                     lora=lora or None,
                 )
+                if peer and train:
+                    # Overwrite the forward scratch with a different placement.
+                    with torch.no_grad():
+                        run_moe(prepared, x, ids, scores, w1, w2)
                 grads = list(torch.autograd.grad(y, params, dy))
                 if lora:
                     _sum_shared_grads(grads, group)
                 return y.detach(), *grads
 
-            ref, actual = run(False), run(True)
-            errors = torch.stack(
-                [
-                    (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)
-                    for a, b in zip(actual, ref, strict=True)
-                ]
-            )
-            dist.all_reduce(errors, op=dist.ReduceOp.MAX)
-            assert errors[0] < 0.001 and errors.max() < 0.012, (fmt, errors.tolist())
+            def check_saved(tensor: Tensor) -> Tensor:
+                if train:
+                    # Backward must not pin a full set of doubled expert banks.
+                    assert tensor.shape not in ((2 * e, 2 * i, h), (2 * e, h, i))
+                return tensor.detach()
+
+            for save in (None, DType.MXFP8) if train else (DType.MXFP8,):
+                reference.save_preactivation = prepared.save_preactivation = save
+                ref = run(False)
+                with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda t: t):
+                    actual = run(True)
+                errors = torch.stack(
+                    [
+                        (a.float() - b.float()).norm()
+                        / b.float().norm().clamp_min(1e-12)
+                        for a, b in zip(actual, ref, strict=True)
+                    ]
+                )
+                dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+                assert errors[0] < 0.001 and errors.max() < 0.012, (
+                    fmt,
+                    errors.tolist(),
+                )
     finally:
         prepared.close()
 

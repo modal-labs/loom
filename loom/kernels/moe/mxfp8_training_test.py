@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
@@ -237,3 +238,74 @@ def test_rowwise_weight_and_adjoint_match_separate_casts() -> None:
         rc, rs = cast_mxfp8_rows(raw.contiguous().view(-1, k), bounds)
         assert torch.equal(codes.view(torch.uint8), rc.view_as(codes).view(torch.uint8))
         assert torch.equal(scales, rs.view_as(scales).view(torch.uint8))
+
+
+def _peer_worker(rank: int, store: str) -> None:
+    from ..rounding_rng import SeedGenerator
+    from .mxfp8_training import MXFP8TrainingWeight
+    from .replicas import ReplicaPool, replicate_experts
+
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    group = dist.group.WORLD
+    assert group is not None
+    pool = ReplicaPool(group)
+    torch.manual_seed(531 + rank)
+    rng, reference_rng = SeedGenerator(42, dev), SeedGenerator(42, dev)
+    e, n, k, m = 2, 160, 96, 65
+
+    def pack(t: torch.Tensor) -> torch.Tensor:
+        # No doubled master, quantized transpose or scale grid on the tape.
+        assert t.ndim < 3 or t.size(0) != 2 * e, t.shape
+        return t.detach()
+
+    try:
+        pending = []
+        for owner, dtype in enumerate((torch.float32, torch.bfloat16)):
+            # Route every row to one expert and split its work across both ranks.
+            ids = torch.full((2, e), -1, device=dev)
+            ids[1 - owner, owner] = owner * e + owner
+            slot = owner if rank == owner else e + owner
+            cu = torch.zeros(2 * e + 1, dtype=torch.int32, device=dev)
+            cu[slot + 1 :] = m
+            w = torch.randn(e, k, n, device=dev, dtype=dtype).mT.requires_grad_()
+            x = torch.randn(m, k, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            bank = MXFP8TrainingWeight(w, grad_rng=rng)
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
+                assert isinstance(gate, MXFP8TrainingWeight)
+                y = gate.project(x, cu)
+            # An ordinary local projection of the hot expert on each rank.
+            hot = w[owner].detach().contiguous()
+            dist.broadcast(hot, owner)
+            ref_w = w.new_zeros(2 * e, n, k)
+            ref_w[slot].copy_(hot)
+            ref_w.requires_grad_()
+            ref = MXFP8TrainingWeight(ref_w, grad_rng=reference_rng).project(x, cu)
+            pending.append((x, w, y, ref, ref_w, owner, slot))
+
+        # Backpropagate in forward order. The second forward and the first
+        # gradient exchange have each overwritten the preceding weight scratch.
+        for x, w, y, ref, ref_w, owner, slot in pending:
+            dy = torch.randn_like(y)
+            actual = y, *torch.autograd.grad(y, (x, w), dy)
+            dx, dw = torch.autograd.grad(ref, (x, ref_w), dy)
+            total = dw[slot].float().contiguous()
+            dist.all_reduce(total)
+            expected = torch.zeros_like(w)
+            if rank == owner:
+                expected[owner].copy_(total)
+            torch.testing.assert_close(actual, (ref, dx, expected), rtol=0, atol=0)
+        assert rng.state_dict() == reference_rng.state_dict()
+    finally:
+        pool.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_peer_reloads_mxfp8_weights_for_backward(peer_store: str) -> None:
+    pytest.importorskip("quack")
+    torch.multiprocessing.spawn(_peer_worker, args=(peer_store,), nprocs=2)
