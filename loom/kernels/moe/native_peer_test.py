@@ -296,11 +296,13 @@ def _check_owner_rounding(dev: torch.device) -> None:
 
     group = dist.group.WORLD
     assert group is not None and group.size() == 2
-    rng = SeedGenerator(413 + group.rank(), dev)
-    ids = torch.tensor([[-1], [0]], device=dev)
+    rng = SeedGenerator(0xFEDCBA9876543210 + group.rank(), dev)
+    rng.reserve_rounding(16 * (2**32 - 17 + group.rank()))
+    # Slot 4 on rank 1 needs rank 0's seed, start block and expert index 1.
+    ids = torch.tensor([[-1, -1, -1], [-1, 1, -1]], device=dev)
 
     def weight() -> NativeNVFP4Weight:
-        x = torch.randn(1, 256, 128, device=dev, dtype=torch.bfloat16)
+        x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
         return NativeNVFP4Weight.prepare(
             InklingPackedWeight.quantize(x, "nvfp4"), rounding_rng=rng
         )
@@ -309,25 +311,32 @@ def _check_owner_rounding(dev: torch.device) -> None:
     # Simulate an FSDP reshard. The old forward object is now unusable.
     stale = replace(weight(), reload=lambda: fresh)
     initial = rng.state_dict()
-    expected = fresh.materialize_adjoint()
-    advanced = rng.state_dict()
+    expected = [(fresh.materialize_adjoint(), rng.state_dict()) for _ in range(2)]
     pool = ReplicaPool(group)
     try:
         rng.load_state_dict(initial)
-        bank, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
-        assert isinstance(bank, NativeNVFP4Weight)
+        gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
         assert rng.state_dict() == initial
-        restored = bank.for_backward()()
-        assert restored.shape == (2, 256, 128)
-        actual = restored.materialize_adjoint()
-        assert rng.state_dict() == advanced
-        for source, result in (
-            (expected.qdata.mT, actual.qdata.mT),
-            (expected.scale, actual.scale),
-        ):
-            home = source[0].view(torch.uint8).clone()
-            dist.broadcast(home, src=0)
-            assert torch.equal(result[group.rank()].view(torch.uint8), home)
+        for bank, (ref, advanced) in zip((down, gate), expected, strict=True):
+            assert isinstance(bank, NativeNVFP4Weight)
+            restored = bank.for_backward()()
+            assert rng.state_dict() == advanced
+            assert restored.shape == (6, 256, 128)
+            assert restored.cached_adjoint is None
+            actual = restored.materialize_adjoint()
+            assert rng.state_dict() == advanced
+            for source, result in (
+                (ref.qdata.mT, actual.qdata.mT),
+                (ref.scale, actual.scale),
+            ):
+                assert torch.equal(
+                    result[:3].view(torch.uint8), source.view(torch.uint8)
+                )
+                assert torch.count_nonzero(result[-1].view(torch.uint8)) == 0
+                home = source[1].view(torch.uint8).clone()
+                dist.broadcast(home, src=0)
+                assert torch.equal(result[1 + 3 * group.rank()].view(torch.uint8), home)
+        assert pool.generation == 0
     finally:
         pool.close()
 

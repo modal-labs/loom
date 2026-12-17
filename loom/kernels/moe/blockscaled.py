@@ -322,6 +322,7 @@ class NativeNVFP4Weight(_NativeWeight):
     adjoint_mode: AdjointMode = "cached"
     rounding_rng: SeedGenerator | None = None
     _standalone_rng: SeedGenerator | None = field(default=None, repr=False)
+    _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
     @classmethod
     @torch.no_grad()
@@ -362,6 +363,16 @@ class NativeNVFP4Weight(_NativeWeight):
             grad_rng=grad_rng,
         )
 
+    def reserve_adjoint_rounding(
+        self, rounding_rng: SeedGenerator | None
+    ) -> RoundingReservation:
+        """Reserve only the home weights, once per backward projection."""
+        rng = self.rounding_rng or rounding_rng or self._standalone_rng
+        assert rng is not None
+        if rng.device != self.device:
+            raise ValueError("weight rounding_rng must be on the packed weight device")
+        return rng.reserve_rounding(prod(self.shape))
+
     @torch.no_grad()
     def materialize_adjoint(
         self, *, rounding_rng: SeedGenerator | None = None
@@ -374,17 +385,14 @@ class NativeNVFP4Weight(_NativeWeight):
             "Requantize NVFP4 weight transpose to MXFP8"
         ):
             reservation = None
-            if self.adjoint_mode == "dynamic-sr":
-                rng = self.rounding_rng or rounding_rng or self._standalone_rng
-                assert rng is not None
-                if rng.device != self.device:
-                    raise ValueError(
-                        "weight rounding_rng must be on the packed weight device"
-                    )
-                reservation = rng.reserve_rounding(prod(self.shape))
+            if self.adjoint_mode == "dynamic-sr" and self._replica_rounding is None:
+                reservation = self.reserve_adjoint_rounding(rounding_rng)
             assert self.expert_scales is not None
             return requantize_nvfp4_adjoint(
-                self.forward_operand, self.expert_scales, rounding=reservation
+                self.forward_operand,
+                self.expert_scales,
+                rounding=reservation,
+                replica_rounding=self._replica_rounding,
             )
 
 

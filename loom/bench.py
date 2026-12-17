@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--expert-grad-rounding",
         choices=("nearest", "stochastic"),
-        help="round BF16 activation gradients when casting them to MXFP8 in block-scaled experts",
+        help="round activation gradients and transposed NVFP4 expert weights when casting to MXFP8 in backward (default stochastic)",
     )
     parser.add_argument(
         "--expert-weights",
