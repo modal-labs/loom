@@ -263,6 +263,7 @@ def _adam_states(
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
     master = isinstance(optimizer, MasterAdamW)
     offload = master and optimizer.offload_optimizer_state
+    bf16 = master and optimizer.bf16_moments
     if master and not empty:
         # Snapshot copies of host moments read them directly on the CPU.
         optimizer.synchronize_offload()
@@ -278,11 +279,14 @@ def _adam_states(
                 staging=param.device,
                 offload_optimizer_state=offload,
                 offload_master_weights=master and optimizer.offload_master_weights,
+                bf16_moments=bf16,
             )
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.
             # Broadcast zeros from a scalar. Preserve the initial FP32 master.
-            state = adam_state(param.new_empty(()), groups[param], master=master)
+            state = adam_state(
+                param.new_empty(()), groups[param], master=master, bf16_moments=bf16
+            )
             for name, value in state.items():
                 if name == "master":
                     state[name] = param.detach().float()

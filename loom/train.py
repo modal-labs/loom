@@ -93,12 +93,14 @@ class TrainingConfig:
     )
     offload_optimizer_state: bool = False
     offload_master_weights: bool = False
+    optimizer_moments: DType = DType.FP32
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
+        object.__setattr__(self, "optimizer_moments", DType(self.optimizer_moments))
         if self.training_precision not in (DType.BF16, DType.MXFP8):
             raise ValueError("training_precision must be bf16 or mxfp8")
         if self.training_precision == DType.MXFP8 and (
@@ -292,6 +294,7 @@ class Trainer[Batch = dict]:
                 broadcast_buffers=self._broadcast_buffers,
                 offload_optimizer_state=config.offload_optimizer_state,
                 offload_master_weights=config.offload_master_weights,
+                moments=config.optimizer_moments,
             )
             self._bind(optimizer)
         except BaseException:
@@ -869,8 +872,9 @@ def training_optimizer(
     parallelism: Parallelism | None = None,
     offload_optimizer_state: bool = False,
     offload_master_weights: bool = False,
+    moments: DType = DType.FP32,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
-    """Shard or register replicas, keeping AdamW masters and moments in FP32."""
+    """Shard or register replicas, keeping AdamW masters in FP32."""
     from .fsdp import local_parameters
     from .optimizer.adam import MasterAdamW
 
@@ -910,9 +914,12 @@ def training_optimizer(
         if group
     ]
     cuda = device.type == "cuda"
-    if (cuda and offload_optimizer_state) or any(
-        p.dtype in (torch.float16, torch.bfloat16) for p in params
-    ):
+    low_precision = any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
+    if moments != DType.FP32 and not (moments == DType.BF16 and low_precision):
+        raise ValueError(
+            "Optimizer moments are fp32, or bf16 with BF16 or FP16 trainable weights"
+        )
+    if (cuda and offload_optimizer_state) or low_precision:
         optimizer = MasterAdamW(
             groups,
             lr=lr,
@@ -920,6 +927,7 @@ def training_optimizer(
             foreach=False,
             offload_optimizer_state=cuda and offload_optimizer_state,
             offload_master_weights=cuda and offload_master_weights,
+            bf16_moments=moments == DType.BF16,
         )
     else:
         optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)

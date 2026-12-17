@@ -22,6 +22,7 @@ def adam_state(
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
     offload_master_weights: bool = False,
+    bf16_moments: bool = False,
 ) -> dict[str, Tensor]:
     """Allocate live Adam state or a dormant DCP destination with step -1."""
     offload = offload_optimizer_state and param.is_cuda
@@ -38,6 +39,7 @@ def adam_state(
             (), 0 if staging is None else -1, dtype=step_dtype, device=step_device
         )
     }
+    dtype = None
     if master and param.dtype in (torch.float16, torch.bfloat16):
         if offload and offload_master_weights:
             with local_memory(param_device):
@@ -54,15 +56,16 @@ def adam_state(
                 else torch.zeros_like(param, device=device, dtype=torch.float32)
             )
         state["master"] = param
+        dtype = torch.bfloat16 if bf16_moments else None
     names = ["exp_avg", "exp_avg_sq"]
     if group["amsgrad"]:
         names.append("max_exp_avg_sq")
     with local_memory(param_device) if offload else nullcontext():
         for name in names:
             state[name] = (
-                torch.zeros_like(param, device="cpu", pin_memory=True)
+                torch.zeros_like(param, device="cpu", dtype=dtype, pin_memory=True)
                 if offload
-                else torch.zeros_like(param, device=device)
+                else torch.zeros_like(param, device=device, dtype=dtype)
             )
     return state
 
@@ -74,6 +77,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
     if isinstance(optimizer, MasterAdamW):
         kwargs["offload_optimizer_state"] = optimizer.offload_optimizer_state
         kwargs["offload_master_weights"] = optimizer.offload_master_weights
+        kwargs["bf16_moments"] = optimizer.bf16_moments
     return type(optimizer)(groups, **kwargs)
 
 
@@ -87,6 +91,7 @@ class MasterAdamW(torch.optim.AdamW):
     AdamW updates a private FP32 master on the same mesh as each BF16/FP16
     leaf. Offloaded moments, and optionally the master, live in pinned host
     memory between updates.
+    BF16 moments of those leaves are rounded stochastically on CUDA.
     Parameters without a gradient keep their previous state untouched.
     """
 
@@ -95,6 +100,7 @@ class MasterAdamW(torch.optim.AdamW):
         *args: Any,
         offload_optimizer_state: bool = False,
         offload_master_weights: bool = False,
+        bf16_moments: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -102,6 +108,7 @@ class MasterAdamW(torch.optim.AdamW):
             raise ValueError("offload_master_weights needs offload_optimizer_state")
         self.offload_optimizer_state = offload_optimizer_state
         self.offload_master_weights = offload_master_weights
+        self.bf16_moments = bf16_moments
         self._writeback: torch.cuda.Stream | None = None
 
     def synchronize_offload(self) -> None:
@@ -125,6 +132,7 @@ class MasterAdamW(torch.optim.AdamW):
             with torch.enable_grad():
                 loss = closure()
         pending: list[tuple[Tensor, Tensor]] = []
+        self._drawn = 0
         try:
             for group in self.param_groups:
                 if group["differentiable"]:
@@ -183,6 +191,7 @@ class MasterAdamW(torch.optim.AdamW):
                     master=True,
                     offload_optimizer_state=offload,
                     offload_master_weights=self.offload_master_weights,
+                    bf16_moments=self.bf16_moments,
                 )
             states.append(self.state[p])
             grads.append(_local(grad).to(states[-1]["exp_avg"].dtype))
@@ -191,6 +200,12 @@ class MasterAdamW(torch.optim.AdamW):
         # optimizer.state so DCP can redistribute the master and both moments.
         leaves = [_local(p) for p in params]
         weights = staged("master") if "master" in states[0] else leaves
+        if weights is not leaves and states[0]["exp_avg"].dtype == torch.bfloat16:
+            self._update_rounded(
+                group, weights, grads, staged("exp_avg"), staged("exp_avg_sq"), states
+            )
+            torch._foreach_copy_(leaves, weights)
+            return copies
         beta1, beta2 = group["betas"]
         adamw(
             weights,
@@ -216,6 +231,43 @@ class MasterAdamW(torch.optim.AdamW):
             torch._foreach_copy_(leaves, weights)
         return copies
 
+    def _update_rounded(
+        self,
+        group: dict,
+        weights: list[Tensor],
+        grads: list[Tensor],
+        exp_avgs: list[Tensor],
+        exp_avg_sqs: list[Tensor],
+        states: list[dict[str, Tensor]],
+    ) -> None:
+        from ..kernels.adam import adamw_bf16_moments
+
+        if group["amsgrad"] or group["maximize"] or not weights[0].is_cuda:
+            raise ValueError("BF16 moments need CUDA, without amsgrad or maximize")
+        steps = [s["step"] for s in states]
+        torch._foreach_add_(steps, 1)
+        for weight, grad, exp_avg, exp_avg_sq, step in zip(
+            weights,
+            grads,
+            exp_avgs,
+            exp_avg_sqs,
+            torch.stack(steps).tolist(),
+            strict=True,
+        ):
+            # The update count and position in this step fix every draw.
+            self._drawn += adamw_bf16_moments(
+                weight,
+                grad,
+                exp_avg,
+                exp_avg_sq,
+                lr=float(group["lr"]),
+                betas=group["betas"],
+                eps=group["eps"],
+                weight_decay=group["weight_decay"],
+                step=int(step),
+                first_block=self._drawn,
+            )
+
     def load_state_dict(self, state_dict: dict) -> None:
         self.synchronize_offload()
         # Optimizer.load_state_dict casts all tensors except step to the leaf
@@ -238,20 +290,23 @@ class MasterAdamW(torch.optim.AdamW):
                     )
                 saved[key] = {"step": entry["step"]}
                 restored[p] = {}
+                dtype = torch.float32 if low_precision else p.dtype
+                # The optimizer's setting, not the checkpoint's, picks the moment format.
+                moment = (
+                    torch.bfloat16 if low_precision and self.bf16_moments else dtype
+                )
                 for name, value in entry.items():
                     if name == "step":
                         continue
+                    want = dtype if name == "master" else moment
                     if offload and (name != "master" or self.offload_master_weights):
-                        if not _local(value).is_pinned():
+                        if not _local(value).is_pinned() or value.dtype != want:
                             with local_memory(p.device):
                                 value = torch.empty_like(
-                                    value, device="cpu", pin_memory=True
+                                    value, device="cpu", dtype=want, pin_memory=True
                                 ).copy_(value)
                     else:
-                        value = value.to(
-                            device=p.device,
-                            dtype=torch.float32 if low_precision else p.dtype,
-                        )
+                        value = value.to(device=p.device, dtype=want)
                     restored[p][name] = value
         super().load_state_dict({**state_dict, "state": saved})
         for p, entry in restored.items():

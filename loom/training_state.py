@@ -104,6 +104,7 @@ class TrainingState:
                         offload_optimizer_state=offload,
                         offload_master_weights=offload
                         and shadow.offload_master_weights,
+                        bf16_moments=getattr(shadow, "bf16_moments", False),
                     )
                 )
         return shadow

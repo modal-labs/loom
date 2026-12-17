@@ -559,6 +559,7 @@ def _benchmark(
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
+        optimizer_moments=args.optimizer_moments,
     )
     trainer = stack.enter_context(
         Trainer(
@@ -870,6 +871,7 @@ def _benchmark(
         "offload_optimizer_state": config.offload_optimizer_state,
         "offload_master_weights": config.offload_master_weights,
         "optimizer": "AdamW",
+        "optimizer_moments": args.optimizer_moments,
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
         "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},
