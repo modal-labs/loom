@@ -116,7 +116,7 @@ def mixed_mlp(
     if schedule not in ("base", "adapter"):
         raise ValueError("unknown MoE kernel schedule")
     if not rows.size(0):
-        # Preserve every backward edge, including both incoming all-to-alls.
+        # Preserve every backward edge for empty inputs.
         y = rows
         for operand in (shared_reduced, gate_up, down, gate_up_bias, down_bias, *lora):
             tensor = getattr(operand, "master", operand)

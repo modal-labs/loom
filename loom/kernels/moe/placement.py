@@ -1,4 +1,4 @@
-"""Dropless expert placement shared by the EP transports.
+"""Dropless expert placement for peer EP.
 
 Implements MoonEP's largest-deficit transfer rule, extended to unequal token
 counts and per-token adapters. We split work, leaving checkpoint owners fixed.
@@ -14,6 +14,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from torch import Tensor
+from torch.nn import functional as F
 
 from ..triton_utils import next_power_of_2
 
@@ -588,3 +589,38 @@ def place_routes(
     return _place(
         keys, order, starts, hist, group.rank(), rows, adapters, alignment, bound
     )
+
+
+@triton.jit
+def _peer_sources(
+    Dest: tl.tensor,
+    Source: tl.tensor,
+    rows: tl.tensor,
+    rank: tl.tensor,
+    total: tl.tensor,
+    BLOCK: tl.constexpr,
+) -> None:
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    d = tl.load(Dest + i, i < total, -1)
+    src = ((i // rows).to(tl.int64) << 32) | (i % rows)
+    tl.store(Source + (d & 0xFFFFFFFF), src, (d >> 32) == rank)
+
+
+def peer_sources(dest: Tensor, rows: int, group: dist.ProcessGroup) -> Tensor:
+    """Invert the packed (executor, row) destinations on their owning rank.
+
+    A captured peer write followed by a flag reduction can expose an incomplete
+    table on Hopper. Gather the indices themselves so the local inverse depends
+    directly on the collective that delivers every sender's entries.
+    """
+    source = dest.new_full((rows,), -1)
+    if rows:
+        if dest.numel() < rows:
+            dest = F.pad(dest, (0, rows - dest.numel()), value=-1)
+        routes = dest.new_empty(rows * group.size())
+        dist.all_gather_single(routes, dest.contiguous(), group=group)
+        total = routes.numel()
+        _peer_sources[(triton.cdiv(total, 256),)](
+            routes, source, rows, group.rank(), total, 256
+        )
+    return source

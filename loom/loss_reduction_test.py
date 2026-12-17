@@ -13,7 +13,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
 
 
@@ -36,7 +36,7 @@ def _native(rank: int, layout: Parallelism) -> None:
     expected = nn.utils.clip_grad_norm_(serial.parameters(), 0.05).item()
     assert expected > 0.05
 
-    config = TrainingConfig(parallelism=layout, ep_backend="torch")
+    config = TrainingConfig(parallelism=layout)
     with Trainer(model, config, loss_reduction="sum") as trainer:
         row = rows[rank // layout.cp]
         trainer.forward_backward(Microbatch(row))
@@ -84,6 +84,7 @@ def _callback(rank: int) -> None:
 
 
 @reference_attention()
+@reference_ep()
 def _worker(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",

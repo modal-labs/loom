@@ -7,7 +7,8 @@ import pytest
 import torch
 
 from loom import bench
-from loom.parallelism import Parallelism, default_ep_backend
+from loom.hardware import require_peer_access
+from loom.parallelism import Parallelism
 from loom.train import ActivationCheckpointing
 
 
@@ -85,16 +86,16 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     assert bench.parse_args().head_chunk_size == 0
 
 
-@pytest.mark.parametrize("major", [9, 10])
-def test_peer_default_requires_a_local_supported_fabric(
-    major: int,
+@pytest.mark.parametrize("sm", [(9, 0), (10, 0), (10, 3)])
+def test_ep_requires_mutual_peer_access(
+    sm: tuple[int, int],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (major, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: sm)
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
     argv = [
         "bench",
@@ -111,7 +112,7 @@ def test_peer_default_requires_a_local_supported_fabric(
     for dtype in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
         monkeypatch.setattr(sys, "argv", [*argv, dtype])
         args = bench.parse_args()
-        assert args.ep_backend == "peer"
+        assert args.parallelism.ep == 2
         assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
         assert args.expert_weights == "mxfp4"
     monkeypatch.setattr(
@@ -119,22 +120,13 @@ def test_peer_default_requires_a_local_supported_fabric(
     )
     args = bench.parse_args()
     assert args.parallelism == Parallelism(num_gpus=2, ep=2, cp=2)
-    assert (args.ep_backend, args.expert_weights) == ("peer", "bf16")
-    monkeypatch.setattr(sys, "argv", [*argv, "bf16", "--ep-backend", "torch"])
-    args = bench.parse_args()
-    assert args.ep_backend == "torch"
-    assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
+    assert args.expert_weights == "bf16"
     monkeypatch.setattr(sys, "argv", [*argv, "bf16"])
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
-    assert bench.parse_args().ep_backend == "torch"
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: i > j)
-    assert bench.parse_args().ep_backend == "torch"
+    with pytest.raises(SystemExit):
+        bench.parse_args()
     with pytest.raises(ValueError, match="mutual P2P access"):
-        args.parallelism.configure_experts(torch.nn.Module(), backend="peer")
-    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, 0))
-    assert bench.parse_args().ep_backend == "torch"
+        args.parallelism.configure_experts(torch.nn.Module())
 
 
 def test_peer_ep_needs_one_fabric_to_cross_hosts(
@@ -149,19 +141,22 @@ def test_peer_ep_needs_one_fabric_to_cross_hosts(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (10, 0))
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: True)
     monkeypatch.setenv("LOOM_FABRIC_PEERS", "0,1")
-    assert default_ep_backend(4) == "peer"
-    assert default_ep_backend(16) == "torch"
+    require_peer_access(4)
+    with pytest.raises(ValueError, match="one verified NVLink fabric"):
+        require_peer_access(16)
     monkeypatch.setenv("LOOM_FABRIC_PEERS", "0,1,2,3")
     monkeypatch.setattr(driver, "cuDeviceGetAttribute", lambda attr, i: (0, int(i < 3)))
-    assert default_ep_backend(16) == "torch"
+    with pytest.raises(ValueError, match="one verified NVLink fabric"):
+        require_peer_access(16)
     monkeypatch.setattr(driver, "cuDeviceGetAttribute", lambda attr, i: (0, 1))
-    assert default_ep_backend(16) == "peer"
+    require_peer_access(16)
 
 
 @pytest.mark.parametrize(
     ("args", "message"),
     [
         (["--dp", "1"], "unrecognized arguments: --dp"),
+        (["--ep-backend", "torch"], "unrecognized arguments: --ep-backend"),
         (["--fsdp-all-gather", "mxfp8"], "requires --fsdp > 1"),
         (["--fsdp-reduce-scatter", "fp32"], "requires --fsdp > 1"),
         (["--fsdp", "2", "--fsdp-reduce-scatter", "bf16"], "invalid choice"),

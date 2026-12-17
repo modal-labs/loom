@@ -39,7 +39,7 @@ from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
 from .numerics import DType
-from .parallelism import ContextLayout, default_ep_backend, expert_shards
+from .parallelism import ContextLayout, expert_shards
 from .token_file import (
     RaggedRows,
     file_microbatches,
@@ -214,7 +214,6 @@ def parse_args() -> argparse.Namespace:
         and not preset.has_experts
         and (
             args.ep > 1
-            or args.ep_backend
             or args.routing
             or args.expert_compute
             or args.expert_grad_rounding
@@ -225,16 +224,8 @@ def parse_args() -> argparse.Namespace:
         args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
     args.expert_compute = args.expert_compute or "bf16"
     args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
-    if args.ep_backend is None:
-        args.ep_backend = (
-            default_ep_backend(args.ep)
-            if preset is not None
-            and preset.has_experts
-            and args.dtype in {"bf16", "auto"}
-            else "torch"
-        )
-    if args.ep_backend != "torch" and args.ep == 1:
-        parser.error("peer communication requires --ep > 1")
+    if args.ep > 1 and args.dtype not in {"bf16", "auto"}:
+        parser.error("peer EP requires BF16 activations")
     validate_trace_arguments(parser, args)
     if args.peak_tflops is not None and not (0 < args.peak_tflops < math.inf):
         parser.error("--peak-tflops must be positive and finite")
@@ -563,7 +554,6 @@ def _benchmark(
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
-        ep_backend=args.ep_backend,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -575,14 +565,14 @@ def _benchmark(
         )
     )
     runner, optimizer = trainer.model, trainer.optimizer
-    ep_backend, context_group = trainer.ep_backend, trainer.context_group
+    context_group = trainer.context_group
     numerics = (
         {name: policy.to_dict() for name, policy in trainer.policies.items()}
         if trainer.policies is not None
         else None
     )
     numerics_unavailable = trainer.numerics_unavailable
-    sharded = expert_shards(model) if ep_backend else set()
+    sharded = expert_shards(model) if args.ep > 1 else set()
     parameter_count = 0
     trainable_by_dtype = Counter()
     for p in model.parameters():
@@ -872,7 +862,7 @@ def _benchmark(
         "expert_grad_rounding": None,
         "expert_precision": None,
         **precision,
-        "ep_backend": ep_backend,
+        "ep_backend": "peer" if args.ep > 1 else None,
         "moe_cuda_graph_max_tokens": trainer.moe_cuda_graph_max_tokens,
         "requested_moe_cuda_graph_max_tokens": config.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,

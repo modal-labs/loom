@@ -53,9 +53,7 @@ def test_hopper_routed_experts_use_transient_bf16(
 
     # Exercise the storage policy and routed forward on CPU without launching CUDA.
     monkeypatch.setattr(experts, "training_gpu_family", lambda device: "hopper")
-    model.configure_training(
-        TrainingConfig(ep_backend="peer", expert_compute=requested)
-    )
+    model.configure_training(TrainingConfig(expert_compute=requested))
     expected_storage = DType.MXFP4 if requested == DType.BF16 else requested
     assert bank.storage_dtype == expected_storage
     if expected_storage == DType.MXFP4:

@@ -81,7 +81,6 @@ def _worker(rank: int, store: str, case: str) -> None:
 
     config = loom.TrainingConfig(
         parallelism=loom.Parallelism(num_gpus=2, cp=2, ep=2),
-        ep_backend="peer",
         expert_compute=loom.DType.BF16 if case == "qwen" else loom.DType.NVFP4,
         activation_checkpointing=ActivationCheckpointing.LAYER
         if case == "kimi-layer"

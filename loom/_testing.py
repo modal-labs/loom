@@ -86,6 +86,37 @@ def use_small_gpt_oss() -> Generator[None]:
         yield
 
 
+@contextmanager
+def reference_ep() -> Generator[None]:
+    """Keep real GPT-OSS expert shards on Gloo, replacing only the GPU transport."""
+    from dataclasses import replace
+
+    from loom.kernels.moe._testing import reference_moe
+    from loom.layers.moe import MoEPlan, run_moe
+    from loom.models.gpt_oss import GptOss, experts
+
+    def reserve(model: GptOss, tokens_per_rank: int) -> None:
+        assert model.expert_parallel is not None and tokens_per_rank > 0
+        assert next(model.parameters()).device.type == "cpu"
+        plan = experts.prepare_expert_plan(model.backbone)
+        plan.group = model.expert_parallel.group
+        model.peer_tokens_per_rank = tokens_per_rank
+
+    def run(plan: MoEPlan, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if plan.group is None:
+            return run_moe(plan, *args, **kwargs)
+        return reference_moe(
+            replace(plan, group=None), *args, group=plan.group, **kwargs
+        )
+
+    with (
+        patch("loom.hardware.require_peer_access"),
+        patch.object(GptOss, "reserve_peer_workspace", reserve),
+        patch.object(experts, "run_moe", run),
+    ):
+        yield
+
+
 def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     import torch
 

@@ -417,7 +417,7 @@ def peer_routes(
     placement: Placement, plan: PeerPlan, ids: Tensor
 ) -> tuple[Tensor, Tensor]:
     """Exchange only route indices. Activations still travel directly over NVLink."""
-    from .exchange import peer_sources
+    from .placement import peer_sources
 
     if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
         raise ValueError("input exceeds the prepared EP microbatch size")

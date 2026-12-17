@@ -9,8 +9,14 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from .exchange import peer_sources
-from .placement import Placement, _place, _route_keys, place_routes, row_bound
+from .placement import (
+    Placement,
+    _place,
+    _route_keys,
+    peer_sources,
+    place_routes,
+    row_bound,
+)
 
 
 def _group(

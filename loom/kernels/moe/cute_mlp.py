@@ -721,8 +721,8 @@ def routed_mlp(
             )
 
     if not rows.size(0):
-        # All-to-all can deliver no tokens to this rank. Retain zero gradients
-        # for every differentiable input without launching a zero-tile GEMM.
+        # Retain zero gradients for every differentiable input without
+        # launching a zero-tile GEMM.
         if projection_stream is not None and shared_reduced is not None:
             stream = torch.cuda.current_stream(rows.device)
             stream.wait_stream(projection_stream)

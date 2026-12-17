@@ -233,7 +233,7 @@ Models define architecture and checkpoint layout using shared [layers](loom/laye
 
 The [packer](loom/token_file.py) keeps documents whole, resets positions and masks attention and loss across boundaries. Data ranks run equal numbers of backward passes. CP peers exchange keys and values.
 
-For EP groups with mutual GPU access, Loom defaults to `--ep-backend peer`. Across hosts this requires a single verified NVLink fabric. Use `--ep-backend torch` for all-to-all.
+EP requires mutual GPU peer access within each group. Groups spanning hosts require a single verified NVLink fabric. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts.
 
 Both transports use a [MoonEP-style planner](loom/kernels/moe/placement.py). It balances expert assignments across ranks without dropping routes or requiring a capacity factor. Temporary replicas send gradients back to the original owners.
 
@@ -289,7 +289,7 @@ finally:
     plan.close()
 ```
 
-Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. Use `group` for EP and `peer=MoEWorkspace(...)` for NVLink. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
+Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
 
 Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
 

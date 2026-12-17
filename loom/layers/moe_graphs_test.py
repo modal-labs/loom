@@ -111,7 +111,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         for block in model.decoder_layers():
             block.mlp.experts = make_packed(cfg).to(device)
         if case == "multi":
-            capacity = 64 if config.ep_backend == "peer" else 16
+            capacity = 64 if layout.ep > 1 else 16
             model.attach_adapters((LoRAConfig(capacity),) * 3)
             model.max_lora_rank = capacity
             set_adapter_layout(model, (None,) * 3)
@@ -125,7 +125,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     with Trainer(model, config, forward_fn=forward) as trainer:
         torch.manual_seed(271 + rank // layout.cp)
         if case == "multi":
-            _multi_lora(trainer, device, cfg.vocab_size, config.ep_backend == "peer")
+            _multi_lora(trainer, device, cfg.vocab_size, layout.ep > 1)
         elif case == "miles":
             _miles(trainer, device, cfg.vocab_size, rank)
         elif case == "buckets":
@@ -159,7 +159,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             trainer.forward_backward(batch(n))
             trainer.optim_step()
             sizes = (496, 900) if case == "efsdp" else (n, n)
-            if case == "full" and config.ep_backend == "peer":
+            if case == "full" and layout.ep > 1:
                 # Capture a second exact shape, then revisit both in the shared pool.
                 trainer.forward_backward(batch(384))
                 trainer.zero_grad()
@@ -184,29 +184,22 @@ _BLACKWELL = pytest.mark.gpu(sm=(100, 103))
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(90, 100, 103))
 @pytest.mark.parametrize(
-    ("case", "backend", "layout"),
+    ("case", "layout"),
     [
-        ("full", "torch", _FSDP),
-        ("full", "torch", _EP),
-        ("full", "peer", _EP),
-        pytest.param("mxfp8", "peer", _EP, marks=_BLACKWELL),
-        ("multi", "torch", _FSDP),
-        ("multi", "torch", _CP_EP),
-        ("multi", "peer", _CP_EP),
-        pytest.param("buckets", "peer", _CP_EP, marks=_BLACKWELL),
-        pytest.param("miles", "peer", _MILES, marks=_BLACKWELL),
-        pytest.param(
-            "efsdp", "peer", _EFSDP, marks=[_BLACKWELL, pytest.mark.gpu(count=4)]
-        ),
+        ("full", _FSDP),
+        ("full", _EP),
+        pytest.param("mxfp8", _EP, marks=_BLACKWELL),
+        ("multi", _FSDP),
+        ("multi", _CP_EP),
+        pytest.param("buckets", _CP_EP, marks=_BLACKWELL),
+        pytest.param("miles", _MILES, marks=_BLACKWELL),
+        pytest.param("efsdp", _EFSDP, marks=[_BLACKWELL, pytest.mark.gpu(count=4)]),
     ],
 )
-def test_moe_replay(
-    peer_store: str, case: str, backend: str, layout: Parallelism
-) -> None:
+def test_moe_replay(peer_store: str, case: str, layout: Parallelism) -> None:
     pytest.importorskip("quack")
     config = TrainingConfig(
         parallelism=layout,
-        ep_backend=backend,
         expert_compute=DType.BF16 if case in ("full", "mxfp8") else DType.MXFP4,
         training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
         microbatch_tokens=2080 if case == "buckets" else 1024,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import Literal, TypedDict
 
 import pytest
@@ -20,6 +21,13 @@ class _ActivationOptions(TypedDict, total=False):
     down_bias: Tensor
 
 
+def _sum_shared_grads(grads: list[Tensor], group: dist.ProcessGroup) -> None:
+    # Peer routing and the reference can execute shared projections on different ranks.
+    for idx in (2, 4, 7):  # replicated gate-A, up-A and down-B after dX and dScores
+        grads[idx] = grads[idx].contiguous()
+        dist.all_reduce(grads[idx], group=group)
+
+
 def _check_peer(
     dev: torch.device,
     *,
@@ -27,6 +35,7 @@ def _check_peer(
     mixed: bool = False,
     biased: NativeFormat | None = None,
 ) -> None:
+    from loom.kernels.moe._testing import reference_moe
     from loom.kernels.moe.blockscaled import (
         NativeMXFP4Weight,
         NativeMXFP8Weight,
@@ -45,7 +54,6 @@ def _check_peer(
     activation = "clipped_swiglu" if biased else "softcapped_swiglu"
     reference = build_moe_plan(
         dev,
-        group=group,
         backend="cute",
         activation=activation,
         ordered_bf16_sum=bool(biased),
@@ -139,6 +147,11 @@ def _check_peer(
         adapters = (None if biased else factors, factors)
 
         def run(peer: bool) -> list[Tensor]:
+            apply = (
+                partial(run_moe, prepared)
+                if peer
+                else partial(reference_moe, reference, group=group)
+            )
             ys = []
             for x, ids, s, assignment, lora in zip(
                 xs, routes, scores, assignments, adapters, strict=True
@@ -147,8 +160,7 @@ def _check_peer(
                     # Independent single-adapter all-to-all reference. Each
                     # output depends only on the adapter assigned to that token.
                     separate = [
-                        run_moe(
-                            reference,
+                        apply(
                             x,
                             ids,
                             s,
@@ -164,8 +176,7 @@ def _check_peer(
                     )
                 else:
                     ys.append(
-                        run_moe(
-                            prepared if peer else reference,
+                        apply(
                             x,
                             ids,
                             s,
@@ -185,16 +196,14 @@ def _check_peer(
                     torch.autograd.grad(ys[j], (xs[j], scores[j], *active), dys[j])
                 )
                 if active:
-                    for idx in (2, 4, 7):  # replicated gate-A, up-A and down-B
-                        grads[idx] = grads[idx].contiguous()
-                        dist.all_reduce(grads[idx], group=group)
+                    _sum_shared_grads(grads, group)
                 values.extend(grads)
             return values
 
         # The serial reference uses deterministic MXFP8 casts.
         assert plan.stochastic_rounding
         plan.stochastic_rounding = False
-        # Compare the default all-to-all and peer saves. The first biased
+        # Compare the owner reference and peer saves. The first biased
         # microbatch has no expert adapter, the second does.
         expected, got = run(False), run(True)
         if biased:
@@ -304,24 +313,21 @@ def _check_owner_rounding(dev: torch.device) -> None:
     advanced = rng.state_dict()
     pool = ReplicaPool(group)
     try:
-        for transport in (pool, None):
-            rng.load_state_dict(initial)
-            bank, *_ = replicate_experts(
-                ids, group, stale, stale, None, None, None, pool=transport
-            )
-            assert isinstance(bank, NativeNVFP4Weight)
-            assert rng.state_dict() == initial
-            restored = bank.for_backward()()
-            assert restored.shape == (2, 256, 128)
-            actual = restored.materialize_adjoint()
-            assert rng.state_dict() == advanced
-            for source, result in (
-                (expected.qdata.mT, actual.qdata.mT),
-                (expected.scale, actual.scale),
-            ):
-                home = source[0].view(torch.uint8).clone()
-                dist.broadcast(home, src=0)
-                assert torch.equal(result[group.rank()].view(torch.uint8), home)
+        rng.load_state_dict(initial)
+        bank, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
+        assert isinstance(bank, NativeNVFP4Weight)
+        assert rng.state_dict() == initial
+        restored = bank.for_backward()()
+        assert restored.shape == (2, 256, 128)
+        actual = restored.materialize_adjoint()
+        assert rng.state_dict() == advanced
+        for source, result in (
+            (expected.qdata.mT, actual.qdata.mT),
+            (expected.scale, actual.scale),
+        ):
+            home = source[0].view(torch.uint8).clone()
+            dist.broadcast(home, src=0)
+            assert torch.equal(result[group.rank()].view(torch.uint8), home)
     finally:
         pool.close()
 
@@ -350,6 +356,7 @@ def test_blockscaled_peer_reuse_matches_native_all_to_all(peer_store: str) -> No
 
 
 def _check_bf16(dev: torch.device) -> None:
+    from loom.kernels.moe._testing import reference_moe
     from loom.kernels.moe.fp8_block import FP8BlockWeight
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
     from loom.kernels.moe.mxfp4_reference import decode_weight
@@ -362,7 +369,7 @@ def _check_bf16(dev: torch.device) -> None:
     rank = dist.get_rank()
     torch.manual_seed(324 + rank)
     t, k, e, h, i, r = 131 - 17 * rank, 2, 3, 256, 128, 8
-    reference = build_moe_plan(dev, group=group, backend="torch")
+    reference = build_moe_plan(dev, backend="torch")
     prepared = build_moe_plan(
         dev,
         group=group,
@@ -439,8 +446,12 @@ def _check_bf16(dev: torch.device) -> None:
                     torch.testing.assert_close(*results, atol=0, rtol=0)
 
             def run(peer: bool) -> tuple[Tensor, ...]:
-                y = run_moe(
-                    prepared if peer else reference,
+                apply = (
+                    partial(run_moe, prepared)
+                    if peer
+                    else partial(reference_moe, reference, group=group)
+                )
+                y = apply(
                     x,
                     hot_ids if train else ids,
                     scores,
@@ -451,7 +462,10 @@ def _check_bf16(dev: torch.device) -> None:
                     down_bias=b2 if peer else b2.float(),
                     lora=lora or None,
                 )
-                return y.detach(), *torch.autograd.grad(y, params, dy)
+                grads = list(torch.autograd.grad(y, params, dy))
+                if lora:
+                    _sum_shared_grads(grads, group)
+                return y.detach(), *grads
 
             ref, actual = run(False), run(True)
             errors = torch.stack(
@@ -482,9 +496,7 @@ def _check_transposed_replicas(dev: torch.device) -> None:
     bank = stored[rank].mT
     pool = ReplicaPool(group)
     try:
-        gate, *_ = replicate_experts(
-            ids, group, bank, bank, None, None, None, pool=pool
-        )
+        gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
         assert isinstance(gate, ReloadableWeight)
         staged = gate.dequantize()
         assert staged.mT.is_contiguous()
