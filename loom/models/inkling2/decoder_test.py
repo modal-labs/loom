@@ -1,22 +1,74 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from loom._testing import run_cpu_workers
+from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.relative_test import reference_attention
-from loom.multimodal import ImageBatch
+from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig
 from .decoder import _Controller, _Norm
 from .model import Inkling2
 from .moe import MoE
+
+
+@reference_attention()
+def _check_packed_decoder(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    torch.manual_seed(12)
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
+    try:
+        config = replace(
+            _small_config(), loop_config=None, sliding_window_size=4, rel_extent=4
+        )
+        model = Inkling2(config)
+        # Both images and convolution histories cross rank boundaries.
+        ids = torch.arange(20)[None]
+        packed = PackedDocuments((4, 16), ids + 7)
+        image = ImageFeatures(
+            torch.randn(3, 32), torch.tensor([5, 7, 13]), torch.arange(16).expand(3, -1)
+        )
+        batch = Microbatch(ids, packed=packed, images=(None, image))
+        local = prepare_microbatch(batch, dist.group.WORLD)
+        columns = local["images"].columns
+        projection = model.decoder_layers()[0].attn.wq_du.weight.requires_grad_()
+        with patch.object(MoE, "forward", lambda self, x, **kw: x):
+            expected = model.forward_hidden(ids, packed=packed, images=batch._images)
+            # Offset positions cannot grant access to the preceding document.
+            changed = ids.clone()
+            changed[:, :4] += 1
+            other = model.forward_hidden(changed, packed=packed, images=batch._images)
+            torch.testing.assert_close(expected[:, 4:], other[:, 4:], atol=0, rtol=0)
+            actual = model.forward_hidden(
+                local["input_ids"],
+                context_parallel=local["context_parallel"],
+                images=local["images"],
+            )
+            torch.testing.assert_close(actual, expected[:, columns])
+            dy = torch.randn_like(expected)
+            (reference,) = torch.autograd.grad(expected, projection, dy)
+            (grad,) = torch.autograd.grad(actual, projection, dy[:, columns])
+            dist.all_reduce(grad)
+            torch.testing.assert_close(grad, reference)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_segmented_cp_preserves_packed_attention_convolution_and_images(
+    tmp_path: Path,
+) -> None:
+    run_cpu_workers(_check_packed_decoder, (tmp_path / "gloo").as_uri())
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -60,11 +112,8 @@ def test_recurrent_gates_and_input_gradients() -> None:
         assert (actual.float() - ref.float()).norm() < 0.002 * ref.float().norm()
 
 
-def test_loop_restarts_from_prefix_and_preserves_message_gradients(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch.manual_seed(71)
-    config = Inkling2Config(
+def _small_config() -> Inkling2Config:
+    return Inkling2Config(
         vocab_size=64,
         unpadded_vocab_size=64,
         hidden_size=32,
@@ -78,6 +127,13 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
         n_layers_per_attn_res_block=2,
         loop_config=LoopConfig(core_start=2, core_end=6, num_passes=3, gate_rank=4),
     )
+
+
+def test_loop_restarts_from_prefix_and_preserves_message_gradients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(71)
+    config = _small_config()
     model = Inkling2(config)
     decoder = model.backbone
     # Keep the MLP message active without requiring packed expert weights.

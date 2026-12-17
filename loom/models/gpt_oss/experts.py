@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
     from loom.kernels.rounding_rng import SeedGenerator
 
-    from .model import Backbone
+    from ..decoder import Backbone
 
 
 class DenseExperts(nn.Module):
@@ -140,7 +140,9 @@ def expert_shards(bank: nn.Module) -> Iterator[nn.Parameter]:
 
 
 @torch.no_grad()
-def shard_experts(backbone: Backbone, group: dist.ProcessGroup) -> None:
+def shard_experts(
+    backbone: Backbone[GptOssConfig, MLP], group: dist.ProcessGroup
+) -> None:
     world, rank = group.size(), group.rank()
     total = backbone.config.num_local_experts
     if total % world:
@@ -191,7 +193,7 @@ def _expert_plan(
 
 
 def prepare_expert_plan(
-    backbone: Backbone,
+    backbone: Backbone[GptOssConfig, MLP],
     *,
     peer: MoEWorkspace | None = None,
 ) -> MoEPlan:
@@ -251,7 +253,9 @@ def routed_forward(
     return out if hidden_states.ndim == 2 else out.reshape_as(hidden_states)
 
 
-def configure_experts(backbone: Backbone, *, compute: DType = DType.BF16) -> DType:
+def configure_experts(
+    backbone: Backbone[GptOssConfig, MLP], *, compute: DType = DType.BF16
+) -> DType:
     """Configure resident projections and return their actual GEMM arithmetic."""
     compute = DType(compute)
     banks = [layer.mlp.experts for layer in backbone.layers]

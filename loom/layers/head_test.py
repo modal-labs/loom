@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import Microbatch, train_step
+from loom.engine import Microbatch, _deterministic_training, _lora_matmul, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import chunked_target_logprobs
@@ -104,8 +104,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
     head = LoRALinear(
         base.requires_grad_(False), 16, num_adapters=5, slot_ranks=(16, 16, 0, 8, 4)
     )
-    # Reuse the packed base for slots 0 and 1, then handle an omitted head
-    # and a rank change. Slot 4 remains idle.
+    # Exercise an omitted head, a rank change and a completely idle slot.
     slots = torch.tensor([[0] * 7 + [1] * 4 + [2] * 2 + [3] * 4], device="cuda")
     ids = torch.randint(vocab_size, slots.shape, device="cuda")
     route = AdapterRouting.from_tokens(slots, ids, head.num_adapters)
@@ -182,6 +181,54 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                     assert not g[vocab_size:].count_nonzero()
                 # Chunked BF16 products accumulate into FP32 adapter gradients.
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("adapted", [True, False])
+@pytest.mark.parametrize(("width", "vocab"), [(6144, 2176), (64, 251)])
+@_deterministic_training()
+@_lora_matmul()
+def test_chunked_head_packed_adapter_matches_standalone(
+    adapted: bool, width: int, vocab: int
+) -> None:
+    torch.manual_seed(441)
+    base = torch.nn.Linear(
+        width, vocab, bias=False, device="cuda", dtype=torch.bfloat16
+    )
+    head = LoRALinear(
+        base.requires_grad_(False), 8, num_adapters=3, slot_ranks=(8, 7, 32)
+    )
+    for slot in range(3):
+        torch.nn.init.normal_(head.adapter_for_slot(slot).lora_B.weight, std=0.03)
+    ids = torch.randint(vocab, (1, 435), device="cuda")
+    slots = torch.tensor([[0] * 43 + [1] * 134 + [2] * 258], device="cuda")
+    states = torch.randn(
+        *ids.shape, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+
+    def scores(start: int, stop: int) -> torch.Tensor:
+        labels = ids[:, start:stop]
+        route = AdapterRouting.from_tokens(slots[:, start:stop], labels, 3)
+        with use_adapter_routing(route):
+            return chunked_target_logprobs(
+                states[:, start:stop], head if adapted else base, labels, 128
+            )
+
+    packed = scores(0, 435)
+    # Cover a single prediction and a one-row tail after two full chunks.
+    for lo, hi in ((0, 43), (43, 45), (43, 172), (172, 177), (177, 435)):
+        torch.testing.assert_close(
+            packed[:, lo : hi - 1], scores(lo, hi), rtol=0, atol=0
+        )
+    inputs = [states]
+    if adapted:
+        adapter = head.adapter_for_slot(1)
+        inputs.extend([adapter.lora_A.weight, adapter.lora_B.weight])
+    grads = torch.autograd.grad(scores(43, 45).sum(), inputs)
+    replay = torch.autograd.grad(scores(43, 45).sum(), inputs)
+    torch.testing.assert_close(grads, replay, atol=0, rtol=0)
+    dx = grads[0]
+    assert dx.isfinite().all() and dx.count_nonzero()
 
 
 @pytest.mark.gpu(sm_min=80)
@@ -295,12 +342,22 @@ def test_linear_head_matches_logprobs_and_nonuniform_adjoints(
 
 
 @pytest.mark.gpu(sm_min=80)
-def test_custom_head_preserves_forward_hooks_and_tiny_logprobs() -> None:
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_custom_head_preserves_forward_hooks_and_tiny_logprobs(
+    global_hook: bool,
+) -> None:
     head = torch.nn.Linear(32, 2, device="cuda", dtype=torch.bfloat16)
     x = torch.zeros(1, 1, 32, device="cuda", dtype=torch.bfloat16)
     ids = torch.zeros(1, 1, device="cuda", dtype=torch.long)
-    with head.register_forward_hook(
-        lambda module, args, logits: logits.new_tensor([[18, 0]])
+    register = (
+        torch.nn.modules.module.register_module_forward_hook
+        if global_hook
+        else head.register_forward_hook
+    )
+    with register(
+        lambda module, args, logits: (
+            logits.new_tensor([[18, 0]]) if module is head else None
+        )
     ):
         scores = chunked_target_logprobs(x, head, ids, 1, target_ids=ids)
     assert scores.item() == pytest.approx(-math.log1p(math.exp(-18)), rel=1e-5)

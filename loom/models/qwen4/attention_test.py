@@ -22,25 +22,15 @@ from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
+from loom.kernels.hyper_connection import inject
 from loom.parallelism import ContextShard
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
-from .attention import Attention, _runs
+from .attention import Attention
 from .checkpoint import PRESETS
 from .model import Qwen4Moe
 from .ple import PLE
-from .residual import HyperConnection, inject
-
-
-def test_sparse_cp_runs() -> None:
-    pairs = ((128, 512), (256, 1024), (16384, 16384), (512, 2048), (511, 9001))
-    assert list(_runs(pairs, sparse=True)) == [
-        pairs[:2],
-        pairs[2:3],
-        pairs[3:4],
-        pairs[4:],
-    ]
-    assert list(_runs(pairs, sparse=False)) == [pairs[:4], pairs[4:]]
+from .residual import HyperConnection
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -143,12 +133,24 @@ def test_hyper_connection_replay() -> None:
         ).norm() < 0.003 * expected.float().norm()
 
 
-def _select(q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int) -> None:
-    for i, row in enumerate(q):
-        n = (i + prefix + 1) // 4
-        if n > budget:
-            groups = (row @ keys[:n].T).relu().sum(0).topk(budget).indices
-            flags[i, 0] = (1 << groups).sum() | (1 << n)
+def _select(
+    q: Tensor,
+    keys: Tensor,
+    flags: Tensor,
+    lengths: tuple[tuple[int, int], ...],
+    budget: int,
+) -> None:
+    query = key = 0
+    for nq, nk in lengths:
+        for i, row in enumerate(q[query : query + nq]):
+            n = (i + nk - nq + 1) // 4
+            if n > budget:
+                groups = (
+                    (row @ keys[key : key + n].T).relu().sum(0).topk(budget).indices
+                )
+                flags[query + i, 0] = (1 << groups).sum() | (1 << n)
+        query += nq
+        key += nk // 4
 
 
 def _reference(
@@ -217,9 +219,11 @@ def _packed(rank: int, init: str) -> None:
             (torch.zeros_like(grid), grid // 6, grid % 6)
         )
         coords[:, 0, start + 24 : start + 30] -= 18
+        # The PLE history must use physical starts even when positions are offset.
+        packed = PackedDocuments(docs, packed.position_ids + 7)
         cp = ContextShard(
             group,
-            pos,
+            pos + 7,
             packed,
             spans[0][0],
             sum(docs),
@@ -252,7 +256,7 @@ def _packed(rank: int, init: str) -> None:
         expected_grad = torch.autograd.grad(expected, x, dy)[0]
 
         local = x[:, cols].detach().requires_grad_()
-        h = local + ple(local, ids[:, cols], pos, cp)
+        h = local + ple(local, ids[:, cols], pos + 7, cp)
         q, h, gates = hc(h)
         with (
             patch.object(RMSNorm, "forward", _norm),

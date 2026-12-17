@@ -12,7 +12,9 @@ from torch import nn
 from loom.engine import (
     Microbatch,
     PackedDocuments,
+    _align_packed_batch,
     _deterministic,
+    _lora_matmul,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
@@ -42,6 +44,18 @@ def test_packed_loss_excludes_padding_and_document_boundaries() -> None:
     assert ids[batch.loss_mask].tolist() == [1, 5, 6]
     masked = Microbatch(ids, packed=packed, loss_mask=ids.ne(5))
     assert ids[masked.loss_mask].tolist() == [1, 6]
+
+
+def test_sr_seed_survives_padding() -> None:
+    ids = torch.arange(12).view(1, -1)
+    packed = PackedDocuments.from_lengths((2, 7, 3), "cpu")
+    batch = Microbatch(ids, packed=packed, sr_seed=2**64 - 1)
+    assert (
+        _align_packed_batch(batch, alignment=4, pad_token_id=0).sr_seed == batch.sr_seed
+    )
+    for invalid in (-1, 2**64, True):
+        with pytest.raises(ValueError, match="sr_seed"):
+            Microbatch(ids, sr_seed=invalid)
 
 
 def test_packed_microbatch_expands_document_slots_including_physical_padding() -> None:
@@ -163,6 +177,25 @@ def test_zero_targets_rejected_before_optimizer_step() -> None:
     with pytest.raises(ValueError, match="at least one selected"):
         train_step(model, optimizer, batches_for_rank(1))
     assert not optimizer.state
+
+
+@pytest.mark.gpu
+def test_lora_matmul_restores_host_options_on_error() -> None:
+    cuda = torch.backends.cuda
+
+    def settings() -> tuple[object, bool, bool]:
+        return (
+            cuda.preferred_blas_library(),
+            cuda.matmul.allow_bf16_reduced_precision_reduction,
+            cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+        )
+
+    torch.cuda.init()
+    previous = settings()
+    with pytest.raises(RuntimeError, match="injected"), _lora_matmul():
+        assert settings()[1:] == (False, False)
+        raise RuntimeError("injected")
+    assert settings() == previous
 
 
 def test_actor_callbacks_control_objective_and_update() -> None:

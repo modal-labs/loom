@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 class HybridPreset(ModelPreset, ABC):
     """BF16 text models with interleaved attention and Gated DeltaNet."""
 
+    recurrent_chunk_size = 64
+
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower:

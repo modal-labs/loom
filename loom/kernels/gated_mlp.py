@@ -10,8 +10,10 @@ from torch.nn import functional as F
 
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
+from .lora import weight_gradient
 from .moe.activation import _decode_blocks, _gate_terms
 from .moe.gated_mxfp8_backward import _save_preact_mxfp8
+from .moe.grouped_linear import grouped_mm, grouped_weight_gradient
 
 
 @triton.jit
@@ -72,8 +74,9 @@ def _dense_swiglu_backward(
         tl.store(Replay + idx, gate * up, valid)
 
 
-class _SwiGLUContext(FunctionCtx[Tensor, Tensor, Tensor | None, *tuple[Tensor, ...]]):
-    widths: tuple[int, ...]
+class _SwiGLUContext(
+    FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
+):
     compressed: bool
     activation: str
 
@@ -88,11 +91,10 @@ class SwiGLU(Function):
         up: Tensor,
         save: DType,
         activation: str,
-        widths: tuple[int, ...],
+        ends: Tensor | None,
         down: Tensor | None,
-        *down_a: Tensor,
+        down_a: Tensor | None,
     ) -> tuple[Tensor, ...]:
-        ctx.widths = widths
         rows, width = gate.shape
         ctx.activation = activation
         ctx.compressed = save == DType.MXFP8
@@ -102,9 +104,9 @@ class SwiGLU(Function):
                 raise ValueError("MXFP8 saves require a multiple of 16 gate/up pairs")
             values = gate.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn)
             scales = gate.new_empty((rows, width // 16), dtype=torch.uint8)
-            ctx.save_for_backward(values, scales, down, *down_a)
+            ctx.save_for_backward(values, scales, down, down_a, ends)
         else:
-            ctx.save_for_backward(gate, up, down, *down_a)
+            ctx.save_for_backward(gate, up, down, down_a, ends)
         act = torch.empty_like(gate)
         with torch.cuda.device(gate.device):
             _dense_swiglu[(triton.cdiv(act.numel(), 512),)](
@@ -120,23 +122,22 @@ class SwiGLU(Function):
             )
         if down is not None:
             return (F.linear(act, down),)
-        if not down_a:
+        if down_a is None:
             return (act,)
-        lows = (x @ a.T for x, a in zip(act.split(widths), down_a, strict=True))
-        return act, *lows
+        low = grouped_mm(act, down_a.mT, ends) if ends is not None else act @ down_a.T
+        return act, low
 
     @staticmethod
     def backward(
         ctx: _SwiGLUContext, grad: Tensor, *dlows: Tensor
     ) -> tuple[Tensor | None, ...]:
-        first, second, down, *down_a = ctx.saved_tensors
+        first, second, down, down_a, ends = ctx.saved_tensors
         dy, grad = grad, (grad if down is None else grad @ down).contiguous()
         dgate, dup = torch.empty_like(grad), torch.empty_like(grad)
         delta = None
-        if down_a:
-            delta = torch.empty_like(grad)
-            for part, dl, a in zip(delta.split(ctx.widths), dlows, down_a, strict=True):
-                torch.mm(dl, a, out=part)
+        if down_a is not None:
+            dl = dlows[0].contiguous()
+            delta = grouped_mm(dl, down_a, ends) if ends is not None else dl @ down_a
         replay = torch.empty_like(grad) if any(ctx.needs_input_grad[5:]) else None
         with torch.cuda.device(grad.device):
             _dense_swiglu_backward[(triton.cdiv(grad.numel(), 512),)](
@@ -152,9 +153,15 @@ class SwiGLU(Function):
                 ctx.activation,
                 512,
             )
-        if replay is None:
-            return dgate, dup, None, None, None, None, *[None] * len(down_a)
-        if down is not None:
-            return dgate, dup, None, None, None, dy.T @ replay
-        da = [dl.T @ x for dl, x in zip(dlows, replay.split(ctx.widths), strict=True)]
-        return dgate, dup, None, None, None, None, *da
+        dw = da = None
+        if replay is not None:
+            if down is not None:
+                dw = dy.T @ replay
+            else:
+                dl = dlows[0]
+                da = (
+                    weight_gradient(dl, replay)
+                    if ends is None
+                    else grouped_weight_gradient(dl, replay, ends)
+                )
+        return dgate, dup, None, None, None, dw, da

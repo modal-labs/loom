@@ -49,8 +49,8 @@ def _project(
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand
 
+    from ..blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
     from ..quack import gemm
-    from .inkling_dequant_cuda import cast_mxfp8_rows, cast_nvfp4_rows
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
@@ -99,7 +99,7 @@ class _NativeProjection(Function):
         ctx.load_bank = bank.for_backward()
         ctx.input_width = x.size(1)
         if waves:
-            from .inkling_dequant_cuda import cast_mxfp8_rows
+            from ..blockscaled_cast import cast_mxfp8_rows
             from .peer_gate import gate_mm
             from .peer_pipeline import project_waves
 

@@ -11,7 +11,6 @@ from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.hyper_connection import inject as inject
 from loom.kernels.hyper_connection import stream_grad, supports_streams
 
 if TYPE_CHECKING:

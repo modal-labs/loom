@@ -6,7 +6,8 @@ high 24 bits of one word. A packed FP8 conversion rounds four values per word.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import prod
 from operator import index
@@ -269,6 +270,30 @@ class SeedGenerator:
                     )
                 self._state.record_stream(torch.cuda.current_stream(self.device))
         return RoundingReservation(token, num_values, blocks)
+
+    @contextmanager
+    def fork(self, seed: int, *, rank: int = 0) -> Generator[None]:
+        """Replay ordered draws without advancing the training cursor.
+
+        Update the existing allocation so CUDA graphs see the temporary state.
+        The caller owns the generator for the duration of this microbatch.
+        """
+        # Give each rank 2**48 Philox blocks per microbatch. XORing rank
+        # into the seed would reuse draws for (seed=42, rank=1) and (43, 0).
+        offset = _unsigned64(rank << 48, "rank offset")
+        saved = self._state.clone()
+        try:
+            self._state.copy_(
+                torch.tensor(
+                    [_unsigned64(seed, "seed"), offset],
+                    dtype=torch.uint64,
+                    device="cpu",
+                ),
+                non_blocking=True,
+            )
+            yield
+        finally:
+            self._state.copy_(saved)
 
     def state_dict(self) -> dict[str, int]:
         with self._lock:

@@ -462,11 +462,24 @@ def plan_packed_batches(
     rank: int,
     *,
     alignment: int = 1,
+    preferred_alignment: int = 1,
     document_order: Sequence[int] | None = None,
 ) -> tuple[
     list[tuple[int, ...]], list[tuple[int, ...]], tuple[int, int], Sequence[int] | None
 ]:
     """Balance simultaneous packs unless an explicit adapter order was supplied."""
+
+    def align(pack: tuple[int, ...]) -> tuple[int, ...]:
+        # Keep pack membership fixed. Limit extra masked rows to 1/64 of
+        # the pack so short documents do not pay for whole recurrent chunks.
+        if preferred_alignment <= alignment:
+            return pack
+        if preferred_alignment % alignment:
+            raise ValueError("preferred alignment must preserve required alignment")
+        padded = aligned_document_lengths(pack, preferred_alignment)
+        tokens = sum(pack)
+        return padded if sum(padded) <= min(cap, tokens + tokens // 64) else pack
+
     if world_size > 1 and document_order is None:
         sizes = _pack_sizes(lengths, widths, cap, world_size, rank, alignment)
         packs = _balanced_packs(sizes, cap - cap % alignment, world_size)
@@ -475,11 +488,11 @@ def plan_packed_batches(
             order = [i for pack in local for i in pack]
             return (
                 [tuple(lengths[i] for i in pack) for pack in local],
-                [tuple(sizes[i] for i in pack) for pack in local],
+                [align(tuple(sizes[i] for i in pack)) for pack in local],
                 (0, len(order)),
                 order,
             )
     layout, physical, bounds = pack_file_rows(
         lengths, widths, cap, world_size, rank, alignment=alignment
     )
-    return layout, physical, bounds, document_order
+    return layout, [align(pack) for pack in physical], bounds, document_order

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from ..hardware import training_gpu_family
@@ -17,6 +18,7 @@ from ..layers.adapter_routing import (
     AdapterRouting,
     ExpertBatch,
     checkpoint_adapter_context,
+    current_adapter_routing,
     use_adapter_routing,
     use_expert_batch,
 )
@@ -45,6 +47,15 @@ def run_layer(
     keep_input: bool = False,
 ) -> Any:
     """Replay a decoder layer in backward, optionally offloading its input."""
+    if (
+        torch.is_grad_enabled()
+        and not hidden.requires_grad
+        and isinstance(layer, FSDPModule)
+        and current_adapter_routing() is not None
+    ):
+        # One FSDP peer may have only head adapters in this document.
+        # Its frozen decoder must still join its peers' backward gathers.
+        hidden = hidden.detach().requires_grad_()
     if not (
         policy and policy.whole_layer and layer.training and torch.is_grad_enabled()
     ):
@@ -80,6 +91,11 @@ class ModelPreset:
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
     lora_expert_weights: ClassVar[DType | None] = None
+
+    @property
+    def recurrent_chunk_size(self) -> int:
+        """Local token alignment that avoids recurrent CP boundary exchanges."""
+        return 1
 
     @property
     def supports_full_finetuning(self) -> bool:
@@ -167,7 +183,7 @@ class Model(nn.Module, ABC):
         *,
         head_chunk_size: int = 0,
         images: ImageBatch | None = None,
-        adapter_slots: Tensor | None = None,
+        adapter_slots: Tensor | AdapterRouting | None = None,
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
         target_ids: Tensor | None = None,
@@ -182,21 +198,49 @@ class Model(nn.Module, ABC):
             raise ValueError(
                 "target_ids and SFT loss arguments require a chunked output head"
             )
-        context = nullcontext()
+        # Keep a single plain document on the same variable-length attention
+        # and scan paths it takes when packed with other adapters.
+        if (
+            self.num_adapters
+            and input_ids.is_cuda
+            and input_ids.size(0) == 1
+            and packed is None
+            and (context_parallel is None or context_parallel.packed is None)
+        ):
+            from loom.engine import PackedDocuments
+
+            if context_parallel is None:
+                packed = PackedDocuments.single(input_ids.size(1), input_ids.device)
+            else:
+                context_parallel = replace(
+                    context_parallel,
+                    packed=PackedDocuments.single(
+                        context_parallel.global_length, input_ids.device
+                    ),
+                )
         routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
                 raise ValueError("adapter_slots require a model with LoRA adapters")
-            routing = AdapterRouting.from_tokens(
-                adapter_slots, input_ids, self.num_adapters
+            routing = (
+                adapter_slots
+                if isinstance(adapter_slots, AdapterRouting)
+                else AdapterRouting.from_tokens(
+                    adapter_slots, input_ids, self.num_adapters
+                )
             )
             for slot, _, _ in routing.spans:
                 if self.lora_adapters and self.lora_adapters[slot] is None:
                     raise ValueError(f"LoRA adapter slot {slot} is unloaded")
-            context = use_adapter_routing(routing)
         elif self.lora_adapters and self.lora_adapters[0] is None:
             raise ValueError("LoRA adapter slot 0 is unloaded")
-        with context, ExitStack() as stack:
+        elif self.num_adapters:
+            routing = AdapterRouting(
+                torch.zeros_like(input_ids).flatten(), ((0, 0, input_ids.numel()),)
+            )
+        with ExitStack() as stack:
+            if routing is not None:
+                stack.enter_context(use_adapter_routing(routing))
             graphs = self._moe_graphs
             variable = (
                 (self.num_adapters > 1 or self.max_lora_rank is not None)

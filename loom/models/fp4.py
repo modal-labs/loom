@@ -170,6 +170,8 @@ class FP4Model(RoutedModel):
             raise ValueError(f"This decoder uses native {self._compute.name} experts")
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
+        from loom.train import ActivationCheckpointing
+
         policy = config.activation_checkpointing
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
@@ -187,6 +189,9 @@ class FP4Model(RoutedModel):
                 module.save_preactivation = self._save_preactivation
             elif isinstance(module, MLA):
                 module.save_values = self._save_preactivation is not None
+                module.checkpoint_heads = (
+                    policy is ActivationCheckpointing.LAYER_OFFLOAD
+                )
         for bank in self.expert_banks():
             assert isinstance(bank, FP4ExpertBank)
             bank.grad_rng = self.rounding_rng

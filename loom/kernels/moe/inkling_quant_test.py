@@ -303,8 +303,8 @@ def nvfp4_activation_reference(
 def test_native_nvfp4_ragged_both_directions() -> None:
     from torch.nn import functional as F
 
+    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
     from loom.kernels.moe.blockscaled import NativeNVFP4Weight
-    from loom.kernels.moe.inkling_dequant_cuda import cast_nvfp4_rows
 
     pytest.importorskip("quack")
     rng = torch.Generator(device="cuda").manual_seed(1999)
@@ -458,8 +458,8 @@ def test_fused_gates_and_adjoint_at_saturation(
     "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
 )
 def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> None:
+    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
     from loom.kernels.moe.activation import _GatedNVFP4, gated_activation
-    from loom.kernels.moe.inkling_dequant_cuda import cast_nvfp4_rows
 
     rng = torch.Generator(device="cuda").manual_seed(927)
     m, k = 299, 352

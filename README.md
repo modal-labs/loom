@@ -1,13 +1,13 @@
 # Loom
 
-Loom is a distributed LLM trainer focused on multi-LoRA for [Spindle](https://github.com/modal-labs/spindle).
+Loom is a distributed LLM training library for [Spindle](https://github.com/modal-labs/spindle), focused on multi-LoRA.
 
-## Philosophy
+## Design principles
 
-- Use FSDP, EP (MoonEP-style) and CP (AllGather-KV).
-- Training is bitwise deterministic. Be careful with numerics, and use SR.
-- Always LoRA-first. Run frozen base models at quantized precision.
-- Use combined batches with masks, not padding.
+- Only support FSDP, EP (MoonEP-style) and CP (AllGather-KV).
+- Training is bitwise deterministic, batch-invariant, and KL0-friendly. Use SR!
+- Always LoRA-first. Run frozen base models at native precision.
+- Kernels should be fast by default, and unnecessary options can be removed.
 - Focus on Blackwell performance (B200/GB200, B300/GB300).
 
 ## Train with the Trainer API

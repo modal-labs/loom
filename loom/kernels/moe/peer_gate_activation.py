@@ -52,14 +52,11 @@ class PeerGateActivation(Function):
         bank: NativePeerWeight,
         plan: NativePeerPlan,
         activation: str,
-        events: dict[str, torch.cuda.Event] | None,
         bias: Tensor | None,
         down_a: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
         with torch.profiler.record_function("Gate/up projection"):
-            pre, shared = _dispatch_gate_up(
-                x, low, source, cu, bank, plan, events, bias
-            )
+            pre, shared = _dispatch_gate_up(x, low, source, cu, bank, plan, bias)
             gate_r, up_r = (t.contiguous() for t in shared.chunk(2, dim=-1))
             gate = gemm(gate_r, gate_b.mT, cu_seqlens_m=lora_cu, tuned=False)
             up = gemm(up_r, up_b.mT, cu_seqlens_m=lora_cu, tuned=False)
@@ -144,4 +141,4 @@ class PeerGateActivation(Function):
                 bank,
                 ctx.plan,
             )
-        return (dx, dlow, dgb, dub) + (None,) * 10 + (dda,)
+        return (dx, dlow, dgb, dub) + (None,) * 9 + (dda,)

@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.kernels.moe.router import router_projection
 from loom.layers.gated_mlp import gated_mlp
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -38,7 +39,8 @@ class Router(nn.Module):
         routing: LayerRouting | None = None,
         image_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        scores = F.softplus(F.linear(x.float(), self.weight.float())).sqrt()
+        logits = router_projection(x, self.weight)
+        scores = F.softplus(logits).sqrt()
         # A near tie must never change EP ownership during checkpoint replay.
         # Recompute the differentiable scores for the original expert IDs.
         if routing is not None and routing.experts is not None:

@@ -625,6 +625,7 @@ def _benchmark(
             document_order=document_order,
         )
         if args.pack_tokens:
+            preset = PRESETS.get(args.model)
             layout, packed_widths, row_range, document_order = plan_packed_batches(
                 [doc[0] for doc in layout],
                 widths,
@@ -632,6 +633,9 @@ def _benchmark(
                 dp,
                 dp_rank,
                 alignment=cp_alignment,
+                preferred_alignment=cp * preset.recurrent_chunk_size
+                if preset and cp > 1 and not args.pad_to_longest
+                else 1,
                 document_order=document_order,
             )
             widths = None

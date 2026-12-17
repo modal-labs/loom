@@ -10,11 +10,11 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.kda import KDAState, kimi_delta_rule
+from ..kernels.attention.kda import KDAState
 from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context
 from .context import contiguous_context
-from .gated_delta import delta_inputs, gated_norm
+from .gated_delta import delta_scan, gated_norm
 from .linear import Linear, linear_flops, project_attention_qkv
 
 if TYPE_CHECKING:
@@ -78,11 +78,9 @@ class KDA(nn.Module):
         context_parallel: ContextShard | None = None,
         states: list[KDAState] | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
-            out = self._contiguous(
-                layout.to_contiguous(x), packed, layout.shard, states
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        out = self._contiguous(layout.to_contiguous(x), packed, layout.shard, states)
+        return layout.restore(out)
 
     def _contiguous(
         self,
@@ -101,20 +99,22 @@ class KDA(nn.Module):
         decay = self.f_b_proj(self.f_a_proj(x))
         beta = self.b_proj(x).float()
         if states is not None and not states:
-            states.extend(KDAState() for _ in range(x.size(0)))
-        if cp is not None and x.size(0) > 1:
-            # FLA CP processes a single packed stream per call.
-            rows = zip(qkv.split(1), decay.split(1), beta.split(1), strict=True)
-            out = torch.cat(
-                [
-                    self._scan(q, weight, g, b, None, cp, states[i] if states else None)
-                    for i, (q, g, b) in enumerate(rows)
-                ]
-            )
-        else:
-            out = self._scan(
-                qkv, weight, decay, beta, packed, cp, states[0] if states else None
-            )
+            states.append(KDAState())
+        out = delta_scan(
+            qkv,
+            weight,
+            (self.width, self.width, self.width),
+            decay,
+            beta,
+            self.A_log[: self.heads],
+            self.dt_bias,
+            self.dim,
+            self.dim,
+            packed,
+            cp,
+            lower_bound=self.lower_bound,
+            state=states[0] if states else None,
+        )
         if self.recompute_gate and torch.is_grad_enabled():
             return checkpoint(
                 self._output,
@@ -125,35 +125,6 @@ class KDA(nn.Module):
                 context_fn=checkpoint_adapter_context,
             )
         return self._output(x, out)
-
-    def _scan(
-        self,
-        qkv: Tensor,
-        weight: Tensor,
-        decay: Tensor,
-        beta: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-        state: KDAState | None,
-    ) -> Tensor:
-        (q, k, v), cu, cpu, context = delta_inputs(
-            qkv, weight, (self.width, self.width, self.width), packed, cp
-        )
-        shape = (self.heads, self.dim)
-        return kimi_delta_rule(
-            q.unflatten(-1, shape),
-            k.unflatten(-1, shape),
-            v.unflatten(-1, shape),
-            decay.unflatten(-1, shape),
-            beta,
-            self.A_log[: self.heads],
-            self.dt_bias,
-            self.lower_bound,
-            cu,
-            cpu,
-            context,
-            state,
-        )
 
     def _output(self, x: Tensor, out: Tensor) -> Tensor:
         if hasattr(self, "g_proj"):
