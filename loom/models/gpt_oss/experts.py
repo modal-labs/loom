@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.hardware import training_gpu_family
+from loom.kernels.moe.router import gather_scores
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType
@@ -71,7 +72,13 @@ class Router(nn.Module):
 
     def forward(self, rows: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         logits = torch.nn.functional.linear(rows, self.weight, self.bias)
-        scores, indices = logits.topk(self.top_k, dim=-1)
+        if logits.is_cuda and logits.requires_grad and logits.ndim == 2:
+            # Preserve topk's tie order. Distinct IDs let backward scatter
+            # gradients directly without sorting them first.
+            indices = logits.detach().topk(self.top_k, dim=-1).indices
+            scores = gather_scores(logits, indices)
+        else:
+            scores, indices = logits.topk(self.top_k, dim=-1)
         return logits, scores.softmax(-1), indices
 
 
@@ -213,7 +220,7 @@ def routed_forward(
     # HF returns the scores in top-k order. Keep each score paired with
     # its expert when sorting assignments for ordered BF16 accumulation.
     router_indices, choices = router_indices.sort(dim=1)
-    active_scores = routing_weights.gather(1, choices)
+    active_scores = gather_scores(routing_weights, choices)
     gate_up, down = (
         self.native_projections()
         if isinstance(self, PackedExperts)
