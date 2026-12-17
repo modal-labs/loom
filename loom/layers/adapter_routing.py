@@ -314,11 +314,15 @@ class _DocumentWeights(Function):
     def backward(
         ctx: FunctionCtx[Tensor | None], *grads: Tensor | None
     ) -> tuple[Tensor | None, None, None]:
-        (total,) = ctx.saved_tensors
-        for grad in grads:
-            if grad is not None:
-                total = grad if total is None else total + grad
-        return total, None, None
+        (prior,) = ctx.saved_tensors
+        parts = tuple(g for g in (prior, *grads) if g is not None)
+        if not parts:
+            return None, None, None
+        if len(parts) > 2 and parts[0].is_cuda:
+            from ..kernels.ordered_sum import ordered_sum
+
+            return ordered_sum(parts), None, None
+        return sum(parts[1:], parts[0]), None, None
 
 
 @dataclass(frozen=True, slots=True)

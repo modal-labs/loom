@@ -14,7 +14,7 @@ from loom.engine import (
     PackedDocuments,
     _align_packed_batch,
     _deterministic,
-    _deterministic_training,
+    _lora_matmul,
     train_step,
 )
 from loom.kernels.rounding_rng import SeedGenerator
@@ -180,7 +180,7 @@ def test_zero_targets_rejected_before_optimizer_step() -> None:
 
 
 @pytest.mark.gpu
-def test_deterministic_training_restores_host_options_on_error() -> None:
+def test_lora_matmul_restores_host_options_on_error() -> None:
     cuda = torch.backends.cuda
 
     def settings() -> tuple[object, bool, bool]:
@@ -192,7 +192,7 @@ def test_deterministic_training_restores_host_options_on_error() -> None:
 
     torch.cuda.init()
     previous = settings()
-    with pytest.raises(RuntimeError, match="injected"), _deterministic_training():
+    with pytest.raises(RuntimeError, match="injected"), _lora_matmul():
         assert settings()[1:] == (False, False)
         raise RuntimeError("injected")
     assert settings() == previous

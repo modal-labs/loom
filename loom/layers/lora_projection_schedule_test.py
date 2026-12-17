@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.engine import _deterministic_training
+from loom.engine import _deterministic_training, _lora_matmul
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.linear import LoRALinear, project_attention_qkv, project_lora_qkv
 
@@ -128,6 +128,7 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
 
 @pytest.mark.gpu
 @_deterministic_training()
+@_lora_matmul()
 def test_stacked_qkv_with_disabled_neighbor() -> None:
     torch.manual_seed(41)
     device = torch.device("cuda")
@@ -204,6 +205,7 @@ def test_many_adapters_group_uneven_spans() -> None:
 
 @pytest.mark.gpu(sm_min=90)
 @_deterministic_training()
+@_lora_matmul()
 def test_mixed_rank_projections_match_standalone() -> None:
     torch.manual_seed(93)
     # Short spans and a long reduction trigger different cuBLAS split-K choices.
@@ -232,11 +234,22 @@ def test_mixed_rank_projections_match_standalone() -> None:
     )
 
 
-@pytest.mark.parametrize("parts", [(3,), (1, 2), (2, 1), (1, 1, 1)])
-def test_accumulate_document_gradients_in_order(parts: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    "parts, device",
+    [
+        ((3,), "cpu"),
+        ((1, 2), "cpu"),
+        ((2, 1), "cpu"),
+        ((1, 1, 1), "cpu"),
+        pytest.param((1, 2), "cuda", marks=pytest.mark.gpu),
+    ],
+)
+def test_accumulate_document_gradients_in_order(
+    parts: tuple[int, ...], device: str
+) -> None:
     # FP32 addition isn't associative. Adding the second and third terms
     # together first would lose the final unit, even for FP32 master weights.
-    p = nn.Parameter(torch.zeros(1))
+    p = nn.Parameter(torch.zeros(1, device=device))
     unused = nn.Parameter(torch.zeros(1))
     unused.grad = torch.tensor([3.0])
     contributions = iter((2.0**30, -(2.0**30), 1.0))

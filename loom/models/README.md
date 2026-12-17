@@ -37,22 +37,24 @@ expert assignments so routing skew doesn't increase saved preactivation memory.
 
 ### Batch invariance for LoRA
 
-The native `Trainer.forward` and `Trainer.forward_backward` paths use
-document boundaries by default, including with a single LoRA slot.
-Reordering or resizing other adapters' documents preserves a document's
-scores and its adapter's gradients. Keep the target adapter's own documents
-in the same order, with the same masks and data-rank assignment for each
-update. Tests hold hardware, parallelism and precision fixed. A custom loss
-that combines documents can couple their gradients. Standalone SFT uses a
-global token mean, so changing the number of labels changes its scale.
+`Trainer.forward` preserves scores when other adapters' documents change
+length or order, including when stochastic rounding is enabled. With the
+same rounding draws, `Trainer.forward_backward` also preserves LoRA
+gradients. Keep the target adapter's documents in order with the same masks,
+data-rank assignment, hardware, parallelism and precision. A custom loss
+can couple documents. Standalone SFT uses a global token mean, so changing
+the number of labels changes its scale.
 
-Set `Microbatch(..., sr_seed=42)` to replay stochastic rounding in the
-LoRA expert backward pass. The seed is an unsigned 64-bit integer. By
-default each backward call draws a new seed from the checkpointed RNG.
-For a repacking comparison use the same seed on every contributing
-microbatch, including on other expert ranks. Sorting keeps distinct seeds
-in separate packs. The seed has no effect on forward scores.
+For a reproducible single-tenant run, supply an unsigned 64-bit
+`Microbatch(..., sr_seed=42)` and replay each microbatch with its original
+seed. By default each backward call draws a new seed from the checkpointed
+RNG. The seed only affects stochastic rounding in the LoRA expert backward
+pass. To compare different packings, use the same seed across all contributing
+microbatches and expert ranks. Independent tenants changing the pack boundaries
+can otherwise change the gradients.
 
+`Trainer.forward_backward` sorts within one call. Standalone SFT can also
+repack across input microbatches and keeps distinct seeds in separate packs.
 Philox draws depend on the logical layer and projection. Within a microbatch,
 activation draws use document-relative token position and route choice, so
 matching positions in different documents share draws. Each NVFP4 expert
@@ -66,7 +68,7 @@ shards the base weights. Loom keeps trainable LoRA parameters local to
 each replica or expert owner until the optimizer step, including for a
 single slot. This increases memory use for single-slot FSDP.
 
-On Blackwell, the routed GDN and KDA paths move context cuts to 64-token
+GDN and KDA move context cuts to 64-token
 boundaries within each document and pass FP32 state in rank order. Sliding
 attention keeps key tiles aligned to the document. [Prefix tests](batch_invariance_test.py)
 compare scores before and after appending text. Exact agreement with an

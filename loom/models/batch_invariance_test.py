@@ -291,7 +291,13 @@ def test_expert_rounding_seed_controls_only_gradients(
 
         first = Microbatch(ids, sr_seed=123)
         second = Microbatch(ids, sr_seed=124)
-        assert torch.equal(trainer.forward(first), trainer.forward(second))
+        mixed = Microbatch(
+            torch.cat((ids, ids[:, :41]), dim=1),
+            packed=PackedDocuments.from_lengths((113, 41), device),
+            adapter_slots=ids.new_tensor([0, 1]),
+            sr_seed=124,
+        )
+        assert torch.equal(trainer.forward(first), trainer.forward(mixed)[:, :113])
         target = gradients(first)
         assert torch.equal(target, gradients(second)) == (rounding == "nearest")
         assert torch.equal(target, gradients(first))

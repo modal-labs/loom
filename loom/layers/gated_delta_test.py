@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from loom.engine import PackedDocuments, _deterministic_training
+from loom.engine import PackedDocuments, _deterministic_training, _lora_matmul
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.parallelism import ContextShard, ContiguousShard
 
@@ -140,6 +140,7 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
 
 
 @_deterministic_training()
+@_lora_matmul()
 def _compare_packing(
     layer: GatedDeltaNet, group: dist.ProcessGroup, sizes: tuple[int, ...]
 ) -> None:

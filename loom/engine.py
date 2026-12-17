@@ -129,29 +129,38 @@ _deterministic = cast(
 
 
 @contextmanager
+def _lora_matmul() -> Generator[None]:
+    """Keep a single FP32 accumulation over K regardless of the BF16 row count."""
+    if not torch.cuda.is_initialized():
+        yield
+        return
+    cuda = torch.backends.cuda
+    previous = cuda.preferred_blas_library()
+    reduction = (
+        cuda.matmul.allow_bf16_reduced_precision_reduction,
+        cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    try:
+        # Even deterministic cuBLAS can select split-K for shorter packs.
+        cuda.preferred_blas_library("cublaslt")
+        cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        yield
+    finally:
+        cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
+        cuda.preferred_blas_library(previous)
+
+
+@contextmanager
 def _deterministic_training() -> Generator[None]:
-    """Keep FA4 and GEMM reductions ordered independently of the pack size."""
+    """Require ordered reductions, including FA4 backward, within the runner."""
     previous = torch.get_deterministic_debug_mode()
     fill = _deterministic.fill_uninitialized_memory
-    cuda = torch.backends.cuda
-    blas = cuda.preferred_blas_library() if torch.cuda.is_initialized() else None
     try:
-        if blas is not None:
-            reduction = (
-                cuda.matmul.allow_bf16_reduced_precision_reduction,
-                cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
-            )
-            # Even deterministic cuBLAS can select split-K for shorter packs.
-            cuda.preferred_blas_library("cublaslt")
-            cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
         torch.use_deterministic_algorithms(True)
         # Kernels write their outputs before use. Avoid filling every empty buffer.
         _deterministic.fill_uninitialized_memory = False
         yield
     finally:
-        if blas is not None:
-            cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
-            cuda.preferred_blas_library(blas)
         # A host application may use warn-only mode outside Loom.
         _deterministic.fill_uninitialized_memory = fill
         torch.set_deterministic_debug_mode(previous)
@@ -323,8 +332,8 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Set sr_seed to replay stochastic rounding in backward. By default,
-    training draws a fresh seed from the checkpointed rounding generator.
+    Set sr_seed to replay stochastic rounding in the LoRA expert backward
+    pass. By default, each call draws from the checkpointed generator.
     """
 
     input_ids: Tensor
@@ -828,7 +837,9 @@ class _DocumentGradients:
         if routing is None:
             yield batch
             return
-        with routing.accumulate_documents(self.params) as route:
+        # Keep the LoRA reduction policy in force through activation replay
+        # and backward. Full fine-tuning retains the model's native GEMMs.
+        with _lora_matmul(), routing.accumulate_documents(self.params) as route:
             if self.experts is None:
                 yield dict(batch, adapter_slots=route)
                 return
@@ -993,12 +1004,12 @@ def train_step(
         routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
-            _moe_replay(model),
             (
                 documents.batch(batch, routing)
                 if documents is not None
                 else nullcontext(batch)
             ) as model_batch,
+            _moe_replay(model),
         ):
             with measure("forward"):
                 loss, value = _sft_objective(model, model_batch, head_chunk_size, scale)
