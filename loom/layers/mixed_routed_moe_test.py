@@ -237,8 +237,8 @@ def test_mixed_down_b_matches_expanded_bank(rank: int) -> None:
     expected = torch.autograd.grad(ref, (x, w), dy)
 
     def check_saved(t: Tensor) -> Tensor:
-        if t.ndim == 3:
-            assert t.size(0) == adapters
+        if t.ndim >= 3:
+            assert t.untyped_storage().nbytes() <= adapters * hidden * max(rank, 8) * 2
         return t
 
     with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda t: t):

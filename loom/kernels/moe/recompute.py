@@ -36,36 +36,28 @@ def project_down(
     from .blockscaled import _NativeWeight
     from .mxfp8_training import MXFP8TrainingWeight
 
-    # Pass parameters through checkpoint so version checks and saved-tensor
-    # hooks see the original model weights. Packed FSDP operands are transient.
-    wrap = None
-    initial = None
-    reload = None
-    operand: ExpertBank | None = down
+    # Replaying from a lossy preactivation changes the router gradient.
+    run = partial(checkpoint, use_reentrant=False, preserve_rng_state=False)
+    if isinstance(down, _NativeWeight) and down.reload is not None:
+        # Borrow the current FSDP all-gather only for the original forward.
+        initial: _NativeWeight | None = down
+        reload = down.reload
+
+        def packed(x: Tensor) -> Tensor:
+            bank = initial if initial is not None else reload()
+            return combine(project(x, bank))
+
+        y = run(packed, act)
+        initial = None
+        return y
+
+    # Pass parameters through checkpoint for version checks and saved-tensor hooks.
     if isinstance(down, MXFP8TrainingWeight):
-        operand = down.master
         wrap = partial(
             MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
         )
-    elif isinstance(down, _NativeWeight) and down.reload is not None:
-        initial, reload = down, down.reload
-        operand = None
-
-    def project_and_mix(x: Tensor, bank: ExpertBank | None) -> Tensor:
-        if bank is None:
-            assert reload is not None
-            bank = initial if initial is not None else reload()
-        elif wrap is not None:
-            assert isinstance(bank, Tensor)
-            bank = wrap(bank)
-        return combine(project(x, bank))
-
-    # Replaying from a lossy preactivation changes the router gradient.
-    y = checkpoint(
-        project_and_mix, act, operand, use_reentrant=False, preserve_rng_state=False
-    )
-    initial = None
-    return y
+        return run(lambda x, w: combine(project(x, wrap(w))), act, down.master)
+    return run(lambda x, w: combine(project(x, w)), act, down)
 
 
 @triton.jit

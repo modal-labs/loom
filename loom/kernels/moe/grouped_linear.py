@@ -86,58 +86,12 @@ def _use_grouped_mm(x: Tensor) -> bool:
     )
 
 
-def _adapter_bank(weights: Tensor, cu: Tensor) -> Tensor:
-    experts = (cu.numel() - 1) // weights.size(0)
-    return weights.repeat(experts, 1, 1)
-
-
-class _SharedAdapterCtx(FunctionCtx[Tensor, Tensor, Tensor]):
-    weight_dtype: torch.dtype
-
-
-class SharedAdapterLinear(Function):
-    """Keep one down-B per adapter for both the input gradient and peer replay."""
-
-    @staticmethod
-    def forward(
-        ctx: _SharedAdapterCtx, x: Tensor, weights: Tensor, cu: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        from ..quack import gemm
-
-        # Graph replay overwrites the FP32 staging buffer on the next layer.
-        compact = weights.detach().to(x.dtype)
-        ctx.weight_dtype = weights.dtype
-        ctx.save_for_backward(x, compact, cu)
-        ctx.mark_non_differentiable(compact)
-        ctx.set_materialize_grads(False)
-        y = gemm(x, _adapter_bank(compact, cu).mT, cu_seqlens_m=cu, tuned=False)
-        return y, compact
-
-    @staticmethod
-    def backward(
-        ctx: _SharedAdapterCtx, grad: Tensor, _compact_grad: None
-    ) -> tuple[Tensor | None, Tensor | None, None]:
-        from .cute_mlp import _factor_gradients
-
-        x, compact, cu = ctx.saved_tensors
-        dx, dw = _factor_gradients(
-            grad,
-            x,
-            _adapter_bank(compact, cu) if ctx.needs_input_grad[0] else compact,
-            cu,
-            input_grad=ctx.needs_input_grad[0],
-            weight_grad=ctx.needs_input_grad[1],
-        )
-        if dw is not None:
-            # Match expand followed by cast. Sum in the original adapter dtype.
-            dw = dw.to(ctx.weight_dtype).view(-1, *compact.shape).sum(0)
-        return dx, dw, None
-
-
 def shared_adapter_linear(x: Tensor, weights: Tensor, cu: Tensor) -> Tensor:
     """Apply [adapter, out, in] in (expert, adapter) order, saving one bank."""
+    from .cute_mlp import _FactorProjection
+
+    experts = (cu.numel() - 1) // weights.size(0)
     if not _use_grouped_mm(x):
-        experts = (cu.numel() - 1) // weights.size(0)
         bank = weights.expand(experts, *weights.shape).flatten(0, 1)
         return split_mm(x, bank.to(x.dtype).mT, offs=cu[1:])
     outputs = weights.size(1)
@@ -146,7 +100,10 @@ def shared_adapter_linear(x: Tensor, weights: Tensor, cu: Tensor) -> Tensor:
         weights = F.pad(weights, (0, pad_in, 0, pad_out))
     if pad_in:
         x = F.pad(x, (0, pad_in))
-    out, _ = SharedAdapterLinear.apply(x.contiguous(), weights, cu)
+    # Keep the expert dimension as a view. ExpandBackward sums the per-expert
+    # gradients after the cast back to the original adapter dtype.
+    bank = weights.expand(experts, *weights.shape)
+    out = _FactorProjection.apply(x.contiguous(), bank, cu)
     return out[:, :outputs]
 
 
