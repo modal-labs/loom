@@ -28,7 +28,11 @@ if TYPE_CHECKING:
 
 
 def validate_activation_format(weight: DType, activation: DType) -> None:
-    """Blackwell's mixed MX operands share E8M0 scales over 32 elements."""
+    """Weights and activations normally use the same format.
+
+    On Blackwell, we also support MXFP4 weights with MXFP8 activations (W4A8).
+    Both formats use E8M0 scales over blocks of 32 elements.
+    """
     if activation != weight and (weight, activation) != (DType.MXFP4, DType.MXFP8):
         raise ValueError(f"{weight} expert weights do not support {activation} inputs")
 
@@ -51,16 +55,18 @@ def _project(
     w: BlockScaledOperand,
     expert_scales: Tensor | None = None,
     *,
-    activation_format: DType = DType.MXFP8,
+    activation_format: DType | None = None,
     rounding: RoundingReservation | None = None,
 ) -> Tensor:
-    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
 
     from ..blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
     from ..quack import gemm
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
+    if activation_format is None:
+        activation_format = DType(legacy_format_name(w.format))
     if activation_format == DType.NVFP4:
         from .peer_gate import gate_mm
 
@@ -259,7 +265,7 @@ class _NativeWeight:
 
 @dataclass(frozen=True)
 class NativeMXFP4Weight(_NativeWeight):
-    """Packed A4W4 or A8W4 forward with a transient MXFP8 dX operand."""
+    """Packed W4A4 or W4A8 forward with a transient MXFP8 dX operand."""
 
     weight_format = DType.MXFP4
     activation_format: DType = field(default=DType.MXFP4, kw_only=True)
@@ -291,7 +297,7 @@ class NativeMXFP4Weight(_NativeWeight):
             or not blocks.is_contiguous()
         ):
             raise ValueError(
-                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32 and K divisible by 128 for A8W4"
+                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32 and K divisible by 128 for W4A8"
             )
         if (
             not blocks.is_cuda
@@ -317,7 +323,7 @@ class NativeMXFP4Weight(_NativeWeight):
 
 @dataclass(frozen=True)
 class NativeMXFP8Weight(_NativeWeight):
-    """Native A8W8 forward, native MXFP8 dX, frozen base."""
+    """Native W8A8 forward, native MXFP8 dX, frozen base."""
 
     weight_format = DType.MXFP8
     activation_format: DType = field(default=DType.MXFP8, kw_only=True)
@@ -345,7 +351,7 @@ AdjointMode = Literal["dynamic-sr", "dynamic-rne", "cached"]
 
 @dataclass(frozen=True)
 class NativeNVFP4Weight(_NativeWeight):
-    """Native A4W4 forward and MXFP8 dX, with a transient or cached transpose."""
+    """Native W4A4 forward and MXFP8 dX, with a transient or cached transpose."""
 
     weight_format = DType.NVFP4
     activation_format: DType = field(default=DType.NVFP4, kw_only=True)
