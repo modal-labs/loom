@@ -94,7 +94,13 @@ class Layer(nn.Module):
 
 
 class DeepseekV41(FP4Model):
-    lora_attention_targets = ("attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b")
+    lora_attention_targets = (
+        "attn.wq_a",
+        "attn.wq_b",
+        "attn.wkv",
+        "attn.wo_a",
+        "attn.wo_b",
+    )
     lora_mlp_targets = ("shared_experts.w1", "shared_experts.w2", "shared_experts.w3")
     lm_head: Linear | LoRALinear
 

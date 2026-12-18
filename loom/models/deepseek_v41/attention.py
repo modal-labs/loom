@@ -16,9 +16,13 @@ from loom.kernels.attention.cp_gather import gather_kv
 from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
 from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
 from loom.kernels.attention.sparse_mla.sparse_mla import sparse_mla
+from loom.kernels.moe.grouped_linear import grouped_linear
 from loom.kernels.moe.router import router_projection
+from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.context import SegmentedShard, history_positions
+from loom.layers.linear import LoRALinear, project_lora_a
 from loom.numerics import DType
+from loom.tracing import adapter_range
 
 from .checkpoint import DeepseekV41Config
 
@@ -271,6 +275,37 @@ class Indexer(nn.Module):
         return torch.cat((seq.window, ids), dim=1), candidates
 
 
+def _grouped_update(layer: LoRALinear, x: Tensor, base: Tensor) -> Tensor:
+    """Add a block-diagonal projection's adapter: A is shared and B has one block per group."""
+    if layer._has_overrides():
+        raise ValueError("Grouped adapters compute in the activation dtype")
+    groups = x.size(1)
+    routing = current_adapter_routing()
+    if routing is None or not x.numel():
+        if not layer.rank:
+            return base
+        a, b = layer.active_weights()
+        with adapter_range(f"{layer.projection}.A"):
+            low = project_lora_a(x, a.to(x.dtype))
+        with adapter_range(f"{layer.projection}.B"):
+            blocks = b.to(x.dtype).view(groups, -1, b.size(1))
+            return base + torch.einsum("tgk,grk->tgr", low, blocks)
+    a, b = layer.packed_weights(routing)
+    with adapter_range(f"{layer.projection}.A"):
+        low = grouped_linear(x.flatten(0, 1), a, routing.ends * groups)
+    # Token rows keep one span per adapter, so B becomes block diagonal over groups.
+    eye = torch.eye(groups, dtype=b.dtype, device=b.device)
+    blocks = torch.einsum("kgor,gh->kgohr", b.unflatten(1, (groups, -1)), eye)
+    with adapter_range(f"{layer.projection}.B"):
+        out = grouped_linear(
+            low.view(x.size(0), -1),
+            blocks.reshape(*b.shape[:2], -1),
+            routing.ends,
+            residual=base.flatten(1),
+        )
+    return out.view_as(base)
+
+
 class Attention(nn.Module):
     def __init__(self, c: DeepseekV41Config, layer: int) -> None:
         super().__init__()
@@ -362,4 +397,6 @@ class Attention(nn.Module):
         groups = out.view(-1, c.o_groups, self.wo_a.in_features)
         weight = self.wo_a.weight.view(c.o_groups, c.o_lora_rank, -1)
         projected = torch.einsum("tgd,grd->tgr", groups, weight)
+        if isinstance(self.wo_a, LoRALinear):
+            projected = _grouped_update(self.wo_a, groups, projected)
         return self.wo_b(projected.reshape(*x.shape[:2], -1)), memory

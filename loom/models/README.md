@@ -224,9 +224,8 @@ Use the same preset for data preparation and training. The original Flash,
 [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and
 [1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) share
 the text architecture but use different chat templates. All require Blackwell and LoRA.
-Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_b`, shared and routed experts, and
-the output head. The grouped `wo_a` projection, compressor, indexer, router,
-mHC and Engram stay frozen.
+Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, shared and routed experts,
+and the output head. The compressor, indexer, router, mHC and Engram stay frozen.
 
 Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
 use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
