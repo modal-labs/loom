@@ -45,7 +45,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             "input_gradient_arithmetic": dtype,
             "projection_backend": plan.backend if plan is not None else "torch",
         }
-        if getattr(banks[0], "training_grad_rng", None) is not None:
+        if model.mxfp8_training:
             metadata.update(
                 resident_dtype=DType.BF16,
                 forward_arithmetic=DType.MXFP8,
