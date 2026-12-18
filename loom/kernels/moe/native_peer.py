@@ -29,7 +29,7 @@ from .blockscaled import (
 )
 from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
-from .grouped_linear import SharedAdapterLinear, shared_adapter_linear
+from .grouped_linear import shared_adapter_linear
 from .inkling_quant import InklingPackedWeight
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -464,6 +464,7 @@ def _gather_and_dot(
     ds = tl.load(ScoreGradPtrs + peer).to(tl.pointer_type(tl.float32))
     weight = tl.load(weights + slot, valid, 0.0)
     base = tl.load(GradPtrs + peer).to(tl.pointer_type(tl.bfloat16))
+    base = tl.multiple_of(base, 16)
     grad = tl.load(base + (slot // TOPK) * H + col, valid & (col < H), 0.0).to(
         tl.float32
     )
@@ -1036,9 +1037,10 @@ def native_peer_moe(
         if adapter_slots is None:
             residual = lora_linear(reduced, down_b)
         else:
-            residual, down_b = SharedAdapterLinear.apply(
-                reduced.contiguous(), down_b, lora_cu
-            )
+            residual = shared_adapter_linear(reduced, down_b, lora_cu)
+            if plan.replay_down:
+                # A later layer may overwrite the FP32 graph staging buffer.
+                down_b = down_b.detach().to(x.dtype)
         # Mixed LoRA uses grouped reductions with explicit span boundaries.
         if plan.capture is not None and adapter_slots is None:
             plan.capture.defer_shared_gradients(low, reduced, residual)
