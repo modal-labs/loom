@@ -128,7 +128,7 @@ _deterministic = cast(
 
 
 @contextmanager
-def _lora_matmul() -> Generator[None]:
+def _invariant_matmul() -> Generator[None]:
     """Keep a single FP32 accumulation over K regardless of the BF16 row count."""
     if not torch.cuda.is_initialized():
         yield
@@ -158,7 +158,9 @@ def _deterministic_training() -> Generator[None]:
         torch.use_deterministic_algorithms(True)
         # Kernels write their outputs before use. Avoid filling every empty buffer.
         _deterministic.fill_uninitialized_memory = False
-        yield
+        # Include full fine-tuning, custom forwards, replay and graph capture.
+        with _invariant_matmul():
+            yield
     finally:
         # A host application may use warn-only mode outside Loom.
         _deterministic.fill_uninitialized_memory = fill
@@ -801,7 +803,7 @@ def _document_routing(
 def _lora_batch(
     model: nn.Module, batch: dict, routing: AdapterRouting | None, sr_seed: int | None
 ) -> Generator[dict]:
-    """Use the same matmul policy during the forward, replay and graph capture."""
+    """Bind document routing and optional per-microbatch stochastic rounding."""
     if routing is None:
         yield batch
         return
@@ -810,7 +812,7 @@ def _lora_batch(
     if sr_seed is not None and rng is not None:
         rank = dist.get_rank() if dist.is_initialized() else 0
         rounding = rng.fork(sr_seed, rank=rank)
-    with _lora_matmul(), rounding:
+    with rounding:
         yield dict(batch, adapter_slots=routing)
 
 

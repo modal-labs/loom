@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.engine import _deterministic_training, _lora_matmul
+from loom.engine import _deterministic_training
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.linear import LoRALinear, project_attention_qkv, project_lora_qkv
 
@@ -128,7 +128,6 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
 
 @pytest.mark.gpu
 @_deterministic_training()
-@_lora_matmul()
 def test_stacked_qkv_with_disabled_neighbor() -> None:
     torch.manual_seed(41)
     device = torch.device("cuda")
@@ -205,7 +204,6 @@ def test_many_adapters_group_uneven_spans() -> None:
 
 @pytest.mark.gpu(sm_min=90)
 @_deterministic_training()
-@_lora_matmul()
 def test_mixed_rank_projections_match_standalone() -> None:
     torch.manual_seed(93)
     # Short spans and a long reduction trigger different cuBLAS split-K choices.

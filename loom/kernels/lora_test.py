@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.engine import _deterministic_training, _lora_matmul
+from loom.engine import _deterministic_training
 
 from .lora import lora_linear, weight_gradient
 from .moe.grouped_linear import grouped_linear
@@ -32,18 +32,17 @@ def test_lora_gradient_replay_and_forward_policy() -> None:
     )
     weight = torch.randn(512, 32, device=x.device, dtype=x.dtype, requires_grad=True)
     grad = torch.randn(*x.shape[:-1], len(weight), dtype=x.dtype, device=x.device)
-    with _lora_matmul():
-        y = lora_linear(x, weight)
-        torch.testing.assert_close(y, F.linear(x, weight), atol=0, rtol=0)
-        dx, dw = torch.autograd.grad(y, (x, weight), grad)
-        repeat = torch.autograd.grad(lora_linear(x, weight), (x, weight), grad)
-        for g, r in zip((dx, dw), repeat, strict=True):
-            assert torch.equal(g.view(torch.int16), r.view(torch.int16))
-        torch.testing.assert_close(dx, grad @ weight)
-        reference = grad.flatten(0, 1).float().T @ x.flatten(0, 1).float()
-        torch.testing.assert_close(dw, reference.bfloat16(), rtol=0.01, atol=0.01)
-        matmul = torch.backends.cuda.matmul
-        assert not matmul.allow_bf16_reduced_precision_reduction_split_k
-        with pytest.raises(RuntimeError):
-            weight_gradient(grad[0], x[0, :-1])
-        assert not matmul.allow_bf16_reduced_precision_reduction_split_k
+    y = lora_linear(x, weight)
+    torch.testing.assert_close(y, F.linear(x, weight), atol=0, rtol=0)
+    dx, dw = torch.autograd.grad(y, (x, weight), grad)
+    repeat = torch.autograd.grad(lora_linear(x, weight), (x, weight), grad)
+    for g, r in zip((dx, dw), repeat, strict=True):
+        assert torch.equal(g.view(torch.int16), r.view(torch.int16))
+    torch.testing.assert_close(dx, grad @ weight)
+    reference = grad.flatten(0, 1).float().T @ x.flatten(0, 1).float()
+    torch.testing.assert_close(dw, reference.bfloat16(), rtol=0.01, atol=0.01)
+    matmul = torch.backends.cuda.matmul
+    assert not matmul.allow_bf16_reduced_precision_reduction_split_k
+    with pytest.raises(RuntimeError):
+        weight_gradient(grad[0], x[0, :-1])
+    assert not matmul.allow_bf16_reduced_precision_reduction_split_k

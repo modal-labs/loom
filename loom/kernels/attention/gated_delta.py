@@ -187,6 +187,9 @@ def direct_delta_rule(
     from .gated_norm import GatedDeltaL2Norm
 
     q, k = GatedDeltaL2Norm.apply(q), GatedDeltaL2Norm.apply(k)
+    # Trainable convolutions return strided QKV views. The direct FlashQLA
+    # scan requires packed V even when no boundary exchange was needed.
+    v = v.contiguous()
     g = fused_gdn_gate(a, log_decay, dt_bias)
     beta = fused_beta_sigmoid(b)
     if group is not None:

@@ -15,7 +15,7 @@ from loom.engine import (
     PackedDocuments,
     _align_packed_batch,
     _deterministic,
-    _lora_matmul,
+    _deterministic_training,
     train_step,
 )
 from loom.kernels.attention._testing import reference_attention
@@ -239,7 +239,7 @@ def test_zero_targets_rejected_before_optimizer_step() -> None:
 
 
 @pytest.mark.gpu
-def test_lora_matmul_restores_host_options_on_error() -> None:
+def test_training_restores_matmul_options_on_error() -> None:
     cuda = torch.backends.cuda
 
     def settings() -> tuple[object, bool, bool]:
@@ -251,7 +251,7 @@ def test_lora_matmul_restores_host_options_on_error() -> None:
 
     torch.cuda.init()
     previous = settings()
-    with pytest.raises(RuntimeError, match="injected"), _lora_matmul():
+    with pytest.raises(RuntimeError, match="injected"), _deterministic_training():
         assert settings()[1:] == (False, False)
         raise RuntimeError("injected")
     assert settings() == previous

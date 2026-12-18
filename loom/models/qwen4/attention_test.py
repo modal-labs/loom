@@ -8,7 +8,9 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextAttention,
@@ -18,12 +20,15 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     apply_rotary_pos_emb,
 )
 
+from loom import Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments
+from loom.engine import PackedDocuments, _deterministic_training, train_step
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
 from loom.kernels.hyper_connection import inject
 from loom.parallelism import ContextShard
+from loom.train import sft_step
+from loom.training_state import TrainingState
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
 from .attention import Attention
@@ -38,7 +43,6 @@ def test_ngram_checkpoint_stays_on_host() -> None:
     from loom.block_scaled_tensor import broadcast_block_scaled
     from loom.fsdp import local_parameters
     from loom.kernels.host_embedding import host_embedding
-    from loom.parallelism import Parallelism
 
     config = PRESETS["qwen4-35b-a3b"].config()
     config.num_hidden_layers = 2
@@ -99,6 +103,7 @@ def test_index_preparation() -> None:
 @pytest.mark.parametrize(
     ("trainable", "combine"), [(False, True), (True, True), (True, False)]
 )
+@_deterministic_training()
 def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
@@ -111,7 +116,7 @@ def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     ref.requires_grad_(trainable)
     hidden = torch.randn(
         1,
-        97,
+        1031 if trainable else 97,
         config.hidden_size * config.hc_count,
         device="cuda",
         dtype=torch.bfloat16,
@@ -140,6 +145,15 @@ def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
 
     actual = run(True)
     torch.testing.assert_close(actual, run(True), rtol=0, atol=0)
+    # A short standalone read may select a different GEMM than a packed one.
+    # Check the inference path against the corresponding training activations.
+    with torch.no_grad():
+        span = slice(5, 12)
+        mixed, out, gates = layer(hidden[:, span])
+        if gates is not None:
+            out = inject(out, update[:, span], gates)
+        assert torch.equal(mixed, actual[0][:, span])
+        assert torch.equal(out, actual[1][:, span])
     exact = 3 + combine
     for i, (value, expected) in enumerate(zip(actual, run(False), strict=True)):
         # Weight gradients round BF16 intermediates differently.
@@ -324,3 +338,76 @@ def test_full_finetuning_freezes_the_indexer_and_host_table() -> None:
     for key, param in model.named_parameters():
         frozen = ".indexer." in key or key in model.host_parameter_names
         assert param.requires_grad != frozen, key
+
+
+def _full_finetuning(rank: int, store: str) -> None:
+    from .._testing_batch_invariance import _hybrid
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
+    )
+    try:
+        model = _hybrid("qwen4", device)
+        excluded = model.full_finetuning_exclusions()
+        for p in model.parameters():
+            p.requires_grad_(p not in excluded)
+        config = TrainingConfig(
+            parallelism=Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2),
+            microbatch_tokens=512,
+            head_chunk_size=0,
+        )
+        # The middle document needs no recurrent boundary exchange on its
+        # own. Its neighbors need padding and the last one uses the indexer.
+        lengths = (7, 128, 273)
+        ids = torch.randint(model.vocab_size, (1, sum(lengths)), device=device)
+        batch = Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
+        with Trainer(model, config) as trainer:
+            documents = [Microbatch(doc) for doc in ids.split(lengths, 1)]
+            standalone = [trainer.forward(doc) for doc in documents]
+            logits = torch.cat(standalone, dim=1)
+            assert logits.isfinite().all() and logits.count_nonzero()
+            torch.testing.assert_close(trainer.forward(batch), logits, rtol=0, atol=0)
+
+            def step() -> dict[str, Tensor]:
+                optimizer = trainer.optimizer
+                result = train_step(
+                    model,
+                    optimizer,
+                    [documents[1], batch],
+                    context_group=trainer.context_group,
+                )
+                assert result.grad_norm > 0
+                snapshot = {}
+                for name, param in model.named_parameters():
+                    assert (param.grad is not None) == param.requires_grad, name
+                    if param.grad is None:
+                        continue
+                    values = dict(
+                        weight=param, grad=param.grad, **optimizer.state[param]
+                    )
+                    for key, value in values.items():
+                        if isinstance(value, DTensor):
+                            value = value.to_local()
+                        snapshot[f"{name}.{key}"] = (
+                            value.detach().flatten().view(torch.uint8).clone()
+                        )
+                return snapshot
+
+            # Replay an update with live FP32 masters and moments.
+            sft_step(trainer, [batch])
+            state = {"train": TrainingState(model, trainer.optimizer)}
+            checkpoint = Path(store).parent / "checkpoint"
+            dcp.save(state, checkpoint_id=checkpoint)
+            expected = step()
+            trainer.zero_grad()
+            dcp.load(state, checkpoint_id=checkpoint)
+            torch.testing.assert_close(step(), expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_full_finetuning_packing_and_replay(peer_store: str) -> None:
+    torch.multiprocessing.spawn(_full_finetuning, args=(peer_store,), nprocs=2)
