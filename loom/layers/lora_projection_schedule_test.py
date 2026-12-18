@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.engine import _deterministic_training
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.linear import LoRALinear, project_attention_qkv, project_lora_qkv
 
@@ -48,16 +49,20 @@ def _run(
     return outputs, grads
 
 
-def test_stacked_adapter_projections_read_input_once_per_slot() -> None:
+def test_stacked_adapter_projections_read_input_once_per_pack() -> None:
     torch.manual_seed(47)
     device = torch.device("cpu")
     layers = _projections(device, torch.float64)
     reference = deepcopy(layers)
     x = torch.randn(1, 8, 32, dtype=torch.float64, requires_grad=True)
     probes = [torch.randn(1, 8, p.out_features, dtype=x.dtype) for p in layers]
-    with patch.object(F, "linear", wraps=F.linear) as linear:
+    from loom.kernels.moe.grouped_linear import grouped_linear
+
+    with patch(
+        "loom.kernels.moe.grouped_linear.grouped_linear", wraps=grouped_linear
+    ) as linear:
         outs, grads = _run(x, layers, probes, stacked=True)
-        assert linear.call_count == 3 + 2 * (1 + 3)
+        assert linear.call_count == 1 + 3
     expected, ref_grads = _run(x, reference, probes, stacked=False)
     for t, ref in zip((*outs, *grads), (*expected, *ref_grads), strict=True):
         torch.testing.assert_close(t, ref)
@@ -121,10 +126,40 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
             torch.testing.assert_close(param.grad, ref.grad, rtol=0.03, atol=0.03)
 
 
+@pytest.mark.gpu
+@_deterministic_training()
+def test_stacked_qkv_with_disabled_neighbor() -> None:
+    torch.manual_seed(41)
+    device = torch.device("cuda")
+    layers = _projections(device, torch.bfloat16)
+    for layer in layers:
+        layer.rank = 0
+    x = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+    slots = torch.arange(len(x), device=device).ge(3).long()
+    params = tuple(p for p in nn.ModuleList(layers).parameters() if p.requires_grad)
+    probes = tuple(
+        torch.randn(len(x), p.out_features, dtype=x.dtype, device=device)
+        for p in layers
+    )
+
+    def run(start: int) -> tuple[Tensor | None, ...]:
+        rows = x[start:].requires_grad_()
+        routing = AdapterRouting.from_tokens(slots[start:], slots[start:], 2)
+        with use_adapter_routing(routing):
+            outputs = project_attention_qkv(rows, layers)
+        dx, *grads = torch.autograd.grad(
+            outputs,
+            (rows, *params),
+            tuple(p[start:] for p in probes),
+            allow_unused=True,
+        )
+        return *(y[-5:] for y in outputs), dx[-5:], *grads
+
+    torch.testing.assert_close(run(0), run(3), rtol=0, atol=0)
+
+
 @pytest.mark.gpu(sm_min=90)
 def test_many_adapters_group_uneven_spans() -> None:
-    from loom.engine import _deterministic_training
-
     torch.manual_seed(547)
     count = 16
     slots = torch.repeat_interleave(
@@ -165,3 +200,37 @@ def test_many_adapters_group_uneven_spans() -> None:
         else:
             assert actual is not None
             assert (actual.float() - ref.float()).norm() < 0.02 * ref.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
+@_deterministic_training()
+def test_mixed_rank_projections_match_standalone() -> None:
+    torch.manual_seed(93)
+    # Short spans and a long reduction trigger different cuBLAS split-K choices.
+    ranks = (8, 32, 64)
+    sizes = (4158, 2546, 9680)
+    base = nn.Linear(6144, 256, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer = LoRALinear(base.requires_grad_(False), 64, num_adapters=3, slot_ranks=ranks)
+    for i in range(3):
+        nn.init.normal_(layer.adapter_for_slot(i).lora_B.weight, std=0.05)
+    x = torch.randn(sum(sizes), 6144, device="cuda", dtype=torch.bfloat16)
+    ids = torch.repeat_interleave(torch.arange(3), torch.tensor(sizes)).cuda()
+    dy = torch.randn(len(ids), 256, device="cuda", dtype=x.dtype)
+    a, b = layer.adapter_for_slot(1).active_weights()
+    span = slice(sizes[0], sizes[0] + sizes[1])
+
+    def run(s: slice) -> tuple[Tensor, ...]:
+        rows = x[s].requires_grad_()
+        with use_adapter_routing(AdapterRouting.from_tokens(ids[s], ids[s], 3)):
+            y = layer(rows)
+            dx, da, db = torch.autograd.grad(y, (rows, a, b), dy[s])
+        return y, dx, da, db
+
+    full = run(slice(None))
+    solo = run(span)
+    # A single bank permits split-K for dW. Each layout must replay exactly.
+    torch.testing.assert_close(run(slice(None)), full, rtol=0, atol=0)
+    torch.testing.assert_close(run(span), solo, rtol=0, atol=0)
+    torch.testing.assert_close(full[0][span], solo[0], rtol=0, atol=0)
+    for got, ref in zip((full[1][span], *full[2:]), solo[1:], strict=True):
+        assert (got - ref).float().norm() < 0.01 * ref.float().norm()

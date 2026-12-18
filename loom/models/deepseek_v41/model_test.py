@@ -14,9 +14,14 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.engine import PackedDocuments
+from loom.engine import (
+    Microbatch,
+    PackedDocuments,
+    _deterministic_training,
+    prepare_microbatch,
+)
 from loom.flops import FlopBatch
-from loom.kernels.attention.cp_exchange import WindowKV
+from loom.layers.context import SegmentedShard, contiguous_context
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.multimodal import ImageBatch
@@ -84,7 +89,18 @@ def _layer_config() -> DeepseekV41Config:
     )
 
 
-def test_cp_head_only_adapter_participates_in_kv_backward(tmp_path: Path) -> None:
+def test_custom_rotary_positions_keep_window_and_engram_document_local() -> None:
+    ids = torch.arange(8)[None]
+    c = DeepseekV41Config(sliding_window=4)
+    docs = PackedDocuments((4, 4), ids + 7)
+    packed = Sequence.prepare(ids, docs, None, c)
+    single = Sequence.prepare(ids, PackedDocuments((8,), ids + 7), None, c)
+    assert packed.window[4].tolist() == [-1, -1, -1, 4]
+    assert packed.positions.tolist() == [[0, 1, 2, 3, 0, 1, 2, 3]]
+    torch.testing.assert_close(packed.rotary, single.rotary)
+
+
+def test_cp_packed_image_and_head_only_adapter(tmp_path: Path) -> None:
     run_cpu_workers(_mixed_adapters, (tmp_path / "gloo").as_uri())
 
 
@@ -105,25 +121,28 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
         def project(
             x: Tensor, pre: Tensor, seq: Sequence, *_: object
         ) -> tuple[Tensor, Tensor, None]:
-            assert seq.cp is not None
+            assert isinstance(seq.cp, SegmentedShard)
             assert seq.image_mask is not None
-            assert seq.image_mask.tolist() == [[False, False, rank == 0, rank == 0]]
-            if rank == 0:
+            assert seq.image_mask.tolist() == [[rank == 1, rank == 1, False, False]]
+            assert seq.query_ranges == ((2 * rank, 2 * rank + 2),) * 2
+            if rank == 1:
                 # The image was split across zigzag ranks. Both rows must
                 # reach the correct contiguous owner before stream expansion.
                 torch.testing.assert_close(
-                    x[0, 2:], features[:, None].expand_as(x[0, 2:])
+                    x[0, :2], features[:, None].expand_as(x[0, :2])
                 )
             window = layer.attn.wkv(x[..., 0, :])
             assert window.requires_grad
-            k, v = WindowKV.apply(*window.chunk(2, dim=-1), 1, seq.cp)
-            return x + (k + v)[:, :-1].sum(-1)[..., None, None], pre, None
+            keys = seq.windows(window)
+            assert len(keys) == window.size(1) + 2 * (model.config.sliding_window - 1)
+            previous = keys.view(2, -1, keys.size(-1))[:, -3:-1].flatten(0, 1).sum(-1)
+            return x + previous[None, :, None, None], pre, None
 
         group = dist.group.WORLD
         assert group is not None
         packed = PackedDocuments.from_lengths((4, 4), "cpu")
         cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), packed, rank, 8)
-        # Restoring contiguous order leaves rank 1 with just the head adapter.
+        # Each rank keeps two tokens from each document, including the head-only one.
         slots = torch.tensor([[0, 0, 1, 1]])
         columns = torch.tensor([rank, 3 - rank, rank + 4, 7 - rank])
         features = torch.arange(128).float().reshape(2, 64)
@@ -265,3 +284,31 @@ def _check_latents(rank: int) -> None:
     (ref,) = torch.autograd.grad(separate, x, grad)
     for a, b in ((together, separate[:, part]), (dx, ref[:, part])):
         assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()
+
+    # The second document selects from more than 512 compressed keys.
+    # Repacking shifts key offsets and may change cuDNN's dKV reductions.
+    docs = PackedDocuments.from_lengths((260, 1036), x.device)
+    batch = Microbatch(docs.position_ids, packed=docs)
+    zigzag = prepare_microbatch(batch, group)["context_parallel"]
+    with _deterministic_training():
+        layout = contiguous_context(zigzag)
+        assert isinstance(layout.shard, SegmentedShard)
+        rows = torch.randn(
+            1, 648, c.hidden_size, device=x.device, dtype=x.dtype, requires_grad=True
+        )
+        target = rows[:, 130:].detach().requires_grad_()
+        actual = run(rows, layout.shard)
+        solo = ContiguousShard(
+            group, layout.shard.position_ids[:, 130:], None, rank * 518, 1036
+        )
+        expected = run(target, solo)
+        delta = torch.randn_like(actual)
+        (packed_grad,) = torch.autograd.grad(actual, rows, delta)
+        (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])
+        torch.testing.assert_close(actual[:, 130:], expected, rtol=0, atol=0)
+        error = (packed_grad[:, 130:].float() - solo_grad.float()).norm()
+        assert error < 0.02 * solo_grad.float().norm()
+
+        replay = run(rows, layout.shard)
+        (replayed_grad,) = torch.autograd.grad(replay, rows, delta)
+        torch.testing.assert_close(replayed_grad, packed_grad, rtol=0, atol=0)

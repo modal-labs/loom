@@ -9,9 +9,9 @@ from quack.gemm_tvm_ffi_utils import make_scheduler_args, make_varlen_args
 from torch import Tensor
 
 from ...numerics import DType
+from ..blockscaled_cast import cast_mxfp8_rows
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from .blockscaled import NativePeerWeight
-from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvfp4_peer_scatter import _compile
 
 

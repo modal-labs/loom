@@ -10,7 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
-from loom.kernels.attention.cp_exchange import add_left_halo_grad, left_halo
+from loom.kernels.attention.cp_exchange import HaloExchange
 from loom.parallelism import ContiguousShard
 
 from .attention import ShortConv, _convolve, _DynamicConv
@@ -43,13 +43,22 @@ def _check_halo(rank: int, init: str, world: int) -> None:
             # The fused backward adds only the trailing rows, even when
             # several neighbors contribute to one short shard.
             rows = torch.randn(2, widths[rank], 2, 4, requires_grad=True)
-            halo = left_halo(rows, 3, cp)
+            exchange = HaloExchange(cp, 3)
+            halo = exchange.fetch(rows)
             assert halo is not None
             dh = torch.randn_like(halo)
             (expected,) = torch.autograd.grad(halo, rows, dh)
             dx = torch.zeros_like(rows)
-            add_left_halo_grad(dx, dh, cp)
+            exchange.add_grad(dx, dh)
             torch.testing.assert_close(dx, expected)
+            # Joint K/V exchange and a single latent share the same adjoint.
+            window = torch.cat(exchange.window_kv(*rows.split((1, 3), -1)), -1)
+            latent = exchange.prepend(rows)
+            dy = torch.cat((dh, torch.ones_like(rows)), dim=1)
+            for output in (window, latent):
+                torch.testing.assert_close(output, torch.cat((halo, rows), dim=1))
+                (actual,) = torch.autograd.grad(output, rows, dy)
+                torch.testing.assert_close(actual, expected + 1)
             torch.manual_seed(42)
             for conv in (ShortConv(8, 4), _DynamicConv(6, 2, 4, 4)):
                 x = torch.randn(1, sum(docs), 8, requires_grad=True)
@@ -73,6 +82,29 @@ def _check_halo(rank: int, init: str, world: int) -> None:
 
 def test_packed_conv_context_parallel(tmp_path: Path) -> None:
     run_cpu_workers(_check_halo, f"file://{tmp_path / 'store'}", 4, nprocs=4)
+
+
+@pytest.mark.gpu(sm_min=90)
+@torch.no_grad()
+def test_decode_tap_order() -> None:
+    # These values distinguish both tap orders and adding the residual
+    # early. FP32 loses the first small term between the two large taps.
+    x = torch.tensor([2**25, 2, -(2**25), 1], dtype=torch.bfloat16, device="cuda")
+    rows = x.view(1, 4, 1).expand(1, 4, 128)
+    pos = torch.arange(4, device="cuda")[None]
+    static = ShortConv(128, 4).cuda().bfloat16().requires_grad_(False)
+    static.weight.fill_(1)
+    dynamic = _DynamicConv(128, 1, 128, 4).cuda().bfloat16().requires_grad_(False)
+    dynamic.static_w.fill_(1)
+    dynamic.weight_proj.zero_()
+    for result, expected in (
+        (static(rows, pos), 2 * 5**-0.5),
+        (dynamic(rows, pos, rows), 1.0),
+    ):
+        last = result[:, -1]
+        torch.testing.assert_close(
+            last, torch.full_like(last, expected), rtol=0, atol=0
+        )
 
 
 @pytest.mark.gpu(sm_min=90)

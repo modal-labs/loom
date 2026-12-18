@@ -31,6 +31,23 @@ class AdapterRouting:
         return self.slots.new_tensor(ends, dtype=torch.int32)
 
     @classmethod
+    def from_documents(
+        cls, slots: Tensor, widths: tuple[int, ...], adapters: tuple[int, ...]
+    ) -> AdapterRouting:
+        """Combine sorted documents into one projection span per active adapter."""
+        spans: list[tuple[int, int, int]] = []
+        start = 0
+        for slot, width in zip(adapters, widths, strict=True):
+            stop = start + width
+            if spans and slot == spans[-1][0]:
+                _, start, _ = spans.pop()
+            spans.append((slot, start, stop))
+            start = stop
+        if start != slots.numel():
+            raise ValueError("document widths must cover the local token rows")
+        return cls(slots.reshape(-1), tuple(spans))
+
+    @classmethod
     def from_tokens(
         cls, slots: Tensor, input_ids: Tensor, num_adapters: int
     ) -> AdapterRouting:

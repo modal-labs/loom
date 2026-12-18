@@ -10,15 +10,15 @@ import torch.distributed as dist
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.adapter_routing import AdapterRouting
 from loom.layers.context import contiguous_context
 from loom.parallelism import ContextLayout, ContextShard
+from loom.train import ActivationCheckpointing, Trainer, TrainingConfig
 from loom_miles.forward import miles_forward
 
 
-@pytest.mark.parametrize(
-    ("layout", "slots"),
-    [("thd", (2, 0)), ("thd", None), ("bshd", (2, 0)), ("bshd", None)],
-)
+@pytest.mark.parametrize("layout", ["thd", "bshd"])
+@pytest.mark.parametrize("slots", [(2, 0), (0, 2), None])
 @reference_attention()
 def test_miles_response_logits_and_gradients_match_independent_documents(
     layout: str,
@@ -101,6 +101,57 @@ def test_sharded_or_ambiguous_miles_pack_rejected() -> None:
         miles_forward(model, batch)
 
 
+def test_miles_multi_lora_requires_valid_document_slots() -> None:
+    policy = build_test_gpt_oss(lora_rank=2, num_adapters=3)
+    batch = dict(
+        tokens=torch.tensor([[1, 2], [3, 4]]), total_lengths=[2, 2], max_seq_lens=[2, 2]
+    )
+    for slots in (None, [0], [-1, 0], [0, 3], [0.0, 1.0]):
+        with pytest.raises(ValueError, match="adapter_slots"):
+            miles_forward(policy, dict(batch, adapter_slots=slots))
+
+
+@pytest.mark.gpu
+def test_miles_packed_scores_match_across_batches_and_recomputation() -> None:
+    from loom.models._testing_batch_invariance import make_model
+
+    device = torch.device("cuda", 0)
+    model = make_model("qwen3", device)
+    config = TrainingConfig(activation_checkpointing=ActivationCheckpointing.LAYER)
+    target = torch.arange(113, device=device)
+
+    def batch(n: int) -> dict:
+        tokens = torch.cat((torch.arange(n, device=device) % 1024, target))
+        return dict(
+            tokens=tokens[None],
+            total_lengths=[n, len(target)],
+            cu_seqlens_host=(0, n, len(tokens)),
+            adapter_slots=[0, 1],
+        )
+
+    calls = 0
+
+    def check_matmul(*_: object) -> None:
+        nonlocal calls
+        calls += 1
+        assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k
+
+    with (
+        Trainer[dict](model, config, forward_fn=miles_forward) as trainer,
+        model.get_submodule("model.layers.0").register_forward_pre_hook(check_matmul),
+    ):
+        expected = trainer.forward(batch(19))[:, -len(target) :]
+
+        def loss(logits: torch.Tensor, _: dict) -> torch.Tensor:
+            actual = logits[:, -len(target) :]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            return actual.float().square().mean()
+
+        trainer.forward_backward(batch(2049), loss)
+        assert calls == 3  # Scoring, training and activation recomputation.
+
+
+@reference_attention()
 def _check_contiguous_cp(rank: int, init: str) -> None:
     dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
     try:
@@ -122,16 +173,26 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
             position_ids=miles_positions[tokens],
             cu_seqlens_host=(0, 8, 20, 24),
             cu_seqlens=torch.tensor([0, 8, 20, 24], dtype=torch.int32),
+            adapter_slots=[0, 2],
+            adapter_token_counts=torch.tensor([4, 0, 8]),
         )
 
         class Probe(torch.nn.Module):
+            num_adapters = 3
+
             def __init__(self) -> None:
                 super().__init__()
                 self.scale = torch.nn.Parameter(torch.ones(()))
 
             def forward(
-                self, ids: torch.Tensor, *, context_parallel: ContextShard
+                self,
+                ids: torch.Tensor,
+                *,
+                context_parallel: ContextShard,
+                adapter_slots: AdapterRouting,
             ) -> torch.Tensor:
+                assert adapter_slots.spans == ((0, 0, 4), (2, 4, 12))
+                assert adapter_slots.slots.tolist() == [0] * 4 + [2] * 8
                 cp = context_parallel
                 assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
                 assert cp.sequence_layout is ContextLayout.ZIGZAG
@@ -139,20 +200,66 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
                 torch.testing.assert_close(cp.position_ids, miles_positions[ids])
                 self.hidden = ids.unsqueeze(-1) * self.scale
                 self.hidden.retain_grad()
-                with contiguous_context(cp) as layout:
-                    local = layout.shard
-                    assert local is not None and local.start == rank * 12
-                    rows = layout.to_contiguous(ids)
-                    torch.testing.assert_close(rows[0], torch.arange(24).chunk(2)[rank])
-                    torch.testing.assert_close(local.position_ids, positions[rows])
-                    ordered = layout.to_contiguous(self.hidden)
-                    return layout.restore(ordered + rank)
+                layout = contiguous_context(cp)
+                local = layout.shard
+                assert local is not None
+                rows = layout.to_contiguous(ids)
+                expected = torch.tensor(
+                    (
+                        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 20, 21],
+                        [4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 22, 23],
+                    )[rank]
+                )
+                torch.testing.assert_close(rows[0], expected)
+                torch.testing.assert_close(local.position_ids, positions[rows])
+                ordered = layout.to_contiguous(self.hidden)
+                return layout.restore(ordered + rank)
 
         model = Probe()
         output = miles_forward(model, batch, cp_group=group)
-        torch.testing.assert_close(output[..., 0], tokens.float() + tokens // 12)
+        owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
+        torch.testing.assert_close(output[..., 0], tokens.float() + owners[tokens])
         output.backward(output.detach())
         torch.testing.assert_close(model.hidden.grad, output)
+
+        # Each rank sees four rows from slot 0 and six from slot 2, plus the
+        # masked tail. Replay the checkpointed decoder after the forward exits.
+        torch.manual_seed(17)
+        policy = build_test_gpt_oss(lora_rank=2, num_adapters=3)
+        with torch.no_grad():
+            for p in policy.parameters():
+                if p.requires_grad:
+                    p.normal_(std=0.05)
+        reference = deepcopy(policy)
+        policy.checkpointing = ActivationCheckpointing.LAYER
+        actual = miles_forward(policy, batch, cp_group=group)
+        docs = [torch.arange(5), torch.arange(8, 18)]
+        expected = torch.cat(
+            [
+                reference(doc[None], adapter_slots=torch.full_like(doc[None], slot))[0]
+                for doc, slot in zip(docs, (0, 2), strict=True)
+            ]
+        )
+        keep = (tokens < 5) | ((tokens >= 8) & (tokens < 18))
+        selected = tokens[keep]
+        indices = torch.where(selected < 5, selected, selected - 3)
+        torch.testing.assert_close(actual[keep], expected[indices])
+        actual[keep].square().sum().backward()
+        expected.square().sum().backward()
+        for name, p in policy.named_parameters():
+            if p.grad is not None:
+                dist.all_reduce(p.grad)
+            torch.testing.assert_close(
+                p.grad, reference.get_parameter(name).grad, msg=name
+            )
+        # The frozen reference receives Miles' same batch without policy routing.
+        frozen = build_test_gpt_oss().requires_grad_(False)
+        torch.testing.assert_close(
+            miles_forward(frozen, batch, cp_group=group),
+            miles_forward(frozen, dict(batch, adapter_slots=None), cp_group=group),
+        )
+        with pytest.raises(ValueError, match="sorted"):
+            miles_forward(policy, dict(batch, adapter_slots=[2, 0]), cp_group=group)
     finally:
         dist.destroy_process_group()
 

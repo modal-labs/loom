@@ -112,7 +112,14 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         if any(d.images is not None for d in docs)
         else None
     )
-    return Microbatch(input_ids, mask, layout, adapter_slots, images=images)
+    return Microbatch(
+        input_ids,
+        mask,
+        layout,
+        adapter_slots,
+        images=images,
+        sr_seed=docs[0].source.sr_seed,
+    )
 
 
 def _split_packs(packs: list[tuple[int, ...]], target: int) -> list[tuple[int, ...]]:
@@ -181,6 +188,14 @@ def order_adapter_microbatches(
             if len(packs) < len(batches):
                 packs = _split_packs(packs, len(batches))
 
+    # A physical microbatch has one rounding seed. Keep distinct explicit
+    # seeds apart when sorting adapters across input microbatches.
+    if len({b.sr_seed for b in batches}) > 1:
+        packs = [
+            tuple(run)
+            for pack in packs
+            for _, run in groupby(pack, key=lambda i: documents[i].source.sr_seed)
+        ]
     count = len(packs)
     if group is not None:
         calls = torch.tensor(count, device=batches[0].input_ids.device)
@@ -206,7 +221,10 @@ def order_adapter_microbatches(
             else None
         )
         empty = Microbatch(
-            ids, torch.zeros_like(ids, dtype=torch.bool), adapter_slots=slots
+            ids,
+            torch.zeros_like(ids, dtype=torch.bool),
+            adapter_slots=slots,
+            sr_seed=last.source.sr_seed,
         )
         result.extend([empty] * (count - len(result)))
         packs.extend([()] * (count - len(packs)))

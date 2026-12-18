@@ -68,7 +68,7 @@ _compiled_gate = torch.compile(
 )
 
 
-class Attention(nn.Module):
+class GatedAttention(nn.Module):
     def __init__(
         self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig | Qwen4ExpTextConfig
     ) -> None:

@@ -261,3 +261,51 @@ def _compare(rank: int, root: Path) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_fsdp_cp_ep_matches_serial_adamw(tmp_path: Path) -> None:
     run_cpu_workers(_compare, tmp_path, nprocs=4)
+
+
+@reference_attention()
+def _head_only_peer(rank: int, root: Path) -> None:
+    from transformers import Qwen3Config
+
+    from loom.models.qwen3 import Qwen3
+    from loom.train import Trainer, TrainingConfig
+
+    torch.set_num_threads(1)
+    torch.manual_seed(238)
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        config = Qwen3Config(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            head_dim=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_hidden_layers=2,
+        )
+        model = Qwen3(config, device="cpu", dtype=torch.float32)
+        model.attach_adapters(
+            (LoRAConfig(4, train_attn=False, train_mlp=False), LoRAConfig(4))
+        )
+        layout = Parallelism(num_gpus=2, fsdp=2)
+        with Trainer(model, TrainingConfig(parallelism=layout)) as trainer:
+            # Rank zero trains only the head and has one fewer document.
+            # Both ranks must join every decoder backward gather.
+            ids = torch.arange(8 * (rank + 1)).view(-1, 8)
+            batch = Microbatch(ids, adapter_slots=torch.full((len(ids),), rank))
+            trainer.forward_backward(batch)
+            for slot in range(2):
+                assert trainer.optim_step(slot=slot).grad_norm > 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_fsdp_head_only_adapter_on_one_peer(tmp_path: Path) -> None:
+    run_cpu_workers(_head_only_peer, tmp_path)

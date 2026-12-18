@@ -62,6 +62,10 @@ class Glm5Preset(ModelPreset):
     flash: bool = False
 
     @property
+    def recurrent_chunk_size(self) -> int:
+        return 64 if self.flash else 1
+
+    @property
     def supports_full_finetuning(self) -> bool:
         return self.flash
 

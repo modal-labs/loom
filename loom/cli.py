@@ -8,6 +8,7 @@ from .kernels.attention.cp_layout import aligned_document_lengths
 from .numerics import DType
 from .parallelism import Parallelism
 from .train import (
+    DEFAULT_HEAD_CHUNK_SIZE,
     DEFAULT_MICROBATCH_TOKENS,
     DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
     ActivationCheckpointing,
@@ -94,6 +95,14 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         "--lr",
         type=float,
         help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",
+    )
+    parser.add_argument(
+        "--head-chunk-size",
+        type=_nonnegative_int,
+        help=(
+            f"target rows per head chunk per GPU (default {DEFAULT_HEAD_CHUNK_SIZE} "
+            "for Loom models, 0 for full logits)"
+        ),
     )
     parser.add_argument(
         "--training-precision",

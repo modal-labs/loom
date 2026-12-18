@@ -1,4 +1,4 @@
-"""Inkling checkpoint decode and ragged, group-scaled activation encoders for Blackwell."""
+"""Inkling checkpoint decoding and NVFP4 quantization for Blackwell."""
 
 from __future__ import annotations
 
@@ -8,9 +8,6 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-
-from ..blockscaled_cast import cast_mxfp8_rows as cast_mxfp8_rows
-from ..blockscaled_cast import cast_nvfp4_rows as cast_nvfp4_rows
 
 if TYPE_CHECKING:
     from .inkling_quant import InklingPackedWeight
