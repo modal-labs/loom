@@ -18,7 +18,7 @@ def hc_pre(x: Tensor, pre_mix: Tensor) -> Tensor:
     if pre_mix.shape != x.shape[:-1]:
         raise ValueError("Expected one pre-mix coefficient per residual stream")
     if _fused(x):
-        from loom.kernels.mhc import Collapse
+        from loom.kernels.residual.mhc import Collapse
 
         return Collapse.apply(x.contiguous(), pre_mix.contiguous())
     return (x.float() * pre_mix.unsqueeze(-1)).sum(-2).to(x.dtype)
@@ -51,7 +51,7 @@ def hc_read(
     ):
         raise ValueError("Invalid mHC projection, coefficients or Sinkhorn iterations")
     if _fused(x):
-        from loom.kernels.mhc import Read
+        from loom.kernels.residual.mhc import Read
 
         return Read.apply(
             x.contiguous(),
@@ -93,7 +93,7 @@ def hc_post(update: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Ten
     ):
         raise ValueError("mHC update and coefficients must match the residual streams")
     if _fused(residual):
-        from loom.kernels.mhc import Post
+        from loom.kernels.residual.mhc import Post
 
         return Post.apply(
             update.contiguous(),

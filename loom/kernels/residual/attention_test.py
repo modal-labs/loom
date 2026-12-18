@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from .residual import residual_attention
+from .attention import residual_attention
 
 
 @pytest.mark.gpu(sm_min=90)

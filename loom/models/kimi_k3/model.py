@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
-from loom.kernels.attention.residual import residual_attention
+from loom.kernels.residual.attention import residual_attention
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora

@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from .autograd import Function, FunctionCtx
+from ..autograd import Function, FunctionCtx
 
 
 def supports_streams(hidden: Tensor, streams: int) -> bool:

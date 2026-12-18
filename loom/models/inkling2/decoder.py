@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from loom.kernels.recurrent_gate import FrozenRecurrentGate
+from loom.kernels.residual.recurrent_gate import FrozenRecurrentGate
 from loom.layers.adapter_routing import use_adapter_routing
 from loom.layers.context import contiguous_context, history_positions
 
@@ -67,7 +67,7 @@ class _ResidualQueries(nn.Module):
 def _read(blocks: tuple[Tensor, ...], query: Tensor) -> tuple[Tensor, ...]:
     """Each token independently attends over normalized block sums."""
     if query.is_cuda and not query.requires_grad:
-        from loom.kernels.attention.residual import residual_attention
+        from loom.kernels.residual.attention import residual_attention
 
         return residual_attention(blocks, query)
     width = query.size(-1)

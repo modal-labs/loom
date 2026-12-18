@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
-from loom.kernels.hyper_connection import inject
+from loom.kernels.residual.hyper_connection import inject
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops

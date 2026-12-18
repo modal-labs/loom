@@ -25,7 +25,7 @@ from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training, train_step
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
-from loom.kernels.hyper_connection import inject
+from loom.kernels.residual.hyper_connection import inject
 from loom.layers.linear import MXFP8Linear
 from loom.numerics import DType
 from loom.parallelism import ContextShard
