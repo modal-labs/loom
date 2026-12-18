@@ -23,7 +23,7 @@ def _worker(rank: int, store: str) -> None:
     assert group is not None
     # Reuse the CUDA contexts and compiled kernels across graph captures.
     for provider in ("bf16", "mxfp8"):
-        e, h, i, t, k = 4, 256, 128, 257, 2
+        e, h, i, t, k = 4, 256, 128, 257, 4
         torch.manual_seed(654 + rank)
 
         def value(shape: Sequence[int]) -> torch.Tensor:
@@ -89,22 +89,37 @@ def _worker(rank: int, store: str) -> None:
                     )
                     assert error < 0.02, (provider, error.item())
 
+            def check_bytes(
+                values: Sequence[torch.Tensor], ref: Sequence[torch.Tensor]
+            ) -> None:
+                for a, b in zip(values, ref, strict=True):
+                    assert torch.equal(
+                        a.contiguous().view(torch.uint8),
+                        b.contiguous().view(torch.uint8),
+                    )
+
             # Compare selective replay to the same waves without a second
             # dispatch. Exercise the large-batch policy on a small graph.
             plan.save_preactivation = DType.BF16
             expected = run(True)
             plan._peer.checkpoint_routes = True
-            torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
-            for _ in range(2):
-                check(run(True), run(False))
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                replayed = run(True)
+            check_bytes(run(True), expected)
+            # Capture deduplicated X and dY on small inputs. Compare every
+            # output and gradient to direct pulls, including after rerouting.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+                actual = run(True)
+                check_bytes(actual, expected)
+                check(actual, run(False))
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    replayed = run(True)
             for routes in (ids % e, (ids + 3) % (2 * e)):
                 ids.copy_(routes)
                 graph.replay()
                 check(replayed, run(False))
+                check_bytes(replayed, run(True))
             stream.synchronize()
             graph.reset()
             del replayed

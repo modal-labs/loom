@@ -207,6 +207,14 @@ def _check_peer(
         # Compare the owner reference and peer saves. The first biased
         # microbatch has no expert adapter, the second does.
         expected, got = run(False), run(True)
+        # Packed inputs keep their native gather. Deduplicating dY must
+        # preserve every gradient, including scores and shared LoRA factors.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+            for a, b in zip(run(True), got, strict=True):
+                assert torch.equal(
+                    a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+                )
         if biased:
             assert prepared.save_preactivation == DType.MXFP8
             prepared.save_preactivation = None
@@ -538,6 +546,40 @@ def _check_transposed_replicas(dev: torch.device) -> None:
         pool.close()
 
 
+def _check_duplicate_pulls(dev: torch.device) -> None:
+    from loom.kernels.moe.nvlink import gather_dy, gather_rows, prepare_peer_plan
+
+    group = dist.group.WORLD
+    assert group is not None
+    rank = group.rank()
+    plan = prepare_peer_plan(
+        group, dev, max_rows=16, max_width=272, max_slots=32, max_routes=32
+    )
+    tokens = torch.arange(16 * 272, device=dev).view(16, 272).bfloat16()
+    rows = tokens if rank == 0 else -tokens
+    x, low = rows.split([256, 16], dim=1)
+    plan.stage(x, extra=low)
+    # Two distinct routes from the last remote token, a local row and padding.
+    peer = (1 - rank) << 32
+    source = torch.tensor([peer | 31, rank << 32, -1, peer | 30], device=dev)
+    y, z, *_ = gather_rows(x, low, source, 2, plan, None)
+    plan.synchronize()
+    expected = torch.stack((-rows[-1], rows[0], torch.zeros_like(rows[0]), -rows[-1]))
+    assert torch.equal(
+        torch.cat((y, z), dim=1).view(torch.uint8), expected.view(torch.uint8)
+    )
+
+    # The same gradient is pulled once, then weighted separately for slots
+    # 31 and 30. An invalid row must be zeroed on reuse.
+    weights = torch.arange(1, 33, dtype=torch.float32, device=dev) / 32
+    plan.stage(x, weights)
+    y.fill_(float("nan"))
+    gather_dy(plan, source, 2, y)
+    plan.synchronize()
+    target = expected[:, :256] * weights[[31, 0, 0, 30], None]
+    assert torch.equal(y.view(torch.uint8), target.bfloat16().view(torch.uint8))
+
+
 def _bf16_worker(rank: int, store: str) -> None:
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -546,7 +588,11 @@ def _bf16_worker(rank: int, store: str) -> None:
     )
     try:
         _check_transposed_replicas(dev)
-        _check_bf16(dev)
+        # Exercise duplicate inputs and LoRA features with uneven peer lengths.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+            _check_bf16(dev)
+            _check_duplicate_pulls(dev)
     finally:
         dist.destroy_process_group()
 

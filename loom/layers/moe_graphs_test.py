@@ -158,7 +158,10 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         return Microbatch(torch.randint(cfg.vocab_size, (1, n), device=device))
 
     forward = miles_forward if case == "miles" else None
-    with Trainer(model, config, forward_fn=forward) as trainer:
+    with (
+        Trainer(model, config, forward_fn=forward) as trainer,
+        pytest.MonkeyPatch.context() as patch,
+    ):
         torch.manual_seed(271 + rank // layout.cp)
         if case == "multi":
             _multi_lora(
@@ -167,6 +170,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         elif case == "miles":
             _miles(trainer, device, cfg.vocab_size, rank)
         elif case == "buckets":
+            # For the 260-token batch, eager pulls dY per route while
+            # padding to the 1024-token graph bucket enables deduplication.
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 512 << 10)
             graphs = model._moe_graphs
             assert graphs is not None
             trainer.forward_backward(batch(2080))
