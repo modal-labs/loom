@@ -186,3 +186,65 @@ def requantize_mxfp4_adjoint(weight: BlockScaledOperand) -> BlockScaledOperand:
             num_warps=1,
         )
     return BlockScaledOperand.from_parts(values.mT, scales, "mxfp8_e4m3", quant_dim=-2)
+
+
+@triton.jit
+def _requantize_mxfp8_adjoint(
+    Q: tl.tensor,
+    SF: tl.tensor,
+    Out: tl.tensor,
+    OutSF: tl.tensor,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+) -> None:
+    kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    n = nb * 32 + tl.arange(0, 32)
+    k = kb * BK + tl.arange(0, BK)
+    raw = tl.load(
+        Q + (expert * N + n[:, None]) * K + k[None, :],
+        k[None, :] < K,
+        0.0,
+    )
+    value = tl.trans(raw).to(tl.float32)
+    value = tl.where(value == 0, 0.0, value)
+    sn, sk = tl.cdiv(N, 128), tl.cdiv(K, 128)
+    sf_base = expert * sn * sk * 512
+    byte = tl.trans(
+        tl.load(
+            SF + sf_base + _scale_index(n[:, None], k[None, :] // 32, sk),
+            k[None, :] < K,
+            127,
+        )
+    ).to(tl.int32)
+    scale = tl.where(byte == 0, 0x00400000, byte << 23).to(tl.float32, bitcast=True)
+    weight = tl.where(byte == 255, float("nan"), value * scale)
+    power = _power(tl.max(tl.abs(weight), 1))
+    tl.store(
+        Out + (expert * K + k[:, None]) * N + n[None, :],
+        _codes(weight, power[:, None]),
+        k[:, None] < K,
+    )
+    sf8 = tl.where(tl.max((weight != weight).to(tl.int32), 1) != 0, 255, power + 127)
+    tl.store(OutSF + sf_base + _scale_index(k, nb, sn), sf8.to(tl.uint8), k < K)
+
+
+def requantize_mxfp8_adjoint(weight: BlockScaledOperand) -> BlockScaledOperand:
+    """Directly transpose and requantize an MXFP8 forward operand along its contraction axis."""
+    e, k, n = weight.shape
+    values = torch.empty(
+        (e, k, n), device=weight.qdata.device, dtype=torch.float8_e4m3fn
+    )
+    scales = _scales((e, triton.cdiv(k, 128), triton.cdiv(n, 128)), values.device)
+    with torch.cuda.device(values.device):
+        _requantize_mxfp8_adjoint[(triton.cdiv(k, 64), n // 32, e)](
+            weight.qdata.mT.contiguous(),
+            weight.scale.view(torch.uint8),
+            values,
+            scales,
+            n,
+            k,
+            64,
+            num_warps=1,
+        )
+    return BlockScaledOperand.from_parts(values.mT, scales, "mxfp8_e4m3", quant_dim=-2)

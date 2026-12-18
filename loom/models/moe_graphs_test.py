@@ -77,6 +77,7 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
         # Preparing and reloading the packed views works on CPU without a GEMM.
         with patch.object(NativeNVFP4Weight, "_validate"):
             for operand in bank.operands():
+                assert isinstance(operand, NativeNVFP4Weight)
                 for weight in (operand, operand.for_backward()()):
                     assert isinstance(weight, NativeNVFP4Weight)
                     assert weight.adjoint_mode == mode

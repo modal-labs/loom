@@ -52,7 +52,7 @@ def gated_moe_flops(
         input_grad=input_grad,
         weight_grad=batch.train_base,
     )
-    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
+    rank = batch.lora.rank if batch.lora and batch.lora.train_routed_experts else 0
     if rank:
         # Gate and up share their A projections across experts. Their B
         # projections and both down factors run once per routed token.

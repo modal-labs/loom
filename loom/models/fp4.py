@@ -17,12 +17,16 @@ from loom.numerics import DType
 from .moe import ExpertBank, GatedMLP, RoutedModel
 
 if TYPE_CHECKING:
-    from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeNVFP4Weight
+    from loom.kernels.moe.blockscaled import (
+        NativeMXFP4W4A8Weight,
+        NativeMXFP4Weight,
+        NativeNVFP4Weight,
+    )
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.train import TrainingConfig
 
-    FP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
+    FP4Weight = NativeMXFP4Weight | NativeMXFP4W4A8Weight | NativeNVFP4Weight
 
 
 def nvfp4_operand(
@@ -41,6 +45,7 @@ def nvfp4_operand(
 
 class FP4ExpertBank(ExpertBank):
     backward_dtype = DType.MXFP8
+    forward_dtype = DType.MXFP4
     grad_rng: SeedGenerator | None = None
     _reload_operands = False
 
@@ -69,7 +74,10 @@ class FP4ExpertBank(ExpertBank):
         self.__dict__.pop("_prepared", None)
 
     def _operand(self, name: str) -> FP4Weight:
-        from loom.kernels.moe.blockscaled import NativeMXFP4Weight
+        from loom.kernels.moe.blockscaled import (
+            NativeMXFP4W4A8Weight,
+            NativeMXFP4Weight,
+        )
         from loom.kernels.moe.inkling_quant import InklingPackedWeight
 
         def load() -> FP4Weight:
@@ -77,6 +85,10 @@ class FP4ExpertBank(ExpertBank):
             if weight.format == DType.NVFP4:
                 return nvfp4_operand(
                     InklingPackedWeight(weight.format, *weight.parts), self.grad_rng
+                )
+            if self.forward_dtype == DType.MXFP8:
+                return NativeMXFP4W4A8Weight.from_checkpoint(
+                    *weight.parts, grad_rng=self.grad_rng
                 )
             return NativeMXFP4Weight.from_checkpoint(
                 *weight.parts, grad_rng=self.grad_rng
@@ -163,11 +175,12 @@ class FP4Model(RoutedModel):
     _compute = DType.MXFP4
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.expert_compute not in (
-            DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
-            self._compute,
-        ):
-            raise ValueError(f"This decoder uses native {self._compute.name} experts")
+        resident = type(self)._compute
+        allowed = (DType.BF16, resident)
+        if resident == DType.MXFP4:
+            allowed = (DType.BF16, DType.MXFP4, DType.MXFP8)
+        if config.expert_compute not in allowed:
+            raise ValueError(f"This decoder uses native {resident.name} experts")
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         from loom.train import ActivationCheckpointing
@@ -192,8 +205,13 @@ class FP4Model(RoutedModel):
                 module.checkpoint_heads = (
                     policy is ActivationCheckpointing.LAYER_OFFLOAD
                 )
+        forward_compute = (
+            config.expert_compute if config.expert_compute != DType.BF16 else resident
+        )
+        self._compute = forward_compute
         for bank in self.expert_banks():
             assert isinstance(bank, FP4ExpertBank)
+            bank.forward_dtype = forward_compute
             bank.grad_rng = self.rounding_rng
             # Layer checkpointing also releases the duplicate, interleaved
             # scales between layers. The E2M1 data always aliases the weights.
@@ -205,7 +223,7 @@ class FP4Model(RoutedModel):
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
         return {
             **super().expert_precision(pretrained),
-            "resident_dtype": self._compute,
+            "resident_dtype": type(self)._compute,
             "forward_arithmetic": self._compute,
             "input_gradient_arithmetic": DType.MXFP8,
         }

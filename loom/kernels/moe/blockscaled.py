@@ -311,6 +311,56 @@ class NativeMXFP8Weight(_NativeWeight):
         )
 
 
+@dataclass(frozen=True)
+class NativeMXFP4W4A8Weight(NativeMXFP8Weight):
+    """Frozen MXFP4 weights unpacked transiently to bit-exact E4M3 for W4A8 forward and MXFP8 dX."""
+
+    @classmethod
+    def from_checkpoint(
+        cls, blocks: Tensor, scales: Tensor, *, grad_rng: SeedGenerator | None = None
+    ) -> Self:
+        from quack.blockscaled.operand import BlockScaledOperand
+        from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
+
+        from .mxfp4_reference import unpack_mxfp4_to_e4m3
+
+        if (
+            blocks.ndim != 4
+            or blocks.size(-1) != 16
+            or min(blocks.shape) == 0
+            or blocks.size(1) % 32
+            or scales.shape != blocks.shape[:-1]
+            or blocks.dtype != torch.uint8
+            or scales.dtype != torch.uint8
+            or scales.device != blocks.device
+            or not blocks.is_contiguous()
+        ):
+            raise ValueError(
+                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32"
+            )
+        if (
+            not blocks.is_cuda
+            or torch.cuda.get_device_capability(blocks.device)[0] != 10
+        ):
+            raise ValueError(
+                "native MXFP4 W4A8 GEMMs require a Blackwell SM100/SM103 GPU"
+            )
+        e4m3 = unpack_mxfp4_to_e4m3(blocks)
+        sf = pack_scale_2d_to_blocked_contig(scales).view(torch.float8_e8m0fnu)
+        return cls(
+            BlockScaledOperand.from_parts(e4m3.mT, sf, "mxfp8_e4m3", quant_dim=-2),
+            None,
+            grad_rng=grad_rng,
+        )
+
+    def materialize_adjoint(
+        self, *, rounding_rng: SeedGenerator | None = None
+    ) -> BlockScaledOperand:
+        from .mxfp4_cast import requantize_mxfp8_adjoint
+
+        return requantize_mxfp8_adjoint(self.forward_operand)
+
+
 AdjointMode = Literal["dynamic-sr", "dynamic-rne", "cached"]
 
 

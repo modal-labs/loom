@@ -45,7 +45,7 @@ def _layers(model: Model) -> Iterator[tuple[str, LoRALinear | ExpertLoRA]]:
             yield layer.lora_target, layer
         expert = getattr(layer, "expert_lora", None)
         if isinstance(expert, ExpertLoRA):
-            yield "train_mlp", expert
+            yield "train_routed_experts", expert
 
 
 def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> None:
@@ -56,9 +56,19 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
         raise ValueError("Adapter rank exceeds max_lora_rank")
     layers = list(_layers(model))
     available = {target for target, _ in layers}
+    model_has_experts = bool(getattr(model, "expert_banks", lambda: ())())
     for config in configs:
         if config is not None:
             config.validate_targets(available)
+            if (
+                model_has_experts
+                and config.train_mlp
+                and config.train_routed_experts
+                and "train_routed_experts" not in available
+            ):
+                raise ValueError(
+                    "Model has no configured LoRA targets for train_routed_experts"
+                )
     for target, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (

@@ -7,6 +7,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from loom.adapters import set_adapter_layout
+from loom.checkpoint import load_adapter, save_adapter
 from loom.flops import FlopBatch
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.expert_lora import ExpertLoRA
@@ -143,3 +145,68 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     dx, dw = torch.autograd.grad(replay[0, 0], (x, gate.weight))
     assert dx[0, 0] != 0
     assert dw[:, 0].nonzero().flatten().tolist() == [0, 3]
+
+
+def _small_decoder(*adapters: LoRAConfig) -> Glm5:
+    c = Glm5Config(
+        hidden_size=128,
+        vocab_size=64,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        q_lora_rank=64,
+        kv_lora_rank=128,
+        num_attention_heads=2,
+        index_n_heads=2,
+    )
+    model = Glm5(c)
+    model.attach_adapters(adapters)
+    model.num_adapters = len(adapters)
+    model.lora_adapters = adapters
+    return model
+
+
+def test_frozen_routed_experts_keep_dense_and_shared_adapters(tmp_path: Path) -> None:
+    base = "fixtures/base"
+    full = LoRAConfig(2, train_unembed=False)
+    frozen = LoRAConfig(2, train_unembed=False, train_routed_experts=False)
+    assert not LoRAConfig(2, train_mlp=False).train_routed_experts
+    model = _small_decoder(frozen)
+    dense = {k for k, m in model.named_modules() if isinstance(m, LoRALinear)}
+    assert "model.layers.0.mlp.up_proj" in dense
+    assert "model.layers.1.mlp.shared_experts.up_proj" in dense
+    assert not any(isinstance(m, ExpertLoRA) for m in model.modules())
+    assert not any(
+        p.requires_grad for b in model.expert_banks() for p in b.parameters()
+    )
+    workload = FlopBatch(lengths=(16,), lora=frozen)
+    routed = FlopBatch(lengths=(16,), lora=full)
+    assert (
+        0
+        < model.flop_count(workload).backward_weight
+        < model.flop_count(routed).backward_weight
+    )
+
+    save_adapter(model, tmp_path / "frozen", base_model_name_or_path=base)
+    assert {f.name for f in (tmp_path / "frozen").iterdir()} == {
+        "adapter_config.json",
+        "adapter_model.safetensors",
+    }
+    # Capacity for routed experts stays unused by a snapshot without them.
+    dynamic = _small_decoder(full, full)
+    dynamic.max_lora_rank = 2
+    set_adapter_layout(dynamic, (full, None))
+    load_adapter(
+        dynamic, tmp_path / "frozen", adapter_slot=1, base_model_name_or_path=base
+    )
+    assert dynamic.lora_adapters == (full, frozen)
+    (bank,) = dynamic.expert_banks()
+    assert bank.expert_lora is not None
+    assert [bank.expert_lora.adapter_for_slot(i).rank for i in range(2)] == [2, 0]
+    save_adapter(
+        dynamic, tmp_path / "full", adapter_slot=0, base_model_name_or_path=base
+    )
+    assert (tmp_path / "full" / "loom_adapter.safetensors").is_file()

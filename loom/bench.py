@@ -157,7 +157,7 @@ def parse_args() -> argparse.Namespace:
         "--lora-adapters",
         type=json.loads,
         metavar="JSON",
-        help="List of per-slot LoRA configs with rank and train_attn/train_mlp/train_unembed switches",
+        help="List of per-slot LoRA configs with rank and train_attn/train_mlp/train_unembed/train_routed_experts switches",
     )
     parser.add_argument(
         "--lora-rank",

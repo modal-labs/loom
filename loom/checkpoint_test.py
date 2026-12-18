@@ -62,6 +62,11 @@ def test_adapter_checkpoint_moves_between_slots_and_single_adapter_models(
             load_adapter(model, source, adapter_slot=invalid, **BASE)
 
 
+def test_frozen_routed_experts_need_another_mlp_target() -> None:
+    with pytest.raises(ValueError, match="no configured LoRA targets for train_mlp"):
+        build_test_gpt_oss(lora_adapters=[LoRAConfig(2, train_routed_experts=False)])
+
+
 def test_strict_restore_checks_all_tensors_before_copy(tmp_path: Path) -> None:
     model = build_test_gpt_oss(
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)]

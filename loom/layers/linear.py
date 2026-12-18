@@ -569,7 +569,7 @@ def attach_configured_lora(
                     matched.add(field)
                 break
     if expert_bank:
-        matched.add("train_mlp")
+        matched.add("train_routed_experts")
     for config in configs:
         config.validate_targets(matched)
     model.requires_grad_(False)
