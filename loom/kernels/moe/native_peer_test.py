@@ -553,7 +553,7 @@ def _check_duplicate_pulls(dev: torch.device) -> None:
     plan.stage(x, extra=low)
     # Two distinct routes from the last remote token, a local row and padding.
     peer = (1 - rank) << 32
-    source = torch.tensor([peer | 31, 0, -1, peer | 30], device=dev)
+    source = torch.tensor([peer | 31, rank << 32, -1, peer | 30], device=dev)
     y, z, *_ = gather_rows(x, low, source, 2, plan, None)
     plan.synchronize()
     expected = torch.stack((-rows[-1], rows[0], torch.zeros_like(rows[0]), -rows[-1]))
@@ -573,8 +573,8 @@ def _bf16_worker(rank: int, store: str) -> None:
         # Exercise duplicate inputs and LoRA features with uneven peer lengths.
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
-            _check_duplicate_pulls(dev)
             _check_bf16(dev)
+            _check_duplicate_pulls(dev)
     finally:
         dist.destroy_process_group()
 
