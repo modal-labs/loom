@@ -33,13 +33,15 @@ def weight_grads(
     return dw, db
 
 
-class _GateCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
+class _GateCtx(
+    FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
+):
     packed: DecodableWeight | None
     plan: NativePeerPlan
 
 
 class BF16GateUp(Function):
-    """Pull each wave once and retain its rows only when the base needs dW."""
+    """Keep source tokens instead of expanded routes when checkpointing dW."""
 
     @staticmethod
     def forward(
@@ -81,12 +83,22 @@ class BF16GateUp(Function):
         ctx.plan = plan
         ctx.packed = None if isinstance(bank, Tensor) else bank
         saved_weight = bank if isinstance(bank, Tensor) else None
+        # Checkpointing trades a second gather for keeping one input per
+        # token instead of one per route across the entire forward pass.
+        save_rows = ctx.needs_input_grad[6]
+        regather = (
+            save_rows
+            and plan.checkpoint_routes
+            and plan.save_preactivation is not None
+            and plan.topk > 1
+        )
         ctx.save_for_backward(
             cu,
             dest,
             slots,
             plan.reload.gate_up if plan.reload is not None else saved_weight,
-            rows if ctx.needs_input_grad[6] else None,
+            (x if regather else rows) if save_rows else None,
+            source if regather else None,
         )
         return pre, local_low
 
@@ -96,7 +108,7 @@ class BF16GateUp(Function):
     ) -> tuple[Tensor | None, ...]:
         from .native_peer import _return_gate_grad
 
-        cu, dest, slots, weight, rows = ctx.saved_tensors
+        cu, dest, slots, weight, rows, source = ctx.saved_tensors
         if ctx.plan.reload is not None:
             assert weight is not None
             bank = ctx.plan.reload.load(weight)
@@ -107,5 +119,10 @@ class BF16GateUp(Function):
         dx, dshared = _return_gate_grad(
             grad, None, dlow, cu, dest, slots, _values(bank), ctx.plan
         )
+        if source is not None:
+            assert rows is not None
+            route = ctx.plan.route
+            route.stage(rows)
+            rows, _, _, _ = gather_rows(rows, None, source, ctx.plan.topk, route, None)
         dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[-1])
         return dx, dshared, None, None, None, None, dw, None, db

@@ -8,7 +8,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 
-from loom.engine import _deterministic_training, _lora_matmul
+from loom.engine import _deterministic_training
 from loom.kernels.moe.inkling_quant import InklingPackedWeight
 from loom.models.inkling2.checkpoint import Inkling2Config
 from loom.models.inkling2.moe import MoE, _RouterProjection
@@ -17,7 +17,6 @@ from loom.models.inkling2.moe import MoE, _RouterProjection
 @pytest.mark.gpu(sm_min=100)
 @pytest.mark.parametrize(("width", "experts"), [(2304, 128), (4608, 384)])
 @_deterministic_training()
-@_lora_matmul()
 def test_frozen_router_prefixes(width: int, experts: int) -> None:
     torch.manual_seed(771)
     x = torch.randn(774, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)

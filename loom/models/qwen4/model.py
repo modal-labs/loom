@@ -89,6 +89,14 @@ class Qwen4Moe(Qwen3_5Moe):
             if isinstance(module, PLE)
         )
 
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # Hard group selection has no adjoint, and the n-gram table stays on the host.
+        excluded = {self.get_parameter(name) for name in self.host_parameter_names}
+        for module in self.modules():
+            if isinstance(module, Attention):
+                excluded.update(module.indexer.parameters())
+        return excluded
+
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         # Load all shards straight into the final host allocation. Each GPU
         # only needs the rows of this frozen table selected by its own tokens.
@@ -193,7 +201,7 @@ class Qwen4Moe(Qwen3_5Moe):
         work = reads * read + (reads - 1) * write
         # With Q/K/V/O alone the first trainable update may be several
         # layers into the decoder. Only later stream reads have an adjoint.
-        frozen = reads
+        frozen = 0 if batch.train_base else reads
         if batch.lora and not batch.forward_only:
             if batch.lora.train_mlp:
                 frozen = 2
@@ -206,6 +214,7 @@ class Qwen4Moe(Qwen3_5Moe):
         count += FlopCount(
             forward=work,
             backward_activation=work - frozen * (read + write) if frozen < reads else 0,
+            backward_weight=work if batch.train_base else 0,
         )
         if c.ple_layer_ids and c.ple_embed_dim:
             rows = batch.tokens * len(c.ple_layer_ids)
@@ -214,13 +223,13 @@ class Qwen4Moe(Qwen3_5Moe):
                 c.ple_embed_dim,
                 width + c.hidden_size,
                 input_grad=False,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
             count += batch.gemm(
                 rows,
                 width,
                 c.ple_conv_kernel_size,
                 input_grad=2 * (c.ple_layer_ids[0] - 1) >= frozen,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
         return count

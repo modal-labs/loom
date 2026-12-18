@@ -218,7 +218,7 @@ def _indexed_dkv(
                     + tid % 256
                 )
                 if key < klen:
-                    view(grads, dst, 1)[0] = g[i]
+                    view(grads, dst, 1)[0] = grads.dtype(g[i])
     cute.arch.sync_threads()
     if warp == 16:
         cute.arch.dealloc_tmem(tmem, 512)
@@ -257,10 +257,11 @@ def dkv(
     # more expensive than reducing a few extra partials on longer inputs.
     chunk = 1 << min(14, max(12, (max_q - 1).bit_length() - 3))
     rows, counts = inverse(flags, ranges, max_q, chunk)
-    # Query splits bound the work of popular tiles. Each writes a private FP32
-    # partial so that reduction order is independent of CTA scheduling.
-    partials = torch.empty(
-        (counts.size(1), 2, *k.shape), device=q.device, dtype=torch.float32
+    # With one query chunk each CTA owns its final gradients. Round them on
+    # store, reserving private FP32 partials for the ordered multi-chunk sum.
+    chunks = counts.size(1)
+    partials = k.new_empty(
+        (chunks, 2, *k.shape), dtype=k.dtype if chunks == 1 else torch.float32
     )
     launch(
         _launch,
@@ -269,5 +270,5 @@ def dkv(
         k.size(1),
         chunk,
     )
-    grads = partials.sum(0).bfloat16()
+    grads = partials[0] if chunks == 1 else partials.sum(0).bfloat16()
     return grads[0], grads[1]

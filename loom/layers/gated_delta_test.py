@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from loom.engine import PackedDocuments, _deterministic_training, _lora_matmul
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.parallelism import ContextShard, ContiguousShard
 
@@ -140,7 +140,6 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
 
 
 @_deterministic_training()
-@_lora_matmul()
 def _compare_packing(
     layer: GatedDeltaNet, group: dist.ProcessGroup, target: int
 ) -> None:
@@ -195,15 +194,21 @@ def test_packed_gated_delta() -> None:
 
 @pytest.mark.gpu(sm_min=80)
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-def test_gated_norm_is_independent_of_packed_row_count(activation: str) -> None:
+@pytest.mark.parametrize("trainable", [False, True])
+def test_gated_norm_is_independent_of_packed_row_count(
+    activation: str, trainable: bool
+) -> None:
     torch.manual_seed(721)
     # Adding a prefix crosses the 65,536-row boundary for the gate kernel.
-    packed, target, heads, width = 1500, 127, 48, 128
+    # The target includes an incomplete tile and spans multiple tiles per
+    # program in a trainable gain's backward pass.
+    packed, target, heads, width = 1500, 409, 47, 128
     eps = 1e-6
     norm = torch.nn.RMSNorm(
         width, eps=eps, device="cuda", dtype=torch.bfloat16
     ).requires_grad_(False)
     norm.weight.normal_(mean=1, std=0.25)
+    norm.requires_grad_(trainable)
     x = torch.randn(1, packed, heads, width, device="cuda", dtype=torch.bfloat16)
     z = torch.randn_like(x.flatten(-2))
     dy = torch.randn_like(z)
@@ -211,18 +216,24 @@ def test_gated_norm_is_independent_of_packed_row_count(activation: str) -> None:
     rows = x[:, -target:].requires_grad_()
     gate = z[:, -target:].requires_grad_()
     output = gated_norm(rows, gate, norm, activation)
-    dx, dz = torch.autograd.grad(output, (rows, gate), dy[:, -target:])
+    weights = (norm.weight,) if trainable else ()
+    inputs = (rows, gate, *weights)
+    grads = torch.autograd.grad(output, inputs, dy[:, -target:], retain_graph=True)
+    replay = torch.autograd.grad(output, inputs, dy[:, -target:])
+    torch.testing.assert_close(grads, replay, rtol=0, atol=0)
     packed_output = gated_norm(x, z, norm, activation)
     torch.testing.assert_close(packed_output[:, -target:], output, rtol=0, atol=0)
-    solo = output, dx, dz
+    solo = output, *grads
 
     rows = x[:, -target:].float().requires_grad_()
     gate = z[:, -target:].float().requires_grad_()
     normalized = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + eps)
     scale = torch.nn.functional.silu(gate) if activation == "silu" else gate.sigmoid()
-    expected = (normalized * norm.weight.float()).flatten(-2) * scale
-    dx, dz = torch.autograd.grad(expected, (rows, gate), dy[:, -target:].float())
-    for got, want in zip(solo, (expected, dx, dz), strict=True):
+    weight = norm.weight.float()
+    expected = (normalized * weight).flatten(-2) * scale
+    inputs = (rows, gate, weight) if trainable else (rows, gate)
+    reference = torch.autograd.grad(expected, inputs, dy[:, -target:].float())
+    for got, want in zip(solo, (expected, *reference), strict=True):
         torch.testing.assert_close(got.float(), want, rtol=0.005, atol=1e-5)
 
 

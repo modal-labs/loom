@@ -6,7 +6,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.engine import _deterministic_training, _lora_matmul
+from loom.engine import _deterministic_training
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.gated_mlp import gated_mlp
 from loom.layers.linear import FP8BlockLinear, Linear, LoRALinear, trainable_bf16_weight
@@ -122,7 +122,6 @@ def test_dense_swiglu_replay(
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("fp8", [False, True])
 @_deterministic_training()
-@_lora_matmul()
 def test_grouped_mlp_matches_single_adapter(fp8: bool) -> None:
     """Grouping changes how projections launch, including the replayed down-A adjoint."""
     torch.manual_seed(43)

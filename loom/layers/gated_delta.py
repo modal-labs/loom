@@ -238,15 +238,11 @@ def _convolve(
 
 
 def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Tensor:
-    if (
-        out.is_cuda
-        and out.dtype == z.dtype == torch.bfloat16
-        and not norm.weight.requires_grad
-    ):
-        from ..kernels.attention.gated_norm import FrozenGatedNorm
+    if out.is_cuda and out.dtype == z.dtype == torch.bfloat16:
+        from ..kernels.attention.gated_norm import GatedNorm
 
         # FLA autotunes its reduction over buckets of 65,536 head rows.
-        return FrozenGatedNorm.apply(
+        return GatedNorm.apply(
             out.contiguous(),
             z.contiguous(),
             norm.weight.contiguous(),

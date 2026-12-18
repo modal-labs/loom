@@ -11,7 +11,13 @@ from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.hyper_connection import stream_grad, supports_streams
+from loom.kernels.hyper_connection import (
+    gate_grad,
+    mix,
+    normalize,
+    stream_grad,
+    supports_streams,
+)
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -53,36 +59,23 @@ def _read(
     return mixed, inject, pre, inv
 
 
-def _replay(
-    layer: HyperConnection,
-    hidden: Tensor,
-    pre: Tensor,
-    inv: Tensor,
-    dm: Tensor,
-    di: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Rebuild just the wide mixing logits and differentiate both projections."""
+def _fused_read(
+    layer: HyperConnection, hidden: Tensor
+) -> tuple[Tensor, Tensor | None, Tensor, Tensor]:
+    """The same read with the full-width passes in fused kernels."""
     streams = layer.streams
     rank = layer.input_mix_weight_down.out_features
-    low = pre[..., :rank]
-    logits = layer.input_mix_weight_up(F.silu(low))
-    x = _normalize(layer, hidden, inv).unflatten(-1, (streams, -1))
-    dg = (dm / streams).unsqueeze(-2) * x
-    dlogits = torch.ops.aten.sigmoid_backward.default(dg.flatten(-2), logits.sigmoid())
-    dlow = torch.ops.aten.silu_backward.default(
-        dlogits @ layer.input_mix_weight_up.weight, low
-    )
-    gates = pre[..., rank : rank + streams].sigmoid()
-    dinject = torch.ops.aten.sigmoid_backward.default(di * 2, gates)
-    dpre = F.pad(torch.cat((dlow, dinject), -1), (0, pre.size(-1) - rank - streams))
-    return logits, (dpre / streams) @ _down_weight(layer)
+    x, inv = normalize(hidden, layer.hc_norm.weight, streams, layer.hc_norm.eps)
+    pre = F.linear(x, _down_weight(layer)) / streams
+    logits = layer.input_mix_weight_up(F.silu(pre[..., :rank]))
+    inject = None
+    if layer.block_inject_weight is not None:
+        inject = pre[..., rank : rank + streams].sigmoid() * 2
+    return mix(x, logits, streams), inject, pre, inv
 
 
 _compiled_read = torch.compile(
     _read, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
-)
-_compiled_replay = torch.compile(
-    _replay, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
 )
 
 
@@ -90,28 +83,56 @@ class _ReadCtx(FunctionCtx[Tensor, Tensor, Tensor]):
     layer: HyperConnection
 
 
-class _FrozenRead(Function):
+class _Read(Function):
     @staticmethod
     def forward(
-        ctx: _ReadCtx, layer: HyperConnection, hidden: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        mixed, gates, pre, inv = _compiled_read(layer, hidden)
-        assert gates is not None
+        ctx: _ReadCtx, layer: HyperConnection, hidden: Tensor, *weights: Tensor
+    ) -> tuple[Tensor, ...]:
+        mixed, gates, pre, inv = _fused_read(layer, hidden)
         ctx.layer = layer
         ctx.save_for_backward(hidden, pre, inv)
         # Returning the residual through this node lets backward add its
         # gradient while writing the RMSNorm gradient.
-        return mixed, hidden, gates
+        return (mixed, hidden) if gates is None else (mixed, hidden, gates)
 
     @staticmethod
     def backward(
-        ctx: _ReadCtx, dm: Tensor, residual: Tensor, di: Tensor
-    ) -> tuple[None, Tensor]:
+        ctx: _ReadCtx, dm: Tensor, residual: Tensor, di: Tensor | None = None
+    ) -> tuple[Tensor | None, ...]:
+        """Rebuild the wide mixing logits from the saved low-rank projection."""
         hidden, pre, inv = ctx.saved_tensors
-        logits, projected = _compiled_replay(ctx.layer, hidden, pre, inv, dm, di)
-        return None, stream_grad(
-            hidden, ctx.layer.hc_norm.weight, inv, logits, projected, dm, residual
+        layer, streams = ctx.layer, ctx.layer.streams
+        rank = layer.input_mix_weight_down.out_features
+        gain, up = layer.hc_norm.weight, layer.input_mix_weight_up.weight
+        down = _down_weight(layer)
+        low = pre[..., :rank]
+        act = F.silu(low)
+        logits = F.linear(act, up)
+        train = any(ctx.needs_input_grad[2:])
+        dlogits, x = gate_grad(hidden, gain, inv, logits, dm, keep_normalized=train)
+        dpre = torch.ops.aten.silu_backward.default(dlogits @ up, low)
+        if di is not None:
+            gates = pre[..., rank : rank + streams].sigmoid()
+            dinject = torch.ops.aten.sigmoid_backward.default(di * 2, gates)
+            dpre = torch.cat((dpre, dinject), -1)
+        dpre = F.pad(dpre, (0, down.size(0) - dpre.size(-1))) / streams
+        projected = dpre @ down
+        dh, dgain = stream_grad(
+            hidden,
+            gain,
+            inv,
+            logits,
+            projected,
+            dm,
+            residual if ctx.needs_input_grad[1] else None,
+            need_gain_grad=ctx.needs_input_grad[2],
         )
+        if x is None:
+            return None, dh, *(None,) * (len(ctx.needs_input_grad) - 2)
+        ddown = dpre.flatten(0, -2).T @ x.flatten(0, -2)
+        dup = dlogits.flatten(0, -2).T @ act.flatten(0, -2)
+        grads = (dgain, ddown[:rank], dup, ddown[rank : rank + streams])
+        return None, dh, *grads[: len(ctx.needs_input_grad) - 2]
 
 
 class HyperConnection(nn.Module):
@@ -130,15 +151,25 @@ class HyperConnection(nn.Module):
         )
 
     def forward(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor | None]:
+        if supports_streams(hidden, self.streams) and not torch.is_autocast_enabled(
+            "cuda"
+        ):
+            weights = (
+                self.hc_norm.weight,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+            if self.block_inject_weight is not None:
+                weights = (*weights, self.block_inject_weight.weight)
+            if torch.is_grad_enabled() and (
+                hidden.requires_grad or any(w.requires_grad for w in weights)
+            ):
+                mixed, hidden, *gates = _Read.apply(self, hidden.contiguous(), *weights)
+                return mixed, hidden, gates[0] if gates else None
+            mixed, gates, _, _ = _fused_read(self, hidden.contiguous())
+            return mixed, hidden, gates
         read = _compiled_read if hidden.is_cuda else _read
         if self.recompute_read and torch.is_grad_enabled() and hidden.requires_grad:
-            if (
-                self.block_inject_weight is not None
-                and supports_streams(hidden, self.streams)
-                and not torch.is_autocast_enabled("cuda")
-                and not any(p.requires_grad for p in self.parameters())
-            ):
-                return _FrozenRead.apply(self, hidden.contiguous())
             mixed, gates, _, _ = checkpoint(
                 read, self, hidden, use_reentrant=False, preserve_rng_state=False
             )

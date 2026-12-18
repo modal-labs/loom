@@ -84,7 +84,8 @@ def test_qsa_group_selection_and_masked_backward() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_sparse_qsa_suffix() -> None:
+@pytest.mark.parametrize("suffix", [4096, 4113])
+def test_sparse_qsa_suffix(suffix: int) -> None:
     from .qsa_fa4 import attention
     from .qsa_sparse import sparse_offsets_fit
 
@@ -92,10 +93,10 @@ def test_sparse_qsa_suffix() -> None:
     assert sparse_offsets_fit(((262144, 262144),), 16, 2048)
     assert not sparse_offsets_fit(((370688, 370688),), 16, 2896)
 
-    # A CP suffix with an unaligned diagonal, a partial four-token page,
-    # and a second dKV reduction chunk. Keep some whole key tiles empty.
+    # Exercise both direct dKV stores and two-chunk reduction on CP suffixes
+    # with a partial four-token page. Keep some whole key tiles empty.
     torch.manual_seed(391)
-    lengths = ((11, 17), (4113, 8227), (13, 13))
+    lengths = ((11, 17), (suffix, 8227), (13, 13))
     nq, nk = map(sum, zip(*lengths, strict=True))
     with torch.device("cuda"):
         q, k, v = (

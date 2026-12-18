@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
-from loom.engine import Microbatch, _deterministic_training, _lora_matmul, train_step
+from loom.engine import Microbatch, _deterministic_training, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import chunked_target_logprobs
@@ -187,7 +187,6 @@ def test_combined_head_mixed_adapters_and_updated_weights(
 @pytest.mark.parametrize("adapted", [True, False])
 @pytest.mark.parametrize(("width", "vocab"), [(6144, 2176), (64, 251)])
 @_deterministic_training()
-@_lora_matmul()
 def test_chunked_head_packed_adapter_matches_standalone(
     adapted: bool, width: int, vocab: int
 ) -> None:

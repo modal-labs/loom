@@ -16,7 +16,7 @@ Hugging Face revision.
 | [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
-| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image |  |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
@@ -152,9 +152,42 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 65536 --steps 2
 ```
 
-Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
-FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
-of pinned memory per host**. GPUs read only the selected rows.
+Qwen4 uses masked FA4 for the forward pass. On Blackwell it skips unselected
+keys in the backward pass for long prefixes. Its frozen n-gram table takes
+**38.15 GiB of pinned memory per host**. GPUs read only the selected rows.
+
+### Qwen4 full fine-tuning
+
+Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
+indexer selects key groups with a hard top-k, which gives it no gradient.
+
+For local BF16 experts, Loom saves one input row per token and rebuilds
+the rows for each selected expert during backward. It also replays the down
+projection from its BF16 input to compute router gradients.
+
+These runs use BF16 training with pretrained weights on eight B300s,
+FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
+synthetic tokens in two microbatches per GPU. MFU includes AdamW and uses
+the mean duration of five steps after two warmups. Peak memory is the
+maximum allocated by PyTorch on any rank.
+
+| CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 32,768 / 32,768 | 235.4 | 3,531 | 17.44% | 18,558 |
+| 2 | 65,536 / 65,536 | 236.8 | 3,706 | 16.66% | 17,683 |
+| 4 | 139,264 / 64,512 | 248.1 | 3,774 | 16.35% | 17,363 |
+| 8 | 262,144 / 64,512 | 241.3 | 3,873 | 15.93% | 16,919 |
+
+CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
+of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
+order. To reproduce the CP2 run, set `LOOM_HF_VOLUME` to the volume
+containing the pretrained cache.
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model qwen4-35b-a3b --weights pretrained --lora-rank 0 \
+    --cp 2 --ep 1 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
+```
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
 

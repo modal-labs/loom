@@ -73,6 +73,7 @@ class NativePeerPlan:
     align_experts: bool = False
     save_preactivation: DType | None = None
     replay_down: bool = True
+    checkpoint_routes: bool = False
     reload: ExpertReload | None = None
     _owns_workspace: bool = True
     capture: MoECapture | None = None
@@ -195,6 +196,10 @@ def prepare_native_peer_moe(
         stochastic_rounding=stochastic_rounding,
         align_experts=align_experts,
         gate_chunk_rows=gate_chunk_rows,
+        # Two BF16 route buffers per layer can dominate full fine-tuning
+        # memory. Up to 512 MiB each, avoiding another gather and GEMM is
+        # faster. Use the shared capacity so every peer makes the same choice.
+        checkpoint_routes=2 * tokens * topk * hidden > (512 << 20),
     )
 
 
@@ -865,7 +870,10 @@ def native_peer_moe(
         and plan.save_preactivation is not None
         and (
             isinstance(down, ReloadableWeight)
-            or (isinstance(down, Tensor) and not down.requires_grad)
+            or (
+                isinstance(down, Tensor)
+                and (not down.requires_grad or plan.checkpoint_routes)
+            )
         )
         and down_bias is None
         and i < h
