@@ -152,12 +152,48 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 65536 --steps 2
 ```
 
-Qwen4 uses sparse indexed attention for long prefixes on Blackwell and masked
-FA4 for short prefixes and Hopper. Its frozen n-gram table takes **38.15 GiB
-of pinned memory per host**. GPUs read only the selected rows.
+Qwen4 uses masked FA4 for the forward pass. On Blackwell it skips unselected
+keys in the backward pass for long prefixes. Its frozen n-gram table takes
+**38.15 GiB of pinned memory per host**. GPUs read only the selected rows.
+
+### Qwen4 full fine-tuning
 
 Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
 indexer selects key groups with a hard top-k, which gives it no gradient.
+
+These BF16 runs use pretrained weights, eight B300s, FSDP8, `--lora-rank 0`
+and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens. MFU includes
+AdamW and uses the mean duration of five steps after warmup. Peak memory
+is the maximum allocated by PyTorch on any rank.
+
+| Parallelism | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU | Gross $/GPU-hour |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CP8 EP8 | 131,072 / 64,512 | 146.3 | 4,795 | 12.87% | 13,667 | $31.98 |
+| CP8 EP8 | 262,144 / 64,512 | 239.8 | 4,431 | 13.93% | 14,792 | $34.61 |
+| CP4 EP8 | 139,264 / 64,512 | 246.6 | 4,326 | 14.26% | 15,150 | $35.45 |
+| CP4 EP2 | 139,264 / 64,512 | 247.3 | 3,995 | 15.44% | 16,404 | $38.38 |
+| CP2 EP8 | 65,536 / 65,536 | 235.3 | 4,241 | 14.56% | 15,454 | $36.16 |
+| CP2 EP2 | 65,536 / 65,536 | 236.0 | 3,975 | 15.54% | 16,489 | $38.58 |
+| CP1 EP8 | 32,768 / 32,768 | 233.8 | 3,998 | 15.40% | 16,391 | $38.35 |
+
+Runs with a 64,512-token maximum pack ten documents of lengths
+`[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
+The other runs use equal-length documents. Hosts had Intel CPUs of models
+173 (CP4 EP2) and 207 (other runs). Gross revenue assumes continuous
+utilization at
+[Tinker's Qwen4 64K training price](https://thinkingmachines.ai/tinker/pricing/)
+of $0.65 per million tokens, before costs.
+
+With EP2 and FSDP8, each expert bank is sharded across four GPUs.
+Compared with EP8, this cut the time spent gathering expert inputs and
+improved MFU on both packed and equal-length documents. To reproduce the
+64K run, set `LOOM_HF_VOLUME` to the volume containing the pretrained cache.
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model qwen4-35b-a3b --weights pretrained --lora-rank 0 \
+    --cp 2 --ep 2 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
+```
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
 
