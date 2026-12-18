@@ -13,6 +13,8 @@ import numpy as np
 import torch
 
 from loom.engine import Microbatch
+from loom.kernels.attention.cp_layout import aligned_document_lengths
+from loom.models import PRESETS
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches, plan_packed_batches
 
@@ -179,7 +181,8 @@ def sharegpt_batches(
     """Yield distinct documents per data rank, shared only among CP peers."""
     if not 0 <= rank < parallelism.num_gpus:
         raise ValueError("rank outside the training mesh")
-    data_rank = rank // parallelism.cp
+    cp = parallelism.cp
+    data_rank = rank // cp
     tokenizer = load_tokenizer(model)
     encode = _chat_encoder(tokenizer)
     if data is None:
@@ -198,16 +201,19 @@ def sharegpt_batches(
     with data.open("rb") as stream:
         records = ijson.items(stream, "item")
         for step in count():
-            lengths = sample_lengths(
-                context_length, batch_tokens, seed + step, cp=parallelism.cp
-            )
+            lengths = sample_lengths(context_length, batch_tokens, seed + step, cp=cp)
+            # SFT's global token ceiling includes all padding across data ranks.
+            preferred = cp * PRESETS[model].recurrent_chunk_size if cp > 1 else 1
+            if sum(aligned_document_lengths(lengths, preferred)) > batch_tokens:
+                preferred = 1
             layout, widths, (start, _), order = plan_packed_batches(
                 lengths,
                 lengths,
                 pack_tokens,
                 parallelism.dp,
                 data_rank,
-                alignment=2 * parallelism.cp if parallelism.cp > 1 else 1,
+                alignment=2 * cp if cp > 1 else 1,
+                preferred_alignment=preferred,
             )
             offsets = np.cumsum([0, *lengths], dtype=np.int64)
             tokens = np.empty(offsets[-1], dtype=np.int32)

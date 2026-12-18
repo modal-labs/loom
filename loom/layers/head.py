@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator
+from functools import partial
 from itertools import repeat
 from typing import Any, TypeGuard
 
@@ -18,7 +19,7 @@ from .adapter_routing import (
     current_adapter_routing,
     use_adapter_routing,
 )
-from .linear import Linear, LoRALinear
+from .linear import Linear, LoRALinear, can_bypass_forward
 
 
 def validate_head(width: int, vocab_size: int | None, softcap: float | None) -> int:
@@ -48,14 +49,9 @@ def _supports_projection(
     # Calling the kernel directly would bypass custom forward logic and hooks.
     if (
         not states.is_cuda
-        or states.dtype not in (torch.bfloat16, torch.float16)
-        or torch.is_autocast_enabled("cuda")
+        or torch.is_autocast_enabled(states.device.type)
         or type(head) not in (nn.Linear, Linear, LoRALinear)
-        or "forward" in vars(head)
-        or head._forward_hooks
-        or head._forward_pre_hooks
-        or head._backward_hooks
-        or head._backward_pre_hooks
+        or not can_bypass_forward(head)
         or isinstance(head.weight, BlockScaledTensor)
         or head.weight.dtype != states.dtype
     ):
@@ -66,77 +62,42 @@ def _supports_projection(
             and head.bias is None
             and not head.weight.requires_grad
             and all(
-                dtype == torch.bfloat16
+                dtype == states.dtype
                 for i in range(head.num_adapters)
                 for dtype in head.adapter_for_slot(i).compute_dtypes.values()
             )
         )
-    return not isinstance(head, Linear) or not head.compute_dtypes
+    return states.dtype in (torch.bfloat16, torch.float16) and (
+        not isinstance(head, Linear) or not head.compute_dtypes
+    )
 
 
-class _HeadProjection:
-    """Use the classifier directly or share a packed [W, B] across LoRA chunks."""
+def _project_head(
+    head: nn.Linear | LoRALinear,
+    vocab_size: int,
+    softcap: float | None,
+    rows: Tensor,
+    labels: Tensor,
+    route: AdapterRouting | None,
+) -> Tensor:
+    from ..kernels.head import HeadLogprobs
+    from ..kernels.moe.grouped_linear import grouped_linear
 
-    def __init__(
-        self,
-        head: nn.Linear | LoRALinear,
-        vocab_size: int,
-        softcap: float | None,
-        *,
-        reuse_pack: bool,
-    ) -> None:
-        self.head = head
-        self.vocab_size = vocab_size
-        self.softcap = softcap
-        self.reuse_pack = reuse_pack
-        self.slot: int | None = None
-        self.packed: Tensor | None = None
-
-    def _pack(self, b: Tensor) -> None:
-        weight = self.head.weight[: self.vocab_size]
-        rank = b.size(1)
-        if (
-            self.reuse_pack
-            and self.packed is not None
-            and self.packed.size(1) == weight.size(1) + rank
-        ):
-            # SFT has already consumed the preceding chunk's VJP. Only the
-            # adapter columns change, and padded vocabulary rows stay zero.
-            self.packed[: self.vocab_size, weight.size(1) :].copy_(b.detach())
-            return
-        # Align the BF16 logit adjoint to 16 bytes for cuBLAS.
-        padding = -self.vocab_size % 8
-        parts = weight, b.detach().bfloat16()
-        if padding:
-            self.packed = weight.new_empty(
-                (self.vocab_size + padding, weight.size(1) + rank)
+    weight = head.weight[:vocab_size]
+    bias = head.bias[:vocab_size] if head.bias is not None else None
+    low = b = ends = None
+    if isinstance(head, LoRALinear):
+        if route is None:
+            route = AdapterRouting(
+                labels.new_zeros(rows.size(0)), ((0, 0, rows.size(0)),)
             )
-            torch.cat(parts, dim=1, out=self.packed[: self.vocab_size])
-            self.packed[self.vocab_size :].zero_()
-        else:
-            self.packed = torch.cat(parts, dim=1)
-
-    def __call__(self, rows: Tensor, labels: Tensor, slot: int) -> Tensor:
-        from ..kernels.head import HeadLogprobs
-
-        if isinstance(self.head, LoRALinear):
-            a, b = self.head.adapter_for_slot(slot).active_weights()
-            if a.size(0):
-                b = b[: self.vocab_size]
-                if slot != self.slot:
-                    self._pack(b)
-                    self.slot = slot
-                inputs = torch.cat((rows, rows @ a.bfloat16().T), dim=1)
-                return HeadLogprobs.apply(
-                    inputs, b, None, labels, self.softcap, self.packed
-                )
-
-        weight, bias = self.head.weight, self.head.bias
-        if self.vocab_size < weight.size(0):
-            weight = weight[: self.vocab_size]
-            if bias is not None:
-                bias = bias[: self.vocab_size]
-        return HeadLogprobs.apply(rows, weight, bias, labels, self.softcap, None)
+        a, b = head.packed_weights(route)
+        ends = route.ends
+        low = grouped_linear(rows, a, ends)
+        b = b[:, :vocab_size].bfloat16()
+        if pad := -vocab_size % 8:
+            b = F.pad(b, (0, 0, 0, pad))
+    return HeadLogprobs.apply(rows, weight, bias, labels, softcap, low, b, ends)
 
 
 class _ChunkedSFTLoss(torch.autograd.Function):
@@ -147,7 +108,7 @@ class _ChunkedSFTLoss(torch.autograd.Function):
         ctx: Any,
         states: Tensor,
         targets: Tensor,
-        chunk_size: int | tuple[int, ...],
+        chunk_size: int,
         project: Callable,
         routes: Iterator,
         scale: float,
@@ -242,39 +203,6 @@ def chunked_target_logprobs(
     if routing is not None and target_ids is None:
         routing = routing.without_last_column(input_ids.size(1))
 
-    if _supports_projection(lm_head, states):
-        vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
-        if (
-            targets.dtype not in (torch.int32, torch.int64)
-            or targets.device != hidden.device
-        ):
-            raise ValueError(
-                "head targets must be int32 or int64 on the hidden-state device"
-            )
-        torch._assert_async(
-            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
-            "invalid target for the LM head",
-        )
-        widths: int | tuple[int, ...] = head_chunk_size
-        # Differentiable scoring can replay chunks in backward. Keep its
-        # previously saved weights immutable until the graph is freed.
-        project = _HeadProjection(
-            lm_head, vocab_size, softcap, reuse_pack=loss_scale is not None
-        )
-        # Split on adapter boundaries too, so each VJP needs only one packed weight.
-        routes: Iterator[int] = repeat(0)
-        if routing is not None:
-            chunks = [
-                (slot, min(head_chunk_size, stop - i))
-                for slot, start, stop in routing.spans
-                for i in range(start, stop, head_chunk_size)
-            ]
-            widths = tuple(size for _, size in chunks)
-            routes = (slot for slot, _ in chunks)
-        return _project_chunks(
-            states, targets, widths, project, routes, lm_head, loss_scale
-        )
-
     def project_linear(
         rows: Tensor, labels: Tensor, route: AdapterRouting | None
     ) -> Tensor:
@@ -293,33 +221,48 @@ def chunked_target_logprobs(
                 return selected.masked_fill(ignore, 0)
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
-    linear_routes = (
-        routing.chunks(head_chunk_size) if routing is not None else repeat(None)
-    )
+    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
+    if _supports_projection(lm_head, states):
+        vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
+        if (
+            targets.dtype not in (torch.int32, torch.int64)
+            or targets.device != hidden.device
+        ):
+            raise ValueError(
+                "head targets must be int32 or int64 on the hidden-state device"
+            )
+        torch._assert_async(
+            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
+            "invalid target for the LM head",
+        )
+        project = partial(_project_head, lm_head, vocab_size, softcap)
     return _project_chunks(
         states,
         targets,
         head_chunk_size,
-        project_linear,
-        linear_routes,
+        project,
+        routing,
         lm_head,
         loss_scale,
     )
 
 
-def _project_chunks[Route](
+def _project_chunks(
     states: Tensor,
     targets: Tensor,
-    widths: int | tuple[int, ...],
-    project: Callable[[Tensor, Tensor, Route], Tensor],
-    routes: Iterator[Route],
+    chunk_size: int,
+    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor],
+    routing: AdapterRouting | None,
     lm_head: nn.Module,
     loss_scale: float | None,
 ) -> Tensor:
+    routes: Iterator[AdapterRouting | None] = (
+        routing.chunks(chunk_size) if routing is not None else repeat(None)
+    )
     if loss_scale is not None:
-        params = (p for p in lm_head.parameters() if p.requires_grad)
+        params = tuple(p for p in lm_head.parameters() if p.requires_grad)
         return _ChunkedSFTLoss.apply(
-            states, targets, widths, project, routes, loss_scale, *params
+            states, targets, chunk_size, project, routes, loss_scale, *params
         )
 
     labels_by_row = targets.reshape(states.size(0), *targets.shape[2:])
@@ -327,8 +270,8 @@ def _project_chunks[Route](
     # A single SplitBackward joins chunk gradients. Independent slices would
     # each zero and accumulate a full hidden-state gradient in backward.
     for rows, labels in zip(
-        states.split(widths),
-        labels_by_row.split(widths),
+        states.split(chunk_size),
+        labels_by_row.split(chunk_size),
         strict=True,
     ):
         route = next(routes)

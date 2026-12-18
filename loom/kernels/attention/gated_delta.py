@@ -2,86 +2,173 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
-from loom.hardware import training_gpu_family
-
 from ..autograd import Function, FunctionCtx
-
-if TYPE_CHECKING:
-    from fla.ops.cp import FLACPContext
-    from flash_qla.ops.gated_delta_rule.chunk import FlashQLACPContext
+from .recurrent import handoff, terminal_gradient
 
 
-class _FrozenProjection(Function):
+class _DirectContext(
+    FunctionCtx[
+        Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, torch.LongTensor, Tensor | None
+    ]
+):
+    group: dist.ProcessGroup
+    scale: float
+
+
+class _DirectScan(Function):
+    """Pass the recurrent state itself at whole-chunk document boundaries."""
+
     @staticmethod
     def forward(
-        ctx: FunctionCtx[Tensor], x: Tensor, weight: Tensor, delta: Tensor
+        ctx: _DirectContext,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        b: Tensor,
+        cu: torch.LongTensor,
+        group: dist.ProcessGroup,
     ) -> Tensor:
-        from ..quack import bf16_residual
-
-        ctx.save_for_backward(weight)
-        result = bf16_residual(
-            x.flatten(0, 1), weight.T, delta.flatten(0, 1), tuned=False
+        from flash_qla.ops.gated_delta_rule.chunk import (
+            CHUNK_SIZE,
+            chunk_local_cumsum,
+            fused_gdr_fwd,
+            kkt_solve,
         )
-        return result["D"].view_as(delta)
+
+        # All ranks prepare their chunks in parallel. Only the scan needs
+        # the preceding rank's exact FP32 state, one per document.
+        g = chunk_local_cumsum(g=g, cu_seqlens=cu, chunk_size=CHUNK_SIZE)
+        a = kkt_solve(k=k, b=b, cu_seqlens=cu, chunk_size=CHUNK_SIZE)
+        scale = q.size(-1) ** -0.5
+
+        def scan(initial: Tensor | None) -> tuple[Tensor, Tensor | None]:
+            y, _, state = fused_gdr_fwd(
+                q,
+                k,
+                v,
+                a,
+                g,
+                b,
+                scale=scale,
+                initial_state=initial,
+                output_final_state=group.rank() + 1 < group.size(),
+                output_h=False,
+                cu_seqlens=cu,
+                raw_cu_seqlens=cu,
+            )
+            return y, state
+
+        shape = (len(cu) - 1, v.size(2), k.size(-1), v.size(-1))
+        (y, _), initial = handoff(group, shape, q.device, scan)
+        # Recompute the local chunk states in backward. Saving them all
+        # would keep a full K x V matrix per head per 64 tokens per layer.
+        ctx.group = group
+        ctx.scale = scale
+        ctx.save_for_backward(q, k, v, g, b, a, cu, initial)
+        return y
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx[Tensor], grad: Tensor
-    ) -> tuple[Tensor | None, None, Tensor]:
-        (weight,) = ctx.saved_tensors
-        return grad @ weight if ctx.needs_input_grad[0] else None, None, grad
-
-
-def project_with_delta(x: Tensor, weight: Tensor, delta: Tensor) -> Tensor:
-    """Add a BF16 adapter update in the frozen GEMM's epilogue."""
-    if (
-        x.ndim == 3
-        and x.numel()
-        and not weight.requires_grad
-        and x.dtype == weight.dtype == delta.dtype == torch.bfloat16
-        and all(d % 8 == 0 for d in weight.shape)
-        and all(
-            t.is_contiguous() and t.storage_offset() % 8 == 0
-            for t in (x, weight, delta)
+        ctx: _DirectContext, do: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, None, None]:
+        from flash_qla.ops.gated_delta_rule.chunk import (
+            CHUNK_SIZE,
+            aggregate_card_state,
+            build_cp_context,
+            chunk_gated_delta_rule_bwd,
+            correct_initial_states,
+            correct_terminal_states,
+            fused_gdr_dh,
+            fused_gdr_h,
         )
-        and training_gpu_family(x.device) == "blackwell"
-    ):
-        return _FrozenProjection.apply(x, weight, delta)
-    return torch.nn.functional.linear(x, weight) + delta
+
+        q, k, v, g, b, a, cu, initial = ctx.saved_tensors
+        group = ctx.group
+        do = do.contiguous()
+        # Split long documents into parallel local partitions only in backward.
+        # Each partition first computes dH_in assuming zero dH_out.
+        cp = build_cp_context(cu, enable_inter=False, num_v_heads=v.size(2))
+        if cp.is_intra:
+            cu = cast(torch.LongTensor, cp.intra_cp_cu_seqlens)
+        _, dh = fused_gdr_dh(
+            q,
+            k,
+            a,
+            g,
+            b,
+            do,
+            output_dh0=True,
+            output_dh=False,
+            scale=ctx.scale,
+            cu_seqlens=cu,
+        )
+        grad = dh
+        transition = None
+        if cp.is_intra or group.size() > 2:
+            # Reconstruct the state transition over *all* chunks. FlashQLA's
+            # gate-decay heuristic could otherwise skip a long-range gradient.
+            chunks = (cu.diff() + CHUNK_SIZE - 1) // CHUNK_SIZE
+            _, h, matrix = fused_gdr_h(
+                k,
+                v,
+                a,
+                g,
+                b,
+                output_h=False,
+                output_final_state=True,
+                cu_seqlens=cu,
+                num_warmup_chunks=cast(
+                    torch.LongTensor, chunks[:, None].expand(-1, v.size(2)).contiguous()
+                ),
+            )
+            transition = matrix
+        if cp.is_intra:
+            # Start from the actual forward boundary and fold the local
+            # partitions back into a single summary per document.
+            mask = torch.ones(h.shape[:2], dtype=torch.bool, device=h.device)
+            rows = cp.seq_map_r2c
+            assert rows is not None
+            initial = correct_initial_states(initial, h, matrix, mask, rows)
+            grad, _ = aggregate_card_state(
+                dh,
+                matrix,
+                mask,
+                rows,
+                reverse=True,
+                transpose_m=True,
+                compute_m=False,
+            )
+            if group.size() > 2:
+                _, transition = aggregate_card_state(h, matrix, mask, rows)
+
+        terminal = terminal_gradient(grad, transition, group, state_v_first=False)
+        if cp.is_intra:
+            terminal = correct_terminal_states(terminal, dh, matrix, mask, rows)
+        dq, dk, dv, db, dg, _ = chunk_gated_delta_rule_bwd(
+            q,
+            k,
+            v,
+            g,
+            b,
+            a,
+            do,
+            dht=terminal,
+            scale=ctx.scale,
+            initial_state=initial,
+            cu_seqlens=cu,
+            auto_cp=False,
+        )
+        return dq, dk, dv, dg, db, None, None
 
 
-def _flash_context(context: FLACPContext, value_heads: int) -> FlashQLACPContext:
-    from flash_qla.ops.gated_delta_rule.chunk import build_cp_context
-
-    # FlashQLA can split long local documents across SMs. Its global builder
-    # assumes equal CP shards, so keep Loom's exact inter-rank boundaries.
-    assert context.cu_seqlens is not None
-    local = build_cp_context(
-        context.cu_seqlens,
-        cu_seqlens_cpu=context.cu_seqlens_cpu,
-        enable_inter=False,
-        num_v_heads=value_heads,
-    )
-    return replace(
-        local,
-        is_inter=True,
-        group=context.group,
-        cu_seqlens=context.cu_seqlens,
-        cu_seqlens_cpu=context.cu_seqlens_cpu,
-        is_first_rank=context.is_first_rank,
-        is_last_rank=context.is_last_rank,
-        pre_num_ranks=context.pre_num_ranks,
-        post_num_ranks=context.post_num_ranks,
-    )
-
-
-def gated_delta_rule(
+def direct_delta_rule(
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -89,48 +176,33 @@ def gated_delta_rule(
     b: Tensor,
     log_decay: Tensor,
     dt_bias: Tensor,
-    cu: Tensor | None,
-    cpu: Tensor | None,
-    context: FLACPContext | None,
+    group: dist.ProcessGroup | None,
+    cu: Tensor,
 ) -> Tensor:
-    if (
-        q.size(-1) == v.size(-1) == 128
-        and q.dtype == torch.bfloat16
-        and training_gpu_family(q.device) == "blackwell"
-    ):
-        from fla.ops.common.gate import fused_beta_sigmoid
-        from fla.ops.gated_delta_rule.gate import fused_gdn_gate
-        from flash_qla import chunk_gated_delta_rule as flash_scan
+    """Run FlashQLA in document order, keeping the caller's token layout."""
+    from fla.ops.common.gate import fused_beta_sigmoid
+    from fla.ops.gated_delta_rule.gate import fused_gdn_gate
+    from flash_qla import chunk_gated_delta_rule
 
-        # FlashQLA expects the FP32 log decay and update probability.
-        out, _ = flash_scan(
-            q,
-            k,
-            v,
-            g=fused_gdn_gate(a, log_decay, dt_bias),
-            beta=fused_beta_sigmoid(b),
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=cu,
-            cp_context=_flash_context(context, v.size(-2))
-            if context is not None
-            else None,
-        )
-    else:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    from .gated_norm import GatedDeltaL2Norm
 
-        out, _ = chunk_gated_delta_rule(
-            q,
-            k,
-            v,
-            g=a,
-            beta=b,
-            A_log=log_decay,
-            dt_bias=dt_bias,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
-            cu_seqlens=cu,
-            cu_seqlens_cpu=cpu,
-            cp_context=context,
-        )
+    q, k = GatedDeltaL2Norm.apply(q), GatedDeltaL2Norm.apply(k)
+    # Trainable convolutions return strided QKV views. The direct FlashQLA
+    # scan requires packed V even when no boundary exchange was needed.
+    v = v.contiguous()
+    g = fused_gdn_gate(a, log_decay, dt_bias)
+    beta = fused_beta_sigmoid(b)
+    if group is not None:
+        return _DirectScan.apply(q, k, v, g, beta, cu, group)
+    out, _ = chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g=g,
+        beta=beta,
+        use_qk_l2norm_in_kernel=False,
+        cu_seqlens=cu,
+        # Automatic intra-GPU cuts depend on all documents in the pack.
+        auto_cp=False,
+    )
     return out

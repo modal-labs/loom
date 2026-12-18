@@ -28,7 +28,7 @@ jobs:
           - gpu: "H200:2"
             shards: 2
           - gpu: "B300:4"
-            shards: 2
+            shards: 3
     steps:
       - uses: actions/checkout@v7.0.1
         with:

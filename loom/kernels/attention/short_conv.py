@@ -2,18 +2,53 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from .cp_exchange import add_left_halo_grad, left_halo
+from .cp_exchange import HaloExchange
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard
+
+
+@lru_cache(maxsize=32)
+def _tiles(
+    documents: tuple[int, ...], rows: int, extra: int, device: torch.device
+) -> Tensor:
+    # A rectangular grid over documents would pad every short document to
+    # the longest in the pack. Assign exactly one tile per strip of rows.
+    widths = np.array(documents)
+    strips = (widths + extra + rows - 1) // rows
+    doc = np.repeat(np.arange(len(widths)), strips)
+    first = np.arange(len(doc)) - (np.cumsum(strips) - strips)[doc]
+    plan = np.stack(
+        (doc, (np.cumsum(widths) - widths)[doc], widths[doc], first * rows), 1
+    )
+    return torch.from_numpy(plan.astype(np.int32)).to(device, non_blocking=True)
+
+
+@triton.jit
+def _bounds(
+    tiles: tl.tensor, tokens: tl.tensor, tile: tl.tensor, ROWS: tl.constexpr
+) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
+    if tiles is None:
+        batch = tl.program_id(1)
+        return batch, batch * tokens, tokens, (tile * ROWS).to(tl.int64)
+    else:
+        p = tiles + 4 * tile
+        return (
+            tl.load(p),
+            tl.load(p + 1).to(tl.int64),
+            tl.load(p + 2),
+            tl.load(p + 3).to(tl.int64),
+        )
 
 
 @triton.jit
@@ -23,11 +58,12 @@ def _load_rows(
     row: tl.tensor,
     col: tl.tensor,
     batch: tl.tensor,
+    start: tl.tensor,
     tokens: tl.tensor,
     WIDTH: tl.constexpr,
     K: tl.constexpr,
 ) -> tl.tensor:
-    offset = (batch * tokens + row)[:, None] * WIDTH + col[None, :]
+    offset = (start + row)[:, None] * WIDTH + col[None, :]
     valid = (row >= 0) & (row < tokens)
     values = tl.load(x + offset, valid[:, None], 0.0)
     if halo is not None:
@@ -48,6 +84,7 @@ def _short_conv(
     Out: tl.tensor,
     DHalo: tl.tensor,
     DDynamic: tl.tensor,
+    Tiles: tl.tensor,
     tokens: tl.tensor,
     WIDTH: tl.constexpr,
     K: tl.constexpr,
@@ -57,28 +94,31 @@ def _short_conv(
 ) -> None:
     # A backward tile owns source rows, including the left halo. Every
     # (token, head, delay) gradient belongs to exactly one such tile.
-    batch = tl.program_id(1)
     tile = tl.program_id(0)
     head = tile % (WIDTH // DIM)
     col = head * DIM + tl.arange(0, DIM)
-    row = (tile // (WIDTH // DIM) * ROWS + tl.arange(0, ROWS)).to(tl.int64)
+    batch, start, tokens, first = _bounds(Tiles, tokens, tile // (WIDTH // DIM), ROWS)
+    row = first + tl.arange(0, ROWS)
     if Grad is not None and (DHalo is not None or Dynamic is not None):
         row -= K - 1
-    idx = batch * tokens + row
+    idx = start + row
     valid = (row >= 0) & (row < tokens)
     offset = idx[:, None] * WIDTH + col[None, :]
+    result = tl.zeros((ROWS, DIM), tl.float32)
     if Grad is None:
-        result = tl.load(X + offset, valid[:, None], 0.0).to(tl.float32)
+        residual = tl.load(X + offset, valid[:, None], 0.0).to(tl.float32)
         position = tl.load(Pos + idx, valid, -1)
-    else:
-        result = tl.zeros((ROWS, DIM), tl.float32)
-        if DDynamic is not None:
-            x = _load_rows(X, Halo, row, col, batch, tokens, WIDTH, K)
+    elif DDynamic is not None:
+        x = _load_rows(X, Halo, row, col, batch, start, tokens, WIDTH, K)
     for i in tl.static_range(K):
         if Grad is None:
-            delay = i
+            # Match Inkling decode's FP32 sum in stored tap order. Static
+            # taps start at the oldest token and dynamic taps at the newest.
+            delay = K - 1 - i if Dynamic is None else i
             out_idx = idx
-            values = _load_rows(X, Halo, row - i, col, batch, tokens, WIDTH, K)
+            values = _load_rows(
+                X, Halo, row - delay, col, batch, start, tokens, WIDTH, K
+            )
         else:
             delay = K - 1 - i
             out_idx = idx + delay
@@ -99,9 +139,16 @@ def _short_conv(
                 tl.store(
                     DDynamic + index, tl.where(position >= delay, dot, 0.0), inside
                 )
-        result += tl.where((position >= delay)[:, None], values * scale, 0.0)
+        if Grad is None:
+            values = tl.where((position >= delay)[:, None], values, 0.0)
+            if Dynamic is not None and i == 0:
+                result = values * scale
+            else:
+                result = tl.fma(values, tl.broadcast_to(scale, (ROWS, DIM)), result)
+        else:
+            result += tl.where((position >= delay)[:, None], values * scale, 0.0)
     if Grad is None:
-        result *= SCALE
+        result = (result + residual) * SCALE
     else:
         result += dy.to(tl.float32) * SCALE
         if DHalo is not None:
@@ -120,6 +167,7 @@ def _run(
     out: Tensor,
     dhalo: Tensor | None,
     ddynamic: Tensor | None,
+    documents: tuple[int, ...],
 ) -> None:
     batch, tokens, width = out.shape
     k = weight.size(-1) if dynamic is None else weight.size(0)
@@ -129,7 +177,9 @@ def _run(
     start = (
         k - 1 if grad is not None and (dhalo is not None or dynamic is not None) else 0
     )
-    grid = ((width // dim) * triton.cdiv(tokens + start, rows), batch)
+    tiles = _tiles(documents, rows, start, out.device) if documents else None
+    strips = len(tiles) if tiles is not None else triton.cdiv(tokens + start, rows)
+    grid = ((width // dim) * strips, batch)
     _short_conv[grid](
         x,
         halo,
@@ -140,19 +190,21 @@ def _run(
         out,
         dhalo,
         ddynamic,
+        tiles,
         tokens,
         width,
         k,
         scale,
         rows,
         dim,
+        enable_fp_fusion=grad is not None,
     )
 
 
 class _ConvCtx(
     FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
 ):
-    shard: ContextShard | None
+    exchange: HaloExchange
 
 
 class _ShortConv(Function):
@@ -166,12 +218,23 @@ class _ShortConv(Function):
         shard: ContextShard | None,
     ) -> Tensor:
         taps = weight.size(-1) if dynamic is None else weight.size(0)
-        halo = left_halo(x, taps - 1, shard)
+        ctx.exchange = HaloExchange(shard, taps - 1)
+        halo = ctx.exchange.fetch(x)
         if halo is not None:
             halo = halo.contiguous()
         out = torch.empty_like(x)
-        _run(positions, weight, dynamic, x, halo, None, out, None, None)
-        ctx.shard = shard if halo is not None else None
+        _run(
+            positions,
+            weight,
+            dynamic,
+            x,
+            halo,
+            None,
+            out,
+            None,
+            None,
+            ctx.exchange.widths,
+        )
         # Only the coefficient gradient needs the original activations.
         save = ctx.needs_input_grad[3]
         ctx.save_for_backward(
@@ -184,19 +247,12 @@ class _ShortConv(Function):
         positions, weight, dynamic, x, halo = ctx.saved_tensors
         grad = grad.contiguous()
         dx = torch.empty_like(grad)
-        taps = weight.size(-1) if dynamic is None else weight.size(0)
-        dh = (
-            grad.new_empty((grad.size(0), taps - 1, grad.size(2)))
-            if ctx.shard is not None
-            else None
-        )
+        dh = ctx.exchange.empty_grad(dx)
         dd = (
             torch.empty_like(dynamic) if dynamic is not None and x is not None else None
         )
-        _run(positions, weight, dynamic, x, halo, grad, dx, dh, dd)
-        if ctx.shard is not None:
-            assert dh is not None
-            add_left_halo_grad(dx, dh, ctx.shard)
+        _run(positions, weight, dynamic, x, halo, grad, dx, dh, dd, ctx.exchange.widths)
+        ctx.exchange.add_grad(dx, dh)
         return dx, None, None, dd, None
 
 
@@ -249,12 +305,12 @@ def _silu_qkv(
     Q_WIDTH: tl.constexpr,
     TAPS: tl.constexpr,
     BACKWARD: tl.constexpr,
+    Tiles: tl.tensor,
     ROWS: tl.constexpr,
     DIM: tl.constexpr,
 ) -> None:
     # Each tile owns a strip of channels from one projection. Use the separate
     # Q/K/V pointers in both directions to avoid splitting/copying the wide QKV.
-    batch = tl.program_id(1)
     tile = tl.program_id(0)
     base = tile % (WIDTH // DIM) * DIM
     part = tl.minimum(base // Q_WIDTH, 2)
@@ -262,7 +318,7 @@ def _silu_qkv(
     ptr = tl.where(part == 2, V, tl.where(part == 1, K, Q))
     col = base + tl.arange(0, DIM)
     local = col - part * Q_WIDTH
-    first = (tile // (WIDTH // DIM) * ROWS).to(tl.int64)
+    batch, start, count, first = _bounds(Tiles, tokens, tile // (WIDTH // DIM), ROWS)
     if not BACKWARD or Halo is not None:
         first -= TAPS - 1
 
@@ -275,8 +331,8 @@ def _silu_qkv(
     positions = ()
     for i in tl.static_range(ROWS + TAPS - 1):
         row = first + i
-        idx = batch * tokens + row
-        valid = (row >= 0) & (row < tokens)
+        idx = start + row
+        valid = (row >= 0) & (row < count)
         if BACKWARD:
             dy = tl.load(ptr + idx * stride + local, valid, 0.0).to(tl.float32)
             z = tl.load(Pre + idx * WIDTH + col, valid, 0.0).to(tl.float32)
@@ -289,7 +345,11 @@ def _silu_qkv(
                 previous = tl.load(Halo + offset, row < 0, 0.0)
                 value = tl.where(row < 0, previous.to(tl.float32), value)
         samples += (value,)
-        positions += (tl.load(Pos + idx, valid, -1),)
+        if Tiles is not None:
+            pos = row if Halo is None else row + TAPS - 1
+            positions += (tl.where(valid, pos, -1),)
+        else:
+            positions += (tl.load(Pos + idx, valid, -1),)
         if i >= TAPS - 1:
             acc = tl.full((DIM,), 0.0, tl.float32)
             for j in tl.static_range(TAPS):
@@ -306,7 +366,7 @@ def _silu_qkv(
                 tl.store(
                     X + (idx - (TAPS - 1)) * WIDTH + col,
                     acc,
-                    (src >= 0) & (src < tokens),
+                    (src >= 0) & (src < count),
                 )
                 if Halo is not None:
                     tl.store(
@@ -329,13 +389,16 @@ def _run_qkv(
     pre: Tensor | None,
     *,
     backward: bool,
+    documents: tuple[int, ...],
 ) -> None:
     batch, tokens, width = x.shape
     taps = weight.size(-1)
     rows = 8
     dim = 256 if q.size(-1) % 256 == v.size(-1) % 256 == 0 else 128
     extra = taps - 1 if backward and halo is not None else 0
-    grid = (triton.cdiv(tokens + extra, rows) * (width // dim), batch)
+    tiles = _tiles(documents, rows, extra, x.device) if documents else None
+    strips = len(tiles) if tiles is not None else triton.cdiv(tokens + extra, rows)
+    grid = ((width // dim) * strips, batch)
     _silu_qkv[grid](
         x,
         halo,
@@ -350,6 +413,7 @@ def _run_qkv(
         q.size(-1),
         taps,
         backward,
+        tiles,
         rows,
         dim,
         num_warps=dim // 128,
@@ -357,7 +421,7 @@ def _run_qkv(
 
 
 class _QKVContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
-    shard: ContextShard | None
+    exchange: HaloExchange
 
 
 class QKVConv(Function):
@@ -370,31 +434,39 @@ class QKVConv(Function):
         positions: Tensor,
         weight: Tensor,
         widths: tuple[int, int, int],
-        shard: ContextShard | None,
+        exchange: HaloExchange,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        halo = left_halo(x, weight.size(-1) - 1, shard)
+        ctx.exchange = exchange
+        halo = exchange.fetch(x)
         if halo is not None:
             halo = halo.contiguous()
-        positions = positions.expand(x.shape[:2]).contiguous()
+        if not exchange.widths:
+            positions = positions.expand(x.shape[:2]).contiguous()
         q, k, v = (x.new_empty(*x.shape[:2], width) for width in widths)
         pre = torch.empty_like(x) if ctx.needs_input_grad[0] else None
-        _run_qkv(x, halo, positions, weight, q, k, v, pre, backward=False)
-        ctx.shard = shard if halo is not None else None
+        _run_qkv(
+            x,
+            halo,
+            positions,
+            weight,
+            q,
+            k,
+            v,
+            pre,
+            backward=False,
+            documents=exchange.widths,
+        )
         ctx.save_for_backward(positions, weight, pre)
         return q, k, v
 
     @staticmethod
     def backward(
         ctx: _QKVContext, dq: Tensor, dk: Tensor, dv: Tensor
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor | None, ...]:
         positions, weight, pre = ctx.saved_tensors
         assert pre is not None
         dx = torch.empty_like(pre)
-        dh = (
-            dx.new_empty(dx.size(0), weight.size(-1) - 1, dx.size(2))
-            if ctx.shard is not None
-            else None
-        )
+        dh = ctx.exchange.empty_grad(dx)
         _run_qkv(
             dx,
             dh,
@@ -405,8 +477,7 @@ class QKVConv(Function):
             dv.contiguous(),
             pre,
             backward=True,
+            documents=ctx.exchange.widths,
         )
-        if ctx.shard is not None:
-            assert dh is not None
-            add_left_halo_grad(dx, dh, ctx.shard)
+        ctx.exchange.add_grad(dx, dh)
         return dx, None, None, None, None

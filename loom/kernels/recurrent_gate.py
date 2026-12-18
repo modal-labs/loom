@@ -103,6 +103,43 @@ class _GateContext(FunctionCtx):
     eps: float
 
 
+@triton.jit
+def _latent_grad(
+    DG: tl.tensor,
+    Weights: tl.tensor,
+    DZ: tl.tensor,
+    rows: tl.tensor,
+    WIDTH: tl.constexpr,
+    RANK: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+) -> None:
+    # One CTA owns the entire reduction. cuBLAS can split K differently
+    # as the number of rows changes, even with deterministic mode enabled.
+    row = tl.program_id(0).to(tl.int64) * M + tl.arange(0, M)
+    col = tl.program_id(1) * N + tl.arange(0, N)
+    grad = tl.zeros((M, N), tl.float32)
+    for i in range(tl.cdiv(WIDTH, K)):
+        k = i * K + tl.arange(0, K)
+        dy = tl.load(
+            DG + row[:, None] * WIDTH + k[None, :],
+            (row[:, None] < rows) & (k[None, :] < WIDTH),
+            0.0,
+        )
+        w = tl.load(
+            Weights + k[:, None] * RANK + col[None, :],
+            (k[:, None] < WIDTH) & (col[None, :] < RANK),
+            0.0,
+        )
+        grad = tl.dot(dy, w.to(tl.float32), grad, input_precision="ieee")
+    tl.store(
+        DZ + row[:, None] * RANK + col[None, :],
+        grad,
+        (row[:, None] < rows) & (col[None, :] < RANK),
+    )
+
+
 class FrozenRecurrentGate(Function):
     """Mix equally shaped contiguous FP32 streams using frozen BF16 weights."""
 
@@ -163,7 +200,10 @@ class FrozenRecurrentGate(Function):
         del gates
         # Preserve FP32 through the gate projection adjoint. Only the
         # down-projection's latent and feature gradients are BF16.
-        dz = (dg @ weights.float()).to(down.dtype)
+        dz = torch.empty_like(z)
+        _latent_grad[(triton.cdiv(rows, 32), triton.cdiv(z.size(1), 32))](
+            dg, weights, dz, rows, 2 * h, z.size(1), 32, 32, 32
+        )
         del dg
         dpair = dz @ down
         _gate_features[(rows,)](

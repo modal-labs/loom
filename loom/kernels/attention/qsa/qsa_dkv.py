@@ -30,9 +30,11 @@ def _accum(base: Int32, sm: Int32, slot: Int32, add: Int32, value: c.Constexpr) 
 def _indexed_dkv(
     buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr, chunk: c.Constexpr
 ) -> None:
-    q, k, v, do, lse, delta, idx, counts, grads = buf
-    prefix = nk - nq
+    q, k, v, do, lse, delta, idx, counts, grads, ranges = buf
     tile, part, h = cute.arch.block_idx()
+    span = view(ranges, tile * 5, 5)
+    query, qlen, key_start, klen, local = span[0], span[1], span[2], span[3], span[4]
+    prefix = klen - qlen
     tid, _, _ = cute.arch.thread_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tid % 32
@@ -69,8 +71,8 @@ def _indexed_dkv(
     sv = data + 81920
     if tid < 512 and count > 0:
         for st in c.range_constexpr(4):
-            key = tile * 64 + warp + st * 16
-            a = (min(key, nk - 1) * heads + h) * 256 + lane * 8
+            key = local + warp + st * 16
+            a = ((key_start + min(key, klen - 1)) * heads + h) * 256 + lane * 8
             b = swizzle(warp + st * 16, lane * 8)
             copy_16b(sk + b, k + a)
             copy_16b(sv + b, v + a)
@@ -85,7 +87,11 @@ def _indexed_dkv(
             slot = it % 2
             phase = it // 2 % 2
             j = it * 8 + warp
-            row = part * chunk + (view(idx, ptr + min(j, count - 1), 1)[0] & 0xFFFF)
+            row = (
+                query
+                + part * chunk
+                + (view(idx, ptr + min(j, count - 1), 1)[0] & 0xFFFF)
+            )
             sq = data + slot * 32768
             so = sq + 16384
             cute.arch.mbarrier_wait(qfree + slot, phase ^ 1)
@@ -160,8 +166,8 @@ def _indexed_dkv(
             encoded = view(idx, ptr + min(r, count - 1), 1)[0]
             tok = part * chunk + (encoded & 0xFFFF)
             live = (encoded >> (16 + (col // 4))) & 255
-            logs = view(lse, (tok * heads + h) * 8 + w % 8, 1)[0]
-            corr = view(delta, (tok * heads + h) * 8 + w % 8, 1)[0]
+            logs = view(lse, ((query + tok) * heads + h) * 8 + w % 8, 1)[0]
+            corr = view(delta, ((query + tok) * heads + h) * 8 + w % 8, 1)[0]
             cute.arch.mbarrier_wait(ready + slot, phase)
             tcgen05_fence_after_thread_sync()
             score = tload(base + slot * 128 + col, 32)
@@ -172,7 +178,7 @@ def _indexed_dkv(
                 ds = cute.make_rmem_tensor(32, BFloat16)
                 for cidx in c.range_constexpr(32):
                     visible = ((live >> (cidx // 4)) & 1) == 1
-                    key = tile * 64 + col + cidx
+                    key = local + col + cidx
                     valid = visible & (key <= prefix + tok) & (r < count)
                     prob = (
                         cute.math.exp2(
@@ -203,14 +209,16 @@ def _indexed_dkv(
                 for i in c.range_constexpr(32):
                     g[i] = vals[i]
             for i in c.range_constexpr(32):
-                key = tile * 64 + half * 32 + i
+                key = local + half * 32 + i
                 dst = (
-                    ((Int64(part) * 2 + tid // 256) * nk + key) * heads * 256
+                    ((Int64(part) * 2 + tid // 256) * nk + key_start + key)
+                    * heads
+                    * 256
                     + h * 256
                     + tid % 256
                 )
-                if key < nk:
-                    view(grads, dst, 1)[0] = g[i]
+                if key < klen:
+                    view(grads, dst, 1)[0] = grads.dtype(g[i])
     cute.arch.sync_threads()
     if warp == 16:
         cute.arch.dealloc_tmem(tmem, 512)
@@ -221,12 +229,13 @@ def _launch(
     buf: tuple,
     nq: Int32,
     nk: Int32,
+    tiles: Int32,
     heads: c.Constexpr,
     chunk: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     _indexed_dkv(buf, nq, nk, heads, chunk).launch(
-        grid=(cute.ceil_div(nk, 64), cute.ceil_div(nq, chunk), heads),
+        grid=(tiles, cute.ceil_div(nq, chunk), heads),
         block=(544, 1, 1),
         stream=stream,
     )
@@ -240,20 +249,26 @@ def dkv(
     lse: Tensor,
     delta: Tensor,
     flags: Tensor,
+    ranges: Tensor,
+    max_q: int,
 ) -> tuple[Tensor, Tensor]:
-    """Compute dK,dV for one document or suffix using its original group mask."""
-    nq, nk, heads = q.size(0), k.size(0), k.size(1)
+    """Compute packed dK,dV with one writer per document-local key tile."""
     # Keep up to eight partials through 128K. Larger Triton scans are
     # more expensive than reducing a few extra partials on longer inputs.
-    chunk = 1 << min(14, max(12, (nq - 1).bit_length() - 3))
-    rows, counts = inverse(flags, nk, 64, chunk)
-    # Query splits bound the work of popular tiles. Each writes a private FP32
-    # partial so that reduction order is independent of CTA scheduling.
-    partials = torch.empty(
-        (counts.size(1), 2, *k.shape), device=q.device, dtype=torch.float32
+    chunk = 1 << min(14, max(12, (max_q - 1).bit_length() - 3))
+    rows, counts = inverse(flags, ranges, max_q, chunk)
+    # With one query chunk each CTA owns its final gradients. Round them on
+    # store, reserving private FP32 partials for the ordered multi-chunk sum.
+    chunks = counts.size(1)
+    partials = k.new_empty(
+        (chunks, 2, *k.shape), dtype=k.dtype if chunks == 1 else torch.float32
     )
     launch(
-        _launch, (q, k, v, do, lse, delta, rows, counts, partials), nq, nk, heads, chunk
+        _launch,
+        (q, k, v, do, lse, delta, rows, counts, partials, ranges),
+        (max_q, len(k), len(ranges)),
+        k.size(1),
+        chunk,
     )
-    grads = partials.sum(0).bfloat16()
+    grads = partials[0] if chunks == 1 else partials.sum(0).bfloat16()
     return grads[0], grads[1]

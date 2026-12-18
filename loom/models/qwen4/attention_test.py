@@ -8,7 +8,9 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextAttention,
@@ -18,29 +20,24 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     apply_rotary_pos_emb,
 )
 
+from loom import Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments
+from loom.engine import PackedDocuments, _deterministic_training, train_step
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
+from loom.kernels.hyper_connection import inject
+from loom.layers.linear import MXFP8Linear
+from loom.numerics import DType
 from loom.parallelism import ContextShard
+from loom.train import sft_step
+from loom.training_state import TrainingState
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
-from .attention import Attention, _runs
+from .attention import Attention
 from .checkpoint import PRESETS
 from .model import Qwen4Moe
 from .ple import PLE
-from .residual import HyperConnection, inject
-
-
-def test_sparse_cp_runs() -> None:
-    pairs = ((128, 512), (256, 1024), (16384, 16384), (512, 2048), (511, 9001))
-    assert list(_runs(pairs, sparse=True)) == [
-        pairs[:2],
-        pairs[2:3],
-        pairs[3:4],
-        pairs[4:],
-    ]
-    assert list(_runs(pairs, sparse=False)) == [pairs[:4], pairs[4:]]
+from .residual import HyperConnection
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -48,7 +45,6 @@ def test_ngram_checkpoint_stays_on_host() -> None:
     from loom.block_scaled_tensor import broadcast_block_scaled
     from loom.fsdp import local_parameters
     from loom.kernels.host_embedding import host_embedding
-    from loom.parallelism import Parallelism
 
     config = PRESETS["qwen4-35b-a3b"].config()
     config.num_hidden_layers = 2
@@ -106,17 +102,23 @@ def test_index_preparation() -> None:
 
 
 @pytest.mark.gpu(sm_min=90)
-def test_hyper_connection_replay() -> None:
+@pytest.mark.parametrize(
+    ("trainable", "combine"), [(False, True), (True, True), (True, False)]
+)
+@_deterministic_training()
+def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
-    layer = HyperConnection(config).cuda().bfloat16().requires_grad_(False)
+    layer = HyperConnection(config, combine).cuda().bfloat16().requires_grad_(False)
     layer.recompute_read = True
     layer.hc_norm.weight.normal_(std=0.3)
-    ref = Qwen4ExpTextGatedResidual(config).cuda().bfloat16().requires_grad_(False)
+    ref = Qwen4ExpTextGatedResidual(config, combine).cuda().bfloat16()
     ref.load_state_dict(layer.state_dict())
+    layer.requires_grad_(trainable)
+    ref.requires_grad_(trainable)
     hidden = torch.randn(
         1,
-        97,
+        1031 if trainable else 97,
         config.hidden_size * config.hc_count,
         device="cuda",
         dtype=torch.bfloat16,
@@ -127,28 +129,60 @@ def test_hyper_connection_replay() -> None:
 
     def run(fast: bool) -> tuple[Tensor, ...]:
         if fast:
-            mixed, residual, gates = layer(hidden)
-            out = inject(residual, update, gates)
+            mixed, out, gates = layer(hidden)
+        elif combine:
+            mixed, out, gates = ref(hidden)
         else:
-            mixed, residual, gates = ref(hidden)
-            out = residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
-        grads = torch.autograd.grad((mixed, out), (hidden, update), (dm, dy))
+            mixed, out, gates = ref(hidden), hidden, None
+        inputs = [hidden]
+        if gates is not None and fast:
+            out = inject(out, update, gates)
+        elif gates is not None:
+            out = out + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
+        if gates is not None:
+            inputs.append(update)
+        weights = (layer if fast else ref).parameters() if trainable else ()
+        grads = torch.autograd.grad((mixed, out), (*inputs, *weights), (dm, dy))
         return mixed, out, *grads
 
     actual = run(True)
     torch.testing.assert_close(actual, run(True), rtol=0, atol=0)
-    for value, expected in zip(actual, run(False), strict=True):
+    # A short standalone read may select a different GEMM than a packed one.
+    # Check the inference path against the corresponding training activations.
+    with torch.no_grad():
+        span = slice(5, 12)
+        mixed, out, gates = layer(hidden[:, span])
+        if gates is not None:
+            out = inject(out, update[:, span], gates)
+        assert torch.equal(mixed, actual[0][:, span])
+        assert torch.equal(out, actual[1][:, span])
+    exact = 3 + combine
+    for i, (value, expected) in enumerate(zip(actual, run(False), strict=True)):
+        # Weight gradients round BF16 intermediates differently.
+        tolerance = 0.003 if i < exact else 0.006
         assert (
             value.float() - expected.float()
-        ).norm() < 0.003 * expected.float().norm()
+        ).norm() < tolerance * expected.float().norm()
 
 
-def _select(q: Tensor, keys: Tensor, flags: Tensor, prefix: int, budget: int) -> None:
-    for i, row in enumerate(q):
-        n = (i + prefix + 1) // 4
-        if n > budget:
-            groups = (row @ keys[:n].T).relu().sum(0).topk(budget).indices
-            flags[i, 0] = (1 << groups).sum() | (1 << n)
+def _select(
+    q: Tensor,
+    keys: Tensor,
+    flags: Tensor,
+    lengths: tuple[tuple[int, int], ...],
+    budget: int,
+) -> None:
+    query = key = 0
+    for nq, nk in lengths:
+        for i, row in enumerate(q[query : query + nq]):
+            n = (i + nk - nq + 1) // 4
+            if n > budget:
+                groups = (
+                    (row @ keys[key : key + n].T).relu().sum(0).topk(budget).indices
+                )
+                flags[query + i, 0] = (1 << groups).sum() | (1 << n)
+        query += nq
+        key += nk // 4
 
 
 def _reference(
@@ -199,8 +233,15 @@ def _packed(rank: int, init: str) -> None:
         hc.recompute_read = True
         ple, ref_ple = PLE(cfg), Qwen4ExpTextPLELayer(cfg, 1, 0)
         rope = Qwen4ExpTextRotaryEmbedding(cfg)
-        for ours, ref in ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn)):
+        pairs = ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn))
+        for ours, ref in pairs:
             ref.load_state_dict(ours.state_dict())
+        keys = [
+            (i, k) for i, (m, _) in enumerate(pairs) for k, _ in m.named_parameters()
+        ]
+        weights, ref_weights = (
+            [pairs[i][side].get_parameter(k) for i, k in keys] for side in (0, 1)
+        )
 
         # Split in the middle of a group. EOS resets n-grams even inside a document.
         docs = (12, 4, 8, 32, 4)
@@ -217,9 +258,11 @@ def _packed(rank: int, init: str) -> None:
             (torch.zeros_like(grid), grid // 6, grid % 6)
         )
         coords[:, 0, start + 24 : start + 30] -= 18
+        # The PLE history must use physical starts even when positions are offset.
+        packed = PackedDocuments(docs, packed.position_ids + 7)
         cp = ContextShard(
             group,
-            pos,
+            pos + 7,
             packed,
             spans[0][0],
             sum(docs),
@@ -249,10 +292,12 @@ def _packed(rank: int, init: str) -> None:
                 residual + (update.unsqueeze(-2) * gates.unsqueeze(-1)).flatten(-2)
             )
         expected = torch.cat(outputs, dim=1)
-        expected_grad = torch.autograd.grad(expected, x, dy)[0]
+        expected_grad, *expected_weights = torch.autograd.grad(
+            expected, (x, *ref_weights), dy, allow_unused=True
+        )
 
         local = x[:, cols].detach().requires_grad_()
-        h = local + ple(local, ids[:, cols], pos, cp)
+        h = local + ple(local, ids[:, cols], pos + 7, cp)
         q, h, gates = hc(h)
         with (
             patch.object(RMSNorm, "forward", _norm),
@@ -264,12 +309,121 @@ def _packed(rank: int, init: str) -> None:
                 q, rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype), None, cp, coords
             )
         actual = inject(h, delta, gates)
-        grad = torch.autograd.grad(actual, local, dy[:, cols])[0]
+        grad, *weight_grads = torch.autograd.grad(
+            actual, (local, *weights), dy[:, cols], allow_unused=True
+        )
         torch.testing.assert_close(actual, expected[:, cols])
         torch.testing.assert_close(grad, expected_grad[:, cols])
+        # Full fine-tuning sums each rank's weight gradients. The indexer has none.
+        for (_, key), got, want in zip(
+            keys, weight_grads, expected_weights, strict=True
+        ):
+            assert (got is None) == (want is None) == ("indexer" in key), key
+            if got is not None:
+                dist.all_reduce(got, group=group)
+                torch.testing.assert_close(got, want, msg=lambda m: f"{key}: {m}")
     finally:
         dist.destroy_process_group()
 
 
 def test_packed_qwen4_update(tmp_path: Path) -> None:
     run_cpu_workers(_packed, (tmp_path / "store").as_uri())
+
+
+def test_full_finetuning_freezes_the_indexer_and_host_table() -> None:
+    from loom.models import build_model
+
+    model = build_model(
+        "qwen4-35b-a3b", device="meta", weights="pretrained", lora_rank=0
+    )
+    assert isinstance(model, Qwen4Moe)
+    for key, param in model.named_parameters():
+        frozen = ".indexer." in key or key in model.host_parameter_names
+        assert param.requires_grad != frozen, key
+
+
+def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
+    from .._testing_batch_invariance import _hybrid
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
+    )
+    try:
+        model = _hybrid("qwen4", device)
+        assert isinstance(model, Qwen4Moe)
+        excluded = model.full_finetuning_exclusions()
+        for p in model.parameters():
+            p.requires_grad_(p not in excluded)
+        config = TrainingConfig(
+            parallelism=Parallelism(num_gpus=2, cp=2, ep=ep, fsdp=2),
+            training_precision=precision,
+            microbatch_tokens=512,
+            head_chunk_size=0,
+        )
+        # The middle document needs no recurrent boundary exchange on its
+        # own. Its neighbors need padding and the last one uses the indexer.
+        lengths = (7, 128, 273)
+        ids = torch.randint(model.vocab_size, (1, sum(lengths)), device=device)
+        batch = Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
+        with Trainer(model, config) as trainer:
+            assert (
+                model.expert_precision(pretrained=False)["forward_arithmetic"]
+                == precision
+            )
+            if precision == DType.MXFP8:
+                assert any(isinstance(m, MXFP8Linear) for m in model.modules())
+            documents = [Microbatch(doc) for doc in ids.split(lengths, 1)]
+            standalone = [trainer.forward(doc) for doc in documents]
+            logits = torch.cat(standalone, dim=1)
+            assert logits.isfinite().all() and logits.count_nonzero()
+            torch.testing.assert_close(trainer.forward(batch), logits, rtol=0, atol=0)
+
+            def step() -> dict[str, Tensor]:
+                optimizer = trainer.optimizer
+                result = train_step(
+                    model,
+                    optimizer,
+                    [documents[1], batch],
+                    context_group=trainer.context_group,
+                )
+                assert result.grad_norm > 0
+                snapshot = {}
+                for name, param in model.named_parameters():
+                    assert (param.grad is not None) == param.requires_grad, name
+                    if param.grad is None:
+                        continue
+                    values = dict(
+                        weight=param, grad=param.grad, **optimizer.state[param]
+                    )
+                    for key, value in values.items():
+                        if isinstance(value, DTensor):
+                            value = value.to_local()
+                        snapshot[f"{name}.{key}"] = (
+                            value.detach().flatten().view(torch.uint8).clone()
+                        )
+                return snapshot
+
+            # Replay an update with live FP32 masters and moments.
+            sft_step(trainer, [batch])
+            state = {"train": TrainingState(model, trainer.optimizer)}
+            checkpoint = Path(store).parent / "checkpoint"
+            dcp.save(state, checkpoint_id=checkpoint)
+            expected = step()
+            trainer.zero_grad()
+            dcp.load(state, checkpoint_id=checkpoint)
+            torch.testing.assert_close(step(), expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+@pytest.mark.parametrize("ep", [1, 2])
+@pytest.mark.parametrize("precision", [DType.BF16, DType.MXFP8])
+def test_full_finetuning_packing_and_replay(
+    peer_store: str, ep: int, precision: DType
+) -> None:
+    torch.multiprocessing.spawn(
+        _full_finetuning, args=(peer_store, ep, precision), nprocs=2
+    )

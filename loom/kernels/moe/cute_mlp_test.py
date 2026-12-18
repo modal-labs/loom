@@ -176,11 +176,13 @@ def test_expert_bias_skewed_segments() -> None:
     assert torch.equal(dx, grad) and torch.equal(db, expected)
 
 
-def test_local_bf16_lora_matches_expanded_rows() -> None:
+@pytest.mark.parametrize("rank", [0, 32])
+def test_local_bf16_matches_expanded_rows(rank: int) -> None:
     from loom.layers.moe import build_moe_plan, run_moe
+    from loom.numerics import DType
 
     torch.manual_seed(35)
-    experts, hidden, width, rank = 4, 512, 256, 32
+    experts, hidden, width = 4, 512, 256
 
     def sample(*shape: int) -> torch.Tensor:
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.02
@@ -190,18 +192,25 @@ def test_local_bf16_lora_matches_expanded_rows() -> None:
     gate, down = sample(experts, 2 * width, hidden), sample(experts, hidden, width)
     ids = torch.rand(149, experts - 1, device=x.device).topk(2).indices
     scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
-    shapes = ((rank, hidden), (experts, width, rank)) * 2 + (
-        (experts, rank, width),
-        (hidden, rank),
+    if rank:
+        shapes = ((rank, hidden), (experts, width, rank)) * 2 + (
+            (experts, rank, width),
+            (hidden, rank),
+        )
+        lora = tuple(sample(*s).float().requires_grad_() for s in shapes)
+        trainable = lora
+    else:
+        lora = None
+        trainable = (gate.requires_grad_(), down.requires_grad_())
+    plan = build_moe_plan(
+        x.device, ordered_bf16_sum=True, save_preactivation=DType.MXFP8
     )
-    lora = tuple(sample(*s).float().requires_grad_() for s in shapes)
-    plan = build_moe_plan(x.device, ordered_bf16_sum=True)
 
     def run(bias: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
         y = run_moe(plan, x, ids, scores, gate, down, lora=lora, down_bias=bias)
-        return y, *torch.autograd.grad(y, (x, scores, *lora), dy)
+        return y, *torch.autograd.grad(y, (x, scores, *trainable), dy)
 
-    # A zero bias forces explicit dispatch and a separate down-LoRA addition.
+    # A zero bias forces explicit dispatch and disables down projection replay.
     reference = run(x.new_zeros(experts, hidden))
 
     def check_saved(tensor: torch.Tensor) -> torch.Tensor:

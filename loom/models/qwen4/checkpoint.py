@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 class Qwen4MoePreset(HybridPreset):
+    supports_full_finetuning = True
     has_experts = True
     tokenizer_subfolder = "tokenizer-compat"
 

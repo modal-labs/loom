@@ -13,7 +13,7 @@ def test_candidate_blocks_and_short_cp_prefix() -> None:
     # Reaching the next token completes a compressed key at ratio two.
     q = torch.empty(4, 32, 128)
     positions, blocks = select_indices(
-        q, torch.empty(51, 128), torch.empty(4, 32), ratio=2, start=1, topk=3
+        q, torch.empty(51, 128), torch.empty(4, 32), ratio=2, ranges=((1, 5),), topk=3
     )
     assert positions.tolist() == [[0, -1, -1], [0, -1, -1], [0, 1, -1], [0, 1, -1]]
     assert blocks is None
@@ -42,12 +42,37 @@ def test_two_level_index_selection() -> None:
     q, k, weights = draw(rows, 32, 128), draw(start + rows, 128), draw(rows, 32)
     with _deterministic_training():
         source, candidates = select_indices(
-            q, k, weights, ratio=1, start=start, produce_candidates=True
+            q,
+            k,
+            weights,
+            ratio=1,
+            ranges=((start, start + rows),),
+            produce_candidates=True,
         )
         consumer, _ = select_indices(
-            q, k, -weights, ratio=1, start=start, candidate_blocks=candidates
+            q,
+            k,
+            -weights,
+            ratio=1,
+            ranges=((start, start + rows),),
+            candidate_blocks=candidates,
         )
     assert candidates is not None
+    # A short prefix and a CP suffix with candidate pruning share a THD launch.
+    packed_q, packed_k = torch.cat((q[:3], q)), torch.cat((k[:3], k))
+    packed_w = torch.cat((weights[:3], weights))
+    packed, blocks = select_indices(
+        packed_q,
+        packed_k,
+        packed_w,
+        ratio=1,
+        ranges=((0, 3), (start, start + rows)),
+        key_lengths=(3, len(k)),
+        produce_candidates=True,
+    )
+    assert blocks is not None and torch.equal(blocks[3:], candidates)
+    assert torch.equal(packed[3:], source)
+    assert packed[:3, :3].tolist() == [[0, -1, -1], [0, 1, -1], [0, 1, 2]]
 
     def top(scores: Tensor, count: int) -> Tensor:
         order = scores.argsort(descending=True, stable=True)
@@ -67,11 +92,11 @@ def test_two_level_index_selection() -> None:
         consumer, top((-scores).masked_fill(future | ~keep, -torch.inf), 512)
     )
     # The shard contains only token 1025, the first to see 513 keys.
-    suffix, _ = select_indices(q[:1], k, weights[:1], ratio=2, start=1025)
+    suffix, _ = select_indices(q[:1], k, weights[:1], ratio=2, ranges=((1025, 1026),))
     assert torch.equal(suffix, top(scores[:1, :513], 512))
     # A CP slice can straddle the first row that needs pruning. The
     # final visible key count is 519, requiring a padded score pitch.
-    mixed, _ = select_indices(q, k, weights, ratio=2, start=1021)
+    mixed, _ = select_indices(q, k, weights, ratio=2, ranges=((1021, 1021 + rows),))
     valid = (torch.arange(rows, device="cuda") + 1022)[:, None] // 2
     future = torch.arange(519, device="cuda") >= valid
     expected = top(scores[:, :519].masked_fill(future, -torch.inf), 512)
