@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
-from .sparse_mla import project_heads, sparse_mla
+from .mla import project_heads, sparse_mla
 
 
 def test_project_heads_preserves_tail_and_token_order() -> None:

@@ -7,8 +7,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from ..autograd import Function, FunctionCtx
-from ..triton_utils import next_power_of_2
+from ...autograd import Function, FunctionCtx
+from ...triton_utils import next_power_of_2
 
 
 @triton.jit

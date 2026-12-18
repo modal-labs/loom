@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from loom.engine import Microbatch
-from loom.kernels.attention.cp_layout import aligned_document_lengths
+from loom.kernels.attention.cp.layout import aligned_document_lengths
 from loom.models import PRESETS
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches, plan_packed_batches

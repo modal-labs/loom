@@ -34,7 +34,7 @@ from .engine import (
     prepare_microbatch,
 )
 from .hardware import host_fingerprint, resolve_peak
-from .kernels.attention.cp_layout import aligned_document_lengths
+from .kernels.attention.cp.layout import aligned_document_lengths
 from .models import MODEL_NAMES, PRESETS, Model, build_model
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset

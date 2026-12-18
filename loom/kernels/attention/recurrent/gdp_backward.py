@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from .recurrent import packed_terminal_gradient, terminal_gradient
+from .scan import packed_terminal_gradient, terminal_gradient
 
 
 def fla_kernel[F: Callable](fn: F | Callable[[F], F]) -> F:

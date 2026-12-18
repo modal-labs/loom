@@ -12,7 +12,7 @@ import torch.multiprocessing as mp
 from torch import Tensor
 
 from .gated_norm import GatedDeltaL2Norm
-from .recurrent import delta_rule
+from .scan import delta_rule
 
 
 @pytest.mark.gpu(sm=(100, 103))

@@ -21,7 +21,7 @@ from loom.numerics import DType
 from .base import Model
 
 if TYPE_CHECKING:
-    from loom.kernels.attention.kda import KDAState
+    from loom.kernels.attention.recurrent.kda import KDAState
     from loom.kernels.moe import cute_mlp
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig

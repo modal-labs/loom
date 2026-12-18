@@ -11,8 +11,8 @@ import torch
 from torch import Tensor
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
-from loom.kernels.attention.cp_gather import gather_kv, query_regions
-from loom.kernels.attention.qsa.qsa_select import prepare_index, select_groups
+from loom.kernels.attention.cp.gather import gather_kv, query_regions
+from loom.kernels.attention.qsa.select import prepare_index, select_groups
 
 from ..qwen3_5.attention import GatedAttention, rotary_tables
 
@@ -63,7 +63,7 @@ class Attention(GatedAttention):
         cp: ContextShard | None,
         image_positions: Tensor | None = None,
     ) -> Tensor:
-        from loom.kernels.attention.qsa.qsa_fa4 import attention
+        from loom.kernels.attention.qsa.fa4 import attention
 
         if cp is not None:
             packed = cp.packed

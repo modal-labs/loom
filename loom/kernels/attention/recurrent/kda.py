@@ -9,8 +9,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from ..autograd import Function, FunctionCtx
-from .recurrent import handoff, terminal_gradient
+from ...autograd import Function, FunctionCtx
+from .scan import handoff, terminal_gradient
 
 
 def _options(log_decay: Tensor, dt_bias: Tensor, lower_bound: float) -> dict[str, Any]:

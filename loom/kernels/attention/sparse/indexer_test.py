@@ -6,7 +6,7 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
-from .mla_indexer import _block_scores, _compact, select_indices
+from .indexer import _block_scores, _compact, select_indices
 
 
 def test_candidate_blocks_and_short_cp_prefix() -> None:

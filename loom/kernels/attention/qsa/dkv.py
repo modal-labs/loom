@@ -11,8 +11,8 @@ from cutlass.memory import SmemAllocator
 from flash_attn.cute.blackwell_helpers import tcgen05_fence_after_thread_sync
 from torch import Tensor
 
-from .qsa_inverse import inverse
-from .qsa_sm100 import copy_16b, launch, mma, swizzle, tload, view
+from .inverse import inverse
+from .sm100 import copy_16b, launch, mma, swizzle, tload, view
 
 
 @cute.jit

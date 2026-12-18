@@ -13,7 +13,7 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
-from .recurrent import delta_rule
+from .scan import delta_rule
 
 
 def _assert_bits(actual: Tensor, expected: Tensor) -> None:

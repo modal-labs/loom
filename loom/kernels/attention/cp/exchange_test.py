@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from . import cp_exchange
+from . import exchange as cp_exchange
 
 
 @pytest.mark.parametrize(

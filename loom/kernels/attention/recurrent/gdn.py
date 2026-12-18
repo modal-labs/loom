@@ -8,8 +8,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from ..autograd import Function, FunctionCtx
-from .recurrent import handoff, terminal_gradient
+from ...autograd import Function, FunctionCtx
+from .scan import handoff, terminal_gradient
 
 
 class _DirectContext(

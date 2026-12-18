@@ -115,7 +115,7 @@ def attention(
         and torch.is_grad_enabled()
         and (q.requires_grad or k.requires_grad or v.requires_grad)
     ):
-        from .qsa_sparse import IndexedQSA, sparse_offsets_fit
+        from .sparse import IndexedQSA, sparse_offsets_fit
 
         # Long prefixes benefit from skipping unselected keys in backward.
         # Forward keeps the same packed mask and tile order for every length.

@@ -10,10 +10,11 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 
-from ...parallelism import ContextLayout
-from ..autograd import Function, FunctionCtx
-from .cp_exchange import ensure_grad_participation
-from .cp_layout import document_zigzag_spans
+from loom.parallelism import ContextLayout
+
+from ...autograd import Function, FunctionCtx
+from .exchange import ensure_grad_participation
+from .layout import document_zigzag_spans
 
 
 def _ownership(
@@ -109,7 +110,7 @@ def pack_kv(k: Tensor, v: Tensor, lengths: tuple[int, ...], fused: bool) -> Tens
     """Return [max_tokens, batch, kv_heads, key_dim + value_dim] for all-gather."""
     local, max_len = k.size(1), max(lengths)
     if _use_cuda_layout(k, fused):
-        from .cp_gather_layout import pack
+        from .gather_layout import pack
 
         return pack((k, v), ((0, local),), (local,), max_len, False)
     wire = torch.cat((k.transpose(0, 1), v.transpose(0, 1)), dim=-1)
@@ -130,7 +131,7 @@ def arrange_kv(
     if layout == ContextLayout.CONTIGUOUS and min(lengths) == max_len:
         return received
     if documents is None and _use_cuda_layout(received, fused):
-        from .cp_gather_layout import arrange
+        from .gather_layout import arrange
 
         return arrange(received, lengths, layout == ContextLayout.ZIGZAG)
     rank_rows = received.unflatten(0, (len(lengths), max_len))
@@ -150,7 +151,7 @@ def pack_kv_grads(
     """Sum local query contributions in token-owner order for reduce-scatter."""
     world, max_len = len(lengths), max(lengths)
     if documents is None and len(spans) <= 2 and _use_cuda_layout(grads[0], fused):
-        from .cp_gather_layout import pack
+        from .gather_layout import pack
 
         return pack(grads, spans, lengths, max_len, layout == ContextLayout.ZIGZAG)
     batch, _, heads, key_dim = grads[0].shape
@@ -190,7 +191,7 @@ def _document_indices(
 ) -> tuple[Tensor, Tensor]:
     # Share the maps across layers using the same pack and stream. Four cached
     # 256K-token CP2 packs use 13 MiB total with full causal attention.
-    from .cp_gather_layout import document_indices
+    from .gather_layout import document_indices
 
     rows = []
     start = packed = 0
@@ -253,7 +254,7 @@ class _GatherKV(Function):
         ctx.documents = documents
         if documents is not None:
             if _use_cuda_layout(k, fused):
-                from .cp_gather_layout import gather_document_prefixes
+                from .gather_layout import gather_document_prefixes
 
                 index, adjoint = _document_indices(
                     documents, spans, len(lengths), torch.cuda.current_stream(k.device)
@@ -274,7 +275,7 @@ class _GatherKV(Function):
     @staticmethod
     def backward(ctx: _GatherKVCtx, *grads: Tensor) -> tuple[Tensor | None, ...]:
         if ctx.documents is not None and _use_cuda_layout(grads[0], ctx.fused):
-            from .cp_gather_layout import pack_document_grads
+            from .gather_layout import pack_document_grads
 
             (adjoint,) = ctx.saved_tensors
             wire = pack_document_grads(grads[0], grads[1], adjoint)

@@ -19,8 +19,8 @@ from torch.utils.checkpoint import checkpoint
 from loom.parallelism import ContextShard
 
 from ...autograd import Function, FunctionCtx
-from ..cp_exchange import HaloExchange
-from ..cp_gather import gather_kv, query_regions
+from ..cp.exchange import HaloExchange
+from ..cp.gather import gather_kv, query_regions
 from ..fa4 import _offsets
 
 
@@ -107,7 +107,7 @@ def _attend(
     # One contiguous row per (query, head), indexed by *distance*, not key.
     rows = relative.contiguous().view(-1, relative.size(-1))
     if isinstance(mask, Tensor):
-        from .relative_window import RelativeWindow
+        from .window import RelativeWindow
 
         return RelativeWindow.apply(
             query.contiguous(),

@@ -10,12 +10,13 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from ...parallelism import ContextLayout
-from .cp_gather import gather_kv, query_regions
-from .fa4 import fa4_attention
+from loom.parallelism import ContextLayout
+
+from ..fa4 import fa4_attention
+from .gather import gather_kv, query_regions
 
 if TYPE_CHECKING:
-    from ...engine import PackedDocuments
+    from loom.engine import PackedDocuments
 
 
 type Attention = Callable[[Tensor, Tensor, Tensor], Tensor]

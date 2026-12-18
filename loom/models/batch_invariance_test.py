@@ -12,7 +12,7 @@ from torch import Tensor
 
 from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom.engine import PackedDocuments
-from loom.kernels.attention.cp_layout import (
+from loom.kernels.attention.cp.layout import (
     aligned_document_lengths,
     document_zigzag_spans,
 )

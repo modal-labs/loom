@@ -17,7 +17,7 @@ from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.parallelism import ContiguousShard
 
-from . import relative
+from . import attention as relative
 
 
 def _dense_flex(

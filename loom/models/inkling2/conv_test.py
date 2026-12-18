@@ -10,7 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
-from loom.kernels.attention.cp_exchange import HaloExchange
+from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.parallelism import ContiguousShard
 
 from .attention import ShortConv, _convolve, _DynamicConv

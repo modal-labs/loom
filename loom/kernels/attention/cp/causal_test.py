@@ -13,8 +13,8 @@ from torch import Tensor
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention._testing import reference_attention
-from loom.kernels.attention.cp_attention import context_parallel_attention
-from loom.kernels.attention.cp_layout import document_zigzag_spans
+from loom.kernels.attention.cp.causal import context_parallel_attention
+from loom.kernels.attention.cp.layout import document_zigzag_spans
 
 
 def _reference(

@@ -10,9 +10,9 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from ..autograd import Function, FunctionCtx
+from ...autograd import Function, FunctionCtx
 from .gdp_backward import fla_kernel, gdp_backward
-from .recurrent import handoff
+from .scan import handoff
 
 
 @lru_cache(maxsize=64)

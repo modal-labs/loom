@@ -65,7 +65,7 @@ def _reference_attention(
 @contextmanager
 def reference_attention() -> Generator[None]:
     """Exercise the real CP exchanges with a dense local attention operator."""
-    from . import cp_attention
+    from .cp import causal as cp_attention
 
     with patch.object(cp_attention, "fa4_attention", _reference_attention):
         yield

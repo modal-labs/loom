@@ -14,8 +14,8 @@ from torch.nn import functional as F
 
 from loom.hardware import training_gpu_family
 
-from ..autograd import Function, FunctionCtx
-from .cp_exchange import AlignBoundaries, aligned_context_exchange
+from ...autograd import Function, FunctionCtx
+from ..cp.exchange import AlignBoundaries, aligned_context_exchange
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -206,7 +206,7 @@ def delta_rule(
         and training_gpu_family(q.device) == "blackwell"
     ):
         if lower_bound is None:
-            from .gated_delta import direct_delta_rule
+            from .gdn import direct_delta_rule
 
             out = direct_delta_rule(q, k, v, g, beta, log_decay, dt_bias, group, cu)
         else:

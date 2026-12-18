@@ -13,7 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
-from loom.kernels.attention.relative.relative_test import reference_attention
+from loom.kernels.attention.relative.attention_test import reference_attention
 from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 

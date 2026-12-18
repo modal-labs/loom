@@ -12,7 +12,7 @@ import torch.multiprocessing as mp
 from torch import Tensor
 
 from .kda import KDAState
-from .recurrent import delta_rule
+from .scan import delta_rule
 
 
 def _compare(rank: int, rendezvous: str) -> None:

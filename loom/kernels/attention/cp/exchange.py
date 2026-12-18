@@ -14,7 +14,7 @@ from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 from torch.nn import functional as F
 
-from ..autograd import Function, FunctionCtx
+from ...autograd import Function, FunctionCtx
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard

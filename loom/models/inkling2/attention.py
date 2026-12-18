@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.kernels.attention.gated import gated_attention
-from loom.kernels.attention.relative.relative import relative_attention
+from loom.kernels.attention.relative.attention import relative_attention
 from loom.kernels.attention.short_conv import short_conv
 from loom.layers.context import CausalHistory
 

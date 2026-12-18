@@ -12,9 +12,9 @@ from flash_attn.cute import flash_attn_varlen_func
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
-from .qsa_dkv import dkv
-from .qsa_dq import dq
-from .qsa_paged import compact_pages
+from .dkv import dkv
+from .dq import dq
+from .paged import compact_pages
 
 type Lengths = tuple[tuple[int, int], ...]
 

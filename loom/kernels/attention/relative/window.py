@@ -279,7 +279,7 @@ class RelativeWindow(Function):
         b, t, h, d = q.shape
         ctx.pairs = pairs
         if pairs:
-            from .relative_fa4 import relative_fa4_forward
+            from .fa4 import relative_fa4_forward
 
             with torch.cuda.device(q.device):
                 o, lse = relative_fa4_forward(q, k, v, r, bank, pos, pairs)
@@ -315,7 +315,7 @@ class RelativeWindow(Function):
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, None, None]:
         q, k, v, r, bank, pos, o, lse = ctx.saved_tensors
         if ctx.pairs:
-            from .relative_fa4_backward import relative_fa4_backward
+            from .fa4_backward import relative_fa4_backward
 
             with torch.cuda.device(q.device):
                 grads = relative_fa4_backward(
