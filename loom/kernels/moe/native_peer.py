@@ -863,10 +863,7 @@ def native_peer_moe(
     replay_bf16 = (
         plan.replay_down
         and plan.save_preactivation is not None
-        and (
-            isinstance(down, ReloadableWeight)
-            or (isinstance(down, Tensor) and not down.requires_grad)
-        )
+        and isinstance(down, (ReloadableWeight, Tensor))
         and down_bias is None
         and i < h
     )

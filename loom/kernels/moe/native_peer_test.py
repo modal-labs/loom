@@ -436,21 +436,29 @@ def _check_bf16(dev: torch.device) -> None:
             params = (x, scores, *lora)
             if isinstance(w1, Tensor) and isinstance(w2, Tensor):
                 params += (w1, w2, b1, b2)
-                # Frozen narrow W2 can replay from its input for exact dScores.
-                for adapter in ((), factors):
+                # Replay must preserve exact dScores and dense weight gradients.
+                for first, second, adapter, wrt in (
+                    (w1.detach(), w2.detach(), (), (x, scores)),
+                    (w1.detach(), w2.detach(), factors, (x, scores, *factors)),
+                    (w1, w2, (), (x, scores, w1, w2)),
+                ):
                     results = []
                     for replay in (False, True):
                         prepared._peer.replay_down = replay
+                        if first.requires_grad:
+                            # Compare retained and regathered W1 inputs without
+                            # changing the precision of the preactivation.
+                            prepared.save_preactivation = DType.BF16 if replay else None
                         out = run_moe(
                             prepared,
                             x,
                             ids,
                             scores,
-                            w1.detach(),
-                            w2.detach(),
+                            first,
+                            second,
                             lora=adapter or None,
                         )
-                        grads = torch.autograd.grad(out, (x, scores, *adapter), dy)
+                        grads = torch.autograd.grad(out, wrt, dy)
                         results.append((out, *grads))
                     torch.testing.assert_close(*results, atol=0, rtol=0)
 
