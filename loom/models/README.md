@@ -102,13 +102,15 @@ uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
-    --model gpt-oss-20b --cp 2 --ep 2 --expert-compute mxfp4 \
+    --model gpt-oss-20b --cp 2 --ep 2 \
     --context-length 32768 --microbatch-tokens 131072 --steps 2
 ```
 
 Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
-tokenizer and alternate sliding-window and full attention. On Blackwell,
-the runs above used MXFP4 experts and MXFP8 input gradients.
+tokenizer and alternate sliding-window and full attention. For pretrained
+LoRA, the training and benchmark CLIs keep expert weights in MXFP4.
+Blackwell uses native MXFP4 with MXFP8 input gradients. Hopper decodes
+each projection to BF16. Full fine-tuning loads trainable BF16 experts.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 

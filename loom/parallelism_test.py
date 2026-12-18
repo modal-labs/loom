@@ -107,21 +107,15 @@ def test_ep_requires_mutual_peer_access(
         "2",
         "--lora-rank",
         "32",
-        "--expert-compute",
     ]
-    for dtype in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
-        monkeypatch.setattr(sys, "argv", [*argv, dtype])
-        args = bench.parse_args()
-        assert args.parallelism.ep == 2
-        assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-        assert args.expert_weights == "mxfp4"
-    monkeypatch.setattr(
-        sys, "argv", [*argv, "bf16", "--cp", "2", "--expert-weights", "bf16"]
-    )
+    monkeypatch.setattr(sys, "argv", argv)
+    args = bench.parse_args()
+    assert args.parallelism.ep == 2
+    assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
+    monkeypatch.setattr(sys, "argv", [*argv, "--cp", "2"])
     args = bench.parse_args()
     assert args.parallelism == Parallelism(num_gpus=2, ep=2, cp=2)
-    assert args.expert_weights == "bf16"
-    monkeypatch.setattr(sys, "argv", [*argv, "bf16"])
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda i, j: i > j)
     with pytest.raises(SystemExit):
         bench.parse_args()

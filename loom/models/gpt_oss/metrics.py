@@ -37,10 +37,11 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             w.to_local().nbytes if isinstance(w, DTensor) else w.nbytes
             for w in projection_tensors
         )
-        dtype = str(projection_tensors[0].dtype).removeprefix("torch.")
+        dtype = DType.from_torch(projection_tensors[0].dtype)
         plan = banks[0].moe_plan
         metadata = {
-            "resident_format": dtype,
+            "resident_format": str(projection_tensors[0].dtype).removeprefix("torch."),
+            "resident_dtype": dtype,
             "forward_arithmetic": dtype,
             "input_gradient_arithmetic": dtype,
             "projection_backend": plan.backend if plan is not None else "torch",

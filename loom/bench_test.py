@@ -180,31 +180,35 @@ def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("model", ["gpt-oss-20b", "gpt-oss-120b"])
-def test_pretrained_cli_resolves_resident_expert_format(
-    model: str,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("sm", "compute"), [((9, 0), "bf16"), ((10, 0), "mxfp4"), ((10, 3), "mxfp4")]
+)
+def test_gpt_oss_cli_expert_formats(
+    model: str, sm: tuple[int, int], compute: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from loom.bench import parse_args
+    from loom.cli import expert_formats
 
-    base = ["loom.bench", "--model", model, "--weights", "pretrained"]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: sm)
+    base = ["loom.bench", "--model", model]
     for flags, expected in (
-        ([], "mxfp4"),
-        (["--expert-weights", "bf16"], "bf16"),
-        (["--lora-rank", "0"], "bf16"),
-        (["--expert-compute", "mxfp8"], "mxfp4"),
+        (["--weights", "pretrained"], ("mxfp4", compute)),
+        (["--weights", "pretrained", "--lora-rank", "0"], (None, "bf16")),
+        (["--weights", "random"], (None, "bf16")),
     ):
         monkeypatch.setattr(sys, "argv", [*base, *flags])
         args = parse_args()
-        assert args.expert_weights == expected
+        assert (
+            expert_formats(
+                args.model,
+                torch.device("cuda"),
+                pretrained=args.weights == "pretrained",
+                lora_rank=args.lora_rank,
+            )
+            == expected
+        )
         assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-    for flags in (
-        ["--expert-weights", "mxfp4", "--lora-rank", "0"],
-        ["--expert-weights", "bf16", "--expert-compute", "mxfp4"],
-        ["--expert-compute", "mxfp4", "--lora-rank", "0"],
-    ):
-        monkeypatch.setattr(sys, "argv", [*base, *flags])
-        with pytest.raises(SystemExit):
-            parse_args()
 
 
 @pytest.mark.parametrize(

@@ -148,7 +148,7 @@ uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
 
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
-    --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 131072 \
+    --cp 2 --ep 2 --microbatch-tokens 131072 \
     --warmup 1 --steps 2 --output result.json
 ```
 
