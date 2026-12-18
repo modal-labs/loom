@@ -186,3 +186,35 @@ def test_indexer_ties_and_document_offsets(heads: int) -> None:
     assert torch.equal(
         actual[9:], torch.arange(9, 2057, device=x.device).expand(44, -1)
     )
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_sparse_mqa_disjoint_backward() -> None:
+    # The second part contains both a long CP suffix and a new document.
+    regions = ((1536, 16384), (1024, 32768), (512, 4096))
+    torch.manual_seed(192)
+    with torch.device("cuda"):
+        q = torch.randn(3072, 16, 256, dtype=torch.bfloat16, requires_grad=True)
+        kv = torch.randn(53248, 512, dtype=q.dtype, requires_grad=True)
+        dy = torch.randn_like(q)
+        cols = torch.arange(2048, dtype=torch.int32)[None, :]
+        rows = []
+        offset = 0
+        for nq, nk in regions:
+            end = torch.arange(nq, dtype=torch.int32)[:, None] + nk - nq + 1
+            ids = offset + cols + (end - 2048).clamp_min(0)
+            rows.append(torch.where(cols < end, ids, -1))
+            offset += nk
+        indices = torch.cat(rows)
+        indices[2560:, 128:] = -1
+
+    with _deterministic_training():
+        reference = sparse_mqa(q, kv, indices)
+        grads = torch.autograd.grad(reference, (q, kv), dy)
+        y = sparse_mqa(q, kv, indices, regions=regions)
+        got = torch.autograd.grad(y, (q, kv), dy, retain_graph=True)
+        replay = torch.autograd.grad(y, (q, kv), dy)
+    torch.testing.assert_close(y, reference, atol=0, rtol=0)
+    for grad, again, ref in zip(got, replay, grads, strict=True):
+        assert torch.equal(grad.view(torch.uint8), again.view(torch.uint8))
+        assert (grad.float() - ref.float()).norm() < 0.01 * ref.float().norm()

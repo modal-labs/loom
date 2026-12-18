@@ -50,9 +50,20 @@ def _forward(
     tl.store(LSE + row * H + h, (peak + tl.log2(denom)) * 0.6931471805599453)
 
 
+class _MQAContext(FunctionCtx[Tensor, Tensor, Tensor, Tensor, Tensor]):
+    regions: tuple[tuple[int, int], ...]
+
+
 class _SparseMQA(Function):
     @staticmethod
-    def forward(ctx: FunctionCtx, q: Tensor, kv: Tensor, indices: Tensor) -> Tensor:
+    def forward(
+        ctx: _MQAContext,
+        q: Tensor,
+        kv: Tensor,
+        indices: Tensor,
+        regions: tuple[tuple[int, int], ...],
+    ) -> Tensor:
+        ctx.regions = regions
         out = torch.empty_like(q)
         lse = q.new_empty(q.shape[:2], dtype=torch.float32)
         _forward[(q.size(0),)](
@@ -72,32 +83,62 @@ class _SparseMQA(Function):
         return out
 
     @staticmethod
-    def backward(ctx: FunctionCtx, dout: Tensor) -> tuple[Tensor, Tensor, None]:
-        from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
-
+    def backward(ctx: _MQAContext, dout: Tensor) -> tuple[Tensor, Tensor, None, None]:
         q, kv, indices, out, lse = ctx.saved_tensors
-        # Treat [K,V] as one 512-wide latent. [Q,0] scores K and [0,dO]
-        # differentiates V. Only O dot dO is needed, so its unused half can
-        # be reconstructed as zero too. Save none of the padding in forward.
-        width = q.size(-1)
-        result = sparse_attention_backward_wrapper(
-            F.pad(q, (0, width)),
-            kv,
-            F.pad(out, (width, 0)),
-            F.pad(dout, (width, 0)),
-            lse,
-            q.new_full((q.size(1),), -torch.inf, dtype=torch.float32),
-            indices,
-            softmax_scale=width**-0.5,
-            deterministic=True,
-            deterministic_dkv_mode="records",
-        )
-        return result["dq"][..., :width], result["dkv"], None
+        # Above 48 MiB of KV, cuDNN stops striding queries across waves of
+        # deterministic dKV writers. Split a large H16 pack at the independent
+        # region boundary nearest the query midpoint to reduce contention.
+        if q.size(1) == 16 and kv.nbytes > 48 << 20 and len(ctx.regions) > 1:
+            nq = nk = 0
+            cuts = []
+            for queries, keys in ctx.regions[:-1]:
+                nq += queries
+                nk += keys
+                cuts.append((nq, nk))
+            i, j = min(cuts, key=lambda cut: abs(2 * cut[0] - q.size(0)))
+            dq0, dkv0 = _backward(
+                q[:i], kv[:j], indices[:i], out[:i], dout[:i], lse[:i]
+            )
+            ids = torch.where(indices[i:] >= 0, indices[i:] - j, -1)
+            dq1, dkv1 = _backward(q[i:], kv[j:], ids, out[i:], dout[i:], lse[i:])
+            return torch.cat((dq0, dq1)), torch.cat((dkv0, dkv1)), None, None
+
+        dq, dkv = _backward(q, kv, indices, out, dout, lse)
+        return dq, dkv, None, None
 
 
-def sparse_mqa(q: Tensor, kv: Tensor, indices: Tensor) -> Tensor:
+def _backward(
+    q: Tensor, kv: Tensor, indices: Tensor, out: Tensor, dout: Tensor, lse: Tensor
+) -> tuple[Tensor, Tensor]:
+    from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
+
+    # Treat [K,V] as one 512-wide latent. [Q,0] scores K and [0,dO]
+    # differentiates V. Only O dot dO is needed, so its unused half can
+    # be reconstructed as zero too. Save none of the padding in forward.
+    width = q.size(-1)
+    lengths = (indices >= 0).sum(-1, dtype=torch.int32) if q.size(1) == 16 else None
+    result = sparse_attention_backward_wrapper(
+        F.pad(q, (0, width)),
+        kv,
+        F.pad(out, (width, 0)),
+        F.pad(dout, (width, 0)),
+        lse,
+        q.new_full((q.size(1),), -torch.inf, dtype=torch.float32),
+        indices,
+        softmax_scale=width**-0.5,
+        topk_length=lengths,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+    return result["dq"][..., :width], result["dkv"]
+
+
+def sparse_mqa(
+    q: Tensor, kv: Tensor, indices: Tensor, *, regions: tuple[tuple[int, int], ...] = ()
+) -> Tensor:
     """[T,H,D] queries, [S,2D] keys and values, and [T,K] absolute row IDs.
 
+    Optional (query count, KV count) pairs describe disjoint packed regions.
     Each row selects at least one key. Unused slots at the end contain -1.
     """
     if not q.is_cuda:
@@ -117,4 +158,6 @@ def sparse_mqa(q: Tensor, kv: Tensor, indices: Tensor) -> Tensor:
         raise ValueError("Sparse MQA expects 16 or 32 BF16 query heads of width 256")
     if pad := -indices.size(-1) % 128:
         indices = F.pad(indices, (0, pad), value=-1)
-    return _SparseMQA.apply(q.contiguous(), kv.contiguous(), indices.contiguous())
+    return _SparseMQA.apply(
+        q.contiguous(), kv.contiguous(), indices.contiguous(), regions
+    )

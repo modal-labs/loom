@@ -146,8 +146,9 @@ class Attention(nn.Module):
             kv, keys = kv.squeeze(2), keys.squeeze(2)
         else:
             pairs = tuple((n, n) for n in docs)
-        ids = self.indexer(x.flatten(0, 1), keys.flatten(0, 1), pairs * kv.size(0))
-        out = sparse_mqa(q, kv.flatten(0, 1), ids)
+        regions = pairs * kv.size(0)
+        ids = self.indexer(x.flatten(0, 1), keys.flatten(0, 1), regions)
+        out = sparse_mqa(q, kv.flatten(0, 1), ids, regions=regions)
         return self.wo(out.reshape(batch, local, -1))
 
 
