@@ -538,6 +538,30 @@ def _check_transposed_replicas(dev: torch.device) -> None:
         pool.close()
 
 
+def _check_duplicate_pulls(dev: torch.device) -> None:
+    from loom.kernels.moe.nvlink import gather_rows, prepare_peer_plan
+
+    group = dist.group.WORLD
+    assert group is not None
+    rank = group.rank()
+    plan = prepare_peer_plan(
+        group, dev, max_rows=16, max_width=272, max_slots=32, max_routes=32
+    )
+    tokens = torch.arange(16 * 272, device=dev).view(16, 272).bfloat16()
+    rows = tokens if rank == 0 else -tokens
+    x, low = rows.split([256, 16], dim=1)
+    plan.stage(x, extra=low)
+    # Two distinct routes from the last remote token, a local row and padding.
+    peer = (1 - rank) << 32
+    source = torch.tensor([peer | 31, 0, -1, peer | 30], device=dev)
+    y, z, *_ = gather_rows(x, low, source, 2, plan, None)
+    plan.synchronize()
+    expected = torch.stack((-rows[-1], rows[0], torch.zeros_like(rows[0]), -rows[-1]))
+    assert torch.equal(
+        torch.cat((y, z), dim=1).view(torch.uint8), expected.view(torch.uint8)
+    )
+
+
 def _bf16_worker(rank: int, store: str) -> None:
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -546,7 +570,11 @@ def _bf16_worker(rank: int, store: str) -> None:
     )
     try:
         _check_transposed_replicas(dev)
-        _check_bf16(dev)
+        # Exercise duplicate inputs and LoRA features with uneven peer lengths.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+            _check_duplicate_pulls(dev)
+            _check_bf16(dev)
     finally:
         dist.destroy_process_group()
 

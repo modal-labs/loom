@@ -24,6 +24,98 @@ if TYPE_CHECKING:
     from .placement import Placement
 
 
+# Small batches benefit more from starting the first gate wave immediately.
+_MIN_STAGE_BYTES = 256 << 20
+
+
+@triton.jit
+def _first_route(
+    Source: tl.tensor, First: tl.tensor, n: tl.tensor, K: tl.constexpr, EP: tl.constexpr
+) -> None:
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    route = tl.load(Source + i, i < n, -1)
+    token = (route & 0xFFFFFFFF) // K
+    peer = (route >> 32).to(tl.int32)
+    # All copies are bitwise identical. Choose one destination deterministically.
+    tl.atomic_min(First + token * EP + peer, i, route >= 0, sem="relaxed")
+
+
+@triton.jit
+def _fetch_tokens(
+    Ptrs: tl.tensor,
+    First: tl.tensor,
+    Out: tl.tensor,
+    Low: tl.tensor,
+    rank: tl.tensor,
+    low_offset: tl.int64,
+    EP: tl.constexpr,
+    W: tl.constexpr,
+    LOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    i = tl.program_id(0)
+    peer = i % (EP - 1)
+    peer += (peer >= rank).to(tl.int32)
+    token = i // (EP - 1)
+    first = tl.load(First + token * EP + peer)
+    if first == 0x7FFFFFFF:
+        return
+    base = tl.load(Ptrs + peer).to(tl.pointer_type(tl.bfloat16))
+    base = tl.multiple_of(base, 16)
+    out = Out + first.to(tl.int64) * W
+    col = tl.arange(0, BLOCK)
+    tl.store(
+        out + col, tl.load(base + token.to(tl.int64) * W + col, col < W, 0), col < W
+    )
+    if LOW:
+        j = tl.arange(0, next_power_of_2(LOW))
+        y = tl.load(base + low_offset + token.to(tl.int64) * LOW + j, j < LOW, 0)
+        target = Low + first.to(tl.int64) * LOW
+        tl.store(target + j, y, j < LOW)
+
+
+def _stage_remote_rows(
+    plan: PeerPlan,
+    source: Tensor,
+    topk: int,
+    out: Tensor,
+    low: Tensor,
+    low_offset: int,
+) -> Tensor | None:
+    """Pull a remote token and its LoRA features into its first expert row.
+
+    Reuse the dispatch output itself. Only an int32 row index per token and
+    peer lives across the gate waves. Packed gates already pull compressed
+    records and don't have a persistent row layout across waves.
+    """
+    ep = plan.group.size()
+    if not 1 < ep <= topk or out.nbytes <= _MIN_STAGE_BYTES:
+        return None
+
+    rank = plan.group.rank()
+    # A peer's last source token may be this rank's only remote assignment.
+    # Index by the shared source capacity, independent of local row count.
+    tokens = plan.max_slots // topk
+    first = source.new_full((tokens, ep), 0x7FFFFFFF, dtype=torch.int32)
+    _first_route[(triton.cdiv(source.numel(), 256),)](
+        source, first, source.numel(), topk, ep
+    )
+    _fetch_tokens[(tokens * (ep - 1),)](
+        plan.pointers,
+        first,
+        out,
+        low,
+        rank,
+        low_offset,
+        ep,
+        out.size(1),
+        low.size(1),
+        next_power_of_2(out.size(1)),
+        num_warps=4,
+    )
+    return first
+
+
 @triton.jit
 def _pull(
     Ptrs: tl.tensor,
@@ -35,22 +127,37 @@ def _pull(
     Low: tl.tensor = None,
     low_offset: tl.int64 = 0,
     LOW: tl.constexpr = 0,
+    First: tl.tensor = None,
+    rank: tl.tensor = 0,
+    EP: tl.constexpr = 1,
+    start: tl.tensor = 0,
 ) -> None:
-    row = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(0).to(tl.int64) + start
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     addr = tl.load(Map + row)
     valid = addr >= 0
     addr = tl.maximum(addr, 0)
-    base = tl.load(Ptrs + (addr >> 32)).to(tl.pointer_type(tl.bfloat16))
+    peer = addr >> 32
+    token = (addr & 0xFFFFFFFF) // K
+    base = tl.load(Ptrs + peer).to(tl.pointer_type(tl.bfloat16))
     if LOW:
-        # The fused path always starts at the aligned symmetric allocation.
         base = tl.multiple_of(base, 16)
-    peer_row = (addr & 0xFFFFFFFF) // K
-    x = tl.load(base + peer_row * W + col, valid & (col < W), 0)
+    ptr = base + token * W
+    shared = base + low_offset + token * LOW
+    if First is not None:
+        # The first remote row was populated before any wave. Never write
+        # it here, as another thread may already be copying from it.
+        first = tl.load(First + token * EP + peer)
+        if valid & (peer != rank) & (first == row):
+            return
+        offset = first.to(tl.int64)
+        ptr = tl.where(peer == rank, ptr, Out + offset * W)
+        if LOW:
+            shared = tl.where(peer == rank, shared, Low + offset * LOW)
+    x = tl.load(ptr + col, valid & (col < W), 0)
     if LOW:
-        # Pull the shared LoRA projections with the same peer lookup as X.
         j = tl.program_id(1) * BLOCK + tl.arange(0, min(BLOCK, next_power_of_2(LOW)))
-        y = tl.load(base + low_offset + peer_row * LOW + j, valid & (j < LOW), 0)
+        y = tl.load(shared + j, valid & (j < LOW), 0)
         tl.store(Low + row * LOW + j, y, j < LOW)
     tl.store(Out + row * W + col, x, col < W)
 
@@ -251,17 +358,24 @@ def gather_rows(
     width = max(out.size(1), low.size(1))
     block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
 
+    first = _stage_remote_rows(plan, source, topk, out, low, low_offset)
+    rank, peers = plan.group.rank(), plan.group.size()
+
     def gather(rows: slice, offsets: Tensor | None) -> None:
         _pull[(out[rows].size(0), triton.cdiv(width, block))](
             plan.pointers,
-            source[rows],
-            out[rows],
+            source,
+            out,
             x.size(1),
             topk,
             block,
-            low[rows],
+            low,
             low_offset,
             low.size(1),
+            First=first,
+            rank=rank,
+            EP=peers,
+            start=rows.start or 0,
             num_warps=4 if block > 2048 else 2,
         )
 

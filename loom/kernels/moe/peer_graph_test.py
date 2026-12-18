@@ -95,16 +95,20 @@ def _worker(rank: int, store: str) -> None:
             expected = run(True)
             plan._peer.checkpoint_routes = True
             torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
-            for _ in range(2):
+            # Force token staging on the same small graph and compare to direct pulls.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+                torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
                 check(run(True), run(False))
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                replayed = run(True)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    replayed = run(True)
             for routes in (ids % e, (ids + 3) % (2 * e)):
                 ids.copy_(routes)
                 graph.replay()
                 check(replayed, run(False))
+                torch.testing.assert_close(replayed, run(True), rtol=0, atol=0)
             stream.synchronize()
             graph.reset()
             del replayed
