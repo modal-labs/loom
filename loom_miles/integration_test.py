@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import sys
+from argparse import Namespace
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -21,7 +23,6 @@ from loom._testing import (
 from loom.kernels.attention._testing import reference_attention
 from loom_miles import patch_miles
 from loom_miles.parallel import initialize_parallelism, parallelism
-from loom_miles.runner import PolicyRunner
 
 
 @reference_attention()
@@ -37,7 +38,9 @@ def _sft_step(rank: int, root: Path) -> None:
     from miles.utils.args.runtime import TrainerConfig
     from miles.utils.arguments import parse_args
     from miles.utils.distributed_utils import init_gloo_group
-    from miles.utils.types import RolloutBatch
+
+    from loom.adapters import parameters_by_slot
+    from loom_miles.runner import PolicyRunner
 
     device = torch.device("cpu")
     patch_miles()
@@ -57,10 +60,20 @@ def _sft_step(rank: int, root: Path) -> None:
         "--calculate-per-token-loss",
         "--clip-grad=0.05",
         "--lora-rank=4",
+        "--multi-lora-n-adapters=2",
         "--target-modules=attn,mlp,unembed",
         "--experts-shared-outer-loras",
     ]
-    (trainer,) = TrainerSpec.slice_configs(parse_args())
+    args = parse_args()
+    assert args.custom_generate_function_path is not None
+    assert args.custom_convert_samples_to_train_data_path is not None
+    assert args.custom_generate_function_path.path == "loom_miles.rollout.generate"
+    assert args.custom_convert_samples_to_train_data_path.path == (
+        "loom_miles.rollout.convert_samples_to_train_data"
+    )
+    assert args.sglang.models[0].update_weights
+    assert args.sglang.common_value("max_loras_per_batch") == 2
+    (trainer,) = TrainerSpec.slice_configs(args)
     config = TrainerConfig.model_validate_json(trainer.model_dump_json())
     assert (
         TrainerSpec.create(config).worker_class == "loom_miles.actor.LoomTrainRayActor"
@@ -93,19 +106,30 @@ def _sft_step(rank: int, root: Path) -> None:
         # Unequal responses, masked tokens and an independent alignment tail.
         docs = [torch.arange(1, 12), torch.arange(12, 19)]
         masks = [torch.tensor([1, 1, 0, 1, 0, 1, 1, 1]), torch.tensor([0, 1, 1])]
-        data: RolloutBatch = dict(
+        data: dict = dict(
             tokens=docs,
             total_lengths=list(map(len, docs)),
             response_lengths=list(map(len, masks)),
             loss_masks=masks,
+            adapter_slots=[0, 1],
+            n_adapters=2,
         )
         iterator = DataIterator(data, micro_batch_size=config.micro_batch_size)
+
+        def pack() -> dict:
+            with patch.object(current_platform, "current_device", return_value=device):
+                return get_batch(
+                    iterator.reset(),
+                    ["tokens", "total_lengths", "response_lengths", "loss_masks"],
+                    pad_multiplier=8,
+                    get_position_ids=True,
+                )
+
         with patch.object(current_platform, "current_device", return_value=device):
             (count,) = _count_step_loss_tokens(iterator, [1])
-            batch = get_batch(
-                iterator.reset(), list(data), pad_multiplier=8, get_position_ids=True
-            )
+        batch = pack()
         assert batch["cu_seqlens_host"] == (0, 12, 20, 32)
+        assert batch["adapter_token_counts"].tolist() == [6, 10]
         (score,) = runner.forward_only_step(
             iter([batch]), lambda logits, _: {"logits": logits}
         )
@@ -131,8 +155,10 @@ def _sft_step(rank: int, root: Path) -> None:
         assert all(p.grad is None for p in model.parameters())
 
         losses = []
-        for ids, mask in zip(docs, masks, strict=True):
-            logits = ref(ids[None])[0, -len(mask) - 1 : -1]
+        for slot, (ids, mask) in enumerate(zip(docs, masks, strict=True)):
+            logits = ref(ids[None], adapter_slots=torch.full_like(ids[None], slot))[
+                0, -len(mask) - 1 : -1
+            ]
             nll = F.cross_entropy(logits, ids[-len(mask) :], reduction="none")
             losses.append(nll[mask.bool()])
         expected = torch.cat(losses).mean()
@@ -140,26 +166,48 @@ def _sft_step(rank: int, root: Path) -> None:
         loss = log["values"][1]
         dist.all_reduce(loss)
         torch.testing.assert_close(loss / count, expected)
-        norm = torch.nn.utils.clip_grad_norm_(
-            ref.parameters(), config.backend.clip_grad
+        serial_optimizer = torch.optim.AdamW(
+            p for p in ref.parameters() if p.requires_grad
         )
-        assert norm > config.backend.clip_grad
-        assert metrics.grad_norm == pytest.approx(norm.item(), rel=2e-5)
+        norms = [
+            torch.nn.utils.clip_grad_norm_(params, config.backend.clip_grad).item()
+            for params in parameters_by_slot(ref, serial_optimizer)
+        ]
+        assert len(norms) == 2 and min(norms) > config.backend.clip_grad
+        assert metrics.grad_norm == pytest.approx(math.hypot(*norms), rel=2e-5)
         owned = set(model.expert_sharded_parameters())
-        head_weight = model.get_parameter("lm_head.lora_B.weight")
-        assert owned and isinstance(head_weight, DTensor)
+        # FSDP shards the base while Loom reduces multi-adapter gradients.
+        assert owned and isinstance(model.get_parameter("lm_head.weight"), DTensor)
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             grad = gradients[name]
-            if isinstance(grad, DTensor):
-                grad = grad.full_tensor()
             target = ref.get_parameter(name).grad
             assert target is not None, name
             if p in owned:
                 target = target.chunk(layout.ep)[rank]
             torch.testing.assert_close(grad, target, rtol=2e-5, atol=1e-7, msg=name)
-        assert head_weight.to_local().count_nonzero()
+        assert model.get_parameter("lm_head.lora_B.weight").count_nonzero()
+
+        # A slot 1 update must leave slot 0's weights, moments and step counters intact.
+        idle, active = parameters_by_slot(model, runner.optimizer)
+        assert all(runner.optimizer.state[p]["step"].item() == 1 for p in idle)
+
+        def snapshot() -> list[torch.Tensor]:
+            return [
+                t.detach().clone()
+                for p in idle
+                for t in (p, *runner.optimizer.state[p].values())
+            ]
+
+        before = snapshot()
+        data["adapter_slots"] = [1, 1]
+        runner.forward_backward_step(
+            iter([pack()]), partial(_step_loss, config, 1, count)
+        )
+        runner.apply_step()
+        assert all(runner.optimizer.state[p]["step"].item() == 2 for p in active)
+        torch.testing.assert_close(snapshot(), before, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
@@ -176,6 +224,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
     from miles.utils.distributed_utils import init_gloo_group
 
     from loom_miles.actor import LoomTrainRayActor
+    from loom_miles.runner import PolicyRunner
 
     device = torch.device("cpu")
     patch_miles()
@@ -258,7 +307,7 @@ def _policy_scoring(rank: int, root: Path) -> None:
                 ) as scoring,
             ):
                 data = prepare_rollout_data(
-                    config, process_rollout_data_shard(config, shard)
+                    Namespace(**dict(config)), process_rollout_data_shard(config, shard)
                 )
                 iterator, schedule = actor._score_rollout(runner, data)
                 actor._forward_backward_steps(

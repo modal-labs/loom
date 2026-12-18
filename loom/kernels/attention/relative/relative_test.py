@@ -96,6 +96,103 @@ def test_relative_attention_context_parallel(tmp_path: Path) -> None:
     run_cpu_workers(_check_cp, (tmp_path / "gloo").as_uri())
 
 
+@pytest.mark.gpu(sm=(100, 103))
+def test_large_relative_bias_keeps_forward_order() -> None:
+    # Inkling Small fits one forward call here, but the backward bias with
+    # guard rows exceeds 2^31 entries. Check the last head's final queries.
+    torch.manual_seed(706)
+    tokens = 21760
+
+    def rows(heads: int, width: int) -> Tensor:
+        return torch.randn(2, tokens, heads, width, device="cuda", dtype=torch.bfloat16)
+
+    q, k, v = rows(48, 128), rows(8, 128), rows(8, 128)
+    r = rows(48, 16).requires_grad_()
+    bank = torch.randn(16, 1024, device="cuda", dtype=q.dtype) * 0.25
+
+    def run(batch: slice) -> tuple[Tensor, Tensor, Tensor]:
+        out, lse = relative.relative_attention(
+            q[batch],
+            k[batch],
+            v[batch],
+            r[batch],
+            bank,
+            torch.arange(tokens, device="cuda")[None],
+            window=1024,
+            documents=(tokens,),
+        )
+        tail = out[-1, -128:]
+        (dr,) = torch.autograd.grad(tail.sum(), r)
+        return tail, lse[-1, -128:], dr[-1, -128:]
+
+    with _deterministic_training():
+        out, lse, grad = run(slice(None))
+        ref, logs, target = run(slice(-1, None))
+    torch.testing.assert_close((out, lse), (ref, logs), rtol=0, atol=0)
+    assert (grad - target).float().norm() < 0.01 * target.float().norm()
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("window", [1024, None])
+@torch.no_grad()
+def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
+    """Moving the CP cut must preserve both the value and sink normalizer."""
+    torch.manual_seed(722)
+    tokens = 2570
+    packed = PackedDocuments.from_lengths((tokens,), "cuda")
+    pos = packed.position_ids
+    group = Mock(spec=dist.ProcessGroup)
+    group.size.return_value, group.rank.return_value = 2, 1
+
+    def rows(*shape: int) -> Tensor:
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+
+    q, k, v = rows(1, tokens, 8, 128), rows(1, tokens, 2, 128), rows(1, tokens, 2, 128)
+    r, bank = rows(1, tokens, 8, 16), rows(16, 1024) * 0.25
+    reference = relative.relative_attention(
+        q, k, v, r, bank, pos, window=window, documents=(tokens,)
+    )
+    for length in (127, 1025):
+        prefix = relative.relative_attention(
+            q[:, :length],
+            k[:, :length],
+            v[:, :length],
+            r[:, :length],
+            bank,
+            pos[:, :length],
+            window=window,
+            documents=(length,),
+        )
+        for actual, expected in zip(prefix, reference, strict=True):
+            torch.testing.assert_close(actual, expected[:, :length], rtol=0, atol=0)
+    start = tokens // 2
+    cp = ContiguousShard(group, pos[:, start:], packed, start, tokens, (start, start))
+
+    def halo(
+        exchange: relative.HaloExchange, _k: Tensor, _v: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        return k[:, start - exchange.size :], v[:, start - exchange.size :]
+
+    with (
+        patch.object(relative, "gather_kv", return_value=(k, v)),
+        patch.object(
+            relative.HaloExchange, "window_kv", autospec=True, side_effect=halo
+        ),
+    ):
+        local = relative.relative_attention(
+            q[:, start:],
+            k[:, start:],
+            v[:, start:],
+            r[:, start:],
+            bank,
+            cp.position_ids,
+            window=window,
+            context_parallel=cp,
+        )
+    for actual, expected in zip(local, reference, strict=True):
+        torch.testing.assert_close(actual, expected[:, start:], rtol=0, atol=0)
+
+
 @pytest.mark.gpu(sm=(90, 100, 103))
 @pytest.mark.parametrize("frozen_bank", [True, False])
 def test_distant_relative_attention(frozen_bank: bool) -> None:
@@ -121,7 +218,7 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
     differentiable = inputs[:-1] if frozen_bank else inputs
     # The CPU test covers the collective. Supply its resulting KV span on one GPU.
     with (
-        patch.object(relative.GatherKV, "apply", return_value=(k, v)),
+        patch.object(relative, "gather_kv", return_value=(k, v)),
         _deterministic_training(),
     ):
         # Force one KV group per call to exercise head chunking under checkpointing.

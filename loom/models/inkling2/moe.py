@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import require_training_gpu
+from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.inkling_quant import InklingPackedWeight
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
@@ -23,6 +24,31 @@ if TYPE_CHECKING:
     from loom.parallelism import ExpertParallel
 
     from .checkpoint import Inkling2Config
+
+
+class _RouterProjection(Function):
+    """Accumulate frozen BF16 router projections in a fixed FP32 order."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx[Tensor], x: Tensor, weight: Tensor) -> Tensor:
+        ctx.save_for_backward(weight)
+        # Inkling's sampler sums 1,024-column partials for wide projections.
+        # A full FP32 GEMM can choose different splits as the prefix grows.
+        experts, width = weight.shape
+        rows = x.reshape(-1, width)
+        block = 1024 if width >= 2560 and experts not in (1, 2, 4) else width
+        scores = torch.mm(rows[:, :block], weight[:, :block].T, out_dtype=torch.float32)
+        for start in range(block, width, block):
+            cols = slice(start, start + block)
+            scores.add_(
+                torch.mm(rows[:, cols], weight[:, cols].T, out_dtype=torch.float32)
+            )
+        return scores.view(*x.shape[:-1], experts)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx[Tensor], grad: Tensor) -> tuple[Tensor, None]:
+        (weight,) = ctx.saved_tensors
+        return (grad @ weight.float()).to(weight.dtype), None
 
 
 class _Gate(nn.Module):
@@ -44,7 +70,14 @@ class _Gate(nn.Module):
         # to the router input even though the router itself is frozen.
         # Autocast can narrow even explicitly FP32 operands and change top-k.
         with torch.autocast(x.device.type, enabled=False):
-            scores = F.linear(x.float(), self.weight.float()).sigmoid()
+            if (
+                x.is_cuda
+                and x.dtype == self.weight.dtype == torch.bfloat16
+                and not self.weight.requires_grad
+            ):
+                scores = _RouterProjection.apply(x, self.weight).sigmoid()
+            else:
+                scores = F.linear(x.float(), self.weight.float()).sigmoid()
         ids = (scores + self.bias).topk(self.topk, sorted=False).indices
         selected = scores.gather(-1, ids)
         weights = selected / (selected.sum(-1, keepdim=True) + 1e-20)

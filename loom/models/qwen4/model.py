@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
+from loom.kernels.hyper_connection import inject
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
@@ -18,12 +19,11 @@ from ..qwen3_5.moe import SparseMoE
 from ..qwen3_5.sparse import Qwen3_5Moe
 from .attention import Attention
 from .ple import PLE
-from .residual import HyperConnection, inject
+from .residual import HyperConnection
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.multimodal import ImageBatch
     from loom.train import TrainingConfig
 
 
@@ -45,15 +45,17 @@ class Layer(nn.Module):
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
         cp = inputs.layout.shard
         if self.ple is not None:
-            hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
+            hidden = hidden + self.ple(
+                hidden, inputs.ids, inputs.positions, cp, inputs.packed
+            )
         x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
-            with inputs.layout.attention_input(x) as (rows, shard):
-                update = self.self_attn(
-                    rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
-                )
+            rows, shard = inputs.layout.attention_input(x)
+            update = self.self_attn(
+                rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
+            )
             update = inputs.layout.to_contiguous(update)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
@@ -71,8 +73,8 @@ class Qwen4Decoder(Decoder):
         self.streams = c.hc_count
         self.hyper_connection_mixer = HyperConnection(c, use_combine=False)
 
-    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
-        return super().embed(ids, images).repeat(1, 1, self.streams)
+    def expand_streams(self, hidden: Tensor) -> Tensor:
+        return hidden.repeat(1, 1, self.streams)
 
     def finish(self, hidden: Tensor) -> Tensor:
         return self.hyper_connection_mixer(hidden)[0]

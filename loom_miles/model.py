@@ -192,8 +192,8 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         # EP1 tensor so different experts have different initial rows and
         # later shared factors see the same RNG state at every EP degree.
         owner = (
-            model.get_submodule(name.removesuffix(".expert_lora.down_A"))
-            if name.endswith(".expert_lora.down_A")
+            model.get_submodule(name.partition(".expert_lora.")[0])
+            if ".expert_lora." in name and name.endswith(".down_A")
             else None
         )
         target = (
@@ -216,8 +216,8 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
 
 def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
     """Load checkpoint tensors and apply the requested trainable targets."""
-    if args.lora_adapter_path or args.multi_lora:
-        raise ValueError("Loom supports one new LoRA adapter or a training checkpoint")
+    if args.lora_adapter_path:
+        raise ValueError("Use --load to resume a Loom training checkpoint")
     model = _load(
         args.ref_load if reference else args.hf_checkpoint,
         device,
@@ -239,11 +239,12 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
     if reference:
         model.requires_grad_(False)
     elif adapter:
+        adapters = (adapter,) * (getattr(args, "multi_lora_n_adapters", 0) or 1)
         if isinstance(model, (Glm5, DeepseekV41)):
             # Neither Megatron nor SGLang adapts these routed expert banks.
-            attach_configured_lora(model, (adapter,))
+            attach_configured_lora(model, adapters)
         else:
-            model.attach_adapters((adapter,))
+            model.attach_adapters(adapters)
         _initialize_lora(model, args.lora_A_init_method)
     return model.train(not reference)
 
@@ -313,8 +314,9 @@ def policy_tflops(
 ) -> float:
     """Miles supplies global unpadded lengths and expects per-GPU policy TFLOPs."""
     adapters = model.lora_adapters
-    if len(adapters) > 1 or adapters == (None,):
-        raise ValueError("Miles FLOP accounting requires a single adapter per job")
+    # Every token uses one adapter of the same rank and targets, regardless of slot.
+    if adapters and (adapters[0] is None or any(a != adapters[0] for a in adapters)):
+        raise ValueError("Miles FLOP accounting requires uniform adapters")
     batch = FlopBatch(
         lengths=tuple(seq_lens),
         lora=adapters[0] if adapters else None,

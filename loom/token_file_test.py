@@ -316,6 +316,33 @@ def test_simultaneous_packs_balance_aligned_documents_and_preserve_targets() -> 
     assert sorted(seen) == list(range(len(lengths)))
 
 
+def test_preferred_pack_alignment_preserves_targets_and_budget() -> None:
+    lengths = (8193, 8099)
+    # Align each CP2 shard to 64 rows only if the original pack still fits.
+    rows = _ragged_rows(lengths)
+    for cap, expected in ((16512, (8320, 8192)), (16384, (8196, 8100))):
+        layout, widths, (start, _), _ = plan_packed_batches(
+            lengths, lengths, cap, 1, 0, alignment=4, preferred_alignment=128
+        )
+        assert layout == [lengths] and widths == [expected]
+        (batch,) = file_microbatches(
+            rows, layout, start, cap, "cpu", packed_widths=widths
+        )
+        assert batch.packed is not None and batch.packed.real_lengths == lengths
+        assert batch.loss_mask is not None
+        actual = batch.input_ids[batch.loss_mask]
+        assert torch.equal(
+            actual, torch.cat((torch.arange(1, 8193), torch.arange(8194, 16292)))
+        )
+
+    # Many short documents would spend more time on padding than exchange.
+    short = (13,) * 16
+    _, widths, _, _ = plan_packed_batches(
+        short, short, 4096, 1, 0, alignment=4, preferred_alignment=128
+    )
+    assert widths == [(16,) * len(short)]
+
+
 def test_partial_packs_balance_concurrent_calls_across_dp() -> None:
     # Three greedy packs need four nonempty calls, with six tokens per pack possible.
     lengths = [2] * 6 + [6, 6]

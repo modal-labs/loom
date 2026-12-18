@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import accumulate
+
 import torch
 from torch import Tensor
 from torch.nn import functional as F
@@ -52,74 +54,78 @@ def select_indices(
     weights: Tensor,
     *,
     ratio: int,
-    start: int,
+    ranges: tuple[tuple[int, int], ...],
+    key_lengths: tuple[int, ...] = (),
     topk: int = 512,
     candidate_blocks: Tensor | None = None,
     produce_candidates: bool = False,
     block_size: int = 8,
     topk_blocks: int = 2048,
 ) -> tuple[Tensor, Tensor | None]:
-    """Rank one document's keys for a CP slice starting at token `start`.
+    """Rank compressed keys for packed document-local CP ranges [start, end).
 
-    Inputs are [T,H,D] queries, [S,D] keys and [T,H] scaled head weights.
-    Both the selected positions and optional candidate block IDs are relative
-    to this document, with -1 for padding. None means every block is eligible.
+    Queries [T,H,D] and head weights [T,H] follow the ranges in order. Keys
+    [S,D] contain one compressed prefix per range. IDs are document-relative
+    with -1 for padding, including the optional candidate block IDs.
     """
-    rows, width = q.size(0), k.size(0)
-    if start < 0 or ratio <= 0 or (start + rows) // ratio > width:
+    rows = q.size(0)
+    key_lengths = key_lengths or (k.size(0),)
+    if ratio <= 0 or any(
+        not 0 <= lo <= hi or hi // ratio > n
+        for (lo, hi), n in zip(ranges, key_lengths, strict=True)
+    ):
         raise ValueError("The key pool must cover every visible compressed position")
-    count = min(topk, width)
-    lengths = (
-        torch.arange(start + 1, start + rows + 1, dtype=torch.int32, device=q.device)
-        // ratio
-    )
-    visible = (start + rows) // ratio
+    queries = tuple(hi - lo for lo, hi in ranges)
+    if sum(queries) != rows or sum(key_lengths) != k.size(0):
+        raise ValueError("Packed ranges must cover all queries and keys")
+    # cuDNN requires 16-byte alignment. K offsets are passed directly, so
+    # put them first. Q offsets and starts get fresh storage on each strip.
+    cu_k, cu_q, starts = torch.tensor(
+        [
+            tuple(accumulate(key_lengths, initial=0)),
+            tuple(accumulate(queries, initial=0)),
+            (*[lo for lo, _ in ranges], 0),
+        ],
+        device="cpu",
+        dtype=torch.int32,
+    ).to(q.device, non_blocking=True)
+    starts = starts[:-1]
+    row = torch.arange(rows, dtype=torch.int32, device=q.device)
+    segment = torch.bucketize(row, cu_q[1:], right=True)
+    lengths = (row + 1 + (starts - cu_q[:-1])[segment]) // ratio
+    visible = max(hi // ratio for _, hi in ranges)
     prune = produce_candidates and visible > block_size * topk_blocks
-    selected = lengths.new_empty((rows, count))
-    k = k[:visible]
-    first = 0
-    if candidate_blocks is None and not prune:
-        # Early rows keep every causal key. No score or sort is needed.
-        first = min(rows, max(0, (count + 1) * ratio - 1 - start))
-        if first:
-            positions = torch.arange(count, dtype=torch.int32, device=q.device)
-            selected[:first] = torch.where(
-                positions < lengths[:first, None], positions, -1
-            )
-        if first == rows:
-            return selected, None
-        # TMA writes FP32 scores with a 16-byte aligned pitch. Pad the
-        # compact keys once to avoid copying every score strip to unpad
-        # it. The per-row lengths exclude the extra keys from selection.
-        if pad := -visible % 4:
-            k = F.pad(k, (0, 0, 0, pad))
-        k = k.contiguous()
+    if visible <= topk and not prune and candidate_blocks is None:
+        positions = torch.arange(topk, dtype=torch.int32, device=q.device)
+        return torch.where(positions < lengths[:, None], positions, -1), None
 
     from cudnn.deepseek_sparse_attention import indexer_forward_wrapper
 
-    candidates = None
-    if prune:
-        candidates = lengths.new_empty((rows, topk_blocks))
-
-    # cuDNN fuses QK, ReLU, the weighted head sum and the ratio-causal
-    # mask. Budget 256 MiB per strip, halved for two-stage selection.
+    selected = lengths.new_empty((rows, topk))
+    candidates = lengths.new_empty((rows, topk_blocks)) if prune else None
+    # Bound the score workspace to 256 MiB. Clip every document's Q range
+    # to the strip and advance its causal offset by the omitted row count.
     elements = 1 << (25 if candidate_blocks is not None or prune else 26)
-    step = max(1, elements // k.size(0))
-    for lo in range(first, rows, step):
+    step = max(1, elements // max(key_lengths))
+    for lo in range(0, rows, step):
         chunk = slice(lo, lo + step)
-        offsets = lengths.new_full((1,), start + lo)
+        size = min(rows - lo, step)
         scores = indexer_forward_wrapper(
-            q[chunk].unsqueeze(0),
-            k[None, :, None],
-            weights[chunk].unsqueeze(0),
+            q[chunk],
+            k[:, None],
+            weights[chunk],
             ratio=ratio,
-            q_causal_offsets=offsets,
-        )["scores"].squeeze(0)
+            cu_seqlens_q=(cu_q - lo).clamp_(0, size),
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=min(max(queries), size),
+            max_seqlen_k=max(key_lengths),
+            q_causal_offsets=starts + (lo - cu_q[:-1]).clamp_min_(0),
+        )["scores"]
         limits = lengths[chunk]
         if candidate_blocks is not None:
             ids = candidate_blocks[chunk]
             compact, valid = _compact(scores, limits, ids, block_size)
-            local = _topk(compact, valid, count)
+            local = _topk(compact, valid, topk)
             block = ids.gather(1, local.clamp_min(0) // block_size)
             positions = block * block_size + local % block_size
             selected[chunk] = torch.where(local < 0, -1, positions)
@@ -128,6 +134,6 @@ def select_indices(
                 blocks = _block_scores(scores, limits, block_size)
                 block_lengths = (limits + block_size - 1) // block_size
                 candidates[chunk] = _topk(blocks, block_lengths, topk_blocks)
-            selected[chunk] = _topk(scores, limits, count)
+            selected[chunk] = _topk(scores, limits, topk)
         del scores
     return selected, candidates

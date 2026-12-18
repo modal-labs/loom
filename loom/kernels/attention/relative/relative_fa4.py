@@ -20,7 +20,6 @@ def _relative_key_stripes(
     Table: tl.tensor,
     Positions: tl.tensor,
     Bias: tl.tensor,
-    prefix: tl.tensor,
     H: tl.constexpr,
     W: tl.constexpr,
     R: tl.constexpr,
@@ -28,13 +27,12 @@ def _relative_key_stripes(
     N: tl.constexpr,
     K: tl.constexpr,
 ) -> None:
-    # Rotate the learned lag table into key order during projection. In the
-    # first document CP may have discarded keys before the visible window.
+    # Rotate the learned lag table into document-relative key order.
     t = tl.program_id(0)
     h = tl.program_id(2) * M + tl.arange(0, M)
     j = tl.program_id(1) * N + tl.arange(0, N)
     i = tl.arange(0, K)
-    p = tl.minimum(tl.load(Positions + t), t + prefix)
+    p = tl.load(Positions + t)
     row = tl.load(
         Rows + (t * H + h[:, None]) * R + i[None, :],
         (h[:, None] < H) & (i[None, :] < R),
@@ -64,7 +62,7 @@ def _relative_score(
     row = seqlen_info.offset_q + q_idx[0]
     key = kv_idx[0]
     stripe = (key >> 5) & (bias.shape[2] - 1)
-    src = bias[row >> 4, h_idx[0], stripe, row & 15, None]
+    src = bias[cutlass.Int64(row >> 4), h_idx[0], stripe, row & 15, None]
     ptr = (src.iterator + (key & 16)).align(16)
     values = cute.make_rmem_tensor((16,), cutlass.BFloat16)
     cute.autovec_copy(cute.make_tensor(ptr, cute.make_layout((16,))), values)
@@ -81,12 +79,11 @@ def relative_fa4_forward(
     rows: Tensor,
     bank: Tensor,
     pos: Tensor,
-    lengths: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
 ) -> tuple[Tensor, Tensor]:
     _, tokens, heads, _ = q.shape
     rank, width = bank.shape
-    prefix = k.size(1) - tokens
-    kv_lengths = (lengths[0] + prefix, *lengths[1:])
+    lengths, kv_lengths = zip(*pairs, strict=True)
     bias = rows.new_empty((triton.cdiv(tokens, 16), heads, width // 32, 16, 32))
     m, n, warps = (32, 64, 1) if heads <= 32 else (64, 128, 2)
     _relative_key_stripes[(tokens, width // n, triton.cdiv(heads, m))](
@@ -94,7 +91,6 @@ def relative_fa4_forward(
         bank.T.contiguous(),
         pos,
         bias,
-        prefix,
         heads,
         width,
         rank,
@@ -103,14 +99,17 @@ def relative_fa4_forward(
         max(16, next_power_of_2(rank)),
         num_warps=warps,
     )
+    # A single query tile rounds the FP32 log normalizer differently.
+    # Raise the scheduling bound without changing the actual sequence.
     out, lse = flash_attn_varlen_func(
         q[0],
         k[0],
         v[0],
         cu_seqlens_q=_offsets(lengths, q.device),
         cu_seqlens_k=_offsets(kv_lengths, q.device),
-        max_seqlen_q=max(lengths),
-        max_seqlen_k=max(kv_lengths),
+        max_seqlen_q=max(512, *lengths),
+        max_seqlen_k=max(512, *kv_lengths),
+        disable_scheduler_metadata=True,
         causal=True,
         window_size=_window_size(width),
         pack_gqa=False,

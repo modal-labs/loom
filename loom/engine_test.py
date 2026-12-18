@@ -9,15 +9,19 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loom._testing import build_test_gpt_oss
 from loom.engine import (
     Microbatch,
     PackedDocuments,
+    _align_packed_batch,
     _deterministic,
+    _lora_matmul,
     train_step,
 )
+from loom.kernels.attention._testing import reference_attention
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.head import chunked_target_logprobs
-from loom.train import Trainer, temporary_update
+from loom.train import Trainer, TrainingConfig, sft_step, temporary_update
 
 
 class TokenClassifier(nn.Module):
@@ -42,6 +46,18 @@ def test_packed_loss_excludes_padding_and_document_boundaries() -> None:
     assert ids[batch.loss_mask].tolist() == [1, 5, 6]
     masked = Microbatch(ids, packed=packed, loss_mask=ids.ne(5))
     assert ids[masked.loss_mask].tolist() == [1, 6]
+
+
+def test_sr_seed_survives_padding() -> None:
+    ids = torch.arange(12).view(1, -1)
+    packed = PackedDocuments.from_lengths((2, 7, 3), "cpu")
+    batch = Microbatch(ids, packed=packed, sr_seed=2**64 - 1)
+    assert (
+        _align_packed_batch(batch, alignment=4, pad_token_id=0).sr_seed == batch.sr_seed
+    )
+    for invalid in (-1, 2**64, True):
+        with pytest.raises(ValueError, match="sr_seed"):
+            Microbatch(ids, sr_seed=invalid)
 
 
 def test_packed_microbatch_expands_document_slots_including_physical_padding() -> None:
@@ -117,6 +133,63 @@ def assert_update_agrees(model: torch.nn.Module, reference: torch.nn.Module) -> 
         torch.testing.assert_close(updated, expected)
 
 
+@pytest.mark.parametrize(("chunk", "expected"), [(None, 4096), (0, 0), (3, 3)])
+@reference_attention()
+def test_sft_head_chunk_size_without_cp(chunk: int | None, expected: int) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    batch = Microbatch(torch.arange(8)[None])
+    calls = []
+
+    def observe(
+        module: nn.Module, inputs: tuple, kwargs: dict, output: torch.Tensor
+    ) -> None:
+        calls.append((kwargs.get("head_chunk_size", 0), output.shape))
+
+    with (
+        Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer,
+        model.register_forward_hook(observe, with_kwargs=True),
+    ):
+        trainer.forward_backward(batch)
+        trainer.zero_grad()
+        sft_step(trainer, [batch])
+        train_step(model, trainer.optimizer, [batch], head_chunk_size=chunk)
+    # The chunked SFT head returns a scalar loss directly.
+    shape = () if expected else (1, 8, model.vocab_size)
+    assert calls == [(expected, shape)] * 3
+
+
+@pytest.mark.parametrize("chunk", [None, 0, 3])
+@reference_attention()
+def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    ids = torch.arange(8)[None]
+    batch = Microbatch(ids)
+    with Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer:
+        with torch.no_grad():
+            expected = model(ids)
+            if chunk:
+                expected = (
+                    expected[:, :-1]
+                    .log_softmax(-1)
+                    .gather(-1, ids[:, 1:, None])
+                    .squeeze(-1)
+                )
+
+        def objective(output: torch.Tensor, local_batch: dict) -> torch.Tensor:
+            torch.testing.assert_close(output, expected)
+            return output.sum()
+
+        torch.testing.assert_close(trainer.forward(batch), expected)
+        trainer.forward_backward(batch, objective)
+
+
+def test_sft_defaults_to_logits_for_plain_modules() -> None:
+    model = nn.Embedding(8, 8)
+    batch = Microbatch(torch.arange(8)[None])
+    result = train_step(model, torch.optim.SGD(model.parameters()), [batch])
+    assert result.target_tokens == 7
+
+
 @pytest.mark.parametrize("chunk", [0, 3])
 def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     torch.manual_seed(1)
@@ -163,6 +236,25 @@ def test_zero_targets_rejected_before_optimizer_step() -> None:
     with pytest.raises(ValueError, match="at least one selected"):
         train_step(model, optimizer, batches_for_rank(1))
     assert not optimizer.state
+
+
+@pytest.mark.gpu
+def test_lora_matmul_restores_host_options_on_error() -> None:
+    cuda = torch.backends.cuda
+
+    def settings() -> tuple[object, bool, bool]:
+        return (
+            cuda.preferred_blas_library(),
+            cuda.matmul.allow_bf16_reduced_precision_reduction,
+            cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+        )
+
+    torch.cuda.init()
+    previous = settings()
+    with pytest.raises(RuntimeError, match="injected"), _lora_matmul():
+        assert settings()[1:] == (False, False)
+        raise RuntimeError("injected")
+    assert settings() == previous
 
 
 def test_actor_callbacks_control_objective_and_update() -> None:

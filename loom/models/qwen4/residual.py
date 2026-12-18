@@ -19,7 +19,6 @@ from loom.kernels.hyper_connection import (
     stream_grad,
     supports_streams,
 )
-from loom.kernels.hyper_connection import inject as inject
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig

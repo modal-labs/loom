@@ -5,7 +5,7 @@ import torch
 
 from loom.kernels.attention.relative.relative_test import reference_attention
 
-from .attention import Attention
+from .attention import Attention, Sequence
 from .checkpoint import Inkling2Config
 
 
@@ -37,9 +37,12 @@ def test_packed_attention_matches_independent_documents(local: bool) -> None:
     )
     variables = (*inputs, *layer.parameters())
     with reference_attention():
-        packed = layer(*inputs, torch.cat(picks, dim=1))
+        offsets = torch.cat(picks, dim=1)
+        packed = layer(*inputs, Sequence(offsets + 7, offsets))
+        if not local:
+            assert not torch.equal(packed, layer(*inputs, Sequence(offsets, offsets)))
         outputs = [
-            layer(*xyz, pos)
+            layer(*xyz, Sequence(pos + 7, pos))
             for xyz, pos in zip(
                 zip(*(x.split(widths, 1) for x in inputs), strict=True),
                 picks,

@@ -6,10 +6,10 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import accumulate, repeat
 from time import perf_counter
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -26,6 +26,9 @@ from .parallelism import (
     ExpertParallel,
     expert_shards,
 )
+
+if TYPE_CHECKING:
+    from .layers.adapter_routing import AdapterRouting
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -122,6 +125,28 @@ class StepMetrics:
 _deterministic = cast(
     torch.utils.deterministic._Deterministic, torch.utils.deterministic
 )
+
+
+@contextmanager
+def _lora_matmul() -> Generator[None]:
+    """Keep a single FP32 accumulation over K regardless of the BF16 row count."""
+    if not torch.cuda.is_initialized():
+        yield
+        return
+    cuda = torch.backends.cuda
+    previous = cuda.preferred_blas_library()
+    reduction = (
+        cuda.matmul.allow_bf16_reduced_precision_reduction,
+        cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    try:
+        # Even deterministic cuBLAS can select split-K for shorter packs.
+        cuda.preferred_blas_library("cublaslt")
+        cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        yield
+    finally:
+        cuda.matmul.allow_bf16_reduced_precision_reduction = reduction
+        cuda.preferred_blas_library(previous)
 
 
 @contextmanager
@@ -279,6 +304,18 @@ class PackedDocuments:
         return mask.to(self.position_ids.device)
 
     @classmethod
+    def single(
+        cls, width: int, device: torch.device | str, *, real_length: int | None = None
+    ) -> PackedDocuments:
+        """Represent a plain row, repeating its last position in CP padding."""
+        positions = torch.arange(width, device=device)
+        if real_length is None:
+            real_length = width
+        elif real_length < width:
+            positions.clamp_max_(real_length - 1)
+        return cls((width,), positions[None], real_lengths=(real_length,))
+
+    @classmethod
     def from_lengths(
         cls,
         lengths: Sequence[int],
@@ -305,6 +342,9 @@ class Microbatch:
 
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
+
+    Set sr_seed to replay stochastic rounding in the LoRA expert backward
+    pass. By default, each call draws from the checkpointed generator.
     """
 
     input_ids: Tensor
@@ -312,6 +352,7 @@ class Microbatch:
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
     images: tuple[ImageFeatures | None, ...] | None = None
+    sr_seed: int | None = field(default=None, kw_only=True)
     _images: ImageBatch | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -353,10 +394,14 @@ class Microbatch:
             ):
                 raise ValueError("packed positions must match the single input row")
             valid = self.packed.target_mask()
+        widths = self.packed.physical_lengths if self.packed else None
+        count = len(widths or ids)
+        if self.sr_seed is not None and (
+            type(self.sr_seed) is not int or not 0 <= self.sr_seed < 2**64
+        ):
+            raise ValueError("sr_seed must be an unsigned 64-bit integer")
         if self.images is not None:
-            if len(self.images) != (
-                len(self.packed.physical_lengths) if self.packed else len(ids)
-            ):
+            if len(self.images) != count:
                 raise ValueError("Expected one image entry per document")
             if any(doc is not None for doc in self.images):
                 images = ImageBatch.pack(self.images, ids, self.packed)
@@ -380,8 +425,7 @@ class Microbatch:
                 raise ValueError(
                     "adapter_slots must contain integer IDs on the token device"
                 )
-            widths = self.packed.physical_lengths if self.packed else None
-            if slots.ndim != 1 or slots.numel() != len(widths or ids):
+            if slots.ndim != 1 or slots.numel() != count:
                 raise ValueError("expected one adapter slot per document")
             values = tuple(slots.tolist())
             if any(slot < 0 for slot in values):
@@ -434,6 +478,7 @@ def _align_packed_batch(
         ),
         batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
         images=batch.images,
+        sr_seed=batch.sr_seed,
     )
 
 
@@ -717,6 +762,58 @@ def _validate_inputs(
     return total
 
 
+def _document_routing(
+    module: nn.Module,
+    batch: Microbatch,
+    prepared: dict,
+    context_group: dist.ProcessGroup | None,
+) -> AdapterRouting | None:
+    """Compute local adapter spans once from validated, sorted document lengths."""
+    if not getattr(module, "lora_adapters", ()):
+        return None
+    from .layers.adapter_routing import AdapterRouting
+
+    degree = context_group.size() if context_group is not None else 1
+    ids = prepared["input_ids"]
+    cp = prepared["context_parallel"]
+    packed = cp.packed if cp is not None else prepared["packed"]
+    if cp is not None and packed is None and ids.size(0) == 1:
+        packed = PackedDocuments.single(
+            cp.global_length, ids.device, real_length=batch.input_ids.size(1)
+        )
+        prepared["context_parallel"] = replace(cp, packed=packed)
+    if not ids.is_cuda:
+        return None
+    widths = (
+        tuple(n // degree for n in packed.physical_lengths)
+        if packed is not None
+        else (ids.size(1),) * ids.size(0)
+    )
+    slots = prepared["adapter_slots"]
+    return AdapterRouting.from_documents(
+        slots if slots is not None else torch.zeros_like(ids),
+        widths,
+        batch._slots or (0,) * len(widths),
+    )
+
+
+@contextmanager
+def _lora_batch(
+    model: nn.Module, batch: dict, routing: AdapterRouting | None, sr_seed: int | None
+) -> Generator[dict]:
+    """Use the same matmul policy during the forward, replay and graph capture."""
+    if routing is None:
+        yield batch
+        return
+    rng = getattr(model, "rounding_rng", None)
+    rounding = nullcontext()
+    if sr_seed is not None and rng is not None:
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        rounding = rng.fork(sr_seed, rank=rank)
+    with _lora_matmul(), rounding:
+        yield dict(batch, adapter_slots=routing)
+
+
 def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
     """Lease the shared graph pool for one complete training microbatch."""
     graphs = getattr(model, "_moe_graphs", None)
@@ -784,7 +881,7 @@ def train_step(
     All contributing ranks must enter the step with the same positive number of
     microbatches. Counts and sequence lengths may differ, including zero
     selected targets on some ranks. Inputs must already be on the model device.
-    CP presets chunk the vocabulary projection by default. Zero selects full logits.
+    Loom models chunk the vocabulary projection by default. Zero selects full logits.
     CP ranks receive identical logical microbatches within each context group.
     Configure EP and FSDP before training_optimizer, which also registers replicas.
     """
@@ -801,9 +898,7 @@ def train_step(
         raise ValueError("all microbatches must be on the same device")
     group = _training_group(model)
     if head_chunk_size is None:
-        head_chunk_size = (
-            getattr(model, "cp_head_chunk_size", 0) if context_group is not None else 0
-        )
+        head_chunk_size = getattr(model, "default_head_chunk_size", 0)
     if head_chunk_size < 0:
         raise ValueError("head_chunk_size must be nonnegative")
     world_size = dist.get_world_size(group) if group is not None else 1
@@ -854,12 +949,14 @@ def train_step(
     losses = []
     for i, batch in enumerate(batches):
         last = i + 1 == len(batches)
+        routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
+            _lora_batch(model, batch, routing, microbatches[i].sr_seed) as model_batch,
             _moe_replay(model),
         ):
             with measure("forward"):
-                loss, value = _sft_objective(model, batch, head_chunk_size, scale)
+                loss, value = _sft_objective(model, model_batch, head_chunk_size, scale)
             with measure("backward"):
                 loss.backward()
         # Release AccumulateGrad before the next forward. The shared expert

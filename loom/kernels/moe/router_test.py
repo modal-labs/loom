@@ -4,7 +4,33 @@ import pytest
 import torch
 from torch import Tensor
 
-from .router import gather_scores, softmax_topk
+from .router import gather_scores, router_projection, sigmoid_topk, softmax_topk
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(
+    ("width", "experts"), [(512, 8), (513, 8), (5120, 384), (3584, 896)]
+)
+def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
+    torch.manual_seed(629)
+    x = torch.randn(
+        4299, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    weight = torch.randn(experts, width, device="cuda", dtype=x.dtype) * width**-0.5
+    dy = torch.randn(len(x), experts, device="cuda")
+    bias = torch.randn(experts, device="cuda")
+    part = slice(4055, 4168)
+
+    def run(rows: Tensor) -> tuple[Tensor, ...]:
+        return router_projection(rows, weight), *sigmoid_topk(rows, weight, bias, 4)
+
+    full, single = run(x), run(x[part])
+    torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)
+    reference = x.float() @ weight.float().T
+    torch.testing.assert_close(full[0], reference, atol=2e-5, rtol=2e-5)
+    (dx,) = torch.autograd.grad(full[0], x, dy)
+    (expected,) = torch.autograd.grad(reference, x, dy)
+    torch.testing.assert_close(dx, expected)
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -51,7 +77,7 @@ def test_frozen_sigmoid_router_replay(width: int, experts: int, k: int) -> None:
     x[0].zero_()
     x[1:32].mul_(100)
     x.requires_grad_()
-    p = (x.float() @ router.weight.float().T).sigmoid()
+    p = router_projection(x, router.weight).sigmoid()
     ids = (p + router.e_score_correction_bias).topk(k, sorted=False).indices
     chosen = p.gather(1, ids)
     ref = chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * 2.5

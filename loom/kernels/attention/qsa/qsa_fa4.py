@@ -7,7 +7,7 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 import torch
-from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+from flash_attn.cute import flash_attn_varlen_func
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from torch import Tensor
 
@@ -31,7 +31,7 @@ def _scalar_mask(
     flags = aux_tensors[0]
     row = min(seqlen_info.offset_q + q_idx[0], flags.shape[0] - 1)
     group = kv_idx[0] >> 2
-    word = flags[row, min(group >> 5, flags.shape[1] - 1)]
+    word = flags[cutlass.Int64(row), min(group >> 5, flags.shape[1] - 1)]
     keep = (word >> (group & 31)) & 1
     bias = -cutlass.Float32.inf if keep == 0 else cutlass.Float32(0.0)
     return scores + bias
@@ -47,7 +47,7 @@ def _group_mask(
     seqlen_info: SeqlenInfoQK,
     aux_tensors: list[cute.Tensor],
 ) -> cute.TensorSSA:
-    # SM100 forward gives each lane 32 adjacent keys (eight mask bits).
+    # SM100 forward uses 128 adjacent keys per lane, one entire mask word.
     # Backward computes K @ Q.T and calls us on individual scores. Keep
     # consecutive queries contiguous there so neighboring loads coalesce.
     # FA4 clamps both indices to this document before invoking the callback
@@ -56,9 +56,9 @@ def _group_mask(
     group = kv_idx[0] >> 2
     width = cutlass.const_expr(cute.size(scores.shape))
     if cutlass.const_expr(width == 1 and len(aux_tensors) > 1):
-        word = aux_tensors[1][group >> 5, row]
+        word = aux_tensors[1][cutlass.Int64(group >> 5), row]
     else:
-        word = aux_tensors[0][row, group >> 5]
+        word = aux_tensors[0][cutlass.Int64(row), group >> 5]
     word >>= group & 31
     bias = cute.make_rmem_tensor((width,), cutlass.Float32)
     for i in cutlass.range_constexpr(width):
@@ -67,7 +67,7 @@ def _group_mask(
     return scores + bias.load()
 
 
-_group_mask.__vec_size__ = 32
+_group_mask.__vec_size__ = 128
 
 
 @cute.jit
@@ -92,36 +92,40 @@ def attention(
     lengths: tuple[tuple[int, int], ...],
     flags: Tensor | None,
 ) -> Tensor:
-    mask = aux = None
-    # Hopper's FA4 score callbacks do not support 32-wide vectors.
-    grouped = flags is not None and training_gpu_family(q.device) == "blackwell"
-    if flags is not None:
-        mask = _group_mask if grouped else _scalar_mask
-        aux = [flags]
-        if (
-            grouped
-            and torch.is_grad_enabled()
-            and (q.requires_grad or k.requires_grad or v.requires_grad)
-        ):
-            aux.append(flags.T.contiguous())
+    # Hopper's FA4 score callbacks do not support 128-wide vectors.
+    grouped = training_gpu_family(q.device) == "blackwell"
+    mask = _group_mask if grouped else _scalar_mask
+    q_lengths, k_lengths = zip(*lengths, strict=True)
     options: dict[str, Any] = dict(
         causal=True,
-        deterministic=torch.are_deterministic_algorithms_enabled(),
+        deterministic=True,
+        num_splits=1,
         pack_gqa=grouped,
-        score_mod=mask,
+        score_mod=mask if flags is not None else None,
         score_mod_bwd=_backward if flags is not None else None,
-        aux_tensors=aux,
-    )
-    if len(lengths) == 1:
-        return flash_attn_func(q[None], k[None], v[None], **options)[0][0]
-    q_lengths, k_lengths = zip(*lengths, strict=True)
-    return flash_attn_varlen_func(
-        q,
-        k,
-        v,
+        aux_tensors=[flags] if flags is not None else None,
         cu_seqlens_q=_offsets(q_lengths, q.device),
         cu_seqlens_k=_offsets(k_lengths, q.device),
         max_seqlen_q=max(q_lengths),
         max_seqlen_k=max(k_lengths),
-        **options,
-    )[0]
+    )
+    if (
+        flags is not None
+        and grouped
+        and torch.is_grad_enabled()
+        and (q.requires_grad or k.requires_grad or v.requires_grad)
+    ):
+        from .qsa_sparse import IndexedQSA, sparse_offsets_fit
+
+        # Long prefixes benefit from skipping unselected keys in backward.
+        # Forward keeps the same packed mask and tile order for every length.
+        if (
+            max(k_lengths) >= 8192
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.size(1) == 8 * k.size(1)
+            and q.size(-1) == k.size(-1) == v.size(-1) == 256
+            and sparse_offsets_fit(lengths, q.size(1), flags.size(1))
+        ):
+            return IndexedQSA.apply(q, k, v, flags, lengths, options)
+        options["aux_tensors"] = [flags, flags.T.contiguous()]
+    return flash_attn_varlen_func(q, k, v, **options)[0]

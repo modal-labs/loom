@@ -16,7 +16,7 @@ from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linea
 from loom.numerics import DType
 
 from ..base import Model, run_layer
-from .attention import Attention, RMSNorm, gated_attention_flops, rotary_tables
+from .attention import GatedAttention, RMSNorm, gated_attention_flops, rotary_tables
 from .checkpoint import IMAGE_TOKEN_ID
 from .mlp import MLP, mlp_flops
 
@@ -43,9 +43,9 @@ class SequenceInputs:
     rotary: tuple[Tensor, Tensor]
     image_positions: Tensor | None = None
 
-    def attend(self, attention: Attention, x: Tensor) -> Tensor:
-        with self.layout.attention_input(x) as (rows, cp):
-            update = attention(rows, self.rotary, self.packed, cp)
+    def attend(self, attention: GatedAttention, x: Tensor) -> Tensor:
+        rows, cp = self.layout.attention_input(x)
+        update = attention(rows, self.rotary, self.packed, cp)
         return self.layout.to_contiguous(update)
 
 
@@ -63,7 +63,7 @@ class Layer(nn.Module):
         if config.layer_types[index] == "linear_attention":
             self.linear_attn = GatedDeltaNet(config)
         else:
-            self.self_attn = Attention(config)
+            self.self_attn = GatedAttention(config)
         self.mlp = mlp
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
@@ -91,9 +91,8 @@ class Decoder(nn.Module):
         self.rotary_dim = int(config.head_dim * rope["partial_rotary_factor"])
         self.theta = rope["rope_theta"]
 
-    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
-        x = self.embed_tokens(ids)
-        return x if images is None else images.inject(x)
+    def expand_streams(self, hidden: Tensor) -> Tensor:
+        return hidden
 
     def finish(self, hidden: Tensor) -> Tensor:
         raise NotImplementedError
@@ -108,27 +107,29 @@ class Decoder(nn.Module):
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
-        with contiguous_context(cp) as layout:
-            ids = layout.to_contiguous(ids)
-            hidden = self.embed(ids, images)
-            rotary = rotary_tables(
-                images.rotary_positions() if images is not None else positions,
-                self.rotary_dim,
-                self.theta,
-                hidden.dtype,
-            )
-            local = layout.shard.position_ids if layout.shard is not None else positions
-            inputs = SequenceInputs(
-                ids,
-                local,
-                packed,
-                layout,
-                rotary,
-                images.position_ids if images is not None else None,
-            )
-            for layer in self.layers:
-                hidden = run_layer(self.checkpointing, layer, hidden, inputs)
-            return layout.restore(self.finish(hidden))
+        layout = contiguous_context(cp)
+        local_ids = layout.to_contiguous(ids)
+        hidden = self.expand_streams(
+            layout.inject(self.embed_tokens(local_ids), images)
+        )
+        rotary = rotary_tables(
+            images.rotary_positions() if images is not None else positions,
+            self.rotary_dim,
+            self.theta,
+            hidden.dtype,
+        )
+        local = layout.shard.position_ids if layout.shard is not None else positions
+        inputs = SequenceInputs(
+            local_ids,
+            local,
+            packed,
+            layout,
+            rotary,
+            images.position_ids if images is not None else None,
+        )
+        for layer in self.layers:
+            hidden = run_layer(self.checkpointing, layer, hidden, inputs)
+        return layout.restore(self.finish(hidden))
 
 
 class TextDecoder(Decoder):
@@ -229,7 +230,13 @@ class Qwen3_5(Model):
             positions = torch.arange(
                 input_ids.size(1), device=input_ids.device
             ).expand_as(input_ids)
-        return self.backbone(input_ids, positions, packed, context_parallel, images)
+        return self.backbone(
+            input_ids,
+            positions,
+            packed,
+            context_parallel,
+            images,
+        )
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5TextConfig", self.backbone.config)

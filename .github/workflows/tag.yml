@@ -1,0 +1,29 @@
+name: Tag version
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  tag:
+    if: github.repository == 'modal-labs/loom'
+    runs-on: modal-ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Create the version tag if missing
+        shell: python3 -I {0}
+        run: |
+          import subprocess
+          import tomllib
+
+          with open("pyproject.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["project"]["version"]
+
+          ref = f"refs/tags/v{version}"
+          if subprocess.check_output(["git", "ls-remote", "--refs", "origin", ref]):
+              print(f"{ref} already exists")
+          else:
+              subprocess.run(["git", "push", "origin", f"HEAD:{ref}"], check=True)

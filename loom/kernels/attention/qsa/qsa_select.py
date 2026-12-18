@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -95,13 +97,13 @@ def prepare_index(
     return out
 
 
-@triton.jit(do_not_specialize=["rows", "groups"])
+@triton.jit(do_not_specialize=["stride"])
 def _qsa_scores(
     q: tl.tensor,
     k: tl.tensor,
     scores: tl.tensor,
-    rows: int,
-    groups: int,
+    tiles: tl.tensor,
+    stride: int,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     M: tl.constexpr,
@@ -109,7 +111,15 @@ def _qsa_scores(
 ) -> None:
     # Fuse ReLU and head reduction into the GEMM, retaining one FP32 score
     # per group. The common positive attention scale cannot change its rank.
-    qid = tl.program_id(0) * (M * HEADS) + tl.arange(0, M * HEADS)
+    tile = tiles + 4 * tl.program_id(0)
+    start, rows = tl.load(tile), tl.load(tile + 1)
+    key, prefix = tl.load(tile + 2), tl.load(tile + 3)
+    groups = (prefix + rows) // 4
+    if tl.program_id(1) * N >= groups:
+        return
+    q += start * HEADS * DIM
+    k += key * DIM
+    qid = tl.arange(0, M * HEADS)
     col = tl.program_id(1) * N + tl.arange(0, N)
     d = tl.arange(0, DIM)
     queries = tl.load(
@@ -120,26 +130,29 @@ def _qsa_scores(
     value = tl.sum(tl.maximum(tl.reshape(dots, (M, HEADS, N)), 0.0), 1)
     row = tl.program_id(0) * M + tl.arange(0, M)
     tl.store(
-        scores + row[:, None] * groups + col[None, :],
+        scores + row[:, None] * stride + col[None, :],
         value,
-        (row[:, None] < rows) & (col[None, :] < groups),
+        (row[:, None] % M < rows) & (col[None, :] < groups),
     )
 
 
-@triton.jit(do_not_specialize=["groups", "prefix", "words"])
+@triton.jit(do_not_specialize=["stride", "words"])
 def _qsa_topk(
     scores: tl.tensor,
     flags: tl.tensor,
-    groups: int,
-    prefix: int,
+    tiles: tl.tensor,
+    stride: int,
     words: int,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
+    tile = tiles + 4 * (row // 32)
+    if row % 32 >= tl.load(tile + 1):
+        return
     group = tl.arange(0, BLOCK)
-    complete = (row + prefix + 1) // 4
-    score = tl.load(scores + row * groups + group, group < groups, 0.0)
+    complete = (row % 32 + tl.load(tile + 3) + 1) // 4
+    score = tl.load(scores + row * stride + group, group < complete, 0.0)
     # Nonnegative FP32 scores sort in integer order. Find the largest
     # threshold retaining at least K groups, then break ties in key order.
     code = tl.where(group < complete, score.to(tl.int32, bitcast=True), -1)
@@ -170,37 +183,57 @@ def _qsa_topk(
     bits = (keep | (group == complete)).to(tl.int32) << (group & 31)
     packed = tl.sum(tl.reshape(bits, (BLOCK // 32, 32)), 1)
     word = tl.arange(0, BLOCK // 32)
-    tl.store(flags + row * words + word, packed, word < words)
+    # A 1M context at CP2 has 524,288 query rows × 8,192 mask words.
+    dest = tl.load(tile).to(tl.int64) + row % 32
+    tl.store(flags + dest * words + word, packed, word < words)
+
+
+@lru_cache(maxsize=16)
+def _tiles(
+    lengths: tuple[tuple[int, int], ...], budget: int, device: torch.device
+) -> Tensor:
+    """Schedule one CTA per 32 live queries without crossing a prefix."""
+    tiles = []
+    query = key = 0
+    for nq, nk in lengths:
+        prefix = nk - nq
+        first = max(0, 4 * (budget + 1) - 1 - prefix)
+        for start in range(first, nq, 32):
+            tiles.append((query + start, min(32, nq - start), key, prefix + start))
+        query += nq
+        key += nk // 4
+    return torch.tensor(tiles, dtype=torch.int32, device="cpu").to(
+        device, non_blocking=True
+    )
 
 
 def select_groups(
     q: Tensor,
     keys: Tensor,
     flags: Tensor,
-    prefix: int,
+    lengths: tuple[tuple[int, int], ...],
     budget: int,
 ) -> None:
-    """Fill the FA4 bitmask, leaving the dense prefix at its initial all-ones value."""
+    """Fill the packed FA4 bitmask. Dense prefixes retain their initial ones."""
     assert q.is_contiguous() and keys.is_contiguous() and flags.is_contiguous()
-    rows, heads, dim = q.shape
-    first = max(0, 4 * (budget + 1) - 1 - prefix)
-    if first >= rows:
+    _, heads, dim = q.shape
+    tiles = _tiles(lengths, budget, q.device)
+    if not len(tiles):
         return
-    # Strip the query axis to cap scratch at 128 MiB independent of context.
-    chunk = min(rows - first, (32 << 20) // keys.size(0))
-    scores = q.new_empty((chunk, keys.size(0)), dtype=torch.float32)
-    for start in range(first, rows, chunk):
-        n = min(chunk, rows - start)
-        groups = (prefix + start + n) // 4
-        _qsa_scores[(triton.cdiv(n, 32), triton.cdiv(groups, 128))](
-            q[start:], keys, scores, n, groups, heads, dim, 32, 128
+    groups = max(nk for _, nk in lengths) // 4
+    block = max(1024, next_power_of_2(groups))
+    # Strip across the pack to bound the score workspace at 128 MiB.
+    chunk = min(len(tiles), (32 << 20) // (32 * groups))
+    scores = q.new_empty((chunk * 32, groups), dtype=torch.float32)
+    for batch in tiles.split(chunk):
+        _qsa_scores[(len(batch), triton.cdiv(groups, 128))](
+            q, keys, scores, batch, groups, heads, dim, 32, 128
         )
-        block = max(1024, next_power_of_2(groups))
-        _qsa_topk[(n,)](
+        _qsa_topk[(len(batch) * 32,)](
             scores,
-            flags[start:],
+            flags,
+            batch,
             groups,
-            prefix + start,
             flags.size(1),
             budget,
             block,

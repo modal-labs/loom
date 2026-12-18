@@ -22,13 +22,15 @@ def _load_rows(src: cute.Pointer, dst: cute.Pointer, row: Int32, lane: Int32) ->
 
 
 @cute.kernel
-def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
-    q, k, v, do, dq, lse, delta, pages, lengths, mask = buf
+def _indexed_dq(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
+    q, k, v, do, dq, lse, delta, pages, lengths, mask, ranges = buf
     tid, _, _ = cute.arch.thread_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     block, _, _ = cute.arch.block_idx()
     batch, head = block // heads, block % heads
-    words = (nk + (-nq & 15) + 127) // 128
+    span = view(ranges, batch * 4, 4)
+    start, end, key, first = span[0], span[1], span[2], span[3]
+    last = first + (end - start) - 1
     length = view(lengths, batch, 1)[0]
     tiles = (length + 63) // 64
     alloc = SmemAllocator()
@@ -60,7 +62,7 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
     if tid < 256:
         for x in c.range_constexpr(4):
             r = x * 32 + tid // 8
-            off = ((min(nq - 1, batch * 16 + r // 8) * heads + head) * 8 + r % 8) * 256
+            off = ((min(end - 1, start + r // 8) * heads + head) * 8 + r % 8) * 256
             _load_rows(q + off, sq, r, tid % 8)
             _load_rows(do + off, so, r, tid % 8)
         cute.arch.cp_async_commit_group()
@@ -79,14 +81,14 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
             groups = (group[0], group[4], group[8], group[12])
             cute.arch.mbarrier_wait(kfree + slot, phase ^ 1)
             for i in c.range_constexpr(4):
-                off = (min(nk - 1, groups[i] * 4 + row % 4) * heads + head) * 256
+                off = ((key + min(last, groups[i] * 4 + row % 4)) * heads + head) * 256
                 _load_rows(k + off, sk + slot * 16384, row + i * 16, tid % 8)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_mbarrier_arrive_noinc(kfull + slot)
             if t > 0:
                 cute.arch.mbarrier_wait(ready + (slot ^ 1), ((t - 1) // 2) % 2)
             for i in c.range_constexpr(4):
-                off = (min(nk - 1, groups[i] * 4 + row % 4) * heads + head) * 256
+                off = ((key + min(last, groups[i] * 4 + row % 4)) * heads + head) * 256
                 _load_rows(v + off, sv, row + i * 16, tid % 8)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_mbarrier_arrive_noinc(vfull)
@@ -134,8 +136,8 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
     if warp >= 4 and warp < 8:
         cute.arch.setmaxregister_increase(232)
         r = tid - 128
-        qrow = batch * 16 + r // 8
-        qh = (min(qrow, nq - 1) * heads + head) * 8 + r % 8
+        qrow = start + r // 8
+        qh = (min(qrow, end - 1) * heads + head) * 8 + r % 8
         ls = view(lse, qh, 1)[0]
         d = view(delta, qh, 1)[0]
         stop = length - 15 + r // 8
@@ -143,7 +145,9 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
         for t in c.range(tiles, unroll=1):
             slot = t % 2
             phase = (t // 2) % 2
-            bits = view(mask, qrow * words + t // 2, 1)[0] >> (slot * 16)
+            bits = view(mask, (batch * 16 + r // 8) * words + t // 2, 1)[0] >> (
+                slot * 16
+            )
             cute.arch.mbarrier_wait(ready + slot, phase)
             tcgen05_fence_after_thread_sync()
             scores = tload(tm + slot * 128, 64)
@@ -169,7 +173,7 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
             frag = cute.make_rmem_tensor(64, c.BFloat16)
             for j in c.range_constexpr(64):
                 frag[j] = c.BFloat16(out[j])
-            if qrow < nq:
+            if qrow < end:
                 cute.autovec_copy(frag, view(dq, qh * 256 + i * 64, 64))
     cute.arch.sync_threads()
     if warp == 8:
@@ -178,10 +182,10 @@ def _indexed_dq(buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr) -> None:
 
 @cute.jit
 def _run(
-    buf: tuple, nq: Int32, nk: Int32, heads: c.Constexpr, stream: cuda.CUstream
+    buf: tuple, batches: Int32, words: Int32, heads: c.Constexpr, stream: cuda.CUstream
 ) -> None:
-    _indexed_dq(buf, nq, nk, heads).launch(
-        grid=(cute.ceil_div(nq, 16) * heads, 1, 1), block=(288, 1, 1), stream=stream
+    _indexed_dq(buf, words, heads).launch(
+        grid=(batches * heads, 1, 1), block=(288, 1, 1), stream=stream
     )
 
 
@@ -192,6 +196,7 @@ def dq(
     do: Tensor,
     lse: Tensor,
     delta: Tensor,
+    ranges: Tensor,
     pages: Tensor,
     lengths: Tensor,
     mask: Tensor,
@@ -199,9 +204,8 @@ def dq(
     result = torch.empty_like(q)
     launch(
         _run,
-        (q, k, v, do, result, lse, delta, pages, lengths, mask),
-        q.size(0),
-        k.size(0),
+        (q, k, v, do, result, lse, delta, pages, lengths, mask, ranges),
+        (len(ranges), mask.size(1)),
         k.size(1),
     )
     return result

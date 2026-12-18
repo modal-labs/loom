@@ -6,10 +6,10 @@ import torch
 from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
+from ..blockscaled_cast import cast_mxfp8_rows
 from ..quack import gemm
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from .blockscaled import NativePeerWeight
-from .inkling_dequant_cuda import cast_mxfp8_rows
 from .nvlink import PeerPlan
 
 

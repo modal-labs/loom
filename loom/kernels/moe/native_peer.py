@@ -17,6 +17,7 @@ from ...layers.moe import _project_source
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from ..lora import lora_linear
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from ..triton_utils import next_power_of_2
 from .activation import _GatedNVFP4, gated_activation
@@ -204,7 +205,6 @@ def _dispatch_gate_up(
     cu: Tensor,
     bank: NativePeerWeight,
     plan: NativePeerPlan,
-    events: dict[str, torch.cuda.Event] | None,
     bias: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     from .peer_gate import gather_gate_up
@@ -219,9 +219,6 @@ def _dispatch_gate_up(
     offset = route.max_rows * plan.hidden
     route.buffers[0][0][offset : offset + low.numel()].copy_(low.reshape(-1))
     route.synchronize()
-    if events is not None:
-        events["gate_up_start"] = torch.cuda.Event(enable_timing=True)
-        events["gate_up_start"].record()
     local_low = low.new_empty((source.numel(), low.size(1)))
     pre = gather_gate_up(
         source,
@@ -234,9 +231,6 @@ def _dispatch_gate_up(
         gather_stream=plan.projection_stream,
         chunk_rows=plan.gate_chunk_rows,
     )
-    if events is not None:
-        events["gate_up_end"] = torch.cuda.Event(enable_timing=True)
-        events["gate_up_end"].record()
     return pre, local_low
 
 
@@ -300,11 +294,10 @@ class _PeerGateUp(Function):
         cu: Tensor,
         bank: NativePeerWeight,
         plan: NativePeerPlan,
-        events: dict[str, torch.cuda.Event] | None,
         bias: Tensor | None,
         activation: str | None = None,
     ) -> tuple[Tensor, Tensor]:
-        pre, local_low = _dispatch_gate_up(x, low, source, cu, bank, plan, events, bias)
+        pre, local_low = _dispatch_gate_up(x, low, source, cu, bank, plan, bias)
         ctx.activation = activation
         saved = scales = None
         if activation is not None:
@@ -780,7 +773,6 @@ def native_peer_moe(
     down_bias: Tensor | None = None,
     ordered_bf16_sum: bool = False,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
-    events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
     """Run one routed layer. All ranks participate in each forward and backward."""
     if plan.slots.owner is None:
@@ -904,12 +896,12 @@ def native_peer_moe(
     _return_slots[(triton.cdiv(source.numel(), 256),)](
         source, slots, source.numel(), plan.slots.stride, 256
     )
+    gate_args = x, low, source, dest, slots, cu, gate_up, plan, gate_up_bias
     if lora is None:
-        args = x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
         if native and plan.save_preactivation is not None:
-            act, _ = _PeerGateUp.apply(*args, MoEActivation(activation).value)
+            act, _ = _PeerGateUp.apply(*gate_args, MoEActivation(activation).value)
         else:
-            pre, _ = gate_op.apply(*args)
+            pre, _ = gate_op.apply(*gate_args)
             if plan.save_preactivation is None:
                 act = gated_activation(pre, activation=activation)
             else:
@@ -980,7 +972,6 @@ def native_peer_moe(
             gate_up,
             plan,
             MoEActivation(activation).value,
-            events,
             gate_up_bias,
             down_a.to(x.dtype),
         )
@@ -988,9 +979,7 @@ def native_peer_moe(
             replay = (reduced, down_b, lora_cu, mixed)
     else:
         with torch.profiler.record_function("Gate/up projection"):
-            pre, shared = gate_op.apply(
-                x, low, source, dest, slots, cu, gate_up, plan, events, gate_up_bias
-            )
+            pre, shared = gate_op.apply(*gate_args)
             gate_r, up_r = shared.chunk(2, dim=-1)
             gate = factor(gate_r, gate_b)
             up = factor(up_r, up_b)
@@ -1023,7 +1012,7 @@ def native_peer_moe(
         if reduced is None:
             reduced = factor(act, down_a)
         residual = (
-            F.linear(reduced, down_b)
+            lora_linear(reduced, down_b)
             if adapter_slots is None
             else factor(reduced, down_b)
         )
