@@ -15,19 +15,6 @@
   and multi-LoRA training. With expert parallelism, experts on the same GPU
   can share reads of a token's input and output gradient.
 
-#### Upgrading from 0.1.0
-
-- DeepSeek V4.1 attention adapters from 0.1.0 lack the `wo_a` target and
-  weights. Continue using 0.1.0 for those adapters until you migrate them.
-- Remove `--expert-compute` from training and benchmark commands and
-  `--expert-weights` from benchmarks. Loom selects the expert format for
-  the model and GPU. In benchmark JSON, read `expert_compute` for the actual
-  format. Loom no longer reports `requested_expert_compute`.
-- Replace `MoEActivation.GPT_OSS` with `MoEActivation.CLIPPED_SWIGLU` and
-  the activation string `"gpt_oss"` with `"clipped_swiglu"`.
-- If you import internal kernels directly, update paths for the
-  [reorganized attention, MoE, activation and residual kernels](https://github.com/modal-labs/loom/pull/90).
-
 ### 0.1.0 (2026-12-17)
 
 Initial release, with support for LoRA training of:
