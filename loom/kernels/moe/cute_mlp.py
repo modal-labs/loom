@@ -475,15 +475,15 @@ def _pointwise_mlp(
             return bank.project(x, cu)
         return _ExpertProjection.apply(x, bank, cu, config)
 
+    if preactivation is None:
+        preactivation = project(rows, gate_up)
     expert_ids = None
     if gate_up_bias is not None or down_bias is not None:
         expert_ids = torch.searchsorted(
             cu[1:],
-            torch.arange(rows.size(0), device=rows.device, dtype=cu.dtype),
+            torch.arange(preactivation.size(0), device=rows.device, dtype=cu.dtype),
             right=True,
         )
-    if preactivation is None:
-        preactivation = project(rows, gate_up)
     if gate_up_bias is not None:
         assert expert_ids is not None
         preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
@@ -501,44 +501,25 @@ def _pointwise_mlp(
     else:
         act = gated_activation(preactivation, *(deltas or ()), activation=activation)
         low = None
-    if combine is not None:
-        from torch.utils.checkpoint import checkpoint
+    from .recompute import project_down
 
-        def project_and_mix(
-            x: Tensor, w: Tensor, reduced: Tensor | None, b: Tensor | None
-        ) -> Tensor:
-            residual = None
-            if reduced is not None:
-                assert b is not None
-                residual = lora_linear(reduced, b)
-            return combine(_ExpertProjection.apply(x, w, cu, config, None, residual))
+    def project_output(x: Tensor, bank: ExpertBank) -> Tensor:
+        if low is not None and down_bias is None and isinstance(bank, Tensor):
+            assert down_b is not None
+            return _ExpertProjection.apply(
+                x, bank, cu, config, None, lora_linear(low, down_b)
+            )
+        out = project(x, bank)
+        if down_bias is not None:
+            assert expert_ids is not None
+            out = _add_expert_bias(out, down_bias, expert_ids, cu)
+        if down_a is not None:
+            assert down_b is not None
+            reduced = low if low is not None else _FactorProjection.apply(x, down_a, cu)
+            out = out + lora_linear(reduced, down_b)
+        return out
 
-        # Use the exact forward operand for dScores. Reconstructing it from
-        # the compressed gate/up save changes the router's gradients.
-        return checkpoint(
-            project_and_mix,
-            act,
-            down,
-            low,
-            down_b,
-            use_reentrant=False,
-            preserve_rng_state=False,
-        )
-    if low is not None and down_bias is None and isinstance(down, Tensor):
-        assert down_b is not None
-        return _ExpertProjection.apply(
-            act, down, cu, config, None, lora_linear(low, down_b)
-        )
-    out = project(act, down)
-    if down_bias is not None:
-        assert expert_ids is not None
-        out = _add_expert_bias(out, down_bias, expert_ids, cu)
-    if down_a is not None:
-        assert down_b is not None
-        if low is None:
-            low = _FactorProjection.apply(act, down_a, cu)
-        out = out + lora_linear(low, down_b)
-    return out
+    return project_down(act, down, project_output, combine)
 
 
 def routed_mlp(
@@ -707,17 +688,32 @@ def routed_mlp(
             act = LocalGateActivation.apply(
                 rows, order, inverse, cu, gate_up, top_k, activation, save_preactivation
             )
-            return down.project(act, cu)
+            from .recompute import project_down
+
+            def project_packed(x: Tensor, bank: ExpertBank) -> Tensor:
+                assert is_native_weight(bank)
+                return bank.project(x, cu)
+
+            return project_down(act, down, project_packed, combine)
         if (
             isinstance(gate_up, Tensor)
-            and (not gate_up.requires_grad or (lora is None and top_k > 1))
+            and (not gate_up.requires_grad or top_k > 1)
             and save_preactivation is not None
-            and gate_up_bias is None
-            and down_bias is None
         ):
             preactivation = _GatherGate.apply(rows, gate_up, cu, local_routes, config)
         else:
-            rows = DispatchRows.apply(rows, order // top_k, inverse, top_k)
+            from .mxfp8_training import MXFP8TrainingWeight
+
+            tokens = order // top_k
+            if (
+                isinstance(gate_up, MXFP8TrainingWeight)
+                and save_preactivation is not None
+                and top_k > 1
+            ):
+                gate_up = gate_up.with_routed_input(
+                    rows, tokens, lambda x, indices: x.index_select(0, indices)
+                )
+            rows = DispatchRows.apply(rows, tokens, inverse, top_k)
     if gate_waves:
         # The last wave also fences the gathered shared-A features for LoRA.
         preactivation = (

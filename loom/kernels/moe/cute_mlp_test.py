@@ -176,9 +176,14 @@ def test_expert_bias_skewed_segments() -> None:
     assert torch.equal(dx, grad) and torch.equal(db, expected)
 
 
-@pytest.mark.parametrize("rank", [0, 32])
-def test_local_bf16_matches_expanded_rows(rank: int) -> None:
-    from loom.layers.moe import build_moe_plan, run_moe
+@pytest.mark.parametrize("rank, mxfp8", [(0, False), (32, False), (0, True)])
+def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
+    from loom.kernels.moe.cute_mlp import routed_mlp
+    from loom.kernels.moe.expert_mix import ordered_sum
+    from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.moe.routed_rows import DispatchRows
+    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers.moe import _project_source, build_moe_plan, run_moe
     from loom.numerics import DType
 
     torch.manual_seed(35)
@@ -206,23 +211,52 @@ def test_local_bf16_matches_expanded_rows(rank: int) -> None:
         x.device, ordered_bf16_sum=True, save_preactivation=DType.MXFP8
     )
 
-    def run(bias: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
-        y = run_moe(plan, x, ids, scores, gate, down, lora=lora, down_bias=bias)
-        return y, *torch.autograd.grad(y, (x, scores, *trainable), dy)
+    rng = SeedGenerator(33, x.device)
+    seed = rng.state_dict()
+    if mxfp8:
+        gate = MXFP8TrainingWeight(gate, grad_rng=rng)
+        down = MXFP8TrainingWeight(down, grad_rng=rng)
 
-    # A zero bias forces explicit dispatch and disables down projection replay.
-    reference = run(x.new_zeros(experts, hidden))
+    # Execute the same projections with explicit dispatch and a separate mix.
+    keys, order = ids.flatten().sort(stable=True)
+    inverse = order.argsort()
+    ends = torch.searchsorted(keys, torch.arange(1, experts + 1, device=x.device)).int()
+
+    def dispatch(t: torch.Tensor) -> torch.Tensor:
+        return DispatchRows.apply(t, order // 2, inverse, 2)
+
+    rows = routed_mlp(
+        dispatch(x),
+        ends,
+        gate,
+        down,
+        lora=lora,
+        shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
+        save_preactivation=plan.save_preactivation,
+    )
+    reference = ordered_sum(rows, scores, order, inverse)
+    leaves = (x, scores, *trainable)
+    expected = torch.autograd.grad(reference, leaves, dy)
+    after = rng.state_dict()
+    rng.load_state_dict(seed)
 
     def check_saved(tensor: torch.Tensor) -> torch.Tensor:
         # Neither the expanded input nor the unweighted output should survive
         # forward. Replay keeps the narrower, exact down projection input.
         if tensor.dtype == x.dtype:
             assert tensor.shape != (ids.numel(), hidden)
-        return tensor
+        if tensor.dtype == torch.float8_e4m3fn:
+            # No quantized transpose or vertically cast gate input.
+            assert tensor.ndim == 2 and tensor.size(0) == ids.numel()
+        return tensor.detach()
 
     with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda x: x):
-        actual = run(None)
+        actual = run_moe(plan, x, ids, scores, gate, down, lora=lora)
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, leaves, dy), expected, rtol=0, atol=0
+    )
+    assert rng.state_dict() == after
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])

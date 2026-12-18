@@ -29,6 +29,7 @@ from .blockscaled import (
 )
 from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
+from .grouped_linear import SharedAdapterLinear, shared_adapter_linear
 from .inkling_quant import InklingPackedWeight
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -59,7 +60,7 @@ PeerBank = (
 @dataclass
 class NativePeerPlan:
     _route: PeerPlan | None
-    slots: PeerSlots
+    _slots: PeerSlots | None
     tokens: int
     topk: int
     hidden: int
@@ -80,9 +81,26 @@ class NativePeerPlan:
 
     @property
     def route(self) -> PeerPlan:
-        if self._route is None or self.slots.owner is None:
+        if self._route is None or (
+            self._slots is not None and self._slots.owner is None
+        ):
             raise RuntimeError("the native peer plan has been closed")
         return self._route
+
+    @property
+    def slots(self) -> PeerSlots:
+        if self._slots is None:
+            raise ValueError("expert scatter requires a workspace with return slots")
+        return self._slots
+
+    @property
+    def regather_inputs(self) -> bool:
+        # Whole-layer replay already performs a second dispatch.
+        return (
+            self.save_preactivation is not None
+            and self.checkpoint_routes
+            and self.topk > 1
+        )
 
     def for_tokens(self, tokens: int) -> NativePeerPlan:
         """Borrow the workspace for one forward and its eventual backward.
@@ -117,8 +135,8 @@ class NativePeerPlan:
 
     def close(self) -> None:
         """Release peer memory collectively after all backwards and graph replays."""
-        if self._owns_workspace:
-            self.slots.close()
+        if self._owns_workspace and self._slots is not None:
+            self._slots.close()
         self._route = None
 
 
@@ -131,7 +149,7 @@ def prepare_native_peer_moe(
     hidden: int,
     experts_per_rank: int,
     rank: int,
-    compact: bool = False,
+    mxfp8_training: bool | None = None,
     align_experts: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
     compute: DType | None = None,
@@ -144,7 +162,6 @@ def prepare_native_peer_moe(
     with the actual source count for each variable-length microbatch.
     Use the plan in the same order on all ranks. Independent concurrent streams
     need their own plans and EP process groups.
-    Compact staging requires scattered dX and pulled dY.
     Pass a rank-local generator shared across layers to checkpoint its cursor.
     """
     if min(tokens, topk, experts_per_rank, rank, hidden) < 1 or hidden % 32 or rank % 8:
@@ -161,13 +178,15 @@ def prepare_native_peer_moe(
         rounding_rng = SeedGenerator(seed ^ dist.get_rank(), device)
     elif rounding_rng.device != device:
         raise ValueError("rounding_rng must be on the peer plan's CUDA device")
-    # Forward publishes one [x, gate-A, up-A] per source token. The wide
-    # return rows go straight to PeerSlots. Only the two narrow LoRA
-    # gradients can require a symmetric row for every incoming route.
+    # Only trainable MXFP8 stages wide returns. Native kernels scatter into
+    # PeerSlots and stage two narrow LoRA gradients per route. When the bank
+    # type varies across layers, reserve both buffers.
+    can_pull = compute in (None, DType.MXFP8) and mxfp8_training is not False
+    can_scatter = compute != DType.MXFP8 or mxfp8_training is not True
     width = hidden + 2 * rank
-    staging = (
-        max(tokens, triton.cdiv(capacity * 2 * rank, width)) if compact else capacity
-    )
+    staging = capacity
+    if not can_pull:
+        staging = max(tokens, triton.cdiv(capacity * 2 * rank, width))
     route = prepare_peer_plan(
         group,
         device,
@@ -176,12 +195,13 @@ def prepare_native_peer_moe(
         max_width=width,
         max_slots=tokens * topk,
     )
-    # The GEMM uses its activation row count for the local view of the VMM
-    # tensor. Padded experts can exceed the number of physical route slots.
-    rows_per_peer = max(
-        tokens * topk, triton.cdiv(capacity, dist.get_world_size(group))
-    )
-    slots = PeerSlots(group, device, rows_per_peer, hidden)
+    slots = None
+    if can_scatter:
+        # Padded experts can exceed the number of physical return slots.
+        rows_per_peer = max(
+            tokens * topk, triton.cdiv(capacity, dist.get_world_size(group))
+        )
+        slots = PeerSlots(group, device, rows_per_peer, hidden)
     return NativePeerPlan(
         route,
         slots,
@@ -196,10 +216,10 @@ def prepare_native_peer_moe(
         stochastic_rounding=stochastic_rounding,
         align_experts=align_experts,
         gate_chunk_rows=gate_chunk_rows,
-        # Two BF16 route buffers per layer can dominate full fine-tuning
-        # memory. Up to 512 MiB each, avoiding another gather and GEMM is
-        # faster. Use the shared capacity so every peer makes the same choice.
-        checkpoint_routes=2 * tokens * topk * hidden > (512 << 20),
+        # Avoid another NVLink exchange for small batches. At 512 MiB per
+        # buffer, two saved route tensors already cost 40 GiB over 40 layers.
+        # All ranks must decide from the same workspace capacity.
+        checkpoint_routes=2 * tokens * topk * hidden >= (512 << 20),
     )
 
 
@@ -421,13 +441,12 @@ def _return_slots(
 
 @triton.jit
 def _gather_and_dot(
-    Grad: tl.tensor,
+    GradPtrs: tl.tensor,
     WeightPtrs: tl.tensor,
     ScoreGradPtrs: tl.tensor,
     Source: tl.tensor,
     Values: tl.tensor,
     Dy: tl.tensor,
-    stride: tl.constexpr,
     H: tl.constexpr,
     TOPK: tl.constexpr,
     ORDERED: tl.constexpr,
@@ -444,8 +463,10 @@ def _gather_and_dot(
     weights = tl.load(WeightPtrs + peer).to(tl.pointer_type(tl.float32))
     ds = tl.load(ScoreGradPtrs + peer).to(tl.pointer_type(tl.float32))
     weight = tl.load(weights + slot, valid, 0.0)
-    token = peer * stride + slot // TOPK
-    grad = tl.load(Grad + token * H + col, valid & (col < H), 0.0).to(tl.float32)
+    base = tl.load(GradPtrs + peer).to(tl.pointer_type(tl.bfloat16))
+    grad = tl.load(base + (slot // TOPK) * H + col, valid & (col < H), 0.0).to(
+        tl.float32
+    )
     value = tl.load(Values + row * H + col, valid & (col < H), 0.0).to(tl.float32)
     tl.store(Dy + row * H + col, grad * weight, col < H)
     product = grad * value
@@ -473,34 +494,38 @@ def _replay_down_grad(
 ) -> tuple[Tensor, Tensor]:
     """Replay W2 on its expert owner. Only a scalar per route travels back."""
     route = plan.route
-    route.synchronize()
-    table, owner = plan.slots.buffers()
-    owner[: plan.tokens].copy_(grad)
-    route.buffers[1][0][: scores.numel()].copy_(scores.view(-1))
-    route.synchronize()
+    route.stage(grad, scores)
     residual = None
     if down_b is not None:
         assert reduced is not None
         if down_b.ndim == 2:
             residual = F.linear(reduced, down_b)
         else:
-            from ..quack import gemm
-
             assert lora_cu is not None
-            residual = gemm(reduced, down_b.mT, cu_seqlens_m=lora_cu, tuned=False)
+            residual = shared_adapter_linear(reduced, down_b, lora_cu)
     dy = (
         residual
         if residual is not None
         else grad.new_empty((source.numel(), plan.hidden))
     )
     if source.numel():
-        # Replay stays local. Size W2 output by the actual incoming rows
-        # instead of reserving worst-case expert skew on every peer.
-        values = grad.new_empty((source.numel(), plan.hidden))
-        if isinstance(bank, Tensor):
+        # Staging dY fences the previous peer accesses. Reuse the idle local
+        # return slots for W2 replay until the barrier after the score dots.
+        _, owner = plan.slots.buffers()
+        values = (
+            owner[: source.numel()]
+            if source.numel() <= owner.size(0)
+            else torch.empty_like(dy)
+        )
+        if isinstance(bank, Tensor) and bias is not None:
+            # Match the forward order of BF16 rounding, bias and residual.
+            slots = torch.arange(
+                source.numel(), device=values.device, dtype=torch.int32
+            )
+            scatter_bf16(operand, cu, bank, slots, values, residual, bias.detach())
+        elif isinstance(bank, Tensor):
             from ..quack import bf16_residual
 
-            assert bias is None
             bf16_residual(
                 operand,
                 bank.mT,
@@ -518,13 +543,12 @@ def _replay_down_grad(
                 (operand, scales, outer), cu, bank, None, values, residual, bias
             )
         _gather_and_dot[(source.numel(),)](
-            table,
+            route.pointers,
             route.weight_pointers,
             route.route_pointers,
             source,
             values,
             dy,
-            plan.slots.stride,
             plan.hidden,
             plan.topk,
             ordered,
@@ -616,7 +640,7 @@ class _PeerDown(Function):
         elif (
             residual is None
             and isinstance(bank, NativePeerWeight)
-            and plan.save_preactivation == DType.MXFP8
+            and plan.save_preactivation is not None
             and plan.replay_down
         ):
             # A frozen expert needs only the original packed input for dScores.
@@ -875,7 +899,6 @@ def native_peer_moe(
                 and (not down.requires_grad or plan.checkpoint_routes)
             )
         )
-        and down_bias is None
         and i < h
     )
     if lora is None:
@@ -950,20 +973,13 @@ def native_peer_moe(
             .flatten(0, 1)
             for w in (gate_b, up_b, down_a)
         )
-        # Repeating the small down-B bank keeps the much wider routed
-        # activations in expert order all the way to the peer scatter.
-        down_b = (
-            down_b.expand(e, -1, -1, -1)
-            .to(x.dtype, memory_format=torch.contiguous_format)
-            .flatten(0, 1)
-        )
+    else:
+        down_b = down_b.to(x.dtype)
 
     def factor(rows: Tensor, weight: Tensor) -> Tensor:
         return _FactorProjection.apply(rows.contiguous(), weight.to(x.dtype), lora_cu)
 
-    reduced = packed = None
-    replay = ()
-    down_b = down_b.to(x.dtype)
+    reduced = packed = mixed = None
     if recompute:
         from .peer_gate_activation import PeerGateActivation
 
@@ -983,8 +999,6 @@ def native_peer_moe(
             gate_up_bias,
             down_a.to(x.dtype),
         )
-        if plan.replay_down:
-            replay = (reduced, down_b, lora_cu, mixed)
     else:
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = gate_op.apply(*gate_args)
@@ -1019,16 +1033,20 @@ def native_peer_moe(
     with torch.profiler.record_function("Down projection"):
         if reduced is None:
             reduced = factor(act, down_a)
-        residual = (
-            lora_linear(reduced, down_b)
-            if adapter_slots is None
-            else factor(reduced, down_b)
-        )
+        if adapter_slots is None:
+            residual = lora_linear(reduced, down_b)
+        else:
+            residual, down_b = SharedAdapterLinear.apply(
+                reduced.contiguous(), down_b, lora_cu
+            )
         # Mixed LoRA uses grouped reductions with explicit span boundaries.
         if plan.capture is not None and adapter_slots is None:
             plan.capture.defer_shared_gradients(low, reduced, residual)
+        replay = ()
         if replay_bf16:
             replay = (reduced, down_b, lora_cu, act)
+        elif recompute and plan.replay_down:
+            replay = (reduced, down_b, lora_cu, mixed)
         return _PeerDown.apply(
             act,
             residual,

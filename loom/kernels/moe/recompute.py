@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +16,56 @@ from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .activation import _gate_terms, _swiglu
 from .gated_mxfp8_backward import _save_preact_mxfp8
+
+if TYPE_CHECKING:
+    from .cute_mlp import ExpertBank
+
+
+def project_down(
+    act: Tensor,
+    down: ExpertBank,
+    project: Callable[[Tensor, ExpertBank], Tensor],
+    combine: Callable[[Tensor], Tensor] | None,
+) -> Tensor:
+    """Checkpoint through the router mix so it never pins a wide expert output."""
+    if combine is None:
+        return project(act, down)
+
+    from torch.utils.checkpoint import checkpoint
+
+    from .blockscaled import _NativeWeight
+    from .mxfp8_training import MXFP8TrainingWeight
+
+    # Pass parameters through checkpoint so version checks and saved-tensor
+    # hooks see the original model weights. Packed FSDP operands are transient.
+    wrap = None
+    initial = None
+    reload = None
+    operand: ExpertBank | None = down
+    if isinstance(down, MXFP8TrainingWeight):
+        operand = down.master
+        wrap = partial(
+            MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
+        )
+    elif isinstance(down, _NativeWeight) and down.reload is not None:
+        initial, reload = down, down.reload
+        operand = None
+
+    def project_and_mix(x: Tensor, bank: ExpertBank | None) -> Tensor:
+        if bank is None:
+            assert reload is not None
+            bank = initial if initial is not None else reload()
+        elif wrap is not None:
+            assert isinstance(bank, Tensor)
+            bank = wrap(bank)
+        return combine(project(x, bank))
+
+    # Replaying from a lossy preactivation changes the router gradient.
+    y = checkpoint(
+        project_and_mix, act, operand, use_reentrant=False, preserve_rng_state=False
+    )
+    initial = None
+    return y
 
 
 @triton.jit

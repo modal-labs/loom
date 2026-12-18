@@ -8,7 +8,9 @@ return BF16, while dW writes the gradient in the weight's original dtype.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from copy import copy
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import triton
@@ -241,6 +243,12 @@ def _peer_weight(master: Tensor, replicas: _Replicas) -> tuple[Tensor, Tensor]:
     return staged, sf
 
 
+class _RoutedInput(NamedTuple):
+    tokens: Tensor
+    source: Tensor
+    gather: Callable[[Tensor, Tensor], Tensor]
+
+
 class _ProjectionCtx(
     FunctionCtx[
         Tensor,
@@ -252,6 +260,7 @@ class _ProjectionCtx(
     ]
 ):
     replicas: _Replicas | None
+    regather: Callable[[Tensor, Tensor], Tensor] | None
     weight_shape: tuple[int, ...]
     weight_dtype: torch.dtype
     grad_rng: SeedGenerator | None
@@ -267,6 +276,7 @@ class _Projection(Function):
         waves: GateWaves | None,
         grad_rng: SeedGenerator | None,
         replicas: _Replicas | None,
+        routed: _RoutedInput | None,
     ) -> Tensor:
         from ..quack import gemm
 
@@ -275,12 +285,16 @@ class _Projection(Function):
         ctx.weight_dtype = master.dtype
         ctx.grad_rng = grad_rng
         ctx.replicas = replicas
+        ctx.regather = routed.gather if routed is not None and need_dw else None
+        # A route checkpoint stores the source and map in place of the
+        # vertically cast input. Both casts use the original expert boundaries.
+        save_vertical = need_dw and routed is None
         if not x.size(0):
             ctx.save_for_backward(cu, None, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
             if replicas is None:
-                qw, sw, qt, st = _weight_parts(master, need_dx)
+                qw, sw, qt, st = _weight_parts(master, need_dx and not need_dw)
             else:
                 qw, sw = _peer_weight(master, replicas)
                 qt = st = None
@@ -307,20 +321,24 @@ class _Projection(Function):
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
                 vx = vs = None
-                if need_dw:
+                if save_vertical:
                     _, _, vx, vs = _activation_parts(x, cu, False, True)
             else:
-                qx, sx, vx, vs = _activation_parts(x, cu, True, need_dw)
+                qx, sx, vx, vs = _activation_parts(x, cu, True, save_vertical)
                 assert qx is not None and sx is not None
                 y = gemm(_operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
-        home = master if need_dx and replicas is not None else None
+        # FSDP restores the trainable master before backward. Recasting a
+        # 32x32 tile in transposed order gives the same codes and scale.
+        home = master if need_dx and qt is None else None
+        if routed is not None and need_dw:
+            vx, vs = routed.tokens, routed.source
         ctx.save_for_backward(cu, qt, st, vx, vs, home)
         return y
 
     @staticmethod
     def backward(
         ctx: _ProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None, None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None, None, None]:
         from ..quack import gemm
 
         cu, qt, st, vx, vs, home = ctx.saved_tensors
@@ -336,6 +354,7 @@ class _Projection(Function):
                 None,
                 None,
                 None,
+                None,
             )
         with torch.cuda.device(grad.device):
             qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_rng)
@@ -344,6 +363,8 @@ class _Projection(Function):
                 if replicas is not None:
                     assert home is not None
                     qt, st = _peer_weight(home.mT, replicas)
+                elif home is not None:
+                    qt, st, _, _ = _weight_parts(home.mT, False)
                 assert qy is not None and sy is not None
                 assert qt is not None and st is not None
                 dx = gemm(
@@ -352,9 +373,15 @@ class _Projection(Function):
                     cu_seqlens_m=cu,
                     tuned=False,
                 )
+                del qt, st, qy, sy
             if need_dw:
                 assert vy is not None and ys is not None
                 assert vx is not None and vs is not None
+                if ctx.regather is not None:
+                    x = ctx.regather(vx, vs)
+                    _, _, vx, vs = _activation_parts(x, cu, False, True)
+                    del x
+                    assert vx is not None and vs is not None
                 padded = (
                     cu // 32
                     + torch.arange(cu.numel(), device=cu.device, dtype=cu.dtype)
@@ -368,7 +395,7 @@ class _Projection(Function):
                 )
                 if replicas is not None:
                     dw = replicas.pool.reduce(dw, replicas.ids)
-        return dx, dw, None, None, None, None
+        return dx, dw, None, None, None, None, None
 
 
 class MXFP8TrainingWeight:
@@ -407,6 +434,15 @@ class MXFP8TrainingWeight:
         self.master = master
         self.grad_rng = grad_rng
         self.replicas = replicas
+        self._routed: _RoutedInput | None = None
+
+    def with_routed_input(
+        self, tokens: Tensor, source: Tensor, gather: Callable[[Tensor, Tensor], Tensor]
+    ) -> MXFP8TrainingWeight:
+        """Remember how to rebuild the input for dW on this dispatch only."""
+        bank = copy(self)
+        bank._routed = _RoutedInput(tokens, source, gather)
+        return bank
 
     @property
     def shape(self) -> torch.Size:
@@ -436,5 +472,5 @@ class MXFP8TrainingWeight:
                 "expected BF16 rows and contiguous int32 cumulative offsets on the master device"
             )
         return _Projection.apply(
-            x, self.master, cu, waves, self.grad_rng, self.replicas
+            x, self.master, cu, waves, self.grad_rng, self.replicas, self._routed
         )

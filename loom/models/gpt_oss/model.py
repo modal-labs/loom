@@ -174,6 +174,7 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 compute=DType.MXFP8
                 if training_rng is not None
                 else getattr(bank, "forward_dtype", DType.BF16),
+                mxfp8_training=training_rng is not None,
                 rounding_rng=training_rng or getattr(bank, "grad_rng", None),
             ),
         )

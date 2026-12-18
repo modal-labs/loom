@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import grouped_linear
+from ..kernels.moe.grouped_linear import grouped_linear, shared_adapter_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -98,6 +99,7 @@ def mixed_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     gate_waves: GateWaves | None = None,
+    combine: Callable[[Tensor], Tensor] | None = None,
     tile_m: int = 128,
     tile_n: int = 128,
     cluster_m: int = 1,
@@ -174,12 +176,20 @@ def mixed_mlp(
     else:
         gate_fn = _activation_cuda if rows.is_cuda else _activation
         act = gate_fn(pre, dg, du, activation)
-    y = project(act, down)
-    if down_bias is not None:
-        y = y + down_bias.index_select(0, experts).to(y.dtype)
     if z is None:
         z = expert_adapter(act, down_a)
-    # Keep large activations in expert order. Only the small shared factors
-    # are repeated; autograd sums their gradients over all local experts.
-    down_b = down_b.unsqueeze(0).expand(ends.numel(), *down_b.shape).flatten(0, 1)
-    return y + grouped_linear(z, down_b, adapter_ends, use_cute=True)
+    if combine is not None:
+        # Captured layers share an adapter staging buffer. Replay needs the
+        # original compact bank after the following layer overwrites it.
+        down_b = down_b.clone()
+    adapter_cu = F.pad(adapter_ends, (1, 0))
+
+    def project_output(x: Tensor, bank: ExpertBank) -> Tensor:
+        y = project(x, bank)
+        if down_bias is not None:
+            y = y + down_bias.index_select(0, experts).to(y.dtype)
+        return y + shared_adapter_linear(z, down_b, adapter_cu)
+
+    from ..kernels.moe.recompute import project_down
+
+    return project_down(act, down, project_output, combine)

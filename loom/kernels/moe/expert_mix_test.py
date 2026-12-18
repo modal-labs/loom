@@ -2,6 +2,44 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize(
+    "device,ordered",
+    [
+        ("cpu", False),
+        pytest.param("cuda", False, marks=pytest.mark.gpu),
+        pytest.param("cuda", True, marks=pytest.mark.gpu),
+    ],
+)
+def test_constant_scores_do_not_retain_routed_outputs(
+    device: str, ordered: bool
+) -> None:
+    from loom.kernels.moe.routed_rows import CombineRows
+
+    tokens, k, width = 11, 3, 257
+    order = torch.randperm(tokens * k, device=device)
+    inverse = order.argsort()
+    rows = torch.randn(
+        tokens * k, width, dtype=torch.bfloat16, device=device, requires_grad=True
+    )
+    scores = torch.randn(tokens, 2 * k, device=device)[:, ::2]
+
+    def pack(tensor: torch.Tensor) -> torch.Tensor:
+        assert tensor.shape != rows.shape
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        if ordered:
+            from loom.kernels.moe.expert_mix import ordered_sum
+
+            out = ordered_sum(rows, scores, order, inverse)
+        else:
+            out = CombineRows.apply(rows, order, inverse, scores)
+    grad = torch.randn(width, tokens, dtype=rows.dtype, device=device).T
+    (actual,) = torch.autograd.grad(out, rows, grad)
+    expected = grad[order // k].float() * scores.flatten()[order, None]
+    torch.testing.assert_close(actual, expected.to(rows.dtype), atol=0, rtol=0)
+
+
 @pytest.mark.gpu(sm_min=80)
 def test_fused_mixture_preserves_order_and_weight_gradients() -> None:
     from loom.kernels.moe.expert_mix import MixExperts

@@ -326,6 +326,7 @@ class RoutedModel(Model):
                 compute=DType.MXFP8
                 if bank.training_grad_rng is not None
                 else self._compute,
+                mxfp8_training=bank.training_grad_rng is not None,
                 rounding_rng=bank.training_grad_rng or self.rounding_rng,
             )
         )
