@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: GPU tests (${{ matrix.gpu }})
-    runs-on: modal-ubuntu-latest
+    runs-on: ubuntu-latest
     environment:
       name: gpu-ci
       deployment: false

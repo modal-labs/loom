@@ -15,7 +15,7 @@ concurrency:
 jobs:
   lint:
     name: Ruff and ty
-    runs-on: modal-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - &checkout
@@ -45,7 +45,7 @@ jobs:
 
   cpu:
     name: CPU tests
-    runs-on: modal-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - *checkout
