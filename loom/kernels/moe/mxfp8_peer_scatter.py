@@ -87,7 +87,7 @@ def scatter_input_grad(
             if scales is None
             else (grad, scales)
         )
-        weight = bank.materialize_adjoint(rounding_rng=weight_rng)
+        weight = bank.materialize_adjoint(rounding_rng=weight_rng, cu=cu)
         fn(
             q,
             weight.qdata,

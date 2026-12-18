@@ -22,6 +22,7 @@ from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
 from .kimi_k2.checkpoint import PRESETS as _kimi_k2
 from .kimi_k3.checkpoint import PRESETS as _kimi_k3
+from .mistral5.checkpoint import PRESETS as _mistral5
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
@@ -36,6 +37,7 @@ PRESETS: dict[str, ModelPreset] = {
     **_kimi_k2,
     **_kimi_k3,
     **_glm5,
+    **_mistral5,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -178,6 +180,12 @@ def build_model(
 
         model = build_kimi(
             _kimi_k3[name], device, dtype, weights, parallelism, directory
+        )
+    elif name in _mistral5:
+        from .mistral5.loader import build_mistral5
+
+        model = build_mistral5(
+            _mistral5[name], device, dtype, weights, parallelism, directory
         )
     elif name in _glm5:
         from .glm5.loader import build_glm5

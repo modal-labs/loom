@@ -1,4 +1,4 @@
-"""Routed gated experts on one GPU or an explicit expert-parallel process group."""
+"""Routed experts on one GPU or an explicit expert-parallel process group."""
 
 from __future__ import annotations
 
@@ -34,8 +34,10 @@ def gated_moe_flops(
     top_k: int,
     input_grad: bool,
     router_width: int | None = None,
+    gated: bool = True,
+    expert_lora: bool = True,
 ) -> FlopCount:
-    """Top-k router, gated experts and optional shared-outer LoRA."""
+    """Top-k router, experts and optional shared-outer LoRA."""
     tokens = batch.tokens
     routes = tokens * top_k
     router = batch.gemm(
@@ -45,22 +47,23 @@ def gated_moe_flops(
         input_grad=input_grad,
         weight_grad=batch.train_base,
     )
+    projections = 2 if gated else 1
     gate_up = batch.gemm(
         routes,
         width,
-        2 * intermediate,
+        projections * intermediate,
         input_grad=input_grad,
         weight_grad=batch.train_base,
     )
-    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
+    rank = batch.lora.rank if expert_lora and batch.lora and batch.lora.train_mlp else 0
     if rank:
         # Gate and up share their A projections across experts. Their B
         # projections and both down factors run once per routed token.
         gate_up += batch.gemm(
-            tokens, width, 2 * rank, input_grad=input_grad, weight_grad=True
+            tokens, width, projections * rank, input_grad=input_grad, weight_grad=True
         )
         gate_up += batch.gemm(
-            routes, rank, 2 * intermediate, input_grad=True, weight_grad=True
+            routes, rank, projections * intermediate, input_grad=True, weight_grad=True
         )
     down = linear_flops(
         batch,
@@ -260,9 +263,10 @@ def run_moe(
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
-    """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
+    """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
-    Weights use interleaved gate/up [E,2I,H] and down [E,H,I]. Each EP rank
+    Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
+    squared ReLU) and down [E,H,I]. Each EP rank
     owns a contiguous checkpoint interval. MoonEP-style balancing moves
     execution and reduces guest gradients to those owners. Gate/up A and down B
     are shared across experts. For mixed LoRA, stack all six factors on their
@@ -271,6 +275,8 @@ def run_moe(
     local_mlp = plan._local_mlp
     if local_mlp is None:
         raise RuntimeError("MoE plan is closed")
+    if not plan.activation.gated and lora is not None:
+        raise ValueError("Routed LoRA factors require gated experts")
     if (
         expert_ids.ndim != 2
         or expert_ids.shape != scores.shape

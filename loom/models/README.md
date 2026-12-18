@@ -23,6 +23,7 @@ Hugging Face revision.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
+| [Mistral 5](#mistral-5) | `mistral-5-nano`, `mistral-5-flash` | 1,048,576 | Text, Image |  |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -42,7 +43,7 @@ rank-32 LoRA and about a million input tokens per step. Timing includes
 forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
 against dense BF16 peak.
 
-Document lengths are roughly uniform in `[512, context]`. Kimi and GLM use
+Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and Mistral 5 use
 Project Gutenberg excerpts. The other models use ShareGPT.
 The microbatch size bounds the context length, subject to the checkpoint limit.
 
@@ -298,3 +299,52 @@ LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
 
 With EP32 and FSDP32, `--offload-optimizer-state` moves about 73 GiB of
 FP32 AdamW moments per GPU to pinned host memory between updates.
+
+## Mistral 5
+
+[Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+use Mistral's consolidated safetensors and Tekken tokenizer. Use the matching
+preset for data preparation and training. For example, with a cached snapshot
+and a token file containing documents up to 32K tokens, run
+
+```bash
+export LOOM_HF_VOLUME=your-hf-cache
+LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
+    --model mistral-5-nano --weights pretrained --token-file nano.npz \
+    --cp 4 --ep 4 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model mistral-5-flash --weights pretrained --token-file flash.npz \
+    --cp 8 --ep 8 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+```
+
+The [decoder](mistral5/) interleaves gated delta products with sparse
+multi-query attention. CP keeps each recurrent scan contiguous and restores
+the zigzag layout for attention. LoRA adapts the mixer projections, dense
+and shared MLPs, latent expert input and output projections, and output head.
+The router, indexer, individual routed experts and vision tower remain frozen.
+The inference drafter is omitted.
+
+Training requires Blackwell. The routed experts use MXFP4 weights, MXFP8
+inputs and MXFP8 input gradients. Attention and indexing use BF16, so the
+selected keys can differ from inference with an FP8 cache. For images, pass
+one placeholder (token 10) to [`VisionEncoder`](vision.py), which inserts
+the image features and row delimiters.
+
+### Mistral 5 LoRA performance
+
+These B300 measurements use the [fixed-batch method](#lora-performance)
+with one warmup step and two timed steps. Each step processes about 1,046,000
+tokens from Project Gutenberg books 2600 and 1184. Peak memory is the
+largest PyTorch allocation peak across ranks.
+
+| Model | GPUs | Parallelism | Checkpointing | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU | Est. revenue $/GPU-hr |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nano | 2× B300 | CP2 EP2 FSDP2 | Layer | 64K / 64K | 65.2 | 10.21% | 9,065 | $24.47 |
+| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 64K / 32K | 94.7 | 10.43% | 9,306 | $25.13 |
+
+Revenue assumes sustained throughput and billing for all unpadded tokens.
+For a market comparison, the estimates use [Tinker's 64K training prices](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
+for two other hybrid MoEs, Inkling 2 Mini ($0.75 per million tokens) for Nano
+and Inkling 2 Small ($1.50) for Flash. Actual Mistral 5 training prices may differ.

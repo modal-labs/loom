@@ -73,14 +73,18 @@ def _router_topk(
     WIDTH: tl.constexpr,
     K: tl.constexpr,
     PAD_K: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     expert = tl.arange(0, WIDTH)
     p = tl.load(values + row * EXPERTS + expert, expert < EXPERTS, 0.0)
     if bias is not None:
         # Match ATen's FP32 sigmoid. Bias affects only the expert selection.
+        logits = p
         p = tl.div_rn(1.0, 1.0 + libdevice.exp(-p))
-        score = p + tl.load(bias + expert, expert < EXPERTS, 0.0)
+        score = (logits if BIAS_ON_LOGITS else p) + tl.load(
+            bias + expert, expert < EXPERTS, 0.0
+        )
         # The correction may make scores negative. Map to unsigned sort keys.
         bits = score.to(tl.uint32, bitcast=True)
         code = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
@@ -199,6 +203,7 @@ class _SigmoidTopK(Function):
         bias: Tensor,
         k: int,
         cached: tuple[Tensor, Tensor] | None,
+        bias_on_logits: bool,
     ) -> tuple[Tensor, Tensor]:
         if cached is None:
             # Match the uncached router on the first forward and reuse its
@@ -216,6 +221,7 @@ class _SigmoidTopK(Function):
                 next_power_of_2(experts),
                 k,
                 next_power_of_2(k),
+                bias_on_logits,
                 num_warps=1 if experts <= 256 else 4,
             )
         else:
@@ -229,7 +235,7 @@ class _SigmoidTopK(Function):
     @staticmethod
     def backward(
         ctx: FunctionCtx, grad: Tensor, _ids: Tensor | None
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None, None]:
         weight, probs, ids = ctx.saved_tensors
         # Sum only the nonzero contributions, in the dense GEMM's expert order.
         ids, order = ids.sort(1)
@@ -247,7 +253,7 @@ class _SigmoidTopK(Function):
             512,
             num_warps=2,
         )
-        return dx, None, None, None, None
+        return dx, None, None, None, None, None
 
 
 def sigmoid_topk(
@@ -256,6 +262,8 @@ def sigmoid_topk(
     bias: Tensor,
     k: int,
     cached: tuple[Tensor, Tensor] | None = None,
+    *,
+    bias_on_logits: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
@@ -271,10 +279,12 @@ def sigmoid_topk(
         and 1 <= k <= 16
         and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached)
-    scores = router_projection(x, weight).sigmoid()
+        return _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+    logits = router_projection(x, weight)
+    scores = logits.sigmoid()
     if cached is None:
-        ids = (scores.detach() + bias.detach()).topk(k, sorted=False).indices
+        keys = logits if bias_on_logits else scores
+        ids = (keys.detach() + bias.detach()).topk(k, sorted=False).indices
     else:
         ids = cached[1]
     return gather_scores(scores, ids), ids

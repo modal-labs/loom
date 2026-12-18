@@ -119,11 +119,17 @@ def _requantize_mxfp4_adjoint(
     SF: tl.tensor,
     Out: tl.tensor,
     OutSF: tl.tensor,
+    Cu: tl.tensor,
     N: tl.constexpr,
     K: tl.constexpr,
     BK: tl.constexpr,
 ) -> None:
     kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    if Cu is not None:
+        # Most guest slots on an EP rank are empty. The grouped dX GEMM
+        # consumes these same offsets, including any final padded rows.
+        if tl.load(Cu + expert) == tl.load(Cu + expert + 1):
+            return
     n = nb * 32 + tl.arange(0, 32)
     pair = kb * (BK // 2) + tl.arange(0, BK // 2)
     raw = tl.load(
@@ -167,9 +173,18 @@ def _requantize_mxfp4_adjoint(
     tl.store(OutSF + sf_base + _scale_index(k, nb, sn), sf8.to(tl.uint8), k < K)
 
 
-def requantize_mxfp4_adjoint(weight: BlockScaledOperand) -> BlockScaledOperand:
-    """Directly decode, transpose and requantize to rowwise MXFP8 with nearest-even rounding."""
+def requantize_mxfp4_adjoint(
+    weight: BlockScaledOperand, *, cu: Tensor | None = None
+) -> BlockScaledOperand:
+    """Decode and transpose to rowwise MXFP8, leaving empty groups unwritten."""
     e, k, n = weight.shape
+    if cu is not None and (
+        cu.shape != (e + 1,)
+        or cu.dtype != torch.int32
+        or cu.device != weight.qdata.device
+        or not cu.is_contiguous()
+    ):
+        raise ValueError("expected contiguous int32 offsets for all experts")
     values = torch.empty(
         (e, k, n), device=weight.qdata.device, dtype=torch.float8_e4m3fn
     )
@@ -180,6 +195,7 @@ def requantize_mxfp4_adjoint(weight: BlockScaledOperand) -> BlockScaledOperand:
             weight.scale.view(torch.uint8),
             values,
             scales,
+            cu,
             n,
             k,
             64,

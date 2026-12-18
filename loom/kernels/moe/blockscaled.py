@@ -46,6 +46,7 @@ def _project(
     expert_scales: Tensor | None = None,
     *,
     rounding: RoundingReservation | None = None,
+    mxfp8_inputs: bool = False,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand
 
@@ -71,7 +72,7 @@ def _project(
             pipelined=False,
         )
         return out
-    if w.format.name == "mxfp4":
+    if w.format.name == "mxfp4" and not mxfp8_inputs:
         from .mxfp4_cast import cast_mxfp4_rows
 
         a = cast_mxfp4_rows(x.contiguous(), cu)
@@ -118,7 +119,13 @@ class _NativeProjection(Function):
                 )
 
             return project_waves(x, bank.shape[1], waves, project)
-        return _project(x, cu, bank.forward_operand, bank.expert_scales)
+        return _project(
+            x,
+            cu,
+            bank.forward_operand,
+            bank.expert_scales,
+            mxfp8_inputs=bank.activation_format == DType.MXFP8,
+        )
 
     @staticmethod
     def backward(
@@ -150,6 +157,10 @@ class _NativeWeight:
     grad_rng: SeedGenerator | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
+
+    @property
+    def activation_format(self) -> DType:
+        return self.weight_format
 
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
@@ -194,9 +205,9 @@ class _NativeWeight:
         )
 
     def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None
+        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
     ) -> BlockScaledOperand:
-        """Return the MXFP8 weight operand consumed by one input-gradient GEMM."""
+        """Build a dX operand, optionally restricted to groups with rows in cu."""
         assert self.cached_adjoint is not None
         return self.cached_adjoint
 
@@ -240,14 +251,25 @@ class _NativeWeight:
         return _NativeProjection.apply(x, cu, self, waves)
 
 
+@dataclass(frozen=True)
 class NativeMXFP4Weight(_NativeWeight):
-    """Frozen GPT-OSS A4W4 forward with a transient, nearest-even MXFP8 dX operand."""
+    """Packed A4W4 or A8W4 forward with a transient MXFP8 dX operand."""
 
     weight_format = DType.MXFP4
+    mxfp8_inputs: bool = field(default=False, kw_only=True)
+
+    @property
+    def activation_format(self) -> DType:
+        return DType.MXFP8 if self.mxfp8_inputs else self.weight_format
 
     @classmethod
     def from_checkpoint(
-        cls, blocks: Tensor, scales: Tensor, *, grad_rng: SeedGenerator | None = None
+        cls,
+        blocks: Tensor,
+        scales: Tensor,
+        *,
+        grad_rng: SeedGenerator | None = None,
+        mxfp8_inputs: bool = False,
     ) -> Self:
         """Wrap HF E2M1 bytes [E,N,K/32,16], repacking only their E8M0 scales."""
         from quack.blockscaled.operand import BlockScaledOperand
@@ -258,6 +280,7 @@ class NativeMXFP4Weight(_NativeWeight):
             or blocks.size(-1) != 16
             or min(blocks.shape) == 0
             or blocks.size(1) % 32
+            or (mxfp8_inputs and blocks.size(2) % 4)
             or scales.shape != blocks.shape[:-1]
             or blocks.dtype != torch.uint8
             or scales.dtype != torch.uint8
@@ -265,7 +288,7 @@ class NativeMXFP4Weight(_NativeWeight):
             or not blocks.is_contiguous()
         ):
             raise ValueError(
-                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32"
+                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32 and K divisible by 128 for A8W4"
             )
         if (
             not blocks.is_cuda
@@ -278,14 +301,15 @@ class NativeMXFP4Weight(_NativeWeight):
             BlockScaledOperand.from_parts(values.mT, sf, "mxfp4", quant_dim=-2),
             None,
             grad_rng=grad_rng,
+            mxfp8_inputs=mxfp8_inputs,
         )
 
     def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None
+        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
     ) -> BlockScaledOperand:
         from .mxfp4_cast import requantize_mxfp4_adjoint
 
-        return requantize_mxfp4_adjoint(self.forward_operand)
+        return requantize_mxfp4_adjoint(self.forward_operand, cu=cu)
 
 
 class NativeMXFP8Weight(_NativeWeight):
@@ -375,7 +399,7 @@ class NativeNVFP4Weight(_NativeWeight):
 
     @torch.no_grad()
     def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None
+        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
     ) -> BlockScaledOperand:
         if self.cached_adjoint is not None:
             return self.cached_adjoint

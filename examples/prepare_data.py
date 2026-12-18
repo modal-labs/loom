@@ -16,6 +16,7 @@ from urllib.request import urlopen
 import numpy as np
 
 from loom.models import MODEL_NAMES, PRESETS
+from loom.models.mistral5.checkpoint import Mistral5Preset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -82,6 +83,18 @@ def load_tokenizer(
 
     preset = PRESETS[model]
     checkpoint, revision = preset.tokenizer_source
+    if isinstance(preset, Mistral5Preset):
+        from huggingface_hub import hf_hub_download
+        from transformers.tokenization_mistral_common import MistralCommonBackend
+
+        path = hf_hub_download(
+            checkpoint,
+            "tekken.json",
+            revision=revision,
+            local_files_only=local_files_only,
+        )
+        # ShareGPT conversations can end on either a user or an assistant turn.
+        return MistralCommonBackend(tokenizer_path=path, mode="agnostic")
     # A standalone tokenizer directory has no model config for AutoTokenizer
     # to inspect, especially when running from an offline checkpoint cache.
     loader = TokenizersBackend if preset.tokenizer_subfolder else AutoTokenizer

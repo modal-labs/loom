@@ -140,7 +140,30 @@ def _delimited_encoder(
     return encode
 
 
+def _mistral_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+    # Tekken encodes literal control strings in content as ordinary text.
+    end_inst = tokenizer.convert_tokens_to_ids("[/INST]")
+
+    def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
+        ids = encode_chat(tokenizer, messages)
+        mask = []
+        assistant = False
+        for token in ids:
+            mask.append(assistant)
+            if token == end_inst:
+                assistant = True
+            elif token == tokenizer.eos_token_id:
+                assistant = False
+        return ids, mask
+
+    return encode
+
+
 def _chat_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    if isinstance(tokenizer, MistralCommonBackend):
+        return _mistral_encoder(tokenizer)
     # Harmony includes its message delimiters in the added vocabulary only.
     markers = tokenizer.get_added_vocab().keys()
     if {"<|channel|>", "<|return|>"} <= markers:

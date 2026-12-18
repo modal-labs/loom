@@ -41,6 +41,7 @@ def nvfp4_operand(
 
 class FP4ExpertBank(ExpertBank):
     backward_dtype = DType.MXFP8
+    mxfp8_inputs = False
     grad_rng: SeedGenerator | None = None
     _reload_operands = False
 
@@ -79,7 +80,7 @@ class FP4ExpertBank(ExpertBank):
                     InklingPackedWeight(weight.format, *weight.parts), self.grad_rng
                 )
             return NativeMXFP4Weight.from_checkpoint(
-                *weight.parts, grad_rng=self.grad_rng
+                *weight.parts, grad_rng=self.grad_rng, mxfp8_inputs=self.mxfp8_inputs
             )
 
         value = load()
@@ -129,7 +130,8 @@ class MXFP4ExpertBank(FP4ExpertBank):
     def allocate(self, device: torch.device | None = None) -> None:
         start, stop = self.expert_range
         h, i = self.hidden_size, self.intermediate_size
-        for name, n, k in (("gate_up_proj", 2 * i, h), ("down_proj", h, i)):
+        width = 2 * i if self.activation.gated else i
+        for name, n, k in (("gate_up_proj", width, h), ("down_proj", h, i)):
             shape = (stop - start, n, k // 32)
             packed = BlockScaledTensor(
                 torch.empty((*shape, 16), dtype=torch.uint8, device=device),
@@ -141,13 +143,20 @@ class MXFP4ExpertBank(FP4ExpertBank):
     def checkpoint_parts(
         self, prefix: str, data: str, scales: str
     ) -> dict[str, torch.Tensor]:
-        """Expose per-expert destinations, interleaving gate and up rows."""
+        """Expose per-expert destinations, interleaving gate and up when gated."""
         parts = {}
-        for key, weight, rows in (
-            ("w1", self.gate_up_proj, slice(0, None, 2)),
-            ("w3", self.gate_up_proj, slice(1, None, 2)),
-            ("w2", self.down_proj, slice(None)),
-        ):
+        projections = []
+        if self.activation.gated:
+            projections.extend(
+                [
+                    ("w1", self.gate_up_proj, slice(0, None, 2)),
+                    ("w3", self.gate_up_proj, slice(1, None, 2)),
+                ]
+            )
+        else:
+            projections.append(("w1", self.gate_up_proj, slice(None)))
+        projections.append(("w2", self.down_proj, slice(None)))
+        for key, weight, rows in projections:
             assert isinstance(weight, BlockScaledTensor)
             for offset, expert in enumerate(range(*self.expert_range)):
                 name = f"{prefix}.{expert}.{key}."
@@ -157,7 +166,7 @@ class MXFP4ExpertBank(FP4ExpertBank):
 
 
 class FP4Model(RoutedModel):
-    """MLA decoders with frozen FP4 experts and MXFP8 input gradients."""
+    """Decoders with frozen FP4 experts and MXFP8 input gradients."""
 
     cp_attention_strategy = "all-gather"
     _compute = DType.MXFP4

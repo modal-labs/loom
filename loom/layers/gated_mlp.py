@@ -28,6 +28,8 @@ def gated_mlp(
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
     if activation == MoEActivation.CLIPPED_SWIGLU:
         raise ValueError("Clipped SwiGLU is only supported by the expert kernels")
+    if not MoEActivation(activation).gated:
+        raise ValueError("gated_mlp requires a gated activation")
 
     def activate(g: Tensor, u: Tensor) -> Tensor:
         if activation == MoEActivation.CLAMPED_SWIGLU:

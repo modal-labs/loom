@@ -303,6 +303,7 @@ def _silu_qkv(
     tokens: tl.tensor,
     WIDTH: tl.constexpr,
     Q_WIDTH: tl.constexpr,
+    K_WIDTH: tl.constexpr,
     TAPS: tl.constexpr,
     BACKWARD: tl.constexpr,
     Tiles: tl.tensor,
@@ -313,11 +314,12 @@ def _silu_qkv(
     # Q/K/V pointers in both directions to avoid splitting/copying the wide QKV.
     tile = tl.program_id(0)
     base = tile % (WIDTH // DIM) * DIM
-    part = tl.minimum(base // Q_WIDTH, 2)
-    stride = tl.where(part == 2, WIDTH - 2 * Q_WIDTH, Q_WIDTH)
-    ptr = tl.where(part == 2, V, tl.where(part == 1, K, Q))
+    # Delta products have several keys and values per query.
+    is_q, is_v = base < Q_WIDTH, base >= Q_WIDTH + K_WIDTH
+    stride = tl.where(is_q, Q_WIDTH, tl.where(is_v, WIDTH - Q_WIDTH - K_WIDTH, K_WIDTH))
+    ptr = tl.where(is_q, Q, tl.where(is_v, V, K))
     col = base + tl.arange(0, DIM)
-    local = col - part * Q_WIDTH
+    local = col - tl.where(is_q, 0, tl.where(is_v, Q_WIDTH + K_WIDTH, Q_WIDTH))
     batch, start, count, first = _bounds(Tiles, tokens, tile // (WIDTH // DIM), ROWS)
     if not BACKWARD or Halo is not None:
         first -= TAPS - 1
@@ -394,7 +396,7 @@ def _run_qkv(
     batch, tokens, width = x.shape
     taps = weight.size(-1)
     rows = 8
-    dim = 256 if q.size(-1) % 256 == v.size(-1) % 256 == 0 else 128
+    dim = 256 if all(t.size(-1) % 256 == 0 for t in (q, k, v)) else 128
     extra = taps - 1 if backward and halo is not None else 0
     tiles = _tiles(documents, rows, extra, x.device) if documents else None
     strips = len(tiles) if tiles is not None else triton.cdiv(tokens + extra, rows)
@@ -411,6 +413,7 @@ def _run_qkv(
         tokens,
         width,
         q.size(-1),
+        k.size(-1),
         taps,
         backward,
         tiles,

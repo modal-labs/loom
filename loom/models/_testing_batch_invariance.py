@@ -26,6 +26,8 @@ from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
 from .kimi_k3.checkpoint import KimiConfig
 from .kimi_k3.model import KimiK3
+from .mistral5.checkpoint import Mistral5Config
+from .mistral5.model import Mistral5
 from .qwen3.model import Qwen3
 from .qwen3_5.model import Qwen3_5
 from .qwen3_5.sparse import Qwen3_5Moe
@@ -208,13 +210,28 @@ def _mla(name: str) -> Glm5 | DeepseekV41 | KimiK2 | KimiK3:
 
 def _quantized(
     name: str, device: torch.device
-) -> Inkling2 | Glm5 | DeepseekV41 | KimiK2 | KimiK3:
+) -> Inkling2 | Glm5 | DeepseekV41 | KimiK2 | KimiK3 | Mistral5:
     torch.manual_seed(842)
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
         with torch.device(device):
-            model = _inkling() if name == "inkling" else _mla(name)
+            if name == "mistral5":
+                model = Mistral5(
+                    Mistral5Config(
+                        hidden_size=512,
+                        intermediate_size=512,
+                        vocab_size=1024,
+                        hybrid_layer_pattern="M-*E",
+                        gdp_heads=4,
+                        num_experts=8,
+                        num_experts_per_token=2,
+                        expert_latent_dim=256,
+                        expert_hidden_dim=512,
+                    )
+                )
+            else:
+                model = _inkling() if name == "inkling" else _mla(name)
     finally:
         torch.set_default_dtype(previous)
     if isinstance(model, Inkling2):

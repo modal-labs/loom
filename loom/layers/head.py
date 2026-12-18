@@ -1,4 +1,4 @@
-"""Chunked vocabulary projections for scoring and supervised training."""
+"""Vocabulary projections for scoring and supervised training."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def _project_head(
     vocab_size: int,
     softcap: float | None,
     rows: Tensor,
-    labels: Tensor,
+    labels: Tensor | None,
     route: AdapterRouting | None,
 ) -> Tensor:
     from ..kernels.head import HeadLogprobs
@@ -89,7 +89,7 @@ def _project_head(
     if isinstance(head, LoRALinear):
         if route is None:
             route = AdapterRouting(
-                labels.new_zeros(rows.size(0)), ((0, 0, rows.size(0)),)
+                rows.new_zeros(rows.size(0), dtype=torch.long), ((0, 0, rows.size(0)),)
             )
         a, b = head.packed_weights(route)
         ends = route.ends
@@ -98,6 +98,42 @@ def _project_head(
         if pad := -vocab_size % 8:
             b = F.pad(b, (0, 0, 0, pad))
     return HeadLogprobs.apply(rows, weight, bias, labels, softcap, low, b, ends)
+
+
+def project_logits(
+    hidden: Tensor,
+    lm_head: nn.Module,
+    vocab_size: int | None,
+    softcap: float | None,
+    *,
+    fp32: bool,
+) -> Tensor:
+    """Return full logits, optionally keeping the FP32 projection accumulator."""
+    if not fp32:
+        return finalize_logits(lm_head(hidden), vocab_size, softcap)
+    if _supports_projection(lm_head, hidden):
+        vocab = validate_head(lm_head.out_features, vocab_size, softcap)
+        logits = _project_head(
+            lm_head,
+            vocab,
+            None,
+            hidden.reshape(-1, hidden.size(-1)),
+            None,
+            current_adapter_routing(),
+        ).view(*hidden.shape[:-1], vocab)
+    elif (
+        hidden.device.type == "cpu"
+        and hidden.dtype in (torch.bfloat16, torch.float16)
+        and type(lm_head) in (nn.Linear, Linear, LoRALinear)
+        and can_bypass_forward(lm_head)
+    ):
+        # CPU reference for low-precision checkpoints without mm(out_dtype=...).
+        params = {name: p.float() for name, p in lm_head.named_parameters()}
+        with torch.autocast("cpu", enabled=False):
+            logits = torch.func.functional_call(lm_head, params, (hidden.float(),))
+    else:
+        logits = lm_head(hidden).float()
+    return finalize_logits(logits, vocab_size, softcap)
 
 
 class _ChunkedSFTLoss(torch.autograd.Function):

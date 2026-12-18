@@ -35,5 +35,5 @@ def gather_down_grad(
         rounding=rounding,
     )
     act = BlockScaledOperand.from_parts(q, scales, "mxfp8_e4m3")
-    weight = bank.materialize_adjoint(rounding_rng=weight_rng)
+    weight = bank.materialize_adjoint(rounding_rng=weight_rng, cu=cu)
     return gemm(act, weight, cu_seqlens_m=cu, tuned=False), dy

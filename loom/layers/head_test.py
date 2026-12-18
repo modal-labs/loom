@@ -10,7 +10,36 @@ from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, _deterministic_training, train_step
 from loom.layers import LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.head import chunked_target_logprobs
+from loom.layers.head import chunked_target_logprobs, project_logits
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_fp32_logits_preserve_accumulator_and_gradients(device: str) -> None:
+    torch.manual_seed(731)
+    dtype = (
+        torch.bfloat16
+        if device == "cpu" or torch.cuda.is_bf16_supported(including_emulation=False)
+        else torch.float16
+    )
+    head = torch.nn.Linear(64, 257, device=device, dtype=dtype)
+    x = torch.randn(2, 7, 64, device=device, dtype=dtype, requires_grad=True)
+    vocab = 251
+    expected = torch.nn.functional.linear(
+        x.float(), head.weight.float(), head.bias.float()
+    )[..., :vocab]
+    actual = project_logits(x, head, vocab, None, fp32=True)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-6)
+    rounded = project_logits(x, head, vocab, None, fp32=False)
+    torch.testing.assert_close(rounded, head(x)[..., :vocab], atol=0, rtol=0)
+    assert not torch.equal(actual, rounded.float())
+    inputs = (x, *head.parameters())
+    upstream = torch.randn(2, vocab, 7, device=device).mT
+    reference = torch.autograd.grad(expected, inputs, upstream)
+    grads = torch.autograd.grad(actual, inputs, upstream)
+    for grad, ref in zip(grads, reference, strict=True):
+        assert (grad.float() - ref.float()).norm() < 0.01 * ref.float().norm()
+    assert not grads[1][vocab:].count_nonzero()
+    assert not grads[2][vocab:].count_nonzero()
 
 
 def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
@@ -139,6 +168,13 @@ def test_combined_head_mixed_adapters_and_updated_weights(
         (dlogits,) = torch.autograd.grad(expected, raw)
         candidates = torch.stack([ids, ids.roll(1, -1)], dim=-1)
         with use_adapter_routing(route):
+            full = project_logits(x, head, vocab_size, None, fp32=True)
+            torch.testing.assert_close(
+                full[0], raw[:, :vocab_size], atol=2e-6, rtol=1e-6
+            )
+            full_grads = torch.autograd.grad(
+                full[0], inputs, dlogits[:, :vocab_size], allow_unused=True
+            )
             selected = chunked_target_logprobs(
                 x,
                 head,
@@ -148,6 +184,9 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 vocab_size=vocab_size,
                 softcap=softcap,
             )
+        with torch.no_grad():
+            standalone = project_logits(x[:, :7], head, vocab_size, None, fp32=True)
+        torch.testing.assert_close(standalone, full[:, :7], atol=0, rtol=0)
         expected_scores = logits.log_softmax(-1).unsqueeze(0).gather(-1, candidates)
         torch.testing.assert_close(selected, expected_scores, atol=2e-6, rtol=1e-6)
         selected_dx = torch.autograd.grad(-selected[mask][:, 0].sum() * scale, x)[0]
@@ -172,15 +211,17 @@ def test_combined_head_mixed_adapters_and_updated_weights(
         torch.testing.assert_close(selected_dx, grads[0])
         assert grads[-2:] == (None, None)
         assert (grads[0][~mask] == 0).all()
-        for g, r in zip(grads, ref, strict=True):
+        for g, f, r in zip(grads, full_grads, ref, strict=True):
             if r is None:
-                assert g is None
+                assert g is None and f is None
             else:
-                assert g.dtype == r.dtype
+                assert g.dtype == f.dtype == r.dtype
                 if g.size(0) == base.out_features:
                     assert not g[vocab_size:].count_nonzero()
+                    assert not f[vocab_size:].count_nonzero()
                 # Chunked BF16 products accumulate into FP32 adapter gradients.
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
+                assert (f.float() - r.float()).norm() < 0.01 * r.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)

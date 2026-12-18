@@ -22,7 +22,7 @@ from ..layers.adapter_routing import (
     use_adapter_routing,
     use_expert_batch,
 )
-from ..layers.head import chunked_target_logprobs, finalize_logits
+from ..layers.head import chunked_target_logprobs, project_logits
 from ..numerics import DType
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
@@ -87,6 +87,7 @@ class ModelPreset:
     checkpoint: str
     revision: str
     tokenizer_subfolder: ClassVar[str] = ""
+    weight_index: ClassVar[str] = "model.safetensors.index.json"
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
@@ -126,6 +127,7 @@ class Model(nn.Module, ABC):
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
+    logits_in_fp32 = False
     base_model_name_or_path: str
     base_model_revision: str
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
@@ -293,8 +295,12 @@ class Model(nn.Module, ABC):
                     softcap=self.logit_softcap,
                     vocab_size=self.vocab_size,
                 )
-            return finalize_logits(
-                self.lm_head(hidden), self.vocab_size, self.logit_softcap
+            return project_logits(
+                hidden,
+                self.lm_head,
+                self.vocab_size,
+                self.logit_softcap,
+                fp32=self.logits_in_fp32,
             )
 
 

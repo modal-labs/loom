@@ -75,9 +75,7 @@ class VisionCheckpoint:
 
     @cached_property
     def weight_map(self) -> dict[str, str]:
-        return json.loads(self.path("model.safetensors.index.json").read_text())[
-            "weight_map"
-        ]
+        return json.loads(self.path(self.preset.weight_index).read_text())["weight_map"]
 
     def load(
         self,

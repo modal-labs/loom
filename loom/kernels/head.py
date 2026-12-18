@@ -1,4 +1,4 @@
-"""Chunked vocabulary projection and selected log probabilities."""
+"""Vocabulary projection and optional selected log probabilities."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ class _HeadContext(
     FunctionCtx[
         Tensor | None,
         Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
         Tensor | None,
         Tensor | None,
         Tensor | None,
@@ -37,7 +37,7 @@ class HeadLogprobs(Function):
         inputs: Tensor,
         weight: Tensor,
         bias: Tensor | None,
-        labels: Tensor,
+        labels: Tensor | None,
         softcap: float | None,
         low: Tensor | None,
         b: Tensor | None,
@@ -74,13 +74,17 @@ class HeadLogprobs(Function):
         logits = logits[:, :vocab]
         if bias is not None:
             logits.add_(bias)
+        features = inputs if ctx.needs_input_grad[1] else None
+        if labels is None:
+            # A caller consuming full logits supplies their adjoint directly.
+            ctx.save_for_backward(features, weight, None, None, None, low, b, ends)
+            return logits
         out = logits.new_empty(labels.shape)
         labels = labels.contiguous()
         if labels.ndim == 1:
             labels = labels[:, None]
         with torch.cuda.device(inputs.device):
             stats = _logprobs(logits, labels, out, softcap=softcap)
-        features = inputs if ctx.needs_input_grad[1] else None
         ctx.softcap = softcap
         ctx.save_for_backward(features, weight, logits, labels, stats, low, b, ends)
         return out
@@ -89,12 +93,23 @@ class HeadLogprobs(Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx: _HeadContext, upstream: Tensor) -> tuple[Tensor | None, ...]:
         features, weight, logits, labels, stats, low, b, ends = ctx.saved_tensors
-        # The adjoint kernel zeros any aligned vocabulary padding before the GEMMs.
-        grad = weight.new_empty((logits.size(0), logits.stride(0)))
-        with torch.cuda.device(logits.device):
-            _adjoint(
-                logits, labels, stats, upstream.contiguous(), grad, softcap=ctx.softcap
-            )
+        if logits is None:
+            grad = upstream.to(weight.dtype).contiguous()
+            # Match the zero-padded stride produced by the adjoint kernel.
+            if (ctx.use_quack or b is not None) and (pad := -grad.size(1) % 8):
+                grad = F.pad(grad, (0, pad))
+        else:
+            assert labels is not None and stats is not None
+            grad = weight.new_empty((logits.size(0), logits.stride(0)))
+            with torch.cuda.device(logits.device):
+                _adjoint(
+                    logits,
+                    labels,
+                    stats,
+                    upstream.contiguous(),
+                    grad,
+                    softcap=ctx.softcap,
+                )
         dlow = db = None
         if b is not None:
             assert low is not None and ends is not None

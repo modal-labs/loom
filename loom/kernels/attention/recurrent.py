@@ -1,4 +1,4 @@
-"""Shared chunk-aligned token layout and FP32 state handoff for GDN and KDA."""
+"""Shared chunk-aligned token layout and FP32 state handoff for delta rules."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from torch import Tensor
+from torch.nn import functional as F
 
 from loom.hardware import training_gpu_family
 
@@ -150,6 +151,7 @@ def delta_rule(
     lower_bound: float | None = None,
     state: KDAState | None = None,
     context: FLACPContext | None = None,
+    num_householder: int | None = None,
 ) -> Tensor:
     """Keep the 64-token cuts and token permutation independent of the backend."""
     lengths = widths or (q.size(1),)
@@ -179,6 +181,7 @@ def delta_rule(
         assert cu is not None and cpu is not None
     if (
         context is None
+        and num_householder is None
         and q.size(-1) == v.size(-1) == 128
         and q.dtype == torch.bfloat16
         and training_gpu_family(q.device) == "blackwell"
@@ -196,14 +199,34 @@ def delta_rule(
         return restore(out)
 
     # FLA covers other head dimensions and GPUs.
-    if lower_bound is None:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as run
+    options: dict[str, Tensor | float | int]
+    if num_householder is not None:
+        from fla.ops.gated_delta_product import chunk_gated_delta_product as run
 
-        options = {}
+        # Move whole tokens across ranks before unpacking the consecutive
+        # updates. The checkpoint stores [heads, updates] within each row.
+        def updates(x: Tensor) -> Tensor:
+            return x.unflatten(2, (-1, num_householder)).transpose(2, 3).flatten(1, 2)
+
+        k, v = updates(k), updates(v)
+        beta = updates(beta).float().sigmoid()
+        g = -log_decay.float().exp() * F.softplus(g.float() + dt_bias.float())
+        if lower_bound is not None:
+            g = g.clamp_min(lower_bound)
+        options = dict(num_householder=num_householder)
     else:
-        from fla.ops.kda import chunk_kda as run
+        options = dict(
+            A_log=log_decay,
+            dt_bias=dt_bias,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+        )
+        if lower_bound is None:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule as run
+        else:
+            from fla.ops.kda import chunk_kda as run
 
-        options = dict(safe_gate=True, lower_bound=lower_bound, state_v_first=True)
+            options.update(safe_gate=True, lower_bound=lower_bound, state_v_first=True)
 
     def scan(initial: Tensor | None) -> tuple[Tensor, Tensor | None]:
         if initial is not None:
@@ -215,11 +238,7 @@ def delta_rule(
             v,
             g=g,
             beta=beta,
-            A_log=log_decay,
-            dt_bias=dt_bias,
             use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
             cu_seqlens=cu,
             cu_seqlens_cpu=cpu,
             cp_context=context,

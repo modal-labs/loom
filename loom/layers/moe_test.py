@@ -10,15 +10,18 @@ from loom.layers import MoEActivation, build_moe_plan, run_moe
 
 @pytest.mark.parametrize("activation", list(MoEActivation))
 @pytest.mark.parametrize("rank", [0, 3])
-def test_run_moe_local_without_distributed(activation: str, rank: int) -> None:
+def test_run_moe_local_without_distributed(
+    activation: MoEActivation, rank: int
+) -> None:
     torch.manual_seed(7)
     e, h, i = 4, 5, 7
 
     def w(*shape: int) -> torch.Tensor:
         return (torch.randn(shape) * 0.4).requires_grad_()
 
-    x, gu, down = w(3, h), w(e, 2 * i, h), w(e, h, i)
-    bg, bd = w(e, 2 * i), w(e, h)
+    width = 2 * i if activation.gated else i
+    x, gu, down = w(3, h), w(e, width, h), w(e, h, i)
+    bg, bd = w(e, width), w(e, h)
     ids = torch.tensor([[0, 1], [2, 1], [0, 2]])
     scores = w(*ids.shape)
     factors = (
@@ -34,6 +37,10 @@ def test_run_moe_local_without_distributed(activation: str, rank: int) -> None:
         else None
     )
     plan = build_moe_plan(x.device, activation=activation)
+    if not activation.gated and rank:
+        with pytest.raises(ValueError, match="require gated experts"):
+            run_moe(plan, x, ids, scores, gu, down, lora=factors)
+        return
     y = run_moe(
         plan,
         x,
@@ -55,7 +62,9 @@ def test_run_moe_local_without_distributed(activation: str, rank: int) -> None:
                 ga, gb, ua, ub, da, db = factors
                 g = g + gb[n] @ (ga @ x[t])
                 u = u + ub[n] @ (ua @ x[t])
-            if activation is MoEActivation.CLIPPED_SWIGLU:
+            if activation is MoEActivation.CLAMPED_RELU2:
+                act = (16 * torch.tanh(pre / 16)).relu().square()
+            elif activation is MoEActivation.CLIPPED_SWIGLU:
                 g = g.clamp(max=7)
                 act = (u.clamp(-7, 7) + 1) * g * torch.sigmoid(1.702 * g)
             elif activation is MoEActivation.CLAMPED_SWIGLU:

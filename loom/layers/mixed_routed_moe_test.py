@@ -66,7 +66,7 @@ def _separate_calls(
     return result
 
 
-@pytest.mark.parametrize("activation", list(MoEActivation))
+@pytest.mark.parametrize("activation", [a for a in MoEActivation if a.gated])
 @pytest.mark.parametrize("partial", [False, True])
 def test_mixed_outputs_and_gradients_match_separate_calls(
     activation: MoEActivation, partial: bool
