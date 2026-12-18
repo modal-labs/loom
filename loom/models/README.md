@@ -67,8 +67,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 158.3 | 19.02% | 17,444 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 183.3 | 27.15% | 7,477 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
-| [Mistral 5 Nano Preview](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
-| [Mistral 5 Flash Preview](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
 
 ### Whole-layer checkpointing
 
