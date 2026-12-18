@@ -464,14 +464,16 @@ def _grouped_routes(
     if fuse_local:
         options["local_routes"] = order, slot_inverse, top_k
         # The router gradient needs the unweighted expert outputs. For narrow
-        # frozen experts keep W2's input instead, just like the peer path.
+        # experts keep W2's exact input instead, just like the peer path.
         if (
             "save_preactivation" in options
             and states.size(0)
             and scores.requires_grad
-            and lora is not None
             and isinstance(down, Tensor)
-            and not down.requires_grad
+            and (
+                (lora is not None and not down.requires_grad)
+                or (lora is None and down.requires_grad and top_k > 1)
+            )
             and "down_bias" not in options
             and down.size(-1) < down.size(-2)
         ):

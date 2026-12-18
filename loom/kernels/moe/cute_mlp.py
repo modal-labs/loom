@@ -177,13 +177,13 @@ class _ExpertProjection(Function):
         return dx, dw, None, None, None, grad if ctx.residual else None
 
 
-class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor]):
+class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
     config: GemmConfig | None
     top_k: int
 
 
 class _GatherGate(Function):
-    """Project local tokens directly, avoiding a top-k expansion of the input."""
+    """Retain source tokens and rebuild the expert rows for trainable gates."""
 
     @staticmethod
     def forward(
@@ -197,20 +197,34 @@ class _GatherGate(Function):
         from ..quack import gemm
 
         order, inverse, ctx.top_k = routes
-        ctx.save_for_backward(bank, cu, inverse)
         ctx.config = config
-        tokens = (order // ctx.top_k).int()
-        return gemm(rows, bank.mT, cu_seqlens_m=cu, A_idx=tokens, tuned=False)
+        tokens = order // ctx.top_k
+        if ctx.needs_input_grad[1]:
+            # Keep the same forward GEMM as explicit dispatch. Only dW needs
+            # the expanded input, which we can gather again from the source.
+            ctx.save_for_backward(bank, cu, inverse, rows, tokens)
+            return _project(rows.index_select(0, tokens), bank.mT, cu, config)
+        ctx.save_for_backward(bank, cu, inverse, None, None)
+        return gemm(rows, bank.mT, cu_seqlens_m=cu, A_idx=tokens.int(), tuned=False)
 
     @staticmethod
     def backward(
         ctx: _GatherGateCtx, grad: Tensor
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
+        from ..quack import gemm
         from .routed_gather import gather_sum
 
-        bank, cu, inverse = ctx.saved_tensors
-        dx = _project(grad.contiguous(), bank, cu, ctx.config)
-        return gather_sum(dx, inverse, ctx.top_k), None, None, None, None
+        bank, cu, inverse, rows, tokens = ctx.saved_tensors
+        grad = grad.contiguous()
+        dx = dw = None
+        if ctx.needs_input_grad[0]:
+            dx = gather_sum(_project(grad, bank, cu, ctx.config), inverse, ctx.top_k)
+        if rows is not None:
+            assert tokens is not None
+            dw = gemm(
+                grad.T, rows.index_select(0, tokens), cu_seqlens_k=cu, tuned=False
+            )
+        return dx, dw, None, None, None
 
 
 class _RoutedMLPCtx(FunctionCtx[Tensor, Tensor, *tuple[Tensor | None, ...]]):
@@ -490,13 +504,14 @@ def _pointwise_mlp(
     if combine is not None:
         from torch.utils.checkpoint import checkpoint
 
-        assert low is not None and down_b is not None
-
-        def project_and_mix(x: Tensor, w: Tensor, reduced: Tensor, b: Tensor) -> Tensor:
-            values = _ExpertProjection.apply(
-                x, w, cu, config, None, lora_linear(reduced, b)
-            )
-            return combine(values)
+        def project_and_mix(
+            x: Tensor, w: Tensor, reduced: Tensor | None, b: Tensor | None
+        ) -> Tensor:
+            residual = None
+            if reduced is not None:
+                assert b is not None
+                residual = lora_linear(reduced, b)
+            return combine(_ExpertProjection.apply(x, w, cu, config, None, residual))
 
         # Use the exact forward operand for dScores. Reconstructing it from
         # the compressed gate/up save changes the router's gradients.
@@ -554,8 +569,9 @@ def routed_mlp(
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. The caller owns routing and combine.
     With local_routes=(order, inverse, top_k), rows are unexpanded source
-    tokens. Frozen gates can gather directly from the source tokens. Pass
-    combine to include a local reduction in the down projection checkpoint.
+    tokens. Frozen gates gather directly from source tokens. Trainable gates
+    can re-create the routed rows in backward. Pass combine to checkpoint
+    the down projection together with the local reduction.
 
     activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
     or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
@@ -694,7 +710,7 @@ def routed_mlp(
             return down.project(act, cu)
         if (
             isinstance(gate_up, Tensor)
-            and not gate_up.requires_grad
+            and (not gate_up.requires_grad or (lora is None and top_k > 1))
             and save_preactivation is not None
             and gate_up_bias is None
             and down_bias is None

@@ -340,7 +340,7 @@ def test_full_finetuning_freezes_the_indexer_and_host_table() -> None:
         assert param.requires_grad != frozen, key
 
 
-def _full_finetuning(rank: int, store: str) -> None:
+def _full_finetuning(rank: int, store: str, ep: int) -> None:
     from .._testing_batch_invariance import _hybrid
 
     torch.cuda.set_device(rank)
@@ -354,7 +354,7 @@ def _full_finetuning(rank: int, store: str) -> None:
         for p in model.parameters():
             p.requires_grad_(p not in excluded)
         config = TrainingConfig(
-            parallelism=Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2),
+            parallelism=Parallelism(num_gpus=2, cp=2, ep=ep, fsdp=2),
             microbatch_tokens=512,
             head_chunk_size=0,
         )
@@ -409,5 +409,6 @@ def _full_finetuning(rank: int, store: str) -> None:
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
-def test_full_finetuning_packing_and_replay(peer_store: str) -> None:
-    torch.multiprocessing.spawn(_full_finetuning, args=(peer_store,), nprocs=2)
+@pytest.mark.parametrize("ep", [1, 2])
+def test_full_finetuning_packing_and_replay(peer_store: str, ep: int) -> None:
+    torch.multiprocessing.spawn(_full_finetuning, args=(peer_store, ep), nprocs=2)
