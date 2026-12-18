@@ -341,8 +341,16 @@ without CP or EP. For Flash at 32K, use the same eight B300s with
 
 The [decoder](mistral5/) interleaves gated delta products with sparse
 multi-query attention. CP keeps each recurrent scan contiguous and restores
-the zigzag layout for attention. LoRA adapts the mixer projections, dense
-and shared MLPs, latent expert input and output projections, and output head.
+the zigzag layout for attention. In [the forward pass](../kernels/attention/gdp.py),
+ranks prepare chunks and compute outputs in parallel. Only the recurrent
+state passes between ranks in document order, in FP32. In
+[backward](../kernels/attention/gdp_backward.py), each intermediate rank
+summarizes how its input state gradient depends on its output state gradient.
+Ranks combine these summaries in reverse order. CP2 needs only the last
+rank's input state gradient.
+
+LoRA adapts the mixer projections, dense and shared MLPs, latent expert
+input and output projections, and output head.
 The router, indexer, individual routed experts and vision tower remain frozen.
 The inference drafter is omitted.
 
@@ -360,14 +368,17 @@ Project Gutenberg books 2600 and 1184. The 64K batch has 1,045,499 tokens
 in 30 documents, the longest with 63,965 tokens. The 32K batch has 1,047,068
 tokens. Peak memory is the largest PyTorch allocation peak across ranks.
 Microbatch size is the token limit per data-parallel replica before CP splits
-the documents.
+the documents. The 64K preactivation runs use the parallel gated delta
+product implementation. The two-GPU Nano preactivation run at 64K also
+splits sparse attention backward at an independent KV boundary. The 32K and
+layer-checkpointed measurements predate both changes.
 
 | Model | GPUs | Parallelism | Checkpointing | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU | Est. revenue $/GPU-hr |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Nano | 2× B300 | CP2 EP2 | MXFP8 preactivations | 64K / 64K | 222.5 | 13.44% | 11,937 | $32.23 |
+| Nano | 2× B300 | CP2 EP2 | MXFP8 preactivations | 64K / 64K | 222.5 | 15.34% | 13,623 | $36.78 |
 | Nano | 2× B300 | CP2 EP2 FSDP2 | Layer | 64K / 64K | 65.2 | 10.21% | 9,065 | $24.47 |
-| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 112K / 64K | 183.1 | 10.95% | 9,723 | $26.25 |
-| Flash | 8× B300 | CP8 EP8 | MXFP8 preactivations | 96K / 64K | 177.4 | 12.47% | 2,950 | $15.93 |
+| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 112K / 64K | 183.1 | 14.13% | 12,550 | $33.89 |
+| Flash | 8× B300 | CP8 EP8 | MXFP8 preactivations | 96K / 64K | 177.4 | 22.02% | 5,210 | $28.14 |
 | Nano | 1× B300 | — | MXFP8 preactivations | 32K / 32K | 240.9 | 16.50% | 14,722 | $39.75 |
 | Nano | 2× B300 | DP2 EP2 | MXFP8 preactivations | 32K / 32K | 219.2 | 16.81% | 14,995 | $40.49 |
 | Nano | 2× B300 | CP2 EP2 | MXFP8 preactivations | 64K / 32K | 217.2 | 14.64% | 13,061 | $35.27 |
