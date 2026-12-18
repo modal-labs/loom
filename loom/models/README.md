@@ -16,7 +16,7 @@ Hugging Face revision.
 | [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) |
 | [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
-| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ (BF16) |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
@@ -161,15 +161,15 @@ keys in the backward pass for long prefixes. Its frozen n-gram table takes
 Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
 indexer selects key groups with a hard top-k, which gives it no gradient.
 
-With local experts, Loom saves one input row per token and rebuilds the
-rows for each selected expert during backward. It also replays the down
+For local BF16 experts, Loom saves one input row per token and rebuilds
+the rows for each selected expert during backward. It also replays the down
 projection from its BF16 input to compute router gradients.
 
-These runs use pretrained BF16 weights, eight B300s, FSDP8, EP1,
-`--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288 synthetic
-tokens in two microbatches per GPU. MFU includes AdamW and uses the mean
-duration of five steps after two warmups. Peak memory is the maximum
-allocated by PyTorch on any rank.
+These runs use BF16 training with pretrained weights on eight B300s,
+FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
+synthetic tokens in two microbatches per GPU. MFU includes AdamW and uses
+the mean duration of five steps after two warmups. Peak memory is the
+maximum allocated by PyTorch on any rank.
 
 | CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: |

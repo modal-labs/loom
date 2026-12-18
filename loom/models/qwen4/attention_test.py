@@ -26,6 +26,8 @@ from loom.engine import PackedDocuments, _deterministic_training, train_step
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.qsa.qsa_select import prepare_index
 from loom.kernels.hyper_connection import inject
+from loom.layers.linear import MXFP8Linear
+from loom.numerics import DType
 from loom.parallelism import ContextShard
 from loom.train import sft_step
 from loom.training_state import TrainingState
@@ -340,7 +342,7 @@ def test_full_finetuning_freezes_the_indexer_and_host_table() -> None:
         assert param.requires_grad != frozen, key
 
 
-def _full_finetuning(rank: int, store: str, ep: int) -> None:
+def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
     from .._testing_batch_invariance import _hybrid
 
     torch.cuda.set_device(rank)
@@ -350,11 +352,13 @@ def _full_finetuning(rank: int, store: str, ep: int) -> None:
     )
     try:
         model = _hybrid("qwen4", device)
+        assert isinstance(model, Qwen4Moe)
         excluded = model.full_finetuning_exclusions()
         for p in model.parameters():
             p.requires_grad_(p not in excluded)
         config = TrainingConfig(
             parallelism=Parallelism(num_gpus=2, cp=2, ep=ep, fsdp=2),
+            training_precision=precision,
             microbatch_tokens=512,
             head_chunk_size=0,
         )
@@ -364,6 +368,12 @@ def _full_finetuning(rank: int, store: str, ep: int) -> None:
         ids = torch.randint(model.vocab_size, (1, sum(lengths)), device=device)
         batch = Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
         with Trainer(model, config) as trainer:
+            assert (
+                model.expert_precision(pretrained=False)["forward_arithmetic"]
+                == precision
+            )
+            if precision == DType.MXFP8:
+                assert any(isinstance(m, MXFP8Linear) for m in model.modules())
             documents = [Microbatch(doc) for doc in ids.split(lengths, 1)]
             standalone = [trainer.forward(doc) for doc in documents]
             logits = torch.cat(standalone, dim=1)
@@ -410,5 +420,10 @@ def _full_finetuning(rank: int, store: str, ep: int) -> None:
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 @pytest.mark.parametrize("ep", [1, 2])
-def test_full_finetuning_packing_and_replay(peer_store: str, ep: int) -> None:
-    torch.multiprocessing.spawn(_full_finetuning, args=(peer_store, ep), nprocs=2)
+@pytest.mark.parametrize("precision", [DType.BF16, DType.MXFP8])
+def test_full_finetuning_packing_and_replay(
+    peer_store: str, ep: int, precision: DType
+) -> None:
+    torch.multiprocessing.spawn(
+        _full_finetuning, args=(peer_store, ep, precision), nprocs=2
+    )
