@@ -73,12 +73,12 @@ class Mistral5Preset(ModelPreset):
 
 
 PRESETS = {
-    "mistral-5-nano": Mistral5Preset(
+    "mistral-5-nano-preview": Mistral5Preset(
         "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
         config=Mistral5Config(),
     ),
-    "mistral-5-flash": Mistral5Preset(
+    "mistral-5-flash-preview": Mistral5Preset(
         "mistralai/NemoChonk-Flash-422B-A24B-Preview",
         "5941d164b2d55751022d52304750b9878eafac29",
         config=Mistral5Config(

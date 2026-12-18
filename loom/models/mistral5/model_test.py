@@ -26,14 +26,14 @@ from .vision import _pixels
 
 
 @pytest.mark.parametrize(
-    ("name", "layers", "sparse", "moe", "parameters"),
+    ("name", "layers", "sparse", "moe", "parameters", "bias_on_logits"),
     [
-        ("mistral-5-nano", 40, 8, 28, 95_192_439_007),
-        ("mistral-5-flash", 52, 12, 36, 422_234_747_435),
+        ("mistral-5-nano-preview", 40, 8, 28, 95_192_439_007, False),
+        ("mistral-5-flash-preview", 52, 12, 36, 422_234_747_435, True),
     ],
 )
 def test_presets(
-    name: str, layers: int, sparse: int, moe: int, parameters: int
+    name: str, layers: int, sparse: int, moe: int, parameters: int, bias_on_logits: bool
 ) -> None:
     adapter = LoRAConfig(32)
     model = build_model(name, device="meta", lora_adapters=[adapter])
@@ -53,7 +53,7 @@ def test_presets(
     assert not isinstance(layer.attention.indexer.wk, LoRALinear)
     assert isinstance(layer.mlp, ShortcutMoE)
     assert isinstance(layer.mlp.shared_experts.w1, LoRALinear)
-    assert layer.mlp.gate.bias_on_logits == name.endswith("flash")
+    assert layer.mlp.gate.bias_on_logits == bias_on_logits
     assert layer.mlp.experts.expert_lora is None
     precision = model.expert_precision(pretrained=True)
     assert precision["resident_dtype"] == "mxfp4"
@@ -232,7 +232,7 @@ def test_vision_row_delimiters(tmp_path: Path) -> None:
     ):
         state[prefix + name + ".weight"] = torch.randn(8, 8)
     _snapshot(tmp_path, state)
-    tower = VisionEncoder("mistral-5-nano", "cpu", tmp_path)
+    tower = VisionEncoder("mistral-5-nano-preview", "cpu", tmp_path)
     tokens, image = tower.encode(
         torch.tensor([1, 10, 2]), torch.zeros(4, 7, 11, dtype=torch.uint8)
     )
