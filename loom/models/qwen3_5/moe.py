@@ -91,6 +91,21 @@ class Experts(ExpertBank):
         setattr(self, name, nn.Parameter(data, requires_grad=False))
 
 
+@torch.compile(fullgraph=True, dynamic=True)
+def _gate_dot(rows: Tensor, weight: Tensor) -> Tensor:
+    # GEMV may change its reduction order with the number of rows. Fix the
+    # reduction width and fuse the FP32 product to avoid a wide temporary.
+    torch._dynamo.mark_static(rows, -1)
+    return (rows.float() * weight.float()).sum(-1, keepdim=True).to(rows.dtype)
+
+
+class _SharedGate(nn.Linear):
+    def forward(self, input: Tensor) -> Tensor:
+        if input.is_cuda and input.dtype == self.weight.dtype == torch.bfloat16:
+            return _gate_dot(input, self.weight)
+        return super().forward(input)
+
+
 def _add_shared(routed: Tensor, shared: Tensor, gate: Tensor) -> Tensor:
     if torch.compiler.is_compiling():
         for x in (routed, shared, gate):
@@ -111,7 +126,7 @@ class SparseMoE(nn.Module):
         self.gate = _Router(config)
         self.experts = Experts(config, expert_range=expert_range)
         self.shared_expert = MLP(config, config.shared_expert_intermediate_size)
-        self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
+        self.shared_expert_gate = _SharedGate(config.hidden_size, 1, bias=False)
 
     def forward(self, x: Tensor) -> Tensor:
         rows = x.reshape(-1, x.size(-1))

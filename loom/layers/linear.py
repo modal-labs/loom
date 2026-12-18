@@ -15,10 +15,10 @@ from torch.nn import functional as F
 
 from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
-from ..kernels.autograd import Function, FunctionCtx
+from ..kernels.lora import NormReplay, lora_linear
 from ..numerics import DType
 from ..tracing import adapter_range
-from .adapter_routing import current_adapter_routing
+from .adapter_routing import AdapterRouting, current_adapter_routing
 from .lora_config import LoRAConfig
 
 if TYPE_CHECKING:
@@ -52,35 +52,7 @@ def normalized_input(x: Tensor, normalize: Callable[[Tensor], Tensor]) -> Tensor
     return out
 
 
-class _ReplayContext(FunctionCtx[Tensor, Tensor]):
-    normalize: Callable[[Tensor], Tensor]
-
-
-class _ReplayLinear(Function):
-    """Use the normal input edge for dX. Only dA needs to replay normalization."""
-
-    @staticmethod
-    def forward(
-        ctx: _ReplayContext,
-        x: Tensor,
-        weight: Tensor,
-        residual: Tensor,
-        normalize: Callable[[Tensor], Tensor],
-    ) -> Tensor:
-        ctx.save_for_backward(weight, residual)
-        ctx.normalize = normalize
-        return F.linear(x, weight)
-
-    @staticmethod
-    def backward(
-        ctx: _ReplayContext, grad: Tensor
-    ) -> tuple[Tensor, Tensor, None, None]:
-        weight, residual = ctx.saved_tensors
-        rows = ctx.normalize(residual).reshape(-1, weight.size(1))
-        return grad @ weight, grad.reshape(-1, weight.size(0)).T @ rows, None, None
-
-
-def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
+def _replay_input(x: Tensor, weight: Tensor) -> NormReplay | None:
     replay = _replay.get()
     if replay is not None and replay.current is not None and weight.requires_grad:
         out, residual, normalize = replay.current
@@ -93,8 +65,12 @@ def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
             and x.is_set_to(out.view_as(x))
             and not torch.is_autocast_enabled(x.device.type)
         ):
-            return _ReplayLinear.apply(x, weight, residual.detach(), normalize)
-    return F.linear(x, weight)
+            return residual.detach(), normalize
+    return None
+
+
+def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
+    return lora_linear(x, weight, replay=_replay_input(x, weight))
 
 
 def _project(
@@ -110,6 +86,10 @@ def _project(
 
         return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
     if operand_dtype is None:
+        # Narrow gates (e.g. GDN decay and beta) have the same geometry as
+        # LoRA A. Only their weight gradient may split the token reduction.
+        if weight.requires_grad and weight.size(0) <= 64 and bias is None:
+            return lora_linear(input, weight)
         return F.linear(input, weight, bias)
     if bias is not None:
         raise ValueError("Weight operand overrides require a bias-free projection")
@@ -240,6 +220,28 @@ class _LinearFactors(nn.Module):
         return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
 
 
+def _has_custom_forward(layer: nn.Module) -> bool:
+    return bool(
+        "forward" in vars(layer)
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
+        or layer._backward_hooks
+        or layer._backward_pre_hooks
+    )
+
+
+def can_bypass_forward(layer: nn.Module) -> bool:
+    """Direct projections must respect instance overrides and PyTorch hooks."""
+    hooks = nn.modules.module
+    return not (
+        _has_custom_forward(layer)
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
+
+
 class LoRALinear(_LinearFactors, BlockScaledModule):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
@@ -257,17 +259,8 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     ) -> None:
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
-        if (
-            type(base) not in (nn.Linear, Linear, FP8BlockLinear)
-            or "forward" in vars(base)
-            or any(
-                (
-                    base._forward_hooks,
-                    base._forward_pre_hooks,
-                    base._backward_hooks,
-                    base._backward_pre_hooks,
-                )
-            )
+        if type(base) not in (nn.Linear, Linear, FP8BlockLinear) or _has_custom_forward(
+            base
         ):
             raise ValueError(
                 "LoRA requires a plain nn.Linear or Loom Linear without custom forward or hooks"
@@ -288,6 +281,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         if isinstance(base, Linear):
             self.compute_dtypes.update(base.compute_dtypes)
         self.num_adapters = num_adapters
+        self.padded_rank = (max(ranks) + 7) // 8 * 8
         self.extra_adapters = nn.ModuleList(_LinearFactors(base, r) for r in ranks[1:])
 
     def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
@@ -308,6 +302,25 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             raise ValueError("dense LoRA slot out of range")
         return (
             self if slot == 0 else cast(_LinearFactors, self.extra_adapters[slot - 1])
+        )
+
+    def packed_weights(self, routing: AdapterRouting) -> tuple[Tensor, Tensor]:
+        """One grouped projection bank with a fixed K across changes to the pack."""
+        a, b = [], []
+        for slot, _, _ in routing.spans:
+            factors = self.adapter_for_slot(slot)
+            left, right = factors.active_weights()
+            pad = self.padded_rank - factors.rank
+            a.append(F.pad(left, (0, 0, 0, pad)) if pad else left)
+            b.append(F.pad(right, (0, pad)) if pad else right)
+        if len(a) == 1:
+            return a[0].unsqueeze(0), b[0].unsqueeze(0)
+        return torch.stack(a), torch.stack(b)
+
+    def _has_overrides(self) -> bool:
+        # Use the same projection path regardless of which slots are in this pack.
+        return bool(self.compute_dtypes) or (
+            self.num_adapters > 1 and any(f.compute_dtypes for f in self.extra_adapters)
         )
 
     def _update(self, x: Tensor, factors: _LinearFactors) -> Tensor:
@@ -336,72 +349,47 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         return update
 
     def forward(self, x: Tensor) -> Tensor:
-        routing = current_adapter_routing() if self.num_adapters > 1 else None
-        if x.is_cuda and routing is not None:
-            result = _contiguous_projections(x, (self,))
-            if result is not None:
-                return result[0]
+        routing = current_adapter_routing()
+        if routing is not None and x.numel() and not self._has_overrides():
+            return _packed_projections(x, (self,), routing)[0]
         base = _project(x, self.weight, self.bias, self.compute_dtypes.get("weight"))
-        if routing is None or len(routing.spans) == 1:
-            factors = (
-                self if routing is None else self.adapter_for_slot(routing.spans[0][0])
-            )
-            if not factors.rank:
-                return base.to(torch.promote_types(base.dtype, x.dtype))
-            return base + self._update(x, factors)
-        rows = x.reshape(-1, x.size(-1))
-        if len(rows) != routing.slots.numel():
-            raise ValueError("dense LoRA requires one adapter slot per input row")
-        if not len(rows):
-            return base
-        # Split once so backward concatenates the local input gradients.
-        # Independent slices would zero the entire gradient once per slot.
-        widths = [end - start for _, start, end in routing.spans]
-        chunks = rows.split(widths, dim=0)
-        factors = [self.adapter_for_slot(slot) for slot, _, _ in routing.spans]
-        if (
-            base.dtype == x.dtype
-            and not torch.is_autocast_enabled(x.device.type)
-            and any(not f.rank for f in factors)
-        ):
-            base_chunks = base.reshape(-1, self.out_features).split(widths, dim=0)
-            return torch.cat(
-                [
-                    b + self._update(chunk, f) if f.rank else b
-                    for chunk, b, f in zip(chunks, base_chunks, factors, strict=True)
-                ]
-            ).reshape_as(base)
+        if routing is None or not x.numel():
+            return base + self._update(x, self)
+        # A grouped GEMM has one operand dtype. Explicit factor policies can
+        # differ across adapters, so project each contiguous adapter span once.
+        spans = routing.spans
+        chunks = x.flatten(0, -2).split([stop - start for _, start, stop in spans])
         updates = [
-            self._update(chunk, f) for chunk, f in zip(chunks, factors, strict=True)
+            self._update(rows, self.adapter_for_slot(slot))
+            for rows, (slot, _, _) in zip(chunks, spans, strict=True)
         ]
-        return _add_adapter_updates(base, updates)
+        return base + torch.cat(updates).view_as(base)
 
 
 @dataclass(frozen=True, slots=True)
 class BF16Adapters:
-    """Active LoRA factors in local row order. A CP shard may see just one."""
+    """Active LoRA factors, grouped when an adapter schedule is present."""
 
     weight: Tensor
-    widths: tuple[int, ...]
-    a: tuple[Tensor, ...]
-    b: tuple[Tensor, ...]
+    a: Tensor
+    b: Tensor
+    ends: Tensor | None = None
 
-    def project_a(self, rows: Tensor) -> tuple[Tensor, ...]:
-        if len(self.a) == 1:
-            return (project_lora_a(rows, self.a[0]),)
-        return tuple(
-            project_lora_a(part, a)
-            for part, a in zip(rows.split(self.widths), self.a, strict=True)
-        )
+    def project_a(self, rows: Tensor, paired: BF16Adapters | None = None) -> Tensor:
+        a = self.a if paired is None else torch.cat((self.a, paired.a), dim=-2)
+        if self.ends is None:
+            return project_lora_a(rows, a)
+        from ..kernels.moe.grouped_linear import grouped_linear
 
-    def project(self, rows: Tensor, lows: tuple[Tensor, ...]) -> Tensor:
-        """Accumulate each B projection directly into its slice of the base GEMM."""
+        return grouped_linear(rows, a, self.ends)
+
+    def project(self, rows: Tensor, low: Tensor) -> Tensor:
         out = _project(rows, self.weight)
-        if len(lows) == 1:
-            return out.addmm_(lows[0], self.b[0].T)
-        from ..kernels.lora_add import AddLoRASegments
+        if self.ends is None:
+            return out.addmm_(low, self.b.T)
+        from ..kernels.moe.grouped_linear import grouped_linear
 
-        return AddLoRASegments.apply(out, self.widths, *lows, *self.b)
+        return grouped_linear(low, self.b, self.ends, residual=out)
 
 
 def _plain_bf16(
@@ -412,20 +400,15 @@ def _plain_bf16(
         not allow_fp8_block or layer.weight.format != DType.FP8_BLOCK
     ):
         return False
-    hooks = nn.modules.module
     return not (
         layer.weight.dtype != torch.bfloat16
         or layer.bias is not None
-        or getattr(layer, "compute_dtypes", None)
-        or "forward" in vars(layer)
-        or layer._forward_hooks
-        or layer._forward_pre_hooks
-        or layer._backward_hooks
-        or layer._backward_pre_hooks
-        or hooks._global_forward_hooks
-        or hooks._global_forward_pre_hooks
-        or hooks._global_backward_hooks
-        or hooks._global_backward_pre_hooks
+        or (
+            layer._has_overrides()
+            if isinstance(layer, LoRALinear)
+            else getattr(layer, "compute_dtypes", None)
+        )
+        or not can_bypass_forward(layer)
     )
 
 
@@ -446,161 +429,68 @@ def bf16_adapters(
         or not _plain_bf16(layer, allow_fp8_block=allow_fp8_block)
     ):
         return None
-    routing = current_adapter_routing() if layer.num_adapters > 1 else None
-    spans = routing.spans if routing is not None else ((0, 0, rows),)
-    if not spans or spans[-1][2] != rows:
-        return None
-    widths, a, b = [], [], []
-    for slot, start, end in spans:
-        factors = layer.adapter_for_slot(slot)
-        if factors.compute_dtypes:
+    routing = current_adapter_routing()
+    if routing is None:
+        if not layer.rank:
             return None
-        # A disabled target contributes detached zero-width factors. Other
-        # spans still replay their activations and train their active ranks.
-        left, right = factors.active_weights()
-        a.append(left.bfloat16())
-        b.append(right.bfloat16())
-        widths.append(end - start)
-    if not any(left.size(0) for left in a):
+        left, right = layer.active_weights()
+        return BF16Adapters(layer.weight, left.bfloat16(), right.bfloat16())
+    if (
+        not routing.spans
+        or routing.slots.numel() != rows
+        or not layer.weight.is_cuda
+        or torch.cuda.get_device_capability(layer.weight.device)[0] < 9
+        or layer.in_features % 8
+        or layer.out_features % 8
+    ):
         return None
-    return BF16Adapters(layer.weight, tuple(widths), tuple(a), tuple(b))
+
+    a, b = layer.packed_weights(routing)
+    return BF16Adapters(layer.weight, a.bfloat16(), b.bfloat16(), routing.ends)
 
 
-def _add_adapter_updates(base: Tensor, updates: list[Tensor]) -> Tensor:
-    delta = updates[0] if len(updates) == 1 else torch.cat(updates)
-    return base + delta.reshape_as(base)
-
-
-def _grouped_updates(
-    rows: Tensor, factors: list[tuple[_LinearFactors, ...]], ends: Tensor
+def _packed_projections(
+    x: Tensor, layers: tuple[LoRALinear, ...], routing: AdapterRouting
 ) -> tuple[Tensor, ...]:
-    """Batch the narrow projections by adapter and share the input read for QKV."""
+    """Share the input read and dX reduction for projections with the same input."""
     from ..kernels.moe.grouped_linear import grouped_linear
 
-    banks = []
-    for group in zip(*factors, strict=True):
-        a, b = zip(*(f.active_weights() for f in group), strict=True)
-        banks.append((torch.stack(a), torch.stack(b)))
+    if x.numel() // x.size(-1) != routing.slots.numel():
+        raise ValueError("dense LoRA requires one adapter slot per input row")
+    bases = tuple(_project(x, layer.weight, layer.bias) for layer in layers)
+    banks = [layer.packed_weights(routing) for layer in layers]
     weights = [a for a, _ in banks]
     left = torch.cat(weights, dim=1) if len(weights) > 1 else weights[0]
-    with adapter_range("qkv.A" if len(weights) > 1 else "lora.A"):
-        low = grouped_linear(rows, left, ends)
-    return tuple(
-        grouped_linear(part, b, ends)
-        for part, (_, b) in zip(
-            low.split([a.size(1) for a in weights], dim=1), banks, strict=True
-        )
-    )
-
-
-def _contiguous_projections(
-    x: Tensor, layers: tuple[LoRALinear, ...]
-) -> tuple[Tensor, ...] | None:
-    """Compute contiguous adapter spans, optionally sharing their input read for Q/K/V."""
-    if x.numel() == 0 or any(
-        layer.num_adapters != layers[0].num_adapters
-        or layer.in_features != x.shape[-1]
-        or layer.weight.requires_grad
-        for layer in layers
-    ):
-        return None
-    routing = current_adapter_routing() if layers[0].num_adapters > 1 else None
-    nrows = x.numel() // x.shape[-1]
-    if routing is None:
-        spans = ((0, 0, nrows),)
-    elif routing.slots.numel() != nrows:
-        raise ValueError("dense LoRA requires one adapter slot per input row")
-    else:
-        spans = routing.spans
-    factors = [
-        tuple(layer.adapter_for_slot(slot) for layer in layers) for slot, _, _ in spans
-    ]
-    # Preserve per-slot operand overrides, omitted projections and module hooks.
-    if any(not f.rank for group in factors for f in group):
-        return None
-    if len(layers) > 1 and (
-        torch.is_autocast_enabled(x.device.type)
-        or any(
-            "lora_A" in f.compute_dtypes or "lora_B" in f.compute_dtypes
-            for group in factors
-            for f in group
-        )
-        or any(
-            layer._forward_hooks
-            or layer._forward_pre_hooks
-            or layer._backward_hooks
-            or layer._backward_pre_hooks
-            for layer in layers
-        )
-    ):
-        return None
-
-    bases = tuple(
-        _project(x, layer.weight, layer.bias, layer.compute_dtypes.get("weight"))
-        for layer in layers
-    )
-    # Use the same grouped reduction even for a single active span. cuBLAS
-    # may otherwise change the reduction order with the number of rows.
-    if (
-        routing is not None
-        and x.is_cuda
-        and x.dtype == torch.bfloat16
-        and not torch.is_autocast_enabled("cuda")
-        and all(
-            f.rank == ref.rank and not f.compute_dtypes
-            for group in factors
-            for f, ref in zip(group, factors[0], strict=True)
-        )
-    ):
-        deltas = _grouped_updates(x.flatten(0, -2), factors, routing.ends)
-        return tuple(
-            base + delta.view_as(base)
-            for base, delta in zip(bases, deltas, strict=True)
-        )
-    widths = [end - start for _, start, end in spans]
-    chunks = x.reshape(nrows, x.shape[-1]).split(widths)
-    outputs: list[list[Tensor]] = [[] for _ in layers]
-    for chunk, group in zip(chunks, factors, strict=True):
-        if len(layers) == 1:
-            outputs[0].append(layers[0]._update(chunk, group[0]))
-            continue
-        with adapter_range("qkv.A"):
-            # Materialize only the narrow factors. Checkpoints and FP32 masters
-            # remain separate, so autograd routes each dA to the original parameter.
-            weights = [f.active_weights() for f in group]
-            weight = torch.cat([a.to(x.dtype) for a, _ in weights])
-            reduced = project_lora_a(chunk, weight).split(
-                [f.rank for f in group], dim=-1
-            )
-        for i, (layer, low, (_, b)) in enumerate(
-            zip(layers, reduced, weights, strict=True)
-        ):
-            with adapter_range(f"{layer.projection}.B"):
-                outputs[i].append(F.linear(low, b.to(x.dtype)))
-    return tuple(
-        _add_adapter_updates(base, parts)
-        for base, parts in zip(bases, outputs, strict=True)
-    )
+    name = "qkv" if len(layers) > 1 else layers[0].projection
+    with adapter_range(f"{name}.A"):
+        rows = x.flatten(0, -2)
+        low = grouped_linear(rows, left, routing.ends, replay=_replay_input(rows, left))
+    parts = low.split([a.size(1) for a in weights], dim=1)
+    results = []
+    for layer, base, part, (_, b) in zip(layers, bases, parts, banks, strict=True):
+        with adapter_range(f"{layer.projection}.B"):
+            result = grouped_linear(part, b, routing.ends, residual=base.flatten(0, -2))
+            results.append(result.view_as(base))
+    return tuple(results)
 
 
 def project_lora_qkv(
     x: Tensor, projections: tuple[nn.Module, ...]
 ) -> tuple[Tensor, ...]:
     """Stack LoRA A factors for Q/K/V and any gates sharing the same input."""
-    # Use ordinary module calls for wrappers, customized forwards, or global
-    # hooks so instrumentation, materialization and replacement outputs still run.
-    hooks = nn.modules.module
-    if all(
-        type(p) is LoRALinear and "forward" not in vars(p) for p in projections
-    ) and not (
-        hooks._global_forward_hooks
-        or hooks._global_forward_pre_hooks
-        or hooks._global_backward_hooks
-        or hooks._global_backward_pre_hooks
+    routing = current_adapter_routing()
+    if (
+        routing is not None
+        and x.numel()
+        and not torch.is_autocast_enabled(x.device.type)
+        and all(
+            type(p) is LoRALinear and can_bypass_forward(p) and not p._has_overrides()
+            for p in projections
+        )
     ):
-        results = _contiguous_projections(x, cast(tuple[LoRALinear, ...], projections))
-        if results is not None:
-            return results
+        return _packed_projections(
+            x, cast(tuple[LoRALinear, ...], projections), routing
+        )
     return tuple(proj(x) for proj in projections)
 
 
@@ -613,7 +503,6 @@ def project_attention_qkv(
         and x.dtype == torch.bfloat16
         and all(
             type(p) is LoRALinear
-            and p.num_adapters > 1
             and p.weight.dtype == torch.bfloat16
             and not p.weight.requires_grad
             for p in projections

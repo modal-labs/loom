@@ -12,6 +12,7 @@ from torch.distributed._functional_collectives import wait_tensor
 
 from ...parallelism import ContextLayout
 from ..autograd import Function, FunctionCtx
+from .cp_exchange import ensure_grad_participation
 from .cp_layout import document_zigzag_spans
 
 
@@ -46,8 +47,17 @@ def query_regions(
     layout: ContextLayout,
     documents: tuple[int, ...] | None,
     window: int | None,
+    *,
+    kv_alignment: int = 1,
 ) -> list[tuple[tuple[int, int], tuple[tuple[int, int], ...]]]:
     """For each local query run, find the visible KV span and per-document Q/K lengths."""
+
+    def visible_start(first: int, query: int) -> int:
+        if window is None:
+            return first
+        skip = max(0, query + 1 - window - first)
+        return first + skip - skip % kv_alignment
+
     documents = documents or (sum(lengths),)
     if layout == ContextLayout.ZIGZAG and len(lengths) == 1:
         layout = ContextLayout.CONTIGUOUS
@@ -61,7 +71,7 @@ def query_regions(
         start = 0
         for i, n in enumerate(documents):
             for lo, hi in spans[2 * i : 2 * i + 2]:
-                visible = start if window is None else max(start, lo + 1 - window)
+                visible = visible_start(start, lo)
                 regions.append(((visible, hi), ((hi - lo, hi - visible),)))
             start += n
         return regions
@@ -78,7 +88,7 @@ def query_regions(
                     continue
                 # FA4 bottom-right aligns causal Q with its KV suffix. Trim
                 # unobservable keys; document boundaries stay independent.
-                visible = first if window is None else max(first, start + 1 - window)
+                visible = visible_start(first, start)
                 if not pairs:
                     key_start = visible
                 pairs.append((stop - start, stop - visible))
@@ -203,9 +213,24 @@ class _GatherKVCtx(FunctionCtx):
     documents: tuple[int, ...] | None
 
 
-class GatherKV(Function):
-    """Pack K/V into one collective; return views of just the needed key regions."""
+def gather_kv(
+    k: Tensor,
+    v: Tensor,
+    lengths: tuple[int, ...],
+    layout: ContextLayout,
+    spans: tuple[tuple[int, int], ...],
+    group: dist.ProcessGroup,
+    *,
+    fused: bool = False,
+    documents: tuple[int, ...] | None = None,
+) -> tuple[Tensor, ...]:
+    """Gather K/V together and return views of just the needed key regions."""
+    if not v.requires_grad:
+        k = ensure_grad_participation(k)
+    return _GatherKV.apply(k, v, lengths, layout, spans, group, fused, documents)
 
+
+class _GatherKV(Function):
     @staticmethod
     def forward(
         ctx: _GatherKVCtx,
@@ -215,8 +240,8 @@ class GatherKV(Function):
         layout: ContextLayout,
         spans: tuple[tuple[int, int], ...],
         group: dist.ProcessGroup,
-        fused: bool = False,
-        documents: tuple[int, ...] | None = None,
+        fused: bool,
+        documents: tuple[int, ...] | None,
     ) -> tuple[Tensor, ...]:
         wire = pack_kv(k, v, lengths, fused)
         op = torch.ops._c10d_functional
@@ -272,4 +297,4 @@ class GatherKV(Function):
             .transpose(0, 1)
             .split((grads[0].size(-1), grads[1].size(-1)), -1)
         )
-        return (dk, dv, None, None, None, None, None, None)[: len(ctx.needs_input_grad)]
+        return dk, dv, None, None, None, None, None, None

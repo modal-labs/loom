@@ -81,7 +81,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
-        head_chunk_size=args.head_chunk_size or model.cp_head_chunk_size,
+        head_chunk_size=args.head_chunk_size,
     )
     with Trainer(model, config, lr=args.lr, broadcast_buffers=False) as trainer:
         _run_steps(args, config, device, model, trainer)
@@ -102,7 +102,6 @@ def _run_steps(
     if args.lora_rank and PRESETS[args.model].lora_expert_weights is not None:
         precision_metrics["requested_expert_compute"] = config.expert_compute
     adapter = model.lora_adapters[0] if model.lora_adapters else None
-    head_chunk_size = trainer.head_chunk_size
     batches = sharegpt_batches(
         model=args.model,
         vocab_size=model.vocab_size,
@@ -123,7 +122,6 @@ def _run_steps(
         dist.all_gather_object(peaks, peak)
     known_peaks = [p for p in peaks if p is not None]
     aggregate_peak = sum(known_peaks) if len(known_peaks) == len(peaks) else None
-    assert head_chunk_size is not None
     for step in range(1, args.steps + 1):
         microbatches = next(batches, None)
         if microbatches is None:
@@ -160,7 +158,7 @@ def _run_steps(
                         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
                         microbatch_tokens=args.pack_tokens,
                         microbatches_per_rank=len(microbatches),
-                        head_chunk_size=head_chunk_size,
+                        head_chunk_size=trainer.head_chunk_size,
                         moe_cuda_graph_max_tokens=trainer.moe_cuda_graph_max_tokens,
                         requested_moe_cuda_graph_max_tokens=config.moe_cuda_graph_max_tokens,
                         activation_checkpointing=args.activation_checkpointing,
@@ -257,11 +255,6 @@ def main() -> None:
     )
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument(
-        "--head-chunk-size",
-        type=int,
-        help="tokens per alternating head forward/backward (default 4096)",
-    )
-    parser.add_argument(
         "--batch-tokens",
         type=int,
         default=1 << 20,
@@ -342,8 +335,6 @@ def main() -> None:
         parser.error(
             f"requested {args.num_gpus} GPUs but only {torch.cuda.device_count()} visible"
         )
-    if args.head_chunk_size is not None and args.head_chunk_size < 1:
-        parser.error("--head-chunk-size must be positive")
     if args.context_length is None:
         args.context_length = min(
             args.batch_tokens,

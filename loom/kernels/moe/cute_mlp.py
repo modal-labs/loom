@@ -21,6 +21,7 @@ from torch.nn import functional as F
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
 from .torch_mlp import is_native_weight
 
@@ -176,13 +177,13 @@ class _ExpertProjection(Function):
         return dx, dw, None, None, None, grad if ctx.residual else None
 
 
-class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor]):
+class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
     config: GemmConfig | None
     top_k: int
 
 
 class _GatherGate(Function):
-    """Project local tokens directly, avoiding a top-k expansion of the input."""
+    """Retain source tokens and rebuild the expert rows for trainable gates."""
 
     @staticmethod
     def forward(
@@ -196,20 +197,34 @@ class _GatherGate(Function):
         from ..quack import gemm
 
         order, inverse, ctx.top_k = routes
-        ctx.save_for_backward(bank, cu, inverse)
         ctx.config = config
-        tokens = (order // ctx.top_k).int()
-        return gemm(rows, bank.mT, cu_seqlens_m=cu, A_idx=tokens, tuned=False)
+        tokens = order // ctx.top_k
+        if ctx.needs_input_grad[1]:
+            # Keep the same forward GEMM as explicit dispatch. Only dW needs
+            # the expanded input, which we can gather again from the source.
+            ctx.save_for_backward(bank, cu, inverse, rows, tokens)
+            return _project(rows.index_select(0, tokens), bank.mT, cu, config)
+        ctx.save_for_backward(bank, cu, inverse, None, None)
+        return gemm(rows, bank.mT, cu_seqlens_m=cu, A_idx=tokens.int(), tuned=False)
 
     @staticmethod
     def backward(
         ctx: _GatherGateCtx, grad: Tensor
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
+        from ..quack import gemm
         from .routed_gather import gather_sum
 
-        bank, cu, inverse = ctx.saved_tensors
-        dx = _project(grad.contiguous(), bank, cu, ctx.config)
-        return gather_sum(dx, inverse, ctx.top_k), None, None, None, None
+        bank, cu, inverse, rows, tokens = ctx.saved_tensors
+        grad = grad.contiguous()
+        dx = dw = None
+        if ctx.needs_input_grad[0]:
+            dx = gather_sum(_project(grad, bank, cu, ctx.config), inverse, ctx.top_k)
+        if rows is not None:
+            assert tokens is not None
+            dw = gemm(
+                grad.T, rows.index_select(0, tokens), cu_seqlens_k=cu, tuned=False
+            )
+        return dx, dw, None, None, None
 
 
 class _RoutedMLPCtx(FunctionCtx[Tensor, Tensor, *tuple[Tensor | None, ...]]):
@@ -306,7 +321,7 @@ class _RoutedMLP(Function):
         if down_a is not None:
             assert down_b is not None
             if reduced is not None:
-                d_down_b = grad.T @ reduced
+                d_down_b = weight_gradient(grad, reduced)
             if need[5] or need_preact:
                 d_reduced = grad @ down_b
                 if need[5]:
@@ -489,13 +504,14 @@ def _pointwise_mlp(
     if combine is not None:
         from torch.utils.checkpoint import checkpoint
 
-        assert low is not None and down_b is not None
-
-        def project_and_mix(x: Tensor, w: Tensor, reduced: Tensor, b: Tensor) -> Tensor:
-            values = _ExpertProjection.apply(
-                x, w, cu, config, None, F.linear(reduced, b)
-            )
-            return combine(values)
+        def project_and_mix(
+            x: Tensor, w: Tensor, reduced: Tensor | None, b: Tensor | None
+        ) -> Tensor:
+            residual = None
+            if reduced is not None:
+                assert b is not None
+                residual = lora_linear(reduced, b)
+            return combine(_ExpertProjection.apply(x, w, cu, config, None, residual))
 
         # Use the exact forward operand for dScores. Reconstructing it from
         # the compressed gate/up save changes the router's gradients.
@@ -511,7 +527,7 @@ def _pointwise_mlp(
     if low is not None and down_bias is None and isinstance(down, Tensor):
         assert down_b is not None
         return _ExpertProjection.apply(
-            act, down, cu, config, None, F.linear(low, down_b)
+            act, down, cu, config, None, lora_linear(low, down_b)
         )
     out = project(act, down)
     if down_bias is not None:
@@ -521,7 +537,7 @@ def _pointwise_mlp(
         assert down_b is not None
         if low is None:
             low = _FactorProjection.apply(act, down_a, cu)
-        out = out + F.linear(low, down_b)
+        out = out + lora_linear(low, down_b)
     return out
 
 
@@ -553,8 +569,9 @@ def routed_mlp(
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. The caller owns routing and combine.
     With local_routes=(order, inverse, top_k), rows are unexpanded source
-    tokens. Frozen gates can gather directly from the source tokens. Pass
-    combine to include a local reduction in the down projection checkpoint.
+    tokens. Frozen gates gather directly from source tokens. Trainable gates
+    can re-create the routed rows in backward. Pass combine to checkpoint
+    the down projection together with the local reduction.
 
     activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
     or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
@@ -693,7 +710,7 @@ def routed_mlp(
             return down.project(act, cu)
         if (
             isinstance(gate_up, Tensor)
-            and not gate_up.requires_grad
+            and (not gate_up.requires_grad or (lora is None and top_k > 1))
             and save_preactivation is not None
             and gate_up_bias is None
             and down_bias is None
@@ -711,7 +728,7 @@ def routed_mlp(
     if lora is not None:
         gate_a, gate_b, up_a, up_b, down_a, down_b = lora
         if shared_reduced is None:
-            shared_reduced = F.linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
+            shared_reduced = lora_linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
         # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
         # Pad operands only; checkpoint tensors and their gradients retain r.
         extra = -rank % 8

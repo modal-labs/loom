@@ -7,9 +7,10 @@ from functools import cache, partial
 from typing import Any
 
 import torch
+from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 from torch import nn
 
-from loom.engine import StepMetrics, _deterministic_training
+from loom.engine import _deterministic_training
 from loom.train import Trainer, training_optimizer
 
 from .forward import miles_forward

@@ -12,12 +12,12 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextRMSNorm,
 )
 
-from loom.kernels.attention.cp_exchange import left_halo
-from loom.layers.context import contiguous_context
+from loom.layers.context import CausalHistory, contiguous_context, history_positions
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+    from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
 
 
@@ -32,15 +32,12 @@ def _hash(
     n, eos = table.context_len, table.eos_token_id
     assert eos is not None
     ids = ids.long()
-    prefix = left_halo(ids, n, context_parallel)
-    if prefix is None:
-        prefix = ids.new_full((ids.size(0), n), eos)
-    history = torch.cat((prefix, ids), dim=1)
+    history = CausalHistory(ids, n, context_parallel)
     mixed = ids * table.layer_multipliers[0]
     live = positions > 0
     hashes = []
     for delay in range(1, n + 1):
-        token = history[:, n - delay : -delay]
+        token = history.lag(delay)
         live = live & (positions >= delay) & (token != eos)
         mixed = mixed ^ (token.masked_fill(~live, eos) * table.layer_multipliers[delay])
         hashes.append(mixed)
@@ -51,14 +48,14 @@ def _hash(
 
 
 def _filter(
-    signal: Tensor, positions: Tensor, taps: Tensor, dilation: int, length: int
+    signal: Tensor, positions: Tensor, taps: Tensor, dilation: int, current: Tensor
 ) -> Tensor:
     # The kernel is stored oldest tap first. A new document zeroes its
     # history, including history received from a preceding CP rank.
-    out = torch.zeros_like(signal[:, :length], dtype=torch.float32)
+    out = torch.zeros_like(signal[:, : current.size(0)], dtype=torch.float32)
     for i in range(taps.size(-1)):
         delay = dilation * (taps.size(-1) - i - 1)
-        rows = signal[:, i * dilation : i * dilation + length]
+        rows = signal.index_select(1, current - delay)
         part = rows.float() * taps[:, 0, i].float()
         out = out + torch.where((positions >= delay).unsqueeze(-1), part, 0.0)
     return F.silu(out.to(signal.dtype))
@@ -100,17 +97,20 @@ class PLE(nn.Module):
         input_ids: Tensor,
         positions: Tensor,
         context_parallel: ContextShard | None = None,
+        packed: PackedDocuments | None = None,
     ) -> Tensor:
         # The n-gram hash and dilated filter both consume left halos.
-        with contiguous_context(context_parallel) as layout:
-            cp = layout.shard
-            out = self._embed(
-                layout.to_contiguous(hidden),
-                layout.to_contiguous(input_ids),
-                cp.position_ids if cp is not None else positions,
-                cp,
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        cp = layout.shard
+        hidden = layout.to_contiguous(hidden)
+        input_ids = layout.to_contiguous(input_ids)
+        out = self._embed(
+            hidden,
+            input_ids,
+            history_positions(positions, packed, cp),
+            cp,
+        )
+        return layout.restore(out)
 
     def _embed(
         self,
@@ -140,14 +140,12 @@ class PLE(nn.Module):
         signal = self.norm_conv(values)
         dilation = self.conv1d.dilation[0]
         size = dilation * (self.conv1d.kernel_size[0] - 1)
-        halo = left_halo(signal, size, context_parallel)
-        if halo is None:
-            halo = signal.new_zeros(signal.size(0), size, signal.size(-1))
+        history = CausalHistory(signal, size, context_parallel)
         convolve = _compiled_filter if hidden.is_cuda else _filter
         return values + convolve(
-            torch.cat((halo, signal), dim=1),
+            history.values,
             positions,
             self.conv1d.weight,
             dilation,
-            hidden.size(1),
+            history.indices,
         )

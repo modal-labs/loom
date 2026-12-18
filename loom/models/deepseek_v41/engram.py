@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.attention.cp_exchange import left_halo
+from loom.layers.context import CausalHistory
 from loom.layers.host_embedding import MXFP8Embedding
 
 if TYPE_CHECKING:
@@ -155,17 +155,14 @@ class Engram(nn.Module):
         if image_mask is not None:
             tokens = tokens.masked_fill(image_mask, -1)
         n = self.config.engram_max_ngram_size - 1
-        prefix = left_halo(tokens, n, context_parallel)
-        if prefix is None:
-            prefix = tokens.new_full((tokens.size(0), n), self.pad)
-        history = torch.cat((prefix, tokens), 1)
+        history = CausalHistory(tokens, n, context_parallel, pad=self.pad)
         blocked = image_mask
         current = tokens if blocked is None else tokens.masked_fill(blocked, self.pad)
         rolling = current * self.multipliers[0]
         hashes = []
         for delay in range(1, n + 1):
             # Discard halo tokens across document boundaries.
-            previous = history[:, n - delay : -delay]
+            previous = history.lag(delay)
             discard = positions < delay
             if blocked is not None:
                 blocked = blocked | (previous == -1)

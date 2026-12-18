@@ -164,17 +164,18 @@ def _compile(
     fn: Callable,
     device: torch.device,
     types: tuple[torch.dtype, ...],
+    ndim: int,
     config: tuple[int, ...],
 ) -> Callable:
     pointers = tuple(
         make_ptr(_TYPES[dtype], 0, c.AddressSpace.gmem, assumed_align=16)
         for dtype in types
     )
-    return cute.compile(fn, pointers, c.Int32(1), c.Int32(1), *config, cuda.CUstream(0))
+    return cute.compile(fn, pointers, *([c.Int32(1)] * ndim), *config, cuda.CUstream(0))
 
 
 def launch(
-    fn: Callable, tensors: tuple[Tensor, ...], nq: int, nk: int, *config: int
+    fn: Callable, tensors: tuple[Tensor, ...], sizes: tuple[int, ...], *config: int
 ) -> None:
     device = tensors[0].device
     ptrs = []
@@ -186,6 +187,8 @@ def launch(
             make_ptr(_TYPES[t.dtype], ptr, c.AddressSpace.gmem, assumed_align=16)
         )
     with torch.cuda.device(device):
-        kernel = _compile(fn, device, tuple(t.dtype for t in tensors), config)
+        kernel = _compile(
+            fn, device, tuple(t.dtype for t in tensors), len(sizes), config
+        )
         stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-        kernel(tuple(ptrs), c.Int32(nq), c.Int32(nk), stream)
+        kernel(tuple(ptrs), *(c.Int32(n) for n in sizes), stream)

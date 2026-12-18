@@ -22,7 +22,7 @@ from .base import Model
 
 if TYPE_CHECKING:
     from loom.kernels.attention.kda import KDAState
-    from loom.kernels.moe.cute_mlp import ExpertBank as Operand
+    from loom.kernels.moe import cute_mlp
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ExpertParallel
@@ -96,7 +96,7 @@ class SigmoidRouter(nn.Module):
 
 def expert_operands(
     gate_up: Tensor, down: Tensor, grad_rng: SeedGenerator | None
-) -> tuple[Operand, Operand]:
+) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
     """Wrap trainable [expert, output, input] projections after FSDP unshards them."""
     if grad_rng is None:
         return gate_up, down
@@ -138,7 +138,7 @@ class ExpertBank(BlockScaledModule):
     def num_experts(self) -> int:
         return self.down_proj.size(0)
 
-    def operands(self) -> tuple[Operand, Operand]:
+    def operands(self) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
         return expert_operands(
             self.gate_up_proj, self.down_proj, self.training_grad_rng
         )

@@ -30,7 +30,7 @@ def test_hc_update_and_gradients(immediate: bool, trainable: bool) -> None:
     dy, dz = torch.randn_like(delta), torch.randn_like(delta)
     matrix_grad = torch.randn(1, 35, 4, 4)
 
-    def run(device: str) -> tuple[Tensor, ...]:
+    def run(device: str, saved_streams: Tensor | None = None) -> tuple[Tensor, ...]:
         x, pre, update = (
             t.to(device).requires_grad_() for t in (hidden, previous, delta)
         )
@@ -40,7 +40,18 @@ def test_hc_update_and_gradients(immediate: bool, trainable: bool) -> None:
             base.to(device).requires_grad_(trainable),
         )
         y, residual, gates, post, comb = hc_read(x, None if immediate else pre, *params)
-        z = hc_pre(hc_post(update, residual, post, comb), gates)
+        streams = hc_post(update, residual, post, comb)
+        z = hc_pre(streams, gates)
+        grad_target = z
+        if saved_streams is not None:
+            # The gate gradient reads the BF16 streams saved by hc_pre. Tiny
+            # projection differences can round them differently on CPU. Check
+            # both forward outputs independently, then differentiate at the
+            # same rounded values while preserving the path through hc_post.
+            matched = streams.clone()
+            with torch.no_grad():
+                matched.copy_(saved_streams)
+            grad_target = hc_pre(matched, gates)
         # Isolate Sinkhorn so a large direct residual cannot mask an error.
         (dcomb,) = torch.autograd.grad(
             comb, x, matrix_grad.to(device), retain_graph=True
@@ -48,14 +59,17 @@ def test_hc_update_and_gradients(immediate: bool, trainable: bool) -> None:
         inputs = (x, update) if immediate else (x, pre, update)
         if trainable:
             inputs += params
-        grads = torch.autograd.grad((y, z), inputs, (dy.to(device), dz.to(device)))
-        return y, gates, post, comb, z, dcomb, *grads
+        grads = torch.autograd.grad(
+            (y, grad_target), inputs, (dy.to(device), dz.to(device))
+        )
+        return streams, y, gates, post, comb, z, dcomb, *grads
 
     with _deterministic_training():
         result = run("cuda")
         if trainable:
             torch.testing.assert_close(run("cuda"), result, atol=0, rtol=0)
-    for actual, ref in zip(result, run("cpu"), strict=True):
+    saved_streams = result[0].detach().cpu() if trainable else None
+    for actual, ref in zip(result, run("cpu", saved_streams), strict=True):
         diff = (actual.cpu().float() - ref.float()).norm()
         tol = 0.006 if ref.dtype == torch.bfloat16 else 1e-4
         assert diff < tol * ref.float().norm()

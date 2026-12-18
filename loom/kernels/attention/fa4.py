@@ -107,13 +107,11 @@ class _AttentionOptions(TypedDict):
     causal: bool
     deterministic: bool
 
-
-class _VarlenOptions(_AttentionOptions):
     max_seqlen_q: int
     max_seqlen_k: int
 
 
-class _GroupedQueryAttentionCtx(
+class _PackedAttentionCtx(
     FunctionCtx[
         Tensor,
         Tensor,
@@ -121,81 +119,83 @@ class _GroupedQueryAttentionCtx(
         Tensor | None,
         Tensor,
         Tensor,
-        Tensor | None,
-        Tensor | None,
+        Tensor,
+        Tensor,
     ]
 ):
     window: tuple[int | None, int | None]
     options: _AttentionOptions
-    longest: tuple[int | None, int | None]
+    kv_cut: int | None
 
 
-class _GroupedQueryAttention(Function):
-    """Run backward from the saved softmax statistics so FA4 can pack query heads."""
+class _PackedAttention(Function):
+    """Choose the backward schedule independently of the packed forward."""
 
     @staticmethod
     def forward(
-        ctx: _GroupedQueryAttentionCtx,
+        ctx: _PackedAttentionCtx,
         q: Tensor,
         k: Tensor,
         v: Tensor,
         sinks: Tensor | None,
-        q_cu: Tensor | None,
-        k_cu: Tensor | None,
+        q_cu: Tensor,
+        k_cu: Tensor,
         window: tuple[int | None, int | None],
         options: _AttentionOptions,
-        longest: tuple[int | None, int | None],
+        kv_cut: int | None,
     ) -> Tensor:
-        from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+        from flash_attn.cute import flash_attn_varlen_func
 
-        if q_cu is None:
-            out, lse = flash_attn_func(
-                q,
-                k,
-                v,
-                learnable_sink=sinks,
-                window_size=window,
-                return_lse=True,
-                **options,
-            )
-        else:
-            out, lse = flash_attn_varlen_func(
-                q,
-                k,
-                v,
-                cu_seqlens_q=q_cu,
-                cu_seqlens_k=k_cu,
-                max_seqlen_q=longest[0],
-                max_seqlen_k=longest[1],
-                learnable_sink=sinks,
-                window_size=window,
-                return_lse=True,
-                **options,
-            )
+        out, lse = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=q_cu,
+            cu_seqlens_k=k_cu,
+            disable_scheduler_metadata=True,
+            learnable_sink=sinks,
+            window_size=window,
+            return_lse=True,
+            **options,
+        )
         ctx.save_for_backward(q, k, v, sinks, out, lse, q_cu, k_cu)
-        ctx.window, ctx.options, ctx.longest = window, options, longest
+        ctx.window, ctx.options, ctx.kv_cut = window, options, kv_cut
         return out
 
     @staticmethod
-    def backward(
-        ctx: _GroupedQueryAttentionCtx, dout: Tensor
-    ) -> tuple[Tensor | None, ...]:
+    def backward(ctx: _PackedAttentionCtx, dout: Tensor) -> tuple[Tensor | None, ...]:
         from flash_attn.cute.interface import _flash_attn_bwd
 
         # O and LSE already include the sink. FA4 only needs the sink itself
         # to compute dSink, and requesting dSink disables GQA packing.
         q, k, v, sinks, out, lse, q_cu, k_cu = ctx.saved_tensors
+        if ctx.kv_cut is not None:
+            # For one document, each rank has exactly two mirrored Q ranges.
+            # The dense scheduler avoids FA4's long deterministic dQ waits
+            # on unequal KV prefixes. Write both gradients directly in place.
+            dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+            half = q.size(0) // 2
+            for qr, kr in (
+                (slice(None, half), slice(None, ctx.kv_cut)),
+                (slice(half, None), slice(ctx.kv_cut, None)),
+            ):
+                _flash_attn_bwd(
+                    q[None, qr],
+                    k[None, kr],
+                    v[None, kr],
+                    out[None, qr],
+                    dout[None, qr],
+                    lse[None, :, qr].contiguous(),
+                    softmax_scale=ctx.options["softmax_scale"],
+                    causal=True,
+                    deterministic=True,
+                    dq=dq[None, qr],
+                    dk=dk[None, kr],
+                    dv=dv[None, kr],
+                )
+            return dq, dk, dv, None, None, None, None, None, None
+
         left, right = ctx.window
-        config = None
-        if q_cu is not None:
-            config = _grouped_backward_config(
-                q,
-                k,
-                v,
-                q_cu.numel() - 1,
-                left is not None,
-                ctx.options["deterministic"],
-            )
         dq, dk, dv = _flash_attn_bwd(
             q,
             k,
@@ -205,11 +205,16 @@ class _GroupedQueryAttention(Function):
             lse,
             cu_seqlens_q=q_cu,
             cu_seqlens_k=k_cu,
-            max_seqlen_q=ctx.longest[0],
-            max_seqlen_k=ctx.longest[1],
             window_size_left=left,
             window_size_right=right,
-            config=config,
+            config=_grouped_backward_config(
+                q,
+                k,
+                v,
+                q_cu.numel() - 1,
+                left is not None,
+                ctx.options["deterministic"],
+            ),
             **ctx.options,
         )
         dsinks = None
@@ -252,49 +257,68 @@ def fa4_attention(
     ):
         raise ValueError(f"Unsupported FA4 head dimensions {(d, dv)} on {family}")
 
-    from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+    from flash_attn.cute import flash_attn_varlen_func
 
-    window = _window_size(sliding_window)
-    common = _AttentionOptions(
-        softmax_scale=scaling,
-        causal=True,
-        deterministic=torch.are_deterministic_algorithms_enabled(),
-    )
-    # Hopper cannot pack query heads in backward. Let FA4 compute trainable
-    # sink gradients there instead of launching a separate reduction.
-    grouped_backward = (
-        torch.is_grad_enabled()
-        and q.size(-2) > k.size(-2)
-        and (family == "blackwell" or sinks is None or not sinks.requires_grad)
-    )
-    if query_key_lengths is not None and len(query_key_lengths) > 1:
-        q_lengths, k_lengths = zip(*query_key_lengths, strict=True)
-        q_cu, k_cu = _offsets(q_lengths, q.device), _offsets(k_lengths, q.device)
-        max_q, max_k = max(q_lengths), max(k_lengths)
-    elif packed is not None and len(packed.physical_lengths) > 1:
+    # Single sequences, rectangular batches and CP prefixes all use the
+    # same varlen kernel. Different launch bounds can change the saved LSE.
+    batch, length = q.shape[:2]
+    if packed is not None:
         q_cu = k_cu = packed.cu_seqlens
         max_q = max_k = max(packed.physical_lengths)
     else:
-        if grouped_backward:
-            return _GroupedQueryAttention.apply(
-                q, k, v, sinks, None, None, window, common, (None, None)
-            )
-        return flash_attn_func(
-            q, k, v, window_size=window, learnable_sink=sinks, **common
-        )[0]
-    if grouped_backward:
-        return _GroupedQueryAttention.apply(
-            q[0], k[0], v[0], sinks, q_cu, k_cu, window, common, (max_q, max_k)
-        ).unsqueeze(0)
-    options = _VarlenOptions(**common, max_seqlen_q=max_q, max_seqlen_k=max_k)
-    out, _ = flash_attn_varlen_func(
-        q[0],
-        k[0],
-        v[0],
-        cu_seqlens_q=q_cu,
-        cu_seqlens_k=k_cu,
-        window_size=window,
-        learnable_sink=sinks,
-        **options,
+        pairs = query_key_lengths or ((length, k.size(1)),)
+        q_lengths, k_lengths = zip(*pairs, strict=True)
+        q_cu = _offsets(q_lengths * batch, q.device)
+        k_cu = _offsets(k_lengths * batch, k.device)
+        max_q, max_k = max(q_lengths), max(k_lengths)
+
+    # On Blackwell avoid switching between short and persistent kernels.
+    bound = 512 if family == "blackwell" else 0
+    options = _AttentionOptions(
+        softmax_scale=scaling,
+        causal=True,
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+        max_seqlen_q=max(max_q, bound),
+        max_seqlen_k=max(max_k, bound),
     )
-    return out.unsqueeze(0)
+    window = _window_size(sliding_window)
+    q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+    # Kimi K2.6 MLA avoids deterministic dQ stalls by splitting the two zigzag ranges.
+    kv_cut = None
+    if (
+        family == "blackwell"
+        and (d, dv) == (192, 128)
+        and q.size(-2) == k.size(-2)
+        and options["deterministic"]
+        and sinks is None
+        and sliding_window is None
+        and batch == 1
+        and packed is None
+        and query_key_lengths is not None
+        and len(query_key_lengths) == 2
+        and query_key_lengths[0][0] == query_key_lengths[1][0]
+    ):
+        kv_cut = query_key_lengths[0][1]
+
+    # Hopper cannot pack query heads in backward. Let FA4 compute trainable
+    # sink gradients there instead of launching a separate reduction.
+    grouped = q.size(-2) > k.size(-2) and (
+        family == "blackwell" or sinks is None or not sinks.requires_grad
+    )
+    if torch.is_grad_enabled() and (grouped or kv_cut is not None):
+        out = _PackedAttention.apply(
+            q, k, v, sinks, q_cu, k_cu, window, options, kv_cut
+        )
+    else:
+        out, _ = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=q_cu,
+            cu_seqlens_k=k_cu,
+            disable_scheduler_metadata=True,
+            window_size=window,
+            learnable_sink=sinks,
+            **options,
+        )
+    return out.unflatten(0, (batch, length))

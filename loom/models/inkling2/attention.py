@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.kernels.attention.cp_exchange import left_halo
 from loom.kernels.attention.gated import gated_attention
 from loom.kernels.attention.relative.relative import relative_attention
 from loom.kernels.attention.short_conv import short_conv
+from loom.layers.context import CausalHistory
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard
@@ -20,32 +20,54 @@ if TYPE_CHECKING:
     from .checkpoint import Inkling2Config
 
 
+@dataclass(frozen=True)
+class Sequence:
+    """Scale global queries by position, but bound every lookback by the document."""
+
+    positions: Tensor
+    history: Tensor
+    context_parallel: ContextShard | None = None
+    documents: tuple[int, ...] | None = None
+
+
 def _convolve(
     x: Tensor,
     positions: Tensor,
     taps: Tensor,
     dynamic: Tensor | None,
-    halo: Tensor | None,
+    cp: ContextShard | None,
 ) -> Tensor:
     # [B,T,H,D], with one dynamic coefficient per head and delay.
     size = taps.size(0)
     heads = 1 if dynamic is None else dynamic.size(-2)
     source = x.float().unflatten(-1, (heads, -1))
-    if halo is None:
-        padded = F.pad(source, (0, 0, 0, 0, size - 1, 0))
-    else:
-        padded = torch.cat((halo.float().unflatten(-1, (heads, -1)), source), dim=1)
-    result = source
-    for delay in range(size):
-        left = size - 1 - delay
-        values = padded[:, left : left + x.size(1)]
+    history = CausalHistory(source, size - 1, cp)
+    result = torch.zeros_like(source)
+    for tap in range(size):
+        delay = size - 1 - tap if dynamic is None else tap
+        values = history.lag(delay)
         scale = taps[delay].float().view(heads, -1)
         if dynamic is not None:
             scale = scale + dynamic[..., delay, None].float()
         valid = (positions >= delay)[..., None, None]
-        result = result + torch.where(valid, values * scale, 0.0)
+        result = torch.addcmul(result, torch.where(valid, values, 0.0), scale)
     variance = size + 1 if dynamic is None else 2 * size + 1
-    return (result.flatten(-2) / math.sqrt(variance)).to(x.dtype)
+    return ((result + source).flatten(-2) * variance**-0.5).to(x.dtype)
+
+
+def _convolve_shard(
+    x: Tensor,
+    positions: Tensor,
+    weight: Tensor,
+    dynamic: Tensor | None,
+    cp: ContextShard | None,
+) -> Tensor:
+    heads = dynamic.size(2) if dynamic is not None else x.size(-1) // 128
+    if x.is_cuda and not weight.requires_grad and x.size(-1) == 128 * heads:
+        return short_conv(x, positions, weight, dynamic, cp)
+    # Native depthwise Conv1d stores the oldest tap first.
+    taps = weight[:, 0].T.flip(0) if dynamic is None else weight
+    return _convolve(x, positions, taps, dynamic, cp)
 
 
 class ShortConv(nn.Module):
@@ -57,12 +79,7 @@ class ShortConv(nn.Module):
     def forward(
         self, x: Tensor, positions: Tensor, context_parallel: ContextShard | None = None
     ) -> Tensor:
-        if x.is_cuda and not self.weight.requires_grad and x.size(-1) % 128 == 0:
-            return short_conv(x, positions, self.weight, None, context_parallel)
-        # Native depthwise Conv1d stores the oldest tap first.
-        taps = self.weight[:, 0].T.flip(0)
-        halo = left_halo(x, taps.size(0) - 1, context_parallel)
-        return _convolve(x, positions, taps, None, halo)
+        return _convolve_shard(x, positions, self.weight, None, context_parallel)
 
 
 class _DynamicConv(nn.Module):
@@ -83,14 +100,7 @@ class _DynamicConv(nn.Module):
         # Native dynamic convolutions store delay zero first in both tensors.
         weights = F.linear(source, self.weight_proj)
         dynamic = weights.unflatten(-1, (-1, self.static_w.size(0)))
-        if (
-            x.is_cuda
-            and not self.static_w.requires_grad
-            and x.size(-1) == 128 * dynamic.size(2)
-        ):
-            return short_conv(x, positions, self.static_w, dynamic, context_parallel)
-        halo = left_halo(x, self.static_w.size(0) - 1, context_parallel)
-        return _convolve(x, positions, self.static_w, dynamic, halo)
+        return _convolve_shard(x, positions, self.static_w, dynamic, context_parallel)
 
 
 def _clip(x: Tensor, limit: float, gain: Tensor | None = None) -> Tensor:
@@ -188,10 +198,9 @@ class Attention(nn.Module):
         q_input: Tensor,
         k_input: Tensor,
         v_input: Tensor,
-        positions: Tensor,
-        context_parallel: ContextShard | None = None,
-        documents: tuple[int, ...] | None = None,
+        sequence: Sequence,
     ) -> Tensor:
+        positions, context_parallel = sequence.history, sequence.context_parallel
         key = self.wk_dv(k_input)
         value = self.wv_dv(v_input)
         if self.window is None:
@@ -208,9 +217,10 @@ class Attention(nn.Module):
             self.wr_du(q_input),
             self.q_l2_clip.scale,
             self.rel_l2_clip.scale,
-            positions if self.window is None else None,
+            sequence.positions if self.window is None else None,
             self.config,
         )
+
         output, lse = relative_attention(
             query,
             key,
@@ -221,7 +231,7 @@ class Attention(nn.Module):
             window=self.window,
             context_parallel=context_parallel,
             max_local_tokens=self.max_local_tokens,
-            documents=documents,
+            documents=sequence.documents,
         )
         gated = gated_attention(
             output, lse, self.attn_sink_proj(q_input), self.gate_attn(q_input)

@@ -126,6 +126,7 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
     miles = pytest.importorskip(
         "miles.backends.training_utils.weight_update.hf_weight_iterator"
     )
+    from miles.utils.lora.utils import AdapterSpec
     from transformers import Qwen3_5MoeTextConfig
 
     from .weights import LoomWeightIterator
@@ -155,7 +156,7 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
 
     def policy(interval: tuple[int, int] | None) -> Qwen3_5Moe:
         model = Qwen3_5Moe.sparse(cfg, interval)
-        model.attach_adapters((LoRAConfig(4),))
+        model.attach_adapters((LoRAConfig(4),) * 2)
         torch.manual_seed(38)
         _initialize_lora(model, "xavier")
         return model
@@ -163,10 +164,11 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
     full, shard = policy(None), policy((2, 4))
     for bank, local in zip(full.expert_banks(), shard.expert_banks(), strict=True):
         assert bank.expert_lora is not None and local.expert_lora is not None
-        torch.testing.assert_close(
-            bank.expert_lora.down_A[2:], local.expert_lora.down_A
-        )
-        torch.testing.assert_close(bank.expert_lora.gate_A, local.expert_lora.gate_A)
+        for slot in range(2):
+            expected = bank.expert_lora.adapter_for_slot(slot)
+            actual = local.expert_lora.adapter_for_slot(slot)
+            torch.testing.assert_close(expected.down_A[2:], actual.down_A)
+            torch.testing.assert_close(expected.gate_A, actual.gate_A)
     iterator = LoomWeightIterator.build(
         Namespace(update_weight_buffer_size=4096),
         full,
@@ -175,13 +177,14 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
         quantization_config=None,
     )
     prefix = "model.language_model.layers.0.linear_attn.in_proj_"
-    b = full.get_parameter(prefix + "qkv.lora_B.weight")
+    source = prefix + "qkv.extra_adapters.0."
+    b = full.get_parameter(source + "lora_B.weight")
     torch.nn.init.normal_(b)
-    weights = iterator.materialize_adapter(None, materialize=True)
+    weights = iterator.materialize_adapter(AdapterSpec(slot=1, rank=4, alpha=4))
     for part in "qkv":
         torch.testing.assert_close(
             weights[prefix + part + ".lora_A.weight"],
-            full.get_parameter(prefix + "qkv.lora_A.weight").bfloat16(),
+            full.get_parameter(source + "lora_A.weight").bfloat16(),
         )
     torch.testing.assert_close(
         torch.cat([weights[prefix + part + ".lora_B.weight"] for part in "qkv"]),

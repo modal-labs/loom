@@ -83,7 +83,7 @@ def main() -> None:
             max_lora_rank=32,
             parallelism=layout,
         )
-        config = TrainingConfig(parallelism=layout, head_chunk_size=4096)
+        config = TrainingConfig(parallelism=layout)
         with Trainer(model, config, lr=1e-5) as trainer:
             trainer.add_adapter(LoRAConfig(rank=32))
             metrics = trainer.forward_backward(batch)

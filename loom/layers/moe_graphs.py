@@ -19,6 +19,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
+from ..kernels.lora import weight_gradient
 from .adapter_routing import ExpertBatch, use_expert_batch
 from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
@@ -86,9 +87,9 @@ class MoECapture:
         # Padding the reduction dimension can change cuBLAS's split-K order.
         n = x.size(0)
         low = self.dlow[:n].view(n, 2, -1)[:, :, :rank]
-        gate, up = (low.reshape(n, -1).T @ x).float().chunk(2)
+        gate, up = weight_gradient(low.reshape(n, -1), x).float().chunk(2)
         rows = maximum * self.topk
-        down = self.dresidual[:rows].T @ self.reduced[:rows]
+        down = weight_gradient(self.dresidual[:rows], self.reduced[:rows])
         return gate, up, down[:, :rank].float()
 
 

@@ -32,7 +32,7 @@ class LayerRouting:
     """Keep discrete choices local to one checkpoint, including repeated backwards."""
 
     # An opaque object stays shared when FSDP rebuilds input pytrees.
-    attention: tuple[Tensor, tuple[Tensor | None, ...]] | None = None
+    attention: tuple[Tensor, Tensor | None] | None = None
     experts: Tensor | None = None
 
 
@@ -160,22 +160,20 @@ class DeepseekV41(FP4Model):
         images: ImageBatch | None = None,
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
-        with contiguous_context(context_parallel) as layout:
-            seq = Sequence.prepare(
-                layout.to_contiguous(input_ids),
-                packed,
-                layout.shard,
-                self.config,
-                has_images=images is not None,
-            )
-            return layout.restore(self._decode(seq, images))
+        layout = contiguous_context(context_parallel)
+        seq = Sequence.prepare(
+            layout.to_contiguous(input_ids),
+            packed,
+            layout.shard,
+            self.config,
+            has_images=images is not None,
+        )
+        x = layout.inject(self.embed(seq.ids), images)
+        return layout.restore(self._decode(x, seq))
 
-    def _decode(self, seq: Sequence, images: ImageBatch | None = None) -> Tensor:
+    def _decode(self, x: Tensor, seq: Sequence) -> Tensor:
         input_ids = seq.ids
         streams = self.config.hc_mult
-        x = self.embed(input_ids)
-        if images is not None:
-            x = images.inject(x)
         # A shard with only head adapters must still return gradients through
         # the window and compressed KV exchanges to its CP peers.
         if seq.cp is not None and self.num_adapters > 1 and torch.is_grad_enabled():

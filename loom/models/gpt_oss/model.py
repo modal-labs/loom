@@ -32,11 +32,8 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
-    from ..decoder import Backbone as DecoderBackbone
     from .experts import DenseExperts
     from .packed import PackedExperts
-
-    type Backbone = DecoderBackbone[GptOssConfig, MLP]
 
 
 def gpt_oss_config(name: str) -> GptOssConfig:
@@ -328,7 +325,8 @@ def configure_gpt_oss_training(
             rng = SeedGenerator(
                 torch.initial_seed() ^ rank, model.backbone.embed_tokens.weight.device
             )
-            model.rounding_rng = rng
+    if not model.mxfp8_training:
+        model.rounding_rng = rng
     for layer in model.backbone.layers:
         layer.mlp.experts.grad_rng = rng
     model.checkpointing = activation_checkpointing

@@ -7,12 +7,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..numerics import DType
-from .linear import (
-    BF16Adapters,
-    bf16_adapters,
-    project_lora_a,
-    trainable_bf16_weight,
-)
+from .linear import BF16Adapters, bf16_adapters, trainable_bf16_weight
 from .moe_config import MoEActivation
 
 
@@ -27,9 +22,7 @@ def gated_mlp(
 ) -> Tensor:
     """Apply three independent dense projections around a fused SwiGLU.
 
-    On the frozen path, accumulate the adapter B GEMM directly into each
-    base result. Down-A and trainable down weight gradients use SwiGLU
-    replayed from gate/up.
+    Down-A and trainable down weight gradients use SwiGLU replayed from gate/up.
     """
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
@@ -59,29 +52,22 @@ def gated_mlp(
     rows = x.reshape(-1, x.size(-1))
 
     def project(
-        layer: nn.Module, factors: BF16Adapters | None, lows: list[Tensor]
+        layer: nn.Module, factors: BF16Adapters | None, low: Tensor | None
     ) -> Tensor:
         if factors is None:
             return layer(x).reshape(rows.size(0), -1).contiguous()
-        return factors.project(rows, tuple(lows) or factors.project_a(rows))
+        return factors.project(
+            rows, low if low is not None else factors.project_a(rows)
+        )
 
     gate_factors = bf16_adapters(gate, rows.size(0), allow_fp8_block=True)
     up_factors = bf16_adapters(up, rows.size(0), allow_fp8_block=True)
-    gate_low, up_low = [], []
-    if (
-        gate_factors is not None
-        and up_factors is not None
-        and gate_factors.widths == up_factors.widths
-        and all(a.size(0) % 8 == 0 for a in (*gate_factors.a, *up_factors.a))
-    ):
-        # Share the input read and dX reduction for each adapter.
-        for part, ga, ua in zip(
-            rows.split(gate_factors.widths), gate_factors.a, up_factors.a, strict=True
-        ):
-            low = project_lora_a(part, torch.cat((ga, ua)))
-            g, u = low.split((ga.size(0), ua.size(0)), dim=-1)
-            gate_low.append(g)
-            up_low.append(u)
+    gate_low = up_low = None
+    if gate_factors is not None and up_factors is not None:
+        low = gate_factors.project_a(rows, up_factors)
+        gate_low, up_low = low.split(
+            (gate_factors.a.size(-2), up_factors.a.size(-2)), dim=-1
+        )
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
@@ -93,13 +79,13 @@ def gated_mlp(
         u,
         save_preactivation or DType.BF16,
         activation.value,
-        factors.widths if factors else (),
+        factors.ends if factors else None,
         weight,
-        *(factors.a if factors else ()),
+        factors.a if factors else None,
     )
     del g, u
     if weight is not None:
         return act.view(*x.shape[:-1], -1)
     if factors is None:
         return down(act.view(*x.shape[:-1], -1))
-    return factors.project(act, tuple(lows)).view(*x.shape[:-1], -1)
+    return factors.project(act, lows[0]).view(*x.shape[:-1], -1)

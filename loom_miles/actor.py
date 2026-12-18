@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -30,7 +30,7 @@ from . import checkpoint, inkling2, qwen
 from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
-from .weights import LoomWeightIterator
+from .weights import build_weight_updater
 
 
 class ReferenceRunner(LinearStepRunner):
@@ -126,9 +126,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
                 reference, None, forward_fn=self.runner.forward_fn
             )
             self.ref_runner = ReferenceRunner(scorer.forward)
-        self.weight_updater = self._build_weight_updater(
-            self.model, LoomWeightIterator.build
-        )
+        self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)
         self._restore_published_weight_version(int(args.start_rollout_id))
         self.prof.on_init_end()
@@ -143,8 +141,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         return partial(policy_tflops, self.model, self._world_size)
 
     def _step_runner(self) -> MilesStepRunner:
-        # The two runners expose identical StepMetrics fields via separate dataclasses.
-        return cast(MilesStepRunner, self.runner)
+        return self.runner
 
     def _log_probs(
         self,

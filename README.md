@@ -1,69 +1,62 @@
 # Loom
 
-Loom is a distributed LLM trainer focused on multi-LoRA for [Spindle](https://github.com/modal-labs/spindle).
+Loom is a distributed LLM training library for [Spindle](https://github.com/modal-labs/spindle), focused on multi-LoRA.
 
-## Philosophy
+## Design principles
 
-- Use FSDP, EP (MoonEP-style) and CP (AllGather-KV).
-- Training is bitwise deterministic. Be careful with numerics, and use SR.
-- Always LoRA-first. Run frozen base models at quantized precision.
-- Use combined batches with masks, not padding.
+- Only support FSDP, EP (MoonEP-style) and CP (AllGather-KV).
+- Training is bitwise deterministic, batch-invariant, and KL0-friendly. Use SR!
+- Always LoRA-first. Run frozen base models at native precision.
+- Kernels should be fast by default, and unnecessary options can be removed.
 - Focus on Blackwell performance (B200/GB200, B300/GB300).
 
-## Train with the Trainer API
+## Getting started
 
-[`Trainer`](loom/train.py) runs one microbatch at a time and updates each adapter on its own schedule.
+[`loom.Trainer`](loom/train.py) runs microbatches and updates each adapter on its own schedule. This code snippet trains a rank-32 LoRA on GPT-OSS-20B with supervised fine tuning.
 
 ```python
 import torch
-from loom import Microbatch, Trainer, TrainingConfig
+from loom import Microbatch, Trainer
 from loom.models import build_model
 
 model = build_model(
     "gpt-oss-20b",
-    device="cuda",
-    dtype=torch.bfloat16,
     weights="pretrained",
     expert_weights="mxfp4",
     lora_rank=32,
 )
 
 ids = torch.randint(model.vocab_size, (4, 1024), device="cuda")
-with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
+with Trainer(model) as trainer:
     for _ in range(2):  # Accumulate two microbatches.
         trainer.forward_backward(Microbatch(ids))
-    trainer.optim_step(max_grad_norm=1.0)
+    trainer.optim_step(lr=1e-4, max_grad_norm=1.0)
     trainer.save_adapter("adapter")
 ```
 
-### Full fine-tuning
+### Supported models
 
-For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model. Loom keeps FP32 master weights and AdamW moments. The vision tower and projector stay frozen.
+Please see the [models page](loom/models/README.md) for a list of supported models and recommended training configuration.
 
-```bash
-LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
-    --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
-```
+Unlike other libraries, tuning Loom is very simple! Usually Loom gets good out-of-the-box performance with full EP, CP, and FSDP. The `modal_bench.py` script allows you to benchmark a training step at a given context length / microbatch size and inspect Perfetto traces. Then, you can set additional options like `--activation-checkpointing` and `--offload-optimizer-state` to save memory as needed.
 
-BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
-`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
-projections and routed experts in MXFP8. This setting is independent of
-activation checkpointing and FSDP communication.
+All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage.
 
-Add `--freeze-experts` or `build_model(..., freeze_experts=True)` to train
-everything except the routed expert projections. Routers, shared experts,
-attention and the head still train. The frozen experts need no gradients,
-FP32 masters or AdamW moments.
+### Using Loom with RL libraries
 
-Use `--output-dir` with `examples.train` to save a distributed training checkpoint.
+Loom is the native and best-supported backend for [Spindle](https://github.com/modal-labs/spindle), an open-source Tinker-compatible API that you can self host. We've measured that Loom can run multi-LoRA training up to 5x faster than Megatron-LM.
 
-### Multiple adapters
+There is also [`loom_miles`](loom_miles/README.md), a native integration with the [Miles](https://miles.radixark.com/docs) RL framework.
 
-Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter index per document. Loom groups documents by adapter and returns scores in the original order. Each adapter can step on its own schedule.
+## Advanced features
+
+### Multiple LoRA adapters
+
+Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter index per document. Each adapter can step on its own schedule.
 
 ```python
 import torch
-from loom import LoRAConfig, Microbatch, Trainer, TrainingConfig
+from loom import LoRAConfig, Microbatch, Trainer
 from loom.models import build_model
 
 model = build_model(
@@ -73,7 +66,7 @@ model = build_model(
 
 ids = torch.randint(model.vocab_size, (2, 1024), device="cuda")
 batch = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device=ids.device))
-with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
+with Trainer(model, lr=1e-4) as trainer:
     trainer.add_adapter(slot=0, config=LoRAConfig(rank=16), seed=42)
     trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(slot=0)
@@ -85,21 +78,40 @@ with Trainer(model, TrainingConfig(head_chunk_size=4096), lr=1e-4) as trainer:
     trainer.optim_step()
 ```
 
+Loom runs fused, CUDA-graphable, batch invariant multi-LoRA kernels.
+
 The trainer allocates FP32 parameters and optimizer state for each LoRA slot. For fixed adapters, setting `lora_adapters` to a list of `LoRAConfig` allocates exact sizes.
 
-Packed scores are zero at document boundaries and padding. Prompt scores remain available even when excluded from the loss. If a slot has nonfinite gradients, `optim_step()` discards its gradients and reports it in `skipped_slots`. Healthy slots still step. If every computed norm is nonfinite, the call raises `FloatingPointError`.
+### Full fine-tuning
 
-The host controls tenant access and must drain or invalidate queued requests before reusing a slot. Keep callbacks trusted because they see the entire local batch. All ranks must issue matching adapter operations.
+> [!WARNING]
+> Loom's full fine-tuning support is not as robust as other libraries, and it may not be as optimized compared to multi-LoRA yet.
+
+For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model.
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
+```
+
+BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
+`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
+projections and routed experts in MXFP8.
+
+Add `--freeze-experts` or `build_model(..., freeze_experts=True)` to train
+everything except the routed expert projections. Routers, shared experts,
+attention and the head still train. The frozen experts need no gradients,
+FP32 masters or AdamW moments.
 
 ### Image training
 
-The [Qwen example](examples/image_sft.py) decodes one still image with Puhu and trains a rank-32 adapter on the answer and turn ending. The vision encoder and projector stay frozen.
+Training vision-language models is supported. The [Qwen example](examples/image_sft.py) decodes one still image and trains a rank-32 adapter on the answer and turn ending. The vision encoder stays frozen.
 
 ```bash
 uv run python -m examples.image_sft logo.png "Which logo is this?" "Ubuntu" --model qwen3.5-9b
 ```
 
-The example accepts Qwen3.5, 3.6, 3.8 and 4 presets. Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
+Running with `torchrun --nproc-per-node=2` enables CP2 and FSDP2, plus EP2 for MoE.
 
 For any [preset with image support](loom/models/README.md), format the prompt in your application and pass 1-D token IDs with one `encoder.image_token_id` placeholder to [`VisionEncoder`](loom/models/vision.py). Supply CPU uint8 pixels in RGB or RGBA order `[C, H, W]`.
 
@@ -112,21 +124,17 @@ ids, image = encoder.encode(prompt_ids, pixels)
 batch = Microbatch(ids[None], images=(image,))
 ```
 
-Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents. Loom masks image targets and keeps features and positions aligned through packing, adapter sorting and CP.
+Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents.
 
 ### Custom losses and inputs
 
-`forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all). The output is next-token log probabilities with a positive `head_chunk_size`, otherwise full logits.
+Custom losses are supported. `forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all).
 
-The [chunked head](loom/layers/head.py) also accepts explicit `target_ids` shaped `[B, S]` or `[B, S, K]` and returns differentiable scores of the same shape. Standard BF16 CUDA heads write FP32 logits directly for both training and scoring. When the head has a BF16 LoRA adapter, Loom combines its update with the base weight in one vocabulary projection. Lower `head_chunk_size` to save memory without changing the microbatch.
-
-By default `optim_step` averages each adapter's gradients over its valid targets. Use `Trainer(model, config, loss_reduction="sum")` to sum across microbatches and ranks before clipping. This also works for hosts calling `loss.backward()` directly. Use one accumulation method per slot between updates. All ranks must choose the same reduction.
-
-For other input types, use `Trainer[MyBatch](model, config, forward_fn=...)`. `forward_fn(model, batch)` and `loss_fn(output, batch)` receive the original batch and own layout and normalization. Image processing stays in the architecture.
+By default, `trainer.forward(batch)` and custom losses receive full logits without CP and next-token log probabilities with CP. Set `head_chunk_size` explicitly to select the same output in both cases. A positive value selects next-token log probabilities and `0` selects full logits.
 
 ### Checkpoints
 
-`save_adapter_async()` snapshots a single slot. Each rank calls save and wait in the same order. Pass `optimizer_state=True` on save and load to resume AdamW. Pending gradients are excluded.
+`save_adapter_async()` snapshots a single adapter slot. Each rank calls save and wait in the same order.
 
 ```python
 save = trainer.save_adapter_async("step-100", slot=0, optimizer_state=True)
@@ -135,77 +143,21 @@ trainer.optim_step(slot=0)
 save.wait()  # Files are ready. Writer errors propagate to every rank.
 ```
 
-One save can be outstanding. The next save, load or normal context exit waits for it. Trainer updates wait only for the relevant GPU reads. Rank zero stages the full export in host RAM, with up to 4 GiB of pinned tensor data. Prefer a fresh directory per checkpoint.
+## Benchmarking
 
-For adapter files with EP or FSDP, reserve slots with `max_lora_rank` and initialize them with `add_adapter()` or `load_adapter()`.
-
-Base tensors keep Hugging Face paths such as `model.layers.0.self_attn.q_proj.weight`. [BlockScaledTensor](loom/block_scaled_tensor.py) preserves `*_blocks` and `*_scales` keys.
-
-- [Linear adapters](loom/checkpoint.py) use PEFT keys with prefix `base_model.model.` and suffix `lora_A.weight` or `lora_B.weight`. Select one with `adapter_slot`.
-- Shared expert adapters use `loom_adapter_config.json` and `loom_adapter.safetensors`. Gate and up each share A across experts. Down shares B.
-- For a full resume, use PyTorch distributed checkpointing on all ranks with `{"train": TrainingState(model, optimizer, step)}`. [TrainingState](loom/training_state.py) restores per-rank rounding cursors at the same world size. Track data position and other RNG state separately. Miles saves under `iter_XXXXXXX/loom/`.
-
-## Train with Miles
-
-Install Loom in the Miles environment on the Ray driver and workers. The wheel includes [`loom_miles`](loom_miles/). Add the [Miles checkout](https://github.com/radixark/miles/tree/43fc1b7e1ae493f3cb9c76a587b2394048ebd0f8) to `PYTHONPATH`.
-
-In Python, patch Miles before parsing arguments and pass `--train-backend loom`.
-
-```python
-import loom_miles
-
-loom_miles.patch_miles()
-```
-
-Replace `/data/rollout.pt` with 10 GPT-OSS samples saved via `--save-debug-rollout-data`. Replaying this batch for six SFT steps reached 34% BF16-relative MFU on two B300s.
-
-```bash
-python -m loom_miles.train \
-    --hf-checkpoint openai/gpt-oss-20b \
-    --actor-num-nodes 1 --actor-num-gpus-per-node 2 \
-    --context-parallel-size 2 --expert-model-parallel-size 2 --dp-replicate-size 1 \
-    --load-debug-rollout-data /data/rollout.pt --disable-rollout-global-dataset \
-    --num-rollout 6 --rollout-batch-size 10 --global-batch-size 10 --micro-batch-size 10 \
-    --loss-type sft_loss --log-probs-backend fused \
-    --lora-rank 32 --target-modules attn,mlp,unembed --experts-shared-outer-loras \
-    --lr 1e-4 --clip-grad 1.0
-```
-
-Policy losses with one optimizer step per rollout skip the actor's separate scoring pass, as Miles does for Megatron. Pass `--no-skip-actor-forward-only` to keep it and its `rollout/log_probs` metrics.
-
-With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches can leave the GPUs waiting on kernel launches.
-
-## Run ShareGPT SFT
-
-The [SFT example](examples/train.py) trains rank-32 LoRA on `gpt-oss-20b` by default. The [data loader](examples/sft_data.py) uses each model’s chat template and supervises assistant replies and their end markers. [See all supported models](loom/models/).
-
-Use Python 3.13+ (3.14 on Modal). From a Loom checkout, run `uv run modal setup` once if needed.
-
-```bash
-uv sync
-LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
-    --cp 2 --ep 2 --expert-compute mxfp4 --context-length 8192 --steps 2
-```
-
-Each GPU gets half the tokens and owns 16 experts per GPT-OSS-20B layer. Loom balances routed work across both GPUs. For Grace Blackwell, set `LOOM_GPU=GB200:2`. On local Blackwell GPUs, pass the same flags to `uv run python -m examples.train --num-gpus 2`.
-
-## Benchmark a fixed batch
-
-The benchmark replays one batch and scores every next token within each document. Set `--model` to a training preset or `package.module:factory`. Weights default to seeded random initialization. Frozen quantized presets require `--weights pretrained` and LoRA.
+Loom's benchmark replays one batch, with microbatch packing and uniform random document sizes up to the context length.
 
 ```bash
 uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
     --output .bench-data/sharegpt.npz
+
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
     --cp 2 --ep 2 --expert-compute mxfp4 --microbatch-tokens 131072 \
-    --head-chunk-size 4096 \
     --warmup 1 --steps 2 --output result.json
 ```
 
 Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. For offline runs, set `LOOM_HF_VOLUME` to a Modal Volume containing a Hugging Face Hub cache at its root. Loom mounts it read-only and requests 320 GiB of host RAM per full GB200 or B300 node.
-
-The [generator](examples/prepare_data.py) samples lengths roughly uniformly from 512 to the context cap. Match `--model` and `--cp` for generation and replay, and keep the JSON manifest beside the token file. For synthetic data, omit the file and use `--microbatches 2 --seq-len 256,128`.
 
 Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select targets. For example, `--lora-adapters '[{"rank":32,"train_unembed":false}]'` freezes the head.
 
@@ -232,32 +184,11 @@ Each pair used the same host and training state with graphs resident.
 
 ## Configuration
 
-Models define architecture and checkpoint layout using shared [layers](loom/layers/) and [kernels](loom/kernels/). A custom [factory](loom/models/factory.py) accepts `device` and `dtype` and returns an `nn.Module` with `vocab_size`. Its forward pass maps `[B, S]` IDs to `[B, S, V]` logits. Set `LOOM_MODEL_PACKAGE` to include the package on Modal.
+### Parallelism
 
-[Parallelism](loom/parallelism.py) takes `num_gpus`, `cp`, `ep` and `fsdp` as keywords. Each degree must divide `num_gpus`. CP and EP are independent. There are `num_gpus // cp` data ranks and `fsdp` dense weight shards. When `fsdp > ep`, `ep` must divide `fsdp` and each expert spans `fsdp // ep` GPUs.
+Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This follows a common [minimal design](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/#slide-34-minimal-by-construction) in LLM training framework design.
 
-The [packer](loom/token_file.py) keeps documents whole, resets positions and masks attention and loss across boundaries. Data ranks run equal numbers of backward passes. CP peers exchange keys and values.
-
-EP requires mutual GPU peer access within each group. Groups spanning hosts require a single verified NVLink fabric. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts.
-
-Both transports use a [MoonEP-style planner](loom/kernels/moe/placement.py). It balances expert assignments across ranks without dropping routes or requiring a capacity factor. Temporary replicas send gradients back to the original owners.
-
-LoRA training with block-scaled experts uses stochastic rounding by default when casting activation gradients and transposed NVFP4 weights to MXFP8. Both casts draw fresh values each backward pass from the same seeded, checkpointed stream. Set `--expert-grad-rounding nearest` for nearest-even rounding on both casts.
-
-With `--fsdp` greater than one, configure each direction independently.
-
-- `--fsdp-all-gather native` (default) preserves stored formats. `mxfp8` compresses sharded FP32 and BF16 matrices, including frozen weights. Rounding can change routing. Packed experts stay intact.
-- `--fsdp-reduce-scatter fp32` is the default and recommended for LoRA. `mxfp8_a2a` uses stochastic rounding, MXFP8 all-to-all and FP32 accumulation. Replica all-reduces stay in FP32.
-
-LoRA and full fine-tuning keep FP32 masters and AdamW moments. LoRA gradients also use FP32.
-
-Benchmarks report the resolved [per-parameter policies](loom/parameter_policy.py) under `numerics`.
-
-Loom selects expert kernels from the GPU and weight format when preparing the model. GPT-OSS and Qwen3 automatically fuse compatible frozen BF16 attention and normalization layers on CUDA.
-
-For GPT-OSS LoRA, `--expert-weights` selects the resident weight format (MXFP4 by default). `--expert-compute` selects BF16, MXFP8, MXFP4 or NVFP4. Blackwell runs all four natively. Hopper decodes quantized experts to BF16. Benchmarks report requested precision, storage and compute separately.
-
-Custom models select kernels via `configure_training(config)` and expose blocks via `decoder_layers()`. EP uses `expert_sharded_parameters()` for ownership and `expert_banks()` for expert FSDP.
+EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
 ### Activation checkpointing
 
@@ -342,13 +273,9 @@ uv run ruff check
 uv run ty check
 ```
 
-Pytest skips unsupported hardware. Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Use `@pytest.mark.gpu` with optional `count=2`, `sm=(100, 103)` or `sm_min=90`. The `peer_store` fixture checks peer access.
+Place `*_test.py` beside the implementation. Leave CPU tests unmarked. Mark GPU tests with `@pytest.mark.gpu` and specify hardware requirements as needed, e.g. `count=2`, `sm=(100, 103)` or `sm_min=90`. Pytest skips tests on unsupported hardware.
 
-Local pytest-xdist workers share GPUs by default. Pytest queues shared tests before dedicated tests, sorting each group by increasing GPU count. Single-GPU tests should use `device="cuda"` to follow the assigned device. Multi-GPU tests can reserve any free set of compatible devices. Use `torch.multiprocessing.spawn` so each rank sees the reserved GPUs numbered from zero. For NCCL, peer-memory or persistent kernels, request exclusive access with `@pytest.mark.gpu(dedicated=True)` or `@pytest.mark.gpu(count=2, dedicated=True)`.
-
-The [Modal runner](modal_test.py) defaults to one shard. Each shard requests its own `LOOM_GPU` allocation and runs the forwarded pytest arguments. The example above can use eight GPUs. Shards take turns picking tests from the sorted collection. The runner checks that all shards collected the same list and reports the slowest pytest time. GPU CI uses two `H200:2` shards and two `B300:4` shards. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
-
-The runner shares the `loom-test-kernels` cache with `modal_bench.py` and `modal_train.py`. Compiled objects are keyed by CPU features and GPU architecture. Each shard publishes a separate TileLang snapshot. Triton tuning results can be reused across CPU feature sets.
+The [Modal runner](modal_test.py) distributes tests round-robin across hosts (`--shards`, default 1). Each host requests its own `LOOM_GPU` allocation and runs `-n` pytest workers. See the [GPU CI workflow](.github/workflows/gpu.yml) for current allocations and shard counts. For a serial run, omit `--shards`, `-n` and `--maxschedchunk`.
 
 ## License
 

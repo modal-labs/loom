@@ -35,7 +35,8 @@ def _gate_sink(
     mass = tl.sigmoid(lse - sink)
     g = tl.sigmoid(gate)
     if Dy is None:
-        tl.store(Out + i, x * mass[:, None] * g, valid[:, None])
+        # Inkling decode applies the per-channel gate before the head mass.
+        tl.store(Out + i, x * g * mass[:, None], valid[:, None])
     else:
         dy = tl.load(Dy + i, valid[:, None], 0.0).to(tl.float32)
         dlse = tl.sum((dy * g) * x, 1) * mass * (1.0 - mass)
@@ -85,5 +86,6 @@ def gated_attention(output: Tensor, lse: Tensor, sink: Tensor, gate: Tensor) -> 
         with torch.cuda.device(output.device):
             return _GatedAttention.apply(output, lse, sink, gate)
     mass = (lse - sink.float()).sigmoid()
-    gated = (output.float() * mass[..., None]).flatten(-2) * gate.float().sigmoid()
+    gated = output.float().flatten(-2) * gate.float().sigmoid()
+    gated = (gated.view_as(output) * mass[..., None]).flatten(-2)
     return gated.to(output.dtype)

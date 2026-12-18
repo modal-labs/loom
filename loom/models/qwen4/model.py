@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.host_memory import host_writer, shared_pinned_like
+from loom.kernels.hyper_connection import inject
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
@@ -18,12 +19,11 @@ from ..qwen3_5.moe import SparseMoE
 from ..qwen3_5.sparse import Qwen3_5Moe
 from .attention import Attention
 from .ple import PLE
-from .residual import HyperConnection, inject
+from .residual import HyperConnection
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.multimodal import ImageBatch
     from loom.train import TrainingConfig
 
 
@@ -45,15 +45,17 @@ class Layer(nn.Module):
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
         cp = inputs.layout.shard
         if self.ple is not None:
-            hidden = hidden + self.ple(hidden, inputs.ids, inputs.positions, cp)
+            hidden = hidden + self.ple(
+                hidden, inputs.ids, inputs.positions, cp, inputs.packed
+            )
         x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
             update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
         else:
-            with inputs.layout.attention_input(x) as (rows, shard):
-                update = self.self_attn(
-                    rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
-                )
+            rows, shard = inputs.layout.attention_input(x)
+            update = self.self_attn(
+                rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
+            )
             update = inputs.layout.to_contiguous(update)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
@@ -71,8 +73,8 @@ class Qwen4Decoder(Decoder):
         self.streams = c.hc_count
         self.hyper_connection_mixer = HyperConnection(c, use_combine=False)
 
-    def embed(self, ids: Tensor, images: ImageBatch | None = None) -> Tensor:
-        return super().embed(ids, images).repeat(1, 1, self.streams)
+    def expand_streams(self, hidden: Tensor) -> Tensor:
+        return hidden.repeat(1, 1, self.streams)
 
     def finish(self, hidden: Tensor) -> Tensor:
         return self.hyper_connection_mixer(hidden)[0]
@@ -86,6 +88,14 @@ class Qwen4Moe(Qwen3_5Moe):
             for name, module in self.named_modules()
             if isinstance(module, PLE)
         )
+
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # Hard group selection has no adjoint, and the n-gram table stays on the host.
+        excluded = {self.get_parameter(name) for name in self.host_parameter_names}
+        for module in self.modules():
+            if isinstance(module, Attention):
+                excluded.update(module.indexer.parameters())
+        return excluded
 
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         # Load all shards straight into the final host allocation. Each GPU
@@ -191,7 +201,7 @@ class Qwen4Moe(Qwen3_5Moe):
         work = reads * read + (reads - 1) * write
         # With Q/K/V/O alone the first trainable update may be several
         # layers into the decoder. Only later stream reads have an adjoint.
-        frozen = reads
+        frozen = 0 if batch.train_base else reads
         if batch.lora and not batch.forward_only:
             if batch.lora.train_mlp:
                 frozen = 2
@@ -204,6 +214,7 @@ class Qwen4Moe(Qwen3_5Moe):
         count += FlopCount(
             forward=work,
             backward_activation=work - frozen * (read + write) if frozen < reads else 0,
+            backward_weight=work if batch.train_base else 0,
         )
         if c.ple_layer_ids and c.ple_embed_dim:
             rows = batch.tokens * len(c.ple_layer_ids)
@@ -212,13 +223,13 @@ class Qwen4Moe(Qwen3_5Moe):
                 c.ple_embed_dim,
                 width + c.hidden_size,
                 input_grad=False,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
             count += batch.gemm(
                 rows,
                 width,
                 c.ple_conv_kernel_size,
                 input_grad=2 * (c.ple_layer_ids[0] - 1) >= frozen,
-                weight_grad=False,
+                weight_grad=batch.train_base,
             )
         return count
