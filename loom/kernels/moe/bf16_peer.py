@@ -86,7 +86,12 @@ class BF16GateUp(Function):
         # Checkpointing trades a second gather for keeping one input per
         # token instead of one per route across the entire forward pass.
         save_rows = ctx.needs_input_grad[6]
-        regather = save_rows and plan.save_preactivation is not None and plan.topk > 1
+        regather = (
+            save_rows
+            and plan.checkpoint_routes
+            and plan.save_preactivation is not None
+            and plan.topk > 1
+        )
         ctx.save_for_backward(
             cu,
             dest,

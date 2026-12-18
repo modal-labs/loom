@@ -445,10 +445,7 @@ def _check_bf16(dev: torch.device) -> None:
                     results = []
                     for replay in (False, True):
                         prepared._peer.replay_down = replay
-                        if first.requires_grad:
-                            # Compare retained and regathered W1 inputs without
-                            # changing the precision of the preactivation.
-                            prepared.save_preactivation = DType.BF16 if replay else None
+                        prepared._peer.checkpoint_routes = replay
                         out = run_moe(
                             prepared,
                             x,
