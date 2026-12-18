@@ -141,8 +141,6 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     torch.manual_seed(123)
     cfg = small_gpt_oss_config()
     cfg.hidden_size = cfg.intermediate_size = 256
-    if case == "buckets":
-        cfg.num_experts_per_tok = 4
     cfg.head_dim = 64
     model = GptOss(cfg, device=device, dtype=torch.bfloat16)
     if config.expert_compute == DType.MXFP4:
@@ -172,9 +170,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         elif case == "miles":
             _miles(trainer, device, cfg.vocab_size, rank)
         elif case == "buckets":
-            # The 260-token batch is below 1 MiB per rank in eager mode.
-            # Padding to a 1024-token graph bucket must not change dX grouping.
-            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 1 << 20)
+            # For the 260-token batch, eager pulls dY per route while
+            # padding to the 1024-token graph bucket enables deduplication.
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 512 << 10)
             graphs = model._moe_graphs
             assert graphs is not None
             trainer.forward_backward(batch(2080))

@@ -35,14 +35,11 @@ from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
     _dots,
-    _grouped,
     gather_dy,
-    group_rows,
     peer_routes,
     prepare_peer_plan,
-    receive_partials,
-    send_partials,
     sum_peer_rows,
+    use_grouped_pulls,
 )
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .peer_rows import pack_source_rows
@@ -268,7 +265,6 @@ def _return_gate_grad(
     dlow: Tensor,
     cu: Tensor,
     dest: Tensor,
-    source: Tensor,
     slots: Tensor,
     bank: NativePeerWeight | Tensor,
     plan: NativePeerPlan,
@@ -281,52 +277,31 @@ def _return_gate_grad(
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
-    table, owner = plan.slots.buffers()
-    rows = group_rows(route, source, plan.topk, plan.hidden, combine=True)
+    table, _ = plan.slots.buffers()
     route.synchronize()
-    # Large jobs project into local rows and send one partial per token.
-    # Small jobs scatter straight from the GEMM to each route's return slot.
-    target = table if rows is None else dlow.new_empty((source.numel(), plan.hidden))
     if isinstance(bank, Tensor):
-        if rows is None:
-            scatter_bf16(grad, cu, bank.mT, slots, table)
-        else:
-            from ..quack import bf16_residual
-
-            bf16_residual(grad, bank, cu_seqlens_m=cu, out={"D": target}, tuned=False)
+        scatter_bf16(grad, cu, bank.mT, slots, table)
     else:
-        if rows is not None:
-            slots = torch.arange(
-                source.numel(), device=source.device, dtype=torch.int32
-            )
         scatter_input_grad(
             grad,
             cu,
             bank,
             slots,
-            target,
+            table,
             scales=scales,
             rounding=rounding,
             weight_rng=plan.rounding_rng,
         )
-    if rows is not None:
-        send_partials(rows, target, table, route.group.rank(), plan.slots.stride)
-        del target
     route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
     route.synchronize()
     dx = dlow.new_empty((plan.tokens, plan.hidden))
-    if rows is None:
-        _consume_slots(plan, dx)
-    else:
-        receive_partials(dest, owner, dx, route.group.size())
+    _consume_slots(plan, dx)
     if not dlow.size(1):
         return dx, dlow.new_empty((plan.tokens, 0))
     return dx, sum_peer_rows(route.pointers, dest, dlow.size(1))
 
 
-class _PeerGateUpCtx(
-    FunctionCtx[Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor | None]
-):
+class _PeerGateUpCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
     load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
     activation: str | None
@@ -357,7 +332,7 @@ class _PeerGateUp(Function):
             pre, saved, scales = activate_and_save(
                 pre, None, None, activation, plan.save_preactivation
             )
-        ctx.save_for_backward(cu, dest, source, slots, saved, scales)
+        ctx.save_for_backward(cu, dest, slots, saved, scales)
         ctx.load_bank, ctx.plan = bank.for_backward(), plan
         return pre, local_low
 
@@ -365,7 +340,7 @@ class _PeerGateUp(Function):
     def backward(
         ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
-        cu, dest, source, slots, saved, saved_scales = ctx.saved_tensors
+        cu, dest, slots, saved, saved_scales = ctx.saved_tensors
         # Reserve owner weight draws before activation draws in both gate paths.
         bank = ctx.load_bank()
         scales = None
@@ -386,7 +361,6 @@ class _PeerGateUp(Function):
                 dlow,
                 cu,
                 dest,
-                source,
                 slots,
                 bank,
                 ctx.plan,
@@ -701,8 +675,8 @@ class _PeerDown(Function):
                         next_power_of_2(plan.hidden),
                         ctx.ordered,
                     )
-                if isinstance(bank, NativePeerWeight) and not _grouped(
-                    plan.route, source.numel(), plan.topk, plan.hidden
+                if isinstance(bank, NativePeerWeight) and not use_grouped_pulls(
+                    plan.route, source, plan.topk, plan.hidden
                 ):
                     from .mxfp8_peer_gather import gather_down_grad
 

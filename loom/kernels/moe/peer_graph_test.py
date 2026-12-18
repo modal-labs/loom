@@ -89,35 +89,37 @@ def _worker(rank: int, store: str) -> None:
                     )
                     assert error < 0.02, (provider, error.item())
 
+            def check_bytes(
+                values: Sequence[torch.Tensor], ref: Sequence[torch.Tensor]
+            ) -> None:
+                for a, b in zip(values, ref, strict=True):
+                    assert torch.equal(
+                        a.contiguous().view(torch.uint8),
+                        b.contiguous().view(torch.uint8),
+                    )
+
             # Compare selective replay to the same waves without a second
             # dispatch. Exercise the large-batch policy on a small graph.
             plan.save_preactivation = DType.BF16
             expected = run(True)
             plan._peer.checkpoint_routes = True
-            torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
-            # Force token staging on the same small graph and compare to direct pulls.
+            check_bytes(run(True), expected)
+            # Capture deduplicated X and dY on small inputs. Compare every
+            # output and gradient to direct pulls, including after rerouting.
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
                 actual = run(True)
-                # Local partial sums can only change dX. Route scores and
-                # weight gradients must still match the original dispatch.
-                check(actual, expected)
-                torch.testing.assert_close(
-                    (actual[0], *actual[2:]),
-                    (expected[0], *expected[2:]),
-                    rtol=0,
-                    atol=0,
-                )
+                check_bytes(actual, expected)
                 check(actual, run(False))
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, stream=stream):
                     replayed = run(True)
-                for routes in (ids % e, (ids + 3) % (2 * e)):
-                    ids.copy_(routes)
-                    graph.replay()
-                    check(replayed, run(False))
-                    torch.testing.assert_close(replayed, run(True), rtol=0, atol=0)
+            for routes in (ids % e, (ids + 3) % (2 * e)):
+                ids.copy_(routes)
+                graph.replay()
+                check(replayed, run(False))
+                check_bytes(replayed, run(True))
             stream.synchronize()
             graph.reset()
             del replayed

@@ -207,6 +207,14 @@ def _check_peer(
         # Compare the owner reference and peer saves. The first biased
         # microbatch has no expert adapter, the second does.
         expected, got = run(False), run(True)
+        # Packed inputs keep their native gather. Deduplicating dY must
+        # preserve every gradient, including scores and shared LoRA factors.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+            for a, b in zip(run(True), got, strict=True):
+                assert torch.equal(
+                    a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+                )
         if biased:
             assert prepared.save_preactivation == DType.MXFP8
             prepared.save_preactivation = None
@@ -351,13 +359,11 @@ def _worker(rank: int, store: str) -> None:
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
         _check_owner_rounding(dev)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
-            _check_peer(dev)
-            _check_peer(dev, biased="mxfp8")
-            _check_peer(dev, biased="mxfp4")
-            _check_peer(dev, biased="nvfp4")
-            _check_peer(dev, mixed=True, align_experts=True)
+        _check_peer(dev)
+        _check_peer(dev, biased="mxfp8")
+        _check_peer(dev, biased="mxfp4")
+        _check_peer(dev, biased="nvfp4")
+        _check_peer(dev, mixed=True, align_experts=True)
     finally:
         dist.destroy_process_group()
 
@@ -571,7 +577,7 @@ def _check_duplicate_pulls(dev: torch.device) -> None:
     gather_dy(plan, source, 2, y)
     plan.synchronize()
     target = expected[:, :256] * weights[[31, 0, 0, 30], None]
-    assert torch.equal(y, target.bfloat16())
+    assert torch.equal(y.view(torch.uint8), target.bfloat16().view(torch.uint8))
 
 
 def _bf16_worker(rank: int, store: str) -> None:

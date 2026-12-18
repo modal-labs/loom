@@ -34,7 +34,7 @@ def weight_grads(
 
 
 class _GateCtx(
-    FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, Tensor]
+    FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]
 ):
     packed: DecodableWeight | None
     plan: NativePeerPlan
@@ -93,7 +93,7 @@ class BF16GateUp(Function):
             slots,
             plan.reload.gate_up if plan.reload is not None else saved_weight,
             (x if regather else rows) if save_rows else None,
-            source,
+            source if regather else None,
         )
         return pre, local_low
 
@@ -112,9 +112,9 @@ class BF16GateUp(Function):
         assert bank is not None
         grad = dpre.contiguous()
         dx, dshared = _return_gate_grad(
-            grad, None, dlow, cu, dest, source, slots, _values(bank), ctx.plan
+            grad, None, dlow, cu, dest, slots, _values(bank), ctx.plan
         )
-        if ctx.needs_input_grad[6] and ctx.plan.regather_inputs:
+        if source is not None:
             assert rows is not None
             rows = regather_rows(rows, source, topk=ctx.plan.topk, plan=ctx.plan.route)
         dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[-1])
