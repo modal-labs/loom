@@ -12,7 +12,6 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.hyper_connection import (
-    gain_grad,
     gate_grad,
     mix,
     normalize,
@@ -118,12 +117,18 @@ class _Read(Function):
             dpre = torch.cat((dpre, dinject), -1)
         dpre = F.pad(dpre, (0, down.size(0) - dpre.size(-1))) / streams
         projected = dpre @ down
-        dh = None
-        if ctx.needs_input_grad[1]:
-            dh = stream_grad(hidden, gain, inv, logits, projected, dm, residual)
+        dh, dgain = stream_grad(
+            hidden,
+            gain,
+            inv,
+            logits,
+            projected,
+            dm,
+            residual if ctx.needs_input_grad[1] else None,
+            need_gain_grad=ctx.needs_input_grad[2],
+        )
         if x is None:
             return None, dh, *(None,) * (len(ctx.needs_input_grad) - 2)
-        dgain = gain_grad(hidden, inv, logits, projected, dm).to(gain.dtype)
         ddown = dpre.flatten(0, -2).T @ x.flatten(0, -2)
         dup = dlogits.flatten(0, -2).T @ act.flatten(0, -2)
         grads = (dgain, ddown[:rank], dup, ddown[rank : rank + streams])
@@ -149,11 +154,16 @@ class HyperConnection(nn.Module):
         if supports_streams(hidden, self.streams) and not torch.is_autocast_enabled(
             "cuda"
         ):
-            weights = tuple(self.parameters())
+            weights = (
+                self.hc_norm.weight,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+            if self.block_inject_weight is not None:
+                weights = (*weights, self.block_inject_weight.weight)
             if torch.is_grad_enabled() and (
-                hidden.requires_grad or weights[0].requires_grad
+                hidden.requires_grad or any(w.requires_grad for w in weights)
             ):
-                # Parameter order: norm gain, down, up, then the optional inject.
                 mixed, hidden, *gates = _Read.apply(self, hidden.contiguous(), *weights)
                 return mixed, hidden, gates[0] if gates else None
             mixed, gates, _, _ = _fused_read(self, hidden.contiguous())

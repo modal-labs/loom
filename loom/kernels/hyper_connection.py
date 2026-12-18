@@ -116,24 +116,37 @@ def _stream_grad(
     mixed: tl.tensor,
     residual: tl.tensor,
     out: tl.tensor,
+    partials: tl.tensor,
+    rows: int,
     S: tl.constexpr,
     D: tl.constexpr,
 ) -> None:
-    # One normalized stream. Rebuild the gate instead of saving it per channel.
-    row = tl.program_id(0).to(tl.int64)
+    # The grid is a multiple of S, so every iteration sees the same gain.
+    pid = tl.program_id(0)
     col = tl.arange(0, D)
-    idx = row * D + col
-    x = tl.load(hidden + idx).to(tl.float32)
-    r = tl.load(inv + row)
-    w = tl.load(gain + (row % S) * D + col).to(tl.float32) + 1.0
-    gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
-    dy = (tl.load(mixed + (row // S) * D + col).to(tl.float32) / S).to(tl.bfloat16)
-    # Combine the direct and projected paths before differentiating RMSNorm.
-    # Disabling FMA preserves the BF16 product rounding on the direct path.
-    dx = (tl.load(projected + idx) + dy * gate).to(tl.float32) * w
-    dot = tl.sum(dx * x, 0) / D
-    dh = (dx * r - x * (dot * (r * r * r))).to(tl.bfloat16)
-    tl.store(out + idx, dh + tl.load(residual + idx))
+    w = tl.load(gain + (pid % S) * D + col).to(tl.float32) + 1.0
+    repeats = 1
+    if partials is not None:
+        acc = tl.zeros((D,), tl.float32)
+        repeats = tl.cdiv(rows - pid, tl.num_programs(0))
+    for i in range(repeats):
+        row = (pid + i * tl.num_programs(0)).to(tl.int64)
+        idx = row * D + col
+        x = tl.load(hidden + idx).to(tl.float32)
+        r = tl.load(inv + row)
+        gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
+        dy = (tl.load(mixed + (row // S) * D + col).to(tl.float32) / S).to(tl.bfloat16)
+        # Combine the two BF16 paths once, before either RMSNorm adjoint.
+        dx = (tl.load(projected + idx) + dy * gate).to(tl.float32)
+        if partials is not None:
+            acc += dx * (x * r)
+        if out is not None:
+            dx = dx * w
+            dot = tl.sum(dx * x, 0) / D
+            dh = (dx * r - x * (dot * (r * r * r))).to(tl.bfloat16)
+            tl.store(out + idx, dh + tl.load(residual + idx))
+    if partials is not None:
+        tl.store(partials + pid * D + col, acc)
 
 
 def stream_grad(
@@ -143,25 +156,39 @@ def stream_grad(
     logits: Tensor,
     projected: Tensor,
     mixed: Tensor,
-    residual: Tensor,
-) -> Tensor:
-    """Differentiate a mean of gated, zero-centered RMS-normalized streams."""
-    out = torch.empty_like(hidden)
+    residual: Tensor | None,
+    *,
+    need_gain_grad: bool,
+) -> tuple[Tensor | None, Tensor | None]:
+    """Share the wide reads between the residual and gain gradients."""
+    out = torch.empty_like(hidden) if residual is not None else None
     d = mixed.size(-1)
-    _stream_grad[(inv.numel(),)](
+    streams = hidden.size(-1) // d
+    tokens = mixed.numel() // d
+    # Bound temporary storage and reduce FP32 partials in a fixed order.
+    blocks = min(tokens, 1024) if need_gain_grad else tokens
+    partials = (
+        hidden.new_empty((blocks, hidden.size(-1)), dtype=torch.float32)
+        if need_gain_grad
+        else None
+    )
+    _stream_grad[(blocks * streams,)](
         hidden,
         gain.contiguous(),
         inv,
         logits,
         projected,
         mixed.contiguous(),
-        residual.contiguous(),
+        residual.contiguous() if residual is not None else None,
         out,
-        hidden.size(-1) // d,
+        partials,
+        inv.numel(),
+        streams,
         d,
+        num_warps=8 if need_gain_grad and d >= 2048 else 4,
         enable_fp_fusion=False,
     )
-    return out
+    return out, partials.sum(0).to(gain.dtype) if partials is not None else None
 
 
 @triton.jit
@@ -279,59 +306,3 @@ def gate_grad(
         enable_fp_fusion=False,
     )
     return out, normalized
-
-
-@triton.jit
-def _gain_grad(
-    hidden: tl.tensor,
-    inv: tl.tensor,
-    logits: tl.tensor,
-    projected: tl.tensor,
-    mixed: tl.tensor,
-    out: tl.tensor,
-    tokens: int,
-    S: tl.constexpr,
-    D: tl.constexpr,
-    T: tl.constexpr,
-) -> None:
-    # A fixed block of tokens for one stream keeps the sum order deterministic.
-    block = tl.program_id(0).to(tl.int64) // S
-    stream = tl.program_id(0) % S
-    col = tl.arange(0, D)
-    acc = tl.zeros([D], tl.float32)
-    for i in range(T):
-        token = block * T + i
-        if token < tokens:
-            row = token * S + stream
-            idx = row * D + col
-            x = tl.load(hidden + idx).to(tl.float32) * tl.load(inv + row)
-            gate = tl.sigmoid(tl.load(logits + idx).to(tl.float32)).to(tl.bfloat16)
-            dy = tl.load(mixed + token * D + col).to(tl.float32) / S
-            dx = tl.load(projected + idx) + dy.to(tl.bfloat16) * gate
-            acc += dx.to(tl.float32) * x
-    tl.store(out + (block * S + stream) * D + col, acc)
-
-
-def gain_grad(
-    hidden: Tensor, inv: Tensor, logits: Tensor, projected: Tensor, mixed: Tensor
-) -> Tensor:
-    """Sum the normalized streams against the gradient that stream_grad scales."""
-    d, block = mixed.size(-1), 32
-    streams = hidden.size(-1) // d
-    tokens = mixed.numel() // d
-    blocks = -(-tokens // block)
-    out = hidden.new_empty((blocks, hidden.size(-1)), dtype=torch.float32)
-    _gain_grad[(blocks * streams,)](
-        hidden,
-        inv,
-        logits,
-        projected,
-        mixed.contiguous(),
-        out,
-        tokens,
-        streams,
-        d,
-        block,
-        enable_fp_fusion=False,
-    )
-    return out.sum(0)

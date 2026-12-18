@@ -86,6 +86,10 @@ def _project(
 
         return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
     if operand_dtype is None:
+        # Narrow gates (e.g. GDN decay and beta) have the same geometry as
+        # LoRA A. Only their weight gradient may split the token reduction.
+        if weight.requires_grad and weight.size(0) <= 64 and bias is None:
+            return lora_linear(input, weight)
         return F.linear(input, weight, bias)
     if bias is not None:
         raise ValueError("Weight operand overrides require a bias-free projection")
