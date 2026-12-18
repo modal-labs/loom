@@ -19,8 +19,8 @@ from loom.numerics import DType
 
 from ...activation.gated import _GatedNVFP4, gated_activation
 from ...autograd import Function, FunctionCtx
-from ...linear.grouped import shared_adapter_linear
-from ...linear.lora import lora_linear
+from ...grouped_linear import shared_adapter_linear
+from ...lora import lora_linear
 from ...rounding_rng import RoundingReservation, SeedGenerator
 from ...triton_utils import next_power_of_2
 from ..cute_mlp import _FactorProjection, _values

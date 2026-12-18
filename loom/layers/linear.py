@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
-from ..kernels.linear.lora import NormReplay, lora_linear
+from ..kernels.lora import NormReplay, lora_linear
 from ..numerics import DType
 from ..tracing import adapter_range
 from .adapter_routing import AdapterRouting, current_adapter_routing
@@ -82,7 +82,7 @@ def _project(
     if isinstance(weight, BlockScaledTensor):
         if weight.format is not DType.FP8_BLOCK or bias is not None or operand_dtype:
             raise ValueError("Packed linear requires a bias-free FP8 block weight")
-        from ..kernels.linear.fp8_block import FP8BlockMatmul
+        from ..kernels.fp8_block import FP8BlockMatmul
 
         return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
     if operand_dtype is None:
@@ -177,7 +177,7 @@ class MXFP8Linear(Linear):
     def forward(self, input: Tensor) -> Tensor:
         if self.training_grad_rng is None:
             return super().forward(input)
-        from ..kernels.linear.mxfp8 import mxfp8_linear
+        from ..kernels.mxfp8_linear import mxfp8_linear
 
         out = mxfp8_linear(input, self.weight, grad_rng=self.training_grad_rng)
         return out if self.bias is None else out + self.bias
@@ -420,7 +420,7 @@ class BF16Adapters:
         a = self.a if paired is None else torch.cat((self.a, paired.a), dim=-2)
         if self.ends is None:
             return project_lora_a(rows, a)
-        from ..kernels.linear.grouped import grouped_linear
+        from ..kernels.grouped_linear import grouped_linear
 
         return grouped_linear(rows, a, self.ends)
 
@@ -428,7 +428,7 @@ class BF16Adapters:
         out = _project(rows, self.weight)
         if self.ends is None:
             return out.addmm_(low, self.b.T)
-        from ..kernels.linear.grouped import grouped_linear
+        from ..kernels.grouped_linear import grouped_linear
 
         return grouped_linear(low, self.b, self.ends, residual=out)
 
@@ -494,7 +494,7 @@ def _packed_projections(
     x: Tensor, layers: tuple[LoRALinear, ...], routing: AdapterRouting
 ) -> tuple[Tensor, ...]:
     """Share the input read and dX reduction for projections with the same input."""
-    from ..kernels.linear.grouped import grouped_linear
+    from ..kernels.grouped_linear import grouped_linear
 
     if x.numel() // x.size(-1) != routing.slots.numel():
         raise ValueError("dense LoRA requires one adapter slot per input row")

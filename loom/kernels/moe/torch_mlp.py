@@ -92,7 +92,7 @@ _activation_cuda = torch.compile(_activation, fullgraph=True)
 def _reference_projection(
     rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
 ) -> Tensor:
-    from ..linear.grouped import grouped_linear
+    from ..grouped_linear import grouped_linear
 
     if isinstance(weight, torch.Tensor):
         return grouped_linear(rows, weight, ends)
@@ -119,7 +119,7 @@ def torch_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    from ..linear.grouped import grouped_linear
+    from ..grouped_linear import grouped_linear
 
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))

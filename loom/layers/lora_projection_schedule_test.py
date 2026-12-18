@@ -56,10 +56,10 @@ def test_stacked_adapter_projections_read_input_once_per_pack() -> None:
     reference = deepcopy(layers)
     x = torch.randn(1, 8, 32, dtype=torch.float64, requires_grad=True)
     probes = [torch.randn(1, 8, p.out_features, dtype=x.dtype) for p in layers]
-    from loom.kernels.linear.grouped import grouped_linear
+    from loom.kernels.grouped_linear import grouped_linear
 
     with patch(
-        "loom.kernels.linear.grouped.grouped_linear", wraps=grouped_linear
+        "loom.kernels.grouped_linear.grouped_linear", wraps=grouped_linear
     ) as linear:
         outs, grads = _run(x, layers, probes, stacked=True)
         assert linear.call_count == 1 + 3
@@ -89,7 +89,7 @@ def test_stacked_adapter_projections_on_nondefault_stream() -> None:
 
 @pytest.mark.gpu
 def test_single_active_adapter_uses_stacked_qkv() -> None:
-    from loom.kernels.linear.grouped import grouped_linear
+    from loom.kernels.grouped_linear import grouped_linear
 
     device = torch.device("cuda")
     layers = _projections(device, torch.bfloat16)
@@ -101,7 +101,7 @@ def test_single_active_adapter_uses_stacked_qkv() -> None:
     with (
         use_adapter_routing(routing),
         patch(
-            "loom.kernels.linear.grouped.grouped_linear", wraps=grouped_linear
+            "loom.kernels.grouped_linear.grouped_linear", wraps=grouped_linear
         ) as calls,
     ):
         outputs = project_attention_qkv(x, layers)

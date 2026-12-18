@@ -11,7 +11,7 @@ from torch import Tensor
 from loom.hardware import training_gpu_family
 from loom.numerics import DType
 
-from ...linear.fp8_block import decode_fp8_block
+from ...fp8_block import decode_fp8_block
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand

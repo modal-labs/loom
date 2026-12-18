@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ..rounding_rng import SeedGenerator
+from .rounding_rng import SeedGenerator
 
 
 def wire_bytes(n: int) -> int:

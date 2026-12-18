@@ -72,7 +72,7 @@ class Experts(MXFP4ExpertBank):
     def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
         if x.is_cuda:
             return super().forward(x, indices, scores)
-        from loom.kernels.quantization.mxfp4_decode import decode_weight
+        from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
         def decode(weight: Tensor) -> Tensor:
             assert isinstance(weight, BlockScaledTensor)

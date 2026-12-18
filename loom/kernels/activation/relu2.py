@@ -10,8 +10,8 @@ from triton.language.extra.cuda import libdevice
 
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..linear.grouped import grouped_mm, grouped_weight_gradient
-from ..linear.lora import weight_gradient
+from ..grouped_linear import grouped_mm, grouped_weight_gradient
+from ..lora import weight_gradient
 from .gated import _decode_blocks
 from .gated_mxfp8_backward import _save_preact_mxfp8
 
@@ -145,7 +145,7 @@ def clamped_relu2(
         y = clamped.relu().square().to(x.dtype)
         low = None
         if down_a is not None:
-            from ..linear.grouped import grouped_linear
+            from ..grouped_linear import grouped_linear
 
             low = grouped_linear(y, down_a, ends) if ends is not None else y @ down_a.T
         return y, low

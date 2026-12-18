@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.linear.grouped import grouped_linear, shared_adapter_linear
+from ..kernels.grouped_linear import grouped_linear, shared_adapter_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:

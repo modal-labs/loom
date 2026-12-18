@@ -217,7 +217,7 @@ class _GatedNVFP4(Function):
         cu: Tensor,
         expert_scales: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        from ..quantization.blockscaled_cast import cast_nvfp4_rows
+        from ..blockscaled_cast import cast_nvfp4_rows
 
         ctx.activation = activation
         ctx.save_for_backward(pre, gate, up)

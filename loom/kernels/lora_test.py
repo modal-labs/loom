@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
-from .grouped import grouped_linear
+from .grouped_linear import grouped_linear
 from .lora import lora_linear, weight_gradient
 
 

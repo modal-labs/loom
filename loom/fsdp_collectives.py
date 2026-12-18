@@ -16,7 +16,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
 )
 
 from .block_scaled_tensor import BlockScaledTensor, _local
-from .kernels.quantization.mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
+from .kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
 from .numerics import DType, ParameterNumerics
 
 if TYPE_CHECKING:

@@ -7,9 +7,9 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from .autograd import Function, FunctionCtx
-from .linear.grouped import grouped_weight_gradient
-from .linear.lora import weight_gradient
+from .grouped_linear import grouped_weight_gradient
 from .logprobs import _adjoint, _logprobs
+from .lora import weight_gradient
 
 
 class _HeadContext(

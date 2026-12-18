@@ -80,8 +80,8 @@ def project_head(
     softcap: float | None = None,
 ) -> Tensor:
     """Project to FP32 logits or compute selected logprobs for the given labels."""
+    from ..kernels.grouped_linear import grouped_linear
     from ..kernels.head import HeadLogprobs
-    from ..kernels.linear.grouped import grouped_linear
 
     if vocab_size is None:
         vocab_size = head.out_features

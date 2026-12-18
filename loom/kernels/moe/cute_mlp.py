@@ -21,7 +21,7 @@ from torch.nn import functional as F
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..linear.lora import lora_linear, weight_gradient
+from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
 from .recompute import checkpointed_activation, project_down
 from .torch_mlp import is_native_weight

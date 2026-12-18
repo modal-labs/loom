@@ -7,16 +7,16 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from ...hardware import training_gpu_family
-from ..autograd import Function, FunctionCtx
-from ..moe.weights.mxfp8_training import (
+from ..hardware import training_gpu_family
+from .autograd import Function, FunctionCtx
+from .moe.weights.mxfp8_training import (
     _codes,
     _operand,
     _power,
     _scale_index,
     _weight_parts,
 )
-from ..rounding_rng import SeedGenerator
+from .rounding_rng import SeedGenerator
 
 
 @triton.jit
@@ -112,7 +112,7 @@ class _Linear(Function):
     def forward(
         ctx: _LinearCtx, x: Tensor, weight: Tensor, grad_rng: SeedGenerator | None
     ) -> Tensor:
-        from ..quack import gemm
+        from .quack import gemm
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         with torch.cuda.device(x.device):
@@ -130,7 +130,7 @@ class _Linear(Function):
     def backward(
         ctx: _LinearCtx, dy: Tensor
     ) -> tuple[Tensor | None, Tensor | None, None]:
-        from ..quack import gemm
+        from .quack import gemm
 
         wt, st, vx, sv = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]

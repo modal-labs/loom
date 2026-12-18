@@ -100,7 +100,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             storage = shard.format
             compute = getattr(owner, "forward_dtype", storage)
             if storage == DType.FP8_BLOCK and isinstance(owner, (Linear, LoRALinear)):
-                from .kernels.linear.fp8_block import fp8_block_compute
+                from .kernels.fp8_block import fp8_block_compute
 
                 compute = fp8_block_compute(shard.device)
             backward = getattr(owner, "backward_dtype", compute)

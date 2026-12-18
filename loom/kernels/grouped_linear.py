@@ -8,8 +8,8 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ...tracing import adapter_range
-from ..autograd import Function, FunctionCtx
+from ..tracing import adapter_range
+from .autograd import Function, FunctionCtx
 from .lora import NormReplay, weight_gradient
 
 
@@ -52,7 +52,7 @@ class _GroupedLinear(Function):
         saved, ctx.replay = (x, None) if replay is None else replay
         ctx.save_for_backward(saved if ctx.needs_input_grad[1] else None, weights, ends)
         if residual is not None:
-            from ..quack import bf16_residual
+            from .quack import bf16_residual
 
             return bf16_residual(
                 x, weights.mT, residual, cu_seqlens_m=F.pad(ends, (1, 0)), tuned=False
@@ -88,7 +88,7 @@ def _use_grouped_mm(x: Tensor) -> bool:
 
 def shared_adapter_linear(x: Tensor, weights: Tensor, cu: Tensor) -> Tensor:
     """Apply [adapter, out, in] in (expert, adapter) order, saving one bank."""
-    from ..moe.cute_mlp import _FactorProjection
+    from .moe.cute_mlp import _FactorProjection
 
     experts = (cu.numel() - 1) // weights.size(0)
     if not _use_grouped_mm(x):
@@ -129,7 +129,7 @@ def grouped_linear(
             x = F.pad(x, (0, pad_in))
             replay = None
         if use_cute:
-            from ..moe.cute_mlp import _FactorProjection
+            from .moe.cute_mlp import _FactorProjection
 
             out = _FactorProjection.apply(
                 x.contiguous(), w.contiguous(), F.pad(ends, (1, 0))

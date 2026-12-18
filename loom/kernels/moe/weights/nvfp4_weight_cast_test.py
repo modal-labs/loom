@@ -125,10 +125,10 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
 
 @pytest.mark.parametrize("n,k", [(96, 160), (128, 256)])
 def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
+    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.moe.weights.blockscaled import _weight_operand
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.moe.weights.nvfp4_weight_cast import requantize_nvfp4_adjoint
-    from loom.kernels.quantization.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
 
     e = 3

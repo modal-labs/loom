@@ -383,7 +383,7 @@ def _check_bf16(dev: torch.device) -> None:
     from loom.kernels.moe.torch_mlp import ReloadableWeight
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-    from loom.kernels.quantization.mxfp4_decode import decode_weight
+    from loom.kernels.moe.weights.mxfp4_decode import decode_weight
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
     group = dist.group.WORLD

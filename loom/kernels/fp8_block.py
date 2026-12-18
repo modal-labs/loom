@@ -8,9 +8,9 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
-from ...hardware import require_training_gpu, training_gpu_family
-from ...numerics import DType
-from ..autograd import Function, FunctionCtx
+from ..hardware import require_training_gpu, training_gpu_family
+from ..numerics import DType
+from .autograd import Function, FunctionCtx
 
 
 @triton.jit
