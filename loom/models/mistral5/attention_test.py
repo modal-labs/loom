@@ -36,7 +36,7 @@ def _dense(layer: Attention, doc: Tensor) -> Tensor:
 
 
 def _small(topk: int) -> Attention:
-    return Attention(
+    layer = Attention(
         Mistral5Config(
             hidden_size=32,
             n_heads=4,
@@ -46,6 +46,17 @@ def _small(topk: int) -> Attention:
             index_topk=topk,
         )
     )
+
+    # CPU BLAS changes the dot-product order for very short documents.
+    # Reduce each row in a fixed order to isolate the attention packing check.
+    def project(module: torch.nn.Module, args: tuple[Tensor, ...], _: Tensor) -> Tensor:
+        assert isinstance(module, torch.nn.Linear) and module.bias is None
+        return (args[0].unsqueeze(-2) * module.weight).sum(-1)
+
+    for module in layer.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.register_forward_hook(project)
+    return layer
 
 
 @pytest.mark.parametrize("topk", [5, 128])
