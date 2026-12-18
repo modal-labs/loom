@@ -29,10 +29,10 @@ from .torch_mlp import is_native_weight
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
-    from .blockscaled import _NativeWeight
-    from .mxfp8_training import MXFP8TrainingWeight
-    from .peer_pipeline import GateWaves
+    from .peer.pipeline import GateWaves
     from .torch_mlp import DecodableWeight
+    from .weights.blockscaled import _NativeWeight
+    from .weights.mxfp8_training import MXFP8TrainingWeight
 
     ExpertBank = Tensor | DecodableWeight | _NativeWeight | MXFP8TrainingWeight
 
@@ -155,8 +155,8 @@ class _ExpertProjection(Function):
                 rows, weights, residual, cu_seqlens_m=cu, config=config, tuned=False
             )["D"]
         if waves:
-            from .peer_gate import gate_mm
-            from .peer_pipeline import project_waves
+            from .peer.gate import gate_mm
+            from .peer.pipeline import project_waves
 
             def project(x: Tensor, local: Tensor, out: Tensor) -> None:
                 gate_mm(x, weights, local, out)
@@ -233,7 +233,7 @@ class _GatherGate(Function):
         ctx: _GatherGateCtx, grad: Tensor
     ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
         from ..quack import gemm
-        from .routed_gather import gather_sum
+        from .routing.gather import gather_sum
 
         bank, cu, inverse, rows, tokens = ctx.saved_tensors
         grad = grad.contiguous()
@@ -685,12 +685,12 @@ def routed_mlp(
     )
     delta = deltas = down_a = down_b = preactivation = None
     if local_routes is not None:
-        from .blockscaled import (
+        from .routing.rows import DispatchRows
+        from .weights.blockscaled import (
             LocalGateActivation,
             NativeMXFP8Weight,
             NativeNVFP4Weight,
         )
-        from .routed_rows import DispatchRows
 
         order, inverse, top_k = local_routes
         if gate_waves is not None or (lora is not None and shared_reduced is None):
@@ -718,7 +718,7 @@ def routed_mlp(
         ):
             preactivation = _GatherGate.apply(rows, gate_up, cu, local_routes, config)
         else:
-            from .mxfp8_training import MXFP8TrainingWeight
+            from .weights.mxfp8_training import MXFP8TrainingWeight
 
             tokens = order // top_k
             if (

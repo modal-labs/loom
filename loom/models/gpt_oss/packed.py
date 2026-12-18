@@ -19,12 +19,12 @@ from loom.numerics import DType
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
-    from loom.kernels.moe.blockscaled import (
+    from loom.kernels.moe.cute_mlp import ExpertBank
+    from loom.kernels.moe.weights.blockscaled import (
         NativeMXFP4Weight,
         NativeMXFP8Weight,
         NativeNVFP4Weight,
     )
-    from loom.kernels.moe.cute_mlp import ExpertBank
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.expert_lora import ExpertLoRA
     from loom.layers.moe import MoEPlan
@@ -127,8 +127,11 @@ class PackedExperts(BlockScaledModule):
     def _native_projection(
         self, name: str
     ) -> NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight:
-        from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeMXFP8Weight
-        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.weights.blockscaled import (
+            NativeMXFP4Weight,
+            NativeMXFP8Weight,
+        )
+        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
         # Resolve the parameter on each invocation. FSDP gathers it again before
         # backward and may replace its storage between the two calls.
@@ -159,7 +162,7 @@ class PackedExperts(BlockScaledModule):
         weight: BlockScaledTensor = getattr(self, name)
         if weight.format == DType.MXFP4:
             return decode_weight(*weight.parts)
-        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
         return InklingPackedWeight(
             weight.format, weight.blocks, weight.scales, weight.expert_scales
@@ -181,7 +184,7 @@ class PackedExperts(BlockScaledModule):
             raise ValueError(
                 "reload the MXFP4 checkpoint before changing expert storage"
             )
-        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
         self.clear_native_operands()
         for name in ("gate_up_proj", "down_proj"):

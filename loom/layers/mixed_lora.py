@@ -14,7 +14,7 @@ from ..numerics import DType
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
-    from ..kernels.moe.peer_pipeline import GateWaves
+    from ..kernels.moe.peer.pipeline import GateWaves
 
 
 def validate_mixed_lora(

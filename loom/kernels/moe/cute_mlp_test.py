@@ -10,7 +10,10 @@ import torch
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
-    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
 
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
@@ -179,9 +182,9 @@ def test_expert_bias_skewed_segments() -> None:
 @pytest.mark.parametrize("rank, mxfp8", [(0, False), (32, False), (0, True)])
 def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
-    from loom.kernels.moe.expert_mix import ordered_sum
-    from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
-    from loom.kernels.moe.routed_rows import DispatchRows
+    from loom.kernels.moe.routing.expert_mix import ordered_sum
+    from loom.kernels.moe.routing.rows import DispatchRows
+    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.moe import _project_source, build_moe_plan, run_moe
     from loom.numerics import DType
@@ -261,10 +264,13 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
-    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
     from loom.kernels.moe.cute_mlp import routed_mlp
-    from loom.kernels.moe.inkling_quant import InklingPackedWeight
-    from loom.kernels.moe.routed_rows import CombineRows, DispatchRows
+    from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.moe import build_moe_plan, run_moe
 
@@ -325,8 +331,11 @@ def test_native_quantized_gating_and_lora_with_biases(
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
-    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
-    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     torch.manual_seed(421)
     e, h, i, rank = 3, 256, 128, 8

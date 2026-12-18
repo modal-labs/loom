@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.moe.routed_rows import CombineRows, DispatchRows
+from ..kernels.moe.routing.rows import CombineRows, DispatchRows
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
@@ -20,8 +20,8 @@ from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
-    from ..kernels.moe.native_peer import NativePeerPlan
-    from ..kernels.moe.replicas import ReplicaPool
+    from ..kernels.moe.peer.native import NativePeerPlan
+    from ..kernels.moe.peer.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
 
 
@@ -198,8 +198,8 @@ def build_moe_plan(
                 "peer dimensions must be positive and LoRA rank nonnegative"
             )
         from ..hardware import require_peer_access, require_training_gpu
-        from ..kernels.moe.native_peer import prepare_native_peer_moe
-        from ..kernels.moe.replicas import ReplicaPool
+        from ..kernels.moe.peer.native import prepare_native_peer_moe
+        from ..kernels.moe.peer.replicas import ReplicaPool
 
         if peer.compute not in (
             None,
@@ -315,10 +315,10 @@ def run_moe(
         if output is not None:
             return output
     if plan.group is not None:
-        from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
-        from ..kernels.moe.native_peer import PeerBank, native_peer_moe
-        from ..kernels.moe.placement import place_routes
-        from ..kernels.moe.replicas import ExpertReload, replicate_experts
+        from ..kernels.moe.peer.native import PeerBank, native_peer_moe
+        from ..kernels.moe.peer.placement import place_routes
+        from ..kernels.moe.peer.replicas import ExpertReload, replicate_experts
+        from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
         peer, pool = plan._peer, plan._replicas
         assert peer is not None and pool is not None
@@ -392,7 +392,7 @@ def run_moe(
     if down_bias is not None:
         options["down_bias"] = down_bias
     if plan.group is not None:
-        from ..kernels.moe.nvlink import peer_moe
+        from ..kernels.moe.peer.nvlink import peer_moe
 
         view.route.gate_chunk_rows = view.gate_chunk_rows
         view.route.gather_stream = view.projection_stream
@@ -462,7 +462,7 @@ def _grouped_routes(
 
     def combine(returned: Tensor) -> Tensor:
         if plan.ordered_bf16_sum:
-            from ..kernels.moe.expert_mix import ordered_sum
+            from ..kernels.moe.routing.expert_mix import ordered_sum
 
             return ordered_sum(returned, scores, order, slot_inverse)
         return CombineRows.apply(returned, order, slot_inverse, scores)

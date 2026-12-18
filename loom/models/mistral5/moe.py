@@ -7,7 +7,7 @@ from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.activation.relu2 import clamped_relu2
-from loom.kernels.moe.router import sigmoid_topk
+from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.layers.linear import Linear, bf16_adapters
 from loom.layers.moe import build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation

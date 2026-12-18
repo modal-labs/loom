@@ -183,7 +183,7 @@ Each pair used the same host and training state with graphs resident.
 
 Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This follows a common [minimal design](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/#slide-34-minimal-by-construction) in LLM training framework design.
 
-EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
+EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
 ### Activation checkpointing
 

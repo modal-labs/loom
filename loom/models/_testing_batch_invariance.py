@@ -10,7 +10,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig, Qwen3Config
 
 from loom import BlockScaledTensor, DType, LoRAConfig
 from loom.adapters import set_adapter_layout
-from loom.kernels.moe.inkling_quant import InklingPackedWeight
+from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.linear import FP8BlockLinear
 
 from .base import Model

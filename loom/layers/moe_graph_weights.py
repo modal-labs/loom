@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..kernels.moe.blockscaled import NativeMXFP8Weight, _NativeWeight
-from ..kernels.moe.mxfp8_training import MXFP8TrainingWeight
 from ..kernels.moe.torch_mlp import ReloadableWeight
+from ..kernels.moe.weights.blockscaled import NativeMXFP8Weight, _NativeWeight
+from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand

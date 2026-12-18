@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ..moe.mxfp8_training_test import rounded
+from ..moe.weights.mxfp8_training_test import rounded
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 

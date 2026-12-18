@@ -24,11 +24,11 @@ class ReloadableWeight:
 
 
 if TYPE_CHECKING:
-    from .blockscaled import _NativeWeight
     from .cute_mlp import ExpertBank
-    from .fp8_block import FP8BlockWeight
-    from .inkling_quant import InklingPackedWeight
-    from .mxfp8_training import MXFP8TrainingWeight
+    from .weights.blockscaled import _NativeWeight
+    from .weights.fp8_block import FP8BlockWeight
+    from .weights.inkling_quant import InklingPackedWeight
+    from .weights.mxfp8_training import MXFP8TrainingWeight
 
     DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
 

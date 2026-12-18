@@ -17,7 +17,7 @@ from loom.kernels.attention.sparse.indexer import select_indices
 from loom.kernels.attention.sparse.latent_rope import latent_rope
 from loom.kernels.attention.sparse.mla import sparse_mla
 from loom.kernels.linear.grouped import grouped_linear
-from loom.kernels.moe.router import router_projection
+from loom.kernels.moe.routing.router import router_projection
 from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.context import SegmentedShard, history_positions
 from loom.layers.linear import LoRALinear, project_lora_a

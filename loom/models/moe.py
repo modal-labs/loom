@@ -10,7 +10,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule
-from loom.kernels.moe.router import gather_scores, sigmoid_topk
+from loom.kernels.moe.routing.router import gather_scores, sigmoid_topk
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.gated_mlp import gated_mlp
 from loom.layers.linear import Linear, LoRALinear
@@ -100,7 +100,7 @@ def expert_operands(
     """Wrap trainable [expert, output, input] projections after FSDP unshards them."""
     if grad_rng is None:
         return gate_up, down
-    from loom.kernels.moe.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
     return (
         MXFP8TrainingWeight(gate_up, grad_rng=grad_rng),

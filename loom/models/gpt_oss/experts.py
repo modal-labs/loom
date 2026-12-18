@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.hardware import training_gpu_family
-from loom.kernels.moe.router import gather_scores
+from loom.kernels.moe.routing.router import gather_scores
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.numerics import DType

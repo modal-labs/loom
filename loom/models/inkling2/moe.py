@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.moe.inkling_quant import InklingPackedWeight
+from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -125,7 +125,7 @@ class _Experts(BlockScaledModule):
             from ..fp4 import nvfp4_operand
 
             return nvfp4_operand(packed, grad_rng)
-        from loom.kernels.moe.blockscaled import NativeMXFP8Weight
+        from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 
         return NativeMXFP8Weight.prepare(packed, grad_rng=grad_rng)
 

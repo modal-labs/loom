@@ -33,8 +33,8 @@ def project_down(
 
     from torch.utils.checkpoint import checkpoint
 
-    from .blockscaled import _NativeWeight
-    from .mxfp8_training import MXFP8TrainingWeight
+    from .weights.blockscaled import _NativeWeight
+    from .weights.mxfp8_training import MXFP8TrainingWeight
 
     # Replaying from a lossy preactivation changes the router gradient.
     run = partial(checkpoint, use_reentrant=False, preserve_rng_state=False)

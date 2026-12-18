@@ -37,8 +37,8 @@ def make_packed(config: GptOssConfig) -> PackedExperts:
 def test_hopper_routed_experts_use_transient_bf16(
     requested: DType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loom.kernels.moe.inkling_quant import InklingPackedWeight
     from loom.kernels.moe.torch_mlp import ReloadableWeight
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.models.gpt_oss import experts
 
     model = build_test_gpt_oss(dtype=torch.bfloat16)
@@ -206,8 +206,8 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     from quack.blockscaled.quantize import to_mxfp4
 
     from loom import SeedGenerator
-    from loom.kernels.moe.blockscaled import NativeMXFP4Weight
-    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     torch.manual_seed(304)
     # Partial scale tiles and one empty expert exercise the ragged SF layout.
