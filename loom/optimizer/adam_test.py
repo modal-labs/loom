@@ -11,15 +11,16 @@ from loom.train import temporary_update, training_optimizer
 
 
 @pytest.mark.parametrize(
-    ("device", "offload"),
+    ("device", "offload", "master"),
     [
-        ("cpu", False),
-        pytest.param("cuda", False, marks=pytest.mark.gpu),
-        pytest.param("cuda", True, marks=pytest.mark.gpu),
+        ("cpu", False, False),
+        pytest.param("cuda", False, False, marks=pytest.mark.gpu),
+        pytest.param("cuda", True, False, marks=pytest.mark.gpu),
+        pytest.param("cuda", True, True, marks=pytest.mark.gpu),
     ],
 )
 def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
-    device: str, offload: bool
+    device: str, offload: bool, master: bool
 ) -> None:
     # Include a native FP32 leaf and a never-active parameter in the same group.
     model = nn.ParameterList(
@@ -30,7 +31,11 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
     )
     reference = deepcopy(model).float()
     runner, opt = training_optimizer(
-        model, torch.device(device), 1e-3, offload_optimizer_state=offload
+        model,
+        torch.device(device),
+        1e-3,
+        offload_optimizer_state=offload,
+        offload_master_weights=master,
     )
     ref = torch.optim.AdamW(
         reference.parameters(), lr=1e-3, fused=device == "cuda", foreach=False
@@ -54,7 +59,10 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
                 continue
             state = dict(opt.state[p])
             if p.dtype != torch.float32:
-                torch.testing.assert_close(state.pop("master"), q, rtol=0, atol=0)
+                assert state["master"].is_pinned() == master
+                torch.testing.assert_close(
+                    state.pop("master"), q, rtol=0, atol=0, check_device=False
+                )
             assert state["step"].device == q.device
             for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
                 assert state[name].device.type == ("cpu" if offload else device)

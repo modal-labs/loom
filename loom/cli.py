@@ -117,6 +117,11 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         default=TrainingConfig.offload_optimizer_state,
         help="keep AdamW moments in pinned host memory between updates (default: off)",
     )
+    parser.add_argument(
+        "--offload-master-weights",
+        action="store_true",
+        help="with --offload-optimizer-state, also keep FP32 master weights on the host",
+    )
     add_moe_graph_argument(parser)
 
 

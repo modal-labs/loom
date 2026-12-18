@@ -102,6 +102,8 @@ class TrainingState:
                         master=isinstance(shadow, MasterAdamW),
                         staging=device,
                         offload_optimizer_state=offload,
+                        offload_master_weights=offload
+                        and shadow.offload_master_weights,
                     )
                 )
         return shadow

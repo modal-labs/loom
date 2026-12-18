@@ -277,6 +277,7 @@ def _adam_states(
                 master=master,
                 staging=param.device,
                 offload_optimizer_state=offload,
+                offload_master_weights=master and optimizer.offload_master_weights,
             )
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.
