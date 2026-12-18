@@ -94,6 +94,25 @@ def terminal_gradient(
     return terminal
 
 
+def packed_terminal_gradient(
+    summary: Tensor, group: dist.ProcessGroup, value_size: int
+) -> Tensor | None:
+    """Compose FLA's [local gradient | transition] for rectangular states."""
+    from fla.ops.cp.chunk_merge import chunk_cp_merge
+
+    gathered = summary.new_empty(group.size(), *summary.shape)
+    dist.all_gather_into_tensor(gathered.flatten(0, 1), summary, group=group)
+    rank = group.rank()
+    if rank + 1 == group.size():
+        return None
+    terminal = summary.new_empty(*summary.shape[:-1], value_size)
+    # Each (document, head) has its own independent reverse-order recurrence.
+    chunk_cp_merge(
+        terminal, gathered.flatten(1, 2), group.size() - 1 - rank, rank, forward=False
+    )
+    return terminal
+
+
 class _StateContext(FunctionCtx):
     group: dist.ProcessGroup
     shape: torch.Size
@@ -213,6 +232,12 @@ def delta_rule(
         g = -log_decay.float().exp() * F.softplus(g.float() + dt_bias.float())
         if lower_bound is not None:
             g = g.clamp_min(lower_bound)
+        if group is not None and group.size() > 1 and context is None:
+            from .gdp import ParallelGDP
+
+            return restore(
+                ParallelGDP.apply(q, k, v, g, beta, num_householder, cu, cpu, group)
+            )
         options = dict(num_householder=num_householder)
     else:
         options = dict(
