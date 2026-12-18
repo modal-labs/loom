@@ -71,7 +71,14 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
             forward=work,
             backward_activation=2 * work if grad and not b.forward_only else 0,
         )
-        total += dense(c.num_attention_heads * d, c.o_lora_rank, grad)
+        total += linear_flops(
+            b,
+            c.num_attention_heads * d // c.o_groups,
+            c.o_lora_rank,
+            input_grad=grad,
+            rank=attn,
+            rows=t * c.o_groups,
+        )
         total += linear_flops(
             b, c.o_groups * c.o_lora_rank, h, input_grad=grad, rank=attn
         )

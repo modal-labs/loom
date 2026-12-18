@@ -86,7 +86,7 @@ def test_routed_official_and_local_policy(name: str, tmp_path: Path) -> None:
     ("name", "frozen"),
     [
         ("glm-5.3-flash", "model.language_model.layers.*.self_attn.b_proj"),
-        ("deepseek-v4.1-flash", "layers.*.attn.wo_a"),
+        ("deepseek-v4.1-flash", "layers.*.ffn.experts.*.w1"),
     ],
 )
 def test_miles_groups_resolve_to_trainable_paths(

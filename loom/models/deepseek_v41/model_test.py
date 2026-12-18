@@ -21,7 +21,9 @@ from loom.engine import (
     prepare_microbatch,
 )
 from loom.flops import FlopBatch
+from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.multimodal import ImageBatch
@@ -30,11 +32,34 @@ from loom.parallelism import ContextShard, ContiguousShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
 from loom.train import ActivationCheckpointing, TrainingConfig
 
-from .attention import Attention, Sequence
+from .attention import Attention, Sequence, _grouped_update
 from .checkpoint import DeepseekV41Config
 from .loader import load_weights
 from .model import DeepseekV41, LayerRouting
 from .moe import Router
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_grouped_adapter_matches_merged_blocks(packed: bool) -> None:
+    torch.manual_seed(0)
+    layer = LoRALinear(
+        torch.nn.Linear(16, 24, bias=False), 8, num_adapters=2, slot_ranks=(8, 5)
+    )
+    factors = [layer.adapter_for_slot(slot) for slot in range(2)]
+    for adapter in factors:
+        torch.nn.init.normal_(adapter.lora_B.weight)
+    x = torch.randn(5, 3, 16)
+    slots = torch.tensor([0, 0, 1, 1, 1] if packed else [0] * 5)
+    routing = AdapterRouting.from_tokens(slots, slots, 2) if packed else None
+    base = torch.einsum("tgd,grd->tgr", x, layer.weight.view(3, 8, 16))
+    with use_adapter_routing(routing):
+        out = _grouped_update(layer, x, base)
+    for slot, adapter in enumerate(factors):
+        a, b = adapter.active_weights()
+        merged = (layer.weight + b @ a).view(3, 8, 16)
+        rows = slots == slot
+        expected = torch.einsum("tgd,grd->tgr", x[rows], merged)
+        torch.testing.assert_close(out[rows], expected, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("release", ["1017", "1214"])
@@ -53,7 +78,7 @@ def test_flash_targets_and_logical_work(release: str) -> None:
     assert len(model.host_parameter_names) == 4
     trainable = {key for key, p in model.named_parameters() if p.requires_grad}
     assert any("ffn.experts.expert_lora" in name for name in trainable)
-    assert any("attn.wkv.lora_A" in name for name in trainable)
+    assert any("attn.wo_a.lora_A" in name for name in trainable)
     assert not any(
         any(w in name for w in ("compressor", "indexer", "engram", ".gate."))
         for name in trainable
