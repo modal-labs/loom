@@ -92,7 +92,7 @@ _activation_cuda = torch.compile(_activation, fullgraph=True)
 def _reference_projection(
     rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
 ) -> Tensor:
-    from .grouped_linear import grouped_linear
+    from ..linear.grouped import grouped_linear
 
     if isinstance(weight, torch.Tensor):
         return grouped_linear(rows, weight, ends)
@@ -119,7 +119,7 @@ def torch_mlp(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    from .grouped_linear import grouped_linear
+    from ..linear.grouped import grouped_linear
 
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))
@@ -142,7 +142,7 @@ def torch_mlp(
         du = grouped_linear(ru, ub, ends, use_cute=True)
     z = None
     if activation == "clamped_relu2":
-        from .relu2 import clamped_relu2
+        from ..activation.relu2 import clamped_relu2
 
         act, _ = clamped_relu2(gu, save_preactivation)
     elif save_preactivation is not None and gu.size(0):

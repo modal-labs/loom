@@ -18,7 +18,7 @@ from cutlass.memory import SmemAllocator
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
-from .rounding_rng import RoundingReservation
+from ..rounding_rng import RoundingReservation
 
 
 @dsl_user_op
@@ -596,7 +596,7 @@ def cast_nvfp4_rows(
         raise ValueError("Expected one FP32 outer scale per expert")
     pre = gate = up = activation = None
     if gated is not None:
-        from ..layers.moe_config import MoEActivation
+        from ...layers.moe_config import MoEActivation
 
         pre, gate, up, activation = gated
         activation = MoEActivation(activation).value

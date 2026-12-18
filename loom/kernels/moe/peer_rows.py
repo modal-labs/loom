@@ -7,8 +7,8 @@ import triton
 import triton.language as tl
 
 from ...numerics import DType
+from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..triton_utils import next_power_of_2
-from .gated_mxfp8_backward import _save_preact_mxfp8
 from .inkling_dequant_cuda import _nvfp4_candidate
 from .nvlink import PeerPlan
 

@@ -18,7 +18,7 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from ..mxfp8_wire_cuda import _encode_sr
+from ..quantization.mxfp8_wire_cuda import _encode_sr
 from ..triton_utils import next_power_of_2
 
 if TYPE_CHECKING:

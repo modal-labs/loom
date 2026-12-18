@@ -15,7 +15,7 @@ def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
 
 @pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.quantization.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
 
     # 456 is within the nearest-even overflow midpoint (464), but the upper
@@ -303,8 +303,8 @@ def nvfp4_activation_reference(
 def test_native_nvfp4_ragged_both_directions() -> None:
     from torch.nn import functional as F
 
-    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
     from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+    from loom.kernels.quantization.blockscaled_cast import cast_nvfp4_rows
 
     pytest.importorskip("quack")
     rng = torch.Generator(device="cuda").manual_seed(1999)
@@ -415,7 +415,7 @@ def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
 def test_fused_gates_and_adjoint_at_saturation(
     with_delta: bool, activation: str
 ) -> None:
-    from loom.kernels.moe.activation import gated_activation
+    from loom.kernels.activation.gated import gated_activation
 
     # Includes both sigmoid tails, each zero crossing, and odd token counts.
     pre = torch.linspace(-70, 70, 51 * 128, device="cuda").reshape(51, 128)
@@ -458,8 +458,8 @@ def test_fused_gates_and_adjoint_at_saturation(
     "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
 )
 def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> None:
-    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
-    from loom.kernels.moe.activation import _GatedNVFP4, gated_activation
+    from loom.kernels.activation.gated import _GatedNVFP4, gated_activation
+    from loom.kernels.quantization.blockscaled_cast import cast_nvfp4_rows
 
     rng = torch.Generator(device="cuda").manual_seed(927)
     m, k = 299, 352

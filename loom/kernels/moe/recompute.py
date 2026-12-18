@@ -13,9 +13,9 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ...numerics import DType
+from ..activation.gated import _gate_terms, _swiglu
+from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..autograd import Function, FunctionCtx
-from .activation import _gate_terms, _swiglu
-from .gated_mxfp8_backward import _save_preact_mxfp8
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertBank

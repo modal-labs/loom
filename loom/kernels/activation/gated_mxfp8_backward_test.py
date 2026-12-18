@@ -18,9 +18,9 @@ pytestmark = pytest.mark.gpu(sm=(100, 103))
 def test_gated_gradient_matches_separate_cast(
     activation: str, sum_inputs: bool, stochastic: bool
 ) -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.moe.activation import gated_activation
-    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
+    from loom.kernels.activation.gated import gated_activation
+    from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
+    from loom.kernels.quantization.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
 
     rng = torch.Generator(device="cuda").manual_seed(7423)
@@ -56,10 +56,10 @@ def test_gated_gradient_matches_separate_cast(
 
 @pytest.mark.parametrize("activation", ["clipped_swiglu", "softcapped_swiglu"])
 def test_saved_preactivation_replay(activation: str) -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.moe.activation import gated_activation
-    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
+    from loom.kernels.activation.gated import gated_activation
+    from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.moe.recompute import activate_and_save
+    from loom.kernels.quantization.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.numerics import DType
 
@@ -121,7 +121,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
 
 
 def test_row_cast_consumes_all_four_philox_words() -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.quantization.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.rounding_rng import SeedGenerator
 
     x = torch.full((1, 32), 1.0625, dtype=torch.bfloat16, device="cuda")
@@ -136,7 +136,7 @@ def test_row_cast_consumes_all_four_philox_words() -> None:
 
 
 def test_stochastic_swiglu_cast_probability_and_replay() -> None:
-    from loom.kernels.moe.gated_mxfp8_backward import gated_mxfp8_replay_backward
+    from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.rounding_rng import SeedGenerator
 
     rows, width = 16384, 16

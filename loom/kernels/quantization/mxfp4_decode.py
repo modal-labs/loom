@@ -19,7 +19,7 @@ def decode_weight(blocks: Tensor, scales: Tensor) -> Tensor:
     ):
         raise ValueError("MXFP4 blocks and scales must be uint8 tensors on one device")
     if blocks.is_cuda:
-        from ..mxfp4_decode import decode_cuda
+        from .mxfp4_decode_cuda import decode_cuda
 
         return decode_cuda(blocks.contiguous(), scales.contiguous())
     table = torch.tensor(_FP4_VALUES, dtype=torch.bfloat16, device=blocks.device)

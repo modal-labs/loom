@@ -13,7 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.hardware import TrainingGPU
-from loom.kernels.moe.mxfp4_reference import decode_weight
+from loom.kernels.quantization.mxfp4_decode import decode_weight
 from loom.numerics import DType
 
 if TYPE_CHECKING:

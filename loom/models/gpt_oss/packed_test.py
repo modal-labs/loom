@@ -10,7 +10,7 @@ import torch
 
 from loom import BlockScaledTensor, DType
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
-from loom.kernels.moe.mxfp4_reference import decode_weight
+from loom.kernels.quantization.mxfp4_decode import decode_weight
 from loom.models import build_model
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts

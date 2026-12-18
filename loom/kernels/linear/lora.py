@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .autograd import Function, FunctionCtx
+from ..autograd import Function, FunctionCtx
 
 
 def weight_gradient(grad: Tensor, x: Tensor) -> Tensor:

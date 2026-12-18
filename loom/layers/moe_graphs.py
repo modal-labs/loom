@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
-from ..kernels.lora import weight_gradient
+from ..kernels.linear.lora import weight_gradient
 from .adapter_routing import ExpertBatch, use_expert_batch
 from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights

@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from .moe.mxfp8_training_test import rounded
+from ..moe.mxfp8_training_test import rounded
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 
@@ -12,7 +12,7 @@ pytestmark = pytest.mark.gpu(sm=(100, 103))
     "weight_dtype, shape", [(torch.bfloat16, (3, 77)), (torch.float32, (1, 1))]
 )
 def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None:
-    from .mxfp8_linear import mxfp8_linear
+    from .mxfp8 import mxfp8_linear
 
     torch.manual_seed(123)
     x = torch.randn(*shape, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -39,8 +39,8 @@ def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None
 
 
 def test_stochastic_gradients_replay() -> None:
-    from .mxfp8_linear import mxfp8_linear
-    from .rounding_rng import SeedGenerator
+    from ..rounding_rng import SeedGenerator
+    from .mxfp8 import mxfp8_linear
 
     torch.manual_seed(123)
     rng = SeedGenerator(42, "cuda")

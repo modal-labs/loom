@@ -8,12 +8,12 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..numerics import DType
-from .autograd import Function, FunctionCtx
-from .lora import weight_gradient
-from .moe.activation import _decode_blocks, _gate_terms
-from .moe.gated_mxfp8_backward import _save_preact_mxfp8
-from .moe.grouped_linear import grouped_mm, grouped_weight_gradient
+from ...numerics import DType
+from ..autograd import Function, FunctionCtx
+from ..linear.grouped import grouped_mm, grouped_weight_gradient
+from ..linear.lora import weight_gradient
+from .gated import _decode_blocks, _gate_terms
+from .gated_mxfp8_backward import _save_preact_mxfp8
 
 
 @triton.jit

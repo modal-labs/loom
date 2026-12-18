@@ -16,7 +16,7 @@ from torch.distributed.tensor import DTensor, Shard
 
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
-from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
+from loom.kernels.quantization.mxfp8_wire import pack_mxfp8, unpack_mxfp8
 from loom.kernels.rounding_rng import SeedGenerator
 from loom.numerics import DType
 from loom.parallelism import Parallelism

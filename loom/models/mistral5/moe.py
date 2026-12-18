@@ -6,7 +6,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.kernels.moe.relu2 import clamped_relu2
+from loom.kernels.activation.relu2 import clamped_relu2
 from loom.kernels.moe.router import sigmoid_topk
 from loom.layers.linear import Linear, bf16_adapters
 from loom.layers.moe import build_moe_plan, run_moe
@@ -72,7 +72,7 @@ class Experts(MXFP4ExpertBank):
     def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
         if x.is_cuda:
             return super().forward(x, indices, scores)
-        from loom.kernels.moe.mxfp4_reference import decode_weight
+        from loom.kernels.quantization.mxfp4_decode import decode_weight
 
         def decode(weight: Tensor) -> Tensor:
             assert isinstance(weight, BlockScaledTensor)

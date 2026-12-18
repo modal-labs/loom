@@ -60,8 +60,8 @@ def _project(
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
 
-    from ..blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
     from ..quack import gemm
+    from ..quantization.blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
@@ -113,7 +113,7 @@ class _NativeProjection(Function):
         ctx.load_bank = bank.for_backward()
         ctx.input_width = x.size(1)
         if waves:
-            from ..blockscaled_cast import cast_mxfp8_rows
+            from ..quantization.blockscaled_cast import cast_mxfp8_rows
             from .peer_gate import gate_mm
             from .peer_pipeline import project_waves
 
@@ -470,8 +470,8 @@ class LocalGateActivation(Function):
     def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
         from quack.blockscaled.operand import BlockScaledOperand
 
+        from ..activation.gated_mxfp8_backward import _launch_gated_backward
         from ..quack import gemm
-        from .gated_mxfp8_backward import _launch_gated_backward
         from .routed_gather import gather_sum
 
         pre, scales, cu, inverse = ctx.saved_tensors

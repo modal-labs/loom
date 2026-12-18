@@ -11,8 +11,8 @@ from loom.layers import MoEActivation, MoEWorkspace, build_moe_plan, run_moe
 from loom.models.fp4 import MXFP4ExpertBank, NVFP4ExpertBank
 from loom.numerics import DType
 
+from ..quantization.mxfp4_decode import decode_weight
 from ._testing import reference_moe
-from .mxfp4_reference import decode_weight
 
 
 def test_fp4_activation_formats() -> None:

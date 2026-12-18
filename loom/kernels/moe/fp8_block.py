@@ -10,7 +10,7 @@ from torch import Tensor
 
 from ...hardware import training_gpu_family
 from ...numerics import DType
-from ..fp8_block import decode_fp8_block
+from ..linear.fp8_block import decode_fp8_block
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand

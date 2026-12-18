@@ -21,7 +21,7 @@ from torch.nn import functional as F
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from ..lora import lora_linear, weight_gradient
+from ..linear.lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
 from .recompute import checkpointed_activation, project_down
 from .torch_mlp import is_native_weight
@@ -489,7 +489,7 @@ def _pointwise_mlp(
     save_preactivation: DType | None,
     combine: Callable[[Tensor], Tensor] | None,
 ) -> Tensor:
-    from .activation import gated_activation
+    from ..activation.gated import gated_activation
 
     if preactivation is None:
         preactivation = _project_bank(rows, gate_up, cu, config)
@@ -504,7 +504,7 @@ def _pointwise_mlp(
         assert expert_ids is not None
         preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
     if activation == MoEActivation.CLAMPED_RELU2:
-        from .relu2 import clamped_relu2
+        from ..activation.relu2 import clamped_relu2
 
         act, low = clamped_relu2(preactivation, save_preactivation)
     elif save_preactivation is not None:

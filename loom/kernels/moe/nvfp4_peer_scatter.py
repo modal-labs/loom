@@ -25,8 +25,8 @@ from quack.gemm_tvm_ffi_utils import (
 from quack.rounding import RoundingMode
 
 from ...numerics import DType
-from ..blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
 from ..quack import round_bf16
+from ..quantization.blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
 from .blockscaled import NativePeerWeight
 from .mxfp4_cast import cast_mxfp4_rows
 from .scatter_gemm import _ScatterTile

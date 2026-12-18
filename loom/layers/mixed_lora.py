@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import grouped_linear, shared_adapter_linear
+from ..kernels.linear.grouped import grouped_linear, shared_adapter_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -170,7 +170,7 @@ def mixed_mlp(
             ends=adapter_ends,
         )
     elif backend == "cute":
-        from ..kernels.moe.activation import gated_activation
+        from ..kernels.activation.gated import gated_activation
 
         act = gated_activation(pre, dg, du, activation=activation)
     else:

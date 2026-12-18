@@ -16,11 +16,12 @@ from torch.nn import functional as F
 from ...layers.moe import _project_source
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
+from ..activation.gated import _GatedNVFP4, gated_activation
 from ..autograd import Function, FunctionCtx
-from ..lora import lora_linear
+from ..linear.grouped import shared_adapter_linear
+from ..linear.lora import lora_linear
 from ..rounding_rng import RoundingReservation, SeedGenerator
 from ..triton_utils import next_power_of_2
-from .activation import _GatedNVFP4, gated_activation
 from .bf16_peer import BF16GateUp, weight_grads
 from .blockscaled import (
     NativeNVFP4Weight,
@@ -29,7 +30,6 @@ from .blockscaled import (
 )
 from .cute_mlp import _FactorProjection, _values
 from .fp8_block import FP8BlockWeight
-from .grouped_linear import shared_adapter_linear
 from .inkling_quant import InklingPackedWeight
 from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -347,7 +347,7 @@ class _PeerGateUp(Function):
         if saved is not None:
             # Frozen experts can write the activation adjoint straight to the
             # MXFP8 operand consumed by the return scatter.
-            from .gated_mxfp8_backward import _launch_gated_backward
+            from ..activation.gated_mxfp8_backward import _launch_gated_backward
 
             assert ctx.activation is not None
             rounding = ctx.plan.reserve_activation_grad(saved.numel())
@@ -872,7 +872,7 @@ def native_peer_moe(
     gate_args = x, low, source, dest, slots, cu, gate_up, plan, gate_up_bias
     if lora is None:
         if not gated:
-            from .relu2 import clamped_relu2
+            from ..activation.relu2 import clamped_relu2
 
             pre, _ = gate_op.apply(*gate_args)
             act, _ = clamped_relu2(pre, plan.save_preactivation)

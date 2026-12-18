@@ -49,7 +49,7 @@ def gated_mlp(
     ):
         return down(activate(gate(x), up(x)))
 
-    from ..kernels.gated_mlp import SwiGLU
+    from ..kernels.activation.dense_swiglu import SwiGLU
 
     rows = x.reshape(-1, x.size(-1))
 

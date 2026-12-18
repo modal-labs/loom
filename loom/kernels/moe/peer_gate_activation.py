@@ -7,11 +7,11 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from ..activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
 from ..autograd import Function, FunctionCtx
 from ..quack import gemm
 from .blockscaled import NativePeerWeight
 from .cute_mlp import _factor_gradients
-from .gated_mxfp8_backward import gated_mxfp8_replay_backward
 from .native_peer import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
 from .recompute import activate_and_save
 
