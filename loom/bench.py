@@ -191,6 +191,10 @@ def parse_args() -> argparse.Namespace:
         and args.lora_rank == 0
     ):
         parser.error(f"{args.model} requires LoRA")
+    if args.freeze_experts and (
+        args.lora_rank != 0 or preset is None or not preset.has_experts
+    ):
+        parser.error("--freeze-experts requires --lora-rank 0 and routed experts")
     if fixed_experts or hybrid:
         if args.weights != "pretrained":
             parser.error(f"{args.model} requires --weights pretrained")
@@ -528,6 +532,7 @@ def _benchmark(
         ),
         weights=args.weights,
         expert_weights=args.expert_weights,
+        freeze_experts=args.freeze_experts,
         parallelism=args.parallelism,
     )
     cp_alignment = 2 * cp if cp > 1 else 1
@@ -835,6 +840,7 @@ def _benchmark(
         "parameters": parameter_count,
         "trainable_by_dtype": trainable_by_dtype,
         "lora_rank": args.lora_rank,
+        "freeze_experts": args.freeze_experts,
         "num_adapters": args.num_adapters,
         "lora_adapters": [
             asdict(config) if config else None for config in model.lora_adapters

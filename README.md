@@ -98,6 +98,11 @@ BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
 `TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
 projections and routed experts in MXFP8.
 
+Add `--freeze-experts` or `build_model(..., freeze_experts=True)` to train
+everything except the routed expert projections. Routers, shared experts,
+attention and the head still train. The frozen experts need no gradients,
+FP32 masters or AdamW moments.
+
 ### Image training
 
 Training vision-language models is supported. The [Qwen example](examples/image_sft.py) decodes one still image and trains a rank-32 adapter on the answer and turn ending. The vision encoder stays frozen.

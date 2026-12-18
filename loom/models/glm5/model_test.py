@@ -84,6 +84,35 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
         build_model("glm-5.3", device="cpu")
 
 
+def test_flash_frozen_experts() -> None:
+    def build(freeze: bool) -> Glm5:
+        model = build_model(
+            "glm-5.3-flash", device="meta", weights="pretrained", freeze_experts=freeze
+        )
+        assert isinstance(model, Glm5)
+        return model
+
+    model, full = build(True), build(False)
+    for (name, param), reference in zip(
+        model.named_parameters(), full.parameters(), strict=True
+    ):
+        routed = ".mlp.experts." in name
+        assert param.requires_grad == (reference.requires_grad and not routed), name
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    assert trainable == 8_838_802_174
+    count = full.flop_count(FlopBatch(lengths=(2003,)))
+    frozen = model.flop_count(FlopBatch(lengths=(2003,), freeze_experts=True))
+    # 42 routed layers, 8 routes per token, three 4096 by 2048 projections.
+    skipped = 42 * 2 * 2003 * 8 * 3 * 4096 * 2048
+    assert count.backward_weight - frozen.backward_weight == skipped
+    assert (frozen.forward, frozen.backward_activation) == (
+        count.forward,
+        count.backward_activation,
+    )
+    with pytest.raises(ValueError, match="freeze_experts"):
+        build_model("glm-5.3-flash", device="meta", lora_rank=8, freeze_experts=True)
+
+
 def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     c = Glm5Config(
         hidden_size=128,

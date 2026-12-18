@@ -1030,7 +1030,13 @@ def batch_flop_count(
 
     count = FlopCount()
     for config, docs in groups.items():
-        part = flop_count(FlopBatch(lengths=tuple(docs), lora=config))
+        part = flop_count(
+            FlopBatch(
+                lengths=tuple(docs),
+                lora=config,
+                freeze_experts=getattr(model, "freeze_experts", False),
+            )
+        )
         if not isinstance(part, FlopCount):
             raise TypeError("flop_count(batch) must return a FlopCount")
         count += part
