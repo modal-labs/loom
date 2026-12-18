@@ -17,7 +17,7 @@ from loom.models.qwen3_5.checkpoint import HybridPreset
 from loom.models.vision import VisionEncoder
 from loom.train import training_device
 
-from .prepare_data import load_tokenizer
+from .prepare_data import load_hf_tokenizer
 
 QWEN_MODELS = tuple(
     name for name, preset in PRESETS.items() if isinstance(preset, HybridPreset)
@@ -43,7 +43,7 @@ def image_batch(
 ) -> Microbatch:
     if model not in QWEN_MODELS:
         raise ValueError("This example uses Qwen's image chat template")
-    tokenizer = load_tokenizer(model)
+    tokenizer = load_hf_tokenizer(model)
     content = [{"type": "image"}, {"type": "text", "text": question}]
     messages: list[dict] = [{"role": "user", "content": content}]
     prompt = tokenizer.apply_chat_template(

@@ -1,4 +1,4 @@
-"""Chunked vocabulary projections for scoring and supervised training."""
+"""Vocabulary projections for scoring and supervised training."""
 
 from __future__ import annotations
 
@@ -43,15 +43,13 @@ def finalize_logits(
     return logits
 
 
-def _supports_projection(
+def supports_head_projection(
     head: nn.Module, states: Tensor
 ) -> TypeGuard[nn.Linear | LoRALinear]:
-    # Calling the kernel directly would bypass custom forward logic and hooks.
     if (
         not states.is_cuda
         or torch.is_autocast_enabled(states.device.type)
         or type(head) not in (nn.Linear, Linear, LoRALinear)
-        or not can_bypass_forward(head)
         or isinstance(head.weight, BlockScaledTensor)
         or head.weight.dtype != states.dtype
     ):
@@ -72,24 +70,28 @@ def _supports_projection(
     )
 
 
-def _project_head(
+def project_head(
     head: nn.Linear | LoRALinear,
-    vocab_size: int,
-    softcap: float | None,
     rows: Tensor,
-    labels: Tensor,
-    route: AdapterRouting | None,
+    labels: Tensor | None = None,
+    route: AdapterRouting | None = None,
+    *,
+    vocab_size: int | None = None,
+    softcap: float | None = None,
 ) -> Tensor:
+    """Project to FP32 logits or compute selected logprobs for the given labels."""
     from ..kernels.head import HeadLogprobs
     from ..kernels.moe.grouped_linear import grouped_linear
 
+    if vocab_size is None:
+        vocab_size = head.out_features
     weight = head.weight[:vocab_size]
     bias = head.bias[:vocab_size] if head.bias is not None else None
     low = b = ends = None
     if isinstance(head, LoRALinear):
         if route is None:
             route = AdapterRouting(
-                labels.new_zeros(rows.size(0)), ((0, 0, rows.size(0)),)
+                rows.new_zeros(rows.size(0), dtype=torch.long), ((0, 0, rows.size(0)),)
             )
         a, b = head.packed_weights(route)
         ends = route.ends
@@ -222,7 +224,8 @@ def chunked_target_logprobs(
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
     project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
-    if _supports_projection(lm_head, states):
+    # Only chunked scoring bypasses the module and its forward hooks.
+    if supports_head_projection(lm_head, states) and can_bypass_forward(lm_head):
         vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
         if (
             targets.dtype not in (torch.int32, torch.int64)
@@ -235,7 +238,7 @@ def chunked_target_logprobs(
             ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
             "invalid target for the LM head",
         )
-        project = partial(_project_head, lm_head, vocab_size, softcap)
+        project = partial(project_head, lm_head, vocab_size=vocab_size, softcap=softcap)
     return _project_chunks(
         states,
         targets,

@@ -141,7 +141,11 @@ def torch_mlp(
         dg = grouped_linear(rg, gb, ends, use_cute=True)
         du = grouped_linear(ru, ub, ends, use_cute=True)
     z = None
-    if save_preactivation is not None and gu.size(0):
+    if activation == "clamped_relu2":
+        from .relu2 import clamped_relu2
+
+        act, _ = clamped_relu2(gu, save_preactivation)
+    elif save_preactivation is not None and gu.size(0):
         from .recompute import checkpointed_activation
 
         act, z = checkpointed_activation(

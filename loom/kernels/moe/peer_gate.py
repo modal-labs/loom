@@ -121,16 +121,18 @@ def _compile(
     fmt: DType,
     b_major: str,
     with_bias: bool,
+    activation_format: DType,
 ) -> tuple[Callable[..., None], type]:
-    dtype = {
+    dtypes = {
         DType.BF16: BFloat16,
         DType.MXFP8: Float8E4M3FN,
         DType.MXFP4: Float4E2M1FN,
         DType.NVFP4: Float4E2M1FN,
-    }[fmt]
+    }
+    a_dtype = dtypes[activation_format]
     a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
-        dtype,
-        dtype,
+        a_dtype,
+        dtypes[fmt],
         BFloat16,
         None,
         "k",
@@ -156,7 +158,7 @@ def _compile(
     scaled = fmt != DType.BF16
     fn = compile_gemm_kernel(
         cls,
-        dtype,
+        a_dtype,
         (tile_m, tile_n),
         (cluster_m, 1, 1),
         False,
@@ -195,7 +197,7 @@ def _stage(
 ) -> _Operands:
     m = source.numel()
     e, _, k = bank.shape
-    codes, sf_vec, stride = record_layout(k, bank.weight_format)
+    codes, sf_vec, stride = record_layout(k, bank.activation_format)
     q = torch.empty((m, codes), device=source.device, dtype=torch.uint8)
     scales = torch.empty(
         (1, triton.cdiv(m, 128) + e - 1, triton.cdiv(k // sf_vec, 4), 32, 4, 4),
@@ -233,7 +235,12 @@ def _stage(
         num_warps=4,
     )
     sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
-    return q.view(bank.forward_operand.qdata.dtype), scales.view(sf_dtype), outer
+    dtype = (
+        torch.float8_e4m3fn
+        if bank.activation_format == DType.MXFP8
+        else bank.forward_operand.qdata.dtype
+    )
+    return q.view(dtype), scales.view(sf_dtype), outer
 
 
 def local_gate_up(
@@ -244,7 +251,7 @@ def local_gate_up(
     topk: int,
 ) -> torch.Tensor:
     """Encode once per token and gather compressed rows in expert order."""
-    records = pack_source_rows(x, bank.weight_format)
+    records = pack_source_rows(x, bank.activation_format)
     operands = _stage(order, cu, bank, records, topk, local=True)
     out = x.new_empty((order.numel(), bank.shape[1]))
     _gate_up(operands, cu, bank, out)
@@ -268,6 +275,7 @@ def _gate_up(
         cu,
         out,
         fmt=bank.weight_format,
+        activation_format=bank.activation_format,
         scales=scales,
         weight_scales=weight.scale,
         outer=outer,
@@ -284,6 +292,7 @@ def gate_mm(
     out: torch.Tensor,
     *,
     fmt: DType = DType.BF16,
+    activation_format: DType | None = None,
     scales: torch.Tensor | None = None,
     weight_scales: torch.Tensor | None = None,
     outer: torch.Tensor | None = None,
@@ -310,6 +319,7 @@ def gate_mm(
         fmt,
         "k" if weight.stride(-2) == 1 else "n",
         bias is not None,
+        fmt if activation_format is None else activation_format,
     )
     clusters = get_max_active_clusters(config.cluster_m, device_id=out.device.index)
     if pipelined:

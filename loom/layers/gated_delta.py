@@ -113,6 +113,7 @@ def delta_scan(
     *,
     lower_bound: float | None = None,
     state: KDAState | None = None,
+    num_householder: int | None = None,
 ) -> Tensor:
     """Convolve and scan the same packed row, including rectangular batches."""
     batch, tokens = qkv.shape[:2]
@@ -162,7 +163,7 @@ def delta_scan(
         k.unflatten(-1, (-1, key_dim)),
         v.unflatten(-1, (-1, value_dim)),
     )
-    if lower_bound is not None:
+    if lower_bound is not None and num_householder is None:
         a = a.view_as(q)
     out = delta_rule(
         q,
@@ -177,6 +178,7 @@ def delta_scan(
         lower_bound=lower_bound,
         state=state,
         context=context,
+        num_householder=num_householder,
     )
     return out.view(batch, tokens, *out.shape[2:])
 
@@ -237,7 +239,14 @@ def _convolve(
     return mixed.split(widths, -1)
 
 
-def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Tensor:
+def gated_norm(
+    out: Tensor,
+    z: Tensor,
+    norm: nn.RMSNorm,
+    activation: str,
+    *,
+    gate_first: bool = False,
+) -> Tensor:
     if out.is_cuda and out.dtype == z.dtype == torch.bfloat16:
         from ..kernels.attention.gated_norm import GatedNorm
 
@@ -248,7 +257,14 @@ def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Ten
             norm.weight.contiguous(),
             norm.eps,
             activation != "sigmoid",
+            gate_first,
         ).flatten(-2)
+
+    if gate_first:
+        z = z.float().view_as(out)
+        gate = z.sigmoid() if activation == "sigmoid" else F.silu(z)
+        y = F.rms_norm(out.float() * gate, (out.size(-1),), eps=norm.eps)
+        return (y * norm.weight.view(-1, out.size(-1))).flatten(-2).to(out.dtype)
 
     from fla.modules.norm.fused_norm_gate import rms_norm_gated
 

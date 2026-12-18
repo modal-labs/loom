@@ -27,7 +27,7 @@ from quack.rounding import RoundingMode
 from ...numerics import DType
 from ..blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
 from ..quack import round_bf16
-from .blockscaled import NativeMXFP4Weight, NativeMXFP8Weight, NativePeerWeight
+from .blockscaled import NativePeerWeight
 from .mxfp4_cast import cast_mxfp4_rows
 from .scatter_gemm import _ScatterTile
 
@@ -45,6 +45,7 @@ def _compile(
     *,
     fmt: DType,
     with_bias: bool = False,
+    activation_format: DType,
 ) -> tuple[Callable[..., None], type]:
     nvfp4 = fmt == DType.NVFP4
     ops = {
@@ -86,9 +87,10 @@ def _compile(
         tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
     )
     value_dtype = Float8E4M3FN if fmt == DType.MXFP8 else Float4E2M1FN
+    a_dtype = Float8E4M3FN if activation_format == DType.MXFP8 else Float4E2M1FN
     scale_dtype = Float8E4M3FN if nvfp4 else Float8E8M0FNU
     a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
-        value_dtype,
+        a_dtype,
         value_dtype,
         None,
         BFloat16 if with_residual else None,
@@ -113,7 +115,7 @@ def _compile(
     )
     fn = compile_gemm_kernel(
         cls,
-        value_dtype,
+        a_dtype,
         (tile_m, tile_n),
         (cluster_m, 1, 1),
         False,
@@ -200,10 +202,10 @@ def scatter_down(
     if not m:
         return None
     if packed is None:
-        if isinstance(bank, NativeMXFP4Weight):
+        if bank.activation_format == DType.MXFP4:
             a = cast_mxfp4_rows(act, cu)
             packed = a.qdata, a.scale, None
-        elif isinstance(bank, NativeMXFP8Weight):
+        elif bank.activation_format == DType.MXFP8:
             q, scales = cast_mxfp8_rows(act, cu)
             packed = q, scales, None
         else:
@@ -226,8 +228,13 @@ def scatter_packed_down(
     q, s, outer = packed
     if (outer is not None) != (bank.weight_format == DType.NVFP4):
         raise ValueError("only NVFP4 activations require an outer scale")
-    if q.dtype != bank.forward_operand.qdata.dtype:
-        raise ValueError("packed activation codes must match the expert format")
+    expected = (
+        torch.float8_e4m3fn
+        if bank.activation_format == DType.MXFP8
+        else torch.float4_e2m1fn_x2
+    )
+    if q.dtype != expected:
+        raise ValueError("packed activation codes must match the activation format")
     m, n = q.size(0), bank.shape[1]
     with torch.cuda.device(bank.device):
         capability = torch.cuda.get_device_capability(bank.device)
@@ -241,6 +248,7 @@ def scatter_packed_down(
             residual is not None,
             fmt=bank.weight_format,
             with_bias=bias is not None,
+            activation_format=bank.activation_format,
         )
         vectors = {}
         if slots is not None:

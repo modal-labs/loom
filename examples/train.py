@@ -25,6 +25,7 @@ from loom.cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
+    expert_formats,
     parallelism_from_args,
 )
 from loom.engine import Microbatch
@@ -47,7 +48,9 @@ from .sft_data import sharegpt_batches
 
 def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -> None:
     torch.manual_seed(args.seed)
-    preset = PRESETS[args.model]
+    expert_weights, expert_compute = expert_formats(
+        args.model, device, pretrained=True, lora_rank=args.lora_rank
+    )
     adapter = None
     if args.lora_rank:
         adapter = LoRAConfig(
@@ -63,7 +66,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         lora_adapters=[adapter] if adapter else None,
         parallelism=layout,
         weights="pretrained",
-        expert_weights=preset.lora_expert_weights if adapter else None,
+        expert_weights=expert_weights,
     )
     if not isinstance(model, Model):
         raise ValueError("This SFT example requires a loom.models.Model")
@@ -73,7 +76,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         parallelism=layout,
         microbatch_tokens=args.pack_tokens,
         training_precision=args.training_precision,
-        expert_compute=DType(args.expert_compute),
+        expert_compute=expert_compute,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
@@ -98,8 +101,6 @@ def _run_steps(
     precision_metrics = model.precision_metrics(config, pretrained=True)
     if precision_metrics.pop("expert_precision", None) is not None:
         precision_metrics["ep_backend"] = "peer" if layout.ep > 1 else None
-    if args.lora_rank and PRESETS[args.model].lora_expert_weights is not None:
-        precision_metrics["requested_expert_compute"] = config.expert_compute
     adapter = model.lora_adapters[0] if model.lora_adapters else None
     batches = sharegpt_batches(
         model=args.model,
@@ -241,11 +242,6 @@ def main() -> None:
     )
     add_parallelism_arguments(parser)
     add_training_arguments(parser)
-    parser.add_argument(
-        "--expert-compute",
-        choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        help="Override the LoRA expert format when supported (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
-    )
     add_checkpoint_arguments(parser)
     parser.add_argument(
         "--expert-grad-rounding",
@@ -316,17 +312,10 @@ def main() -> None:
             t is not None for t in (args.train_attn, args.train_mlp, args.train_unembed)
         ):
             parser.error("LoRA target flags require a positive --lora-rank")
-        if args.expert_compute not in (None, "bf16") or args.expert_grad_rounding:
-            parser.error(
-                "Use --training-precision for full fine-tuning instead of LoRA expert options"
-            )
-    if not preset.has_experts and (
-        args.ep > 1 or args.expert_compute or args.expert_grad_rounding
-    ):
+        if args.expert_grad_rounding:
+            parser.error("--expert-grad-rounding requires LoRA")
+    if not preset.has_experts and (args.ep > 1 or args.expert_grad_rounding):
         parser.error(f"{args.model} has no experts")
-    if args.lora_rank and args.expert_compute and preset.lora_expert_weights is None:
-        parser.error(f"{args.model} uses the expert formats in the checkpoint")
-    args.expert_compute = args.expert_compute or "bf16"
     args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
     if args.num_gpus and args.num_gpus > torch.cuda.device_count():
         parser.error(

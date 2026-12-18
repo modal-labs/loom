@@ -236,7 +236,7 @@ def _dispatch_gate_up(
 
     route = plan.route
     route.synchronize()
-    pack_source_rows(x.contiguous(), bank.weight_format, route)
+    pack_source_rows(x.contiguous(), bank.activation_format, route)
     if low.size(1):
         main = torch.cuda.current_stream(x.device)
         main.wait_stream(plan.projection_stream)
@@ -585,8 +585,11 @@ class _PeerDown(Function):
             and isinstance(bank, NativePeerWeight)
             and plan.save_preactivation is not None
             and plan.replay_down
+            and MoEActivation(activation).gated
         ):
             # A frozen expert needs only the original packed input for dScores.
+            # The non-gated latent experts have a much narrower output, so
+            # saving their BF16 output is cheaper than keeping the packed input.
             # Empty owners have no packed operand but must join the same exchanges.
             replay = None, None, None, bias, *(packed or (act, None, None))
         plan.route.synchronize()
@@ -717,7 +720,7 @@ class _PeerDown(Function):
             da = _project(
                 dy,
                 cu,
-                bank.materialize_adjoint(rounding_rng=plan.rounding_rng),
+                bank.materialize_adjoint(rounding_rng=plan.rounding_rng, cu=cu),
                 rounding=rounding,
             )
             return (da, dy if residual_grad else None, ds) + (None,) * 10
@@ -770,7 +773,9 @@ def native_peer_moe(
         raise ValueError("activation replay requires BF16 or MXFP8 saves")
     e, h = 2 * plan.experts_per_rank, plan.hidden
     i = down.shape[-1]
-    for bias, width in ((gate_up_bias, 2 * i), (down_bias, h)):
+    gated = MoEActivation(activation).gated
+    up_width = 2 * i if gated else i
+    for bias, width in ((gate_up_bias, up_width), (down_bias, h)):
         if bias is not None and (
             bias.shape != (e, width)
             or bias.device != x.device
@@ -799,12 +804,13 @@ def native_peer_moe(
         or scores.dtype != torch.float32
         or x.dtype != torch.bfloat16
         or down.shape != (e, h, i)
-        or gate_up.shape != (e, 2 * i, h)
+        or gate_up.shape != (e, up_width, h)
         or i % 32
         or (
             lora is not None
             and (
-                not 1 <= r <= plan.rank
+                not gated
+                or not 1 <= r <= plan.rank
                 or len(lora) != len(shapes)
                 or any(
                     v.shape != s or not v.is_floating_point()
@@ -865,7 +871,12 @@ def native_peer_moe(
     )
     gate_args = x, low, source, dest, slots, cu, gate_up, plan, gate_up_bias
     if lora is None:
-        if native and plan.save_preactivation is not None:
+        if not gated:
+            from .relu2 import clamped_relu2
+
+            pre, _ = gate_op.apply(*gate_args)
+            act, _ = clamped_relu2(pre, plan.save_preactivation)
+        elif native and plan.save_preactivation is not None:
             act, _ = _PeerGateUp.apply(*gate_args, MoEActivation(activation).value)
         else:
             pre, _ = gate_op.apply(*gate_args)

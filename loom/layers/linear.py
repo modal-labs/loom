@@ -122,10 +122,10 @@ def linear_flops(
 
 
 class Linear(nn.Linear):
-    """An nn.Linear with optional operand precision on a bias-free weight.
+    """An nn.Linear with optional operand precision and FP32 output.
 
-    The result stays in the input dtype when an override is active. Storage and
-    accumulated gradients keep the dtype of the original weight parameter.
+    Operand overrides keep the input dtype unless fp32_output is set. Storage
+    and accumulated gradients keep the dtype of the original weight parameter.
     """
 
     def __init__(
@@ -135,11 +135,14 @@ class Linear(nn.Linear):
         bias: bool = True,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        *,
+        fp32_output: bool = False,
     ) -> None:
         super().__init__(
             in_features, out_features, bias=bias, device=device, dtype=dtype
         )
         self.compute_dtypes: dict[str, torch.dtype] = {}
+        self.fp32_output = fp32_output
 
     def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
         """Estimate this projection with the supplied logical adapter, if any."""
@@ -152,6 +155,8 @@ class Linear(nn.Linear):
         )
 
     def forward(self, input: Tensor) -> Tensor:
+        if self.fp32_output:
+            return _fp32_linear(self, input)
         return _project(
             input, self.weight, self.bias, self.compute_dtypes.get("weight")
         )
@@ -275,7 +280,9 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             self.backward_dtype = base.backward_dtype
         self.register_parameter("bias", base.bias)
         self.projection = projection
+        self.fp32_output = False
         if isinstance(base, Linear):
+            self.fp32_output = base.fp32_output
             self.compute_dtypes.update(base.compute_dtypes)
         self.num_adapters = num_adapters
         self.padded_rank = (max(ranks) + 7) // 8 * 8
@@ -338,6 +345,8 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             with adapter_range(f"{self.projection}.A"):
                 reduced = project_lora_a(x.to(a_dtype), a.to(a_dtype))
             with adapter_range(f"{self.projection}.B"):
+                if self.fp32_output:
+                    return _eager_fp32_linear(reduced, b, b_dtype)
                 if adapt_precision:
                     reduced = reduced.to(b_dtype)
                 update = F.linear(reduced, b.to(b_dtype))
@@ -346,10 +355,17 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         return update
 
     def forward(self, x: Tensor) -> Tensor:
+        if self.fp32_output:
+            return _fp32_linear(self, x)
         routing = current_adapter_routing()
         if routing is not None and x.numel() and not self._has_overrides():
             return _packed_projections(x, (self,), routing)[0]
         base = _project(x, self.weight, self.bias, self.compute_dtypes.get("weight"))
+        return self._add_adapters(x, base, routing)
+
+    def _add_adapters(
+        self, x: Tensor, base: Tensor, routing: AdapterRouting | None
+    ) -> Tensor:
         if routing is None or not x.numel():
             return base + self._update(x, self)
         # A grouped GEMM has one operand dtype. Explicit factor policies can
@@ -361,6 +377,34 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
             for rows, (slot, _, _) in zip(chunks, spans, strict=True)
         ]
         return base + torch.cat(updates).view_as(base)
+
+
+def _eager_fp32_linear(
+    x: Tensor, weight: Tensor, dtype: torch.dtype | None, bias: Tensor | None = None
+) -> Tensor:
+    # Apply any operand rounding before the projection, never to the result.
+    if dtype is not None:
+        x, weight = x.to(dtype), weight.to(dtype)
+    return F.linear(x.float(), weight.float(), None if bias is None else bias.float())
+
+
+def _fp32_linear(layer: Linear | LoRALinear, x: Tensor) -> Tensor:
+    """Keep the projection accumulator in FP32, including the LoRA update."""
+    from .head import project_head, supports_head_projection
+
+    with torch.autocast(x.device.type, enabled=False):
+        routing = current_adapter_routing()
+        if supports_head_projection(layer, x):
+            rows = x.reshape(-1, x.size(-1))
+            logits = project_head(layer, rows, route=routing)
+            return logits.view(*x.shape[:-1], layer.out_features)
+
+        base = _eager_fp32_linear(
+            x, layer.weight, layer.compute_dtypes.get("weight"), layer.bias
+        )
+        if isinstance(layer, LoRALinear):
+            return layer._add_adapters(x.float(), base, routing)
+        return base
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,16 +1,47 @@
 from __future__ import annotations
 
 import math
-from copy import deepcopy
+from copy import copy, deepcopy
 
 import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, _deterministic_training, train_step
-from loom.layers import LoRALinear
+from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.head import chunked_target_logprobs
+from loom.layers.head import chunked_target_logprobs, finalize_logits
+
+
+def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
+    torch.manual_seed(731)
+    base = Linear(16, 23, bias=False, dtype=torch.bfloat16, fp32_output=True)
+    head = LoRALinear(base.requires_grad_(False), 4, num_adapters=2)
+    x = torch.randn(1, 6, 16, dtype=torch.bfloat16)
+    ids = torch.arange(6).view(1, -1)
+    route = AdapterRouting.from_tokens(ids // 3, ids, 2)
+    for slot in range(2):
+        torch.nn.init.normal_(head.adapter_for_slot(slot).lora_B.weight)
+    expected = torch.nn.functional.linear(x.float(), base.weight.float())
+    for slot, start, stop in route.spans:
+        adapter = head.adapter_for_slot(slot)
+        expected[:, start:stop] += adapter.lora_B(
+            adapter.lora_A(x[:, start:stop].float())
+        )
+
+    calls = []
+    with (
+        use_adapter_routing(route),
+        torch.autocast("cpu", dtype=torch.bfloat16),
+        head.register_forward_hook(lambda _, args, out: calls.append(out.dtype)),
+    ):
+        logits = head(x)
+        scores = chunked_target_logprobs(x, head, ids, 4, target_ids=ids)
+    assert calls == [torch.float32] * 3
+    torch.testing.assert_close(logits, expected)
+    torch.testing.assert_close(
+        scores, expected.log_softmax(-1).gather(-1, ids[..., None]).squeeze(-1)
+    )
 
 
 def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
@@ -100,10 +131,15 @@ def test_combined_head_mixed_adapters_and_updated_weights(
     softcap: float | None,
 ) -> None:
     torch.manual_seed(610)
-    base = torch.nn.Linear(64, 2301, bias=False, device="cuda", dtype=torch.bfloat16)
+    base = Linear(
+        64, 2301, bias=False, device="cuda", dtype=torch.bfloat16, fp32_output=True
+    )
     head = LoRALinear(
         base.requires_grad_(False), 16, num_adapters=5, slot_ranks=(16, 16, 0, 8, 4)
     )
+    # Share parameters with the ordinary, unfused LoRA path for the reference VJP.
+    reference = copy(head)
+    reference.fp32_output = False
     # Exercise an omitted head, a rank change and a completely idle slot.
     slots = torch.tensor([[0] * 7 + [1] * 4 + [2] * 2 + [3] * 4], device="cuda")
     ids = torch.randint(vocab_size, slots.shape, device="cuda")
@@ -139,6 +175,13 @@ def test_combined_head_mixed_adapters_and_updated_weights(
         (dlogits,) = torch.autograd.grad(expected, raw)
         candidates = torch.stack([ids, ids.roll(1, -1)], dim=-1)
         with use_adapter_routing(route):
+            full = finalize_logits(head(x), vocab_size, None)
+            torch.testing.assert_close(
+                full[0], raw[:, :vocab_size], atol=2e-6, rtol=1e-6
+            )
+            full_grads = torch.autograd.grad(
+                full[0], inputs, dlogits[:, :vocab_size], allow_unused=True
+            )
             selected = chunked_target_logprobs(
                 x,
                 head,
@@ -148,13 +191,16 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 vocab_size=vocab_size,
                 softcap=softcap,
             )
+        with torch.no_grad():
+            standalone = finalize_logits(head(x[:, :7]), vocab_size, None)
+        torch.testing.assert_close(standalone, full[:, :7], atol=0, rtol=0)
         expected_scores = logits.log_softmax(-1).unsqueeze(0).gather(-1, candidates)
         torch.testing.assert_close(selected, expected_scores, atol=2e-6, rtol=1e-6)
         selected_dx = torch.autograd.grad(-selected[mask][:, 0].sum() * scale, x)[0]
         with use_adapter_routing(route):
             # Apply the reference adjoint through the independent, unfused projections.
             ref = torch.autograd.grad(
-                head(x), inputs, dlogits.bfloat16().unsqueeze(0), allow_unused=True
+                reference(x), inputs, dlogits.bfloat16().unsqueeze(0), allow_unused=True
             )
             actual = chunked_target_logprobs(
                 x,
@@ -172,15 +218,17 @@ def test_combined_head_mixed_adapters_and_updated_weights(
         torch.testing.assert_close(selected_dx, grads[0])
         assert grads[-2:] == (None, None)
         assert (grads[0][~mask] == 0).all()
-        for g, r in zip(grads, ref, strict=True):
+        for g, f, r in zip(grads, full_grads, ref, strict=True):
             if r is None:
-                assert g is None
+                assert g is None and f is None
             else:
-                assert g.dtype == r.dtype
+                assert g.dtype == f.dtype == r.dtype
                 if g.size(0) == base.out_features:
                     assert not g[vocab_size:].count_nonzero()
+                    assert not f[vocab_size:].count_nonzero()
                 # Chunked BF16 products accumulate into FP32 adapter gradients.
                 assert (g.float() - r.float()).norm() < 0.01 * r.float().norm()
+                assert (f.float() - r.float()).norm() < 0.01 * r.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -365,7 +413,7 @@ def test_custom_head_preserves_forward_hooks_and_tiny_logprobs(
 @pytest.mark.gpu(sm_min=80)
 def test_linear_head_candidate_and_sft_gradients() -> None:
     torch.manual_seed(191)
-    head = torch.nn.Linear(64, 257, device="cuda", dtype=torch.bfloat16)
+    head = Linear(64, 257, device="cuda", dtype=torch.bfloat16, fp32_output=True)
     x = torch.randn(2, 9, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     ids = torch.randint(251, (2, 9), device="cuda", dtype=torch.int32)
     labels = torch.stack((ids, ids.roll(1, -1), ids), dim=-1)
@@ -375,6 +423,11 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
     logits = torch.nn.functional.linear(
         x.float(), head.weight.float(), head.bias.float()
     )
+    full = finalize_logits(head(x), 251, None)
+    torch.testing.assert_close(full, logits[..., :251], atol=2e-6, rtol=1e-6)
+    dy = torch.randn(2, 251, 9, device="cuda").mT
+    full_grads = torch.autograd.grad(full, inputs, dy)
+    full_ref = torch.autograd.grad(logits[..., :251], inputs, dy, retain_graph=True)
     expected = logits[..., :251].log_softmax(-1).gather(-1, labels.clamp_min(0).long())
     expected = expected.masked_fill(labels == -100, 0)
     scores = chunked_target_logprobs(x, head, ids, 5, target_ids=labels, vocab_size=251)
@@ -395,6 +448,7 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
     expected_loss = -expected[..., 0][mask].sum() * 0.125
     torch.testing.assert_close(loss, expected_loss)
     for grads, refs in (
+        (full_grads, full_ref),
         (actual, ref),
         (torch.autograd.grad(loss, inputs), torch.autograd.grad(expected_loss, inputs)),
     ):

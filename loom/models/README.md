@@ -23,6 +23,7 @@ Hugging Face revision.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
+| [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -42,8 +43,8 @@ rank-32 LoRA and about a million input tokens per step. Timing includes
 forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
 against dense BF16 peak.
 
-Document lengths are roughly uniform in `[512, context]`. Kimi and GLM use
-Project Gutenberg excerpts. The other models use ShareGPT.
+Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and
+Mistral 5 use Project Gutenberg excerpts. The other models use ShareGPT.
 The microbatch size bounds the context length, subject to the checkpoint limit.
 
 ### Saved preactivations
@@ -66,6 +67,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 158.3 | 19.02% | 17,444 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 183.3 | 27.15% | 7,477 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
 
 ### Whole-layer checkpointing
 
@@ -99,13 +102,15 @@ uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
-    --model gpt-oss-20b --cp 2 --ep 2 --expert-compute mxfp4 \
+    --model gpt-oss-20b --cp 2 --ep 2 \
     --context-length 32768 --microbatch-tokens 131072 --steps 2
 ```
 
 Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
-tokenizer and alternate sliding-window and full attention. On Blackwell,
-the runs above used MXFP4 experts and MXFP8 input gradients.
+tokenizer and alternate sliding-window and full attention. For pretrained
+LoRA, the training and benchmark CLIs keep expert weights in MXFP4.
+Blackwell uses native MXFP4 with MXFP8 input gradients. Hopper decodes
+each projection to BF16. Full fine-tuning loads trainable BF16 experts.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -297,3 +302,26 @@ LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
 
 With EP32 and FSDP32, `--offload-optimizer-state` moves about 73 GiB of
 FP32 AdamW moments per GPU to pinned host memory between updates.
+
+## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
+
+```bash
+export LOOM_HF_VOLUME=your-hf-cache
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+    --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
+    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
+    --cp 8 --ep 8 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
+```
+
+[Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+require Blackwell and LoRA. For 64K context, prepare each token file with
+the matching preset and CP degree. Both models use the Tekken tokenizer
+and interleave gated delta products with sparse multi-query attention.
+
+LoRA adapts the mixer projections, dense and shared MLPs, latent expert
+projections and output head. The routed experts stay frozen in MXFP4
+and use MXFP8 inputs and input gradients.

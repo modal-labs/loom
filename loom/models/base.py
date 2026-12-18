@@ -87,6 +87,7 @@ class ModelPreset:
     checkpoint: str
     revision: str
     tokenizer_subfolder: ClassVar[str] = ""
+    weight_index: ClassVar[str] = "model.safetensors.index.json"
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True

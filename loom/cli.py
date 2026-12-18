@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 
+import torch
+
+from .hardware import training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
+from .models import PRESETS
 from .numerics import DType
 from .parallelism import Parallelism
 from .train import (
@@ -16,6 +20,21 @@ from .train import (
 )
 
 DEFAULT_LORA_RANK = 32
+
+
+def expert_formats(
+    model: str, device: torch.device, *, pretrained: bool, lora_rank: int
+) -> tuple[DType | None, DType]:
+    """Resolve the loader and trainer overrides for frozen checkpoint experts."""
+    preset = PRESETS.get(model)
+    if not pretrained or not lora_rank or preset is None:
+        return None, DType.BF16
+    packed = preset.lora_expert_weights
+    if packed is not None and training_gpu_family(device) == "blackwell":
+        return packed, packed
+    # Packed GPT-OSS on Hopper decodes each projection to BF16. Fixed-format
+    # models use the default settings and choose their own arithmetic.
+    return packed, DType.BF16
 
 
 def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:

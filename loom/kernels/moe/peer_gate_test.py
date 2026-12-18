@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from loom.numerics import DType
+
 
 @pytest.mark.gpu
 def test_gate_waves_clip_boundaries_during_ramp() -> None:
@@ -38,9 +40,23 @@ def test_gate_waves_clip_boundaries_during_ramp() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
-    from loom.kernels.moe.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight
+@pytest.mark.parametrize(
+    ("fmt", "activation_format", "h"),
+    [
+        (DType.NVFP4, DType.NVFP4, 352),
+        (DType.MXFP8, DType.MXFP8, 2272),
+        (DType.MXFP4, DType.MXFP4, 384),
+        (DType.MXFP4, DType.MXFP8, 384),
+    ],
+)
+def test_staged_gate_replays_changing_routes_and_offsets(
+    fmt: DType, activation_format: DType, h: int
+) -> None:
+    from loom.kernels.moe.blockscaled import (
+        NativeMXFP4Weight,
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
     from loom.kernels.moe.inkling_quant import InklingPackedWeight
     from loom.kernels.moe.nvlink import PeerPlan
     from loom.kernels.moe.peer_gate import gather_gate_up
@@ -49,18 +65,28 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     torch.manual_seed(652)
     # Two full waves and a two-row tail below QuACK's small-M threshold.
     e, t, n, topk = 5, 257, 256, 4
-    h = 2272 if fmt == "mxfp8" else 352
     m = t * topk
     x = torch.randn((t, h), device="cuda", dtype=torch.bfloat16)
-    w = torch.randn((e, n, h), device=x.device, dtype=x.dtype) * h**-0.5
-    packed = InklingPackedWeight.quantize(w, fmt)
-    if fmt == "mxfp8":
-        bank = NativeMXFP8Weight.prepare(packed)
+    if fmt == DType.MXFP4:
+        shape = (e, n, h // 32)
+        codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=x.device)
+        scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=x.device)
+        bank = NativeMXFP4Weight.from_checkpoint(
+            codes, scales, activation_format=activation_format
+        )
+    else:
+        w = torch.randn((e, n, h), device=x.device, dtype=x.dtype) * h**-0.5
+        packed = InklingPackedWeight.quantize(w, fmt)
+        bank = (
+            NativeMXFP8Weight.prepare(packed)
+            if fmt == DType.MXFP8
+            else NativeNVFP4Weight.prepare(packed)
+        )
+    if fmt == DType.MXFP8:
         bias = torch.randn((e, n), device=x.device, dtype=x.dtype)
         # RNE rounds 464 to the top finite code, then raises the scale above it.
         x[0, 0], x[1, -1] = 464, 466
     else:
-        bank = NativeNVFP4Weight.prepare(packed)
         bias = None
     width = 32
     features = torch.randn(t, width, device=x.device, dtype=x.dtype)
@@ -79,7 +105,7 @@ def test_staged_gate_replays_changing_routes_and_offsets(fmt: str) -> None:
     producer = torch.cuda.Stream(x.device)
 
     def gate() -> torch.Tensor:
-        pack_source_rows(x, bank.weight_format, plan)
+        pack_source_rows(x, bank.activation_format, plan)
         return gather_gate_up(
             source,
             cu,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 from bisect import bisect_right
@@ -10,12 +11,13 @@ from collections.abc import Iterable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.request import urlopen
 
 import numpy as np
 
 from loom.models import MODEL_NAMES, PRESETS
+from loom.models.mistral5.checkpoint import Mistral5Preset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -63,19 +65,76 @@ def chat_messages(record: object) -> list[dict[str, str]]:
     return messages
 
 
-class ChatTokenizer(Protocol):
-    def apply_chat_template(
-        self,
-        messages: list[dict[str, str]],
-        /,
-        *,
-        tokenize: bool,
-        return_dict: bool,
-        add_generation_prompt: bool,
-    ) -> object: ...
+class Mistral5Tokenizer:
+    """Tekken v15 for ShareGPT's alternating text-only user and assistant turns."""
+
+    def __init__(self, path: Path) -> None:
+        import tiktoken
+
+        data = json.loads(path.read_bytes())
+        config = data["config"]
+        if config["version"] != "v15":
+            raise ValueError("Expected a Tekken v15 tokenizer")
+        # Tekken reserves the first IDs for control tokens, before the BPE ranks.
+        offset = config["default_num_special_tokens"]
+        self.special = {t["token_str"]: t["rank"] for t in data["special_tokens"]}
+        self.pad_token_id = self.special["<pad>"]
+        self.encoding = tiktoken.Encoding(
+            name="tekken-v15",
+            pat_str=config["pattern"],
+            mergeable_ranks={
+                base64.b64decode(t["token_bytes"]): offset + t["rank"]
+                for t in data["vocab"]
+            },
+            special_tokens=self.special,
+        )
+        effort = data["model_settings_builder"]["reasoning_effort"]["default"]
+        settings = json.dumps({"reasoning_effort": effort})
+        self.prefix = [
+            self.special["<s>"],
+            self.special["[MODEL_SETTINGS]"],
+            *self.encoding.encode_ordinary(settings),
+            self.special["[/MODEL_SETTINGS]"],
+        ]
+
+    def encode_chat(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[list[int], list[bool]]:
+        ids = self.prefix.copy()
+        mask = [False] * len(ids)
+        for message in messages:
+            # Literal control strings in content must never start or end a turn.
+            content = self.encoding.encode_ordinary(message["content"])
+            role = message["role"]
+            if role == "assistant":
+                turn = [*content, self.special["</s>"]]
+            elif role == "user":
+                turn = [self.special["[INST]"], *content, self.special["[/INST]"]]
+            else:
+                raise ValueError(f"Unsupported ShareGPT role: {role}")
+            ids.extend(turn)
+            mask.extend([role == "assistant"] * len(turn))
+        return ids, mask
 
 
-def load_tokenizer(
+type ChatTokenizer = PreTrainedTokenizerBase | Mistral5Tokenizer
+
+
+def load_tokenizer(model: str, *, local_files_only: bool = False) -> ChatTokenizer:
+    preset = PRESETS[model]
+    if not isinstance(preset, Mistral5Preset):
+        return load_hf_tokenizer(model, local_files_only=local_files_only)
+
+    from huggingface_hub import hf_hub_download
+
+    checkpoint, revision = preset.tokenizer_source
+    path = hf_hub_download(
+        checkpoint, "tekken.json", revision=revision, local_files_only=local_files_only
+    )
+    return Mistral5Tokenizer(Path(path))
+
+
+def load_hf_tokenizer(
     model: str, *, local_files_only: bool = False
 ) -> PreTrainedTokenizerBase:
     from transformers import AutoTokenizer, TokenizersBackend
@@ -111,6 +170,8 @@ def load_tokenizer(
 
 
 def encode_chat(tokenizer: ChatTokenizer, messages: list[dict[str, str]]) -> list[int]:
+    if isinstance(tokenizer, Mistral5Tokenizer):
+        return tokenizer.encode_chat(messages)[0]
     # A single tokenized chat without a return dictionary yields flat token IDs.
     ids = tokenizer.apply_chat_template(
         messages,

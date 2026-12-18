@@ -22,6 +22,8 @@ from .prepare_data import (
     DATASET,
     DATASET_REVISION,
     LONG_SOURCE_FILE,
+    ChatTokenizer,
+    Mistral5Tokenizer,
     chat_messages,
     encode_chat,
     load_tokenizer,
@@ -140,7 +142,9 @@ def _delimited_encoder(
     return encode
 
 
-def _chat_encoder(tokenizer: PreTrainedTokenizerBase) -> ChatEncoder:
+def _chat_encoder(tokenizer: ChatTokenizer) -> ChatEncoder:
+    if isinstance(tokenizer, Mistral5Tokenizer):
+        return tokenizer.encode_chat
     # Harmony includes its message delimiters in the added vocabulary only.
     markers = tokenizer.get_added_vocab().keys()
     if {"<|channel|>", "<|return|>"} <= markers:

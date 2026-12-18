@@ -503,7 +503,11 @@ def _pointwise_mlp(
     if gate_up_bias is not None:
         assert expert_ids is not None
         preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
-    if save_preactivation is not None:
+    if activation == MoEActivation.CLAMPED_RELU2:
+        from .relu2 import clamped_relu2
+
+        act, low = clamped_relu2(preactivation, save_preactivation)
+    elif save_preactivation is not None:
         act, low = checkpointed_activation(
             preactivation,
             *(deltas or (None, None)),
@@ -558,8 +562,9 @@ def routed_mlp(
     """Apply one MoE layer's local experts to sorted BF16 rows on Blackwell.
 
     ends contains exclusive row ends in expert order. It must be int32,
-    nondecreasing, and end at M. Repeated ends denote empty experts. gate_up is [E,2I,H] with interleaved
-    gate/up rows and down is [E,H,I]. Each bank is a BF16 tensor (trainable or
+    nondecreasing, and end at M. Repeated ends denote empty experts. gate_up
+    is [E,2I,H] with interleaved gate/up rows, or [E,I,H] for clamped squared
+    ReLU. Down is [E,H,I]. Each bank is a BF16 tensor (trainable or
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. The caller owns routing and combine.
     With local_routes=(order, inverse, top_k), rows are unexpanded source
@@ -567,8 +572,8 @@ def routed_mlp(
     can re-create the routed rows in backward. Pass combine to checkpoint
     the down projection together with the local reduction.
 
-    activation selects standard SwiGLU, the GPT-OSS clipped gate with up bias 1,
-    or Inkling's softcapped SwiGLU. All compute the nonlinearity in FP32.
+    Gated experts support standard, clipped, clamped, and softcapped SwiGLU.
+    The non-gated path uses clamped squared ReLU without expert LoRA.
     Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] use a
     separate activation kernel and are added before their BF16 LoRA residuals.
 
@@ -581,15 +586,16 @@ def routed_mlp(
     BF16 GEMMs can fuse gating into the wide W13 projection. Native block-scaled
     GEMMs use a pointwise kernel to combine LoRA residuals and activation.
     """
+    gated = MoEActivation(activation).gated
     activation = MoEActivation(activation).value
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
         raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
     if torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
     experts, width, hidden = gate_up.shape
-    intermediate = width // 2
+    intermediate = width // 2 if gated else width
     if (
-        width % 2
+        (gated and width % 2)
         or rows.size(1) != hidden
         or tuple(down.shape) != (experts, hidden, intermediate)
         or ends.dtype != torch.int32
@@ -613,7 +619,8 @@ def routed_mlp(
             )
     native = is_native_weight(gate_up)
     pointwise = (
-        activation == MoEActivation.CLAMPED_SWIGLU
+        not gated
+        or activation == MoEActivation.CLAMPED_SWIGLU
         or save_preactivation is not None
         or native
         or gate_up_bias is not None
@@ -625,6 +632,8 @@ def routed_mlp(
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None:
+        if not gated:
+            raise ValueError("Routed LoRA factors require gated experts")
         gate_a, gate_b, up_a, up_b, down_a, down_b = lora
         rank = gate_a.size(0)
         expected = ((rank, hidden), (experts, intermediate, rank)) * 2 + (
@@ -690,6 +699,7 @@ def routed_mlp(
             )
         if (
             lora is None
+            and gated
             and isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
             and is_native_weight(down)
             and save_preactivation is not None

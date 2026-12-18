@@ -25,6 +25,7 @@ from .cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
+    expert_formats,
     parallelism_from_args,
 )
 from .engine import (
@@ -82,19 +83,9 @@ def parse_args() -> argparse.Namespace:
         help="load released weights, or initialize locally",
     )
     parser.add_argument(
-        "--expert-compute",
-        choices=("bf16", "mxfp8", "mxfp4", "nvfp4"),
-        help="GPT-OSS LoRA expert format (default bf16). Blackwell uses native block-scaled GEMMs. Hopper stores the selected format and computes in BF16.",
-    )
-    parser.add_argument(
         "--expert-grad-rounding",
         choices=("nearest", "stochastic"),
         help="round activation gradients and transposed NVFP4 expert weights when casting to MXFP8 in backward (default stochastic)",
-    )
-    parser.add_argument(
-        "--expert-weights",
-        choices=["mxfp4", "bf16"],
-        help="format to load from the released GPT-OSS expert projections",
     )
     add_parallelism_arguments(parser)
     add_training_arguments(parser)
@@ -180,9 +171,8 @@ def parse_args() -> argparse.Namespace:
     except ValueError as error:
         parser.error(str(error))
     preset = PRESETS.get(args.model)
-    configurable_experts = preset is not None and preset.lora_expert_weights is not None
     fixed_experts = (
-        preset is not None and preset.has_experts and not configurable_experts
+        preset is not None and preset.has_experts and preset.lora_expert_weights is None
     )
     hybrid = isinstance(preset, HybridPreset)
     if (
@@ -198,8 +188,6 @@ def parse_args() -> argparse.Namespace:
             parser.error(f"{args.model} requires BF16 activations")
         if isinstance(preset, Inkling2Preset) and args.parallelism.efsdp > 1:
             parser.error("Inkling 2 requires FSDP no greater than EP")
-        if not hybrid and (args.expert_weights or args.expert_compute):
-            parser.error(f"{args.model} uses its checkpoint's expert formats")
     elif isinstance(preset, Qwen3Preset) and preset.fp8:
         if args.weights != "pretrained":
             parser.error("FP8 Qwen3 requires --weights pretrained")
@@ -208,17 +196,11 @@ def parse_args() -> argparse.Namespace:
     if (
         preset is not None
         and not preset.has_experts
-        and (
-            args.ep > 1
-            or args.routing
-            or args.expert_compute
-            or args.expert_grad_rounding
-        )
+        and (args.ep > 1 or args.routing or args.expert_grad_rounding)
     ):
         parser.error(f"{args.model} has no routed experts")
     if args.model in PRESETS and args.activation_checkpointing is None:
         args.activation_checkpointing = ActivationCheckpointing.PREACT_MXFP8
-    args.expert_compute = args.expert_compute or "bf16"
     args.expert_grad_rounding = args.expert_grad_rounding or "stochastic"
     if args.ep > 1 and args.dtype not in {"bf16", "auto"}:
         parser.error("peer EP requires BF16 activations")
@@ -234,23 +216,6 @@ def parse_args() -> argparse.Namespace:
     ):
         parser.error(
             "--microbatch-tokens requires a cap >= 2, packed attention, a ragged --token-file; omit --microbatches and use --microbatch-size 1"
-        )
-    if args.expert_compute != "bf16":
-        if (
-            not configurable_experts
-            or args.weights != "pretrained"
-            or args.expert_weights not in (None, "mxfp4")
-            or args.lora_rank == 0
-        ):
-            parser.error(
-                "block-scaled experts require pretrained GPT-OSS LoRA with packed MXFP4 weights"
-            )
-        args.expert_weights = "mxfp4"
-    if args.expert_weights is not None and (
-        not configurable_experts or args.weights != "pretrained"
-    ):
-        parser.error(
-            "--expert-weights selects the resident format of pretrained GPT-OSS"
         )
     if args.activation_checkpointing is not None and preset is None:
         parser.error("decoder checkpointing requires a preset")
@@ -296,17 +261,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
     if args.head_chunk_size is None:
         args.head_chunk_size = DEFAULT_HEAD_CHUNK_SIZE if preset is not None else 0
-    if (
-        preset is not None
-        and preset.lora_expert_weights is not None
-        and args.weights == "pretrained"
-        and args.expert_weights is None
-    ):
-        args.expert_weights = preset.lora_expert_weights if args.lora_rank else "bf16"
-    if args.expert_weights == "mxfp4" and not args.lora_rank:
-        parser.error(
-            "packed MXFP4 experts require LoRA; use --expert-weights bf16 for full training"
-        )
     if min(args.warmup, args.lora_rank) < 0 or not (0 < args.lr < math.inf):
         parser.error(
             "warmup and LoRA rank must be nonnegative and lr finite and positive"
@@ -514,7 +468,13 @@ def _benchmark(
     dtype = base_format.as_torch()
     if args.model in PRESETS and device.type == "cuda" and dtype == torch.float32:
         raise ValueError("Loom attention requires BF16 or FP16 activations")
-    if dtype != torch.bfloat16 and args.expert_weights == "mxfp4":
+    expert_weights, expert_compute = expert_formats(
+        args.model,
+        device,
+        pretrained=args.weights == "pretrained",
+        lora_rank=args.lora_rank,
+    )
+    if dtype != torch.bfloat16 and expert_weights == DType.MXFP4:
         raise ValueError("packed MXFP4 expert execution requires BF16 model math")
     torch.manual_seed(args.seed)
     model = build_model(
@@ -527,7 +487,7 @@ def _benchmark(
             else {"lora_rank": args.lora_rank, "num_adapters": args.num_adapters}
         ),
         weights=args.weights,
-        expert_weights=args.expert_weights,
+        expert_weights=expert_weights,
         parallelism=args.parallelism,
     )
     cp_alignment = 2 * cp if cp > 1 else 1
@@ -539,7 +499,7 @@ def _benchmark(
         parallelism=args.parallelism,
         microbatch_tokens=capacity,
         training_precision=args.training_precision,
-        expert_compute=DType(args.expert_compute),
+        expert_compute=expert_compute,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
@@ -550,7 +510,7 @@ def _benchmark(
     )
     trainer = stack.enter_context(
         Trainer(
-            model, config, lr=args.lr, broadcast_buffers=args.expert_weights != "mxfp4"
+            model, config, lr=args.lr, broadcast_buffers=expert_weights != DType.MXFP4
         )
     )
     runner, optimizer = trainer.model, trainer.optimizer
@@ -814,7 +774,6 @@ def _benchmark(
     real_tokens = sum(r["real_input_tokens_per_step"] for r in ranks)
     steps, averages = summarize(ranks, real_tokens, world_size)
     preset = PRESETS.get(args.model)
-    configurable_experts = preset is not None and preset.lora_expert_weights is not None
     precision = (
         model.precision_metrics(config, pretrained=args.weights == "pretrained")
         if isinstance(model, Model)
@@ -847,11 +806,8 @@ def _benchmark(
         "cp_attention_strategy": getattr(model, "cp_attention_strategy", None)
         if cp > 1
         else None,
-        "expert_weights": args.expert_weights,
-        "expert_compute": args.expert_compute if configurable_experts else None,
-        "requested_expert_compute": args.expert_compute
-        if args.lora_rank and configurable_experts
-        else None,
+        "expert_weights": None,
+        "expert_compute": None,
         "expert_grad_rounding": None,
         "expert_precision": None,
         **precision,

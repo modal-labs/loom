@@ -1,4 +1,4 @@
-"""Fixed row reductions for RMSNorm followed by an output gate."""
+"""Fixed row reductions for RMSNorm with an output gate."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ def _gate(
     rows: int,
     eps: float,
     SILU: tl.constexpr,
+    GATE_FIRST: tl.constexpr,
+    HEADS: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS: tl.constexpr,
@@ -30,36 +32,51 @@ def _gate(
     # A fixed tile keeps the FP32 reduction tree independent of the pack.
     pid = tl.program_id(0)
     j = tl.arange(0, BLOCK)
-    w = tl.load(W + j, j < D, 0.0).to(tl.float32)
     repeats = 1
     if DW is not None:
         # Accumulate one FP32 partial per program in a fixed order.
         dw = tl.zeros((BLOCK,), tl.float32)
-        repeats = tl.cdiv(tl.cdiv(rows, ROWS) - pid, tl.num_programs(0))
+        repeats = tl.cdiv(
+            tl.cdiv(rows // HEADS, ROWS) - pid // HEADS, tl.num_programs(0) // HEADS
+        )
     for step in range(repeats):
         tile = pid + step * tl.num_programs(0)
-        i = tile.to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        if DW is not None:
+            # Each program reduces rows for a single gain vector.
+            i = (
+                tile.to(tl.int64) // HEADS * ROWS + tl.arange(0, ROWS)
+            ) * HEADS + pid % HEADS
+        else:
+            i = tile.to(tl.int64) * ROWS + tl.arange(0, ROWS)
         offsets = i[:, None] * D + j[None, :]
         valid = (i[:, None] < rows) & (j[None, :] < D)
         x = tl.load(X + offsets, valid, 0.0).to(tl.float32)
         z = tl.load(Z + offsets, valid, 0.0).to(tl.float32)
-        inv = 1.0 / tl.sqrt(tl.sum(x * x, 1) / D + eps)
-        norm = x * inv[:, None]
+        if HEADS == 1:
+            w = tl.load(W + j, j < D, 0.0).to(tl.float32)[None, :]
+        else:
+            index = (i % HEADS)[:, None] * D + j[None, :]
+            w = tl.load(W + index, valid, 0.0).to(tl.float32)
         sigmoid = tl.sigmoid(z)
         gate = z * sigmoid if SILU else sigmoid
+        y = x * gate if GATE_FIRST else x
+        inv = 1.0 / tl.sqrt(tl.sum(y * y, 1) / D + eps)
+        norm = y * inv[:, None]
         if DY is None:
-            result = norm * w[None, :] * gate
+            result = norm * w if GATE_FIRST else norm * w * gate
         else:
             dy = tl.load(DY + offsets, valid, 0.0).to(tl.float32)
             if DW is not None:
-                dw += tl.sum(dy * norm * gate, 0)
+                dw += tl.sum(dy * norm if GATE_FIRST else dy * norm * gate, 0)
             slope = sigmoid * (1.0 - sigmoid)
             if SILU:
                 slope = sigmoid + z * slope
-            tl.store(DZ + offsets, dy * norm * w[None, :] * slope, valid)
-            dn = dy * w[None, :] * gate
+            dn = dy * w if GATE_FIRST else dy * w * gate
             dot = tl.sum(dn * norm, 1) / D
-            result = (dn - norm * dot[:, None]) * inv[:, None]
+            dx = (dn - norm * dot[:, None]) * inv[:, None]
+            dz = dx * x * slope if GATE_FIRST else dy * norm * w * slope
+            tl.store(DZ + offsets, dz, valid)
+            result = dx * gate if GATE_FIRST else dx
         tl.store(OUT + offsets, result, valid)
     if DW is not None:
         tl.store(DW + pid * D + j, dw, j < D)
@@ -71,15 +88,21 @@ def _run(
     gain: Tensor,
     eps: float,
     silu: bool,
+    gate_first: bool,
     dy: Tensor | None = None,
     need_gain_grad: bool = False,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     width = x.size(-1)
+    if gain.numel() not in (width, x.size(-2) * width):
+        raise ValueError("Expected shared or per-head RMSNorm weights")
     rows = x.numel() // width
     block = next_power_of_2(width)
     tile = max(1, 2048 // block)
-    tiles = triton.cdiv(rows, tile)
-    programs = min(tiles, 1024) if need_gain_grad else tiles
+    heads = gain.numel() // width
+    if need_gain_grad:
+        programs = heads * min(triton.cdiv(rows // heads, tile), max(1, 1024 // heads))
+    else:
+        programs = triton.cdiv(rows, tile)
     partials = (
         x.new_empty((programs, width), dtype=torch.float32) if need_gain_grad else None
     )
@@ -97,38 +120,58 @@ def _run(
             rows,
             eps,
             silu,
+            gate_first,
+            heads,
             width,
             block,
             tile,
             num_warps=4,
         )
-    dg = partials.sum(0).to(gain.dtype) if partials is not None else None
+    dg = (
+        partials.view(-1, gain.numel()).sum(0).view_as(gain).to(gain.dtype)
+        if partials is not None
+        else None
+    )
     return out, dz, dg
 
 
 class _GateContext(FunctionCtx[Tensor, Tensor, Tensor]):
     eps: float
     silu: bool
+    gate_first: bool
 
 
 class GatedNorm(Function):
     @staticmethod
     def forward(
-        ctx: _GateContext, x: Tensor, z: Tensor, gain: Tensor, eps: float, silu: bool
+        ctx: _GateContext,
+        x: Tensor,
+        z: Tensor,
+        gain: Tensor,
+        eps: float,
+        silu: bool,
+        gate_first: bool,
     ) -> Tensor:
-        ctx.eps, ctx.silu = eps, silu
+        ctx.eps, ctx.silu, ctx.gate_first = eps, silu, gate_first
         ctx.save_for_backward(x, z, gain)
-        return _run(x, z, gain, eps, silu)[0]
+        return _run(x, z, gain, eps, silu, gate_first)[0]
 
     @staticmethod
     def backward(
         ctx: _GateContext, dy: Tensor
-    ) -> tuple[Tensor, Tensor | None, Tensor | None, None, None]:
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, None, None, None]:
         x, z, gain = ctx.saved_tensors
         dx, dz, dg = _run(
-            x, z, gain, ctx.eps, ctx.silu, dy.contiguous(), ctx.needs_input_grad[2]
+            x,
+            z,
+            gain,
+            ctx.eps,
+            ctx.silu,
+            ctx.gate_first,
+            dy.contiguous(),
+            ctx.needs_input_grad[2],
         )
-        return dx, dz, dg, None, None
+        return dx, dz, dg, None, None, None
 
 
 @triton.jit
