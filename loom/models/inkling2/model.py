@@ -15,7 +15,6 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
 from loom.kernels.rounding_rng import SeedGenerator
-from loom.layers.context import contiguous_context
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.moe import MoEPlan, gated_moe_flops
 from loom.layers.transformer import attention_flops
@@ -36,6 +35,8 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard, ExpertParallel, Parallelism
     from loom.train import TrainingConfig
 
+    from .moe import _Experts
+
 
 class Inkling2(Model):
     cp_attention_strategy = "all-gather"
@@ -44,7 +45,6 @@ class Inkling2(Model):
     lora_unembed_target = "model.llm.unembed"
     peer_tokens_per_rank = 0
     rounding_rng: SeedGenerator | None = None
-    _grad_rng: SeedGenerator | None = None
     save_preactivation: DType | None = None
 
     def __init__(
@@ -93,7 +93,6 @@ class Inkling2(Model):
         self.save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
-        self._grad_rng = None
         device = self.lm_head.weight.device
         if (
             config.expert_grad_rounding == "stochastic"
@@ -103,7 +102,8 @@ class Inkling2(Model):
             if self.rounding_rng is None:
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 self.rounding_rng = SeedGenerator(torch.initial_seed() ^ rank, device)
-            self._grad_rng = self.rounding_rng
+        else:
+            self.rounding_rng = None
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
@@ -115,7 +115,7 @@ class Inkling2(Model):
                 peer_tokens=peer_tokens,
                 plan=self.moe_plan,
                 save_preactivation=self.save_preactivation,
-                grad_rng=self._grad_rng,
+                grad_rng=self.rounding_rng,
             )
 
     def configure_expert_parallel(
@@ -141,8 +141,11 @@ class Inkling2(Model):
             self.moe_plan = None
         self.peer_tokens_per_rank = 0
 
+    def expert_banks(self) -> tuple[_Experts, ...]:
+        return tuple(layer.mlp.experts for layer in self.decoder_layers())
+
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        banks = [layer.mlp.experts for layer in self.decoder_layers()]
+        banks = self.expert_banks()
         return {
             "resident_dtype": tuple(dict.fromkeys(b.w13_weight.format for b in banks)),
             "forward_arithmetic": tuple(dict.fromkeys(b.forward_dtype for b in banks)),
@@ -170,25 +173,15 @@ class Inkling2(Model):
         if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         if context_parallel is not None:
-            # All controllers need adjacent token halos. Switch once around the stack.
-            with contiguous_context(context_parallel) as layout:
-                cp = layout.shard
-                assert cp is not None
-                hidden = self.backbone(
-                    layout.to_contiguous(input_ids), cp.position_ids, cp, images=images
-                )
-                return layout.restore(hidden)
-        if packed is not None:
+            positions = context_parallel.position_ids
+        elif packed is not None:
             positions = packed.position_ids
         else:
             positions = torch.arange(
                 input_ids.size(1), device=input_ids.device
             ).expand_as(input_ids)
-        documents = (
-            packed.physical_lengths if packed is not None else (input_ids.size(1),)
-        )
         return self.backbone(
-            input_ids, positions, context_parallel, documents, images=images
+            input_ids, positions, context_parallel, packed, images=images
         )
 
     def expert_row_counts(

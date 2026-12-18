@@ -13,6 +13,56 @@ from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
 
 
+class _RouterCtx(FunctionCtx[Tensor]):
+    dtype: torch.dtype
+
+
+class _FrozenProjection(Function):
+    @staticmethod
+    def forward(ctx: _RouterCtx, x: Tensor, weight: Tensor) -> Tensor:
+        n, k = weight.shape
+        rows = x.reshape(-1, k).contiguous()
+        ctx.save_for_backward(weight)
+        ctx.dtype = x.dtype
+        # Fix the reduction order across packed lengths. Keep the scores in
+        # FP32 through expert selection, including for BF16 tensor-core inputs.
+        if (
+            x.dtype == weight.dtype == torch.bfloat16
+            and k % 8 == n % 8 == 0
+            and torch.cuda.get_device_capability(x.device)[0] >= 9
+        ):
+            from ..quack import gemm
+
+            out = gemm(
+                rows, weight.contiguous().T, out_dtype=torch.float32, tuned=False
+            )
+            return out.view(*x.shape[:-1], n)
+
+        # FP32 cuBLAS can split K on small shapes. Use identical geometry
+        # even on the final tile, with no downcast for FP32 operands.
+        tile = 4096
+        out = x.new_empty((len(rows) + (-len(rows) % tile), n), dtype=torch.float32)
+        wt = weight.float().T
+        for start in range(0, len(rows), tile):
+            block = rows[start : start + tile]
+            if len(block) < tile:
+                block = F.pad(block, (0, 0, 0, tile - len(block)))
+            torch.mm(block.float(), wt, out=out[start : start + tile])
+        return out[: len(rows)].view(*x.shape[:-1], n)
+
+    @staticmethod
+    def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor, None]:
+        (weight,) = ctx.saved_tensors
+        return (grad @ weight.float()).to(ctx.dtype), None
+
+
+def router_projection(x: Tensor, weight: Tensor) -> Tensor:
+    """Keep FP32 dot products in the same order across pack sizes and replays."""
+    if x.is_cuda and x.numel() and not weight.requires_grad:
+        return _FrozenProjection.apply(x, weight)
+    return F.linear(x.float(), weight.float())
+
+
 @triton.jit
 def _router_topk(
     values: tl.tensor,
@@ -151,9 +201,9 @@ class _SigmoidTopK(Function):
         cached: tuple[Tensor, Tensor] | None,
     ) -> tuple[Tensor, Tensor]:
         if cached is None:
-            # Keep the FP32 projection. A BF16 tensor-core reduction can
-            # change near ties even with FP32 output.
-            logits = F.linear(x.float(), weight.float())
+            # Match the uncached router on the first forward and reuse its
+            # discrete choices for checkpoint recomputation.
+            logits = router_projection(x, weight)
             rows, experts = logits.shape
             probs = logits.new_empty((rows, k))
             ids = logits.new_empty((rows, k), dtype=torch.int64)
@@ -222,7 +272,7 @@ def sigmoid_topk(
         and k <= weight.size(0) <= 1024
     ):
         return _SigmoidTopK.apply(x, weight, bias, k, cached)
-    scores = F.linear(x.float(), weight.float()).sigmoid()
+    scores = router_projection(x, weight).sigmoid()
     if cached is None:
         ids = (scores.detach() + bias.detach()).topk(k, sorted=False).indices
     else:

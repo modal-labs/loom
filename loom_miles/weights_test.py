@@ -8,50 +8,99 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from loom import LoRAConfig
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
+from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
 from loom.train import training_optimizer
 
 
-def test_miles_rollout_buckets() -> None:
+@pytest.mark.parametrize("slots,live", [(1, False), (1, True), (2, True)])
+def test_miles_rollout_buckets(slots: int, live: bool) -> None:
     miles = pytest.importorskip(
         "miles.backends.training_utils.weight_update.hf_weight_iterator"
     )
-    from loom_miles.weights import LoomWeightIterator
+    from miles.backends.training_utils.weight_update import updater
+    from miles.utils.lora.utils import AdapterSpec
 
-    model = build_test_gpt_oss(dtype=torch.bfloat16, lora_rank=4)
+    from loom_miles.weights import build_weight_updater
+
+    configs = (LoRAConfig(4, alpha=3), LoRAConfig(8, alpha=5))[:slots]
+    model = build_test_gpt_oss(dtype=torch.bfloat16, lora_adapters=configs)
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:
                 p.normal_()
-    iterator = LoomWeightIterator.build(
-        Namespace(
-            update_weight_buffer_size=4096, sglang_experts_shared_outer_loras=True
-        ),
-        model,
-        required_placement=miles.WeightUpdatePlacement(gather_pp=True),
+    args = Namespace(
+        update_weight_buffer_size=4096,
+        sglang_experts_shared_outer_loras=True,
+        sglang=Namespace(base_args={"attn_dp_size": 1}),
         model_name="gpt_oss",
-        quantization_config={"quant_method": "mxfp4"},
+        lora_train_only=False,
+        lora_dropout=0.0,
+        lora_adapter_targets=["all"],
+        lora_rank=configs[0].rank,
+        lora_alpha=configs[0].alpha,
     )
+    protocol = Namespace(
+        required_placement=miles.WeightUpdatePlacement(gather_pp=True),
+        supports_lora=True,
+        use_weight_update_session=live,
+    )
+    with (
+        patch.object(updater, "get_weight_transfer_protocol", return_value=protocol),
+        patch("loom_miles.weights.get_parallel_state"),
+        patch.object(updater, "register_lora_adapter") as register,
+    ):
+        driver = build_weight_updater(
+            args, model, Namespace(quantization_config={"quant_method": "mxfp4"})
+        )
+        adapters = driver._get_updated_adapters()
+        if live:
+            driver._register_new_lora_adapters([], adapters)
+    registrations = {
+        call.kwargs["lora_name"]: call.kwargs["lora_config"]
+        for call in register.call_args_list
+    }
+    if live:
+        assert len(registrations) == slots
+        for name, config in zip(("miles_lora", "miles_lora_1"), configs):
+            assert (
+                registrations[name]["r"]
+                == registrations[name]["lora_alpha"]
+                == config.rank
+            )
+    iterator = driver._hf_weight_iterator
     with pytest.raises(ValueError, match="Full weight updates"):
         list(iterator.iter_hf_weights(None))
-    assert iterator.materialize_adapter(None, materialize=False) == {}
-    buckets = iterator.iter_hf_weights(
-        None, include_base=False, adapters=[("miles_lora", None)]
+    if slots > 1:
+        with pytest.raises(ValueError, match="slot"):
+            iterator.materialize_adapter(None)
+        with pytest.raises(ValueError, match="rank"):
+            iterator.materialize_adapter(AdapterSpec(slot=1, rank=4, alpha=4))
+    assert not list(
+        iterator.iter_hf_weights(
+            None, include_base=False, adapters=adapters, materialize=False
+        )
     )
+    buckets = iterator.iter_hf_weights(None, include_base=False, adapters=adapters)
     weights = dict(item for bucket in buckets for item in bucket)
     expected = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        value = p.detach().bfloat16()
+        lora_name = "miles_lora_1" if ".extra_adapters." in name else "miles_lora"
+        name = name.replace(".extra_adapters.0.", ".")
+        value = p.detach()
         if ".expert_lora." in name:
             bank, attr = name.split(".expert_lora.")
             proj, factor = attr.split("_")
             name = f"{bank}.{proj}_proj.lora_{factor}.weight"
             if attr in ("gate_A", "up_A", "down_B"):
                 value = value.unsqueeze(0)
-        expected[f"miles_lora:{name}"] = value
+        if not live and name.endswith(".lora_B.weight"):
+            value = value / configs[0].scale
+        expected[f"{lora_name}:{name}"] = value.bfloat16()
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)
 
 
@@ -60,6 +109,7 @@ def _ep_round_trip(rank: int, root: Path) -> None:
     from miles.backends.training_utils.weight_update.hf_weight_iterator import (
         WeightUpdatePlacement,
     )
+    from miles.utils.lora.utils import AdapterSpec
 
     from loom.kernels.rounding_rng import SeedGenerator
     from loom_miles import checkpoint
@@ -70,7 +120,7 @@ def _ep_round_trip(rank: int, root: Path) -> None:
     )
     try:
 
-        def publish(model: torch.nn.Module, *, sender: bool) -> dict:
+        def publish(model: GptOss, *, sender: bool) -> dict:
             iterator = LoomWeightIterator.build(
                 Namespace(update_weight_buffer_size=4096),
                 model,
@@ -79,7 +129,13 @@ def _ep_round_trip(rank: int, root: Path) -> None:
                 quantization_config=None,
             )
             if model.num_adapters:
-                return iterator.materialize_adapter(None, materialize=sender)
+                return {
+                    slot: iterator.materialize_adapter(
+                        AdapterSpec(slot, config.rank, config.rank), materialize=sender
+                    )
+                    for slot, config in enumerate(model.lora_adapters)
+                    if config is not None
+                }
             return dict(
                 item
                 for bucket in iterator.iter_hf_weights(None, materialize=sender)
@@ -87,9 +143,9 @@ def _ep_round_trip(rank: int, root: Path) -> None:
             )
 
         # Full BF16 and adapter-only sync both reconstruct the HF expert order.
-        for lora in (0, 4):
+        for configs in (None, (LoRAConfig(4), LoRAConfig(8))):
             torch.manual_seed(42)
-            model = build_test_gpt_oss(dtype=torch.bfloat16, lora_rank=lora)
+            model = build_test_gpt_oss(dtype=torch.bfloat16, lora_adapters=configs)
             with torch.no_grad():
                 for p in model.parameters():
                     if p.requires_grad:

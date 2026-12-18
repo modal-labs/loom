@@ -259,7 +259,7 @@ def _project(
 
 
 class _WindowCtx(FunctionCtx):
-    lengths: tuple[int, ...]
+    pairs: tuple[tuple[int, int], ...]
 
 
 class RelativeWindow(Function):
@@ -274,22 +274,15 @@ class RelativeWindow(Function):
         r: Tensor,
         bank: Tensor,
         pos: Tensor,
-        lengths: tuple[int, ...],
+        pairs: tuple[tuple[int, int], ...],
     ) -> tuple[Tensor, Tensor]:
         b, t, h, d = q.shape
-        width = bank.size(1)
-        use_fa4 = (
-            bool(lengths)
-            and b == 1
-            and width & (width - 1) == 0
-            and torch.cuda.get_device_capability(q.device)[0] == 10
-        )
-        ctx.lengths = lengths if use_fa4 else ()
-        if use_fa4:
+        ctx.pairs = pairs
+        if pairs:
             from .relative_fa4 import relative_fa4_forward
 
             with torch.cuda.device(q.device):
-                o, lse = relative_fa4_forward(q, k, v, r, bank, pos, lengths)
+                o, lse = relative_fa4_forward(q, k, v, r, bank, pos, pairs)
         else:
             shape = t, k.size(1), h, h // k.size(2), d, bank.size(-1)
             o = torch.empty_like(q)
@@ -321,18 +314,14 @@ class RelativeWindow(Function):
         ctx: _WindowCtx, do: Tensor, dl: Tensor
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None, None, None]:
         q, k, v, r, bank, pos, o, lse = ctx.saved_tensors
-        if ctx.lengths and not ctx.needs_input_grad[4]:
-            from .relative_fa4_backward import (
-                relative_fa4_backward,
-                supports_relative_fa4_backward,
-            )
+        if ctx.pairs:
+            from .relative_fa4_backward import relative_fa4_backward
 
-            if supports_relative_fa4_backward(q, bank, ctx.lengths):
-                with torch.cuda.device(q.device):
-                    grads = relative_fa4_backward(
-                        q, k, v, r, bank, o, lse, do.contiguous(), dl, ctx.lengths
-                    )
-                return *grads, None, None, None
+            with torch.cuda.device(q.device):
+                grads = relative_fa4_backward(
+                    q, k, v, r, bank, o, lse, do.contiguous(), dl, ctx.pairs
+                )
+            return *grads, None, None, None
 
         b, t, h, d = q.shape
         s, g, w = k.size(1), h // k.size(2), bank.size(-1)

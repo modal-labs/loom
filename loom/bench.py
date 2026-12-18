@@ -51,6 +51,7 @@ from .token_file import (
 )
 from .tracing import add_trace_arguments, validate_trace_arguments
 from .train import (
+    DEFAULT_HEAD_CHUNK_SIZE,
     DEFAULT_MICROBATCH_TOKENS,
     ActivationCheckpointing,
     Trainer,
@@ -162,11 +163,6 @@ def parse_args() -> argparse.Namespace:
         "--lora-rank",
         type=int,
         help=f"rank for all adapter targets, 0 for full training (default {DEFAULT_LORA_RANK} on presets, 0 on custom factories)",
-    )
-    parser.add_argument(
-        "--head-chunk-size",
-        type=int,
-        help="target rows per head chunk (default 4096 for CP or Inkling 2, otherwise full logits)",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -298,13 +294,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("MXFP8 training requires a BF16 preset and --lora-rank 0")
     if args.num_adapters < 1 or (args.num_adapters > 1 and not args.lora_rank):
         parser.error("--num-adapters must be positive and mixed slots require LoRA")
-    chunked_head = fixed_experts or hybrid
     if args.head_chunk_size is None:
-        args.head_chunk_size = (
-            Model.cp_head_chunk_size
-            if (args.cp > 1 and args.model in MODEL_NAMES) or chunked_head
-            else 0
-        )
+        args.head_chunk_size = DEFAULT_HEAD_CHUNK_SIZE if preset is not None else 0
     if (
         preset is not None
         and preset.lora_expert_weights is not None
@@ -316,11 +307,9 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "packed MXFP4 experts require LoRA; use --expert-weights bf16 for full training"
         )
-    if min(args.warmup, args.head_chunk_size, args.lora_rank) < 0 or not (
-        0 < args.lr < math.inf
-    ):
+    if min(args.warmup, args.lora_rank) < 0 or not (0 < args.lr < math.inf):
         parser.error(
-            "warmup, chunk size and LoRA rank must be nonnegative and lr finite and positive"
+            "warmup and LoRA rank must be nonnegative and lr finite and positive"
         )
     lengths = [] if args.token_file else [128]
     if args.seq_len is not None:
@@ -627,6 +616,7 @@ def _benchmark(
             document_order=document_order,
         )
         if args.pack_tokens:
+            preset = PRESETS.get(args.model)
             layout, packed_widths, row_range, document_order = plan_packed_batches(
                 [doc[0] for doc in layout],
                 widths,
@@ -634,6 +624,9 @@ def _benchmark(
                 dp,
                 dp_rank,
                 alignment=cp_alignment,
+                preferred_alignment=cp * preset.recurrent_chunk_size
+                if preset and cp > 1 and not args.pad_to_longest
+                else 1,
                 document_order=document_order,
             )
             widths = None

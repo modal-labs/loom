@@ -10,10 +10,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.parallelism import ContiguousShard
+from loom.kernels.attention.cp_layout import document_zigzag_spans
+from loom.parallelism import ContextShard, ContiguousShard
 
 from .adapter_routing import AdapterRouting, use_adapter_routing
-from .gated_delta import GatedDeltaNet
+from .gated_delta import GatedDeltaNet, gated_norm
 from .linear import LoRALinear
 
 
@@ -131,10 +132,109 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
     for got, want in zip((fast, *actual_grads), (ordinary, *grads), strict=True):
         assert (got.float() - want.float()).norm() < 0.015 * want.float().norm()
 
+    if group is not None:
+        # Long and short partial chunks, a complete chunk, and a shard
+        # shorter than the convolution history, with mixed LoRA ranks.
+        for target in (4284, 68, 1024, 4):
+            _compare_packing(layer, group, target)
+
+
+@_deterministic_training()
+def _compare_packing(
+    layer: GatedDeltaNet, group: dist.ProcessGroup, target: int
+) -> None:
+    """Pack an unrelated adapter before the same document on both CP ranks."""
+    sizes = (4, 252, target)
+    x = torch.randn(1, sum(sizes), 128, device="cuda", dtype=torch.bfloat16)
+
+    def compute(neighbors: tuple[int, ...]) -> torch.Tensor:
+        order = (*neighbors, 2)
+        lengths = tuple(sizes[i] for i in order)
+        packed = PackedDocuments.from_lengths(lengths, x.device)
+        spans = document_zigzag_spans(lengths, group.size(), group.rank())
+        owned = torch.cat([torch.arange(i, j, device=x.device) for i, j in spans])
+        shard = ContextShard(
+            group, packed.position_ids[:, owned], packed, spans[0][0], sum(lengths)
+        )
+        ids = (owned >= sum(lengths) - target).long()
+        widths = tuple(n // group.size() for n in lengths)
+        routing = AdapterRouting.from_documents(
+            ids, widths, (0,) * len(neighbors) + (1,)
+        )
+
+        docs = x.split(sizes, dim=1)
+        rows = torch.cat([docs[i] for i in order], dim=1)[:, owned].requires_grad_()
+        with use_adapter_routing(routing):
+            out = layer(rows, context_parallel=shard)
+            with torch.no_grad():
+                scored = layer(rows, context_parallel=shard)
+            torch.testing.assert_close(out, scored, rtol=0, atol=0)
+        return out[:, -widths[-1] :].detach()
+
+    solo = compute(())
+    for neighbors in ((0, 1), (1, 0), (1,)):
+        torch.testing.assert_close(compute(neighbors), solo, rtol=0, atol=0)
+
+    # Also check chronological order against the unsharded sequence.
+    ids = torch.ones(target, device=x.device, dtype=torch.long)
+    packed = PackedDocuments.from_lengths((target,), x.device)
+    with torch.no_grad(), use_adapter_routing(AdapterRouting.from_tokens(ids, ids, 2)):
+        full = layer(x[:, -target:], packed=packed)
+    spans = document_zigzag_spans((target,), group.size(), group.rank())
+    expected = torch.cat([full[:, i:j] for i, j in spans], dim=1)
+    # CP and unsharded scans round their block boundaries differently.
+    error = (solo.float() - expected.float()).norm() / expected.float().norm()
+    assert error < 0.01
+
 
 @pytest.mark.gpu(sm_min=90)
 def test_packed_gated_delta() -> None:
     _compare(0, None)
+
+
+@pytest.mark.gpu(sm_min=80)
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+@pytest.mark.parametrize("trainable", [False, True])
+def test_gated_norm_is_independent_of_packed_row_count(
+    activation: str, trainable: bool
+) -> None:
+    torch.manual_seed(721)
+    # Adding a prefix crosses the 65,536-row boundary for the gate kernel.
+    # The target includes an incomplete tile and spans multiple tiles per
+    # program in a trainable gain's backward pass.
+    packed, target, heads, width = 1500, 409, 47, 128
+    eps = 1e-6
+    norm = torch.nn.RMSNorm(
+        width, eps=eps, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(False)
+    norm.weight.normal_(mean=1, std=0.25)
+    norm.requires_grad_(trainable)
+    x = torch.randn(1, packed, heads, width, device="cuda", dtype=torch.bfloat16)
+    z = torch.randn_like(x.flatten(-2))
+    dy = torch.randn_like(z)
+
+    rows = x[:, -target:].requires_grad_()
+    gate = z[:, -target:].requires_grad_()
+    output = gated_norm(rows, gate, norm, activation)
+    weights = (norm.weight,) if trainable else ()
+    inputs = (rows, gate, *weights)
+    grads = torch.autograd.grad(output, inputs, dy[:, -target:], retain_graph=True)
+    replay = torch.autograd.grad(output, inputs, dy[:, -target:])
+    torch.testing.assert_close(grads, replay, rtol=0, atol=0)
+    packed_output = gated_norm(x, z, norm, activation)
+    torch.testing.assert_close(packed_output[:, -target:], output, rtol=0, atol=0)
+    solo = output, *grads
+
+    rows = x[:, -target:].float().requires_grad_()
+    gate = z[:, -target:].float().requires_grad_()
+    normalized = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + eps)
+    scale = torch.nn.functional.silu(gate) if activation == "silu" else gate.sigmoid()
+    weight = norm.weight.float()
+    expected = (normalized * weight).flatten(-2) * scale
+    inputs = (rows, gate, weight) if trainable else (rows, gate)
+    reference = torch.autograd.grad(expected, inputs, dy[:, -target:].float())
+    for got, want in zip(solo, (expected, *reference), strict=True):
+        torch.testing.assert_close(got.float(), want, rtol=0.005, atol=1e-5)
 
 
 def _worker(rank: int, rendezvous: str) -> None:
@@ -142,6 +242,7 @@ def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous)
     try:
+        assert dist.group.WORLD is not None
         _compare(rank, dist.group.WORLD)
     finally:
         dist.destroy_process_group()

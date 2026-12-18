@@ -24,8 +24,10 @@ from .engine import (
     StepMetrics,
     StepResult,
     _deterministic_training,
+    _document_routing,
     _forward_batch,
     _invalid_adapter_slots,
+    _lora_batch,
     _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
@@ -38,6 +40,7 @@ from .engine import (
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp_layout import aligned_document_lengths
+from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .parallelism import (
@@ -51,6 +54,7 @@ if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
+DEFAULT_HEAD_CHUNK_SIZE = 4096
 DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
@@ -80,7 +84,12 @@ class ActivationCheckpointing(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class TrainingConfig:
-    """Execution settings shared by policy, reference and standalone training."""
+    """Execution settings shared by policy, reference and standalone training.
+
+    By default, Loom models chunk the built-in SFT loss and use full logits
+    for scoring and custom losses outside context parallelism. Set
+    head_chunk_size to a positive value to chunk all three, or 0 to disable.
+    """
 
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
@@ -378,15 +387,21 @@ class Trainer[Batch = dict]:
 
     @property
     def head_chunk_size(self) -> int:
+        """Effective number of target rows per GPU for each SFT head chunk."""
         if self.config.head_chunk_size is not None:
             return self.config.head_chunk_size
-        return (
-            getattr(self.model, "cp_head_chunk_size", 0)
-            if self.context_group is not None
-            else 0
-        )
+        return getattr(self.model, "default_head_chunk_size", 0)
 
-    def _prepare_batch(self, microbatch: object) -> tuple[dict, tuple[int, ...] | None]:
+    @property
+    def _score_head_chunk_size(self) -> int:
+        # Chunking changes the output from full logits to target log probabilities.
+        if self.config.head_chunk_size is None and self.context_group is None:
+            return 0
+        return self.head_chunk_size
+
+    def _prepare_batch(
+        self, microbatch: object
+    ) -> tuple[dict, tuple[int, ...] | None, AdapterRouting | None]:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Supply forward_fn for a custom batch type")
         (batch,), order = _order_step_documents(
@@ -403,7 +418,17 @@ class Trainer[Batch = dict]:
             length=prepared["input_ids"].numel() * self.config.parallelism.cp,
             cap=self.config.microbatch_tokens,
         )
-        return prepared, order[0] if order and batch is not microbatch else None
+        routing = _document_routing(
+            module,
+            batch,
+            prepared,
+            self.context_group,
+        )
+        return (
+            prepared,
+            order[0] if order and batch is not microbatch else None,
+            routing,
+        )
 
     @torch.no_grad()
     @_deterministic_training()
@@ -413,8 +438,11 @@ class Trainer[Batch = dict]:
             raise RuntimeError("Enter the Trainer context before scoring")
         if self.forward_fn is not None:
             return self.forward_fn(self.model, cast(Batch, microbatch))
-        batch, order = self._prepare_batch(microbatch)
-        output = _forward_batch(self.model, batch, self.head_chunk_size)
+        batch, order, routing = self._prepare_batch(microbatch)
+        with _lora_batch(self.model, batch, routing, sr_seed=None) as model_batch:
+            output = _forward_batch(
+                self.model, model_batch, self._score_head_chunk_size
+            )
         if order is None:
             return output
         assert isinstance(microbatch, Microbatch)
@@ -445,21 +473,26 @@ class Trainer[Batch = dict]:
             with _moe_replay(self.model):
                 return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
 
-        batch, _ = self._prepare_batch(microbatch)
+        batch, _, routing = self._prepare_batch(microbatch)
+        assert isinstance(microbatch, Microbatch)
         counts = _count_targets(batch, len(self._params))
-        with _moe_replay(self.model):
+        with (
+            _lora_batch(self.model, batch, routing, microbatch.sr_seed) as model_batch,
+            _moe_replay(self.model),
+        ):
             if loss_fn is None:
                 loss, value = _sft_objective(
-                    self.model, batch, self.head_chunk_size, 1.0
+                    self.model, model_batch, self.head_chunk_size, 1.0
                 )
                 result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
             else:
-                output = _forward_batch(self.model, batch, self.head_chunk_size)
+                output = _forward_batch(
+                    self.model, model_batch, self._score_head_chunk_size
+                )
                 result = loss_fn(output, cast(Batch, batch))
             log = _backward(result)
         self._counts.add_(counts)
         if self.loss_reduction == "sum":
-            assert isinstance(microbatch, Microbatch)
             self._native_slots.update(microbatch._slots or (0,))
         return log
 
@@ -844,14 +877,10 @@ def _require_idle(trainer: Trainer) -> None:
 
 
 @contextmanager
-def training_device(*, blackwell_only: bool = False) -> Generator[torch.device]:
+def training_device() -> Generator[torch.device]:
     """Bind this worker to its device and initialize the torchrun process group."""
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
-    family = require_training_gpu(device)
-    if blackwell_only and family != "blackwell":
-        raise ValueError(
-            "CuTe experts and native block-scaled compute require Blackwell"
-        )
+    require_training_gpu(device)
     torch.cuda.set_device(device)
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         # Peer workspaces register symmetric memory before the first collective.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -19,7 +19,7 @@ from .mixed_lora import mixed_mlp, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank as ExpertWeight
+    from ..kernels.moe.cute_mlp import ExpertBank
     from ..kernels.moe.native_peer import NativePeerPlan
     from ..kernels.moe.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
@@ -124,8 +124,6 @@ class MoEPlan:
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
-    _mixed_mlp: Callable[..., Tensor] | None = None
-    _kernel_options: dict[str, Any] = field(default_factory=dict)
     _peer: NativePeerPlan | None = None
     _replicas: ReplicaPool | None = None
 
@@ -158,8 +156,6 @@ def build_moe_plan(
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
-    local_mlp: Callable[..., Tensor] | None = None,
-    kernel_options: dict[str, Any] | None = None,
 ) -> MoEPlan:
     """Choose expert kernels and communication once, before forwarding any rows.
 
@@ -174,7 +170,7 @@ def build_moe_plan(
     activation = MoEActivation(activation)
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
-    if device.type != "cuda" or local_mlp is not None:
+    if device.type != "cuda":
         save_preactivation = None
     if group is not None and group.size() == 1:
         group = None
@@ -185,7 +181,7 @@ def build_moe_plan(
     peer_plan = None
     replicas = None
     if peer is not None:
-        if group is None or backend == "torch" or local_mlp is not None:
+        if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
         if (
             min(peer.tokens_per_rank, peer.hidden, peer.experts_per_rank, peer.topk)
@@ -208,8 +204,6 @@ def build_moe_plan(
             DType.FP8_BLOCK,
         ):
             raise ValueError("unsupported expert peer precision")
-        if kernel_options and peer.compute in (None, DType.MXFP4, DType.NVFP4):
-            raise ValueError("Mixed and FP4 peer routing own their kernel schedules")
         family = require_training_gpu(device)
         require_peer_access(group.size())
         peer_plan = prepare_native_peer_moe(
@@ -220,9 +214,8 @@ def build_moe_plan(
             hidden=peer.hidden,
             experts_per_rank=peer.experts_per_rank,
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-            # The generic fallback for trainable MXFP8 and custom kernels
-            # can stage a full hidden row on every incoming route.
-            compact=not kernel_options and peer.compute not in (None, DType.MXFP8),
+            # Trainable MXFP8 can stage a full hidden row on every incoming route.
+            compact=peer.compute not in (None, DType.MXFP8),
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,
@@ -236,15 +229,10 @@ def build_moe_plan(
             device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
         )
         backend = "cute" if sm100 and find_spec("quack") is not None else "torch"
-    use_mixed_mlp = local_mlp is None
-    if local_mlp is None:
-        if backend == "torch":
-            from ..kernels.moe.torch_mlp import torch_mlp as local_mlp
-
-            if kernel_options:
-                raise ValueError("a CuTe kernel schedule requires the cute backend")
-        else:
-            from ..kernels.moe.cute_mlp import routed_mlp as local_mlp
+    if backend == "torch":
+        from ..kernels.moe.torch_mlp import torch_mlp as local_mlp
+    else:
+        from ..kernels.moe.cute_mlp import routed_mlp as local_mlp
     return MoEPlan(
         group=group,
         activation=activation,
@@ -252,10 +240,8 @@ def build_moe_plan(
         save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
-        _mixed_mlp=mixed_mlp if use_mixed_mlp else None,
         _peer=peer_plan,
         _replicas=replicas,
-        _kernel_options=dict(kernel_options or {}),
     )
 
 
@@ -264,14 +250,13 @@ def run_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     *,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
-    events: dict[str, torch.cuda.Event] | None = None,
 ) -> Tensor:
     """Apply a prepared gated MoE to [tokens, hidden] rows and [tokens, k] routes.
 
@@ -305,12 +290,7 @@ def run_moe(
     batch = expert_batch(plan.group)
     if adapter_slots is not None and batch is None:
         validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
-    if events is not None:
-        events["start"] = torch.cuda.Event(enable_timing=True)
-        events["start"].record()
     if batch is not None and batch.replay is not None and torch.is_grad_enabled():
-        if events is not None:
-            raise ValueError("MoE replay requires layer profiling to be disabled")
         output = batch.replay.run(
             plan,
             states,
@@ -359,10 +339,9 @@ def run_moe(
             live_tokens=capture.live_tokens if capture is not None else None,
             max_tokens=capture.max_tokens if capture is not None else None,
         )
-        if not plan._kernel_options:
-            view.reload = ExpertReload.for_trainable(
-                pool, placement.replicas, gate_up, down
-            )
+        view.reload = ExpertReload.for_trainable(
+            pool, placement.replicas, gate_up, down
+        )
         gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
             placement.replicas,
             pool,
@@ -378,11 +357,7 @@ def run_moe(
             down, MXFP8TrainingWeight
         ):
             raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
-        if (
-            not plan._kernel_options
-            and isinstance(gate_up, PeerBank)
-            and isinstance(down, PeerBank)
-        ):
+        if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
             return native_peer_moe(
                 states,
                 expert_ids,
@@ -397,14 +372,13 @@ def run_moe(
                 adapter_slots=adapter_slots,
                 gate_up_bias=gate_up_bias,
                 down_bias=down_bias,
-                events=events,
             )
-    options = {**plan._kernel_options, "activation": plan.activation}
+    options: dict[str, Any] = {"activation": plan.activation}
     if plan.save_preactivation is not None and torch.is_grad_enabled():
         options["save_preactivation"] = plan.save_preactivation
-    if adapter_slots is not None and plan._mixed_mlp is not None:
-        options["backend"] = plan._backend
-        local_mlp = plan._mixed_mlp
+    if adapter_slots is not None:
+        options["backend"] = plan.backend
+        local_mlp = mixed_mlp
     if gate_up_bias is not None:
         options["gate_up_bias"] = gate_up_bias
     if down_bias is not None:
@@ -439,7 +413,6 @@ def run_moe(
         adapter_slots=adapter_slots,
         local_mlp=local_mlp,
         options=options,
-        events=events,
     )
 
 
@@ -447,23 +420,16 @@ def _grouped_routes(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
+    gate_up: ExpertBank,
+    down: ExpertBank,
     *,
     plan: MoEPlan,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, Any],
-    events: dict[str, torch.cuda.Event] | None,
 ) -> Tensor:
     """Group local rows by expert and adapter, then restore token order."""
-
-    def mark(name: str) -> None:
-        if events is not None:
-            event = torch.cuda.Event(enable_timing=True)
-            event.record()
-            events[name] = event
 
     adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
     top_k = expert_ids.size(1)
@@ -492,37 +458,29 @@ def _grouped_routes(
             return ordered_sum(returned, scores, order, slot_inverse)
         return CombineRows.apply(returned, order, slot_inverse, scores)
 
-    reduced = None
-    if lora is not None:
-        mark("A_start")
-        reduced = _project_source(states, lora, adapter_slots)
-        mark("A_end")
-    fuse_local = False
-    if plan._backend == "cute":
-        from ..kernels.moe.cute_mlp import routed_mlp
-
-        # Let the local kernel gather source rows inside the gate GEMM.
-        if local_mlp is routed_mlp:
-            options["local_routes"] = order, slot_inverse, top_k
-            # The router gradient needs the unweighted expert outputs. For narrow
-            # frozen experts keep W2's input instead, just like the peer path.
-            if (
-                "save_preactivation" in options
-                and states.size(0)
-                and scores.requires_grad
-                and lora is not None
-                and isinstance(down, Tensor)
-                and not down.requires_grad
-                and "down_bias" not in options
-                and down.size(-1) < down.size(-2)
-            ):
-                options["combine"] = combine
-            fuse_local = True
-    mark("dispatch_start")
+    reduced = _project_source(states, lora, adapter_slots) if lora is not None else None
+    # Only the single-adapter CuTe kernel gathers source rows inside the gate GEMM.
+    fuse_local = plan.backend == "cute" and adapter_slots is None
+    if fuse_local:
+        options["local_routes"] = order, slot_inverse, top_k
+        # The router gradient needs the unweighted expert outputs. For narrow
+        # experts keep W2's exact input instead, just like the peer path.
+        if (
+            "save_preactivation" in options
+            and states.size(0)
+            and scores.requires_grad
+            and isinstance(down, Tensor)
+            and (
+                (lora is not None and not down.requires_grad)
+                or (lora is None and down.requires_grad and top_k > 1)
+            )
+            and "down_bias" not in options
+            and down.size(-1) < down.size(-2)
+        ):
+            options["combine"] = combine
     with torch.profiler.record_function("loom.moe.dispatch"):
         local_x = states if fuse_local else dispatch(states)
         local_a = dispatch(reduced) if reduced is not None else None
-    mark("dispatch_end")
     local_y = local_mlp(
         local_x,
         expert_ends,

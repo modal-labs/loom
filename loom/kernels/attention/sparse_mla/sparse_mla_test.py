@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
@@ -68,3 +69,29 @@ def test_sparse_mla_gradients(h: int, d: int, context: int, topk: int) -> None:
         assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
     for a, b in zip(grads, repeated, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_sparse_mla_packed_prefix() -> None:
+    torch.manual_seed(347)
+    with torch.device("cuda"):
+        n, h, d = 138, 64, 576
+        q = torch.randn(n, h, d, dtype=torch.bfloat16)
+        kv = torch.randn(n, d, dtype=torch.bfloat16)
+        sinks = torch.full((h,), -torch.inf)
+        cols = torch.arange(n, dtype=torch.int32)[None]
+        indices = torch.where(cols <= torch.arange(n)[:, None], cols, -1)
+        expected = sparse_mla(q, kv, indices, sinks, d**-0.5)
+        for before, keys in ((22, 22), (177, 241), (64, 8192)):
+            out = sparse_mla(
+                F.pad(q, (0, 0, 0, 0, before, 0)),
+                F.pad(kv, (0, 0, keys, 0)),
+                F.pad(
+                    torch.where(indices >= 0, indices + keys, -1),
+                    (0, 0, before, 0),
+                    value=-1,
+                ),
+                sinks,
+                d**-0.5,
+            )
+            torch.testing.assert_close(out[before:], expected, rtol=0, atol=0)

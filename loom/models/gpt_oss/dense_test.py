@@ -41,9 +41,13 @@ def test_split_half_rotary_matches_bf16_forward_and_backward() -> None:
     )
 
 
-def test_replay_normalized_lora_inputs() -> None:
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm_min=90))]
+)
+def test_replay_normalized_lora_inputs(device: str) -> None:
     from transformers import GptOssConfig
 
+    from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
     from loom.layers.linear import (
         LoRALinear,
         project_attention_qkv,
@@ -54,16 +58,30 @@ def test_replay_normalized_lora_inputs() -> None:
     from .dense import RMSNorm
 
     torch.manual_seed(48)
-    norm = RMSNorm(GptOssConfig(hidden_size=16), torch.bfloat16).requires_grad_(False)
-    x = torch.randn(2, 11, 16, dtype=torch.bfloat16, requires_grad=True)
-    q_proj, k_proj, v_proj = (
-        LoRALinear(torch.nn.Linear(16, 16).bfloat16().requires_grad_(False), 3)
-        for _ in range(3)
-    )
+    routing = None
+    adapters = 1
+    if device == "cuda":
+        adapters = 2
+        slots = torch.arange(22, device=device).div(11, rounding_mode="floor")
+        routing = AdapterRouting.from_tokens(slots, slots, adapters)
+    with torch.device(device):
+        norm = RMSNorm(GptOssConfig(hidden_size=16), torch.bfloat16).requires_grad_(
+            False
+        )
+        x = torch.randn(2, 11, 16, dtype=torch.bfloat16, requires_grad=True)
+        q_proj, k_proj, v_proj = (
+            LoRALinear(
+                torch.nn.Linear(16, 16).bfloat16().requires_grad_(False),
+                3,
+                num_adapters=adapters,
+            )
+            for _ in range(3)
+        )
+        gate, up = (torch.randn(3, 16, requires_grad=True) for _ in range(2))
     qkv = q_proj, k_proj, v_proj
     for layer in qkv:
-        torch.nn.init.normal_(layer.lora_B.weight)
-    gate, up = (torch.randn(3, 16, requires_grad=True) for _ in range(2))
+        for i in range(adapters):
+            torch.nn.init.normal_(layer.adapter_for_slot(i).lora_B.weight)
     params = [
         x,
         gate,
@@ -83,7 +101,8 @@ def test_replay_normalized_lora_inputs() -> None:
             replay_lora_inputs() if replay else nullcontext(),
         ):
             attn = norm(x)
-            q, k, v = project_attention_qkv(attn, qkv)
+            with use_adapter_routing(routing):
+                q, k, v = project_attention_qkv(attn, qkv)
             residual = x + q + k + v
             mlp = norm(residual)
             out = _project_source(mlp.flatten(0, 1), (gate, gate, up, up, gate, up))

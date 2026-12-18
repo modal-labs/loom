@@ -31,19 +31,6 @@ def _groups(tokens: int, count: int) -> int:
     return (tokens + 3 * count) // 4 + 32 + 2 + 2
 
 
-def supports_relative_fa4_backward(
-    q: Tensor, bank: Tensor, lengths: tuple[int, ...]
-) -> bool:
-    """Additional constraints for a window that already used FA4 forward."""
-    rank, width = bank.shape
-    # The row packer uses one grid Z per document and four rank-16 rows
-    # per group. The callbacks use signed int32 indices into the bias.
-    elements = _groups(q.size(1), len(lengths)) * q.size(2) * (width + 4) * 4
-    return (
-        rank == 16 and len(lengths) <= 65535 and min(lengths) > 0 and elements < 2**31
-    )
-
-
 # On SM100, FA4 exposes four adjacent queries per backward callback when
 # using aux_scalars. An aux_tensor would force scalar loads and stores.
 # Each column corresponds to one key, and every valid score has one writer.
@@ -123,7 +110,7 @@ def _clear_missing_lags(
     idx = tl.program_id(0)
     doc = idx // ((W // 4) * H)
     k = idx // H % (W // 4)
-    h = idx % H
+    h = (idx % H).to(tl.int64)
     q0 = tl.load(CU + doc)
     qlen = tl.load(CU + doc + 1) - q0
     length = tl.load(CK + doc + 1) - tl.load(CK + doc)
@@ -146,7 +133,7 @@ def _clear_padding(DB: tl.tensor, M: tl.tensor, W: tl.constexpr) -> None:
     # propagate a NaN read from uninitialized memory.
     stride: tl.constexpr = 4 * (W + 4)
     idx = tl.program_id(0) * 2048 + tl.arange(0, 2048)
-    i = idx // 4
+    i = (idx // 4).to(tl.int64)
     tl.store(DB + (i + 1) * stride - 4 + idx % 4, 0.0, i < M)
 
 
@@ -159,12 +146,12 @@ def _relative_rows(
     H: tl.constexpr,
     BWD: tl.constexpr,
 ) -> None:
-    doc = tl.program_id(2)
+    doc = tl.program_id(0)
     h = tl.program_id(1)
     start = tl.load(CU + doc)
     end = tl.load(CU + doc + 1)
     group = (start + doc * 3 + 8) // 4
-    first = tl.program_id(0) * 64
+    first = tl.program_id(2) * 64
     if first < end - start:
         i = first * 16 + tl.arange(0, 1024)
         t = start + i // 16
@@ -186,13 +173,13 @@ def relative_fa4_backward(
     lse: Tensor,
     do: Tensor,
     dl: Tensor,
-    lengths: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Differentiate a packed local window with a frozen rank-16 lag table."""
     _, t, h, d = q.shape
     width = bank.size(1)
+    lengths, kv_lengths = zip(*pairs, strict=True)
     g = _groups(t, len(lengths))
-    kv_lengths = (lengths[0] + k.size(1) - t, *lengths[1:])
     cu = _offsets(lengths, q.device)
     ck = _offsets(kv_lengths, q.device)
     # A block-diagonal weight produces adjacent query lanes with the same
@@ -201,7 +188,8 @@ def relative_fa4_backward(
     for i in range(4):
         weight[i, :, 3 - i : width + 3 - i, i] = bank
     weight = weight.view(64, -1)
-    grid = (triton.cdiv(max(lengths), 64), h, len(lengths))
+    # A pack can contain more than 65,535 documents. Use grid X for them.
+    grid = (len(lengths), h, triton.cdiv(max(lengths), 64))
     grouped = rows.new_zeros((h * g, 64))
     _relative_rows[grid](rows, grouped, cu, g, h, False, num_warps=2)
     bias = grouped @ weight
@@ -251,7 +239,8 @@ def relative_fa4_backward(
         aux_scalars=(
             cutlass.Int64(bias.data_ptr()),
             cutlass.Int64(db.data_ptr()),
-            cutlass.Int32(g),
+            # The head stride, including guard rows, can exceed 2^31 elements.
+            cutlass.Int64(g),
         ),
         dlse=dl[0].T.contiguous(),
         config=config,

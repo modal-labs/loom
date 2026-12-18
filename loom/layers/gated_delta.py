@@ -14,18 +14,16 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.cp_exchange import left_halo
-from ..kernels.attention.gated_delta import gated_delta_rule, project_with_delta
+from ..kernels.attention.cp_exchange import HaloExchange
+from ..kernels.attention.recurrent import delta_rule, document_offsets
 from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
-from .context import contiguous_context
+from .context import SegmentedShard, contiguous_context
 from .linear import (
-    BF16Adapters,
     Linear,
     bf16_adapters,
     linear_flops,
-    project_lora_a,
     project_lora_qkv,
 )
 
@@ -34,6 +32,7 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     from ..engine import PackedDocuments
+    from ..kernels.attention.kda import KDAState
     from ..parallelism import ContextShard
 
 
@@ -48,16 +47,9 @@ class GatedDeltaConfig(Protocol):
     hidden_act: str
 
 
-@lru_cache(maxsize=64)
-def _cpu_offsets(lengths: tuple[int, ...], _inference: bool) -> Tensor:
-    # FLA caches chunk indices by tensor identity. Keep the same host copy
-    # across layers and avoid pulling document boundaries back from CUDA.
-    return torch.tensor(tuple(accumulate(lengths, initial=0)), device="cpu")
-
-
 @lru_cache(maxsize=8)
 def _conv_positions(
-    cu: Tensor | None,
+    cu: Tensor,
     tokens: int,
     prefix: int,
     stream: torch.cuda.Stream,
@@ -66,8 +58,6 @@ def _conv_positions(
     # RoPE IDs can be offset or clipped. Only physical document boundaries
     # determine which taps are visible. The first local document may span ranks.
     row = torch.arange(tokens, device=stream.device, dtype=torch.int32)
-    if cu is None:
-        return row
     doc = torch.bucketize(row, cu[1:], right=True)
     return row - torch.where(doc == 0, -prefix, cu[doc])
 
@@ -108,81 +98,132 @@ def _context(
     )
 
 
-def delta_inputs(
+def delta_scan(
     qkv: Tensor,
     weight: Tensor,
-    widths: tuple[int, int, int],
+    channels: tuple[int, int, int],
+    a: Tensor,
+    b: Tensor,
+    log_decay: Tensor,
+    dt_bias: Tensor,
+    key_dim: int,
+    value_dim: int,
     packed: PackedDocuments | None,
     cp: ContextShard | None,
-) -> tuple[tuple[Tensor, ...], Tensor | None, Tensor | None, FLACPContext | None]:
-    """Give the convolution and recurrent scan the same packed document boundaries."""
-    # FLA caches chunk indices by offset identity. Training cannot save
-    # inference tensors for backward, even when the pack lengths match.
+    *,
+    lower_bound: float | None = None,
+    state: KDAState | None = None,
+) -> Tensor:
+    """Convolve and scan the same packed row, including rectangular batches."""
+    batch, tokens = qkv.shape[:2]
+    qkv, a, b = (x.flatten(0, 1).unsqueeze(0) for x in (qkv, a, b))
     inference = torch.is_inference_mode_enabled()
     context = None
-    if cp is not None and cp.group.size() > 1:
+    group = cp.group if cp is not None and cp.group.size() > 1 else None
+    lengths = packed.physical_lengths if packed else (tokens,) * batch
+    if group is not None and cp is not None:
         if torch.is_grad_enabled() and not qkv.requires_grad:
-            # Dummy ranks must participate in the reverse exchanges too.
+            # Dummy ranks must participate in reverse exchanges too.
             qkv = qkv.requires_grad_()
-        context = _context(
-            packed.physical_lengths if packed else (cp.global_length,),
-            cp.contiguous_lengths,
-            cp.group,
-            torch.cuda.current_stream(qkv.device),
-            inference,
-        )
-        cu, cpu = context.cu_seqlens, context.cu_seqlens_cpu
-    else:
-        cu = packed.cu_seqlens if packed is not None else None
-        cpu = (
-            _cpu_offsets(packed.physical_lengths, inference)
-            if packed is not None
-            else None
-        )
+        if isinstance(cp, SegmentedShard):
+            lengths = cp.document_widths
+        elif (packed and len(lengths) > 1) or cp.widths != (tokens,) * group.size():
+            # Explicit contiguous shards can start and end in different
+            # documents, unlike the trainer's document-aware redistribution.
+            context = _context(
+                lengths if packed else (cp.global_length,),
+                cp.widths,
+                group,
+                torch.cuda.current_stream(qkv.device),
+                inference,
+            )
+            group = None
+        else:
+            lengths = (tokens,) * batch
 
-    inputs = _convolve(qkv, weight, widths, cp, context, cu, cpu)
-    return inputs, cu, cpu, context
+    if context is not None:
+        cu, cpu = context.cu_seqlens, context.cu_seqlens_cpu
+        assert cu is not None and cpu is not None
+    else:
+        cu, cpu = document_offsets(lengths, qkv.device)
+    q, k, v = _convolve(
+        qkv,
+        weight,
+        channels,
+        HaloExchange(
+            cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
+        ),
+        context,
+        cu,
+        cpu,
+    )
+    q, k, v = (
+        q.unflatten(-1, (-1, key_dim)),
+        k.unflatten(-1, (-1, key_dim)),
+        v.unflatten(-1, (-1, value_dim)),
+    )
+    if lower_bound is not None:
+        a = a.view_as(q)
+    out = delta_rule(
+        q,
+        k,
+        v,
+        a,
+        b,
+        log_decay,
+        dt_bias,
+        group,
+        lengths,
+        lower_bound=lower_bound,
+        state=state,
+        context=context,
+    )
+    return out.view(batch, tokens, *out.shape[2:])
 
 
 def _convolve(
     qkv: Tensor,
     weight: Tensor,
     widths: tuple[int, int, int],
-    cp: ContextShard | None,
+    exchange: HaloExchange,
     context: FLACPContext | None,
-    cu: Tensor | None,
-    cpu: Tensor | None,
+    cu: Tensor,
+    cpu: Tensor,
 ) -> tuple[Tensor, ...]:
     if (
         not weight.requires_grad
         and all(w % 128 == 0 for w in widths)
         and weight.size(-1) <= 8
     ):
-        positions = _conv_positions(
-            cu,
-            qkv.size(1),
-            (context.pre_num_conv_tokens or 0) if context is not None else 0,
-            torch.cuda.current_stream(qkv.device),
-            torch.is_inference_mode_enabled(),
+        positions = (
+            cu
+            if exchange.widths
+            else _conv_positions(
+                cu,
+                qkv.size(1),
+                (context.pre_num_conv_tokens or 0) if context is not None else 0,
+                torch.cuda.current_stream(qkv.device),
+                torch.is_inference_mode_enabled(),
+            )
         )
         return QKVConv.apply(
-            qkv.contiguous(), positions, weight.contiguous(), widths, cp
+            qkv.contiguous(), positions, weight.contiguous(), widths, exchange
         )
 
     from fla.modules.causal_conv1d import causal_conv1d
 
     initial_state = None
-    if context is not None:
-        # A short shard's convolution history can span multiple neighbors.
-        # Only the first document can inherit taps from the preceding shard.
-        taps = weight.size(-1)
-        halo = left_halo(qkv, taps - 1, cp)
-        if halo is not None:
-            assert cu is not None and context.pre_num_conv_tokens is not None
-            n = min(context.pre_num_conv_tokens, taps - 1)
-            initial_state = torch.nn.functional.pad(
-                halo[:, taps - 1 - n :].transpose(1, 2),
-                (taps - n, 0, 0, 0, 0, len(cu) - 2),
+    halo = exchange.fetch(qkv)
+    if halo is not None:
+        if context is None:
+            initial_state = F.pad(halo.transpose(1, 2), (1, 0))
+        else:
+            # Only the first local document can inherit taps on an uneven shard.
+            assert context.pre_num_conv_tokens is not None
+            n = min(context.pre_num_conv_tokens, exchange.size)
+            initial_state = F.pad(
+                halo[:, exchange.size - n :].transpose(1, 2),
+                (exchange.size + 1 - n, 0, 0, 0, 0, len(cu) - 2),
             )
     convolve = cast(Callable[..., tuple[Tensor, Tensor | None]], causal_conv1d)
     mixed, _ = convolve(
@@ -197,6 +238,18 @@ def _convolve(
 
 
 def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Tensor:
+    if out.is_cuda and out.dtype == z.dtype == torch.bfloat16:
+        from ..kernels.attention.gated_norm import GatedNorm
+
+        # FLA autotunes its reduction over buckets of 65,536 head rows.
+        return GatedNorm.apply(
+            out.contiguous(),
+            z.contiguous(),
+            norm.weight.contiguous(),
+            norm.eps,
+            activation != "sigmoid",
+        ).flatten(-2)
+
     from fla.modules.norm.fused_norm_gate import rms_norm_gated
 
     # FLA supports bias-free RMSNorm despite its non-optional bias annotation.
@@ -210,15 +263,6 @@ def gated_norm(out: Tensor, z: Tensor, norm: nn.RMSNorm, activation: str) -> Ten
         eps=norm.eps,
     )
     return gated.flatten(-2)
-
-
-def _project_with_adapters(
-    x: Tensor, factors: BF16Adapters, lows: tuple[Tensor, ...]
-) -> Tensor:
-    if len(lows) == 1:
-        delta = F.linear(lows[0], factors.b[0]).view(*x.shape[:-1], -1)
-        return project_with_delta(x, factors.weight, delta)
-    return factors.project(x.flatten(0, -2), lows).view(*x.shape[:-1], -1)
 
 
 class GatedDeltaNet(nn.Module):
@@ -274,11 +318,11 @@ class GatedDeltaNet(nn.Module):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
-        with contiguous_context(context_parallel) as layout:
-            out = self._contiguous(
-                layout.to_contiguous(hidden_states), packed, layout.shard
-            )
-            return layout.restore(out)
+        layout = contiguous_context(context_parallel)
+        out = self._contiguous(
+            layout.to_contiguous(hidden_states), packed, layout.shard
+        )
+        return layout.restore(out)
 
     def _contiguous(
         self,
@@ -288,13 +332,19 @@ class GatedDeltaNet(nn.Module):
     ) -> Tensor:
         packed = context_documents(hidden_states, packed, cp)
         qkv, a, b, z = self._inputs(hidden_states)
-        if cp is not None and hidden_states.size(0) > 1:
-            # FLA CP operates on one packed stream at a time.
-            rows = zip(qkv.split(1), a.split(1), b.split(1), strict=True)
-            out = torch.cat([self._scan(x, g, beta, None, cp) for x, g, beta in rows])
-        else:
-            out = self._scan(qkv, a, b, packed, cp)
-
+        out = delta_scan(
+            qkv,
+            self.conv1d.weight,
+            self.widths,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            self.head_k_dim,
+            self.head_v_dim,
+            packed,
+            cp,
+        )
         if z is not None:
             return self._project_output(out, z)
 
@@ -312,62 +362,14 @@ class GatedDeltaNet(nn.Module):
         return self._gate(hidden_states, out)
 
     def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-        if (
-            x.is_cuda
-            and x.dtype == torch.bfloat16
-            and not torch.is_autocast_enabled("cuda")
-        ):
-            routing = current_adapter_routing()
-            if routing is not None and len(routing.spans) > 1:
-                # Keep each frozen gate as one GEMM over the entire shard, even
-                # for very short spans. Only the low-rank projections are grouped.
-                qkv_out, decay, update, gate = project_lora_qkv(
-                    x,
-                    (self.in_proj_qkv, self.in_proj_a, self.in_proj_b, self.in_proj_z),
-                )
-                return qkv_out, decay, update, gate
-            rows = x.flatten(0, -2)
-            qkv = bf16_adapters(self.in_proj_qkv, rows.size(0))
-            z = bf16_adapters(self.in_proj_z, rows.size(0))
-            a = bf16_adapters(self.in_proj_a, rows.size(0))
-            b = bf16_adapters(self.in_proj_b, rows.size(0))
-            if qkv is not None and z is not None and a is not None and b is not None:
-                # A contiguous CP shard often sees just one of the adapters.
-                factors = qkv.a[0], a.a[0], b.a[0], z.a[0], a.weight, b.weight
-                uq, ua, ub, uz, decay, update = project_lora_a(
-                    x, torch.cat(factors)
-                ).split([w.size(0) for w in factors], -1)
-                return (
-                    project_with_delta(x, qkv.weight, F.linear(uq, qkv.b[0])),
-                    decay + F.linear(ua, a.b[0]),
-                    update + F.linear(ub, b.b[0]),
-                    project_with_delta(x, z.weight, F.linear(uz, z.b[0])),
-                )
+        if current_adapter_routing() is not None:
+            # Folding frozen gates into A based on the number of slots would
+            # change the input gradient's reduction order.
+            qkv, a, b, z = project_lora_qkv(
+                x, (self.in_proj_qkv, self.in_proj_a, self.in_proj_b, self.in_proj_z)
+            )
+            return qkv, a, b, z
         return self.in_proj_qkv(x), self.in_proj_a(x), self.in_proj_b(x), None
-
-    def _scan(
-        self,
-        qkv: Tensor,
-        a: Tensor,
-        b: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-    ) -> Tensor:
-        (q, k, v), cu, cpu, context = delta_inputs(
-            qkv, self.conv1d.weight, self.widths, packed, cp
-        )
-        return gated_delta_rule(
-            q.unflatten(-1, (-1, self.head_k_dim)),
-            k.unflatten(-1, (-1, self.head_k_dim)),
-            v.unflatten(-1, (-1, self.head_v_dim)),
-            a,
-            b,
-            self.A_log,
-            self.dt_bias,
-            cu,
-            cpu,
-            context,
-        )
 
     def _project_output(self, out: Tensor, z: Tensor) -> Tensor:
         # Keep the gate preactivation. Only the adapter A gradient needs the
@@ -378,12 +380,19 @@ class GatedDeltaNet(nn.Module):
 
                 def prepare(out: Tensor, z: Tensor) -> tuple[Tensor, ...]:
                     gated = self._normalize(out, z)
-                    return gated, *adapter.project_a(gated.flatten(0, -2))
+                    return gated, adapter.project_a(gated.flatten(0, -2))
 
-                gated, *lows = checkpoint(
-                    prepare, out, z, use_reentrant=False, preserve_rng_state=False
+                gated, low = checkpoint(
+                    prepare,
+                    out,
+                    z,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                    context_fn=checkpoint_adapter_context,
                 )
-                return _project_with_adapters(gated, adapter, tuple(lows))
+                return adapter.project(gated.flatten(0, -2), low).view(
+                    *gated.shape[:-1], -1
+                )
         return self.out_proj(self._normalize(out, z))
 
     def _gate(self, hidden_states: Tensor, out: Tensor) -> Tensor:
