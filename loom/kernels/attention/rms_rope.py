@@ -29,6 +29,7 @@ def _rms_rope(
     HALF: tl.constexpr,
     ROTARY: tl.constexpr,
     ZERO_CENTERED: tl.constexpr,
+    SCALAR_GAIN: tl.constexpr,
 ) -> None:
     cols = tl.arange(0, HALF)
     # For partial RoPE, pair the two halves of the rotary prefix, then
@@ -36,8 +37,11 @@ def _rms_rope(
     half_rot: tl.constexpr = ROTARY // 2
     first = (cols // half_rot) * ROTARY + cols % half_rot
     second = first + half_rot
-    w0 = tl.load(gain + first, cols < DIM // 2, 0).to(tl.float32)
-    w1 = tl.load(gain + second, cols < DIM // 2, 0).to(tl.float32)
+    if gain is None:
+        w0, w1 = SCALAR_GAIN, SCALAR_GAIN
+    else:
+        w0 = tl.load(gain + first, cols < DIM // 2, 0).to(tl.float32)
+        w1 = tl.load(gain + second, cols < DIM // 2, 0).to(tl.float32)
     if ZERO_CENTERED:
         w0 += 1.0
         w1 += 1.0
@@ -119,7 +123,8 @@ def _rms_rope(
 
 def _run(
     x: Tensor,
-    gain: Tensor,
+    gain: Tensor | None,
+    scalar_gain: float,
     eps: float,
     cos: Tensor | None,
     sin: Tensor | None,
@@ -128,7 +133,7 @@ def _run(
     need_gain_grad: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     dim = x.size(-1)
-    heads = x.size(-2) if cos is not None else 1
+    heads = x.size(-2) if x.ndim == 4 else 1
     block_h = min(8, next_power_of_2(heads))
     tiles = x.numel() // (dim * heads) * triton.cdiv(heads, block_h)
     # Bound temporary storage independently of sequence length.
@@ -154,16 +159,21 @@ def _run(
         next_power_of_2(dim // 2),
         cos.size(-1) if cos is not None else dim,
         zero_centered,
+        scalar_gain,
         # RoPE rounds each BF16 product before adding. Contracting them to an
         # FMA changes about a quarter of the output elements on Blackwell.
         enable_fp_fusion=cos is None,
     )
-    return out, partials.sum(0).to(gain.dtype) if partials is not None else None
+    if partials is not None:
+        assert gain is not None
+        return out, partials.sum(0).to(gain.dtype)
+    return out, None
 
 
-class _RMSCtx(FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None]):
+class _RMSCtx(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
     eps: float
     zero_centered: bool
+    scalar_gain: float
 
 
 class _RMSNorm(Function):
@@ -171,7 +181,7 @@ class _RMSNorm(Function):
     def forward(
         ctx: _RMSCtx,
         x: Tensor,
-        gain: Tensor,
+        gain: Tensor | float,
         eps: float,
         cos: Tensor | None,
         sin: Tensor | None,
@@ -179,8 +189,10 @@ class _RMSNorm(Function):
     ) -> Tensor:
         ctx.eps = eps
         ctx.zero_centered = zero_centered
-        ctx.save_for_backward(x, gain, cos, sin)
-        return _run(x, gain, eps, cos, sin, zero_centered)[0]
+        weight = gain if isinstance(gain, Tensor) else None
+        ctx.scalar_gain = 1.0 if isinstance(gain, Tensor) else gain
+        ctx.save_for_backward(x, weight, cos, sin)
+        return _run(x, weight, ctx.scalar_gain, eps, cos, sin, zero_centered)[0]
 
     @staticmethod
     def backward(
@@ -190,6 +202,7 @@ class _RMSNorm(Function):
         dx, dg = _run(
             x,
             gain,
+            ctx.scalar_gain,
             ctx.eps,
             cos,
             sin,
@@ -202,27 +215,28 @@ class _RMSNorm(Function):
 
 def rms_norm(
     x: Tensor,
-    gain: Tensor,
+    gain: Tensor | float,
     eps: float,
     *,
     rotary: tuple[Tensor, Tensor] | None = None,
     zero_centered: bool = False,
 ) -> Tensor:
-    """Normalize [B,T,H,D], optionally rotating a prefix of width R dividing D."""
-    if (
-        not x.is_cuda
-        or x.dtype != torch.bfloat16
-        or x.size(-1) % 2
-        or gain.shape != (x.size(-1),)
-        or (
-            gain.dtype != x.dtype
-            and not (zero_centered and gain.dtype == torch.float32)
-        )
-        or gain.device != x.device
-    ):
-        raise ValueError(
-            "Expected even-width CUDA BF16 inputs and a matching gain (FP32 allowed for zero-centered RMSNorm)"
-        )
+    """Normalize with a fixed scalar or learned vector before optional split-half RoPE."""
+    if not x.is_cuda or x.dtype != torch.bfloat16 or x.size(-1) % 2:
+        raise ValueError("Expected even-width CUDA BF16 inputs")
+    if isinstance(gain, Tensor):
+        if (
+            gain.shape != (x.size(-1),)
+            or (
+                gain.dtype != x.dtype
+                and not (zero_centered and gain.dtype == torch.float32)
+            )
+            or gain.device != x.device
+        ):
+            raise ValueError(
+                "Expected a matching gain (FP32 allowed for zero-centered RMSNorm)"
+            )
+        gain = gain.contiguous()
     cos = sin = None
     if rotary is not None:
         cos, sin = rotary
@@ -242,6 +256,4 @@ def rms_norm(
         ):
             raise ValueError("Expected frozen, matching split-half BF16 rotary tables")
         cos, sin = cos.contiguous(), sin.contiguous()
-    return _RMSNorm.apply(
-        x.contiguous(), gain.contiguous(), eps, cos, sin, zero_centered
-    )
+    return _RMSNorm.apply(x.contiguous(), gain, eps, cos, sin, zero_centered)

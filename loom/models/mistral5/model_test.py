@@ -10,12 +10,10 @@ from torch import Tensor
 
 from loom import BlockScaledTensor, LoRAConfig
 from loom.checkpoint import save_adapter
-from loom.engine import PackedDocuments
 from loom.layers.linear import LoRALinear
 from loom.models import build_model
-from loom.models._testing_batch_invariance import MISTRAL5_CONFIG, make_model
+from loom.models._testing_batch_invariance import MISTRAL5_CONFIG
 from loom.models.vision import VisionEncoder
-from loom.train import ActivationCheckpointing
 
 from .attention import Attention
 from .loader import INDEX, _checkpoint_key, load_weights
@@ -162,39 +160,3 @@ def test_residual_adjoint() -> None:
         return tuple(t.cpu() for t in (y, *grads))
 
     torch.testing.assert_close(evaluate("cuda"), evaluate("cpu"), rtol=2e-6, atol=2e-6)
-
-
-@pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize(
-    "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
-)
-def test_packed_update_replay(policy: ActivationCheckpointing) -> None:
-    from loom import Microbatch, Trainer, TrainingConfig
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    config = TrainingConfig(microbatch_tokens=512, activation_checkpointing=policy)
-    batch = Microbatch(
-        input_ids=(torch.arange(386, device=device) * 19 % 1024)[None],
-        packed=PackedDocuments.from_lengths((113, 273), device),
-        adapter_slots=torch.tensor([0, 1], device=device),
-        sr_seed=123,
-    )
-
-    def run() -> tuple[Tensor, ...]:
-        model = make_model("mistral5", device)
-        with Trainer(model, config) as trainer:
-            loss = trainer.forward_backward(batch)["loss_sum"]
-            params = [p for p in model.parameters() if p.grad is not None]
-            grads = torch.cat([p.grad.flatten() for p in params if p.grad is not None])
-            before = torch.cat([p.detach().flatten() for p in params])
-            trainer.optim_step()
-            updated = torch.cat([p.detach().flatten() for p in params])
-            assert torch.isfinite(grads).all()
-            assert not torch.equal(before, updated)
-            return loss, grads, updated
-
-    first, second = run(), run()
-    for a, b in zip(first, second, strict=True):
-        assert torch.equal(
-            a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)
-        )

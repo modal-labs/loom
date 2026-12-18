@@ -1,4 +1,4 @@
-"""Apply a zero-valued attention sink and a sigmoid gate with one BF16 rounding."""
+"""Per-channel sigmoid gates for attention, with optional attention sinks."""
 
 from __future__ import annotations
 
@@ -8,6 +8,25 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
+
+
+def _gate(output: Tensor, gate: Tensor) -> Tensor:
+    # Fix the head width so Inductor can vectorize even interleaved gates.
+    if torch.compiler.is_compiling():
+        torch._dynamo.mark_static(gate, -1)
+        torch._dynamo.mark_static(output, -1)
+    return output * gate.sigmoid()
+
+
+_compiled_gate = torch.compile(
+    _gate, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
+)
+
+
+def sigmoid_gate(output: Tensor, gate: Tensor) -> Tensor:
+    """Gate attention per channel, rounding the sigmoid before multiplication."""
+    apply_gate = _compiled_gate if gate.is_cuda else _gate
+    return apply_gate(output.view_as(gate), gate).flatten(-2)
 
 
 @triton.jit

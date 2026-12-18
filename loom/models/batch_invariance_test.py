@@ -16,6 +16,7 @@ from loom.kernels.attention.cp.layout import (
     aligned_document_lengths,
     document_zigzag_spans,
 )
+from loom.train import ActivationCheckpointing
 
 from ._testing_batch_invariance import make_model
 
@@ -144,6 +145,7 @@ def _layout_id(arg: str | Parallelism) -> str:
         ("qwen3", _CP2),
         ("qwen3-fp8", _CP2),
         ("qwen3.5", _CP2),
+        ("muse-glimmer-1.5", _CP2),
         ("qwen3.5-moe", _CP_EP),
         ("gpt-oss", _CP_EP),
         pytest.param("qwen4", _CP_EP, marks=_SM100),
@@ -170,6 +172,7 @@ def test_distributed_packing_and_prefix(
         "qwen3",
         "qwen3-fp8",
         "qwen3.5",
+        "muse-glimmer-1.5",
         "gpt-oss",
         pytest.param("inkling", marks=_SM100),
         pytest.param("gpt-oss-mxfp4", marks=_BLACKWELL),
@@ -250,3 +253,38 @@ def test_expert_rounding_seed_controls_only_gradients(
         if rounding == "stochastic":
             unseeded = Microbatch(ids)
             assert not torch.equal(gradients(unseeded), gradients(unseeded))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5"])
+@pytest.mark.parametrize(
+    "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
+)
+def test_packed_update_replay(name: str, policy: ActivationCheckpointing) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    config = TrainingConfig(microbatch_tokens=512, activation_checkpointing=policy)
+    batch = Microbatch(
+        input_ids=(torch.arange(386, device=device) * 19 % 1024)[None],
+        packed=PackedDocuments.from_lengths((113, 273), device),
+        adapter_slots=torch.tensor([0, 1], device=device),
+        sr_seed=123,
+    )
+
+    def run() -> tuple[Tensor, ...]:
+        model = make_model(name, device)
+        with Trainer(model, config) as trainer:
+            loss = trainer.forward_backward(batch)["loss_sum"]
+            params = [p for p in model.parameters() if p.grad is not None]
+            grads = torch.cat([p.grad.flatten() for p in params if p.grad is not None])
+            before = torch.cat([p.detach().flatten() for p in params])
+            trainer.optim_step()
+            updated = torch.cat([p.detach().flatten() for p in params])
+            assert torch.isfinite(grads).all()
+            assert not torch.equal(before, updated)
+            return loss, grads, updated
+
+    first, second = run(), run()
+    for a, b in zip(first, second, strict=True):
+        assert torch.equal(
+            a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)
+        )

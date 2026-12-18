@@ -25,6 +25,7 @@ class _HeadContext(
     ]
 ):
     softcap: float | None
+    logit_scale: float
     use_quack: bool
 
 
@@ -39,6 +40,7 @@ class HeadLogprobs(Function):
         bias: Tensor | None,
         labels: Tensor | None,
         softcap: float | None,
+        logit_scale: float,
         low: Tensor | None,
         b: Tensor | None,
         ends: Tensor | None,
@@ -84,8 +86,11 @@ class HeadLogprobs(Function):
         if labels.ndim == 1:
             labels = labels[:, None]
         with torch.cuda.device(inputs.device):
-            stats = _logprobs(logits, labels, out, softcap=softcap)
+            stats = _logprobs(
+                logits, labels, out, softcap=softcap, logit_scale=logit_scale
+            )
         ctx.softcap = softcap
+        ctx.logit_scale = logit_scale
         ctx.save_for_backward(features, weight, logits, labels, stats, low, b, ends)
         return out
 
@@ -109,6 +114,7 @@ class HeadLogprobs(Function):
                     upstream.contiguous(),
                     grad,
                     softcap=ctx.softcap,
+                    logit_scale=ctx.logit_scale,
                 )
         dlow = db = None
         if b is not None:
@@ -129,4 +135,4 @@ class HeadLogprobs(Function):
             dx = grad @ weight
         dw = grad.T @ features if features is not None else None
         dbias = grad.sum(0) if ctx.needs_input_grad[2] else None
-        return dx, dw, dbias, None, None, dlow, db, None
+        return dx, dw, dbias, None, None, None, dlow, db, None

@@ -7,6 +7,31 @@ from .rms_rope import rms_norm
 
 
 @pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("rotate", [False, True])
+def test_fixed_gain_before_rotary(rotate: bool) -> None:
+    torch.manual_seed(325)
+    x = torch.randn(2, 17, 8, 128, device="cuda", dtype=torch.bfloat16)
+    x.requires_grad_()
+    angles = torch.randn(1, 17, 64, device=x.device).repeat(1, 1, 2)
+    cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+    # A BF16 gain would round to 3.875 before scaling the normalized query.
+    actual = rms_norm(x, 3.87, 1e-5, rotary=(cos, sin) if rotate else None)
+    y = x.float()
+    expected = (y * (y.square().mean(-1, keepdim=True) + 1e-5).pow(-0.5)).to(x.dtype)
+    expected = expected * 3.87
+    if rotate:
+        left, right = expected.chunk(2, dim=-1)
+        expected = (
+            expected * cos[:, :, None] + torch.cat((-right, left), -1) * sin[:, :, None]
+        )
+    dy = torch.randn_like(x)
+    (dx,) = torch.autograd.grad(actual, x, dy)
+    (reference,) = torch.autograd.grad(expected, x, dy)
+    for got, want in ((actual, expected), (dx, reference)):
+        assert (got.float() - want.float()).norm() < 0.001 * want.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("train_gain", [False, True])
 def test_partial_rotary_zero_centered_rms(train_gain: bool) -> None:
     torch.manual_seed(123)

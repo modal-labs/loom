@@ -149,6 +149,10 @@ def _chat_encoder(tokenizer: ChatTokenizer) -> ChatEncoder:
     markers = tokenizer.get_added_vocab().keys()
     if {"<|channel|>", "<|return|>"} <= markers:
         return _harmony_encoder(tokenizer)
+    if {"<|start|>", "<|message|>", "<|eot|>"} <= markers:
+        # The Muse Glimmer prompt ends at the role. The model generates
+        # the recipient (to=user), message delimiter, response and stop token.
+        return _delimited_encoder(tokenizer, "<|start|>assistant", "<|eot|>")
     if {"<|message_model|>", "<|content_model_end_sampling|>"} <= markers:
         # Inkling generates the model role itself.
         return _delimited_encoder(

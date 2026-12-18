@@ -6,9 +6,7 @@ from typing import Protocol
 
 from torch import Tensor, nn
 
-from loom.flops import FlopBatch, FlopCount
 from loom.layers.gated_mlp import gated_mlp
-from loom.layers.linear import linear_flops
 from loom.numerics import DType
 
 
@@ -35,13 +33,3 @@ class MLP(nn.Module):
             self.down_proj,
             save_preactivation=self.save_preactivation,
         )
-
-
-def mlp_flops(batch: FlopBatch, width: int, mid: int, input_grad: bool) -> FlopCount:
-    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
-    up = linear_flops(batch, width, mid, rank=rank, input_grad=input_grad)
-    return (
-        up
-        + up
-        + linear_flops(batch, mid, width, rank=rank, input_grad=bool(up.backward))
-    )

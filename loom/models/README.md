@@ -24,6 +24,7 @@ Hugging Face revision.
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
+| [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -39,13 +40,15 @@ expert assignments so routing skew doesn't increase saved preactivation memory.
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
-rank-32 LoRA and about a million input tokens per step. Timing includes
-forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
-against dense BF16 peak.
+rank-32 LoRA. Timing includes forward, backward and AdamW after warmup.
+MFU counts unpadded model FLOPs against dense BF16 peak.
 
-Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and
-Mistral 5 use Project Gutenberg excerpts. The other models use ShareGPT.
-The microbatch size bounds the context length, subject to the checkpoint limit.
+Most runs use about a million input tokens per step with document lengths
+roughly uniform in `[512, context]`. Kimi, GLM and Mistral 5 use Project
+Gutenberg excerpts. [Muse Glimmer 1.5](#muse-glimmer-15) uses one synthetic
+sequence per microbatch and 64K or 256K input tokens per step. The remaining
+models use ShareGPT. The microbatch size bounds the context length, subject
+to the checkpoint limit.
 
 ### Saved preactivations
 
@@ -69,6 +72,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
 
 ### Whole-layer checkpointing
 
@@ -85,13 +90,15 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 16.83% | 5,048 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
 The whole-layer examples below use `modal_bench` on Blackwell. Set
 `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
-root. Supply a [token file](../token_file.py) for each preset. For a shorter
-ShareGPT sample, run the following with the same model and CP degree.
+root. For runs with real documents, supply a [token file](../token_file.py)
+for each preset. For a shorter ShareGPT sample, run the following with the
+same model and CP degree.
 
 ```bash
 uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
@@ -325,3 +332,41 @@ and interleave gated delta products with sparse multi-query attention.
 LoRA adapts the mixer projections, dense and shared MLPs, latent expert
 projections and output head. The routed experts stay frozen in MXFP4
 and use MXFP8 inputs and input gradients.
+
+## Muse Glimmer 1.5
+
+Use `--model muse-glimmer-1.5` for the [BF16 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B).
+The dense decoder uses gated grouped-query attention. Each group of four
+layers has three 2,048-token sliding windows with RoPE and one global layer
+without RoPE. Use CP and FSDP to distribute training and leave EP at 1.
+
+LoRA covers the query, key, value, gate and output projections, the SwiGLU
+MLP and the output head. Use `--lora-rank 0` to train the whole text model.
+The still-image encoder stays frozen. Pass the chat template's single
+`<|patch|>` placeholder to `VisionEncoder.encode`, which adds the image
+delimiters and expands the patch tokens.
+
+The [16K and 32K runs](#saved-preactivations) save preactivations and
+process 64K tokens per step. The [256K run](#whole-layer-checkpointing)
+checkpoints whole layers and processes one sequence per step. All three
+measure three steps after two warmups.
+
+To reproduce these runs, set `LOOM_HF_VOLUME` to a volume containing the
+pinned checkpoint. Add `--trace-dir traces/muse-glimmer-1.5` to any run to
+collect a Perfetto trace.
+
+```bash
+export LOOM_HF_VOLUME=your-hf-cache
+LOOM_GPU=B300:1 uv run modal run -m modal_bench::main \
+    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --seq-len 16384 --microbatches 4 --warmup 2 --steps 3
+
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --cp 2 --fsdp 2 --seq-len 32768 --microbatches 2 --warmup 2 --steps 3
+
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
+    --activation-checkpointing layer
+```

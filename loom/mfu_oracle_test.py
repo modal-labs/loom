@@ -1,14 +1,18 @@
-"""Check GPT-OSS useful FLOPs against the actual eager forward and backward."""
+"""Check useful FLOPs against the actual eager forward and backward."""
+
+from __future__ import annotations
 
 import pytest
 import torch
 from torch.utils.flop_counter import FlopCounterMode
 
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, small_muse_glimmer_config
 from loom.flops import FlopBatch
 from loom.layers.lora_config import LoRAConfig
+from loom.models.muse_glimmer.model import MuseGlimmer
 
 
+@pytest.mark.parametrize("architecture", ["gpt-oss", "muse-glimmer"])
 @pytest.mark.parametrize(
     "config",
     [
@@ -20,16 +24,24 @@ from loom.layers.lora_config import LoRAConfig
     ],
     ids=["full", "all", "attention", "mlp", "head"],
 )
-def test_useful_flops_match_native_eager_trace(config: LoRAConfig | None) -> None:
+def test_useful_flops_match_native_eager_trace(
+    architecture: str, config: LoRAConfig | None
+) -> None:
     torch.manual_seed(17)
-    model = build_test_gpt_oss(lora_adapters=[config] if config else None)
+    if architecture == "gpt-oss":
+        model = build_test_gpt_oss(lora_adapters=[config] if config else None)
+        model.model.config.sliding_window = 3
+        model.model.layers[0].self_attn.sliding_window = 3
+    else:
+        model = MuseGlimmer(
+            small_muse_glimmer_config(), device="cpu", dtype=torch.float32
+        )
+        if config:
+            model.attach_adapters((config,))
     ids = torch.randint(model.vocab_size, (2, 7))
     # A length-7 causal mask hides 21 future pairs. A three-token window
     # masks another 1+2+3+4 pairs in the first layer.
     masked_pairs = [(31, 49), (21, 49)]
-    # Exercise both sliding-window and full attention with short sequences.
-    model.model.config.sliding_window = 3
-    model.model.layers[0].self_attn.sliding_window = 3
     with FlopCounterMode(display=False) as counter:
         hidden = model.forward_hidden(ids)
         loss = model.lm_head(hidden[:, :-1].contiguous()).sum()

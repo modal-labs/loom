@@ -32,12 +32,17 @@ def validate_head(width: int, vocab_size: int | None, softcap: float | None) -> 
 
 
 def finalize_logits(
-    logits: Tensor, vocab_size: int | None, softcap: float | None
+    logits: Tensor,
+    vocab_size: int | None,
+    softcap: float | None,
+    logit_scale: float = 1.0,
 ) -> Tensor:
     """Exclude padding before scoring, including for heads without out_features."""
     vocab = validate_head(logits.size(-1), vocab_size, softcap)
     if vocab != logits.size(-1):
         logits = logits[..., :vocab]
+    if logit_scale != 1.0:
+        logits = logits.float() * logit_scale
     if softcap is not None:
         logits = softcap * torch.tanh(logits.float() / softcap)
     return logits
@@ -78,6 +83,7 @@ def project_head(
     *,
     vocab_size: int | None = None,
     softcap: float | None = None,
+    logit_scale: float = 1.0,
 ) -> Tensor:
     """Project to FP32 logits or compute selected logprobs for the given labels."""
     from ..kernels.grouped_linear import grouped_linear
@@ -99,7 +105,9 @@ def project_head(
         b = b[:, :vocab_size].bfloat16()
         if pad := -vocab_size % 8:
             b = F.pad(b, (0, 0, 0, pad))
-    return HeadLogprobs.apply(rows, weight, bias, labels, softcap, low, b, ends)
+    return HeadLogprobs.apply(
+        rows, weight, bias, labels, softcap, logit_scale, low, b, ends
+    )
 
 
 class _ChunkedSFTLoss(torch.autograd.Function):
@@ -174,6 +182,7 @@ def chunked_target_logprobs(
     target_mask: Tensor | None = None,
     vocab_size: int | None = None,
     softcap: float | None = None,
+    logit_scale: float = 1.0,
 ) -> Tensor:
     """Project one vocabulary chunk at a time.
 
@@ -210,7 +219,7 @@ def chunked_target_logprobs(
     ) -> Tensor:
         # Autograd replays this function after the model forward's context has exited.
         with use_adapter_routing(route):
-            logits = finalize_logits(lm_head(rows), vocab_size, softcap)
+            logits = finalize_logits(lm_head(rows), vocab_size, softcap, logit_scale)
             if logits.is_cuda:
                 from ..kernels.logprobs import logprobs_extract
 
@@ -238,7 +247,13 @@ def chunked_target_logprobs(
             ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
             "invalid target for the LM head",
         )
-        project = partial(project_head, lm_head, vocab_size=vocab_size, softcap=softcap)
+        project = partial(
+            project_head,
+            lm_head,
+            vocab_size=vocab_size,
+            softcap=softcap,
+            logit_scale=logit_scale,
+        )
     return _project_chunks(
         states,
         targets,

@@ -23,6 +23,7 @@ from .inkling2.checkpoint import PRESETS as _inkling2
 from .kimi_k2.checkpoint import PRESETS as _kimi_k2
 from .kimi_k3.checkpoint import PRESETS as _kimi_k3
 from .mistral5.checkpoint import PRESETS as _mistral5
+from .muse_glimmer.checkpoint import PRESETS as _muse_glimmer
 from .qwen3.checkpoint import PRESETS as _qwen3
 from .qwen3_5.checkpoint import PRESETS as _qwen3_5
 from .qwen4.checkpoint import PRESETS as _qwen4
@@ -38,6 +39,7 @@ PRESETS: dict[str, ModelPreset] = {
     **_kimi_k3,
     **_glm5,
     **_mistral5,
+    **_muse_glimmer,
 }
 MODEL_NAMES = tuple(PRESETS)
 
@@ -167,6 +169,13 @@ def build_model(
         and device.type != "meta"
     ):
         raise ValueError(f"{name} uses a frozen base and requires LoRA")
+    if (
+        preset is not None
+        and not preset.has_experts
+        and parallelism is not None
+        and parallelism.ep > 1
+    ):
+        raise ValueError(f"{name} has no experts and requires EP1")
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
     elif name in _kimi_k2:
@@ -225,11 +234,15 @@ def build_model(
         model = build_hybrid(
             hybrid, device, dtype, weights, parallelism=parallelism, directory=directory
         )
+    elif name in _muse_glimmer:
+        from .muse_glimmer.loader import build_muse_glimmer
+
+        model = build_muse_glimmer(
+            _muse_glimmer[name], device, dtype, weights, directory
+        )
     elif name in _qwen3:
         from .qwen3 import build_qwen3
 
-        if parallelism is not None and parallelism.ep > 1:
-            raise ValueError(f"{name} has no experts and requires EP1")
         model = build_qwen3(name, device, dtype, weights, directory=directory)
     else:
         raise ValueError(

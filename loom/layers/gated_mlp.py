@@ -6,9 +6,20 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from ..flops import FlopBatch, FlopCount
 from ..numerics import DType
-from .linear import BF16Adapters, bf16_adapters, trainable_bf16_weight
+from .linear import BF16Adapters, bf16_adapters, linear_flops, trainable_bf16_weight
 from .moe_config import MoEActivation
+
+
+def mlp_flops(batch: FlopBatch, width: int, mid: int, input_grad: bool) -> FlopCount:
+    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
+    up = linear_flops(batch, width, mid, rank=rank, input_grad=input_grad)
+    return (
+        up
+        + up
+        + linear_flops(batch, mid, width, rank=rank, input_grad=bool(up.backward))
+    )
 
 
 def gated_mlp(

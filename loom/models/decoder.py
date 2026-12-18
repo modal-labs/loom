@@ -1,4 +1,4 @@
-"""Shared pre-norm text decoder for GPT-OSS and dense Qwen3."""
+"""Shared rotary attention and pre-norm text decoder."""
 
 from __future__ import annotations
 
@@ -46,9 +46,9 @@ class RotaryEmbedding(nn.Module):
                 freq, self.gain = ROPE_INIT_FUNCTIONS["yarn"](config)
             else:
                 raise ValueError(f"Unsupported rotary embedding {params['rope_type']}")
-        # The fused Qwen kernel uses the table width as its rotary prefix.
+        # Fused RMSNorm + RoPE uses the table width as its rotary prefix.
         # GPT-OSS's joint Q/K kernel consumes one value per pair instead.
-        if config.model_type == "qwen3":
+        if config.model_type in ("qwen3", "muse_glimmer_text"):
             freq = freq.repeat(2)
         self.inv_freq = nn.Buffer(freq, persistent=False)
 
@@ -97,22 +97,31 @@ class Attention(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
+        q, k, v = self.project(x, tables)
+        return self.o_proj(self.attend(q, k, v, packed, cp).flatten(-2))
+
+    def attend(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        packed: PackedDocuments | None,
+        cp: ContextShard | None,
+    ) -> Tensor:
+        if q.device.type == "cpu" and cp is None and packed is None:
+            return self._eager(q, k, v)
+
         from loom.kernels.attention.cp.causal import context_parallel_attention
 
-        q, k, v = self.project(x, tables)
-        if q.device.type == "cpu" and cp is None and packed is None:
-            out = self._eager(q, k, v)
-        else:
-            out = context_parallel_attention(
-                q,
-                k,
-                v,
-                group=cp.group if cp else None,
-                packed=cp.packed if cp else packed,
-                sliding_window=self.sliding_window,
-                sinks=self.sinks,
-            )
-        return self.o_proj(out.flatten(-2))
+        return context_parallel_attention(
+            q,
+            k,
+            v,
+            group=cp.group if cp else None,
+            packed=cp.packed if cp else packed,
+            sliding_window=self.sliding_window,
+            sinks=self.sinks,
+        )
 
     def _eager(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         """Unpacked CPU reference, including GPT-OSS's BF16 sink softmax."""

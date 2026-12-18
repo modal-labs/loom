@@ -29,6 +29,7 @@ def _logprobs_extract_tile(
     tiles: tl.constexpr,
     BLOCK: tl.constexpr,
     SOFTCAP: tl.constexpr,
+    LOGIT_SCALE: tl.constexpr,
 ) -> None:
     tile = tl.program_id(0)
     row = tile // tiles
@@ -37,10 +38,14 @@ def _logprobs_extract_tile(
     z = tl.load(
         logits + row.to(tl.int64) * stride + col, col < vocab, other=-float("inf")
     ).to(tl.float32)
+    if LOGIT_SCALE != 1.0:
+        z = z * LOGIT_SCALE
     if SOFTCAP is not None:
+        z = SOFTCAP * libdevice.tanh(z / SOFTCAP)
+    if SOFTCAP is not None or LOGIT_SCALE != 1.0:
+        z = tl.where(col < vocab, z, -float("inf"))
         # The head owns the logits. Reuse them for selected columns
         # and the derivative instead of retaining a second vocabulary tensor.
-        z = tl.where(col < vocab, SOFTCAP * libdevice.tanh(z / SOFTCAP), -float("inf"))
         tl.store(logits + row.to(tl.int64) * stride + col, z, col < vocab)
     peak = tl.max(z, 0)
     # Omit exactly one maximum, including when there are ties. Never add
@@ -104,6 +109,7 @@ def _logprobs_extract_backward(
     BK: tl.constexpr,
     BLOCK: tl.constexpr,
     SOFTCAP: tl.constexpr,
+    LOGIT_SCALE: tl.constexpr,
 ) -> None:
     tile = tl.program_id(0)
     row = tile // tiles
@@ -126,6 +132,7 @@ def _logprobs_extract_backward(
         dx = -p * tl.sum(tl.where(ids == -100, 0.0, weights), 0)
     if SOFTCAP is not None:
         dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
+    dx *= LOGIT_SCALE
     # The head may request an aligned GEMM adjoint. The masked load yields
     # -inf, so explicitly clear padding after the softcap derivative.
     if grad_width != vocab:
@@ -146,6 +153,7 @@ def _logprobs_extract_selected_gradients(
     K: tl.constexpr,
     BK: tl.constexpr,
     SOFTCAP: tl.constexpr,
+    LOGIT_SCALE: tl.constexpr,
 ) -> None:
     # Fix only the K selected columns. One writer per distinct ID gives a
     # deterministic sum for repeated targets without atomics or a [T,K,D] mask.
@@ -170,7 +178,7 @@ def _logprobs_extract_selected_gradients(
         dx = own * complement - other * p
         if SOFTCAP is not None:
             dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
-        tl.store(grad + row.to(tl.int64) * grad_width + label, dx)
+        tl.store(grad + row.to(tl.int64) * grad_width + label, dx * LOGIT_SCALE)
 
 
 # Only the grid grows with T. Keep each row's reduction order independent
@@ -180,7 +188,12 @@ _BACKWARD_BLOCK = 2048
 
 
 def _logprobs(
-    logits: Tensor, labels: Tensor, out: Tensor, *, softcap: float | None = None
+    logits: Tensor,
+    labels: Tensor,
+    out: Tensor,
+    *,
+    softcap: float | None = None,
+    logit_scale: float = 1.0,
 ) -> Tensor:
     rows, vocab = logits.shape
     k = labels.size(1)
@@ -198,6 +211,7 @@ def _logprobs(
         tiles,
         _FORWARD_BLOCK,
         softcap,
+        logit_scale,
         num_warps=2,
     )
     _logprobs_extract[(rows,)](
@@ -226,6 +240,7 @@ def _adjoint(
     grad: Tensor,
     *,
     softcap: float | None = None,
+    logit_scale: float = 1.0,
 ) -> None:
     rows, vocab = logits.shape
     k = labels.size(1)
@@ -246,6 +261,7 @@ def _adjoint(
         next_power_of_2(k),
         _BACKWARD_BLOCK,
         softcap,
+        logit_scale,
     )
     if k > 1:
         _logprobs_extract_selected_gradients[(rows * k,)](
@@ -260,6 +276,7 @@ def _adjoint(
             k,
             next_power_of_2(k),
             softcap,
+            logit_scale,
             num_warps=1,
         )
 
