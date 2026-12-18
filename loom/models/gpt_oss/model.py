@@ -162,7 +162,6 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             return
         bank = self.backbone.layers[0].mlp.experts
         self.close_expert_parallel()
-        training_rng = getattr(bank, "training_grad_rng", None)
         prepare_expert_plan(
             self.backbone,
             peer=MoEWorkspace(
@@ -172,10 +171,10 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
                 compute=DType.MXFP8
-                if training_rng is not None
+                if self.mxfp8_training
                 else getattr(bank, "forward_dtype", DType.BF16),
-                mxfp8_training=training_rng is not None,
-                rounding_rng=training_rng or getattr(bank, "grad_rng", None),
+                mxfp8_training=self.mxfp8_training,
+                rounding_rng=self.rounding_rng,
             ),
         )
         self.peer_tokens_per_rank = tokens_per_rank
