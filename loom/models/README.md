@@ -46,6 +46,8 @@ against dense BF16 peak.
 Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and Mistral 5 use
 Project Gutenberg excerpts. The other models use ShareGPT.
 The microbatch size bounds the context length, subject to the checkpoint limit.
+See [Mistral 5 LoRA performance](#mistral-5-lora-performance) for its
+single-GPU and distributed configurations.
 
 ### Saved preactivations
 
@@ -304,20 +306,38 @@ FP32 AdamW moments per GPU to pinned host memory between updates.
 
 [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
-use Mistral's consolidated safetensors and Tekken tokenizer. Use the matching
-preset for data preparation and training. For example, with a cached snapshot
-and a token file containing documents up to 32K tokens, run
+use Mistral's consolidated safetensors and Tekken tokenizer. Use the same
+preset for data preparation and training.
+
+### LoRA at 64K context
+
+For documents up to 65,536 tokens, start with two B300s for Nano or eight
+for Flash. With a cached snapshot and a [fixed token file](../../README.md#benchmark-a-fixed-batch)
+for each model, run
 
 ```bash
 export LOOM_HF_VOLUME=your-hf-cache
-LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model mistral-5-nano --weights pretrained --token-file nano.npz \
-    --cp 4 --ep 4 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash --weights pretrained --token-file flash.npz \
-    --cp 8 --ep 8 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
 ```
+
+Both runs use the default `--activation-checkpointing preact_mxfp8`.
+On Nano, add `--fsdp 2 --activation-checkpointing layer` to reduce peak memory
+from 222.5 to 65.2 GiB per GPU.
+
+For documents up to 32K, replace the Nano parallelism and microbatch flags
+with `--ep 2 --microbatch-tokens 32768` to process independent documents on
+each GPU. To fit 32K on a single B300, use `LOOM_GPU=B300` and
+`--microbatch-tokens 32768 --head-chunk-size 1024 --moe-cuda-graph-max-tokens 0`
+without CP or EP. For Flash at 32K, use the same eight B300s with
+`--cp 4 --ep 8 --microbatch-tokens 49152 --head-chunk-size 2048`.
+
+### Architecture and precision
 
 The [decoder](mistral5/) interleaves gated delta products with sparse
 multi-query attention. CP keeps each recurrent scan contiguous and restores
@@ -335,14 +355,25 @@ the image features and row delimiters.
 ### Mistral 5 LoRA performance
 
 These B300 measurements use the [fixed-batch method](#lora-performance)
-with one warmup step and two timed steps. Each step processes about 1,046,000
-tokens from Project Gutenberg books 2600 and 1184. Peak memory is the
-largest PyTorch allocation peak across ranks.
+with one warmup step and two timed steps. Each step processes excerpts from
+Project Gutenberg books 2600 and 1184. The 64K batch has 1,045,499 tokens
+in 30 documents, the longest with 63,965 tokens. The 32K batch has 1,047,068
+tokens. Peak memory is the largest PyTorch allocation peak across ranks.
+Microbatch size is the token limit per data-parallel replica before CP splits
+the documents.
 
 | Model | GPUs | Parallelism | Checkpointing | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU | Est. revenue $/GPU-hr |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nano | 2× B300 | CP2 EP2 | MXFP8 preactivations | 64K / 64K | 222.5 | 13.44% | 11,937 | $32.23 |
 | Nano | 2× B300 | CP2 EP2 FSDP2 | Layer | 64K / 64K | 65.2 | 10.21% | 9,065 | $24.47 |
-| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 64K / 32K | 94.7 | 10.43% | 9,306 | $25.13 |
+| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 112K / 64K | 183.1 | 10.95% | 9,723 | $26.25 |
+| Flash | 8× B300 | CP8 EP8 | MXFP8 preactivations | 96K / 64K | 177.4 | 12.47% | 2,950 | $15.93 |
+| Nano | 1× B300 | — | MXFP8 preactivations | 32K / 32K | 240.9 | 16.50% | 14,722 | $39.75 |
+| Nano | 2× B300 | DP2 EP2 | MXFP8 preactivations | 32K / 32K | 219.2 | 16.81% | 14,995 | $40.49 |
+| Nano | 2× B300 | CP2 EP2 | MXFP8 preactivations | 64K / 32K | 217.2 | 14.64% | 13,061 | $35.27 |
+| Nano | 4× B300 | CP4 EP4 | MXFP8 preactivations | 144K / 32K | 233.3 | 11.58% | 10,330 | $27.89 |
+| Flash | 8× B300 | CP8 EP8 | MXFP8 preactivations | 64K / 32K | 139.1 | 12.01% | 2,851 | $15.40 |
+| Flash | 8× B300 | DP2 CP4 EP8 | MXFP8 preactivations | 48K / 32K | 164.3 | 16.93% | 4,021 | $21.71 |
 
 Revenue assumes sustained throughput and billing for all unpadded tokens.
 For a market comparison, the estimates use [Tinker's 64K training prices](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
