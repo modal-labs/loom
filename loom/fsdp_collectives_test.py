@@ -77,8 +77,8 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
 def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     from loom._testing import small_gpt_oss_config
     from loom.hardware import training_gpu_family
-    from loom.kernels.moe.blockscaled import NativeMXFP8Weight
     from loom.kernels.moe.torch_mlp import ReloadableWeight, _ReferencePacked
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
     from loom.models.gpt_oss.packed import PackedExperts
     from loom.models.gpt_oss.packed_test import make_packed
 

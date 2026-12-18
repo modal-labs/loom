@@ -172,7 +172,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         elif case == "buckets":
             # For the 260-token batch, eager pulls dY per route while
             # padding to the 1024-token graph bucket enables deduplication.
-            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 512 << 10)
+            patch.setattr("loom.kernels.moe.peer.nvlink._MIN_STAGE_BYTES", 512 << 10)
             graphs = model._moe_graphs
             assert graphs is not None
             trainer.forward_backward(batch(2080))

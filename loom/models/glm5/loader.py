@@ -59,7 +59,7 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
                 if src.shape != dest.shape:
                     raise ValueError(f"Invalid GLM tensor shape for {name}")
                 if src.dtype == torch.float8_e4m3fn:
-                    from loom.kernels.moe.fp8_block import FP8BlockWeight
+                    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
 
                     scale = reader.get_tensor(name + "_scale_inv")
                     if dest.dtype != torch.bfloat16:

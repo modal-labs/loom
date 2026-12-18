@@ -150,7 +150,7 @@ def load_pretrained(
 
 def _dequantize_experts(model: GptOss) -> None:
     """Convert one bank at a time from released [E,N,K] to trainable [E,K,N]."""
-    from loom.kernels.moe.mxfp4_reference import decode_weight
+    from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
     from .experts import DenseExperts
     from .packed import PackedExperts

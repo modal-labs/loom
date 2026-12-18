@@ -11,7 +11,7 @@ from torch.distributed._functional_collectives import wait_tensor
 
 from loom.layers.moe import MoEPlan, run_moe
 
-from .routed_rows import CombineRows, DispatchRows
+from .routing.rows import CombineRows, DispatchRows
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertBank
@@ -87,7 +87,7 @@ def reference_moe(
         y = y[by_slot.argsort()]
     returned = exchange(y, recv, send)
     if plan.ordered_bf16_sum:
-        from .expert_mix import ordered_sum
+        from .routing.expert_mix import ordered_sum
 
         return ordered_sum(returned, scores, order, inverse)
     return CombineRows.apply(returned, order, inverse, scores)

@@ -12,7 +12,7 @@ import triton.language as tl
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from .cp_exchange import HaloExchange
+from .cp.exchange import HaloExchange
 
 if TYPE_CHECKING:
     from loom.parallelism import ContextShard

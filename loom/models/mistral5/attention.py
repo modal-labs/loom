@@ -9,9 +9,9 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.attention.cp_gather import gather_kv, query_regions
-from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
-from loom.kernels.attention.sparse_mla.sparse_mqa import sparse_mqa
+from loom.kernels.attention.cp.gather import gather_kv, query_regions
+from loom.kernels.attention.sparse.indexer import select_indices
+from loom.kernels.attention.sparse.mqa import sparse_mqa
 from loom.layers.linear import Linear, linear_flops, project_attention_qkv
 from loom.parallelism import ContextLayout, context_documents
 

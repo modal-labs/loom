@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.kernels.moe.router import router_projection
+from loom.kernels.moe.routing.router import router_projection
 from loom.layers.gated_mlp import gated_mlp
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType

@@ -39,7 +39,7 @@ from .engine import (
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
-from .kernels.attention.cp_layout import aligned_document_lengths
+from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType

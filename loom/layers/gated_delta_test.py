@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp_layout import document_zigzag_spans
+from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.parallelism import ContextShard, ContiguousShard
 
 from .adapter_routing import AdapterRouting, use_adapter_routing

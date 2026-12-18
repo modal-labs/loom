@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.kda import KDAState
+from ..kernels.attention.recurrent.kda import KDAState
 from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context
 from .context import contiguous_context

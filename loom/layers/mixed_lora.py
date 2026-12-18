@@ -9,12 +9,12 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..kernels.moe.grouped_linear import grouped_linear, shared_adapter_linear
+from ..kernels.grouped_linear import grouped_linear, shared_adapter_linear
 from ..numerics import DType
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
-    from ..kernels.moe.peer_pipeline import GateWaves
+    from ..kernels.moe.peer.pipeline import GateWaves
 
 
 def validate_mixed_lora(
@@ -170,7 +170,7 @@ def mixed_mlp(
             ends=adapter_ends,
         )
     elif backend == "cute":
-        from ..kernels.moe.activation import gated_activation
+        from ..kernels.activation.gated import gated_activation
 
         act = gated_activation(pre, dg, du, activation=activation)
     else:

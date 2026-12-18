@@ -8,7 +8,7 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments, _deterministic_training, train_step
 from loom.kernels.attention.fa4 import _window_size, fa4_attention
-from loom.kernels.attention.relative.relative import relative_attention
+from loom.kernels.attention.relative.attention import relative_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches

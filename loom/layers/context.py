@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ..kernels.attention.cp_exchange import (
+from ..kernels.attention.cp.exchange import (
     ContextExchange,
     HaloExchange,
     Redistribute,

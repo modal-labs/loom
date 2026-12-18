@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.hyper_connection import (
+from loom.kernels.residual.hyper_connection import (
     gate_grad,
     mix,
     normalize,

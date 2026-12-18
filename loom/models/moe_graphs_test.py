@@ -61,7 +61,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
 
 def test_nvfp4_rounding_survives_operand_reload() -> None:
     pytest.importorskip("quack")
-    from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
     model = _tiny_model("kimi")
     bank = model.expert_banks()[0]

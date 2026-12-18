@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 
 from loom.engine import _deterministic_training
-from loom.kernels.moe.inkling_quant import InklingPackedWeight
+from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.models.inkling2.checkpoint import Inkling2Config
 from loom.models.inkling2.moe import MoE, _RouterProjection
 

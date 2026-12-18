@@ -11,13 +11,13 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.attention.cp_exchange import HaloExchange
-from loom.kernels.attention.cp_gather import gather_kv
-from loom.kernels.attention.sparse_mla.latent_rope import latent_rope
-from loom.kernels.attention.sparse_mla.mla_indexer import select_indices
-from loom.kernels.attention.sparse_mla.sparse_mla import sparse_mla
-from loom.kernels.moe.grouped_linear import grouped_linear
-from loom.kernels.moe.router import router_projection
+from loom.kernels.attention.cp.exchange import HaloExchange
+from loom.kernels.attention.cp.gather import gather_kv
+from loom.kernels.attention.sparse.indexer import select_indices
+from loom.kernels.attention.sparse.latent_rope import latent_rope
+from loom.kernels.attention.sparse.mla import sparse_mla
+from loom.kernels.grouped_linear import grouped_linear
+from loom.kernels.moe.routing.router import router_projection
 from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.context import SegmentedShard, history_positions
 from loom.layers.linear import LoRALinear, project_lora_a

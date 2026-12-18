@@ -9,7 +9,13 @@ from torch import Tensor
 
 from ..hardware import training_gpu_family
 from .autograd import Function, FunctionCtx
-from .moe.mxfp8_training import _codes, _operand, _power, _scale_index, _weight_parts
+from .moe.weights.mxfp8_training import (
+    _codes,
+    _operand,
+    _power,
+    _scale_index,
+    _weight_parts,
+)
 from .rounding_rng import SeedGenerator
 
 

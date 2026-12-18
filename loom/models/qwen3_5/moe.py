@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.kernels.moe.router import softmax_topk
+from loom.kernels.moe.routing.router import softmax_topk
 from loom.numerics import DType
 
 from ..base import _count_expert_rows

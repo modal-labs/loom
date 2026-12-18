@@ -9,8 +9,8 @@ import torch.multiprocessing as mp
 from torch import Tensor
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp_layout import document_zigzag_spans
-from loom.kernels.attention.sparse_mla.sparse_mqa import sparse_mqa
+from loom.kernels.attention.cp.layout import document_zigzag_spans
+from loom.kernels.attention.sparse.mqa import sparse_mqa
 from loom.parallelism import ContextShard
 
 from .attention import Attention, Indexer

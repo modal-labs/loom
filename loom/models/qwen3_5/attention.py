@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.attention.cp_attention import context_parallel_attention
+from loom.kernels.attention.cp.causal import context_parallel_attention
 from loom.kernels.attention.rms_rope import rms_norm
 from loom.layers.linear import Linear, project_lora_qkv
 from loom.layers.transformer import attention_flops

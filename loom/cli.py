@@ -7,7 +7,7 @@ import argparse
 import torch
 
 from .hardware import training_gpu_family
-from .kernels.attention.cp_layout import aligned_document_lengths
+from .kernels.attention.cp.layout import aligned_document_lengths
 from .models import PRESETS
 from .numerics import DType
 from .parallelism import Parallelism

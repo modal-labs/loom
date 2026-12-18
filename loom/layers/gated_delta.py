@@ -14,8 +14,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.cp_exchange import HaloExchange
-from ..kernels.attention.recurrent import delta_rule, document_offsets
+from ..kernels.attention.cp.exchange import HaloExchange
+from ..kernels.attention.recurrent.scan import delta_rule, document_offsets
 from ..kernels.attention.short_conv import QKVConv
 from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     from ..engine import PackedDocuments
-    from ..kernels.attention.kda import KDAState
+    from ..kernels.attention.recurrent.kda import KDAState
     from ..parallelism import ContextShard
 
 
@@ -248,7 +248,7 @@ def gated_norm(
     gate_first: bool = False,
 ) -> Tensor:
     if out.is_cuda and out.dtype == z.dtype == torch.bfloat16:
-        from ..kernels.attention.gated_norm import GatedNorm
+        from ..kernels.attention.recurrent.gated_norm import GatedNorm
 
         # FLA autotunes its reduction over buckets of 65,536 head rows.
         return GatedNorm.apply(

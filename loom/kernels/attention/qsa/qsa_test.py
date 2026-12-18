@@ -6,12 +6,12 @@ from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
-from .qsa_select import select_groups
+from .select import select_groups
 
 
 @pytest.mark.gpu(sm_min=90)
 def test_qsa_group_selection_and_masked_backward() -> None:
-    from .qsa_fa4 import attention
+    from .fa4 import attention
 
     torch.manual_seed(88)
     nq, nk, budget = 267, 2567, 512
@@ -86,8 +86,8 @@ def test_qsa_group_selection_and_masked_backward() -> None:
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("suffix", [4096, 4113])
 def test_sparse_qsa_suffix(suffix: int) -> None:
-    from .qsa_fa4 import attention
-    from .qsa_sparse import sparse_offsets_fit
+    from .fa4 import attention
+    from .sparse import sparse_offsets_fit
 
     # A one-token prefix can push the padded page table past 2**31.
     assert sparse_offsets_fit(((262144, 262144),), 16, 2048)

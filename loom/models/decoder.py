@@ -97,7 +97,7 @@ class Attention(nn.Module):
         packed: PackedDocuments | None,
         cp: ContextShard | None,
     ) -> Tensor:
-        from loom.kernels.attention.cp_attention import context_parallel_attention
+        from loom.kernels.attention.cp.causal import context_parallel_attention
 
         q, k, v = self.project(x, tables)
         if q.device.type == "cpu" and cp is None and packed is None:

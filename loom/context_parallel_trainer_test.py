@@ -21,7 +21,7 @@ from loom.engine import (
 )
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
-from loom.kernels.attention.cp_exchange import HaloExchange
+from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.layers.adapter_routing import (
     AdapterRouting,
     checkpoint_adapter_context,

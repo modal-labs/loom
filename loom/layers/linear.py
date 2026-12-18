@@ -420,7 +420,7 @@ class BF16Adapters:
         a = self.a if paired is None else torch.cat((self.a, paired.a), dim=-2)
         if self.ends is None:
             return project_lora_a(rows, a)
-        from ..kernels.moe.grouped_linear import grouped_linear
+        from ..kernels.grouped_linear import grouped_linear
 
         return grouped_linear(rows, a, self.ends)
 
@@ -428,7 +428,7 @@ class BF16Adapters:
         out = _project(rows, self.weight)
         if self.ends is None:
             return out.addmm_(low, self.b.T)
-        from ..kernels.moe.grouped_linear import grouped_linear
+        from ..kernels.grouped_linear import grouped_linear
 
         return grouped_linear(low, self.b, self.ends, residual=out)
 
@@ -494,7 +494,7 @@ def _packed_projections(
     x: Tensor, layers: tuple[LoRALinear, ...], routing: AdapterRouting
 ) -> tuple[Tensor, ...]:
     """Share the input read and dX reduction for projections with the same input."""
-    from ..kernels.moe.grouped_linear import grouped_linear
+    from ..kernels.grouped_linear import grouped_linear
 
     if x.numel() // x.size(-1) != routing.slots.numel():
         raise ValueError("dense LoRA requires one adapter slot per input row")

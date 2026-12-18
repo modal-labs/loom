@@ -17,8 +17,11 @@ from loom.numerics import DType
 from .moe import ExpertBank, GatedMLP, RoutedModel
 
 if TYPE_CHECKING:
-    from loom.kernels.moe.blockscaled import NativeMXFP4Weight, NativeNVFP4Weight
-    from loom.kernels.moe.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP4Weight,
+        NativeNVFP4Weight,
+    )
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.train import TrainingConfig
 
@@ -29,7 +32,7 @@ def nvfp4_operand(
     packed: InklingPackedWeight, grad_rng: SeedGenerator | None
 ) -> NativeNVFP4Weight:
     """Use the model's checkpointed stream for both MXFP8 backward casts."""
-    from loom.kernels.moe.blockscaled import NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
     return NativeNVFP4Weight.prepare(
         packed,
@@ -55,7 +58,7 @@ class FP4ExpertBank(ExpertBank):
         activation: MoEActivation = MoEActivation.SWIGLU,
         activation_format: DType | None = None,
     ) -> None:
-        from loom.kernels.moe.blockscaled import validate_activation_format
+        from loom.kernels.moe.weights.blockscaled import validate_activation_format
 
         super().__init__(hidden, intermediate, experts, expert_range)
         self.activation = activation
@@ -84,8 +87,8 @@ class FP4ExpertBank(ExpertBank):
         self.__dict__.pop("_prepared", None)
 
     def _operand(self, name: str) -> FP4Weight:
-        from loom.kernels.moe.blockscaled import NativeMXFP4Weight
-        from loom.kernels.moe.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
         def load() -> FP4Weight:
             weight: BlockScaledTensor = getattr(self, name)

@@ -220,7 +220,7 @@ def test_mixed_ep_routes_adapter_slots(tmp_path: Path) -> None:
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("rank", [5, 32])
 def test_mixed_down_b_matches_expanded_bank(rank: int) -> None:
-    from loom.kernels.moe.grouped_linear import grouped_linear, shared_adapter_linear
+    from loom.kernels.grouped_linear import grouped_linear, shared_adapter_linear
 
     torch.manual_seed(94)
     experts, adapters, hidden = 4, 3, 256

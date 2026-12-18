@@ -12,12 +12,12 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
-from ..kernels.attention.cp_attention import Attention, context_parallel_attention
-from ..kernels.attention.cp_gather import gather_kv, query_regions
+from ..kernels.attention.cp.causal import Attention, context_parallel_attention
+from ..kernels.attention.cp.gather import gather_kv, query_regions
 from ..kernels.attention.mla_pack import pack_mla_kv
-from ..kernels.attention.sparse_mla.latent_rope import latent_rope
-from ..kernels.attention.sparse_mla.mla_indexer import select_indices
-from ..kernels.attention.sparse_mla.sparse_mla import project_heads, sparse_mla
+from ..kernels.attention.sparse.indexer import select_indices
+from ..kernels.attention.sparse.latent_rope import latent_rope
+from ..kernels.attention.sparse.mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout, context_documents
 from .linear import Linear, linear_flops
 
