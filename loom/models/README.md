@@ -166,23 +166,19 @@ and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens. MFU includes
 AdamW and uses the mean duration of five steps after warmup. Peak memory
 is the maximum allocated by PyTorch on any rank.
 
-| Parallelism | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU | Gross $/GPU-hour |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CP8 EP8 | 131,072 / 64,512 | 146.3 | 4,795 | 12.87% | 13,667 | $31.98 |
-| CP8 EP8 | 262,144 / 64,512 | 239.8 | 4,431 | 13.93% | 14,792 | $34.61 |
-| CP4 EP8 | 139,264 / 64,512 | 246.6 | 4,326 | 14.26% | 15,150 | $35.45 |
-| CP4 EP2 | 139,264 / 64,512 | 247.3 | 3,995 | 15.44% | 16,404 | $38.38 |
-| CP2 EP8 | 65,536 / 65,536 | 235.3 | 4,241 | 14.56% | 15,454 | $36.16 |
-| CP2 EP2 | 65,536 / 65,536 | 236.0 | 3,975 | 15.54% | 16,489 | $38.58 |
-| CP1 EP8 | 32,768 / 32,768 | 233.8 | 3,998 | 15.40% | 16,391 | $38.35 |
+| Parallelism | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CP8 EP8 | 131,072 / 64,512 | 146.3 | 4,795 | 12.87% | 13,667 |
+| CP8 EP8 | 262,144 / 64,512 | 239.8 | 4,431 | 13.93% | 14,792 |
+| CP4 EP8 | 139,264 / 64,512 | 246.6 | 4,326 | 14.26% | 15,150 |
+| CP4 EP2 | 139,264 / 64,512 | 247.3 | 3,995 | 15.44% | 16,404 |
+| CP2 EP8 | 65,536 / 65,536 | 235.3 | 4,241 | 14.56% | 15,454 |
+| CP2 EP2 | 65,536 / 65,536 | 236.0 | 3,975 | 15.54% | 16,489 |
+| CP1 EP8 | 32,768 / 32,768 | 233.8 | 3,998 | 15.40% | 16,391 |
 
 Runs with a 64,512-token maximum pack ten documents of lengths
 `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
-The other runs use equal-length documents. Hosts had Intel CPUs of models
-173 (CP4 EP2) and 207 (other runs). Gross revenue assumes continuous
-utilization at
-[Tinker's Qwen4 64K training price](https://thinkingmachines.ai/tinker/pricing/)
-of $0.65 per million tokens, before costs.
+The other runs use equal-length documents.
 
 With EP2 and FSDP8, each expert bank is sharded across four GPUs.
 Compared with EP8, this cut the time spent gathering expert inputs and
