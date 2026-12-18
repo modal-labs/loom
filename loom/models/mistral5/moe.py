@@ -69,8 +69,6 @@ class Router(nn.Module):
 class Experts(MXFP4ExpertBank):
     """A single packed W1, followed by clamped squared ReLU and packed W2."""
 
-    mxfp8_inputs = True
-
     def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
         if x.is_cuda:
             return super().forward(x, indices, scores)
@@ -103,6 +101,7 @@ class ShortcutMoE(nn.Module):
             c.num_experts,
             expert_range,
             activation=MoEActivation.CLAMPED_RELU2,
+            activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
         self.routed_expert_up_proj = Linear(d, h, bias=False)

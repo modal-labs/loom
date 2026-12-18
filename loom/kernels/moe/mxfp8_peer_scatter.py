@@ -81,6 +81,7 @@ def scatter_input_grad(
             config.cluster_m,
             False,
             fmt=DType.MXFP8,
+            activation_format=DType.MXFP8,
         )
         q, scales = (
             cast_mxfp8_rows(grad, cu, rounding=rounding)

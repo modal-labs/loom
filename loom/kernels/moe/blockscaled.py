@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from .peer_pipeline import GateWaves
 
 
+def validate_activation_format(weight: DType, activation: DType) -> None:
+    """Blackwell's mixed MX operands share E8M0 scales over 32 elements."""
+    if activation != weight and (weight, activation) != (DType.MXFP4, DType.MXFP8):
+        raise ValueError(f"{weight} expert weights do not support {activation} inputs")
+
+
 def _weight_operand(bank: InklingPackedWeight) -> BlockScaledOperand:
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
@@ -45,8 +51,8 @@ def _project(
     w: BlockScaledOperand,
     expert_scales: Tensor | None = None,
     *,
+    activation_format: DType = DType.MXFP8,
     rounding: RoundingReservation | None = None,
-    mxfp8_inputs: bool = False,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand
 
@@ -55,9 +61,10 @@ def _project(
 
     if x.size(0) == 0:
         return x.new_empty((0, w.shape[-1]))
-    if expert_scales is not None:
+    if activation_format == DType.NVFP4:
         from .peer_gate import gate_mm
 
+        assert expert_scales is not None
         values, scales, outer = cast_nvfp4_rows(x.contiguous(), cu, expert_scales)
         out = x.new_empty((x.size(0), w.shape[-1]))
         gate_mm(
@@ -72,7 +79,7 @@ def _project(
             pipelined=False,
         )
         return out
-    if w.format.name == "mxfp4" and not mxfp8_inputs:
+    if activation_format == DType.MXFP4:
         from .mxfp4_cast import cast_mxfp4_rows
 
         a = cast_mxfp4_rows(x.contiguous(), cu)
@@ -124,7 +131,7 @@ class _NativeProjection(Function):
             cu,
             bank.forward_operand,
             bank.expert_scales,
-            mxfp8_inputs=bank.activation_format == DType.MXFP8,
+            activation_format=bank.activation_format,
         )
 
     @staticmethod
@@ -151,6 +158,7 @@ class _NativeWeight:
     """GPU-ready block-scaled operands for one frozen [expert, output, input] projection."""
 
     weight_format: ClassVar[DType]
+    activation_format: DType = field(kw_only=True)
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
     expert_scales: torch.Tensor | None = None
@@ -158,15 +166,12 @@ class _NativeWeight:
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
 
-    @property
-    def activation_format(self) -> DType:
-        return self.weight_format
-
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
         return self.reload or (lambda: self)
 
     def __post_init__(self) -> None:
+        validate_activation_format(self.weight_format, self.activation_format)
         if self.grad_rng is not None and self.grad_rng.device != self.device:
             raise ValueError(
                 "activation gradient SeedGenerator must be on the expert operand device"
@@ -201,6 +206,7 @@ class _NativeWeight:
             _weight_operand(bank),
             _weight_operand(transposed),
             bank.expert_scales,
+            activation_format=cls.weight_format,
             grad_rng=grad_rng,
         )
 
@@ -256,11 +262,7 @@ class NativeMXFP4Weight(_NativeWeight):
     """Packed A4W4 or A8W4 forward with a transient MXFP8 dX operand."""
 
     weight_format = DType.MXFP4
-    mxfp8_inputs: bool = field(default=False, kw_only=True)
-
-    @property
-    def activation_format(self) -> DType:
-        return DType.MXFP8 if self.mxfp8_inputs else self.weight_format
+    activation_format: DType = field(default=DType.MXFP4, kw_only=True)
 
     @classmethod
     def from_checkpoint(
@@ -269,18 +271,19 @@ class NativeMXFP4Weight(_NativeWeight):
         scales: Tensor,
         *,
         grad_rng: SeedGenerator | None = None,
-        mxfp8_inputs: bool = False,
+        activation_format: DType = DType.MXFP4,
     ) -> Self:
         """Wrap HF E2M1 bytes [E,N,K/32,16], repacking only their E8M0 scales."""
         from quack.blockscaled.operand import BlockScaledOperand
         from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
 
+        validate_activation_format(cls.weight_format, activation_format)
         if (
             blocks.ndim != 4
             or blocks.size(-1) != 16
             or min(blocks.shape) == 0
             or blocks.size(1) % 32
-            or (mxfp8_inputs and blocks.size(2) % 4)
+            or (activation_format == DType.MXFP8 and blocks.size(2) % 4)
             or scales.shape != blocks.shape[:-1]
             or blocks.dtype != torch.uint8
             or scales.dtype != torch.uint8
@@ -301,7 +304,7 @@ class NativeMXFP4Weight(_NativeWeight):
             BlockScaledOperand.from_parts(values.mT, sf, "mxfp4", quant_dim=-2),
             None,
             grad_rng=grad_rng,
-            mxfp8_inputs=mxfp8_inputs,
+            activation_format=activation_format,
         )
 
     def materialize_adjoint(
@@ -312,10 +315,12 @@ class NativeMXFP4Weight(_NativeWeight):
         return requantize_mxfp4_adjoint(self.forward_operand, cu=cu)
 
 
+@dataclass(frozen=True)
 class NativeMXFP8Weight(_NativeWeight):
     """Native A8W8 forward, native MXFP8 dX, frozen base."""
 
     weight_format = DType.MXFP8
+    activation_format: DType = field(default=DType.MXFP8, kw_only=True)
 
     @classmethod
     def prepare_sharded(
@@ -343,6 +348,7 @@ class NativeNVFP4Weight(_NativeWeight):
     """Native A4W4 forward and MXFP8 dX, with a transient or cached transpose."""
 
     weight_format = DType.NVFP4
+    activation_format: DType = field(default=DType.NVFP4, kw_only=True)
     adjoint_mode: AdjointMode = "cached"
     rounding_rng: SeedGenerator | None = None
     _standalone_rng: SeedGenerator | None = field(default=None, repr=False)

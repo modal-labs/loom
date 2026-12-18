@@ -45,7 +45,7 @@ def _compile(
     *,
     fmt: DType,
     with_bias: bool = False,
-    mixed_mx: bool = False,
+    activation_format: DType,
 ) -> tuple[Callable[..., None], type]:
     nvfp4 = fmt == DType.NVFP4
     ops = {
@@ -87,7 +87,7 @@ def _compile(
         tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
     )
     value_dtype = Float8E4M3FN if fmt == DType.MXFP8 else Float4E2M1FN
-    a_dtype = Float8E4M3FN if mixed_mx else value_dtype
+    a_dtype = Float8E4M3FN if activation_format == DType.MXFP8 else Float4E2M1FN
     scale_dtype = Float8E4M3FN if nvfp4 else Float8E8M0FNU
     a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
         a_dtype,
@@ -248,7 +248,7 @@ def scatter_packed_down(
             residual is not None,
             fmt=bank.weight_format,
             with_bias=bias is not None,
-            mixed_mx=bank.activation_format != bank.weight_format,
+            activation_format=bank.activation_format,
         )
         vectors = {}
         if slots is not None:

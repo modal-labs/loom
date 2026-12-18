@@ -121,18 +121,18 @@ def _compile(
     fmt: DType,
     b_major: str,
     with_bias: bool,
-    mixed_mx: bool = False,
+    activation_format: DType,
 ) -> tuple[Callable[..., None], type]:
-    dtype = {
+    dtypes = {
         DType.BF16: BFloat16,
         DType.MXFP8: Float8E4M3FN,
         DType.MXFP4: Float4E2M1FN,
         DType.NVFP4: Float4E2M1FN,
-    }[fmt]
-    a_dtype = Float8E4M3FN if mixed_mx else dtype
+    }
+    a_dtype = dtypes[activation_format]
     a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
         a_dtype,
-        dtype,
+        dtypes[fmt],
         BFloat16,
         None,
         "k",
@@ -275,6 +275,7 @@ def _gate_up(
         cu,
         out,
         fmt=bank.weight_format,
+        activation_format=bank.activation_format,
         scales=scales,
         weight_scales=weight.scale,
         outer=outer,
@@ -291,6 +292,7 @@ def gate_mm(
     out: torch.Tensor,
     *,
     fmt: DType = DType.BF16,
+    activation_format: DType | None = None,
     scales: torch.Tensor | None = None,
     weight_scales: torch.Tensor | None = None,
     outer: torch.Tensor | None = None,
@@ -317,7 +319,7 @@ def gate_mm(
         fmt,
         "k" if weight.stride(-2) == 1 else "n",
         bias is not None,
-        fmt == DType.MXFP4 and q.dtype == torch.float8_e4m3fn,
+        fmt if activation_format is None else activation_format,
     )
     clusters = get_max_active_clusters(config.cluster_m, device_id=out.device.index)
     if pipelined:

@@ -41,7 +41,7 @@ def nvfp4_operand(
 
 class FP4ExpertBank(ExpertBank):
     backward_dtype = DType.MXFP8
-    mxfp8_inputs = False
+    weight_format: DType
     grad_rng: SeedGenerator | None = None
     _reload_operands = False
 
@@ -53,10 +53,24 @@ class FP4ExpertBank(ExpertBank):
         expert_range: tuple[int, int] | None,
         *,
         activation: MoEActivation = MoEActivation.SWIGLU,
+        activation_format: DType | None = None,
     ) -> None:
+        from loom.kernels.moe.blockscaled import validate_activation_format
+
         super().__init__(hidden, intermediate, experts, expert_range)
         self.activation = activation
+        self._activation_format = (
+            self.weight_format
+            if activation_format is None
+            else DType(activation_format)
+        )
+        validate_activation_format(self.weight_format, self.activation_format)
         self.allocate()
+
+    @property
+    def activation_format(self) -> DType:
+        """Both projections use the same input format, including after FSDP reload."""
+        return self._activation_format
 
     def allocate(self, device: torch.device | None = None) -> None:
         raise NotImplementedError
@@ -80,7 +94,9 @@ class FP4ExpertBank(ExpertBank):
                     InklingPackedWeight(weight.format, *weight.parts), self.grad_rng
                 )
             return NativeMXFP4Weight.from_checkpoint(
-                *weight.parts, grad_rng=self.grad_rng, mxfp8_inputs=self.mxfp8_inputs
+                *weight.parts,
+                grad_rng=self.grad_rng,
+                activation_format=self.activation_format,
             )
 
         value = load()
@@ -109,6 +125,8 @@ class FP4ExpertBank(ExpertBank):
 
 
 class NVFP4ExpertBank(FP4ExpertBank):
+    weight_format = DType.NVFP4
+
     def allocate(self, device: torch.device | None = None) -> None:
         h, i = self.hidden_size, self.intermediate_size
         start, stop = self.expert_range
@@ -121,12 +139,14 @@ class NVFP4ExpertBank(FP4ExpertBank):
                     (stop - start, n, k // 16), dtype=torch.float8_e4m3fn, device=device
                 ),
                 torch.empty(stop - start, dtype=torch.float32, device=device),
-                format=DType.NVFP4,
+                format=self.weight_format,
             )
             setattr(self, name, nn.Parameter(packed, requires_grad=False))
 
 
 class MXFP4ExpertBank(FP4ExpertBank):
+    weight_format = DType.MXFP4
+
     def allocate(self, device: torch.device | None = None) -> None:
         start, stop = self.expert_range
         h, i = self.hidden_size, self.intermediate_size
@@ -136,7 +156,7 @@ class MXFP4ExpertBank(FP4ExpertBank):
             packed = BlockScaledTensor(
                 torch.empty((*shape, 16), dtype=torch.uint8, device=device),
                 torch.empty(shape, dtype=torch.uint8, device=device),
-                format=DType.MXFP4,
+                format=self.weight_format,
             )
             setattr(self, name, nn.Parameter(packed, requires_grad=False))
 
@@ -212,9 +232,12 @@ class FP4Model(RoutedModel):
             self._prepare_experts()
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
+        bank = self.expert_banks()[0]
+        assert isinstance(bank, FP4ExpertBank)
         return {
             **super().expert_precision(pretrained),
             "resident_dtype": self._compute,
             "forward_arithmetic": self._compute,
+            "forward_activation_dtype": bank.activation_format,
             "input_gradient_arithmetic": DType.MXFP8,
         }

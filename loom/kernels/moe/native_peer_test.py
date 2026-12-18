@@ -34,6 +34,7 @@ def _check_peer(
     align_experts: bool = False,
     mixed: bool = False,
     biased: NativeFormat | None = None,
+    mx4_input: DType = DType.MXFP4,
 ) -> None:
     from loom.kernels.moe._testing import reference_moe
     from loom.kernels.moe.blockscaled import (
@@ -97,7 +98,9 @@ def _check_peer(
             shape = (e, n, width // 32)
             codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=dev)
             scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=dev)
-            return NativeMXFP4Weight.from_checkpoint(codes, scales)
+            return NativeMXFP4Weight.from_checkpoint(
+                codes, scales, activation_format=mx4_input
+            )
 
         if biased == "mxfp4":
             gu, down = mx_bank(2 * i, h), mx_bank(h, i)
@@ -362,6 +365,7 @@ def _worker(rank: int, store: str) -> None:
         _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")
+        _check_peer(dev, biased="mxfp4", mx4_input=DType.MXFP8)
         _check_peer(dev, biased="nvfp4")
         _check_peer(dev, mixed=True, align_experts=True)
     finally:

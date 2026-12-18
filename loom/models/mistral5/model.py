@@ -9,7 +9,6 @@ from torch import Tensor, nn
 
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
-from loom.numerics import DType
 
 from ..base import _count_expert_rows, run_layer
 from ..fp4 import FP4Model
@@ -114,12 +113,6 @@ class Mistral5(FP4Model):
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         attach_configured_lora(self, configs)
-
-    def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        return {
-            **super().expert_precision(pretrained),
-            "forward_activation_dtype": DType.MXFP8,
-        }
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
