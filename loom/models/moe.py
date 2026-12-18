@@ -323,10 +323,9 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
-                compute=DType.MXFP8
-                if bank.training_grad_rng is not None
-                else self._compute,
-                rounding_rng=bank.training_grad_rng or self.rounding_rng,
+                compute=DType.MXFP8 if self.mxfp8_training else self._compute,
+                mxfp8_training=self.mxfp8_training,
+                rounding_rng=self.rounding_rng,
             )
         )
         self.peer_tokens_per_rank = tokens_per_rank
@@ -343,7 +342,7 @@ class RoutedModel(Model):
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
         bank = self.expert_banks()[0]
-        compute = DType.MXFP8 if bank.training_grad_rng is not None else DType.BF16
+        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
         return {
             "resident_dtype": DType.BF16,
             "forward_arithmetic": compute,

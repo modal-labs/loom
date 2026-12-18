@@ -48,24 +48,40 @@ def _weighted_sum(rows: Tensor, inverse: Tensor, scores: Tensor) -> Tensor:
 
 
 def _weighted_adjoint(
-    grad: Tensor, rows: Tensor, order: Tensor, inverse: Tensor, scores: Tensor
-) -> tuple[Tensor, Tensor]:
+    grad: Tensor,
+    rows: Tensor | None,
+    order: Tensor,
+    inverse: Tensor | None,
+    scores: Tensor,
+) -> tuple[Tensor, Tensor | None]:
     # All operations on wide matrices use wire order. Only scalar dot-products
     # are permuted back to [tokens, top_k].
     dy = grad.index_select(0, order // scores.size(1)).float()
     weights = scores.flatten().index_select(0, order)
-    drows = (dy * weights.float().unsqueeze(1)).to(rows.dtype)
+    drows = (dy * weights.float().unsqueeze(1)).to(grad.dtype)
+    if rows is None:
+        return drows, None
+    assert inverse is not None
     dots = (dy * rows.float()).sum(dim=1)
     dscores = dots.index_select(0, inverse).reshape_as(scores).to(scores.dtype)
     return drows, dscores
 
 
+type _CombineCtx = FunctionCtx[Tensor | None, Tensor, Tensor | None, Tensor]
+
+
 class CombineRows(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx, rows: Tensor, order: Tensor, inverse: Tensor, scores: Tensor
+        ctx: _CombineCtx, rows: Tensor, order: Tensor, inverse: Tensor, scores: Tensor
     ) -> Tensor:
-        ctx.save_for_backward(rows, order, inverse, scores)
+        need_scores = ctx.needs_input_grad[3]
+        ctx.save_for_backward(
+            rows if need_scores else None,
+            order,
+            inverse if need_scores and not rows.is_cuda else None,
+            scores,
+        )
         if rows.is_cuda:
             from .routed_gather import gather_sum
 
@@ -73,9 +89,11 @@ class CombineRows(Function):
         return _weighted_sum(rows, inverse, scores)
 
     @staticmethod
-    def backward(ctx: FunctionCtx, grad: Tensor) -> tuple[Tensor, None, None, Tensor]:
+    def backward(
+        ctx: _CombineCtx, grad: Tensor
+    ) -> tuple[Tensor, None, None, Tensor | None]:
         rows, order, inverse, scores = ctx.saved_tensors
-        if rows.is_cuda:
+        if grad.is_cuda:
             from .routed_gather import route_adjoint
 
             drows, dscores = route_adjoint(grad, rows, order, scores)

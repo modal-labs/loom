@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from ..autograd import Function, FunctionCtx
 from .cute_mlp import _values, expert_bias_grad
-from .nvlink import gather_rows
+from .nvlink import gather_rows, regather_rows
 from .peer_pipeline import project_waves
 
 if TYPE_CHECKING:
@@ -86,12 +86,7 @@ class BF16GateUp(Function):
         # Checkpointing trades a second gather for keeping one input per
         # token instead of one per route across the entire forward pass.
         save_rows = ctx.needs_input_grad[6]
-        regather = (
-            save_rows
-            and plan.checkpoint_routes
-            and plan.save_preactivation is not None
-            and plan.topk > 1
-        )
+        regather = save_rows and plan.regather_inputs
         ctx.save_for_backward(
             cu,
             dest,
@@ -121,8 +116,6 @@ class BF16GateUp(Function):
         )
         if source is not None:
             assert rows is not None
-            route = ctx.plan.route
-            route.stage(rows)
-            rows, _, _, _ = gather_rows(rows, None, source, ctx.plan.topk, route, None)
+            rows = regather_rows(rows, source, topk=ctx.plan.topk, plan=ctx.plan.route)
         dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[-1])
         return dx, dshared, None, None, None, None, dw, None, db

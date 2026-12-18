@@ -77,6 +77,36 @@ class _GroupedLinear(Function):
         return dx, dw, None, grad if ctx.needs_input_grad[3] else None, None
 
 
+def _use_grouped_mm(x: Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and hasattr(F, "grouped_mm")
+        and torch.cuda.get_device_capability(x.device)[0] >= 9
+    )
+
+
+def shared_adapter_linear(x: Tensor, weights: Tensor, cu: Tensor) -> Tensor:
+    """Apply [adapter, out, in] in (expert, adapter) order, saving one bank."""
+    from .cute_mlp import _FactorProjection
+
+    experts = (cu.numel() - 1) // weights.size(0)
+    if not _use_grouped_mm(x):
+        bank = weights.expand(experts, *weights.shape).flatten(0, 1)
+        return split_mm(x, bank.to(x.dtype).mT, offs=cu[1:])
+    outputs = weights.size(1)
+    pad_in, pad_out = -weights.size(2) % 8, -outputs % 8
+    if pad_in or pad_out:
+        weights = F.pad(weights, (0, pad_in, 0, pad_out))
+    if pad_in:
+        x = F.pad(x, (0, pad_in))
+    # Keep the expert dimension as a view. ExpandBackward sums the per-expert
+    # gradients after the cast back to the original adapter dtype.
+    bank = weights.expand(experts, *weights.shape)
+    out = _FactorProjection.apply(x.contiguous(), bank, cu)
+    return out[:, :outputs]
+
+
 def grouped_linear(
     x: Tensor,
     weights: Tensor,
@@ -88,12 +118,7 @@ def grouped_linear(
 ) -> Tensor:
     """Apply [expert, out, in] to sorted rows; never gather a matrix per row."""
     w = weights.to(x.dtype)
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and hasattr(F, "grouped_mm")
-        and torch.cuda.get_device_capability(x.device)[0] >= 9
-    ):
+    if _use_grouped_mm(x):
         # Grouped BF16 GEMMs require 16-byte aligned strides. Pad odd ranks
         # inside the operation; the registered parameters retain their real rank.
         outputs = w.size(1)

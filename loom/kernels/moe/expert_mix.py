@@ -9,6 +9,7 @@ from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
 from ..triton_utils import next_power_of_2
+from .routed_gather import route_adjoint
 
 
 @triton.jit
@@ -37,38 +38,10 @@ def _mix_forward(
     tl.store(Out + token * H + h, combined, h < H)
 
 
-@triton.jit
-def _mix_backward(
-    Grad: tl.tensor,
-    Values: tl.tensor,
-    Weights: tl.tensor,
-    Permutation: tl.tensor,
-    DValues: tl.tensor,
-    DWeights: tl.tensor,
-    GRAD_ROW_STRIDE: tl.tensor,
-    GRAD_COL_STRIDE: tl.tensor,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    WIDTH: tl.constexpr,
-) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    h = tl.arange(0, WIDTH)
-    slot = tl.load(Permutation + row).to(tl.int64)
-    token = slot // K
-    dy = tl.load(Grad + token * GRAD_ROW_STRIDE + h * GRAD_COL_STRIDE, h < H, 0).to(
-        tl.float32
-    )
-    value = tl.load(Values + row * H + h, h < H, 0).to(tl.float32)
-    weight = tl.load(Weights + slot).to(tl.float32)
-    tl.store(DValues + row * H + h, dy * weight, h < H)
-    dot = tl.sum((dy * value).to(tl.bfloat16).to(tl.float32), axis=0)
-    tl.store(DWeights + slot, dot)
-
-
 class MixExperts(Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx[Tensor, Tensor, Tensor],
+        ctx: FunctionCtx[Tensor | None, Tensor, Tensor],
         values: Tensor,
         weights: Tensor,
         permutation: Tensor,
@@ -77,7 +50,9 @@ class MixExperts(Function):
         tokens, top_k = weights.shape
         hidden = values.size(1)
         out = values.new_empty(tokens, hidden)
-        ctx.save_for_backward(values, weights, permutation)
+        ctx.save_for_backward(
+            values if ctx.needs_input_grad[1] else None, weights, permutation
+        )
         if not tokens:
             return out
         _mix_forward[(tokens,)](
@@ -96,39 +71,14 @@ class MixExperts(Function):
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx[Tensor, Tensor, Tensor],
+        ctx: FunctionCtx[Tensor | None, Tensor, Tensor],
         grad: Tensor,
     ) -> tuple[Tensor | None, Tensor | None, None, None]:
         values, weights, permutation = ctx.saved_tensors
-        dvalues, dweights = ordered_adjoint(grad, values, permutation, weights)
+        dvalues, dweights = route_adjoint(
+            grad, values, permutation, weights, ordered=True
+        )
         return dvalues, dweights, None, None
-
-
-def ordered_adjoint(
-    grad: Tensor,
-    values: Tensor,
-    permutation: Tensor,
-    weights: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Compute value gradients and BF16-rounded score dot products."""
-    rows, hidden = values.shape
-    dvalues = torch.empty_like(values)
-    dweights = torch.empty_like(weights)
-    if not rows:
-        return dvalues, dweights
-    _mix_backward[(rows,)](
-        grad,
-        values,
-        weights,
-        permutation,
-        dvalues,
-        dweights,
-        *grad.stride(),
-        hidden,
-        weights.size(1),
-        WIDTH=next_power_of_2(hidden),
-    )
-    return dvalues, dweights
 
 
 def ordered_sum(rows: Tensor, scores: Tensor, order: Tensor, inverse: Tensor) -> Tensor:

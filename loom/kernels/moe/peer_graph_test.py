@@ -12,6 +12,7 @@ import torch.distributed as dist
 def _worker(rank: int, store: str) -> None:
     from loom.kernels.moe._testing import reference_moe
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+    from loom.numerics import DType
 
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -56,9 +57,13 @@ def _worker(rank: int, store: str) -> None:
                     topk=k,
                     hidden=h,
                     experts_per_rank=e,
-                    compute=None,
+                    compute=DType.MXFP8 if provider == "mxfp8" else None,
+                    mxfp8_training=provider == "mxfp8",
                 ),
             )
+            assert plan._peer is not None
+            assert plan._peer.route.max_rows == (t * k if provider == "mxfp8" else t)
+            assert (plan._peer._slots is None) == (provider == "mxfp8")
             reference = build_moe_plan(dev, backend="torch", save_preactivation=None)
 
             def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:
@@ -84,6 +89,12 @@ def _worker(rank: int, store: str) -> None:
                     )
                     assert error < 0.02, (provider, error.item())
 
+            # Compare selective replay to the same waves without a second
+            # dispatch. Exercise the large-batch policy on a small graph.
+            plan.save_preactivation = DType.BF16
+            expected = run(True)
+            plan._peer.checkpoint_routes = True
+            torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
             for _ in range(2):
                 check(run(True), run(False))
             torch.cuda.synchronize()

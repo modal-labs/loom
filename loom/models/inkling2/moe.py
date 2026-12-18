@@ -227,6 +227,7 @@ class MoE(nn.Module):
                 hidden=hidden,
                 experts_per_rank=count,
                 compute=None,
+                mxfp8_training=False,
                 rounding_rng=grad_rng,
             )
         self.plan = build_moe_plan(

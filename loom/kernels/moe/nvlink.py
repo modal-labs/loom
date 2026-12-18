@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -277,6 +278,12 @@ def gather_rows(
     return out, low, low_ptrs, waves
 
 
+def regather_rows(x: Tensor, source: Tensor, *, topk: int, plan: PeerPlan) -> Tensor:
+    """Rebuild the gate input for dW from the per-token checkpoint."""
+    plan.stage(x)
+    return gather_rows(x, None, source, topk, plan, None)[0]
+
+
 class _DispatchCtx(FunctionCtx[Tensor, Tensor | None]):
     plan: PeerPlan
 
@@ -429,6 +436,7 @@ def peer_moe(
     lora: tuple[Tensor, ...] | None,
     local_mlp: Callable[..., Tensor],
     options: dict[str, object],
+    checkpoint_routes: bool = False,
     ordered_bf16_sum: bool = False,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
@@ -468,7 +476,23 @@ def peer_moe(
         options["gate_waves"] = waves
     if lora is None:
         shared = None
+
+    def combine(outputs: Tensor) -> Tensor:
+        return _Combine.apply(
+            outputs, scores.contiguous(), source, dest, plan, ordered_bf16_sum
+        )
+
+    if checkpoint_routes and options.get("save_preactivation") is not None:
+        from .mxfp8_training import MXFP8TrainingWeight
+
+        if isinstance(gate_up, MXFP8TrainingWeight) and ids.size(1) > 1:
+            gather = partial(regather_rows, topk=ids.size(1), plan=plan)
+            gate_up = gate_up.with_routed_input(x, source, gather)
+        # All ranks replay the same collectives, including empty expert owners.
+        if down.shape[-1] < down.shape[-2]:
+            options["combine"] = combine
+
     y = local_mlp(
         local_x, ends, gate_up, down, lora=lora, shared_reduced=shared, **options
     )
-    return _Combine.apply(y, scores.contiguous(), source, dest, plan, ordered_bf16_sum)
+    return y if "combine" in options else combine(y)

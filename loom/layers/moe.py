@@ -102,6 +102,8 @@ class MoEWorkspace:
     """Bounds for a peer workspace shared across layers on the same mesh.
 
     Set compute=None to infer the arithmetic from each layer's weight banks.
+    For MXFP8, specify whether the banks use MXFP8TrainingWeight or frozen
+    packed weights to reduce scratch space. Leave unset to support both.
     """
 
     tokens_per_rank: int
@@ -110,6 +112,7 @@ class MoEWorkspace:
     experts_per_rank: int
     lora_rank: int = 0
     compute: DType | None = DType.BF16
+    mxfp8_training: bool | None = None
     rounding_rng: SeedGenerator | None = None
     align_experts: bool = False
 
@@ -214,8 +217,7 @@ def build_moe_plan(
             hidden=peer.hidden,
             experts_per_rank=peer.experts_per_rank,
             rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-            # Trainable MXFP8 can stage a full hidden row on every incoming route.
-            compact=peer.compute not in (None, DType.MXFP8),
+            mxfp8_training=peer.mxfp8_training,
             compute=DType.BF16 if family == "hopper" else peer.compute,
             stochastic_rounding=peer.rounding_rng is not None,
             rounding_rng=peer.rounding_rng,
@@ -395,6 +397,7 @@ def run_moe(
             gate_up,
             down,
             plan=view.route,
+            checkpoint_routes=view.checkpoint_routes,
             placement=placement,
             lora=lora,
             local_mlp=local_mlp,
@@ -463,21 +466,16 @@ def _grouped_routes(
     fuse_local = plan.backend == "cute" and adapter_slots is None
     if fuse_local:
         options["local_routes"] = order, slot_inverse, top_k
-        # The router gradient needs the unweighted expert outputs. For narrow
-        # experts keep W2's exact input instead, just like the peer path.
-        if (
-            "save_preactivation" in options
-            and states.size(0)
-            and scores.requires_grad
-            and isinstance(down, Tensor)
-            and (
-                (lora is not None and not down.requires_grad)
-                or (lora is None and down.requires_grad and top_k > 1)
-            )
-            and "down_bias" not in options
-            and down.size(-1) < down.size(-2)
-        ):
-            options["combine"] = combine
+    # A narrow W2 input is cheaper to keep than the per-route output.
+    # This applies equally to packed bases, full tuning and mixed adapters.
+    if (
+        plan.backend == "cute"
+        and "save_preactivation" in options
+        and states.size(0)
+        and scores.requires_grad
+        and down.shape[-1] < down.shape[-2]
+    ):
+        options["combine"] = combine
     with torch.profiler.record_function("loom.moe.dispatch"):
         local_x = states if fuse_local else dispatch(states)
         local_a = dispatch(reduced) if reduced is not None else None

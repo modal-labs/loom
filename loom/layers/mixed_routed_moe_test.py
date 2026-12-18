@@ -217,6 +217,41 @@ def test_mixed_ep_routes_adapter_slots(tmp_path: Path) -> None:
     run_cpu_workers(_mixed_worker, str(tmp_path / "mixed"))
 
 
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("rank", [5, 32])
+def test_mixed_down_b_matches_expanded_bank(rank: int) -> None:
+    from loom.kernels.moe.grouped_linear import grouped_linear, shared_adapter_linear
+
+    torch.manual_seed(94)
+    experts, adapters, hidden = 4, 3, 256
+    cu = torch.tensor(
+        [0, 5, 5, 8, 13, 25, 25, 29, 48, 80, 80, 120, 129],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    x = torch.randn(129, rank, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    w = torch.randn(adapters, hidden, rank, device="cuda", requires_grad=True)
+    dy = torch.randn(len(x), hidden, dtype=x.dtype, device=x.device)
+    expanded = w.expand(experts, *w.shape).flatten(0, 1)
+    ref = grouped_linear(x, expanded, cu[1:], use_cute=True)
+    expected = torch.autograd.grad(ref, (x, w), dy)
+
+    def check_saved(t: Tensor) -> Tensor:
+        if t.ndim >= 3:
+            assert t.untyped_storage().nbytes() <= adapters * hidden * max(rank, 8) * 2
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda t: t):
+        actual = shared_adapter_linear(x, w, cu)
+    # CUDA graphs use a single FP32 staging buffer for successive layers.
+    with torch.no_grad():
+        w.zero_()
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (x, w), dy), expected, rtol=0, atol=0
+    )
+
+
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("rank", [5, 133])
 def test_mixed_native_cute_with_bias_and_odd_rank(rank: int) -> None:

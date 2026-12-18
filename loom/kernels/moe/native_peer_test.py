@@ -71,14 +71,15 @@ def _check_peer(
             hidden=h,
             experts_per_rank=e,
             lora_rank=r,
-            compute=DType(biased) if biased and biased != "mxfp8" else None,
+            compute=DType(biased) if biased else None,
+            mxfp8_training=False if biased else None,
             rounding_rng=seed_gen,
             align_experts=align_experts,
         ),
     )
     plan = prepared._peer
     assert plan is not None
-    if biased == "mxfp4":
+    if biased:
         assert plan.route.buffers[0][0].numel() == t * (h + 16)
         assert plan.route.route_buffer.numel() == t * k
     try:

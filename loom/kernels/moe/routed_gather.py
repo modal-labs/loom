@@ -78,6 +78,7 @@ def _route_adjoint(
     ORDER_S: tl.constexpr,
     SCORE_T: tl.constexpr,
     SCORE_K: tl.constexpr,
+    ORDERED: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
@@ -85,18 +86,28 @@ def _route_adjoint(
     token, j = slot // K, slot % K
     h = tl.arange(0, BLOCK)
     dy = tl.load(Grad + token * GRAD_T + h * GRAD_H, h < H, 0).to(tl.float32)
-    value = tl.load(Rows + row * ROW_T + h * ROW_H, h < H, 0).to(tl.float32)
     score = tl.load(Scores + token * SCORE_T + j * SCORE_K).to(tl.float32)
     tl.store(DRows + row * H + h, dy * score, h < H)
-    tl.store(DScores + slot, tl.sum(value * dy, axis=0))
+    if Rows is not None:
+        value = tl.load(Rows + row * ROW_T + h * ROW_H, h < H, 0).to(tl.float32)
+        product = value * dy
+        if ORDERED:
+            product = product.to(tl.bfloat16).to(tl.float32)
+        tl.store(DScores + slot, tl.sum(product, axis=0))
 
 
 def route_adjoint(
-    grad: Tensor, rows: Tensor, order: Tensor, scores: Tensor
-) -> tuple[Tensor, Tensor]:
-    width = rows.size(1)
-    drows = rows.new_empty(rows.shape)
-    dscores = scores.new_empty(scores.shape)
+    grad: Tensor,
+    rows: Tensor | None,
+    order: Tensor,
+    scores: Tensor,
+    *,
+    ordered: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """Only the router score gradient needs the unweighted expert outputs."""
+    width = grad.size(1)
+    drows = grad.new_empty((order.numel(), width))
+    dscores = scores.new_empty(scores.shape) if rows is not None else None
     if order.numel():
         _route_adjoint[(order.numel(),)](
             grad,
@@ -108,10 +119,11 @@ def route_adjoint(
             width,
             scores.size(1),
             *grad.stride(),
-            *rows.stride(),
+            *(rows.stride() if rows is not None else (0, 0)),
             order.stride(0),
             *scores.stride(),
+            ordered,
             next_power_of_2(max(1, width)),
-            num_warps=4 if width <= 4096 else 8,
+            num_warps=4 if ordered or width <= 4096 else 8,
         )
     return drows, dscores
