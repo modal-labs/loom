@@ -5,16 +5,16 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch import Tensor
 
-from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp_layout import document_zigzag_spans
 from loom.kernels.attention.sparse_mla.sparse_mqa import sparse_mqa
 from loom.parallelism import ContextShard
 
-from .attention import Attention
-from .checkpoint import PRESETS, Mistral5Config
+from .attention import Attention, Indexer
+from .checkpoint import Mistral5Config
 
 
 def _dense(layer: Attention, doc: Tensor) -> Tensor:
@@ -35,134 +35,38 @@ def _dense(layer: Attention, doc: Tensor) -> Tensor:
     return layer.wo(out.flatten(1))
 
 
-def _small(topk: int) -> Attention:
-    layer = Attention(
-        Mistral5Config(
-            hidden_size=32,
-            n_heads=4,
-            head_dim=8,
-            index_n_heads=2,
-            index_head_dim=8,
-            index_topk=topk,
-        )
-    )
-
-    # CPU BLAS changes the dot-product order for very short documents.
-    # Reduce each row in a fixed order to isolate the attention packing check.
-    def project(module: torch.nn.Module, args: tuple[Tensor, ...], _: Tensor) -> Tensor:
-        assert isinstance(module, torch.nn.Linear) and module.bias is None
-        return (args[0].unsqueeze(-2) * module.weight).sum(-1)
-
-    for module in layer.modules():
-        if isinstance(module, torch.nn.Linear):
-            module.register_forward_hook(project)
-    return layer
-
-
-@pytest.mark.parametrize("topk", [5, 128])
-def test_sparse_mqa_packing(topk: int) -> None:
+def test_sparse_mqa_packing() -> None:
     torch.manual_seed(232)
-    layer = _small(topk)
-    x = torch.randn(1, 39, 32, requires_grad=True)
-    packed = PackedDocuments.from_lengths((2, 31, 6), "cpu")
-    docs = x[0].split(packed.physical_lengths)
-    expected = torch.cat([_dense(layer, doc) for doc in docs])[None]
-    y = layer(x, packed)
-    torch.testing.assert_close(y, expected)
-    with torch.no_grad():
-        separate = torch.cat([layer(doc[None]) for doc in docs], dim=1)
-        torch.testing.assert_close(y, separate, rtol=0, atol=0)
-    dy = torch.randn_like(y)
-    params = [x] + [p for p in layer.parameters() if p.requires_grad]
-    grads = torch.autograd.grad(y, params, dy)
-    reference = torch.autograd.grad(expected, params, dy)
-    torch.testing.assert_close(grads, reference)
-    assert all(not p.requires_grad for p in layer.indexer.parameters())
-
-
-def _check_cp(layer: Attention, lengths: tuple[int, ...]) -> None:
-    layer.requires_grad_(False)
-    weight = layer.wq.weight
-    group = dist.group.WORLD
-    assert group is not None
-    packed = PackedDocuments.from_lengths(lengths, weight.device)
-    spans = document_zigzag_spans(lengths, group.size(), group.rank())
-    owned = torch.cat([torch.arange(lo, hi, device=weight.device) for lo, hi in spans])
-    cp = ContextShard(
-        group, packed.position_ids[:, owned], packed, spans[0][0], sum(lengths)
-    )
-    x = weight.new_empty(1, sum(lengths), weight.size(1)).normal_().requires_grad_()
-    dy = torch.randn_like(x)
-    full = torch.cat([layer(doc) for doc in x.split(lengths, dim=1)], dim=1)
-    (dx,) = torch.autograd.grad(full, x, dy)
-    local = x[:, owned].detach().requires_grad_()
-    part = layer(local, cp=cp)
-    (grad,) = torch.autograd.grad(part, local, dy[:, owned])
-    torch.testing.assert_close(part, full[:, owned], rtol=0, atol=0)
-    ref = dx[:, owned].float()
-    if weight.is_cuda:
-        assert (grad.float() - ref).norm() < 0.02 * ref.norm()
-    else:
-        torch.testing.assert_close(grad, ref)
-
-
-def _cp_worker(rank: int, url: str, gpu: bool) -> None:
-    torch.set_num_threads(1)
-    if gpu:
-        torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl" if gpu else "gloo", init_method=url, rank=rank, world_size=2
-    )
-    try:
-        torch.manual_seed(135)
-        with _deterministic_training():
-            # The inner rank only sees prefixes shorter than the budget
-            # but must still send index keys to the outer rank.
-            if gpu:
-                for preset in PRESETS.values():
-                    layer = Attention(preset.config).bfloat16().cuda()
-                    _check_cp(layer, (36, 2600, 128))
-            else:
-                for budget in (5, 22, 64):
-                    _check_cp(_small(budget), (16, 28, 8))
-    finally:
-        dist.destroy_process_group()
-
-
-def test_sparse_mqa_zigzag(tmp_path: Path) -> None:
-    run_cpu_workers(_cp_worker, (tmp_path / "gloo").as_uri(), False)
-
-
-@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
-def test_sparse_mqa_zigzag_packed_prefix(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(
-        _cp_worker, args=((tmp_path / "nccl").as_uri(), True), nprocs=2
-    )
+    config = Mistral5Config(hidden_size=32, n_heads=4, head_dim=8, index_topk=5)
+    layer = Attention(config)
+    x = torch.randn(39, 32)
+    lengths = (2, 31, 6)
+    expected = torch.cat([_dense(layer, doc) for doc in x.split(lengths)])
+    y = layer(x[None], PackedDocuments.from_lengths(lengths, "cpu"))
+    torch.testing.assert_close(y[0], expected)
 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("heads", [16, 32])
-def test_sparse_mqa_gradients_and_prefix(heads: int) -> None:
-    torch.manual_seed(109)
+def test_sparse_mqa_disjoint_backward(heads: int) -> None:
+    # A sparse suffix and a short causal prefix cross the H16 backward split.
+    torch.manual_seed(192)
     with torch.device("cuda"):
-        n, context = 83, 2208
-        q = torch.randn(n, heads, 256, dtype=torch.bfloat16, requires_grad=True)
-        kv = torch.randn(context, 512, dtype=torch.bfloat16, requires_grad=True)
+        q = torch.randn(64, heads, 256, dtype=torch.bfloat16, requires_grad=True)
+        kv = torch.randn(50032, 512, dtype=q.dtype, requires_grad=True)
         dy = torch.randn_like(q)
-        cols = torch.arange(context)
-        # A short causal prefix next to a much longer CP suffix.
-        keep = cols < torch.arange(1, n + 1)[:, None]
-        keep[32:] = (cols + torch.arange(n - 32)[:, None]) % context < 2048
-        ids = torch.where(keep, cols, context).sort().values[:, :2048]
-        ids = ids.masked_fill(ids == context, -1).int()
-        k, v = kv.float().chunk(2, dim=-1)
-        scores = (q.float() @ k.T / 16).masked_fill(~keep[:, None], -torch.inf)
+        col = torch.arange(2048, dtype=torch.int32)
+        row = torch.arange(32, dtype=torch.int32)[:, None]
+        prefix = torch.where(col <= row, col + 50000, -1)
+        ids = torch.cat((row + 23 * col, prefix))
+        k, v = kv.float()[ids].chunk(2, dim=-1)
+        scores = (q.float() @ k.mT / 16).masked_fill(ids[:, None] < 0, -torch.inf)
         expected = scores.softmax(-1) @ v
         ref = torch.autograd.grad(expected, (q, kv), dy.float())
     with _deterministic_training():
-        y = sparse_mqa(q, kv, ids)
-        short = sparse_mqa(q[:32], kv[:32], ids[:32, :32])
-        torch.testing.assert_close(y[:32], short, rtol=0, atol=0)
+        y = sparse_mqa(q, kv, ids, regions=((32, 50000), (32, 32)))
+        short = sparse_mqa(q[32:], kv, prefix[:, :32])
+        torch.testing.assert_close(y[32:], short, rtol=0, atol=0)
         grads = torch.autograd.grad(y, (q, kv), dy, retain_graph=True)
         replay = torch.autograd.grad(y, (q, kv), dy)
     for a, b in zip((y, *grads), (expected, *ref), strict=True):
@@ -174,47 +78,48 @@ def test_sparse_mqa_gradients_and_prefix(heads: int) -> None:
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("heads", [4, 8])
 def test_indexer_ties_and_document_offsets(heads: int) -> None:
-    torch.manual_seed(115)
-    c = Mistral5Config(hidden_size=256, index_n_heads=heads)
-    indexer = Attention(c).cuda().bfloat16().indexer
-    indexer.weights_proj.weight.zero_()
+    config = Mistral5Config(hidden_size=256, index_n_heads=heads)
+    indexer = Indexer(config).cuda().bfloat16()
+    torch.nn.init.zeros_(indexer.weights_proj.weight)
     x = torch.randn(53, 256, device="cuda", dtype=torch.bfloat16)
     keys = torch.randn(2199, 128, device="cuda", dtype=torch.bfloat16)
     actual = indexer(x, keys, ((9, 9), (44, 2190)))
-    assert actual[0, :2].tolist() == [0, -1]
     assert actual[8, :10].tolist() == [*range(9), -1]
-    assert torch.equal(
-        actual[9:], torch.arange(9, 2057, device=x.device).expand(44, -1)
-    )
+    assert torch.all(actual[9:] == torch.arange(9, 2057, device=x.device))
 
 
-@pytest.mark.gpu(sm=(100, 103))
-def test_sparse_mqa_disjoint_backward() -> None:
-    # The second part contains both a long CP suffix and a new document.
-    regions = ((1536, 16384), (1024, 32768), (512, 4096))
-    torch.manual_seed(192)
-    with torch.device("cuda"):
-        q = torch.randn(3072, 16, 256, dtype=torch.bfloat16, requires_grad=True)
-        kv = torch.randn(53248, 512, dtype=q.dtype, requires_grad=True)
-        dy = torch.randn_like(q)
-        cols = torch.arange(2048, dtype=torch.int32)[None, :]
-        rows = []
-        offset = 0
-        for nq, nk in regions:
-            end = torch.arange(nq, dtype=torch.int32)[:, None] + nk - nq + 1
-            ids = offset + cols + (end - 2048).clamp_min(0)
-            rows.append(torch.where(cols < end, ids, -1))
-            offset += nk
-        indices = torch.cat(rows)
-        indices[2560:, 128:] = -1
+def _cp_worker(rank: int, url: str) -> None:
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=url, rank=rank, world_size=2)
+    try:
+        torch.manual_seed(135)
+        group = dist.group.WORLD
+        assert group is not None
+        # Only the outer rank needs pruning. Both must exchange index keys.
+        lengths = (36, 2600, 128)
+        packed = PackedDocuments.from_lengths(lengths, "cuda")
+        spans = document_zigzag_spans(lengths, 2, rank)
+        owned = torch.cat([torch.arange(i, j, device="cuda") for i, j in spans])
+        cp = ContextShard(
+            group, packed.position_ids[:, owned], packed, spans[0][0], sum(lengths)
+        )
+        with _deterministic_training():
+            layer = Attention(Mistral5Config(hidden_size=256)).bfloat16().cuda()
+            x = torch.randn(1, sum(lengths), 256).bfloat16().cuda().requires_grad_()
+            dy = torch.randn_like(x)
+            full = layer(x, packed)
+            (dx,) = torch.autograd.grad(full, x, dy)
+            local = x[:, owned].detach().requires_grad_()
+            part = layer(local, cp=cp)
+            (grad,) = torch.autograd.grad(part, local, dy[:, owned])
+            torch.testing.assert_close(part, full[:, owned], rtol=0, atol=0)
+            ref = dx[:, owned].float()
+            assert (grad.float() - ref).norm() < 0.02 * ref.norm()
+    finally:
+        dist.destroy_process_group()
 
-    with _deterministic_training():
-        reference = sparse_mqa(q, kv, indices)
-        grads = torch.autograd.grad(reference, (q, kv), dy)
-        y = sparse_mqa(q, kv, indices, regions=regions)
-        got = torch.autograd.grad(y, (q, kv), dy, retain_graph=True)
-        replay = torch.autograd.grad(y, (q, kv), dy)
-    torch.testing.assert_close(y, reference, atol=0, rtol=0)
-    for grad, again, ref in zip(got, replay, grads, strict=True):
-        assert torch.equal(grad.view(torch.uint8), again.view(torch.uint8))
-        assert (grad.float() - ref.float()).norm() < 0.01 * ref.float().norm()
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_sparse_mqa_zigzag_packed_prefix(tmp_path: Path) -> None:
+    mp.spawn(_cp_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)

@@ -34,6 +34,18 @@ from .qwen3_5.sparse import Qwen3_5Moe
 from .qwen4.checkpoint import PRESETS as QWEN4
 from .qwen4.model import Qwen4Moe
 
+MISTRAL5_CONFIG = Mistral5Config(
+    hidden_size=512,
+    intermediate_size=512,
+    vocab_size=1024,
+    hybrid_layer_pattern="M-*E",
+    gdp_heads=4,
+    num_experts=8,
+    num_experts_per_token=2,
+    expert_latent_dim=256,
+    expert_hidden_dim=512,
+)
+
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
     torch.manual_seed(305)
@@ -217,19 +229,7 @@ def _quantized(
         torch.set_default_dtype(torch.bfloat16)
         with torch.device(device):
             if name == "mistral5":
-                model = Mistral5(
-                    Mistral5Config(
-                        hidden_size=512,
-                        intermediate_size=512,
-                        vocab_size=1024,
-                        hybrid_layer_pattern="M-*E",
-                        gdp_heads=4,
-                        num_experts=8,
-                        num_experts_per_token=2,
-                        expert_latent_dim=256,
-                        expert_hidden_dim=512,
-                    )
-                )
+                model = Mistral5(MISTRAL5_CONFIG)
             else:
                 model = _inkling() if name == "inkling" else _mla(name)
     finally:

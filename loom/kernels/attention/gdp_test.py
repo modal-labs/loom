@@ -18,9 +18,7 @@ from .recurrent import delta_rule
 
 def _assert_bits(actual: Tensor, expected: Tensor) -> None:
     assert actual.dtype == expected.dtype == torch.bfloat16
-    torch.testing.assert_close(
-        actual.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
-    )
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @_deterministic_training()
@@ -33,13 +31,8 @@ def _compare(
     def rows(*shape: int) -> Tensor:
         return torch.randn(1, sum(docs), *shape, dtype=torch.bfloat16).cuda()
 
-    full = (
-        rows(heads, 128),
-        rows(heads * updates, 128),
-        rows(heads * updates, 64),
-        rows(heads),
-        rows(heads * updates) - 2,
-    )
+    q, k, v = rows(heads, 128), rows(heads * updates, 128), rows(heads * updates, 64)
+    full = q, k, v, rows(heads), rows(heads * updates) - 2
     for x in full:
         x.requires_grad_()
     # Slow decay and weak updates preserve a signal across several ranks.
@@ -57,9 +50,9 @@ def _compare(
     expected = scan(*full, widths=docs)
     gradients = torch.autograd.grad(expected, full, dy)
 
+    indices = torch.arange(sum(docs), device="cuda").split(docs)
     for group in groups:
         widths = tuple(n // group.size() for n in docs)
-        indices = torch.arange(sum(docs), device="cuda").split(docs)
         part = torch.cat([doc.chunk(group.size())[group.rank()] for doc in indices])
         local = tuple(x[:, part].detach().requires_grad_() for x in full)
         run = partial(scan, *local, group=group, widths=widths)
@@ -75,10 +68,7 @@ def _compare(
             _assert_bits(grad, again)
             want = ref[:, part].float()
             error = (grad.float() - want).norm()
-            assert error <= 0.02 * want.norm(), (
-                f"CP{group.size()} rank {group.rank()} {name} error {error}, "
-                f"reference norm {want.norm()}"
-            )
+            assert error <= 0.02 * want.norm(), f"CP{group.size()} {name}"
 
 
 def _worker(rank: int, rendezvous: str) -> None:
