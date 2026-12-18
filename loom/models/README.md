@@ -161,34 +161,32 @@ keys in the backward pass for long prefixes. Its frozen n-gram table takes
 Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
 indexer selects key groups with a hard top-k, which gives it no gradient.
 
-These BF16 runs use pretrained weights, eight B300s, FSDP8, `--lora-rank 0`
-and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens. MFU includes
-AdamW and uses the mean duration of five steps after warmup. Peak memory
-is the maximum allocated by PyTorch on any rank.
+With local experts, Loom saves one input row per token and rebuilds the
+rows for each selected expert during backward. It also replays the down
+projection from its BF16 input to compute router gradients.
 
-| Parallelism | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CP8 EP8 | 131,072 / 64,512 | 146.3 | 4,795 | 12.87% | 13,667 |
-| CP8 EP8 | 262,144 / 64,512 | 239.8 | 4,431 | 13.93% | 14,792 |
-| CP4 EP8 | 139,264 / 64,512 | 246.6 | 4,326 | 14.26% | 15,150 |
-| CP4 EP2 | 139,264 / 64,512 | 247.3 | 3,995 | 15.44% | 16,404 |
-| CP2 EP8 | 65,536 / 65,536 | 235.3 | 4,241 | 14.56% | 15,454 |
-| CP2 EP2 | 65,536 / 65,536 | 236.0 | 3,975 | 15.54% | 16,489 |
-| CP1 EP8 | 32,768 / 32,768 | 233.8 | 3,998 | 15.40% | 16,391 |
+These runs use pretrained BF16 weights, eight B300s, FSDP8, EP1,
+`--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288 synthetic
+tokens in two microbatches per GPU. MFU includes AdamW and uses the mean
+duration of five steps after two warmups. Peak memory is the maximum
+allocated by PyTorch on any rank.
 
-Runs with a 64,512-token maximum pack ten documents of lengths
-`[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
-The other runs use equal-length documents.
+| CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 32,768 / 32,768 | 235.4 | 3,531 | 17.44% | 18,558 |
+| 2 | 65,536 / 65,536 | 236.8 | 3,706 | 16.66% | 17,683 |
+| 4 | 139,264 / 64,512 | 248.1 | 3,774 | 16.35% | 17,363 |
+| 8 | 262,144 / 64,512 | 241.3 | 3,873 | 15.93% | 16,919 |
 
-With EP2 and FSDP8, each expert bank is sharded across four GPUs.
-Compared with EP8, this cut the time spent gathering expert inputs and
-improved MFU on both packed and equal-length documents. To reproduce the
-64K run, set `LOOM_HF_VOLUME` to the volume containing the pretrained cache.
+CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
+of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
+order. To reproduce the CP2 run, set `LOOM_HF_VOLUME` to the volume
+containing the pretrained cache.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model qwen4-35b-a3b --weights pretrained --lora-rank 0 \
-    --cp 2 --ep 2 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
+    --cp 2 --ep 1 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
 ```
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
