@@ -40,7 +40,6 @@ dev = [
 [dependency-groups]
 examples = [
     "ijson>=3.3,<4",
-    "mistral-common==2.0.0rc1",
     "puhu>=0.4.1,<0.5",
     "tiktoken>=0.14,<1",
 ]
