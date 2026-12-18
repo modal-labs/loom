@@ -13,6 +13,8 @@ class LoRAConfig:
     train_mlp: bool = True
     train_unembed: bool = True
     alpha: float | None = None
+    # Attention projections to adapt, by name. None adapts every one the model lists.
+    attn_targets: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.rank) is not int or self.rank <= 0:
@@ -25,13 +27,29 @@ class LoRAConfig:
                 raise ValueError("LoRA alpha must be a positive number")
             if self.alpha == self.rank:
                 object.__setattr__(self, "alpha", None)
+        if self.attn_targets is not None:
+            names = tuple(self.attn_targets)
+            if not (self.train_attn and names) or any(
+                type(name) is not str for name in names
+            ):
+                raise ValueError("attn_targets names projections and needs train_attn")
+            object.__setattr__(self, "attn_targets", tuple(sorted(set(names))))
 
     @property
     def scale(self) -> float:
         """alpha / rank, which each B factor stores so the update stays B @ A."""
         return 1.0 if self.alpha is None else self.alpha / self.rank
 
-    def validate_targets(self, available: set[str]) -> None:
+    def rank_for(self, target: str, projection: str | None = None) -> int:
+        """This adapter's rank on one projection of a target group."""
+        if not getattr(self, target):
+            return 0
+        skipped = target == "train_attn" and self.attn_targets is not None
+        return 0 if skipped and projection not in self.attn_targets else self.rank
+
+    def validate_targets(self, available: set[str], attention: set[str]) -> None:
         for field in ("train_attn", "train_mlp", "train_unembed"):
             if getattr(self, field) and field not in available:
                 raise ValueError(f"Model has no configured LoRA targets for {field}")
+        if unknown := set(self.attn_targets or ()) - attention:
+            raise ValueError(f"Model has no attention projections {sorted(unknown)}")

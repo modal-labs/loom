@@ -284,14 +284,15 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
         """Use the projection's target group and the requested logical rank."""
         adapter = batch.lora
-        if adapter and self.lora_target and not getattr(adapter, self.lora_target):
-            adapter = None
+        rank = adapter.rank if adapter else 0
+        if adapter and self.lora_target:
+            rank = adapter.rank_for(self.lora_target, self.projection)
         return linear_flops(
             batch,
             self.in_features,
             self.out_features,
             input_grad=input_grad,
-            rank=adapter.rank if adapter else 0,
+            rank=rank,
         )
 
     def adapter_for_slot(self, slot: int) -> _LinearFactors:
@@ -556,12 +557,13 @@ def attach_configured_lora(
                 fnmatchcase(path, pattern) or fnmatchcase(path, "*." + pattern)
                 for pattern in patterns
             ):
-                ranks = tuple(c.rank if getattr(c, field) else 0 for c in configs)
+                name = path.rsplit(".", 1)[-1]
+                ranks = tuple(c.rank_for(field, name) for c in configs)
                 if any(ranks):
                     replacements[path] = LoRALinear(
                         module,
                         max(ranks),
-                        projection=path.rsplit(".", 1)[-1],
+                        projection=name,
                         num_adapters=len(ranks),
                         slot_ranks=ranks,
                     )
@@ -570,8 +572,11 @@ def attach_configured_lora(
                 break
     if expert_bank:
         matched.add("train_mlp")
+    attention = {
+        a.projection for a in replacements.values() if a.lora_target == "train_attn"
+    }
     for config in configs:
-        config.validate_targets(matched)
+        config.validate_targets(matched, attention)
     model.requires_grad_(False)
     for path, adapter in replacements.items():
         model.set_submodule(path, adapter)
