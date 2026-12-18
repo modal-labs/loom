@@ -29,6 +29,7 @@ class _PeerGateActivationCtx(
         Tensor,
         Tensor,
         Tensor,
+        Tensor,
     ]
 ):
     load_bank: Callable[[], NativePeerWeight]
@@ -66,7 +67,7 @@ class PeerGateActivation(Function):
             act, mixed, scales = activate_and_save(
                 pre, gate, up, activation, plan.save_preactivation
             )
-            projection = gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots
+            projection = gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, source, slots
             ctx.save_for_backward(mixed, scales, down_a, *projection)
             # The down projection reuses the saved values without gradients.
             ctx.mark_non_differentiable(mixed)
@@ -82,7 +83,7 @@ class PeerGateActivation(Function):
         _grad_mixed: None,
     ) -> tuple[Tensor | None, ...]:
         pre, pre_scales, down_a, *projection = ctx.saved_tensors
-        gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots = projection
+        gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, source, slots = projection
         # Reserve owner weight draws before activation draws.
         bank = ctx.load_bank()
         dda = None
@@ -137,6 +138,7 @@ class PeerGateActivation(Function):
                 torch.cat((dgr, dur), dim=-1),
                 cu,
                 dest,
+                source,
                 slots,
                 bank,
                 ctx.plan,

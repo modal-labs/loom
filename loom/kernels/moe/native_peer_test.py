@@ -351,11 +351,13 @@ def _worker(rank: int, store: str) -> None:
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
         _check_owner_rounding(dev)
-        _check_peer(dev)
-        _check_peer(dev, biased="mxfp8")
-        _check_peer(dev, biased="mxfp4")
-        _check_peer(dev, biased="nvfp4")
-        _check_peer(dev, mixed=True, align_experts=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("loom.kernels.moe.nvlink._MIN_STAGE_BYTES", 0)
+            _check_peer(dev)
+            _check_peer(dev, biased="mxfp8")
+            _check_peer(dev, biased="mxfp4")
+            _check_peer(dev, biased="nvfp4")
+            _check_peer(dev, mixed=True, align_experts=True)
     finally:
         dist.destroy_process_group()
 
@@ -539,7 +541,7 @@ def _check_transposed_replicas(dev: torch.device) -> None:
 
 
 def _check_duplicate_pulls(dev: torch.device) -> None:
-    from loom.kernels.moe.nvlink import gather_rows, prepare_peer_plan
+    from loom.kernels.moe.nvlink import gather_dy, gather_rows, prepare_peer_plan
 
     group = dist.group.WORLD
     assert group is not None
@@ -560,6 +562,16 @@ def _check_duplicate_pulls(dev: torch.device) -> None:
     assert torch.equal(
         torch.cat((y, z), dim=1).view(torch.uint8), expected.view(torch.uint8)
     )
+
+    # The same gradient is pulled once, then weighted separately for slots
+    # 31 and 30. An invalid row must be zeroed on reuse.
+    weights = torch.arange(1, 33, dtype=torch.float32, device=dev) / 32
+    plan.stage(x, weights)
+    y.fill_(float("nan"))
+    gather_dy(plan, source, 2, y)
+    plan.synchronize()
+    target = expected[:, :256] * weights[[31, 0, 0, 30], None]
+    assert torch.equal(y, target.bfloat16())
 
 
 def _bf16_worker(rank: int, store: str) -> None:

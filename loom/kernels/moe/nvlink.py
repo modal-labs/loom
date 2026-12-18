@@ -24,16 +24,16 @@ if TYPE_CHECKING:
     from .placement import Placement
 
 
-# Small batches benefit more from starting the first gate wave immediately.
+# Direct transfers avoid building an index for small payloads.
 _MIN_STAGE_BYTES = 256 << 20
 
 
 @triton.jit
-def _index_remote_rows(
+def _index_rows(
     Source: tl.tensor,
     Rows: tl.tensor,
     n: tl.tensor,
-    rank: tl.tensor,
+    skip_rank: tl.tensor,
     K: tl.constexpr,
     EP: tl.constexpr,
 ) -> None:
@@ -42,11 +42,11 @@ def _index_remote_rows(
     peer = route >> 32
     token = (route & 0xFFFFFFFF) // K
     slot = (route & 0xFFFFFFFF) % K
-    remote = (route >= 0) & (peer != rank)
+    include = (route >= 0) & (peer != skip_rank)
     rows = Rows + (token * EP + peer) * (K + 1)
     # Each source slot has a unique destination. The earliest row owns the pull.
-    tl.store(rows + 1 + slot, i, remote)
-    tl.atomic_min(rows, i, remote, sem="relaxed")
+    tl.store(rows + 1 + slot, i, include)
+    tl.atomic_min(rows, i, include, sem="relaxed")
 
 
 @triton.jit
@@ -145,6 +145,32 @@ def _pull_sum(
 
 
 @triton.jit
+def _write_dy(
+    Out: tl.tensor,
+    Values: tl.tensor,
+    ScoreGradPtrs: tl.tensor,
+    weights: tl.tensor,
+    peer: tl.tensor,
+    slot: tl.tensor,
+    row: tl.tensor,
+    grad: tl.tensor,
+    col: tl.tensor,
+    W: tl.constexpr,
+    ORDERED: tl.constexpr,
+) -> None:
+    # Only the incoming gradient is shared. Each route has its own score
+    # and (when replaying W2) its own unweighted expert output.
+    tl.store(Out + row * W + col, grad * tl.load(weights + slot), col < W)
+    if Values is not None:
+        ds = tl.load(ScoreGradPtrs + peer).to(tl.pointer_type(tl.float32))
+        value = tl.load(Values + row * W + col, col < W, 0).to(tl.float32)
+        product = grad * value
+        if ORDERED:
+            product = product.to(tl.bfloat16).to(tl.float32)
+        tl.store(ds + slot, tl.sum(product, axis=0))
+
+
+@triton.jit
 def _pull_weighted_dy(
     Ptrs: tl.tensor,
     WeightPtrs: tl.tensor,
@@ -153,18 +179,51 @@ def _pull_weighted_dy(
     W: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    Rows: tl.tensor,
+    rank: tl.tensor,
+    EP: tl.constexpr,
+    Values: tl.tensor,
+    ScoreGradPtrs: tl.tensor,
+    ORDERED: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    col = tl.arange(0, BLOCK)
     addr = tl.load(Map + row)
-    valid = addr >= 0
-    addr = tl.maximum(addr, 0)
+    if addr < 0:
+        tl.store(Out + row * W + col, 0.0, col < W)
+        return
     peer = addr >> 32
     slot = addr & 0xFFFFFFFF
+    token = slot // K
+    if Rows is not None:
+        rows = Rows + (token * EP + peer) * (K + 1)
+        if (peer != rank) & (tl.load(rows) != row):
+            return
     base = tl.load(Ptrs + peer).to(tl.pointer_type(tl.bfloat16))
+    base = tl.multiple_of(base, 16)
     weights = tl.load(WeightPtrs + peer).to(tl.pointer_type(tl.float32))
-    grad = tl.load(base + (slot // K) * W + col, valid & (col < W), 0).to(tl.float32)
-    tl.store(Out + row * W + col, grad * tl.load(weights + slot, valid, 0), col < W)
+    grad = tl.load(base + token * W + col, col < W, 0).to(tl.float32)
+    _write_dy(
+        Out, Values, ScoreGradPtrs, weights, peer, slot, row, grad, col, W, ORDERED
+    )
+    if Rows is not None:
+        if peer != rank:
+            for j in tl.static_range(K):
+                other = tl.load(rows + 1 + j).to(tl.int64)
+                if (other != 0x7FFFFFFF) & (other != row):
+                    _write_dy(
+                        Out,
+                        Values,
+                        ScoreGradPtrs,
+                        weights,
+                        peer,
+                        token * K + j,
+                        other,
+                        grad,
+                        col,
+                        W,
+                        ORDERED,
+                    )
 
 
 @triton.jit
@@ -214,12 +273,20 @@ class PeerPlan:
         self.buffers[0][1].barrier()
 
     def stage(
-        self, rows: Tensor, scores: Tensor | None = None, extra: Tensor | None = None
+        self,
+        rows: Tensor,
+        scores: Tensor | None = None,
+        extra: Tensor | None = None,
+        *,
+        combine: Tensor | None = None,
     ) -> None:
         # Both phases read peer memory asynchronously. The first barrier protects
         # the previous readers; the second publishes the newly written snapshot.
         self.synchronize()
-        self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
+        if combine is not None:
+            send_partials(combine, rows.contiguous(), self.pointers, self.group.rank())
+        else:
+            self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
         if extra is not None:
             start = self.max_rows * rows.size(1)
             self.buffers[0][0][start : start + extra.numel()].copy_(extra.reshape(-1))
@@ -279,6 +346,168 @@ def _grid(rows: int, width: int) -> tuple[int, int]:
     return (rows, triton.cdiv(width, 512))
 
 
+def _grouped(plan: PeerPlan, count: int, topk: int, width: int) -> bool:
+    # Each token has topk return slots. One partial per rank must fit.
+    return count * width * 2 > _MIN_STAGE_BYTES and 1 < plan.group.size() <= topk
+
+
+def group_rows(
+    plan: PeerPlan,
+    source: Tensor,
+    topk: int,
+    width: int,
+    *,
+    combine: bool = False,
+) -> Tensor | None:
+    """Map (source token, source rank) to the local rows for each route."""
+    # Pulls only copy data. Pre-combining dX changes rounding, so its
+    # decision must survive padding to a larger CUDA graph bucket.
+    count = plan.max_slots if combine else source.numel()
+    if not _grouped(plan, count, topk, width):
+        return None
+    peers = plan.group.size()
+    # A peer's last token can be the only one routed here. Size the index
+    # by shared source capacity, independent of local load.
+    rows = source.new_full(
+        (plan.max_slots // topk, peers, topk + 1), 0x7FFFFFFF, dtype=torch.int32
+    )
+    _index_rows[(triton.cdiv(source.numel(), 256),)](
+        source, rows, source.numel(), -1 if combine else plan.group.rank(), topk, peers
+    )
+    return rows
+
+
+@triton.jit
+def _send_partials(
+    Rows: tl.tensor,
+    Grad: tl.tensor,
+    Return: tl.tensor,
+    rank: tl.tensor,
+    STRIDE: tl.constexpr,
+    EP: tl.constexpr,
+    K: tl.constexpr,
+    W: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    # The token owner receives one BF16 partial per executor. One writer
+    # per (token, executor) sums in FP32 with no floating-point atomics.
+    i = tl.program_id(0).to(tl.int64)
+    rows = Rows + i * (K + 1)
+    if tl.load(rows) == 0x7FFFFFFF:
+        return
+    slot = tl.arange(0, next_power_of_2(K))
+    idx = tl.load(rows + slot + 1, slot < K, 0x7FFFFFFF)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    ptrs = Grad + idx[:, None].to(tl.int64) * W + col[None, :]
+    values = tl.load(ptrs, (idx[:, None] != 0x7FFFFFFF) & (col[None, :] < W), 0.0)
+    total = tl.sum(values.to(tl.float32), 0)
+    token = i // EP
+    peer = i % EP
+    # Native banks use a contiguous mapping. Other banks use peer pointers.
+    if STRIDE:
+        base = Return + peer * STRIDE * W
+    else:
+        base = tl.load(Return + peer).to(tl.pointer_type(tl.bfloat16))
+    tl.store(base + (token * EP + rank) * W + col, total, col < W)
+
+
+@triton.jit
+def _receive_partials(
+    Dest: tl.tensor,
+    Owner: tl.tensor,
+    Out: tl.tensor,
+    EP: tl.constexpr,
+    K: tl.constexpr,
+    W: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    # Unused slots can contain stale rows from an earlier layer or replay.
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.arange(0, next_power_of_2(K))
+    ranks = tl.load(Dest + token * K + slot, slot < K, -1) >> 32
+    peer = tl.arange(0, next_power_of_2(EP))
+    valid = tl.max((peer[:, None] == ranks[None, :]).to(tl.int32), 1) != 0
+    ptrs = Owner + (token * EP + peer[:, None]) * W + col[None, :]
+    values = tl.load(ptrs, valid[:, None] & (col[None, :] < W), 0.0)
+    tl.store(Out + token * W + col, tl.sum(values.to(tl.float32), 0), col < W)
+
+
+def send_partials(
+    rows: Tensor, grad: Tensor, target: Tensor, rank: int, stride: int = 0
+) -> None:
+    tokens, peers, columns = rows.shape
+    _send_partials[_grid(tokens * peers, grad.size(1))](
+        rows,
+        grad,
+        target,
+        rank,
+        stride,
+        peers,
+        columns - 1,
+        grad.size(1),
+        512,
+        num_warps=8,
+    )
+
+
+def receive_partials(dest: Tensor, owner: Tensor, dx: Tensor, peers: int) -> None:
+    if not dx.numel():
+        return
+    _receive_partials[_grid(*dx.shape)](
+        dest, owner, dx, peers, dest.size(1), dx.size(1), 512
+    )
+
+
+def sum_peer_rows(pointers: Tensor, dest: Tensor, width: int) -> Tensor:
+    out = torch.empty((dest.size(0), width), device=dest.device, dtype=torch.bfloat16)
+    if out.numel():
+        _pull_sum[_grid(*out.shape)](
+            pointers,
+            dest,
+            dest,
+            out,
+            out,
+            width,
+            dest.size(1),
+            False,
+            False,
+            512,
+            num_warps=8,
+        )
+    return out
+
+
+def gather_dy(
+    plan: PeerPlan,
+    source: Tensor,
+    topk: int,
+    out: Tensor,
+    *,
+    values: Tensor | None = None,
+    ordered: bool = False,
+) -> None:
+    """Expand dY with per-route weights and optionally compute W2 score gradients."""
+    width = out.size(1)
+    copies = group_rows(plan, source, topk, width)
+    if source.numel():
+        _pull_weighted_dy[(source.numel(),)](
+            plan.pointers,
+            plan.weight_pointers,
+            source,
+            out,
+            width,
+            topk,
+            next_power_of_2(width),
+            copies,
+            plan.group.rank(),
+            plan.group.size(),
+            values,
+            plan.route_pointers,
+            ordered,
+        )
+
+
 def gather_rows(
     x: Tensor,
     shared: Tensor | None,
@@ -295,17 +524,7 @@ def gather_rows(
     width = max(out.size(1), low.size(1))
     block = min(8192 if width >= 4096 else 2048, next_power_of_2(width))
 
-    rank, peers = plan.group.rank(), plan.group.size()
-    copies = None
-    if 1 < peers <= topk and out.nbytes > _MIN_STAGE_BYTES:
-        # A peer's last token can be the only one routed here. Size the
-        # inverse map by shared source capacity, independent of local load.
-        copies = source.new_full(
-            (plan.max_slots // topk, peers, topk + 1), 0x7FFFFFFF, dtype=torch.int32
-        )
-        _index_remote_rows[(triton.cdiv(source.numel(), 256),)](
-            source, copies, source.numel(), rank, topk, peers
-        )
+    copies = group_rows(plan, source, topk, x.size(1))
 
     def gather(rows: slice, offsets: Tensor | None) -> None:
         _pull[(out[rows].size(0), triton.cdiv(width, block))](
@@ -319,8 +538,8 @@ def gather_rows(
             low_offset,
             low.size(1),
             Rows=copies,
-            rank=rank,
-            EP=peers,
+            rank=plan.group.rank(),
+            EP=plan.group.size(),
             start=rows.start or 0,
             num_warps=4 if block > 2048 else 2,
         )
@@ -344,7 +563,7 @@ def regather_rows(x: Tensor, source: Tensor, *, topk: int, plan: PeerPlan) -> Te
     return gather_rows(x, None, source, topk, plan, None)[0]
 
 
-class _DispatchCtx(FunctionCtx[Tensor, Tensor | None]):
+class _DispatchCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
     plan: PeerPlan
 
 
@@ -363,7 +582,7 @@ class _Dispatch(Function):
         out, low, low_ptrs, waves = gather_rows(
             x, shared, source, dest.size(1), plan, cu
         )
-        ctx.save_for_backward(dest, low_ptrs)
+        ctx.save_for_backward(source, dest, low_ptrs)
         ctx.plan = plan
         return out, low, waves
 
@@ -371,31 +590,21 @@ class _Dispatch(Function):
     def backward(
         ctx: _DispatchCtx, grad: Tensor, grad_low: Tensor, unused: None
     ) -> tuple[Tensor | None, ...]:
-        dest, low_ptrs = ctx.saved_tensors
+        source, dest, low_ptrs = ctx.saved_tensors
         plan = ctx.plan
-        plan.stage(grad, extra=grad_low if low_ptrs is not None else None)
-        outputs = []
-        for g, ptrs in ((grad, plan.pointers), (grad_low, low_ptrs)):
-            if ptrs is None:
-                outputs.append(None)
-                continue
-            dx = grad.new_empty(dest.size(0), g.size(1))
-            if dx.size(0):
-                _pull_sum[_grid(*dx.shape)](
-                    ptrs,
-                    dest,
-                    dest,
-                    dx,
-                    dx,
-                    dx.size(1),
-                    dest.size(1),
-                    False,
-                    False,
-                    512,
-                    num_warps=8,
-                )
-            outputs.append(dx)
-        return *outputs, None, None, None, None
+        rows = group_rows(plan, source, dest.size(1), grad.size(1), combine=True)
+        plan.stage(grad, extra=grad_low if low_ptrs is not None else None, combine=rows)
+        if rows is None:
+            dx = sum_peer_rows(plan.pointers, dest, grad.size(1))
+        else:
+            dx = grad.new_empty(dest.size(0), grad.size(1))
+            receive_partials(dest, plan.buffers[0][0], dx, plan.group.size())
+        dlow = (
+            sum_peer_rows(low_ptrs, dest, grad_low.size(1))
+            if low_ptrs is not None
+            else None
+        )
+        return dx, dlow, None, None, None, None
 
 
 class _CombineCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
@@ -445,18 +654,7 @@ class _Combine(Function):
         grad = grad.contiguous()
         plan.stage(grad, scores)
         dy = grad.new_empty(source.numel(), grad.size(1))
-        if dy.size(0):
-            width = grad.size(1)
-            block = min(8192, next_power_of_2(width)) if width >= 4096 else 512
-            _pull_weighted_dy[(dy.size(0), triton.cdiv(width, block))](
-                plan.pointers,
-                plan.weight_pointers,
-                source,
-                dy,
-                grad.size(1),
-                scores.size(1),
-                block,
-            )
+        gather_dy(plan, source, scores.size(1), dy)
         ds = torch.empty_like(scores) if saved is not None else None
         if ds is not None and scores.numel():
             _dots[(scores.numel(),)](

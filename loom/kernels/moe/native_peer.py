@@ -35,11 +35,14 @@ from .nvfp4_peer_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
     _dots,
-    _grid,
-    _pull_sum,
-    _pull_weighted_dy,
+    _grouped,
+    gather_dy,
+    group_rows,
     peer_routes,
     prepare_peer_plan,
+    receive_partials,
+    send_partials,
+    sum_peer_rows,
 )
 from .peer_pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .peer_rows import pack_source_rows
@@ -265,6 +268,7 @@ def _return_gate_grad(
     dlow: Tensor,
     cu: Tensor,
     dest: Tensor,
+    source: Tensor,
     slots: Tensor,
     bank: NativePeerWeight | Tensor,
     plan: NativePeerPlan,
@@ -277,31 +281,52 @@ def _return_gate_grad(
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
-    table, _ = plan.slots.buffers()
+    table, owner = plan.slots.buffers()
+    rows = group_rows(route, source, plan.topk, plan.hidden, combine=True)
     route.synchronize()
+    # Large jobs project into local rows and send one partial per token.
+    # Small jobs scatter straight from the GEMM to each route's return slot.
+    target = table if rows is None else dlow.new_empty((source.numel(), plan.hidden))
     if isinstance(bank, Tensor):
-        scatter_bf16(grad, cu, bank.mT, slots, table)
+        if rows is None:
+            scatter_bf16(grad, cu, bank.mT, slots, table)
+        else:
+            from ..quack import bf16_residual
+
+            bf16_residual(grad, bank, cu_seqlens_m=cu, out={"D": target}, tuned=False)
     else:
+        if rows is not None:
+            slots = torch.arange(
+                source.numel(), device=source.device, dtype=torch.int32
+            )
         scatter_input_grad(
             grad,
             cu,
             bank,
             slots,
-            table,
+            target,
             scales=scales,
             rounding=rounding,
             weight_rng=plan.rounding_rng,
         )
+    if rows is not None:
+        send_partials(rows, target, table, route.group.rank(), plan.slots.stride)
+        del target
     route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
     route.synchronize()
     dx = dlow.new_empty((plan.tokens, plan.hidden))
-    _consume_slots(plan, dx)
+    if rows is None:
+        _consume_slots(plan, dx)
+    else:
+        receive_partials(dest, owner, dx, route.group.size())
     if not dlow.size(1):
         return dx, dlow.new_empty((plan.tokens, 0))
-    return dx, _sum_peer_rows(route.pointers, dest, dlow.size(1), plan)
+    return dx, sum_peer_rows(route.pointers, dest, dlow.size(1))
 
 
-class _PeerGateUpCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
+class _PeerGateUpCtx(
+    FunctionCtx[Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor | None]
+):
     load_bank: Callable[[], NativePeerWeight]
     plan: NativePeerPlan
     activation: str | None
@@ -332,7 +357,7 @@ class _PeerGateUp(Function):
             pre, saved, scales = activate_and_save(
                 pre, None, None, activation, plan.save_preactivation
             )
-        ctx.save_for_backward(cu, dest, slots, saved, scales)
+        ctx.save_for_backward(cu, dest, source, slots, saved, scales)
         ctx.load_bank, ctx.plan = bank.for_backward(), plan
         return pre, local_low
 
@@ -340,7 +365,7 @@ class _PeerGateUp(Function):
     def backward(
         ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
-        cu, dest, slots, saved, saved_scales = ctx.saved_tensors
+        cu, dest, source, slots, saved, saved_scales = ctx.saved_tensors
         # Reserve owner weight draws before activation draws in both gate paths.
         bank = ctx.load_bank()
         scales = None
@@ -361,21 +386,12 @@ class _PeerGateUp(Function):
                 dlow,
                 cu,
                 dest,
+                source,
                 slots,
                 bank,
                 ctx.plan,
             )
             return (dx, dshared) + (None,) * (len(ctx.needs_input_grad) - 2)
-
-
-def _sum_peer_rows(
-    pointers: Tensor, dest: Tensor, width: int, plan: NativePeerPlan
-) -> Tensor:
-    out = torch.empty((plan.tokens, width), device=dest.device, dtype=torch.bfloat16)
-    _pull_sum[_grid(*out.shape)](
-        pointers, dest, dest, out, out, width, plan.topk, False, False, 512, num_warps=8
-    )
-    return out
 
 
 @triton.jit
@@ -437,43 +453,6 @@ def _return_slots(
     source = tl.load(Source + i, i < rows, -1)
     slot = (source >> 32) * stride + (source & 0xFFFFFFFF)
     tl.store(Slots + i, tl.where(source < 0, -1, slot).to(tl.int32), i < rows)
-
-
-@triton.jit
-def _gather_and_dot(
-    GradPtrs: tl.tensor,
-    WeightPtrs: tl.tensor,
-    ScoreGradPtrs: tl.tensor,
-    Source: tl.tensor,
-    Values: tl.tensor,
-    Dy: tl.tensor,
-    H: tl.constexpr,
-    TOPK: tl.constexpr,
-    ORDERED: tl.constexpr,
-    BLOCK: tl.constexpr,
-) -> None:
-    # One expert row owns exactly one score gradient on the token owner.
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.arange(0, BLOCK)
-    route = tl.load(Source + row)
-    valid = route >= 0
-    route = tl.maximum(route, 0)
-    peer = route >> 32
-    slot = route & 0xFFFFFFFF
-    weights = tl.load(WeightPtrs + peer).to(tl.pointer_type(tl.float32))
-    ds = tl.load(ScoreGradPtrs + peer).to(tl.pointer_type(tl.float32))
-    weight = tl.load(weights + slot, valid, 0.0)
-    base = tl.load(GradPtrs + peer).to(tl.pointer_type(tl.bfloat16))
-    base = tl.multiple_of(base, 16)
-    grad = tl.load(base + (slot // TOPK) * H + col, valid & (col < H), 0.0).to(
-        tl.float32
-    )
-    value = tl.load(Values + row * H + col, valid & (col < H), 0.0).to(tl.float32)
-    tl.store(Dy + row * H + col, grad * weight, col < H)
-    product = grad * value
-    if ORDERED:
-        product = product.to(tl.bfloat16).to(tl.float32)
-    tl.store(ds + slot, tl.sum(product, axis=0), valid)
 
 
 def _replay_down_grad(
@@ -543,18 +522,7 @@ def _replay_down_grad(
             scatter_packed_down(
                 (operand, scales, outer), cu, bank, None, values, residual, bias
             )
-        _gather_and_dot[(source.numel(),)](
-            route.pointers,
-            route.weight_pointers,
-            route.route_pointers,
-            source,
-            values,
-            dy,
-            plan.hidden,
-            plan.topk,
-            ordered,
-            next_power_of_2(plan.hidden),
-        )
+        gather_dy(route, source, plan.topk, dy, values=values, ordered=ordered)
     route.synchronize()
     ds = (
         route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
@@ -733,7 +701,9 @@ class _PeerDown(Function):
                         next_power_of_2(plan.hidden),
                         ctx.ordered,
                     )
-                if isinstance(bank, NativePeerWeight):
+                if isinstance(bank, NativePeerWeight) and not _grouped(
+                    plan.route, source.numel(), plan.topk, plan.hidden
+                ):
                     from .mxfp8_peer_gather import gather_down_grad
 
                     da, dy = gather_down_grad(
@@ -747,16 +717,7 @@ class _PeerDown(Function):
                     )
                     return (da, dy if residual_grad else None, ds) + (None,) * 10
                 dy = grad.new_empty((source.numel(), plan.hidden))
-                tile = min(8192, next_power_of_2(plan.hidden))
-                _pull_weighted_dy[(source.numel(), triton.cdiv(plan.hidden, tile))](
-                    plan.route.pointers,
-                    plan.route.weight_pointers,
-                    source,
-                    dy,
-                    plan.hidden,
-                    plan.topk,
-                    tile,
-                )
+                gather_dy(plan.route, source, plan.topk, dy)
             if isinstance(bank, Tensor):
                 da = (
                     F.grouped_mm(dy, bank, offs=cu[1:])
