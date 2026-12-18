@@ -43,15 +43,13 @@ def finalize_logits(
     return logits
 
 
-def _supports_projection(
+def supports_head_projection(
     head: nn.Module, states: Tensor
 ) -> TypeGuard[nn.Linear | LoRALinear]:
-    # Calling the kernel directly would bypass custom forward logic and hooks.
     if (
         not states.is_cuda
         or torch.is_autocast_enabled(states.device.type)
         or type(head) not in (nn.Linear, Linear, LoRALinear)
-        or not can_bypass_forward(head)
         or isinstance(head.weight, BlockScaledTensor)
         or head.weight.dtype != states.dtype
     ):
@@ -72,17 +70,21 @@ def _supports_projection(
     )
 
 
-def _project_head(
+def project_head(
     head: nn.Linear | LoRALinear,
-    vocab_size: int,
-    softcap: float | None,
     rows: Tensor,
-    labels: Tensor | None,
-    route: AdapterRouting | None,
+    labels: Tensor | None = None,
+    route: AdapterRouting | None = None,
+    *,
+    vocab_size: int | None = None,
+    softcap: float | None = None,
 ) -> Tensor:
+    """Project to FP32 logits or compute selected logprobs for the given labels."""
     from ..kernels.head import HeadLogprobs
     from ..kernels.moe.grouped_linear import grouped_linear
 
+    if vocab_size is None:
+        vocab_size = head.out_features
     weight = head.weight[:vocab_size]
     bias = head.bias[:vocab_size] if head.bias is not None else None
     low = b = ends = None
@@ -98,42 +100,6 @@ def _project_head(
         if pad := -vocab_size % 8:
             b = F.pad(b, (0, 0, 0, pad))
     return HeadLogprobs.apply(rows, weight, bias, labels, softcap, low, b, ends)
-
-
-def project_logits(
-    hidden: Tensor,
-    lm_head: nn.Module,
-    vocab_size: int | None,
-    softcap: float | None,
-    *,
-    fp32: bool,
-) -> Tensor:
-    """Return full logits, optionally keeping the FP32 projection accumulator."""
-    if not fp32:
-        return finalize_logits(lm_head(hidden), vocab_size, softcap)
-    if _supports_projection(lm_head, hidden):
-        vocab = validate_head(lm_head.out_features, vocab_size, softcap)
-        logits = _project_head(
-            lm_head,
-            vocab,
-            None,
-            hidden.reshape(-1, hidden.size(-1)),
-            None,
-            current_adapter_routing(),
-        ).view(*hidden.shape[:-1], vocab)
-    elif (
-        hidden.device.type == "cpu"
-        and hidden.dtype in (torch.bfloat16, torch.float16)
-        and type(lm_head) in (nn.Linear, Linear, LoRALinear)
-        and can_bypass_forward(lm_head)
-    ):
-        # CPU reference for low-precision checkpoints without mm(out_dtype=...).
-        params = {name: p.float() for name, p in lm_head.named_parameters()}
-        with torch.autocast("cpu", enabled=False):
-            logits = torch.func.functional_call(lm_head, params, (hidden.float(),))
-    else:
-        logits = lm_head(hidden).float()
-    return finalize_logits(logits, vocab_size, softcap)
 
 
 class _ChunkedSFTLoss(torch.autograd.Function):
@@ -258,7 +224,8 @@ def chunked_target_logprobs(
             return -F.cross_entropy(logits.float(), labels, reduction="none")
 
     project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
-    if _supports_projection(lm_head, states):
+    # Only chunked scoring bypasses the module and its forward hooks.
+    if supports_head_projection(lm_head, states) and can_bypass_forward(lm_head):
         vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
         if (
             targets.dtype not in (torch.int32, torch.int64)
@@ -271,7 +238,7 @@ def chunked_target_logprobs(
             ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
             "invalid target for the LM head",
         )
-        project = partial(_project_head, lm_head, vocab_size, softcap)
+        project = partial(project_head, lm_head, vocab_size=vocab_size, softcap=softcap)
     return _project_chunks(
         states,
         targets,

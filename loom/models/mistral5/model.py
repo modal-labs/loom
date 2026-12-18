@@ -77,7 +77,6 @@ class Layer(nn.Module):
 class Mistral5(FP4Model):
     pad_token_id = 11
     image_token_id = 10
-    logits_in_fp32 = True
     lora_attention_targets = tuple(
         f"attention.{name}" for name in ("wq", "wk", "wv", "wo_gate", "wo")
     )
@@ -106,7 +105,7 @@ class Mistral5(FP4Model):
         )
         self.wide_residual_readout = Readout()
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False, fp32_output=True)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)
