@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from importlib import import_module
 from inspect import signature
 from pathlib import Path
+from typing import Any
 
 import torch
 from torch import nn
@@ -119,7 +120,9 @@ def build_model(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
         preset = PRESETS.get(name)
-        defaults = {"train_mlp": preset.supports_mlp_lora} if preset else {}
+        defaults: dict[str, Any] = (
+            {"train_mlp": preset.supports_mlp_lora} if preset else {}
+        )
         configs = tuple(
             c if isinstance(c, LoRAConfig) else LoRAConfig(**{**defaults, **c})
             for c in lora_adapters
