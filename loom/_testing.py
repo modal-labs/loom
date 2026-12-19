@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from torch import nn
     from transformers import (
         GptOssConfig,
-        MuseGlimmerConfig,
         MuseGlimmerTextConfig,
         PretrainedConfig,
         PreTrainedModel,
@@ -101,29 +100,6 @@ def small_muse_glimmer_config() -> MuseGlimmerTextConfig:
         bos_token_id=1,
         eos_token_id=2,
         use_cache=False,
-    )
-
-
-def small_muse_glimmer_multimodal_config(
-    text: MuseGlimmerTextConfig,
-) -> MuseGlimmerConfig:
-    from transformers import MuseGlimmerConfig
-
-    return MuseGlimmerConfig(
-        text_config=text,
-        vision_config=dict(
-            patch_size=2,
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            pos_emb_height=4,
-            pos_emb_width=4,
-            use_ij_pos_encoding=True,
-            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
-        ),
-        projector_hidden_size=32,
-        out_hidden_size=64,
     )
 
 

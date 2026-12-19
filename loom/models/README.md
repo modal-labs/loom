@@ -40,15 +40,13 @@ expert assignments so routing skew doesn't increase saved preactivation memory.
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
-rank-32 LoRA. Timing includes forward, backward and AdamW after warmup.
-MFU counts unpadded model FLOPs against dense BF16 peak.
+rank-32 LoRA and about a million input tokens per step. Timing includes
+forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
+against dense BF16 peak.
 
-Most runs use about a million input tokens per step with document lengths
-roughly uniform in `[512, context]`. Kimi, GLM and Mistral 5 use Project
-Gutenberg excerpts. [Muse Glimmer 1.5](#muse-glimmer-15) uses one synthetic
-sequence per microbatch and 64K or 256K input tokens per step. The remaining
-models use ShareGPT. The microbatch size bounds the context length, subject
-to the checkpoint limit.
+Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and
+Mistral 5 use Project Gutenberg excerpts. The other models use ShareGPT.
+The microbatch size bounds the context length, subject to the checkpoint limit.
 
 ### Saved preactivations
 
@@ -96,9 +94,8 @@ _† These runs use `--activation-checkpointing layer_offload`, which offloads l
 
 The whole-layer examples below use `modal_bench` on Blackwell. Set
 `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
-root. For runs with real documents, supply a [token file](../token_file.py)
-for each preset. For a shorter ShareGPT sample, run the following with the
-same model and CP degree.
+root. Supply a [token file](../token_file.py) for each preset. For a shorter
+ShareGPT sample, run the following with the same model and CP degree.
 
 ```bash
 uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
@@ -333,39 +330,17 @@ LoRA adapts the mixer projections, dense and shared MLPs, latent expert
 projections and output head. The routed experts stay frozen in MXFP4
 and use MXFP8 inputs and input gradients.
 
-## Muse Glimmer 1.5
+## Muse Glimmer 1.5 ([#93](https://github.com/modal-labs/loom/pull/93))
 
-Use `--model muse-glimmer-1.5` for the [BF16 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B).
-The dense decoder uses gated grouped-query attention. Each group of four
-layers has three 2,048-token sliding windows with RoPE and one global layer
-without RoPE. Use CP and FSDP to distribute training and leave EP at 1.
+The [BF16 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+uses gated GQA and supports LoRA and full text fine-tuning (`--lora-rank 0`).
+Keep EP at 1. The frozen image encoder expands one `<|patch|>` placeholder.
 
-LoRA covers the query, key, value, gate and output projections, the SwiGLU
-MLP and the output head. Use `--lora-rank 0` to train the whole text model.
-The still-image encoder stays frozen. Pass the chat template's single
-`<|patch|>` placeholder to `VisionEncoder.encode`, which adds the image
-delimiters and expands the patch tokens.
-
-The [16K and 32K runs](#saved-preactivations) save preactivations and
-process 64K tokens per step. The [256K run](#whole-layer-checkpointing)
-checkpoints whole layers and processes one sequence per step. All three
-measure three steps after two warmups.
-
-To reproduce these runs, set `LOOM_HF_VOLUME` to a volume containing the
-pinned checkpoint. Add `--trace-dir traces/muse-glimmer-1.5` to any run to
-collect a Perfetto trace.
+Glimmer benchmarks use one synthetic sequence per microbatch. The 16K and
+32K runs process 64K tokens per step. The 256K run checkpoints whole layers.
 
 ```bash
-export LOOM_HF_VOLUME=your-hf-cache
-LOOM_GPU=B300:1 uv run modal run -m modal_bench::main \
-    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
-    --seq-len 16384 --microbatches 4 --warmup 2 --steps 3
-
-LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
-    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
-    --cp 2 --fsdp 2 --seq-len 32768 --microbatches 2 --warmup 2 --steps 3
-
-LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
     --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
     --activation-checkpointing layer

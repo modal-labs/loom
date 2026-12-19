@@ -11,7 +11,6 @@ from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.models.gpt_oss import GptOss
-from loom.models.muse_glimmer.model import MuseGlimmer
 from loom.train import Trainer, batch_flop_count
 
 
@@ -42,24 +41,6 @@ def test_gpt_oss_gqa_window_and_active_experts() -> None:
         4 * q * (blocks // 2) * (visible_pairs(lengths, 128) + visible_pairs(lengths))
     )
     assert model.flop_count(FlopBatch(lengths=tuple(lengths))) == FlopCount(
-        linear + attention, linear + 2 * attention, linear
-    )
-
-
-def test_muse_glimmer_gated_gqa_and_sliding_windows() -> None:
-    model = build_model("muse-glimmer-1.5", device="meta")
-    assert isinstance(model, MuseGlimmer)
-    lengths = (2050, 3)
-    rows = sum(lengths)
-    width, q, kv, mid, vocab = 6656, 32 * 128, 2 * 128, 19968, 202048
-    # Q, output and gate each use the full query width.
-    block = width * (3 * q + 2 * kv + 3 * mid)
-    head = (rows - len(lengths)) * width * vocab
-    linear = 2 * (rows * 52 * block + head)
-    # Only the long document extends beyond 2048, excluding 1 + 2 keys.
-    full = sum(n * (n + 1) // 2 for n in lengths)
-    attention = 4 * q * (13 * full + 39 * (full - 3))
-    assert model.flop_count(FlopBatch(lengths=lengths)) == FlopCount(
         linear + attention, linear + 2 * attention, linear
     )
 

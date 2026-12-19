@@ -12,7 +12,7 @@ from loom.layers.lora_config import LoRAConfig
 from loom.models.muse_glimmer.model import MuseGlimmer
 
 
-@pytest.mark.parametrize("architecture", ["gpt-oss", "muse-glimmer"])
+@pytest.mark.parametrize("name", ["gpt-oss", "muse-glimmer"])
 @pytest.mark.parametrize(
     "config",
     [
@@ -25,23 +25,22 @@ from loom.models.muse_glimmer.model import MuseGlimmer
     ids=["full", "all", "attention", "mlp", "head"],
 )
 def test_useful_flops_match_native_eager_trace(
-    architecture: str, config: LoRAConfig | None
+    name: str, config: LoRAConfig | None
 ) -> None:
     torch.manual_seed(17)
-    if architecture == "gpt-oss":
-        model = build_test_gpt_oss(lora_adapters=[config] if config else None)
-        model.model.config.sliding_window = 3
-        model.model.layers[0].self_attn.sliding_window = 3
-    else:
-        model = MuseGlimmer(
-            small_muse_glimmer_config(), device="cpu", dtype=torch.float32
-        )
-        if config:
-            model.attach_adapters((config,))
+    model = (
+        build_test_gpt_oss()
+        if name == "gpt-oss"
+        else MuseGlimmer(small_muse_glimmer_config(), device="cpu", dtype=torch.float32)
+    )
+    if config:
+        model.attach_adapters((config,))
     ids = torch.randint(model.vocab_size, (2, 7))
     # A length-7 causal mask hides 21 future pairs. A three-token window
     # masks another 1+2+3+4 pairs in the first layer.
     masked_pairs = [(31, 49), (21, 49)]
+    model.backbone.config.sliding_window = 3
+    model.decoder_layers()[0].self_attn.sliding_window = 3
     with FlopCounterMode(display=False) as counter:
         hidden = model.forward_hidden(ids)
         loss = model.lm_head(hidden[:, :-1].contiguous()).sum()
