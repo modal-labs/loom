@@ -49,12 +49,14 @@ class GatedMLP(nn.Module):
         hidden: int,
         intermediate: int,
         activation: MoEActivation = MoEActivation.SWIGLU,
+        *,
+        dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         self.activation = activation
-        self.gate_proj = Linear(hidden, intermediate, bias=False)
-        self.up_proj = Linear(hidden, intermediate, bias=False)
-        self.down_proj = Linear(intermediate, hidden, bias=False)
+        self.gate_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
+        self.up_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
+        self.down_proj = Linear(intermediate, hidden, bias=False, dtype=dtype)
 
     def forward(self, x: Tensor) -> Tensor:
         return gated_mlp(

@@ -15,7 +15,12 @@ from unittest.mock import patch
 if TYPE_CHECKING:
     import torch
     from torch import nn
-    from transformers import GptOssConfig, PretrainedConfig, PreTrainedModel
+    from transformers import (
+        GptOssConfig,
+        MuseGlimmerTextConfig,
+        PretrainedConfig,
+        PreTrainedModel,
+    )
 
     from loom import Trainer
     from loom.models.gpt_oss import GptOss
@@ -73,6 +78,27 @@ def small_gpt_oss_config() -> GptOssConfig:
         num_key_value_heads=2,
         pad_token_id=None,
         eos_token_id=None,
+        use_cache=False,
+    )
+
+
+def small_muse_glimmer_config() -> MuseGlimmerTextConfig:
+    """A sliding RoPE layer and a full NoPE layer with a narrower query projection."""
+    from transformers import MuseGlimmerTextConfig
+
+    return MuseGlimmerTextConfig(
+        vocab_size=128,
+        hidden_size=96,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=3,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
         use_cache=False,
     )
 

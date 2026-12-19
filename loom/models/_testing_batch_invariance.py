@@ -9,6 +9,7 @@ import torch.distributed as dist
 from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig, Qwen3Config
 
 from loom import BlockScaledTensor, DType, LoRAConfig
+from loom._testing import small_muse_glimmer_config
 from loom.adapters import set_adapter_layout
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.linear import FP8BlockLinear
@@ -28,6 +29,7 @@ from .kimi_k3.checkpoint import KimiConfig
 from .kimi_k3.model import KimiK3
 from .mistral5.checkpoint import Mistral5Config
 from .mistral5.model import Mistral5
+from .muse_glimmer.model import MuseGlimmer
 from .qwen3.model import Qwen3
 from .qwen3_5.model import Qwen3_5
 from .qwen3_5.sparse import Qwen3_5Moe
@@ -271,6 +273,15 @@ def make_model(name: str, device: torch.device) -> Model:
         model = _gpt_oss(device, packed=name != "gpt-oss")
     elif name in ("qwen3", "qwen3-fp8"):
         model = _qwen3(device, fp8=name == "qwen3-fp8")
+    elif name == "muse-glimmer-1.5":
+        torch.manual_seed(521)
+        config = small_muse_glimmer_config()
+        config.vocab_size = config.intermediate_size = 1024
+        config.hidden_size = 512
+        # Keep the released 16:1 query-to-KV ratio and cross the window in short packs.
+        config.num_attention_heads, config.head_dim = 32, 128
+        config.sliding_window = 128
+        model = MuseGlimmer(config, device=device, dtype=torch.bfloat16)
     elif name in ("qwen3.5", "qwen3.5-moe", "qwen3.5-reserved", "qwen4"):
         model = _hybrid(name, device)
     else:

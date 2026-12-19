@@ -127,6 +127,7 @@ class Model(nn.Module, ABC):
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
+    logit_scale: float = 1.0
     base_model_name_or_path: str
     base_model_revision: str
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
@@ -292,10 +293,14 @@ class Model(nn.Module, ABC):
                     loss_scale=loss_scale,
                     target_mask=target_mask,
                     softcap=self.logit_softcap,
+                    logit_scale=self.logit_scale,
                     vocab_size=self.vocab_size,
                 )
             return finalize_logits(
-                self.lm_head(hidden), self.vocab_size, self.logit_softcap
+                self.lm_head(hidden),
+                self.vocab_size,
+                self.logit_softcap,
+                self.logit_scale,
             )
 
 

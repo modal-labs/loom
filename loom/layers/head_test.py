@@ -124,11 +124,19 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
 
 @pytest.mark.gpu(sm_min=80)
 @pytest.mark.parametrize(
-    "vocab_size,softcap", [(2301, None), (2187, 2.0), (2176, None)]
+    "vocab_size,softcap,logit_scale",
+    [
+        (2301, None, 1.0),
+        (2187, 2.0, 1.0),
+        (2176, None, 1.0),
+        (2176, None, 0.25),
+        pytest.param(2187, 0.2, 1 / math.sqrt(26), id="muse-glimmer"),
+    ],
 )
 def test_combined_head_mixed_adapters_and_updated_weights(
     vocab_size: int,
     softcap: float | None,
+    logit_scale: float,
 ) -> None:
     torch.manual_seed(610)
     base = Linear(
@@ -163,7 +171,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                     scores += z.double() @ adapter.lora_B.weight.bfloat16().double().T
                 parts.append(scores)
         raw = torch.cat(parts).float().requires_grad_()
-        logits = raw[:, :vocab_size]
+        logits = raw[:, :vocab_size] * logit_scale
         if softcap is not None:
             logits = torch.tanh(logits / softcap) * softcap
         expected = (
@@ -172,15 +180,13 @@ def test_combined_head_mixed_adapters_and_updated_weights(
             )
             * scale
         )
-        (dlogits,) = torch.autograd.grad(expected, raw)
+        draw, dlogits = torch.autograd.grad(expected, (raw, logits))
         candidates = torch.stack([ids, ids.roll(1, -1)], dim=-1)
         with use_adapter_routing(route):
-            full = finalize_logits(head(x), vocab_size, None)
-            torch.testing.assert_close(
-                full[0], raw[:, :vocab_size], atol=2e-6, rtol=1e-6
-            )
+            full = finalize_logits(head(x), vocab_size, softcap, logit_scale)
+            torch.testing.assert_close(full[0], logits, atol=2e-6, rtol=1e-6)
             full_grads = torch.autograd.grad(
-                full[0], inputs, dlogits[:, :vocab_size], allow_unused=True
+                full[0], inputs, dlogits, allow_unused=True
             )
             selected = chunked_target_logprobs(
                 x,
@@ -190,9 +196,12 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 target_ids=candidates,
                 vocab_size=vocab_size,
                 softcap=softcap,
+                logit_scale=logit_scale,
             )
         with torch.no_grad():
-            standalone = finalize_logits(head(x[:, :7]), vocab_size, None)
+            standalone = finalize_logits(
+                head(x[:, :7]), vocab_size, softcap, logit_scale
+            )
         torch.testing.assert_close(standalone, full[:, :7], atol=0, rtol=0)
         expected_scores = logits.log_softmax(-1).unsqueeze(0).gather(-1, candidates)
         torch.testing.assert_close(selected, expected_scores, atol=2e-6, rtol=1e-6)
@@ -200,7 +209,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
         with use_adapter_routing(route):
             # Apply the reference adjoint through the independent, unfused projections.
             ref = torch.autograd.grad(
-                reference(x), inputs, dlogits.bfloat16().unsqueeze(0), allow_unused=True
+                reference(x), inputs, draw.bfloat16().unsqueeze(0), allow_unused=True
             )
             actual = chunked_target_logprobs(
                 x,
@@ -212,6 +221,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 loss_scale=scale,
                 vocab_size=vocab_size,
                 softcap=softcap,
+                logit_scale=logit_scale,
             )
         torch.testing.assert_close(actual, expected.float(), atol=2e-6, rtol=1e-6)
         grads = torch.autograd.grad(actual, inputs, allow_unused=True)

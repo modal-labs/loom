@@ -40,6 +40,7 @@ def test_missing_snapshot_never_falls_back_to_the_hub(tmp_path: Path) -> None:
         "deepseek-v4.1-flash",
         "kimi-k2.6-nvfp4",
         "kimi-k3",
+        "muse-glimmer-1.5",
     ],
 )
 def test_local_preset_records_directory_without_hub_revision(

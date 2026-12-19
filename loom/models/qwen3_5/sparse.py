@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING, cast
 from torch import nn
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.gated_mlp import mlp_flops
 from loom.layers.linear import attach_configured_lora
 from loom.layers.moe import gated_moe_flops
 
-from .mlp import mlp_flops
 from .model import Layer, Qwen3_5, TextDecoder
 from .moe import SparseMoE, SparseMoESupport
 

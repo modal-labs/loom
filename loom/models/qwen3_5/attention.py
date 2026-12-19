@@ -9,6 +9,7 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention.cp.causal import context_parallel_attention
+from loom.kernels.attention.gated import sigmoid_gate
 from loom.kernels.attention.rms_rope import rms_norm
 from loom.layers.linear import Linear, project_lora_qkv
 from loom.layers.transformer import attention_flops
@@ -54,20 +55,6 @@ def rotary_tables(
     return phase.cos().to(dtype), phase.sin().to(dtype)
 
 
-def _gate(output: Tensor, gate: Tensor) -> Tensor:
-    # Q and gate are interleaved by head. A fixed head width lets Inductor
-    # vectorize the strided read and fuse the sigmoid with the multiply.
-    if torch.compiler.is_compiling():
-        torch._dynamo.mark_static(gate, -1)
-        torch._dynamo.mark_static(output, -1)
-    return output * gate.sigmoid()
-
-
-_compiled_gate = torch.compile(
-    _gate, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
-)
-
-
 class GatedAttention(nn.Module):
     def __init__(
         self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig | Qwen4ExpTextConfig
@@ -96,8 +83,7 @@ class GatedAttention(nn.Module):
         )
 
     def project_output(self, output: Tensor, gate: Tensor) -> Tensor:
-        apply_gate = _compiled_gate if gate.is_cuda else _gate
-        return self.o_proj(apply_gate(output.view_as(gate), gate).flatten(-2))
+        return self.o_proj(sigmoid_gate(output, gate))
 
     def forward(
         self,

@@ -12,13 +12,14 @@ from torch import Tensor, nn
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
+from loom.layers.gated_mlp import mlp_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
 from loom.numerics import DType
 
 from ..base import Model, run_layer
 from .attention import GatedAttention, RMSNorm, gated_attention_flops, rotary_tables
 from .checkpoint import IMAGE_TOKEN_ID
-from .mlp import MLP, mlp_flops
+from .mlp import MLP
 
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig

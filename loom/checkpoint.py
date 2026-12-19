@@ -148,6 +148,9 @@ def _adapter(
             path.split(".")
         )
     }
+    # The frozen vision tower is absent from the trainer but present when
+    # PEFT attaches these adapters to the original multimodal checkpoint.
+    inactive_names.update(getattr(model, "vision_projection_names", ()))
     targets = sorted(
         {
             path

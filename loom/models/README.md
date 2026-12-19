@@ -24,6 +24,7 @@ Hugging Face revision.
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
+| [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -69,6 +70,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
 
 ### Whole-layer checkpointing
 
@@ -85,6 +88,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 16.83% | 5,048 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
@@ -325,3 +329,19 @@ and interleave gated delta products with sparse multi-query attention.
 LoRA adapts the mixer projections, dense and shared MLPs, latent expert
 projections and output head. The routed experts stay frozen in MXFP4
 and use MXFP8 inputs and input gradients.
+
+## Muse Glimmer 1.5 ([#93](https://github.com/modal-labs/loom/pull/93))
+
+The [BF16 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+uses gated GQA and supports LoRA and full text fine-tuning (`--lora-rank 0`).
+Keep EP at 1. The frozen image encoder expands one `<|patch|>` placeholder.
+
+Glimmer benchmarks use one synthetic sequence per microbatch. The 16K and
+32K runs process 64K tokens per step. The 256K run checkpoints whole layers.
+
+```bash
+LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
+    --activation-checkpointing layer
+```

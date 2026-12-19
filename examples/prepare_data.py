@@ -154,12 +154,13 @@ def load_hf_tokenizer(
     )
     if tokenizer is None or not (preset.custom_tokenizer or tokenizer.chat_template):
         raise ValueError(f"No chat template found for {checkpoint}")
-    # Template arguments may be coerced to strings. Freeze the Harmony date
-    # in the template itself instead of passing a Python callable to Jinja.
+    # Freeze the date in the template itself. Harmony and Muse Glimmer use
+    # different quotes around the strftime format.
     if isinstance(tokenizer.chat_template, str):
-        tokenizer.chat_template = tokenizer.chat_template.replace(
-            'strftime_now("%Y-%m-%d")', json.dumps(TEMPLATE_DATE.isoformat())
-        )
+        for expression in ('strftime_now("%Y-%m-%d")', "strftime_now('%Y-%m-%d')"):
+            tokenizer.chat_template = tokenizer.chat_template.replace(
+                expression, json.dumps(TEMPLATE_DATE.isoformat())
+            )
     # Some releases include the vocabulary entries without assigning aliases.
     markers = tokenizer.get_added_vocab()
     if tokenizer.pad_token is None and "<|endoftext|>" in markers:
