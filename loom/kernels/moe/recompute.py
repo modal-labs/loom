@@ -56,7 +56,17 @@ def project_down(
         wrap = partial(
             MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
         )
-        return run(lambda x, w: combine(project(x, wrap(w))), act, down.master)
+        # Only forward publishes a wide result. Recompute needs private rows.
+        peer = down.peer
+
+        def trainable(x: Tensor, w: Tensor) -> Tensor:
+            bank = wrap(w)
+            bank.peer = peer
+            return combine(project(x, bank))
+
+        out = run(trainable, act, down.master)
+        peer = None
+        return out
     return run(lambda x, w: combine(project(x, w)), act, down)
 
 

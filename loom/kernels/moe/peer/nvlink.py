@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -113,16 +114,20 @@ def _pull_sum(
     BLOCK: tl.constexpr,
     ORDERED: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    # Issue adjacent column panels for the same token. Interleave the
+    # partial last panel instead of leaving an entire wave of short reads.
+    panel = tl.program_id(0)
+    row = (panel // tl.cdiv(W, BLOCK)).to(tl.int64)
+    col = (panel % tl.cdiv(W, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
     slot = row * K + tl.arange(0, next_power_of_2(K))
     valid_route = slot < (row + 1) * K
     addr = tl.load(Map + slot, valid_route, 0)
     bases = tl.load(Ptrs + (addr >> 32))
     offsets = (addr & 0xFFFFFFFF) * W
-    ptrs = (bases[:, None] + 2 * (offsets[:, None] + col[None, :])).to(
-        tl.pointer_type(tl.bfloat16)
-    )
+    rows = bases.to(tl.pointer_type(tl.bfloat16))
+    if not WEIGHT and BLOCK == 2048:
+        rows = tl.multiple_of(rows, 8)
+    ptrs = rows[:, None] + offsets[:, None] + col[None, :]
     mask = valid_route[:, None] & (col[None, :] < W)
     x = tl.load(ptrs, mask, 0)
     if SAVE:
@@ -272,13 +277,22 @@ class PeerPlan:
         # stream, including writes to the separate score and route buffers.
         self.buffers[0][1].barrier()
 
+    def return_rows(self, rows: int, width: int) -> Tensor:
+        # The next GEMM writes the outgoing rows in place. Wait for peers
+        # still reading this buffer from dispatch or the dW regather.
+        self.synchronize()
+        return self.buffers[0][0][: rows * width].view(rows, width)
+
     def stage(
         self, rows: Tensor, scores: Tensor | None = None, extra: Tensor | None = None
     ) -> None:
         # Both phases read peer memory asynchronously. The first barrier protects
         # the previous readers; the second publishes the newly written snapshot.
         self.synchronize()
-        self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
+        # A direct return already occupies the published buffer. Every rank
+        # still joins both barriers, including those with an empty gradient.
+        if rows.data_ptr() != self.buffers[0][0].data_ptr():
+            self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
         if extra is not None:
             start = self.max_rows * rows.size(1)
             self.buffers[0][0][start : start + extra.numel()].copy_(extra.reshape(-1))
@@ -334,8 +348,8 @@ def prepare_peer_plan(
     )
 
 
-def _grid(rows: int, width: int) -> tuple[int, int]:
-    return (rows, triton.cdiv(width, 512))
+def _grid(rows: int, width: int, block: int = 512) -> tuple[int]:
+    return (rows * triton.cdiv(width, block),)
 
 
 def use_grouped_pulls(plan: PeerPlan, source: Tensor, topk: int, width: int) -> bool:
@@ -364,7 +378,10 @@ def _group_rows(plan: PeerPlan, source: Tensor, topk: int, width: int) -> Tensor
 def sum_peer_rows(pointers: Tensor, dest: Tensor, width: int) -> Tensor:
     out = torch.empty((dest.size(0), width), device=dest.device, dtype=torch.bfloat16)
     if out.numel():
-        _pull_sum[_grid(*out.shape)](
+        # Eight warps load eight BF16s per lane. A full 2048-column tile
+        # keeps the reduction over routes local to each thread.
+        block = 2048 if width >= 2048 and width % 8 == 0 else 512
+        _pull_sum[_grid(*out.shape, block)](
             pointers,
             dest,
             dest,
@@ -374,7 +391,7 @@ def sum_peer_rows(pointers: Tensor, dest: Tensor, width: int) -> Tensor:
             dest.size(1),
             False,
             False,
-            512,
+            block,
             num_warps=8,
         )
     return out
@@ -507,6 +524,7 @@ class _Dispatch(Function):
 class _CombineCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
     plan: PeerPlan
     ordered: bool
+    executor_scores: bool
 
 
 class _Combine(Function):
@@ -516,11 +534,18 @@ class _Combine(Function):
         y: Tensor,
         scores: Tensor,
         source: Tensor,
-        dest: Tensor,
+        dest: Tensor | None,
         plan: PeerPlan,
         ordered: bool,
+        executor_scores: bool,
     ) -> Tensor:
         ctx.ordered = ordered
+        ctx.plan = plan
+        ctx.executor_scores = executor_scores
+        if dest is None:
+            # Recompute stops at the local W2 rows needed by the score dots.
+            ctx.save_for_backward(source, scores, y)
+            return y
         plan.stage(y)
         out = y.new_empty(scores.size(0), y.size(1))
         keep = ctx.needs_input_grad[1]
@@ -540,8 +565,7 @@ class _Combine(Function):
                 ordered,
                 enable_fp_fusion=not ordered,
             )
-        ctx.save_for_backward(source, scores, saved)
-        ctx.plan = plan
+        ctx.save_for_backward(source, scores, y if executor_scores else saved)
         return out
 
     @staticmethod
@@ -549,11 +573,22 @@ class _Combine(Function):
         source, scores, saved = ctx.saved_tensors
         plan = ctx.plan
         grad = grad.contiguous()
+        local = saved if ctx.executor_scores else None
+        ds = (
+            plan.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores)
+            if local is not None
+            else None
+        )
+        if ds is not None:
+            ds.zero_()
         plan.stage(grad, scores)
         dy = grad.new_empty(source.numel(), grad.size(1))
-        gather_dy(plan, source, scores.size(1), dy)
-        ds = torch.empty_like(scores) if saved is not None else None
-        if ds is not None and scores.numel():
+        gather_dy(plan, source, scores.size(1), dy, values=local, ordered=ctx.ordered)
+        if ds is not None:
+            plan.synchronize()
+            ds = ds.clone()
+        elif saved is not None and scores.numel():
+            ds = torch.empty_like(scores)
             _dots[(scores.numel(),)](
                 grad,
                 saved,
@@ -563,7 +598,7 @@ class _Combine(Function):
                 next_power_of_2(grad.size(1)),
                 ctx.ordered,
             )
-        return dy, ds, None, None, None, None
+        return dy, ds, None, None, None, None, None
 
 
 def peer_routes(
@@ -614,6 +649,7 @@ def peer_moe(
 
     from ..cute_mlp import routed_mlp
     from ..weights.blockscaled import NativeFP4Weight
+    from ..weights.mxfp8_training import MXFP8TrainingWeight
 
     cu = None
     if (
@@ -627,28 +663,54 @@ def peer_moe(
         and source.numel() > plan.gate_chunk_rows
     ):
         cu = torch.nn.functional.pad(ends, (1, 0))
-    local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, plan, cu)
-    if waves is not None:
-        options["gate_waves"] = waves
-    if lora is None:
-        shared = None
+    checkpoint = checkpoint_routes and options.get("save_preactivation") is not None
+    direct = checkpoint and lora is None and local_mlp is routed_mlp
+    replay = checkpoint and down.shape[-1] < down.shape[-2]
+    packed = False
+    if checkpoint and isinstance(gate_up, MXFP8TrainingWeight) and ids.size(1) > 1:
+        packed = direct and cu is not None and x.size(1) >= 64
+        gather = partial(regather_rows, topk=ids.size(1), plan=plan)
+        gate_up = gate_up.with_routed_input(x, source, gather, dest if packed else None)
+        if direct:
+            gate_up.peer = plan
+    if (
+        direct
+        and isinstance(down, MXFP8TrainingWeight)
+        and options.get("down_bias") is None
+    ):
+        down = copy(down)
+        down.peer = plan
+    if packed:
+        # The gate consumes source tokens and pulls packed records itself.
+        local_x, shared = x, None
+    else:
+        local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, plan, cu)
+        if waves is not None:
+            options["gate_waves"] = waves
+        if lora is None:
+            shared = None
+
+    destination: Tensor | None = dest
 
     def combine(outputs: Tensor) -> Tensor:
         return _Combine.apply(
-            outputs, scores.contiguous(), source, dest, plan, ordered_bf16_sum
+            outputs,
+            scores.contiguous(),
+            source,
+            destination,
+            plan,
+            ordered_bf16_sum,
+            replay,
         )
 
-    if checkpoint_routes and options.get("save_preactivation") is not None:
-        from ..weights.mxfp8_training import MXFP8TrainingWeight
-
-        if isinstance(gate_up, MXFP8TrainingWeight) and ids.size(1) > 1:
-            gather = partial(regather_rows, topk=ids.size(1), plan=plan)
-            gate_up = gate_up.with_routed_input(x, source, gather)
-        # All ranks replay the same collectives, including empty expert owners.
-        if down.shape[-1] < down.shape[-2]:
-            options["combine"] = combine
-
+    if replay:
+        options["combine"] = combine
     y = local_mlp(
         local_x, ends, gate_up, down, lora=lora, shared_reduced=shared, **options
     )
-    return y if "combine" in options else combine(y)
+    if replay:
+        # Only forward needs the return map. Backward replays the projection
+        # locally and sends one scalar per route with the existing dY pull.
+        destination = None
+        return y
+    return combine(y)

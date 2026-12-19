@@ -141,6 +141,29 @@ def test_empty_master_gradient_and_updates(dtype: torch.dtype) -> None:
     torch.testing.assert_close(bank.project(x, cu), 2 * y, rtol=0, atol=0)
 
 
+# Undo the 128x4 scale-atom swizzle, checking each expanded row.
+def _unpack_scales(sf: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    return sf.permute(0, 3, 2, 1, 4).reshape(sf.size(0) * 128, sf.size(1) * 4)[
+        :height, : width // 32
+    ]
+
+
+def test_packed_tokens_match_grouped_cast() -> None:
+    from loom.kernels.moe.peer.rows import pack_source_rows
+    from loom.kernels.moe.weights.mxfp8_training import _activation_parts
+    from loom.numerics import DType
+
+    # Include every BF16 encoding, including infinities and NaNs.
+    x = torch.arange(65536, device="cuda").short().view(torch.bfloat16).view(512, 128)
+    m, k = x.shape
+    cu = torch.tensor([0, m], dtype=torch.int32, device=x.device)
+    q, sf, _, _ = _activation_parts(x, cu, True, False)
+    assert q is not None and sf is not None
+    packed = pack_source_rows(x, DType.MXFP8, mxfp8_training=True)
+    assert torch.equal(packed[:, :k], q.view(torch.uint8))
+    assert torch.equal(packed[:, k : k + k // 32], _unpack_scales(sf[0], m, k))
+
+
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     from loom.kernels.moe.weights.mxfp8_training import _weight_parts
 
@@ -152,15 +175,9 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     assert torch.equal(q.view(torch.uint8).mT, qt.view(torch.uint8))
     n, k = w.shape[1:]
 
-    # Undo the 128x4 scale-atom swizzle, checking each expanded row.
-    def undo(sf: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        return sf.permute(0, 3, 2, 1, 4).reshape(sf.size(0) * 128, sf.size(1) * 4)[
-            :height, : width // 32
-        ]
-
     for e in range(2):
-        f = undo(s[e], n, k)
-        t = undo(st[e], k, n)
+        f = _unpack_scales(s[e], n, k)
+        t = _unpack_scales(st[e], k, n)
         decoded = q[e].float() * f.view(torch.float8_e8m0fnu).float().repeat_interleave(
             32, dim=1
         )
@@ -291,3 +308,91 @@ def _peer_worker(rank: int, store: str) -> None:
 def test_peer_reloads_mxfp8_weights_for_backward(peer_store: str) -> None:
     pytest.importorskip("quack")
     torch.multiprocessing.spawn(_peer_worker, args=(peer_store,), nprocs=2)
+
+
+def _checkpoint_worker(rank: int, store: str) -> None:
+    from torch import Tensor
+
+    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+    from loom.layers.adapter_routing import ExpertBatch, use_expert_batch
+    from loom.numerics import DType
+
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
+    )
+    group = dist.group.WORLD
+    assert group is not None
+    torch.manual_seed(341 + rank)
+    rng = SeedGenerator(173 + rank, dev)
+    state = rng.state_dict()
+    e, k, h, i, bound = 16, 8, 2048, 512, 8192
+    t = bound - rank * 183
+    peer = MoEWorkspace(
+        tokens_per_rank=16384,
+        hidden=h,
+        topk=k,
+        experts_per_rank=e,
+        compute=DType.MXFP8,
+        mxfp8_training=True,
+        rounding_rng=rng,
+    )
+    plan = build_moe_plan(dev, group=group, peer=peer, save_preactivation=DType.MXFP8)
+    assert plan._peer is not None and plan._peer.checkpoint_routes
+
+    def sample(*shape: int) -> Tensor:
+        return (
+            torch.randn(shape, device=dev, dtype=torch.bfloat16)
+            .mul_(0.03)
+            .requires_grad_()
+        )
+
+    w1, w2 = sample(e, 2 * i, h), sample(e, h, i)
+    banks = MXFP8TrainingWeight(w1, grad_rng=rng), MXFP8TrainingWeight(w2, grad_rng=rng)
+    x = sample(t, h)
+    dy = torch.randn_like(x)
+    logits = torch.randn(t, 2 * e, device=dev)
+    ids = logits.topk(k).indices.int()
+    changed = ids.clone()
+    changed[: t // 2] = torch.arange(k, device=dev)
+    scores = torch.rand(t, k, device=dev, requires_grad=True)
+
+    def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
+        rng.load_state_dict(state)
+        out = x
+        for _ in range(depth):
+            out = run_moe(plan, out, choices, scores, *banks)
+        return out.detach(), *torch.autograd.grad(out, (x, scores, w1, w2), dy)
+
+    def check_same(first: tuple[Tensor, ...], second: tuple[Tensor, ...]) -> None:
+        for a, b in zip(first, second, strict=True):
+            assert torch.isfinite(b).all()
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            )
+
+    try:
+        with use_expert_batch(ExpertBatch(group, bound, (0,))):
+            base = step(ids)
+            other = step(changed)
+            check_same((base[0][t // 2 :],), (other[0][t // 2 :],))
+            check_same(base, step(ids))
+            # Three pending layers share scratch. Compare packed transport
+            # with the BF16 dispatch after disabling the gate pipeline.
+            assert plan._peer.gate_chunk_rows is not None
+            assert bound * k > plan._peer.gate_chunk_rows
+            chain = step(changed, 3)
+            plan._peer.gate_chunk_rows = None
+            check_same(chain, step(changed, 3))
+    finally:
+        plan.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_trainable_checkpoint_replay(peer_store: str) -> None:
+    pytest.importorskip("quack")
+    torch.multiprocessing.spawn(_checkpoint_worker, args=(peer_store,), nprocs=2)

@@ -67,6 +67,8 @@ def _gather_packed(
     token = (slot & 0xFFFFFFFF) // TOPK
     peer_base = PEERS.to(tl.int64) if LOCAL else tl.load(PEERS + owner)
     record = (peer_base + token * STRIDE).to(tl.pointer_type(tl.uint8))
+    if not LOCAL and STRIDE % 16 == 0:
+        record = tl.multiple_of(record, 16)
     col = tl.arange(0, WIDTH)
     q = tl.load(record + col, (col < CODE_BYTES) & (slot >= 0), 0)
     tl.store(Q + row.to(tl.int64) * CODE_BYTES + col, q, col < CODE_BYTES)
@@ -233,7 +235,7 @@ def _stage(
         min(2048, next_power_of_2(max(1, width))),
         low_offset,
         local,
-        num_warps=4,
+        num_warps=2 if sf_vec == 32 and not local and not width else 4,
     )
     sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
     dtype = (
