@@ -4,7 +4,9 @@ Loom is a distributed LLM training library for [Spindle](https://github.com/moda
 
 ![Loom achieved 1.24× to 10.77× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.](.github/assets/loom-training-performance.png)
 
-_Performance comparison of Loom with Megatron. See the [models page](loom/models/README.md) for a full list of supported models._
+<p align="center">
+  <em>Performance comparison of Loom with Megatron. See the <a href="loom/models/README.md">models page</a> for a full list of supported models.</em>
+</p>
 
 ## Design principles
 
