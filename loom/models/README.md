@@ -174,28 +174,53 @@ For local BF16 experts, Loom saves one input row per token and rebuilds
 the rows for each selected expert during backward. It also replays the down
 projection from its BF16 input to compute router gradients.
 
-These runs use BF16 training with pretrained weights on eight B300s,
-FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
-synthetic tokens in two microbatches per GPU. MFU includes AdamW and uses
-the mean duration of five steps after two warmups. Peak memory is the
+These runs use pretrained weights on eight B300s with FSDP8,
+`--lora-rank 0` and `preact_mxfp8`. The BF16 runs use local experts (EP1).
+The MXFP8 runs distribute experts across pairs of GPUs (EP2) and pack
+each source token once before the gate and up projections. The two groups
+differ in both training precision and expert placement.
+
+Each optimizer step processes 524,288 synthetic tokens in two microbatches
+per GPU. Step time includes AdamW and averages five steps after two warmups.
+MFU uses the dense BF16 peak for both precisions. Peak memory is the
 maximum allocated by PyTorch on any rank.
 
-| CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 32,768 / 32,768 | 235.4 | 3,531 | 17.44% | 18,558 |
-| 2 | 65,536 / 65,536 | 236.8 | 3,706 | 16.66% | 17,683 |
-| 4 | 139,264 / 64,512 | 248.1 | 3,774 | 16.35% | 17,363 |
-| 8 | 262,144 / 64,512 | 241.3 | 3,873 | 15.93% | 16,919 |
+| Training precision | EP | CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 1 | 32,768 / 32,768 | 235.4 | 3,428 | 17.96% | 19,116 |
+| BF16 | 1 | 2 | 65,536 / 65,536 | 236.8 | 3,722 | 16.59% | 17,609 |
+| BF16 | 1 | 4 | 139,264 / 64,512 | 248.1 | 3,787 | 16.29% | 17,307 |
+| BF16 | 1 | 8 | 262,144 / 64,512 | 241.3 | 3,877 | 15.91% | 16,905 |
+| MXFP8 | 2 | 1 | 32,768 / 32,768 | 236.6 | 3,513 | 17.53% | 18,653 |
+| MXFP8 | 2 | 2 | 65,536 / 65,536 | 238.0 | 3,734 | 16.54% | 17,552 |
+| MXFP8 | 2 | 4 | 139,264 / 64,512 | 249.4 | 3,728 | 16.55% | 17,581 |
+| MXFP8 | 2 | 8 | 262,144 / 64,512 | 242.5 | 3,875 | 15.92% | 16,914 |
 
-CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
-of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
-order. To reproduce the CP2 run, set `LOOM_HF_VOLUME` to the volume
-containing the pretrained cache.
+CP1 and CP2 use equal-length documents. To reproduce the MXFP8 CP2 run,
+set `LOOM_HF_VOLUME` to the volume containing the pretrained cache.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model qwen4-35b-a3b --weights pretrained --lora-rank 0 \
-    --cp 2 --ep 1 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
+    --training-precision mxfp8 --cp 2 --ep 2 --fsdp 8 --seq-len 65536 \
+    --activation-checkpointing preact_mxfp8 --microbatches 2 --warmup 2 --steps 5
+```
+
+For the BF16 CP2 run, use `--training-precision bf16 --ep 1`. For CP1,
+set `--cp 1 --seq-len 32768` with either configuration.
+
+CP4 and CP8 pack ten documents. Set `--cp` accordingly and replace
+`--seq-len 65536 --microbatches 2` with `--token-file batch.npz` and
+`--microbatch-tokens 139264` for CP4 or `--microbatch-tokens 262144` for CP8.
+Generate the packed input with NumPy.
+
+```python
+import numpy as np
+
+lengths = [63, 57, 50, 48, 38, 62, 58, 52, 47, 37]
+offsets = np.cumsum([0, *lengths], dtype=np.int64) * 1024
+tokens = np.random.default_rng(54).integers(0, 240000, offsets[-1], dtype=np.int32)
+np.savez("batch.npz", tokens=tokens, offsets=offsets)
 ```
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
