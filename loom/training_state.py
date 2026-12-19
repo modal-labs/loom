@@ -102,6 +102,7 @@ class TrainingState:
                         master=isinstance(shadow, MasterAdamW),
                         staging=device,
                         offload_optimizer_state=offload,
+                        bf16_moments=getattr(shadow, "bf16_moments", False),
                     )
                 )
         return shadow

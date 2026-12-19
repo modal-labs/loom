@@ -10,6 +10,7 @@ from torch.distributed.tensor import DTensor
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch, train_step
 from loom.layers.lora_config import LoRAConfig
+from loom.numerics import DType
 from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
 from loom.train import Trainer, sft_step, training_optimizer
@@ -38,6 +39,7 @@ def _cuda_resume(rank: int, root: Path) -> None:
     )
     try:
         _check_master_resharding(root, device)
+        _check_master_resharding(root, device, DType.BF16)
         for fsdp in (1, 2):
             model = torch.nn.Linear(4, 4, device=device)
             table = shared_pinned_like(
@@ -313,7 +315,9 @@ def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
     run_cpu_workers(_rounding_resume, str(tmp_path / "store"), str(tmp_path / "ckpt"))
 
 
-def _check_master_resharding(root: Path, device: torch.device) -> None:
+def _check_master_resharding(
+    root: Path, device: torch.device, moments: DType = DType.FP32
+) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
     def state(fsdp: int) -> TrainingState:
@@ -327,6 +331,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
                 1e-3,
                 parallelism=layout,
                 offload_optimizer_state=fsdp > 1,
+                moments=moments,
             )
         )
 
@@ -353,6 +358,8 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
                 assert t.device_mesh == p.device_mesh and t.placements == p.placements
                 t = t.to(device)
             assert t.device == device
+            if name.startswith("exp_avg"):
+                assert t.dtype == moments.as_torch()
             tensors[name] = t.full_tensor() if isinstance(t, DTensor) else t
         return tensors
 
@@ -361,14 +368,16 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
     assert torch.all(full(source)["weight"] == 1)
     assert torch.all(full(source)["master"] < 1)
     for degree in (2, 1):
-        path = root / f"master-fsdp-{degree}"
+        path = root / f"master-{moments}-fsdp-{degree}"
         dcp.save({"train": source}, checkpoint_id=path)
         resumed = state(degree)
         dcp.load({"train": resumed}, checkpoint_id=path)
         torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
         update(source)
         update(resumed)
-        torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=0)
+        # Rounding draws follow each rank's shard, so BF16 moments agree to an ulp.
+        rtol = 0 if moments == DType.FP32 else 1 / 64
+        torch.testing.assert_close(full(source), full(resumed), atol=0, rtol=rtol)
         assert torch.all(full(resumed)["weight"] < 1)
         source = resumed
 

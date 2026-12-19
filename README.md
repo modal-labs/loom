@@ -207,6 +207,11 @@ LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
 to store them in pinned host memory between updates. FP32 master weights
 stay on the GPU. Use `--no-offload-optimizer-state` to disable offload.
 
+For full fine-tuning, `--optimizer-moments bf16` or
+`TrainingConfig(optimizer_moments=DType.BF16)` stores both moments in BF16
+with stochastic rounding, which saves 4 bytes per trained weight. With
+optimizer offload it halves the host memory and the transfer per update.
+
 ### Mixture of experts
 
 There is a shared MoE runner: [`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and sets up reusable communication buffers. Pass weights to `run_moe` each time so FSDP can release them after forward.
