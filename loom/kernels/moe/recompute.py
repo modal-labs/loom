@@ -56,16 +56,14 @@ def project_down(
         wrap = partial(
             MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
         )
-        # Only forward publishes a wide result. Recompute needs private rows.
-        peer = down.peer
+        # Replay uses private rows while the peer buffer carries dY.
+        first: MXFP8TrainingWeight | None = down
 
         def trainable(x: Tensor, w: Tensor) -> Tensor:
-            bank = wrap(w)
-            bank.peer = peer
-            return combine(project(x, bank))
+            return combine(project(x, first if first is not None else wrap(w)))
 
         out = run(trainable, act, down.master)
-        peer = None
+        first = None
         return out
     return run(lambda x, w: combine(project(x, w)), act, down)
 

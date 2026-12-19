@@ -34,29 +34,6 @@ if TYPE_CHECKING:
 
 
 @triton.jit
-def _copy_expert(
-    X: tl.tensor,
-    Out: tl.tensor,
-    experts: tl.constexpr,
-    width: tl.constexpr,
-    BLOCK: tl.constexpr,
-    TILES: tl.constexpr,
-    Ids: tl.tensor = None,
-) -> None:
-    # Sparse transfers check placement once for several adjacent tiles.
-    e = tl.program_id(0) % experts
-    if Ids is not None:
-        if tl.load(Ids + e) < 0:
-            return
-    start = tl.program_id(0) // experts * BLOCK * TILES
-    for i in tl.range(start, tl.minimum(width, start + BLOCK * TILES), BLOCK):
-        col = i + tl.arange(0, BLOCK)
-        idx = e.to(tl.int64) * width + col
-        value = 0 if X is None else tl.load(X + idx, col < width, 0)
-        tl.store(Out + idx, value, col < width)
-
-
-@triton.jit
 def _publish(
     X: tl.tensor,
     Out: tl.tensor,
@@ -68,29 +45,40 @@ def _publish(
     experts: tl.constexpr,
     width: tl.constexpr,
     BLOCK: tl.constexpr,
-    TILES: tl.constexpr,
 ) -> None:
+    # Replicate from an existing tensor or from an in-place home cast.
     e = tl.program_id(0) % experts
+    col = tl.program_id(0) // experts * BLOCK + tl.arange(0, BLOCK)
+    idx = e.to(tl.int64) * width + col
+    vacant = tl.load(Ids + rank * experts + e) < 0
     if X is not None:
-        # The local copy and every remote store share the same read.
-        col = tl.program_id(0) // experts * BLOCK + tl.arange(0, BLOCK)
-        idx = e.to(tl.int64) * width + col
         vals = tl.load(X + idx, col < width, 0)
         tl.store(Out + idx, vals, col < width)
-        if tl.load(Ids + rank * experts + e) < 0:
-            tl.store(Out + experts * width + idx, 0, col < width)
-    elif e == experts - 1 and tl.load(Ids + rank * experts + e) < 0:
-        # Producers that write the home bank directly can skip vacant
-        # slots except the last one, which can own trailing padding.
-        _copy_expert(None, Out + experts * width, experts, width, BLOCK, TILES)
+    # Only the last vacant expert can own padding for an in-place cast.
+    if vacant and (X is not None or e == experts - 1):
+        tl.store(Out + experts * width + idx, 0, col < width)
     for peer in tl.static_range(world):
         if tl.load(Ids + peer * experts + e) == rank * experts + e:
             ptr = tl.load(Peers + peer).to(tl.pointer_type(Out.dtype.element_ty))
-            dest = tl.multiple_of(ptr, 16) + offset
             if X is None:
-                _copy_expert(Out, dest, experts, width, BLOCK, TILES)
-            else:
-                tl.store(dest + idx, vals, col < width)
+                vals = tl.load(Out + idx, col < width, 0)
+            tl.store(tl.multiple_of(ptr, 16) + offset + idx, vals, col < width)
+
+
+@triton.jit
+def _stage_guest(
+    X: tl.tensor,
+    Out: tl.tensor,
+    Ids: tl.tensor,
+    width: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    # The rank-ordered sum only reads active guest slots.
+    e = tl.program_id(1)
+    if tl.load(Ids + e) >= 0:
+        col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        idx = e.to(tl.int64) * width + col
+        tl.store(Out + idx, tl.load(X + idx, col < width, 0), col < width)
 
 
 @triton.jit
@@ -158,12 +146,9 @@ class ReplicaPool:
         world, experts = ids.shape
         n = home.numel() // experts
         staged = buf.data[: guest.nbytes].view(guest.dtype).view_as(guest)
-        block, tiles = 2048, 8
-        if n >= block * tiles and guest.is_contiguous():
-            # Only occupied guest slots are read by the rank-ordered reduction.
-            # Amortize the placement lookup across several contiguous tiles.
-            _copy_expert[(experts * triton.cdiv(n, block * tiles),)](
-                guest, staged, experts, n, block, tiles, ids[self.group.rank()]
+        if n >= 16384 and guest.is_contiguous():
+            _stage_guest[(triton.cdiv(n, 2048), experts)](
+                guest, staged, ids[self.group.rank()], n, 2048
             )
         else:
             staged.copy_(guest)
@@ -263,25 +248,21 @@ class _Replicas:
             self.pending = None
 
     def stage(
-        self, key: str, parts: list[Tensor], *, defer: bool = False, min_bytes: int = 0
-    ) -> list[Tensor]:
-        if any(x.device != self.ids.device for x in parts):
-            raise ValueError("expected weights on the replica device")
-        layout = [(tuple(x.shape), x.dtype) for x in parts]
-        return self.build(key, layout, parts, defer=defer, min_bytes=min_bytes)
-
-    def build(
         self,
         key: str,
-        layout: Sequence[tuple[tuple[int, ...], torch.dtype]],
         source: list[Tensor] | Callable[[list[Tensor]], None],
         *,
+        layout: Sequence[tuple[tuple[int, ...], torch.dtype]] = (),
         defer: bool = False,
         min_bytes: int = 0,
     ) -> list[Tensor]:
-        """Publish existing weights or write directly into their home slots."""
+        """Publish existing weights or cast directly into the reserved home slots."""
         world, experts = self.ids.shape
-        if any(
+        if not callable(source):
+            if any(x.device != self.ids.device for x in source):
+                raise ValueError("expected weights on the replica device")
+            layout = [(tuple(x.shape), x.dtype) for x in source]
+        if not layout or any(
             not shape or shape[0] != experts or not prod(shape) for shape, _ in layout
         ):
             raise ValueError("expected one nonempty weight or factor per home expert")
@@ -309,8 +290,7 @@ class _Replicas:
             dest = out.view(-1).view(word)
             n = dest.numel() // (2 * experts)
             block = min(2048, next_power_of_2(n))
-            tiles = 8 if x is None else 1
-            _publish[(experts * triton.cdiv(n, block * tiles),)](
+            _publish[(experts * triton.cdiv(n, block),)](
                 None if x is None else x.view(-1).view(word),
                 dest,
                 self.ids,
@@ -321,7 +301,6 @@ class _Replicas:
                 experts,
                 n,
                 block,
-                tiles,
             )
         if not defer:
             self.finish()

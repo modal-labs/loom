@@ -44,11 +44,7 @@ def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
 
 @triton.jit
 def _codes(
-    x: tl.tensor,
-    power: tl.tensor,
-    state: tl.tensor = None,
-    first: tl.tensor = 0,
-    TILES: tl.constexpr = 1,
+    x: tl.tensor, power: tl.tensor, state: tl.tensor = None, first: tl.tensor = 0
 ) -> tl.tensor:
     # _power bounds finite values within E4M3's rounding range. Build the
     # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
@@ -58,15 +54,8 @@ def _codes(
     clean = tl.fma(x, tl.full(x.shape, 0.0, tl.float32), x)
     v = clean * inv
     if state is not None:
-        # Only grouped casts merge independent 32x32 Philox streams.
-        # Dense casts consume the entire block in row-major order.
-        if TILES > 1:
-            packed = tl.permute(v.reshape(32, TILES, 32), 1, 0, 2)
-            codes = _encode_sr(packed, state, first, x.numel)
-            codes = tl.permute(codes.reshape(TILES, 32, 32), 1, 0, 2)
-        else:
-            codes = _encode_sr(v, state, first, x.numel)
-        return codes.reshape(x.shape).to(tl.float8e4nv, bitcast=True)
+        codes = _encode_sr(v, state, first, x.numel)
+        return tl.reshape(codes, x.shape).to(tl.float8e4nv, bitcast=True)
     return v.to(tl.float8e4nv)
 
 
@@ -151,7 +140,9 @@ def _weight_parts(
         cast(parts)
     else:
         # The same symmetric buffer receives dW, potentially in FP32.
-        parts = replicas.build("parameters", layout, cast, min_bytes=master.nbytes)
+        parts = replicas.stage(
+            "parameters", cast, layout=layout, min_bytes=master.nbytes
+        )
     return parts[0], parts[1], qt, st
 
 
@@ -186,40 +177,38 @@ def _cast_activation(
     first = start // 32 + expert
     row = start + (mb - first) * 32 + tl.arange(0, 32)
     col = kb * 32 + tl.arange(0, WIDTH)
-    x = tl.load(
-        X + row[:, None].to(tl.int64) * X0 + col[None, :] * X1, row[:, None] < end, 0
-    ).to(tl.float32)
-    # Independent Philox blocks for each 32x32 tile and each orientation.
+    rows = row[:, None].to(tl.int64)
+    x = tl.load(X + rows * X0 + col[None, :] * X1, rows < end, 0).to(tl.float32)
+    # Preserve one row-major Philox stream per 32x32 tile.
+    tiles = tl.permute(x.reshape(32, TILES, 32), 1, 0, 2)
     block = (mb.to(tl.int64) * (K // 32) + kb) * (32 * 32 // 16)
     if HORIZONTAL:
-        h = _power(tl.max(tl.abs(x).reshape(32, TILES, 32), 2), state is not None)
+        h = _power(tl.max(tl.abs(tiles), 2), state is not None)
+        q = _codes(tiles, h[:, :, None], state, block)
         tl.store(
-            QH + row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(
-                x.reshape(32, TILES, 32), h[:, :, None], state, block, TILES
-            ).reshape(32, WIDTH),
-            row[:, None] < end,
+            QH + rows * K + col[None, :],
+            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
+            rows < end,
         )
         hrow = (start // 128 + expert) * 128 + row - start
-        tl.store(
-            SH
-            + _scale_index(
-                hrow[:, None], kb + tl.arange(0, TILES)[None, :], tl.cdiv(K, 128)
-            ),
-            (h + 127).to(tl.uint8),
-            row[:, None] < end,
-        )
+        groups = kb + tl.arange(0, TILES)
+        idx = _scale_index(hrow[:, None], groups[None, :], tl.cdiv(K, 128))
+        tl.store(SH + idx, (tl.trans(h) + 127).to(tl.uint8), row[:, None] < end)
     if VERTICAL:
         if HORIZONTAL:
             block += tl.num_programs(0).to(tl.int64) * (32 * WIDTH // 16)
-        v = _power(tl.max(tl.abs(x), 0), state is not None)
-        padded_row = mb * 32 + tl.arange(0, 32)
+        v = _power(tl.max(tl.abs(tiles), 1), state is not None)
+        q = _codes(tiles, v[:, None, :], state, block)
+        padded = mb.to(tl.int64) * 32 + tl.arange(0, 32)
         tl.store(
-            QV + padded_row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(x, v[None, :], state, block, TILES),
+            QV + padded[:, None] * K + col[None, :],
+            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
         )
         vgroup = (first // 4 + expert) * 4 + mb - first
-        tl.store(SV + _scale_index(col, vgroup, V_SCALE_K), (v + 127).to(tl.uint8))
+        tl.store(
+            SV + _scale_index(col, vgroup, V_SCALE_K),
+            (v.reshape(WIDTH) + 127).to(tl.uint8),
+        )
 
 
 def _activation_parts(

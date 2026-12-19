@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -574,12 +573,9 @@ class _Combine(Function):
         plan = ctx.plan
         grad = grad.contiguous()
         local = saved if ctx.executor_scores else None
-        ds = (
-            plan.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores)
-            if local is not None
-            else None
-        )
-        if ds is not None:
+        ds = None
+        if local is not None:
+            ds = plan.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores)
             ds.zero_()
         plan.stage(grad, scores)
         dy = grad.new_empty(source.numel(), grad.size(1))
@@ -648,16 +644,16 @@ def peer_moe(
     from loom.layers.mixed_lora import mixed_mlp
 
     from ..cute_mlp import routed_mlp
-    from ..weights.blockscaled import NativeFP4Weight
     from ..weights.mxfp8_training import MXFP8TrainingWeight
 
+    # Other expert banks use native_peer_moe. Replication creates a
+    # fresh training wrapper for each projection on this dispatch.
+    assert isinstance(gate_up, MXFP8TrainingWeight)
+    assert isinstance(down, MXFP8TrainingWeight)
     cu = None
     if (
         local_mlp in (routed_mlp, mixed_mlp)
         and options.get("backend", "cute") == "cute"
-        # FP4 waves use the packed transport in NativePeerPlan. A plain
-        # PeerPlan with FP4 weights still supports its original BF16 wire.
-        and not isinstance(gate_up, NativeFP4Weight)
         and plan.gather_stream is not None
         and plan.gate_chunk_rows is not None
         and source.numel() > plan.gate_chunk_rows
@@ -665,20 +661,13 @@ def peer_moe(
         cu = torch.nn.functional.pad(ends, (1, 0))
     checkpoint = checkpoint_routes and options.get("save_preactivation") is not None
     direct = checkpoint and lora is None and local_mlp is routed_mlp
-    replay = checkpoint and down.shape[-1] < down.shape[-2]
-    packed = False
-    if checkpoint and isinstance(gate_up, MXFP8TrainingWeight) and ids.size(1) > 1:
-        packed = direct and cu is not None and x.size(1) >= 64
+    packed = direct and cu is not None and ids.size(1) > 1 and x.size(1) >= 64
+    if checkpoint and ids.size(1) > 1:
         gather = partial(regather_rows, topk=ids.size(1), plan=plan)
         gate_up = gate_up.with_routed_input(x, source, gather, dest if packed else None)
         if direct:
             gate_up.peer = plan
-    if (
-        direct
-        and isinstance(down, MXFP8TrainingWeight)
-        and options.get("down_bias") is None
-    ):
-        down = copy(down)
+    if direct and options.get("down_bias") is None:
         down.peer = plan
     if packed:
         # The gate consumes source tokens and pulls packed records itself.
@@ -690,6 +679,7 @@ def peer_moe(
         if lora is None:
             shared = None
 
+    replay = checkpoint and down.shape[-1] < down.shape[-2]
     destination: Tensor | None = dest
 
     def combine(outputs: Tensor) -> Tensor:
