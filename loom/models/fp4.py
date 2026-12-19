@@ -75,6 +75,15 @@ class FP4ExpertBank(ExpertBank):
         """Both projections use the same input format, including after FSDP reload."""
         return self._activation_format
 
+    def set_activation_format(self, activation_format: DType) -> None:
+        from loom.kernels.moe.weights.blockscaled import validate_activation_format
+
+        target = DType(activation_format)
+        validate_activation_format(self.weight_format, target)
+        if target != self._activation_format:
+            self._activation_format = target
+            self.__dict__.pop("_prepared", None)
+
     def allocate(self, device: torch.device | None = None) -> None:
         raise NotImplementedError
 
@@ -114,6 +123,7 @@ class FP4ExpertBank(ExpertBank):
         # Scales are permuted once, the E2M1 data aliases checkpoint bytes.
         stamp = (
             id(self.grad_rng),
+            self._activation_format,
             *(
                 (id(t), t._version)
                 for p in self.parameters(recurse=False)
@@ -195,10 +205,10 @@ class FP4Model(RoutedModel):
     _compute = DType.MXFP4
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.expert_compute not in (
-            DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
-            self._compute,
-        ):
+        allowed = (DType.BF16, self._compute)
+        if self._compute == DType.MXFP4:
+            allowed = (DType.BF16, DType.MXFP4, DType.MXFP8)
+        if config.expert_compute not in allowed:
             raise ValueError(f"This decoder uses native {self._compute.name} experts")
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
@@ -226,6 +236,8 @@ class FP4Model(RoutedModel):
                 )
         for bank in self.expert_banks():
             assert isinstance(bank, FP4ExpertBank)
+            if config.expert_compute != DType.BF16:
+                bank.set_activation_format(config.expert_compute)
             bank.grad_rng = self.rounding_rng
             # Layer checkpointing also releases the duplicate, interleaved
             # scales between layers. The E2M1 data always aliases the weights.

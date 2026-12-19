@@ -11,16 +11,21 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch import nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import Microbatch, train_step
+from loom.fsdp import _move_staged_block_scaled
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
+from loom.layers.linear import FP8BlockLinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.packed_test import make_packed
+from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, expert_shards
 from loom.parameter_policy import configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
@@ -309,3 +314,43 @@ def _head_only_peer(rank: int, root: Path) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_fsdp_head_only_adapter_on_one_peer(tmp_path: Path) -> None:
     run_cpu_workers(_head_only_peer, tmp_path)
+
+
+def test_move_staged_block_scaled_preserves_requires_grad_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def make_fp8_linear() -> FP8BlockLinear:
+        weight = BlockScaledTensor(
+            torch.zeros((128, 128), dtype=torch.float8_e4m3fn),
+            torch.ones((1, 1), dtype=torch.float32),
+            format=DType.FP8_BLOCK,
+        )
+        return FP8BlockLinear(weight)
+
+    staged = make_fp8_linear()
+    ignored = make_fp8_linear()
+    root = nn.ModuleDict({"staged": staged, "ignored": ignored})
+    staged_before = staged.weight
+    ignored_before = ignored.weight
+    assert isinstance(ignored_before, nn.Parameter)
+
+    moved_calls: list[torch.device] = []
+    orig_to = BlockScaledTensor.to
+
+    def fake_to(
+        self: BlockScaledTensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
+        target = args[0] if args else kwargs.get("device")
+        assert isinstance(target, torch.device)
+        moved_calls.append(target)
+        return orig_to(self, torch.device("cpu"))
+
+    monkeypatch.setattr(BlockScaledTensor, "to", fake_to)
+    target = torch.device("meta")
+    _move_staged_block_scaled(root, target, ignored={ignored_before})
+
+    assert moved_calls == [target]
+    assert staged.weight is not staged_before
+    assert staged.weight.requires_grad is False
+    assert isinstance(staged.weight, BlockScaledTensor)
+    assert ignored.weight is ignored_before
