@@ -8,8 +8,10 @@ from typing import Any
 import torch
 from torch import nn
 
+from loom.adapters import scaled_factors
 from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
+from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.linear import attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
@@ -22,7 +24,6 @@ from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.models.inkling2 import Inkling2, build_inkling2
 from loom.models.inkling2.checkpoint import Inkling2Preset
-from loom.models.moe import ExpertBank
 from loom.models.qwen3 import Qwen3, load_pretrained
 from loom.models.qwen3.checkpoint import Qwen3Preset
 from loom.models.qwen3_5.checkpoint import HybridPreset
@@ -183,36 +184,37 @@ def _lora(args: Any, model: Policy) -> LoRAConfig:
 
 @torch.no_grad()
 def _initialize_lora(model: nn.Module, method: str) -> None:
+    """Redraw dense A and shared expert factors. Per-expert factors stay zero."""
+    if method not in ("kaiming", "normal", "xavier"):
+        raise ValueError(f"Unknown LoRA A initialization {method}")
     if method == "kaiming":
-        return  # Loom already uses kaiming_uniform_ for each A matrix.
+        return  # Loom already draws each of these when attaching adapters.
+    scales = scaled_factors(model)
     for name, p in model.named_parameters():
-        if not p.requires_grad or not name.endswith((".lora_A.weight", "_A")):
+        if not p.requires_grad:
             continue
-        # Expert banks can already own one EP interval at load time. Draw the
-        # EP1 tensor so different experts have different initial rows and
-        # later shared factors see the same RNG state at every EP degree.
-        owner = (
-            model.get_submodule(name.partition(".expert_lora.")[0])
-            if ".expert_lora." in name and name.endswith(".down_A")
-            else None
-        )
-        target = (
-            p.new_empty((owner.total_experts, *p.shape[1:]))
-            if isinstance(owner, ExpertBank)
-            and owner.num_experts != owner.total_experts
-            else p
-        )
+        path, _, factor = name.rpartition(".")
+        owner = model.get_submodule(path) if path else model
+        if isinstance(owner, ExpertLoRA):
+            if factor not in ExpertLoRA.RANDOM_FACTORS or not owner.rank:
+                continue
+            target = owner._factor(factor)
+        elif name.endswith(".lora_A.weight"):
+            parent_path = path.rpartition(".")[0]
+            parent = model.get_submodule(parent_path) if parent_path else model
+            rank = getattr(parent, "rank", p.size(0))
+            if not rank:
+                continue
+            target = p.narrow(0, 0, rank)
+        else:
+            continue
         if method == "normal":
             nn.init.normal_(target, std=0.2)
-        elif method == "xavier":
-            # A bank of down projections has E independent [rank, width] matrices.
-            bound = (6 / (p.size(-2) + p.size(-1))) ** 0.5
-            nn.init.uniform_(target, -bound, bound)
         else:
-            raise ValueError(f"Unknown LoRA A initialization {method}")
-        if target is not p:
-            assert isinstance(owner, ExpertBank)
-            p.copy_(target[slice(*owner.expert_range)])
+            bound = (6 / (target.size(-2) + target.size(-1))) ** 0.5
+            nn.init.uniform_(target, -bound, bound)
+        if p in scales:
+            target.mul_(scales[p])
 
 
 def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:

@@ -11,6 +11,7 @@ import torch
 from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
+from loom.layers.expert_lora import ExpertLoRA
 from loom.models import build_model
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
@@ -210,9 +211,18 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         target.attach_adapters((LoRAConfig(2),))
     for full, shard in zip(loaded.expert_banks(), local.expert_banks(), strict=True):
         assert full.expert_lora is not None and shard.expert_lora is not None
-        torch.testing.assert_close(
-            shard.expert_lora.down_A, full.expert_lora.down_A[start:end], atol=0, rtol=0
-        )
+        for name in ExpertLoRA.RANDOM_FACTORS:
+            expected = full.expert_lora.get_parameter(name)
+            actual = shard.expert_lora.get_parameter(name)
+            assert expected.count_nonzero(), name
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0, msg=name)
+        for name in ExpertLoRA.ZERO_FACTORS:
+            expected = full.expert_lora.get_parameter(name)
+            actual = shard.expert_lora.get_parameter(name)
+            assert not expected.any(), name
+            torch.testing.assert_close(
+                actual, expected[start:end], atol=0, rtol=0, msg=name
+            )
 
 
 @pytest.mark.gpu(sm=(100, 103))

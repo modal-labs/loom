@@ -300,8 +300,8 @@ def make_model(name: str, device: torch.device) -> Model:
         set_adapter_layout(model, configs)
     else:
         model.attach_adapters(configs)
-    # Zero-initialized B factors hide differences in both dA and dX.
+    # Zero-initialized factors hide differences in their partner's gradient and dX.
     for name, param in model.named_parameters():
-        if "lora_B" in name or name.endswith("_B"):
+        if "lora_B" in name or name.endswith((".gate_B", ".up_B", ".down_A")):
             torch.nn.init.normal_(param, std=0.02)
     return model

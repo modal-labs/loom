@@ -88,7 +88,7 @@ def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
     base = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=rank)
     with torch.no_grad():
         for name, p in base.named_parameters():
-            if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_B")):
+            if name.endswith((".lora_B.weight", ".gate_B", ".up_B", ".down_A")):
                 p.normal_(std=0.01)
     # Exercise sparse top-k in layer 0. In layer 1 a BF16 near-tie can
     # change expert membership after the two different layer-0 GEMMs.
