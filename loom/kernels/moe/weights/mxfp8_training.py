@@ -44,7 +44,11 @@ def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
 
 @triton.jit
 def _codes(
-    x: tl.tensor, power: tl.tensor, state: tl.tensor = None, first: tl.tensor = 0
+    x: tl.tensor,
+    power: tl.tensor,
+    state: tl.tensor = None,
+    first: tl.tensor = 0,
+    TILES: tl.constexpr = 1,
 ) -> tl.tensor:
     # _power bounds finite values within E4M3's rounding range. Build the
     # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
@@ -54,11 +58,14 @@ def _codes(
     clean = tl.fma(x, tl.full(x.shape, 0.0, tl.float32), x)
     v = clean * inv
     if state is not None:
-        # Preserve the Philox counter order of the logical 32x32 tiles.
-        tiles: tl.constexpr = x.numel // 1024
-        packed = tl.permute(v.reshape(32, tiles, 32), 1, 0, 2)
-        codes = _encode_sr(packed, state, first, x.numel)
-        codes = tl.permute(codes.reshape(tiles, 32, 32), 1, 0, 2)
+        # Only grouped casts merge independent 32x32 Philox streams.
+        # Dense casts consume the entire block in row-major order.
+        if TILES > 1:
+            packed = tl.permute(v.reshape(32, TILES, 32), 1, 0, 2)
+            codes = _encode_sr(packed, state, first, x.numel)
+            codes = tl.permute(codes.reshape(TILES, 32, 32), 1, 0, 2)
+        else:
+            codes = _encode_sr(v, state, first, x.numel)
         return codes.reshape(x.shape).to(tl.float8e4nv, bitcast=True)
     return v.to(tl.float8e4nv)
 
@@ -188,9 +195,9 @@ def _cast_activation(
         h = _power(tl.max(tl.abs(x).reshape(32, TILES, 32), 2), state is not None)
         tl.store(
             QH + row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(x.reshape(32, TILES, 32), h[:, :, None], state, block).reshape(
-                32, WIDTH
-            ),
+            _codes(
+                x.reshape(32, TILES, 32), h[:, :, None], state, block, TILES
+            ).reshape(32, WIDTH),
             row[:, None] < end,
         )
         hrow = (start // 128 + expert) * 128 + row - start
@@ -209,7 +216,7 @@ def _cast_activation(
         padded_row = mb * 32 + tl.arange(0, 32)
         tl.store(
             QV + padded_row[:, None].to(tl.int64) * K + col[None, :],
-            _codes(x, v[None, :], state, block),
+            _codes(x, v[None, :], state, block, TILES),
         )
         vgroup = (first // 4 + expert) * 4 + mb - first
         tl.store(SV + _scale_index(col, vgroup, V_SCALE_K), (v + 127).to(tl.uint8))
