@@ -113,7 +113,9 @@ def test_lora_base_keys_and_gradients_match_merged_reference() -> None:
     stock = transformers.AutoModelForCausalLM.from_config(
         adapted.backbone.config, attn_implementation="eager"
     )
-    original = stock.state_dict()
+    original = {
+        k: adapted.convert_hf_weight(k, v) for k, v in stock.state_dict().items()
+    }
     keys = set(adapted.state_dict())
     adapters = {k for k in keys if ".lora_A.weight" in k or ".lora_B.weight" in k}
     assert keys - adapters == set(original)

@@ -151,6 +151,11 @@ def _ep_round_trip(rank: int, root: Path) -> None:
                     if p.requires_grad:
                         p.normal_()
             expected = publish(model, sender=rank == 0)
+            if configs is None and rank == 0:
+                for name, value in model.state_dict().items():
+                    if name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+                        value = value.mT
+                    torch.testing.assert_close(expected[name], value, rtol=0, atol=0)
             layout = Parallelism(num_gpus=2, ep=2, fsdp=2)
             layout.configure_experts(model)
             _, optimizer = training_optimizer(

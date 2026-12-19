@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from loom import BlockScaledTensor, DType
+from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.models import build_model
@@ -24,6 +24,7 @@ def make_packed(config: GptOssConfig) -> PackedExperts:
     bank = PackedExperts(config)
     with torch.no_grad():
         for p in (bank.gate_up_proj, bank.down_proj):
+            assert isinstance(p, BlockScaledTensor)
             p.blocks.random_(0, 256)
             p.scales.random_(119, 125)
         bank.gate_up_proj_bias.normal_(std=0.03)
@@ -47,6 +48,7 @@ def test_hopper_routed_experts_use_transient_bf16(
     bank = model.expert_banks()[0]
     assert isinstance(bank, PackedExperts)
     original = bank.gate_up_proj
+    assert isinstance(original, BlockScaledTensor)
     expected = decode_weight(*original.parts)
     if requested in (DType.MXFP8, DType.NVFP4):
         expected = InklingPackedWeight.quantize(expected, requested).dequantize()
@@ -60,7 +62,7 @@ def test_hopper_routed_experts_use_transient_bf16(
         assert bank.gate_up_proj is original
     assert bank.forward_dtype == bank.backward_dtype == DType.BF16
     assert bank.grad_rng is None
-    gate, down = bank.native_projections()
+    gate, down = bank.operands()
     assert isinstance(gate, ReloadableWeight) and isinstance(down, ReloadableWeight)
     torch.testing.assert_close(gate.dequantize(), expected, rtol=0, atol=0)
     states = torch.randn(4, bank.hidden_size, dtype=torch.bfloat16, requires_grad=True)
@@ -186,8 +188,10 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         assert all(param.requires_grad for param in dense.parameters())
         for name in ("gate_up_proj", "down_proj"):
             packed = getattr(original_layer.mlp.experts, name)
+            weight = getattr(dense, name)
+            assert weight.is_contiguous()
             torch.testing.assert_close(
-                getattr(dense, name), decode_weight(*packed.parts).mT, rtol=0, atol=0
+                weight, decode_weight(*packed.parts), rtol=0, atol=0
             )
     torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
     # Rank one of EP2 reads its two expert slices directly from this checkpoint.
@@ -199,6 +203,16 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
             original[name][start:end] if ".mlp.experts." in name else original[name]
         )
         torch.testing.assert_close(value, expected, atol=0, rtol=0, msg=name)
+
+    # Loading only the local experts must preserve the EP1 adapter initialization.
+    for target in (loaded, local):
+        torch.manual_seed(42)
+        target.attach_adapters((LoRAConfig(2),))
+    for full, shard in zip(loaded.expert_banks(), local.expert_banks(), strict=True):
+        assert full.expert_lora is not None and shard.expert_lora is not None
+        torch.testing.assert_close(
+            shard.expert_lora.down_A, full.expert_lora.down_A[start:end], atol=0, rtol=0
+        )
 
 
 @pytest.mark.gpu(sm=(100, 103))

@@ -22,12 +22,12 @@ from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.models.inkling2 import Inkling2, build_inkling2
 from loom.models.inkling2.checkpoint import Inkling2Preset
+from loom.models.moe import ExpertBank
 from loom.models.qwen3 import Qwen3, load_pretrained
 from loom.models.qwen3.checkpoint import Qwen3Preset
 from loom.models.qwen3_5.checkpoint import HybridPreset
 from loom.models.qwen3_5.loader import build_hybrid
 from loom.models.qwen3_5.model import Qwen3_5
-from loom.models.qwen3_5.moe import Experts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
@@ -188,7 +188,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
     for name, p in model.named_parameters():
         if not p.requires_grad or not name.endswith((".lora_A.weight", "_A")):
             continue
-        # Qwen can already own just one EP interval at load time. Draw the
+        # Expert banks can already own one EP interval at load time. Draw the
         # EP1 tensor so different experts have different initial rows and
         # later shared factors see the same RNG state at every EP degree.
         owner = (
@@ -198,7 +198,8 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         )
         target = (
             p.new_empty((owner.total_experts, *p.shape[1:]))
-            if isinstance(owner, Experts) and owner.num_experts != owner.total_experts
+            if isinstance(owner, ExpertBank)
+            and owner.num_experts != owner.total_experts
             else p
         )
         if method == "normal":
@@ -210,7 +211,7 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         else:
             raise ValueError(f"Unknown LoRA A initialization {method}")
         if target is not p:
-            assert isinstance(owner, Experts)
+            assert isinstance(owner, ExpertBank)
             p.copy_(target[slice(*owner.expert_range)])
 
 

@@ -8,7 +8,6 @@ from transformers import GptOssConfig
 
 from loom.layers import Linear, LoRALinear
 from loom.layers.host_embedding import MXFP8Embedding
-from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.numerics import DType, ParameterNumerics
 from loom.parallelism import Parallelism
@@ -75,7 +74,7 @@ def test_discover_packed_and_trainable_storage() -> None:
         GptOssConfig(num_local_experts=2, hidden_size=32, intermediate_size=32)
     )
     mlp.experts = bank
-    attach_expert_lora(bank, 2)
+    bank.attach_lora((2,))
     model.q_proj = adapted_layer()
     model.low_precision = nn.Parameter(torch.ones(3, dtype=torch.float16))
     model.register_buffer("position_ids", torch.arange(3))

@@ -81,6 +81,7 @@ class LoomWeightIterator(HfWeightIteratorBase):
             elif materialize and not isinstance(parameter, DTensor):
                 value = value.to(torch.bfloat16, copy=True)
             if materialize:
+                value = self.model.convert_hf_weight(name, value)
                 yield [(name, value.contiguous())]
 
     def _iter_hf_param_units(

@@ -20,6 +20,7 @@ from loom.train import ActivationCheckpointing
 
 from ..base import _count_expert_rows
 from ..decoder import Decoder
+from ..moe import RoutedModel
 from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
@@ -28,8 +29,9 @@ if TYPE_CHECKING:
 
     from loom.engine import PackedDocuments
     from loom.layers.lora_config import LoRAConfig
+    from loom.layers.moe import MoEWorkspace
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, ExpertParallel, Parallelism
+    from loom.parallelism import ContextShard, Parallelism
     from loom.train import TrainingConfig
 
     from .experts import DenseExperts
@@ -59,8 +61,8 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOss(Decoder[GptOssConfig, MLP]):
-    peer_tokens_per_rank = 0
+class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
+    expert_adapter_format = "loom.gpt_oss_lora.v1"
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
     # installer attaches the shared-outer factors directly to the expert bank.
@@ -77,6 +79,13 @@ class GptOss(Decoder[GptOssConfig, MLP]):
             device=device,
             dtype=dtype,
         )
+        self._top_k = config.num_experts_per_tok
+
+    def convert_hf_weight(self, name: str, value: Tensor) -> Tensor:
+        # Transformers stores dense experts as [expert, in, out], even for square down_proj.
+        if name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+            return value.mT
+        return value
 
     def expert_banks(self) -> tuple[DenseExperts | PackedExperts, ...]:
         return tuple(layer.mlp.experts for layer in self.decoder_layers())
@@ -84,24 +93,8 @@ class GptOss(Decoder[GptOssConfig, MLP]):
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
         from loom.layers.linear import attach_configured_lora
 
-        from .experts import attach_expert_lora
-
         attach_configured_lora(self, configs, expert_bank=True)
-        ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
-        if any(ranks):
-            self._expert_lora_capacity = max(ranks)
-            for bank in self.expert_banks():
-                attach_expert_lora(
-                    bank,
-                    self._expert_lora_capacity,
-                    num_adapters=len(ranks),
-                    slot_ranks=ranks,
-                )
-            self.lora_targets += (
-                "experts.gate_proj",
-                "experts.up_proj",
-                "experts.down_proj",
-            )
+        self.attach_expert_lora(configs)
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         layers = range(len(self.decoder_layers()))
@@ -135,64 +128,11 @@ class GptOss(Decoder[GptOssConfig, MLP]):
                 self.rounding_rng.to(device)
         return self
 
-    def configure_expert_parallel(
-        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
-    ) -> None:
-        """Give each owner a contiguous interval of checkpoint experts."""
-        from .experts import shard_experts
-
-        if self.expert_parallel is not None:
-            raise ValueError("GPT-OSS expert parallelism is already configured")
-        if tokens_per_rank is not None and tokens_per_rank < 1:
-            raise ValueError("peer EP needs a positive token capacity per rank")
-        shard_experts(self.backbone, ep.group)
-        self.expert_parallel = ep
-        if tokens_per_rank is not None:
-            self.reserve_peer_workspace(tokens_per_rank)
-
-    def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
-        """Grow collectively between microbatches, with the same bound on every peer."""
-        from loom.layers.moe import MoEWorkspace
-
+    def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
         from .experts import prepare_expert_plan
 
-        if self.expert_parallel is None or tokens_per_rank < 1:
-            raise ValueError("a positive capacity and peer EP are required")
-        if tokens_per_rank <= self.peer_tokens_per_rank:
-            return
-        bank = self.backbone.layers[0].mlp.experts
-        self.close_expert_parallel()
-        prepare_expert_plan(
-            self.backbone,
-            peer=MoEWorkspace(
-                tokens_per_rank=tokens_per_rank,
-                topk=self.backbone.config.num_experts_per_tok,
-                hidden=bank.hidden_size,
-                experts_per_rank=bank.num_experts,
-                lora_rank=self._expert_lora_capacity,
-                compute=DType.MXFP8
-                if self.mxfp8_training
-                else getattr(bank, "forward_dtype", DType.BF16),
-                mxfp8_training=self.mxfp8_training,
-                rounding_rng=self.rounding_rng,
-            ),
-        )
-        self.peer_tokens_per_rank = tokens_per_rank
-
-    def close_expert_parallel(self) -> None:
-        """Collectively release the peer workspace after all updates and tracing."""
-        if self.peer_tokens_per_rank:
-            plan = self.backbone.layers[0].mlp.experts.moe_plan
-            assert plan is not None
-            plan.close()
-            for layer in self.backbone.layers:
-                layer.mlp.experts.moe_plan = None
-            self.peer_tokens_per_rank = 0
-
-    def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
-        from .experts import expert_shards
-
-        return tuple(p for bank in self.expert_banks() for p in expert_shards(bank))
+        group = self.expert_parallel.group if self.expert_parallel is not None else None
+        prepare_expert_plan(self.backbone, peer=peer, group=group)
 
     def forward_hidden(
         self,
@@ -202,20 +142,15 @@ class GptOss(Decoder[GptOssConfig, MLP]):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        if (
-            self.expert_parallel is None
-            and getattr(
-                self.backbone.layers[0].mlp.experts, "loaded_expert_range", None
-            )
-            is not None
-        ):
+        bank = self.backbone.layers[0].mlp.experts
+        if self.expert_parallel is None and bank.num_experts != bank.total_experts:
             raise ValueError(
                 "configure the expert mesh before forwarding a sharded GPT-OSS checkpoint"
             )
         if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
         replay = (
-            self.backbone.layers[0].mlp.experts.save_preactivation is not None
+            bank.save_preactivation is not None
             and torch.is_grad_enabled()
             and not (self.checkpointing and self.checkpointing.whole_layer)
         )
@@ -310,6 +245,7 @@ def configure_gpt_oss_training(
     for bank in model.expert_banks():
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
     expert_compute = configure_experts(model.backbone, compute=expert_compute)
+    model._compute = expert_compute
     rng = None
     if (
         expert_compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8)

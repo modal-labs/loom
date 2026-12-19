@@ -245,6 +245,10 @@ def random_hf_model(
         )
 
 
+def hf_state_dict(native: GptOss | Qwen3) -> dict[str, torch.Tensor]:
+    return {k: native.convert_hf_weight(k, v) for k, v in native.state_dict().items()}
+
+
 def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
     """Use the same projection adapters in an independent eager HF decoder."""
     from copy import deepcopy
@@ -258,7 +262,7 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
     for name, layer in native.named_modules():
         if isinstance(layer, LoRALinear):
             reference.set_submodule(name, deepcopy(layer))
-    reference.load_state_dict(native.state_dict(), strict=True)
+    reference.load_state_dict(hf_state_dict(native), strict=True)
     return reference
 
 

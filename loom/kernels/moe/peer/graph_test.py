@@ -35,9 +35,6 @@ def _worker(rank: int, store: str) -> None:
         stream.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(stream):
             x, w, d = value((t, h)), value((e, 2 * i, h)), value((e, h, i))
-            if provider == "bf16":
-                # Resident GPT-OSS banks are transposed views of [E, in, out].
-                w, d = value((e, h, 2 * i)).mT, value((e, i, h)).mT
             dy = torch.randn_like(x)
             ids = torch.rand(t, 2 * e, device=dev).topk(k).indices.int()
             scores = torch.rand(t, k, device=dev, requires_grad=True)

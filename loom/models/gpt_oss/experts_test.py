@@ -10,7 +10,7 @@ import torch
 from loom._testing import build_test_gpt_oss
 from loom.layers import build_moe_plan
 from loom.models.gpt_oss import configure_gpt_oss_training
-from loom.models.gpt_oss.experts import routed_forward
+from loom.models.gpt_oss.experts import DenseExperts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel
 from loom.train import ActivationCheckpointing
@@ -61,13 +61,19 @@ def compare_expert_bank(
     grad = torch.randn_like(x)
     expected = experts(x, routes, scores)
     wanted = torch.autograd.grad(expected, (x, scores), grad)
-    experts.moe_plan = build_moe_plan(
+    with torch.device(device):
+        bank = DenseExperts(config, dtype).requires_grad_(False)
+    state = experts.state_dict()
+    for name in ("gate_up_proj", "down_proj"):
+        state[name] = state[name].mT
+    bank.load_state_dict(state)
+    bank.moe_plan = build_moe_plan(
         device,
         activation="clipped_swiglu",
         ordered_bf16_sum=dtype == torch.bfloat16,
         save_preactivation=None,
     )
-    actual = routed_forward(experts, x, routes, scores)
+    actual = bank(x, routes, scores)
     observed = torch.autograd.grad(actual, (x, scores), grad)
     return {
         "expert_rows": torch.bincount(routes.flatten(), minlength=6).tolist(),
@@ -147,7 +153,7 @@ def test_routed_bf16_cuda() -> None:
 def test_gpt_oss_model_forward_backward() -> None:
     pytest.importorskip("quack")
     pytest.importorskip("transformers")
-    # Full training checks both checkpoint-native base matrices and the two
+    # Full training checks both base matrices and the two
     # trainable expert biases. Rank 8 additionally checks all six LoRA factors.
     for rank in (0, 8):
         model = compare_adapter_model(rank=rank)

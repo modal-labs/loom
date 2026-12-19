@@ -77,7 +77,7 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
         expert_adapter_parameters=sum(
             p.numel() * (degree if p in sharded else 1)
             for bank in banks
-            if hasattr(bank, "expert_lora")
+            if bank.expert_lora is not None
             for p in bank.expert_lora.parameters()
         ),
     )

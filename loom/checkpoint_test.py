@@ -5,7 +5,7 @@ from typing import TypedDict
 import pytest
 import torch
 
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, hf_state_dict
 from loom.checkpoint import load_adapter, save_adapter
 from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
@@ -132,7 +132,7 @@ def test_adapter_logits_with_external_peft(tmp_path: Path) -> None:
     hf = AutoModelForCausalLM.from_config(
         loom.model.config, attn_implementation="eager"
     ).eval()
-    base_state = {k: v for k, v in loom.state_dict().items() if ".lora_" not in k}
+    base_state = {k: v for k, v in hf_state_dict(loom).items() if ".lora_" not in k}
     hf.load_state_dict(base_state, strict=True)
 
     ids = torch.tensor([[2, 7, 4], [1, 4, 6]])
@@ -183,7 +183,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
     # Merging into the native parameter layout checks interleaved gate/up ordering,
     # transpose direction and sharing of the hidden-side factors.
     with torch.no_grad():
-        base = model.state_dict()
+        base = hf_state_dict(model)
         native.load_state_dict({k: base[k] for k in native.state_dict()})
         for p in model.parameters():
             if p.requires_grad:
@@ -197,6 +197,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
                 )
             bank = stock.mlp.experts
             factors = layer.mlp.experts.expert_lora
+            assert factors is not None
             bank.gate_up_proj[..., ::2].add_(
                 (factors.gate_B @ factors.gate_A).transpose(1, 2)
             )
@@ -381,7 +382,8 @@ def test_peft_loads_flexible_attention_and_unembedding_without_expert_slot(
     native = AutoModelForCausalLM.from_config(
         model.model.config, attn_implementation="eager"
     ).eval()
-    native.load_state_dict({k: model.state_dict()[k] for k in native.state_dict()})
+    base = hf_state_dict(model)
+    native.load_state_dict({k: base[k] for k in native.state_dict()})
     with torch.no_grad():
         for p in model.parameters():
             if p.requires_grad:

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from loom._testing import small_gpt_oss_config
+from loom._testing import hf_state_dict, small_gpt_oss_config
 from loom.models import build_model
 
 
@@ -56,19 +56,18 @@ def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> Non
     packed.assert_called_once_with("snapshot", torch.device("meta"), expert_range=None)
 
 
-def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
+def test_bf16_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     transformers = pytest.importorskip("transformers")
     from .model import GptOss
 
     config = small_gpt_oss_config()
     config.sliding_window = 3
-    loom = GptOss(config, device="cpu", dtype=torch.bfloat16)
+    loom = GptOss(config, device="meta", dtype=torch.bfloat16)
     stock = transformers.AutoModelForCausalLM.from_config(
         loom.backbone.config, dtype=torch.bfloat16, attn_implementation="eager"
     )
-    path = tmp_path / "model.pt"
-    torch.save(stock.state_dict(), path)
-    loom.load_state_dict(torch.load(path, weights_only=True), strict=True)
+    stock.save_pretrained(tmp_path)
+    loom.load_safetensors(tmp_path, torch.device("cpu"))
     assert set(loom.state_dict()) == set(stock.state_dict())
     ids = torch.tensor([[12, 4, 3, 8]])
     positions = torch.tensor([[0, 4095, 4096, 131071]])
@@ -85,11 +84,13 @@ def test_bf16_pytorch_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) ->
     actual.float().mean().backward()
     expected.float().mean().backward()
     for name, param in stock.named_parameters():
-        torch.testing.assert_close(
-            loom.get_parameter(name).grad, param.grad, rtol=0, atol=0
-        )
+        grad = loom.get_parameter(name).grad
+        if name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+            assert loom.get_parameter(name).is_contiguous()
+            assert grad is not None and grad.is_contiguous()
+            grad = grad.mT
+        torch.testing.assert_close(grad, param.grad, rtol=0, atol=0)
 
     torch.optim.SGD(loom.parameters(), lr=0.5).step()
-    torch.save(loom.state_dict(), path)
-    stock.load_state_dict(torch.load(path, weights_only=True), strict=True)
+    stock.load_state_dict(hf_state_dict(loom), strict=True)
     torch.testing.assert_close(loom(ids), stock(ids).logits, rtol=0, atol=0)

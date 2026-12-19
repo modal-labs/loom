@@ -101,12 +101,15 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
 
 
 @_single_process_dcp
-def test_dcp_restores_weights_adamw_and_next_update(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lora_rank", [0, 2])
+def test_dcp_restores_weights_adamw_and_next_update(
+    tmp_path: Path, lora_rank: int
+) -> None:
     torch.manual_seed(88)
     batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
 
     def new_state() -> TrainingState:
-        model = build_test_gpt_oss(lora_rank=2)
+        model = build_test_gpt_oss(lora_rank=lora_rank)
         opt = torch.optim.AdamW(
             (p for p in model.parameters() if p.requires_grad), lr=0.01
         )

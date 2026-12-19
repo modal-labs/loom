@@ -63,6 +63,7 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
         for layer in model.decoder_layers():
             weights = PackedExperts(config, device=device)
             for proj in (weights.gate_up_proj, weights.down_proj):
+                assert isinstance(proj, BlockScaledTensor)
                 proj.blocks.random_(0, 256)
                 proj.scales.random_(118, 122)
             layer.mlp.experts = weights

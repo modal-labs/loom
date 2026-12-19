@@ -7,7 +7,6 @@ import torch
 from torch.nn import functional as F
 
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
-from loom.models.gpt_oss.experts import attach_expert_lora
 from loom.models.gpt_oss.packed import PackedExperts
 
 if TYPE_CHECKING:
@@ -24,19 +23,16 @@ def reference_forward(
     states = hidden.reshape(-1, hidden.size(-1))
     out = torch.zeros_like(states)
     adapter = bank.expert_lora
+    assert adapter is not None
     if isinstance(bank, PackedExperts):
-        gate_up = decode_weight(
-            bank.gate_up_proj_blocks, bank.gate_up_proj_scales
-        ).transpose(1, 2)
-        down = decode_weight(bank.down_proj_blocks, bank.down_proj_scales).transpose(
-            1, 2
-        )
+        gate_up = decode_weight(bank.gate_up_proj_blocks, bank.gate_up_proj_scales)
+        down = decode_weight(bank.down_proj_blocks, bank.down_proj_scales)
     else:
         gate_up, down = bank.gate_up_proj, bank.down_proj
     for expert in range(bank.num_experts):
         tokens, choices = torch.where(indices == expert)
         x = states[tokens]
-        gu = x @ gate_up[expert] + bank.gate_up_proj_bias[expert]
+        gu = F.linear(x, gate_up[expert]) + bank.gate_up_proj_bias[expert]
         g = gu[:, ::2] + F.linear(
             F.linear(x, adapter.gate_A.to(x.dtype)), adapter.gate_B[expert].to(x.dtype)
         )
@@ -45,7 +41,7 @@ def reference_forward(
         )
         g = g.clamp(max=bank.limit)
         h = (u.clamp(-bank.limit, bank.limit) + 1) * (g * torch.sigmoid(g * bank.alpha))
-        y = h @ down[expert] + bank.down_proj_bias[expert]
+        y = F.linear(h, down[expert]) + bank.down_proj_bias[expert]
         y = y + F.linear(
             F.linear(h, adapter.down_A[expert].to(x.dtype)), adapter.down_B.to(x.dtype)
         )
@@ -75,9 +71,10 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
     x = torch.randn(6, 32, dtype=dtype).requires_grad_()
     scores = torch.randn(indices.shape, dtype=dtype).requires_grad_()
     base = bank(x, indices, scores).detach()
-    attach_expert_lora(bank, 3)
+    bank.attach_lora((3,))
     torch.testing.assert_close(bank(x, indices, scores), base)
     ad = bank.expert_lora
+    assert ad is not None
     assert sum(p.numel() for p in ad.parameters()) == 3 * 3 * (32 + 5 * 64)
     assert all(p.dtype == torch.float32 and p.requires_grad for p in ad.parameters())
     assert all(not p.requires_grad for p in bank.parameters(recurse=False))

@@ -11,10 +11,12 @@ import torch
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
-from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import TrainingGPU
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.numerics import DType
+
+from .experts import Experts
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -25,9 +27,6 @@ if TYPE_CHECKING:
         NativeMXFP8Weight,
         NativeNVFP4Weight,
     )
-    from loom.kernels.rounding_rng import SeedGenerator
-    from loom.layers.expert_lora import ExpertLoRA
-    from loom.layers.moe import MoEPlan
 
 
 def packed_expert_formats(
@@ -43,20 +42,11 @@ def packed_expert_formats(
     return DType.MXFP4, requested
 
 
-class PackedExperts(BlockScaledModule):
+class PackedExperts(Experts):
     """GPT-OSS checkpoint storage with transient or cached expert operands."""
 
-    expert_lora: ExpertLoRA
-    moe_plan: MoEPlan | None = None
-    expert_group: torch.distributed.ProcessGroup | None = None
-    gate_up_proj: BlockScaledTensor
-    down_proj: BlockScaledTensor
-    gate_up_proj_bias: nn.Parameter
-    down_proj_bias: nn.Parameter
-    save_preactivation: DType | None = None
     forward_dtype = DType.BF16
     _sharded = False
-    grad_rng: SeedGenerator | None = None
 
     def __init__(
         self,
@@ -65,20 +55,9 @@ class PackedExperts(BlockScaledModule):
         device: torch.device | str | None = None,
         expert_range: tuple[int, int] | None = None,
     ) -> None:
-        super().__init__()
-        # LoRA factors initialize in global expert order before the mesh slices them.
-        self.num_experts = config.num_local_experts
-        self.loaded_expert_range = expert_range
-        resident_experts = self.num_experts
-        if expert_range is not None:
-            start, stop = expert_range
-            if not 0 <= start < stop <= self.num_experts:
-                raise ValueError("invalid GPT-OSS checkpoint expert interval")
-            resident_experts = stop - start
-        self.hidden_size = config.hidden_size
-        self.intermediate_size = config.intermediate_size
-        self.alpha = getattr(config, "swiglu_alpha", 1.702)
-        self.limit = getattr(config, "swiglu_limit", 7.0)
+        super().__init__(config, expert_range)
+        start, stop = self.expert_range
+        resident_experts = stop - start
         for name, k, n in (
             ("gate_up_proj", self.hidden_size, 2 * self.intermediate_size),
             ("down_proj", self.intermediate_size, self.hidden_size),
@@ -103,6 +82,10 @@ class PackedExperts(BlockScaledModule):
                     requires_grad=False,
                 ),
             )
+
+    def shard(self, start: int, stop: int) -> None:
+        super().shard(start, stop)
+        self.clear_native_operands()
 
     def prepare_for_fsdp(self) -> None:
         """Release prepared operands so FSDP can reshard after every forward."""
@@ -197,31 +180,38 @@ class PackedExperts(BlockScaledModule):
             )
             setattr(self, name, nn.Parameter(weight, requires_grad=False))
 
-    def native_projections(self) -> tuple[ExpertBank, ...]:
+    def operands(self) -> tuple[ExpertBank, ExpertBank]:
         """Cache prepared operands only when the owner retains its weights."""
-        banks = {"gate_up_proj": self.gate_up_proj, "down_proj": self.down_proj}
+        banks: dict[str, BlockScaledTensor] = {
+            name: getattr(self, name) for name in ("gate_up_proj", "down_proj")
+        }
         if self.forward_dtype == DType.BF16:
             # Decode a single projection on demand. Saving both decoded banks
             # for dX would retain BF16 copies for every layer until backward.
             from loom.kernels.moe.torch_mlp import ReloadableWeight
 
-            return tuple(
-                ReloadableWeight(
+            def load(name: str) -> ReloadableWeight:
+                weight = banks[name]
+                return ReloadableWeight(
                     weight.shape, weight.device, partial(self._decode, name)
                 )
-                for name, weight in banks.items()
+
+            return load("gate_up_proj"), load("down_proj")
+
+        def prepare() -> tuple[ExpertBank, ExpertBank]:
+            return self._native_projection("gate_up_proj"), self._native_projection(
+                "down_proj"
             )
+
         if self._sharded:
-            return tuple(self._native_projection(name) for name in banks)
+            return prepare()
         stamp = (
             self.forward_dtype,
             id(self.grad_rng),
             *((id(t), t._version) for bank in banks.values() for t in bank.parts),
         )
         if getattr(self, "_operand_stamp", None) != stamp:
-            self._native_operands = tuple(
-                self._native_projection(name) for name in banks
-            )
+            self._native_operands = prepare()
             self._operand_stamp = stamp
         return self._native_operands
 
@@ -277,13 +267,3 @@ class PackedExperts(BlockScaledModule):
             "input_gradient_arithmetic": self.backward_dtype.value,
             "projection_backend": backend,
         }
-
-    def forward(
-        self,
-        hidden_states: Tensor,
-        router_indices: Tensor,
-        routing_weights: Tensor,
-    ) -> Tensor:
-        from .experts import routed_forward
-
-        return routed_forward(self, hidden_states, router_indices, routing_weights)

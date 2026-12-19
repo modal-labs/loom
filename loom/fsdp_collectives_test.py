@@ -99,7 +99,7 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
             return (self.bank,)
 
         def forward(self, x: Tensor, cu: Tensor) -> Tensor:
-            down = self.bank.native_projections()[1]
+            down = self.bank.operands()[1]
             if isinstance(down, NativeMXFP8Weight):
                 self.operand = weakref.ref(down.forward_operand.qdata)
                 return down.project(x, cu)
