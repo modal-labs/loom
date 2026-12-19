@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from math import sqrt
 
 import torch
@@ -37,15 +37,27 @@ def agree_on_adapter(
         )
 
 
-def _layers(model: Model) -> Iterator[tuple[str, LoRALinear | ExpertLoRA]]:
+def _layers(
+    model: Model,
+) -> Iterator[tuple[str, str | None, LoRALinear | ExpertLoRA]]:
     for layer in model.modules():
         if isinstance(layer, LoRALinear):
             if layer.lora_target is None:
                 raise ValueError("Dynamic LoRA projections must declare their target")
-            yield layer.lora_target, layer
+            yield layer.lora_target, layer.projection, layer
         expert = getattr(layer, "expert_lora", None)
         if isinstance(expert, ExpertLoRA):
-            yield "train_mlp", expert
+            yield "train_mlp", None, expert
+
+
+def _validate(
+    config: LoRAConfig, layers: Iterable[tuple[str, str | None, object]]
+) -> None:
+    names = [(target, name) for target, name, _ in layers]
+    config.validate_targets(
+        {target for target, _ in names},
+        {name for target, name in names if target == "train_attn" and name},
+    )
 
 
 def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> None:
@@ -55,14 +67,13 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
     if any(c is not None and c.rank > model.max_lora_rank for c in configs):
         raise ValueError("Adapter rank exceeds max_lora_rank")
     layers = list(_layers(model))
-    available = {target for target, _ in layers}
     for config in configs:
         if config is not None:
-            config.validate_targets(available)
-    for target, layer in layers:
+            _validate(config, layers)
+    for target, name, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (
-                config.rank if config is not None and getattr(config, target) else 0
+                config.rank_for(target, name) if config is not None else 0
             )
     model.lora_adapters = configs
 
@@ -142,7 +153,8 @@ class AdapterSlot:
         self.slot = slot
         self.capacity = model.max_lora_rank
         self.factors = [
-            (target, layer.adapter_for_slot(slot)) for target, layer in _layers(model)
+            (target, name, layer.adapter_for_slot(slot))
+            for target, name, layer in _layers(model)
         ]
 
     @property
@@ -154,22 +166,20 @@ class AdapterSlot:
             raise ValueError(
                 f"Expected a LoRAConfig with rank <= max_lora_rank ({self.capacity})"
             )
-        config.validate_targets({target for target, _ in self.factors})
+        _validate(config, self.factors)
 
     @torch.no_grad()
     def reset(
         self, config: LoRAConfig | None, optimizer: torch.optim.Optimizer | None
     ) -> None:
         """Forget this index's weights and training history, preserving all leaf identities."""
-        for target, factors in self.factors:
+        for target, name, factors in self.factors:
             for param in _parameters(factors):
                 param.grad = None
                 if optimizer is not None:
                     optimizer.state.pop(param, None)
                 param.zero_()
-            factors.rank = (
-                config.rank if config is not None and getattr(config, target) else 0
-            )
+            factors.rank = config.rank_for(target, name) if config is not None else 0
         configs = list(self.model.lora_adapters)
         configs[self.slot] = config
         self.model.lora_adapters = tuple(configs)
@@ -184,7 +194,7 @@ class AdapterSlot:
         device = next(self.model.parameters()).device
         generator = torch.Generator(device=device).manual_seed(seed)
         self.reset(config, optimizer)
-        for _, factors in self.factors:
+        for _, _, factors in self.factors:
             rank = factors.rank
             if not rank:
                 continue

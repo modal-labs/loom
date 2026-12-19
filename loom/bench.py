@@ -242,7 +242,9 @@ def parse_args() -> argparse.Namespace:
         if not isinstance(args.lora_adapters, list) or not args.lora_adapters:
             parser.error("--lora-adapters requires a nonempty list of JSON objects")
         try:
-            defaults = {"train_mlp": preset.supports_mlp_lora} if preset else {}
+            defaults: dict[str, Any] = (
+                {"train_mlp": preset.supports_mlp_lora} if preset else {}
+            )
             slots = [LoRAConfig(**{**defaults, **spec}) for spec in args.lora_adapters]
         except (TypeError, ValueError) as error:
             parser.error(f"--lora-adapters: {error}")
