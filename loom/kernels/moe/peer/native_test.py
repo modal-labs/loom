@@ -544,7 +544,7 @@ def _check_transposed_replicas(dev: torch.device) -> None:
         gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
         assert isinstance(gate, ReloadableWeight)
         staged = gate.dequantize()
-        assert staged.mT.is_contiguous()
+        assert staged.is_contiguous()
         assert torch.equal(staged, expected)
     finally:
         pool.close()

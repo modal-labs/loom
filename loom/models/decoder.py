@@ -311,7 +311,7 @@ class Decoder[C: PretrainedConfig, M: nn.Module](Model):
                         raise ValueError(
                             f"Unexpected {type(self).__name__} tensor {key} in {shard}"
                         )
-                    value = reader.get_tensor(key)
+                    value = self.convert_hf_weight(key, reader.get_tensor(key))
                     expected = schema[key]
                     # Official releases use BF16 scales. Loom stores them in FP32.
                     if (
@@ -328,7 +328,7 @@ class Decoder[C: PretrainedConfig, M: nn.Module](Model):
                         )
                     if tied and key == "lm_head.weight":
                         continue
-                    state[key] = value.to(device)
+                    state[key] = value.to(device).contiguous()
         # The Qwen3 4B release includes both keys. Local HF saves may omit the tied head.
         if tied and "model.embed_tokens.weight" in state:
             state["lm_head.weight"] = state["model.embed_tokens.weight"]

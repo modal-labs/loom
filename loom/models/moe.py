@@ -96,20 +96,6 @@ class SigmoidRouter(nn.Module):
         return chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * self.scale, ids
 
 
-def expert_operands(
-    gate_up: Tensor, down: Tensor, grad_rng: SeedGenerator | None
-) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
-    """Wrap trainable [expert, output, input] projections after FSDP unshards them."""
-    if grad_rng is None:
-        return gate_up, down
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-
-    return (
-        MXFP8TrainingWeight(gate_up, grad_rng=grad_rng),
-        MXFP8TrainingWeight(down, grad_rng=grad_rng),
-    )
-
-
 class ExpertBank(BlockScaledModule):
     """Local gate/up and down parameters with an optional expert adapter."""
 
@@ -141,9 +127,32 @@ class ExpertBank(BlockScaledModule):
         return self.down_proj.size(0)
 
     def operands(self) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
-        return expert_operands(
-            self.gate_up_proj, self.down_proj, self.training_grad_rng
+        if self.training_grad_rng is None:
+            return self.gate_up_proj, self.down_proj
+        from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+
+        return (
+            MXFP8TrainingWeight(self.gate_up_proj, grad_rng=self.training_grad_rng),
+            MXFP8TrainingWeight(self.down_proj, grad_rng=self.training_grad_rng),
         )
+
+    def attach_lora(self, ranks: tuple[int, ...]) -> None:
+        if self.expert_lora is not None or any(
+            p.requires_grad for p in self.parameters()
+        ):
+            raise ValueError("expected a frozen expert bank without adapters")
+        # Initialize identically to EP1, then retain only this rank's expert rows.
+        self.expert_lora = ExpertLoRA(
+            self.hidden_size,
+            self.intermediate_size,
+            self.total_experts,
+            max(ranks),
+            self.down_proj.device,
+            num_adapters=len(ranks),
+            slot_ranks=ranks,
+        )
+        if self.num_experts != self.total_experts:
+            self.shard(*self.expert_range)
 
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
         yield self, "gate_up_proj"
@@ -246,20 +255,7 @@ class RoutedModel(Model):
             return
         self._expert_lora_capacity = max(ranks)
         for bank in self.expert_banks():
-            if bank.expert_lora is not None:
-                raise ValueError("expert adapters already attached")
-            # Initialize identically to EP1, then retain only this rank's expert rows.
-            bank.expert_lora = ExpertLoRA(
-                bank.hidden_size,
-                bank.intermediate_size,
-                bank.total_experts,
-                self._expert_lora_capacity,
-                bank.down_proj.device,
-                num_adapters=len(ranks),
-                slot_ranks=ranks,
-            )
-            if bank.num_experts != bank.total_experts:
-                bank.shard(*bank.expert_range)
+            bank.attach_lora(ranks)
         self.lora_targets += (
             "experts.gate_proj",
             "experts.up_proj",
@@ -299,6 +295,8 @@ class RoutedModel(Model):
     ) -> None:
         if self.expert_parallel is not None:
             raise ValueError("expert parallelism is already configured")
+        if tokens_per_rank is not None and tokens_per_rank < 1:
+            raise ValueError("peer EP needs a positive token capacity per rank")
         banks = self.expert_banks()
         count, remainder = divmod(banks[0].total_experts, ep.group.size())
         if remainder:

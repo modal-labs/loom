@@ -15,7 +15,6 @@ from loom.numerics import DType
 @pytest.mark.parametrize("rank", [8, 5])
 def test_packed_routed_expert_lora_backward(rank: int) -> None:
     from loom.layers import build_moe_plan
-    from loom.models.gpt_oss.experts import attach_expert_lora, routed_forward
 
     from .expert_lora_test import reference_forward
     from .packed_test import make_packed
@@ -24,7 +23,8 @@ def test_packed_routed_expert_lora_backward(rank: int) -> None:
     config = small_gpt_oss_config()
     config.hidden_size, config.intermediate_size = 128, 96
     bank = make_packed(config).to("cuda")
-    attach_expert_lora(bank, rank)
+    bank.attach_lora((rank,))
+    assert bank.expert_lora is not None
     with torch.no_grad():
         for p in bank.expert_lora.parameters():
             p.normal_(std=0.065)
@@ -47,10 +47,14 @@ def test_packed_routed_expert_lora_backward(rank: int) -> None:
     upstream = torch.randn(128, rows, device="cuda", dtype=torch.bfloat16).T
     upstream[::11, :] = 0
     runs = []
-    for model, forward in ((reference, reference_forward), (bank, routed_forward)):
+    for model in (reference, bank):
         x = states.detach().clone().requires_grad_()
         w = gates.detach().clone().requires_grad_()
-        y = forward(model, x, indices, w)
+        y = (
+            reference_forward(model, x, indices, w)
+            if model is reference
+            else model(x, indices, w)
+        )
         y.backward(upstream)
         assert x.grad is not None and w.grad is not None
         values = {
@@ -58,6 +62,7 @@ def test_packed_routed_expert_lora_backward(rank: int) -> None:
             "hidden_gradient": x.grad,
             "routing_gradient": w.grad,
         }
+        assert model.expert_lora is not None
         for name, p in model.expert_lora.named_parameters():
             assert p.grad is not None, name
             assert p.dtype == p.grad.dtype == torch.float32

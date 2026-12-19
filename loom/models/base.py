@@ -139,6 +139,10 @@ class Model(nn.Module, ABC):
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
 
+    def convert_hf_weight(self, name: str, value: Tensor) -> Tensor:
+        """Swap between Loom and Transformers weight layouts on import or export."""
+        return value
+
     def full_finetuning_exclusions(self) -> set[nn.Parameter]:
         """Checkpoint parameters outside the differentiable language model."""
         return set()

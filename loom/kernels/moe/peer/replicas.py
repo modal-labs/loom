@@ -244,14 +244,9 @@ class _Replicas:
         start = 0
         outputs = []
         for x, size in zip(parts, sizes, strict=True):
-            # Copy a transposed view as stored, never materializing the transpose.
-            transposed = x.ndim > 2 and not x.is_contiguous() and x.mT.is_contiguous()
-            if transposed:
-                x = x.mT
             x = x.contiguous()
             out = buf.data[start : start + 2 * x.nbytes].view(x.dtype)
-            staged = out.view(2 * experts, *x.shape[1:])
-            outputs.append(staged.mT if transposed else staged)
+            outputs.append(out.view(2 * experts, *x.shape[1:]))
             aligned = (
                 x.nbytes % (4 * experts) == 0
                 and x.storage_offset() * x.element_size() % 4 == 0

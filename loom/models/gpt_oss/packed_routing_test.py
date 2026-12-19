@@ -50,7 +50,6 @@ def test_packed_routed_expert_gradients() -> None:
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 
     from loom.layers import build_moe_plan
-    from loom.models.gpt_oss.experts import routed_forward
 
     width = 96
     torch.manual_seed(31)
@@ -75,7 +74,7 @@ def test_packed_routed_expert_gradients() -> None:
         ordered_bf16_sum=True,
         save_preactivation=None,
     )
-    actual = routed_forward(packed, h, indices, scores)
+    actual = packed(h, indices, scores)
     got = torch.autograd.grad(actual, (h, scores), grad)
     assert _relative_l2(actual, eager) < 0.02
     assert _relative_l2(got[0], wanted[0]) < 0.02

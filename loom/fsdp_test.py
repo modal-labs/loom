@@ -235,7 +235,9 @@ def _compare(rank: int, root: Path) -> None:
         assert actual.loss == pytest.approx(ref.loss, abs=2e-6)
         assert actual.grad_norm == pytest.approx(ref.grad_norm, rel=3e-5)
         assert isinstance(optimizer.state[dense]["exp_avg"], DTensor)
-        expert = model.backbone.layers[0].mlp.experts.expert_lora.up_B
+        adapter = model.backbone.layers[0].mlp.experts.expert_lora
+        assert adapter is not None
+        expert = adapter.up_B
         assert isinstance(expert, DTensor)
         assert expert.to_local().numel() * mesh.efsdp == expert.numel()
         owners = set(model.expert_sharded_parameters())

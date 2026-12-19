@@ -220,10 +220,10 @@ def test_gpt_oss_fa4_forward_and_backward() -> None:
         for layer in model.backbone.layers:
             assert layer.self_attn.sinks is not None
             layer.self_attn.sinks.copy_(torch.linspace(-2, 3, 4, device="cuda"))
-    from loom._testing import random_hf_model
+    from loom._testing import hf_state_dict, random_hf_model
 
     reference = random_hf_model(model.backbone.config, "cuda", torch.bfloat16)
-    reference.load_state_dict(model.state_dict())
+    reference.load_state_dict(hf_state_dict(model))
     configure_gpt_oss_training(model, activation_checkpointing=None)
     ids = torch.randint(model.vocab_size, (1, 181), device="cuda")
     expected, output = reference(ids).logits, model(ids)

@@ -149,7 +149,7 @@ def load_pretrained(
 
 
 def _dequantize_experts(model: GptOss) -> None:
-    """Convert one bank at a time from released [E,N,K] to trainable [E,K,N]."""
+    """Decode one bank at a time, keeping the released [expert, out, in] order."""
     from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
     from .experts import DenseExperts
@@ -162,7 +162,7 @@ def _dequantize_experts(model: GptOss) -> None:
             dense = DenseExperts(model.backbone.config, torch.bfloat16)
         for name in ("gate_up_proj", "down_proj"):
             value = decode_weight(*getattr(packed, name).parts)
-            setattr(dense, name, nn.Parameter(value.mT.contiguous()))
+            setattr(dense, name, nn.Parameter(value))
             setattr(
                 dense, name + "_bias", nn.Parameter(getattr(packed, name + "_bias"))
             )
