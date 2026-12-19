@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from math import sqrt
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from loom.flops import FlopBatch
+from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
 from loom.models.qwen3_5.model import Qwen3_5
@@ -18,6 +21,9 @@ from loom.parallelism import Parallelism
 
 from . import qwen
 from .model import _initialize_lora, _load, _lora
+
+if TYPE_CHECKING:
+    from transformers import Qwen3_5MoeTextConfig
 
 
 @pytest.mark.parametrize(
@@ -122,16 +128,10 @@ def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
     assert model.flop_count(batch).backward_weight == 2 * batch.tokens * weights
 
 
-def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
-    miles = pytest.importorskip(
-        "miles.backends.training_utils.weight_update.hf_weight_iterator"
-    )
-    from miles.utils.lora.utils import AdapterSpec
+def _sparse_config() -> Qwen3_5MoeTextConfig:
     from transformers import Qwen3_5MoeTextConfig
 
-    from .weights import LoomWeightIterator
-
-    cfg = Qwen3_5MoeTextConfig(
+    return Qwen3_5MoeTextConfig(
         hidden_size=32,
         head_dim=16,
         num_hidden_layers=2,
@@ -154,21 +154,84 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
         },
     )
 
-    def policy(interval: tuple[int, int] | None) -> Qwen3_5Moe:
+
+@pytest.mark.parametrize("method", ["kaiming", "normal", "xavier"])
+def test_initialize_lora_redraws_only_shared_expert_factors(method: str) -> None:
+    cfg = _sparse_config()
+    kaiming = 1 / sqrt(cfg.hidden_size)
+
+    def policy(interval: tuple[int, int] | None, alpha: int) -> Qwen3_5Moe:
         model = Qwen3_5Moe.sparse(cfg, interval)
-        model.attach_adapters((LoRAConfig(4),) * 2)
         torch.manual_seed(38)
-        _initialize_lora(model, "xavier")
+        model.attach_adapters((LoRAConfig(4, alpha=alpha),) * 2)
+        _initialize_lora(model, method)
         return model
 
-    full, shard = policy(None), policy((2, 4))
-    for bank, local in zip(full.expert_banks(), shard.expert_banks(), strict=True):
-        assert bank.expert_lora is not None and local.expert_lora is not None
-        for slot in range(2):
-            expected = bank.expert_lora.adapter_for_slot(slot)
-            actual = local.expert_lora.adapter_for_slot(slot)
-            torch.testing.assert_close(expected.down_A[2:], actual.down_A)
-            torch.testing.assert_close(expected.gate_A, actual.gate_A)
+    policies = {alpha: (policy(None, alpha), policy((2, 4), alpha)) for alpha in (4, 8)}
+    unscaled = policies[4][0]
+    for alpha, (full, shard) in policies.items():
+        for name, p in full.named_parameters():
+            if not p.requires_grad or name.endswith(".lora_B.weight"):
+                continue
+            factor = name.rpartition(".")[2]
+            local = shard.get_parameter(name)
+            if factor in ExpertLoRA.ZERO_FACTORS:
+                assert not p.any() and not local.any(), name
+                assert len(p) == 4 and len(local) == 2, name
+                continue
+            # EP shards and alpha / rank see the same draws in the same order.
+            assert p.count_nonzero(), name
+            torch.testing.assert_close(local, p, atol=0, rtol=0, msg=name)
+            scale = alpha / 4 if factor == "down_B" else 1
+            drawn = unscaled.get_parameter(name)
+            torch.testing.assert_close(p, scale * drawn, atol=0, rtol=0, msg=name)
+            if factor in ExpertLoRA.RANDOM_FACTORS:
+                peak = drawn.abs().max().item()
+                if method == "kaiming":
+                    assert peak <= kaiming, name
+                elif method == "xavier":
+                    assert peak <= sqrt(6 / (p.size(-2) + p.size(-1))), name
+                else:
+                    assert peak > kaiming, name
+    with pytest.raises(ValueError, match="Unknown LoRA A initialization"):
+        _initialize_lora(unscaled, "orthogonal")
+
+
+@pytest.mark.parametrize("method", ["normal", "xavier"])
+def test_initialize_lora_respects_dynamic_rank_and_disabled_slots(method: str) -> None:
+    from loom import Trainer
+    from loom._testing import build_test_gpt_oss
+
+    model = build_test_gpt_oss(max_lora_rank=8, num_adapters=2)
+    with Trainer(model) as trainer:
+        trainer.add_adapter(LoRAConfig(3, alpha=6), slot=0, seed=7)
+        trainer.add_adapter(LoRAConfig(3, train_mlp=False), slot=1, seed=7)
+        _initialize_lora(model, method)
+    for bank in model.expert_banks():
+        assert bank.expert_lora is not None
+        active = bank.expert_lora.adapter_for_slot(0)
+        disabled = bank.expert_lora.adapter_for_slot(1)
+        assert active.gate_A[:3].count_nonzero() and not active.gate_A[3:].any()
+        assert active.up_A[:3].count_nonzero() and not active.up_A[3:].any()
+        assert active.down_B[:, :3].count_nonzero() and not active.down_B[:, 3:].any()
+        for name in ExpertLoRA.ZERO_FACTORS:
+            assert not active.get_parameter(name).any(), name
+        for name, param in disabled.named_parameters(recurse=False):
+            assert not param.any(), name
+
+
+def test_miles_packed_gdn_export() -> None:
+    miles = pytest.importorskip(
+        "miles.backends.training_utils.weight_update.hf_weight_iterator"
+    )
+    from miles.utils.lora.utils import AdapterSpec
+
+    from .weights import LoomWeightIterator
+
+    full = Qwen3_5Moe.sparse(_sparse_config(), None)
+    full.attach_adapters((LoRAConfig(4),) * 2)
+    torch.manual_seed(38)
+    _initialize_lora(full, "xavier")
     iterator = LoomWeightIterator.build(
         Namespace(update_weight_buffer_size=4096),
         full,

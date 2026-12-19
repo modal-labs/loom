@@ -221,22 +221,27 @@ def _compare(rank: int, root: Path) -> None:
         torch.testing.assert_close(dense.to_local(), before, atol=0, rtol=0)
         assert not optimizer.state
 
-        # Avoid magnifying tiny reduction differences in the first AdamW update.
+        # Avoid magnifying tiny reduction differences in the first AdamW updates.
         for group in optimizer.param_groups:
             group["eps"] = 1e-4
         serial = torch.optim.AdamW(reference.parameters(), lr=0.001, eps=1e-4)
-        ref = train_step(
-            reference, serial, _batches(0) + _batches(1), head_chunk_size=3
-        )
-        actual = train_step(
-            runner, optimizer, inputs, context_group=cp, head_chunk_size=3
-        )
+        # Two steps move per-expert factors off zero so shared expert gradients
+        # are also nonzero when compared across EP, FSDP and CP.
+        for _ in range(2):
+            ref = train_step(
+                reference, serial, _batches(0) + _batches(1), head_chunk_size=3
+            )
+            actual = train_step(
+                runner, optimizer, inputs, context_group=cp, head_chunk_size=3
+            )
         assert actual.target_tokens == ref.target_tokens
         assert actual.loss == pytest.approx(ref.loss, abs=2e-6)
         assert actual.grad_norm == pytest.approx(ref.grad_norm, rel=3e-5)
         assert isinstance(optimizer.state[dense]["exp_avg"], DTensor)
         adapter = model.backbone.layers[0].mlp.experts.expert_lora
         assert adapter is not None
+        for name, param in adapter.named_parameters(recurse=False):
+            assert param.grad is not None and param.grad.count_nonzero(), name
         expert = adapter.up_B
         assert isinstance(expert, DTensor)
         assert expert.to_local().numel() * mesh.efsdp == expert.numel()

@@ -136,23 +136,24 @@ class ExpertBank(BlockScaledModule):
             MXFP8TrainingWeight(self.down_proj, grad_rng=self.training_grad_rng),
         )
 
-    def attach_lora(self, ranks: tuple[int, ...]) -> None:
+    def attach_lora(
+        self, ranks: tuple[int, ...], *, scales: tuple[float, ...] | None = None
+    ) -> None:
         if self.expert_lora is not None or any(
             p.requires_grad for p in self.parameters()
         ):
             raise ValueError("expected a frozen expert bank without adapters")
-        # Initialize identically to EP1, then retain only this rank's expert rows.
+        # Only shared factors are random, so local experts match EP1 exactly.
         self.expert_lora = ExpertLoRA(
             self.hidden_size,
             self.intermediate_size,
-            self.total_experts,
+            self.num_experts,
             max(ranks),
             self.down_proj.device,
             num_adapters=len(ranks),
             slot_ranks=ranks,
+            slot_scales=scales,
         )
-        if self.num_experts != self.total_experts:
-            self.shard(*self.expert_range)
 
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
         yield self, "gate_up_proj"
@@ -254,8 +255,9 @@ class RoutedModel(Model):
         if not any(ranks):
             return
         self._expert_lora_capacity = max(ranks)
+        scales = tuple(c.scale for c in configs)
         for bank in self.expert_banks():
-            bank.attach_lora(ranks)
+            bank.attach_lora(ranks, scales=scales)
         self.lora_targets += (
             "experts.gate_proj",
             "experts.up_proj",
