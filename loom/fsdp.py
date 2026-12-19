@@ -79,6 +79,22 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     return local
 
 
+def _move_staged_block_scaled(
+    module: nn.Module, target: torch.device, ignored: set[nn.Parameter]
+) -> None:
+    # PyTorch FSDP2's _move_states_to_device wraps moved params with default requires_grad=True.
+    for submod in module.modules():
+        for name, param in list(submod._parameters.items()):
+            if (
+                isinstance(param, BlockScaledTensor)
+                and param not in ignored
+                and param.device != target
+            ):
+                submod._parameters[name] = nn.Parameter(
+                    param.to(target), requires_grad=False
+                )
+
+
 def _shard_unit(
     module: nn.Module,
     mesh: DeviceMesh,
@@ -87,6 +103,12 @@ def _shard_unit(
     expert_bank: bool = False,
 ) -> None:
     shards = mesh.size(-1)
+    target = (
+        torch.device("cuda", torch.cuda.current_device())
+        if mesh.device_type == "cuda"
+        else torch.device(mesh.device_type)
+    )
+    _move_staged_block_scaled(module, target, ignored)
 
     def placement(p: nn.Parameter) -> Shard:
         # Packed banks can split across experts or rows, never across K.
