@@ -1,6 +1,6 @@
 # Loom
 
-Loom is a distributed LLM training library for [Spindle](https://github.com/modal-labs/spindle), focused on multi-LoRA.
+Loom is a lightweight, fast LLM training library for [Spindle](https://github.com/modal-labs/spindle), focused on multi-LoRA.
 
 <p align="center">
   <img src=".github/assets/loom-training-performance.png" alt="Loom achieved 1.24× to 10.77× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model."><br>
