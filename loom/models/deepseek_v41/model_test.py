@@ -79,6 +79,16 @@ def test_flash_targets_and_logical_work(release: str) -> None:
     trainable = {key for key, p in model.named_parameters() if p.requires_grad}
     assert any("ffn.experts.expert_lora" in name for name in trainable)
     assert any("attn.wo_a.lora_A" in name for name in trainable)
+    tinker = LoRAConfig(rank=17, attn_targets=("wq_a", "wkv", "wo_b"))
+    narrow = build_model(
+        f"deepseek-v4.1-flash-{release}", device="meta", lora_adapters=[tinker]
+    )
+    adapted = {
+        name.split(".")[-3]
+        for name, p in narrow.named_parameters()
+        if p.requires_grad and ".attn." in name
+    }
+    assert adapted == {"wq_a", "wkv", "wo_b"}
     assert not any(
         any(w in name for w in ("compressor", "indexer", "engram", ".gate."))
         for name in trainable

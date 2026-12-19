@@ -16,6 +16,7 @@ from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.linear import LoRALinear
 from loom.train import batch_flop_count, sft_step
 
 A = torch.arange(9)[None] + 40
@@ -211,6 +212,31 @@ def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) 
             training.load_adapter(tmp_path / "head")
         assert state[current]["step"].item() == 1
         torch.testing.assert_close(model(ids), before, rtol=0, atol=0)
+
+
+def test_attn_targets_select_projections_and_round_trip(tmp_path: Path) -> None:
+    model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
+    model.base_model_name_or_path = "fixtures/base"
+    ids = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    subset = LoRAConfig(4, train_mlp=False, attn_targets=("v_proj", "q_proj"))
+    with Trainer(model, lr=0.01) as training:
+        with pytest.raises(ValueError, match="no attention projections"):
+            training.add_adapter(LoRAConfig(4, attn_targets=("w_proj",)))
+        training.add_adapter(LoRAConfig(4))
+        training.add_adapter(subset, slot=1, seed=1)
+        ranks = {
+            layer.projection: layer.adapter_for_slot(1).rank
+            for layer in model.modules()
+            if isinstance(layer, LoRALinear) and layer.lora_target == "train_attn"
+        }
+        assert ranks == {"q_proj": 4, "k_proj": 0, "v_proj": 4, "o_proj": 0}
+        sft_step(training, [Microbatch(ids, adapter_slots=torch.tensor([0, 1]))])
+        training.save_adapter(tmp_path / "subset", slot=1)
+        saved = json.loads((tmp_path / "subset" / "adapter_config.json").read_text())
+        assert saved["target_modules"] == ["lm_head", "q_proj", "v_proj"]
+        training.remove_adapter(slot=1)
+        training.load_adapter(tmp_path / "subset", slot=1)
+        assert model.lora_adapters[1] == subset
 
 
 @reference_ep()

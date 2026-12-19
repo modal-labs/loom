@@ -133,7 +133,8 @@ def _adapter(
         active_dense = {
             path: layer
             for path, layer in layers.items()
-            if layer.lora_target and getattr(requested, layer.lora_target)
+            if layer.lora_target
+            and requested.rank_for(layer.lora_target, layer.projection)
         }
         active_experts = experts if requested.train_mlp else {}
         rank = requested.rank
@@ -221,18 +222,30 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
     targets = config.get("target_modules")
     if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
         raise ValueError("Expected a list of adapter target_modules")
-    enabled = {
-        layer.lora_target
+    layers = {
+        path: layer
         for path, layer in slot.model.named_modules()
         if isinstance(layer, LoRALinear)
-        and (path in targets or path.rsplit(".", 1)[-1] in targets)
     }
+    saved = [
+        layer
+        for path, layer in layers.items()
+        if path in targets or path.rsplit(".", 1)[-1] in targets
+    ]
+    enabled = {layer.lora_target for layer in saved}
+    attention = {
+        layer.projection
+        for layer in layers.values()
+        if layer.lora_target == "train_attn"
+    }
+    kept = {layer.projection for layer in saved} & attention
     spec = LoRAConfig(
         rank=config.get("r"),
         train_attn="train_attn" in enabled,
         train_mlp="train_mlp" in enabled or names[0] == _EXPERT_FILES[0],
         train_unembed="train_unembed" in enabled,
         alpha=config.get("lora_alpha"),
+        attn_targets=tuple(kept) if kept and kept < attention else None,
     )
     slot.validate(spec)
     return spec
