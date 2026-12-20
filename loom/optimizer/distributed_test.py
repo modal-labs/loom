@@ -75,7 +75,7 @@ def _compare(
             assert norm == pytest.approx(expected_norm.item())
             adam.step()
 
-        if compress and dtype == torch.float32:
+        if compress or dtype == torch.bfloat16:
             # Native FSDP resumes directly from the exact FP32 model keys.
             saved = TrainingState(model, trainer.optimizer).state_dict()
             for name in ("dense", "expert"):

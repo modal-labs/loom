@@ -902,11 +902,12 @@ def training_optimizer(
     ):
         _register_replicas(model, broadcast_buffers)
     # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
-    # Keep the same split when saving or loading at a different FSDP degree.
+    # Keep full fine-tuning groups stable across changes to FSDP and EP.
     local = local_parameters(model, layout)
     owners = (
         expert_shards(model)
         if getattr(model, "expert_parallel", None) is not None
+        or (full and hasattr(model, "expert_sharded_parameters"))
         else set()
     )
     params = [p for p in model.parameters() if p.requires_grad]

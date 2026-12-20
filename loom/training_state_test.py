@@ -14,7 +14,7 @@ from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
 from loom.train import Trainer, training_optimizer
-from loom.training_state import TrainingState
+from loom.training_state import TrainingLoadPlanner, TrainingState
 
 # DCP warns about single-process mode even with an explicit no_dist=True.
 _single_process_dcp = pytest.mark.filterwarnings(
@@ -272,6 +272,48 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
     torch.testing.assert_close(
         source.optimizer.state_dict(), restored.optimizer.state_dict(), rtol=0, atol=0
     )
+
+
+@_single_process_dcp
+def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
+    model = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+    model.register_parameter("tied", model.get_parameter("weight"))
+    state = TrainingState(*training_optimizer(model, torch.device("cpu"), 1e-3))
+    model.weight.grad = torch.ones_like(model.weight)
+    state.optimizer.step()  # The bias has no Adam state yet.
+    master = state.optimizer.state[model.weight]["master"].clone()
+    bias = model.bias.detach().clone()
+    path = tmp_path / "current"
+    keys = dcp.save({"train": state}, checkpoint_id=path).state_dict_metadata
+    assert not any(k.endswith(".master") or k.endswith(".tied") for k in keys)
+    for name in ("weight", "bias"):
+        info = keys[f"train.model.{name}"]
+        assert (
+            isinstance(info, dcp.TensorStorageMetadata)
+            and info.properties.dtype == torch.float32
+        )
+
+    # Simulate the old layout, including its zero master for an idle leaf.
+    old = state.state_dict()
+    for name in ("weight", "bias"):
+        value = old["model"][name]
+        old["optimizer"]["state"][name]["master"] = (
+            value if name == "weight" else torch.zeros_like(value)
+        )
+        old["model"][name] = value.bfloat16()
+    dcp.save({"train": old}, checkpoint_id=tmp_path / "old")
+    state.optimizer.state.clear()
+    for p in model.parameters():
+        p.detach().zero_()
+    weights = state.model_state_dict()
+    dcp.load({"train": weights}, checkpoint_id=path)
+    state.load_state_dict(weights)
+    assert not state.optimizer.state and torch.equal(model.weight, master.bfloat16())
+    dcp.load(
+        {"train": state}, checkpoint_id=tmp_path / "old", planner=TrainingLoadPlanner()
+    )
+    assert torch.equal(state.optimizer.state[model.weight]["master"], master)
+    assert torch.equal(model.bias, bias) and model.bias not in state.optimizer.state
 
 
 @_single_process_dcp
