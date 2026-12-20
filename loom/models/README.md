@@ -3,9 +3,7 @@
 Pass a preset to `--model` or [`build_model`](factory.py). The SFT example
 defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
-LoRA adapts attention, the MLP and the output head by default. On MoE models,
-the MLP includes routed experts. Set `LoRAConfig(rank=32, train_mlp=False)`
-to skip all MLP adapters.
+LoRA adapts attention, MLP / experts and the output head by default.
 
 To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
 Supply the files for the matching preset. Loom reads them locally and records
