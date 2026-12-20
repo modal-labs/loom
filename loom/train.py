@@ -41,6 +41,7 @@ from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
+from .optimizer._config import validate_offload_fraction
 from .optimizer.adam import MasterAdamW
 from .parallelism import (
     ExpertParallel,
@@ -107,7 +108,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    offload_optimizer_state: bool = False
+    offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
@@ -125,8 +126,11 @@ class TrainingConfig:
             )
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
-        if not isinstance(self.offload_optimizer_state, bool):
-            raise TypeError("offload_optimizer_state must be a boolean")
+        object.__setattr__(
+            self,
+            "offload_optimizer_state",
+            validate_offload_fraction(self.offload_optimizer_state),
+        )
         if self.activation_checkpointing is not None:
             object.__setattr__(
                 self,
@@ -865,7 +869,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    offload_optimizer_state: bool = False,
+    offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters
@@ -874,6 +878,7 @@ def training_optimizer(
         full_fine_tuning,
     )
 
+    offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
     configured = getattr(model, "loom_parallelism", None)
     layout = (
@@ -921,7 +926,7 @@ def training_optimizer(
             lr=lr,
             fused=cuda,
             foreach=False,
-            offload_optimizer_state=cuda and offload_optimizer_state,
+            offload_optimizer_state=offload_optimizer_state if cuda else 0.0,
             full_fine_tuning=full,
         )
     else:

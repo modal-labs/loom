@@ -54,10 +54,9 @@ class TrainingState:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
         if moments and isinstance(self.optimizer, MasterAdamW):
-            # DCP reads pinned moments directly, outside the CUDA streams.
+            # DCP reads pinned state directly, outside the CUDA streams.
             self.optimizer.synchronize_offload()
         shadow = fresh_optimizer(self.optimizer)
-        offload = isinstance(shadow, MasterAdamW) and shadow.offload_optimizer_state
         sharded = bool(FullyShardedDataParallel.fsdp_modules(self.model))
         for group in shadow.param_groups:
             for param in group["params"]:
@@ -71,11 +70,13 @@ class TrainingState:
                 if not moments:
                     continue
 
-                # Plain parameters stage on the CPU. Distributed tensors retain
-                # their layout and device for DCP resharding.
+                # Preserve the optimizer's sharding on load, including when
+                # the destination for every FP32 state tensor is on the host.
+                offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
+                host_master = offload and shadow.offload_master
                 device = (
                     "cpu"
-                    if type(param) is nn.Parameter and not sharded
+                    if host_master or (type(param) is nn.Parameter and not sharded)
                     else param.device
                 )
                 entry.update(
@@ -122,7 +123,7 @@ class TrainingState:
                 local = value.to_local()
                 if isinstance(owner, DTensor) and not scalar:
                     # from_local moves data to the mesh device. Reuse the
-                    # owner's layout for CPU moments without a GPU copy.
+                    # owner's layout for CPU state without a GPU copy.
                     if local.device.type != owner.device_mesh.device_type:
                         spec = owner._spec
                         assert spec.tensor_meta is not None

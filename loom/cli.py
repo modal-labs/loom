@@ -10,6 +10,7 @@ from .hardware import training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .models import PRESETS
 from .numerics import DType
+from .optimizer._config import validate_offload_fraction
 from .parallelism import Parallelism
 from .train import (
     DEFAULT_HEAD_CHUNK_SIZE,
@@ -109,6 +110,15 @@ def _nonnegative_int(value: str) -> int:
     return number
 
 
+def _offload_fraction(value: str) -> float:
+    try:
+        return validate_offload_fraction(float(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "must be a fraction between 0 and 1"
+        ) from error
+
+
 def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--lr",
@@ -132,9 +142,16 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--offload-optimizer-state",
-        action=argparse.BooleanOptionalAction,
+        metavar="FRACTION",
+        type=_offload_fraction,
+        nargs="?",
+        const=1.0,
         default=TrainingConfig.offload_optimizer_state,
-        help="keep AdamW moments in pinned host memory between updates (default: off)",
+        help=(
+            "fraction of AdamW moments and full fine-tuning FP32 masters to keep "
+            "in pinned host memory between updates (0 to 1, default 0, omit the "
+            "fraction for 1)"
+        ),
     )
     add_moe_graph_argument(parser)
 
