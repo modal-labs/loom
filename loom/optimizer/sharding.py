@@ -170,7 +170,7 @@ def _unpack_gradient(part: Tensor, target: Tensor, key: RoundingKey | None) -> T
         return value
     assert key is not None
     return accumulate_bf16(
-        value, None, key.draws(value.numel(), RoundingStream.ZERO_REDUCE)
+        value, None, key.draws(value.numel(), RoundingStream.BF16_REPLICA_AVERAGE)
     )
 
 

@@ -235,7 +235,7 @@ def _activation_parts(
     state = None
     if key is not None:
         draws = blocks * 32 * k * (horizontal + vertical)
-        state = key.draws(draws, RoundingStream.EXPERT_GRAD).kernel_args(
+        state = key.draws(draws, RoundingStream.MXFP8_EXPERT_DY).kernel_args(
             draws, x.device
         )
     _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](

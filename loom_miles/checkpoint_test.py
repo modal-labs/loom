@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.checkpoint import FileSystemReader
 
 from loom.train import training_optimizer
 
@@ -34,6 +35,7 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
         actor = Namespace(
             args=Namespace(backend=backend, start_rollout_id=0),
             model=model,
+            runner=Namespace(run_seed=17, micro_step=0),
             optimizer=optimizer,
             lr_scheduler=scheduler,
             global_step=0,
@@ -48,15 +50,19 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
         actor.micro_step = 3
         master = optimizer.state[model.weight]["master"].clone()
         assert torch.all(master < 1) and torch.all(model.weight == 1)
-        rng = torch.get_rng_state()
         checkpoint.save(actor, 1)
+        metadata = FileSystemReader(tmp_path / "iter_0000002/loom").read_metadata()
+        assert not any(k.startswith("rng.") for k in metadata.state_dict_metadata)
 
         optimizer.state.clear()
-        scheduler.last_epoch = 0
+        scheduler.last_epoch = actor.micro_step = 0
+        actor.runner.run_seed = 23
         torch.rand(1)
+        rng = torch.get_rng_state()
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
         assert actor.args.start_rollout_id == 2 and scheduler.last_epoch == 1
+        assert (actor.runner.run_seed, actor.runner.micro_step) == (17, 3)
         assert torch.equal(torch.get_rng_state(), rng)
         torch.testing.assert_close(
             optimizer.state[model.weight]["master"], master, rtol=0, atol=0
@@ -64,13 +70,14 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
 
         backend.ckpt_step = 1
         backend.no_load_rng = backend.no_load_optim = True
-        torch.rand(1)
-        rng = torch.get_rng_state()
+        actor.runner.run_seed = 23
+        torch.nn.init.zeros_(model.weight)
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
         assert actor.args.start_rollout_id == 1 and scheduler.last_epoch == 0
         assert actor.global_step == actor.micro_step == 0
-        assert torch.equal(torch.get_rng_state(), rng)
+        assert actor.runner.run_seed == 23
+        assert torch.all(model.weight == 1)
         torch.testing.assert_close(
             optimizer.state[model.weight]["master"], master, rtol=0, atol=0
         )

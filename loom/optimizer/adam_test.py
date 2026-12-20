@@ -99,6 +99,7 @@ def test_bf16_accumulation_replays_across_leaf_order(device: str) -> None:
         assert a.grad is not None and b.grad is not None
         return a.grad, b.grad
 
+    cpu_rng = torch.get_rng_state()
     with _moe_replay(model, 7):
         expected = accumulate(a, b)
     assert not torch.equal(*expected)
@@ -106,3 +107,5 @@ def test_bf16_accumulation_replays_across_leaf_order(device: str) -> None:
         assert not torch.equal(accumulate(a, b)[0], expected[0])
     with _moe_replay(model, 7):
         torch.testing.assert_close(accumulate(b, a), expected, rtol=0, atol=0)
+    opt.step()
+    assert torch.equal(torch.get_rng_state(), cpu_rng)

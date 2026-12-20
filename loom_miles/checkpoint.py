@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from miles.backends.fsdp_utils import checkpoint as miles
@@ -15,14 +14,7 @@ from miles.backends.training_utils.checkpoint.tracker import (
     read_checkpoint_tracker_iteration,
 )
 
-from loom.training_state import TrainingState
-
-
-def _rng() -> dict[str, torch.Tensor]:
-    state = {"torch": torch.get_rng_state()}
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state()
-    return state
+from loom.training_state import TrainingLoadPlanner, TrainingState
 
 
 def save(actor: Any, rollout_id: int) -> None:
@@ -31,11 +23,7 @@ def save(actor: Any, rollout_id: int) -> None:
     directory = root / f"iter_{iteration:07d}"
     state = TrainingState(actor.model, actor.optimizer, actor.global_step)
     dcp.save(
-        {
-            "train": state,
-            "scheduler": actor.lr_scheduler,
-            "rng": {str(dist.get_rank()): _rng()},
-        },
+        {"train": state, "scheduler": actor.lr_scheduler},
         checkpoint_id=directory / "loom",
     )
     if dist.get_rank() == 0:
@@ -45,7 +33,7 @@ def save(actor: Any, rollout_id: int) -> None:
             "next_rollout_id": iteration,
             "global_step": actor.global_step,
             "micro_step": actor.micro_step,
-            "world_size": dist.get_world_size(),
+            "run_seed": actor.runner.run_seed,
         }
         (directory / "meta.json").write_text(json.dumps(metadata))
         tracker = root / CHECKPOINT_TRACKER_FILENAME
@@ -69,23 +57,15 @@ def load(actor: Any) -> None:
     directory = root / f"iter_{iteration:07d}"
     metadata = json.loads((directory / "meta.json").read_text())
     state = TrainingState(actor.model, actor.optimizer)
-    if not backend.no_load_rng and metadata["world_size"] != dist.get_world_size():
-        raise ValueError("Resuming per-rank RNG requires the saved world size")
-
-    train = state.state_dict()
-    # Drop the destination keys so DCP skips reading the corresponding data.
-    if backend.no_load_optim:
-        optimizer = train.pop("optimizer")
-    payload = {"train": train, "scheduler": actor.lr_scheduler}
-    if not backend.no_load_rng:
-        payload["rng"] = {str(dist.get_rank()): _rng()}
-    dcp.load(payload, checkpoint_id=directory / "loom")
-    if backend.no_load_optim:
-        train["optimizer"] = optimizer
+    train = state.model_state_dict() if backend.no_load_optim else state.state_dict()
+    dcp.load(
+        {"train": train, "scheduler": actor.lr_scheduler},
+        checkpoint_id=directory / "loom",
+        planner=TrainingLoadPlanner(),
+    )
     state.load_state_dict(train)
-    if not backend.no_load_rng:
-        rng = payload["rng"][str(dist.get_rank())]
-        torch.set_rng_state(rng["torch"])
-        if "cuda" in rng:
-            torch.cuda.set_rng_state(rng["cuda"])
     miles.finalize_load(actor, {"metadata": metadata, "iteration": iteration})
+    # Older checkpoints only stored per-rank PyTorch RNG snapshots.
+    if not backend.no_load_rng and "run_seed" in metadata:
+        actor.runner.run_seed = metadata["run_seed"]
+    actor.runner.micro_step = actor.micro_step

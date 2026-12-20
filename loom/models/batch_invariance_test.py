@@ -247,12 +247,16 @@ def test_expert_rounding_seed_controls_only_gradients(
             sr_seed=124,
         )
         assert torch.equal(trainer.forward(first), trainer.forward(mixed)[:, :113])
+        cpu_rng, cuda_rng = torch.get_rng_state(), torch.cuda.get_rng_state(device)
         target = gradients(first)
         assert torch.equal(target, gradients(second)) == (rounding == "nearest")
         assert torch.equal(target, gradients(first))
         if rounding == "stochastic":
             unseeded = Microbatch(ids)
             assert not torch.equal(gradients(unseeded), gradients(unseeded))
+        trainer.optim_step()
+        assert torch.equal(torch.get_rng_state(), cpu_rng)
+        assert torch.equal(torch.cuda.get_rng_state(device), cuda_rng)
 
 
 @pytest.mark.gpu(sm=(100, 103))

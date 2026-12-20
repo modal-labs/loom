@@ -31,13 +31,13 @@ except ImportError:
 class RoundingStream(IntEnum):
     """Stable operation IDs (0 <= ID < 256) used to derive Philox streams."""
 
-    STANDALONE = 0  # Default for direct calls to RoundingKey.draws().
-    ADJOINT = 0x10  # Requantize transposed NVFP4 expert weights to MXFP8 for dX.
-    EXPERT_GRAD = 0x11  # Cast expert projection output gradients (dY) to MXFP8.
-    LINEAR_GRAD = 0x12  # Cast dense projection output gradients (dY) to MXFP8.
-    WIRE = 0x20  # Pack gradients as MXFP8 for FSDP or ZeRO-1 reduce-scatter.
-    BF16_GRAD = 0x30  # Round accumulated gradients to BF16 after each microbatch.
-    ZERO_REDUCE = 0x31  # Round ZeRO-1 replica averages to BF16 after reduce-scatter.
+    DEFAULT = 0  # Direct calls to RoundingKey.draws().
+    MXFP8_ADJOINT_WEIGHT = 0x10  # Requantize transposed NVFP4 weights for dX.
+    MXFP8_EXPERT_DY = 0x11  # Cast expert projection output gradients.
+    MXFP8_LINEAR_DY = 0x12  # Cast dense projection output gradients.
+    MXFP8_REDUCE_SCATTER = 0x20  # Pack gradients for FSDP or ZeRO-1.
+    BF16_GRAD_ACCUMULATION = 0x30  # Accumulate each microbatch into .grad.
+    BF16_REPLICA_AVERAGE = 0x31  # Round replica averages after reduce-scatter.
 
 
 if triton is not None:
@@ -154,7 +154,7 @@ class RoundingKey:
         return child
 
     def draws(
-        self, n: int, stream: RoundingStream = RoundingStream.STANDALONE
+        self, n: int, stream: RoundingStream = RoundingStream.DEFAULT
     ) -> RoundingDraws:
         return RoundingDraws(self._input.value, self._ids[stream], n)
 

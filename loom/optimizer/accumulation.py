@@ -29,7 +29,7 @@ def _accumulate(
     (grad,) = incoming
     # Clear .grad so AccumulateGrad adopts the sum without adding twice.
     result = accumulate_bf16(
-        grad, p.grad, key.draws(p.numel(), RoundingStream.BF16_GRAD)
+        grad, p.grad, key.draws(p.numel(), RoundingStream.BF16_GRAD_ACCUMULATION)
     )
     p.grad = None
     return (result,)
@@ -92,7 +92,9 @@ class _ShardAccumulator:
         previous, self.previous = self.previous, None
         old = previous.to_local() if previous is not None else None
         result = accumulate_bf16(
-            incoming, old, self.key.draws(incoming.numel(), RoundingStream.BF16_GRAD)
+            incoming,
+            old,
+            self.key.draws(incoming.numel(), RoundingStream.BF16_GRAD_ACCUMULATION),
         )
         p.grad = (
             previous
