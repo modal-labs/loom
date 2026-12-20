@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
+from ..activation_offload import layer_offload_scope, offload_layer_input
 from ..hardware import training_gpu_family
 from ..layers.adapter_routing import (
     AdapterRouting,
@@ -60,16 +61,12 @@ def run_layer(
     ):
         return layer(hidden, *args)
 
-    # The outer hook sees direct tensor inputs. Non-reentrant checkpointing
-    # handles intermediate saves itself. Shared residual blocks stay resident.
     offload = (
         policy is ActivationCheckpointing.LAYER_OFFLOAD
         and hidden.is_cuda
         and not keep_input
     )
-    with (
-        torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else nullcontext()
-    ):
+    with offload_layer_input(hidden) if offload else nullcontext():
         return checkpoint(
             layer,
             hidden,
@@ -280,6 +277,8 @@ class Model(nn.Module, ABC):
                         graphs.bind(batch) if graphs is not None else batch
                     )
                 )
+            if self.training and torch.is_grad_enabled() and input_ids.is_cuda:
+                stack.enter_context(layer_offload_scope())
             hidden = self.forward_hidden(
                 input_ids,
                 packed=packed,
