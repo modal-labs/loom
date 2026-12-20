@@ -366,7 +366,9 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
         # own. Its neighbors need padding and the last one uses the indexer.
         lengths = (7, 128, 273)
         ids = torch.randint(model.vocab_size, (1, sum(lengths)), device=device)
-        batch = Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
+        batch = Microbatch(
+            ids, packed=PackedDocuments.from_lengths(lengths, device), sr_seed=42
+        )
         with Trainer(model, config) as trainer:
             assert (
                 model.expert_precision(pretrained=False)["forward_arithmetic"]
@@ -374,7 +376,10 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
             )
             if precision == DType.MXFP8:
                 assert any(isinstance(m, MXFP8Linear) for m in model.modules())
-            documents = [Microbatch(doc) for doc in ids.split(lengths, 1)]
+            documents = [
+                Microbatch(doc, sr_seed=i)
+                for i, doc in enumerate(ids.split(lengths, 1))
+            ]
             standalone = [trainer.forward(doc) for doc in documents]
             logits = torch.cat(standalone, dim=1)
             assert logits.isfinite().all() and logits.count_nonzero()

@@ -91,29 +91,24 @@ def test_projection_matches_quantized_operands(
 
 def test_stochastic_gradient_casts_replay_independently() -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
 
     # Identity weights and inputs expose the two dY casts directly in dX and dW.
     x = torch.eye(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = x.detach().repeat(2, 1, 1).requires_grad_()
     cu = torch.tensor([0, 0, len(x)], device=x.device, dtype=torch.int32)
-    rng = SeedGenerator(43, x.device)
-    state = rng.state_dict()
-    y = MXFP8TrainingWeight(w, grad_rng=rng).project(x, cu)
-    assert rng.state_dict() == state
     # RNE rounds 456 to 448. SR needs a larger scale to also represent 480.
     dy = torch.full_like(x, 456.0)
 
-    def gradients() -> tuple[torch.Tensor, torch.Tensor]:
-        dx, dw = torch.autograd.grad(y, (x, w), dy, retain_graph=True)
+    def gradients(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        y = MXFP8TrainingWeight(w, grad_key=RoundingKey(seed, x.device)).project(x, cu)
+        dx, dw = torch.autograd.grad(y, (x, w), dy)
         assert dw[0].count_nonzero() == 0
         return dx, dw[1].T
 
-    first = gradients()
-    second = gradients()
-    rng.load_state_dict(state)
+    first = gradients(43)
     assert not torch.equal(*first)
-    for a, b, replay in zip(first, second, gradients(), strict=True):
+    for a, b, replay in zip(first, gradients(44), gradients(43), strict=True):
         assert torch.equal(a, replay) and not torch.equal(a, b)
         assert torch.all((a == 448) | (a == 480))
         assert (a == 480).float().mean().item() == pytest.approx(0.25, abs=0.015)
@@ -240,7 +235,7 @@ def test_public_routed_layer_master_and_lora_grads() -> None:
 
 
 def _peer_worker(rank: int, store: str) -> None:
-    from ...rounding_rng import SeedGenerator
+    from ...rounding import RoundingKey
     from ..peer.replicas import ReplicaPool, replicate_experts
     from .mxfp8_training import MXFP8TrainingWeight
 
@@ -253,7 +248,6 @@ def _peer_worker(rank: int, store: str) -> None:
     assert group is not None
     pool = ReplicaPool(group)
     torch.manual_seed(531 + rank)
-    rng, reference_rng = SeedGenerator(42, dev), SeedGenerator(42, dev)
     e, n, k, m = 2, 160, 96, 65
 
     def pack(t: torch.Tensor) -> torch.Tensor:
@@ -272,7 +266,8 @@ def _peer_worker(rank: int, store: str) -> None:
             cu[slot + 1 :] = m
             w = torch.randn(e, k, n, device=dev, dtype=dtype).mT.requires_grad_()
             x = torch.randn(m, k, device=dev, dtype=torch.bfloat16, requires_grad=True)
-            bank = MXFP8TrainingWeight(w, grad_rng=rng)
+            key = RoundingKey(42 + owner, dev)
+            bank = MXFP8TrainingWeight(w, grad_key=key)
             with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
                 gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
                 assert isinstance(gate, MXFP8TrainingWeight)
@@ -283,7 +278,7 @@ def _peer_worker(rank: int, store: str) -> None:
             ref_w = w.new_zeros(2 * e, n, k)
             ref_w[slot].copy_(hot)
             ref_w.requires_grad_()
-            ref = MXFP8TrainingWeight(ref_w, grad_rng=reference_rng).project(x, cu)
+            ref = MXFP8TrainingWeight(ref_w, grad_key=key).project(x, cu)
             pending.append((x, w, y, ref, ref_w, owner, slot))
 
         # Backpropagate in forward order. The second forward and the first
@@ -298,7 +293,6 @@ def _peer_worker(rank: int, store: str) -> None:
             if rank == owner:
                 expected[owner].copy_(total)
             torch.testing.assert_close(actual, (ref, dx, expected), rtol=0, atol=0)
-        assert rng.state_dict() == reference_rng.state_dict()
     finally:
         pool.close()
         dist.destroy_process_group()
@@ -314,7 +308,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     from torch import Tensor
 
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
     from loom.layers.adapter_routing import ExpertBatch, use_expert_batch
     from loom.numerics import DType
@@ -327,8 +321,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     group = dist.group.WORLD
     assert group is not None
     torch.manual_seed(341 + rank)
-    rng = SeedGenerator(173 + rank, dev)
-    state = rng.state_dict()
+    key = RoundingKey(173 + rank, dev)
     e, k, h, i, bound = 16, 8, 2048, 512, 8192
     t = bound - rank * 183
     peer = MoEWorkspace(
@@ -338,7 +331,6 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         experts_per_rank=e,
         compute=DType.MXFP8,
         mxfp8_training=True,
-        rounding_rng=rng,
     )
     plan = build_moe_plan(dev, group=group, peer=peer, save_preactivation=DType.MXFP8)
     assert plan._peer is not None and plan._peer.checkpoint_routes
@@ -351,7 +343,10 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         )
 
     w1, w2 = sample(e, 2 * i, h), sample(e, h, i)
-    banks = MXFP8TrainingWeight(w1, grad_rng=rng), MXFP8TrainingWeight(w2, grad_rng=rng)
+    banks = (
+        MXFP8TrainingWeight(w1, grad_key=key.site("gate")),
+        MXFP8TrainingWeight(w2, grad_key=key.site("down")),
+    )
     x = sample(t, h)
     dy = torch.randn_like(x)
     logits = torch.randn(t, 2 * e, device=dev)
@@ -361,7 +356,6 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     scores = torch.rand(t, k, device=dev, requires_grad=True)
 
     def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
-        rng.load_state_dict(state)
         out = x
         for _ in range(depth):
             out = run_moe(plan, out, choices, scores, *banks)

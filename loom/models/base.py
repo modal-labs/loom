@@ -28,7 +28,7 @@ from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
     from loom.layers.moe_graphs import MoEGraphs
@@ -122,7 +122,7 @@ class Model(nn.Module, ABC):
 
     _moe_graphs: MoEGraphs | None = None
     _expert_lora_capacity = 0
-    rounding_rng: SeedGenerator | None = None
+    _sr_key: RoundingKey | None = None
     mxfp8_training = False
     expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None

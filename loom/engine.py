@@ -21,6 +21,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
 from .multimodal import ImageBatch, ImageFeatures
+from .optimizer.adam import MasterAdamW
 from .parallelism import (
     ContextShard,
     ExpertParallel,
@@ -201,6 +202,7 @@ def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
 
 def _reduce_and_clip(
     model: nn.Module,
+    optimizer: torch.optim.Optimizer,
     slots: list[list[nn.Parameter]],
     scales: dict[int, float],
     *,
@@ -211,6 +213,11 @@ def _reduce_and_clip(
     fsdp = isinstance(model, FSDPModule)
     sharded = expert_shards(model) if ep else set()
     replicas = _training_group(model)
+    full = (
+        optimizer
+        if isinstance(optimizer, MasterAdamW) and optimizer.full_fine_tuning
+        else None
+    )
     if replicas is not None:
         # FSDP has already reduced its DTensor gradients in backward.
         local = [[p for p in slots[i] if not isinstance(p, DTensor)] for i in scales]
@@ -238,10 +245,17 @@ def _reduce_and_clip(
             grads.append(grad)
             if count:
                 owned.append(grad)
-        if grads and scale != 1.0:
+        if full is not None:
+            # Full fine-tuning has one slot. Apply normalization and clipping
+            # to the FP32 gradient as Adam stages each bucket, so we avoid
+            # rounding twice more or allocating another model-sized buffer.
+            full.gradient_multiplier = scale if scale != 1.0 else None
+        elif grads and scale != 1.0:
             torch._foreach_mul_(grads, scale)
         if owned:
             norms[i] = _gradient_norm(owned, slots[i][0].device)
+            if full is not None and scale != 1.0:
+                norms[i].mul_(scale)
         elif group is not None and slots[i]:
             norms[i] = torch.zeros((), device=slots[i][0].device)
         if max_grad_norm > 0 and grads:
@@ -253,7 +267,10 @@ def _reduce_and_clip(
         norms = dict(zip(norms, squares.sqrt_().unbind(), strict=True))
     for i, grads in to_clip.items():
         factor = (max_grad_norm / (norms[i] + 1e-6)).clamp(max=1.0)
-        torch._foreach_mul_(grads, factor)
+        if full is not None:
+            full.gradient_multiplier = factor * scales[i]
+        else:
+            torch._foreach_mul_(grads, factor)
     return norms
 
 
@@ -345,8 +362,8 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Set sr_seed to replay stochastic rounding in the LoRA expert backward
-    pass. By default, each call draws from the checkpointed generator.
+    Set sr_seed to replay backward stochastic rounding for LoRA or full
+    fine-tuning. Omit it to use a fresh random seed on each backward.
     """
 
     input_ids: Tensor
@@ -799,29 +816,19 @@ def _document_routing(
     )
 
 
-@contextmanager
-def _lora_batch(
-    model: nn.Module, batch: dict, routing: AdapterRouting | None, sr_seed: int | None
-) -> Generator[dict]:
-    """Bind document routing and optional per-microbatch stochastic rounding."""
-    if routing is None:
-        yield batch
-        return
-    rng = getattr(model, "rounding_rng", None)
-    rounding = nullcontext()
-    if sr_seed is not None and rng is not None:
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        rounding = rng.fork(sr_seed, rank=rank)
-    with rounding:
-        yield dict(batch, adapter_slots=routing)
+def _lora_batch(batch: dict, routing: AdapterRouting | None) -> dict:
+    return batch if routing is None else dict(batch, adapter_slots=routing)
 
 
-def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
-    """Lease the shared graph pool for one complete training microbatch."""
+def _moe_replay(
+    model: nn.Module, sr_seed: int | None = None
+) -> AbstractContextManager[None]:
+    """Stage the microbatch seed before entering any captured graphs."""
+    from .kernels.rounding import bind_rounding_seed
+
+    bind_rounding_seed(model, sr_seed, dist.get_rank() if dist.is_initialized() else 0)
     graphs = getattr(model, "_moe_graphs", None)
-    if graphs is None or not model.training:
-        return nullcontext()
-    return graphs.activate()
+    return graphs.activate() if graphs is not None and model.training else nullcontext()
 
 
 def _forward_batch(
@@ -954,11 +961,12 @@ def train_step(
         routing = _document_routing(model, microbatches[i], batch, context_group)
         with (
             nullcontext() if last else _accumulate_gradients(model),
-            _lora_batch(model, batch, routing, microbatches[i].sr_seed) as model_batch,
-            _moe_replay(model),
+            _moe_replay(model, microbatches[i].sr_seed),
         ):
             with measure("forward"):
-                loss, value = _sft_objective(model, model_batch, head_chunk_size, scale)
+                loss, value = _sft_objective(
+                    model, _lora_batch(batch, routing), head_chunk_size, scale
+                )
             with measure("backward"):
                 loss.backward()
         # Release AccumulateGrad before the next forward. The shared expert
@@ -972,7 +980,7 @@ def train_step(
             for p in g["params"]
             if p.requires_grad or p.grad is not None
         ]
-        norm = _reduce_and_clip(model, [parameters], {0: 1.0}).get(0)
+        norm = _reduce_and_clip(model, optimizer, [parameters], {0: 1.0}).get(0)
         grad_norm = norm.item() if norm is not None else 0.0
         if not math.isfinite(grad_norm):
             raise FloatingPointError("Nonfinite gradients in standalone training step")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from loom.kernels.rounding_rng import SeedGenerator
 from loom.models import build_model
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
@@ -29,12 +28,9 @@ def test_training_precision_is_independent_of_storage_and_transport(
     with pytest.raises(ValueError, match="Blackwell"):
         configure_mxfp8_training(model, enabled=True)
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
-    model.rounding_rng = SeedGenerator(42)
     configure_mxfp8_training(model, enabled=True)
     assert dict(model.named_parameters()) == original
-    assert all(
-        bank.training_grad_rng is model.rounding_rng for bank in model.expert_banks()
-    )
+    assert all(bank.training_grad_key is not None for bank in model.expert_banks())
     layout = Parallelism(num_gpus=2, fsdp=2)
     policies = configure_parameter_numerics(model, parallelism=layout)
     prefix = "model.language_model.layers.0."

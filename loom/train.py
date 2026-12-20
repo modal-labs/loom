@@ -43,6 +43,7 @@ from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
+from .optimizer.adam import MasterAdamW
 from .parallelism import (
     ExpertParallel,
     Parallelism,
@@ -432,10 +433,9 @@ class Trainer[Batch = dict]:
         if self.forward_fn is not None:
             return self.forward_fn(self.model, cast(Batch, microbatch))
         batch, order, routing = self._prepare_batch(microbatch)
-        with _lora_batch(self.model, batch, routing, sr_seed=None) as model_batch:
-            output = _forward_batch(
-                self.model, model_batch, self._score_head_chunk_size
-            )
+        output = _forward_batch(
+            self.model, _lora_batch(batch, routing), self._score_head_chunk_size
+        )
         if order is None:
             return output
         assert isinstance(microbatch, Microbatch)
@@ -463,16 +463,19 @@ class Trainer[Batch = dict]:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            with _moe_replay(self.model):
+            seed = (
+                microbatch.get("sr_seed")
+                if isinstance(microbatch, dict)
+                else getattr(microbatch, "sr_seed", None)
+            )
+            with _moe_replay(self.model, seed):
                 return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
 
         batch, _, routing = self._prepare_batch(microbatch)
         assert isinstance(microbatch, Microbatch)
         counts = _count_targets(batch, len(self._params))
-        with (
-            _lora_batch(self.model, batch, routing, microbatch.sr_seed) as model_batch,
-            _moe_replay(self.model),
-        ):
+        model_batch = _lora_batch(batch, routing)
+        with _moe_replay(self.model, microbatch.sr_seed):
             if loss_fn is None:
                 loss, value = _sft_objective(
                     self.model, model_batch, self.head_chunk_size, 1.0
@@ -620,7 +623,7 @@ class Trainer[Batch = dict]:
                             )
                             local.mul_(scaled[p])
             norms = _reduce_and_clip(
-                self.model, self._params, active, max_grad_norm=max_grad_norm
+                self.model, optimizer, self._params, active, max_grad_norm=max_grad_norm
             )
             metrics = StepMetrics.from_slot_norms(norms)
             for i in metrics.skipped_slots:
@@ -644,6 +647,9 @@ class Trainer[Batch = dict]:
             elif active:
                 optimizer.step()
         finally:
+            if isinstance(optimizer, MasterAdamW):
+                # A nonfinite norm can abort before step consumes the scale.
+                optimizer.gradient_multiplier = None
             for p, grad in held:
                 p.grad = grad
             for group, previous in zip(optimizer.param_groups, saved, strict=True):
@@ -896,8 +902,12 @@ def training_optimizer(
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters and moments in FP32."""
     from .fsdp import local_parameters
-    from .optimizer.adam import MasterAdamW
+    from .optimizer.accumulation import (
+        configure_gradient_accumulation,
+        full_fine_tuning,
+    )
 
+    full = full_fine_tuning(model)
     configured = getattr(model, "loom_parallelism", None)
     layout = (
         parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
@@ -906,6 +916,8 @@ def training_optimizer(
         raise ValueError("optimizer parallelism differs from the FSDP wire layout")
     if configured is not None and layout != configured:
         raise ValueError("optimizer parallelism differs from the model's FSDP mesh")
+    if full and layout.fsdp == 1:
+        configure_gradient_accumulation(model)
     if layout.fsdp > 1:
         if configured is None:
             layout.configure_fsdp(model)
@@ -943,6 +955,7 @@ def training_optimizer(
             fused=cuda,
             foreach=False,
             offload_optimizer_state=cuda and offload_optimizer_state,
+            full_fine_tuning=full,
         )
     else:
         optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
@@ -977,11 +990,6 @@ def temporary_update(
     model: nn.Module, optimizer: torch.optim.AdamW
 ) -> Generator[torch.optim.AdamW]:
     """Isolate a warmup or trace replay from the adapter, AdamW and RNG state."""
-    cursors = [
-        (rng, rng.state_dict())
-        for name in ("rounding_rng", "fsdp_rounding_rng")
-        if (rng := getattr(model, name, None)) is not None
-    ]
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
         for group in optimizer.param_groups
@@ -1003,8 +1011,6 @@ def temporary_update(
             scratch.state.clear()
             with torch.no_grad():
                 torch._foreach_copy_(params, saved)
-            for rng, cursor in cursors:
-                rng.load_state_dict(cursor)
 
 
 def batch_flop_count(

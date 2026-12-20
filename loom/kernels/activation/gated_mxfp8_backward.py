@@ -10,7 +10,7 @@ from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
 from ..blockscaled_cast import _scale_buffer
-from ..rounding_rng import RoundingReservation
+from ..rounding import RoundingDraws
 from ..triton_utils import next_power_of_2
 from .gated import _decode_blocks, _gate_terms
 
@@ -203,7 +203,7 @@ def gated_mxfp8_replay_backward(
     activation: str | MoEActivation,
     *,
     grad_lora: Tensor | None = None,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
     reuse_grad_lora: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Recover the BF16 activation for down-A while encoding the gate/up adjoint.
@@ -261,7 +261,7 @@ def _launch_gated_backward(
     grad: Tensor,
     cu: Tensor,
     activation: str | MoEActivation,
-    rounding: RoundingReservation | None,
+    rounding: RoundingDraws | None,
     *,
     grad_lora: Tensor | None = None,
     replay: Tensor | None = None,

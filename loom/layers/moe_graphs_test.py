@@ -27,11 +27,13 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
     model = GptOss(cfg, device=device, dtype=torch.bfloat16)
     model.attach_adapters((LoRAConfig(8),))
     ids = torch.randint(cfg.vocab_size, (1, 256), device=device)
-    batch = Microbatch(ids, packed=PackedDocuments.from_lengths((96, 160), device))
+    batch = Microbatch(
+        ids, packed=PackedDocuments.from_lengths((96, 160), device), sr_seed=42
+    )
     with Trainer(model, TrainingConfig(microbatch_tokens=256)) as trainer:
 
         def tokens() -> torch.Tensor:
-            with _moe_replay(model):
+            with _moe_replay(model, batch.sr_seed):
                 loss = model(ids).float().square().mean()
                 loss.backward()
             return loss.detach()
@@ -57,7 +59,7 @@ def _multi_lora(
     trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
 
     # Discover one slot. Exact graphs keep the same total as spans change.
-    initial = Microbatch(torch.randint(vocab, (1, 384), device=device))
+    initial = Microbatch(torch.randint(vocab, (1, 384), device=device), sr_seed=42)
     trainer.forward_backward(initial)
     trainer.optim_step()
 
@@ -69,6 +71,7 @@ def _multi_lora(
             torch.randint(vocab, (1, sum(lengths)), device=device),
             packed=PackedDocuments.from_lengths(lengths, device),
             adapter_slots=torch.tensor(slots, device=device),
+            sr_seed=43,
         )
         replays = check_moe_replay(
             trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
@@ -117,7 +120,12 @@ def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> Non
     for i, lengths in enumerate(((248, 450), (248, 450), (450, 248), (450, 248))):
         n = lengths[rank]
         tokens = torch.randint(vocab, (1, n), device=device)
-        batch = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
+        batch = {
+            "tokens": tokens,
+            "total_lengths": [n],
+            "max_seq_lens": [n],
+            "sr_seed": i,
+        }
         if i:
             check_moe_replay(
                 trainer, lambda: trainer.forward_backward(batch, loss)["loss"]
@@ -155,7 +163,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             model.attach_adapters((LoRAConfig(12),))
 
     def batch(n: int) -> Microbatch:
-        return Microbatch(torch.randint(cfg.vocab_size, (1, n), device=device))
+        return Microbatch(
+            torch.randint(cfg.vocab_size, (1, n), device=device), sr_seed=n
+        )
 
     forward = miles_forward if case == "miles" else None
     with (

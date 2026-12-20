@@ -63,6 +63,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
     kwargs: dict[str, Any] = {}
     if isinstance(optimizer, MasterAdamW):
         kwargs["offload_optimizer_state"] = optimizer.offload_optimizer_state
+        kwargs["full_fine_tuning"] = optimizer.full_fine_tuning
     return type(optimizer)(groups, **kwargs)
 
 
@@ -79,10 +80,16 @@ class MasterAdamW(torch.optim.AdamW):
     """
 
     def __init__(
-        self, *args: Any, offload_optimizer_state: bool = False, **kwargs: Any
+        self,
+        *args: Any,
+        offload_optimizer_state: bool = False,
+        full_fine_tuning: bool = False,
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.offload_optimizer_state = offload_optimizer_state
+        self.full_fine_tuning = full_fine_tuning
+        self.gradient_multiplier: float | Tensor | None = None
         self._writeback: torch.cuda.Stream | None = None
 
     def synchronize_offload(self) -> None:
@@ -131,6 +138,7 @@ class MasterAdamW(torch.optim.AdamW):
                         for host, gpu in pending:
                             host.copy_(gpu, non_blocking=True)
         finally:
+            self.gradient_multiplier = None
             if pending:
                 assert self._writeback is not None
                 torch.cuda.current_stream(self._writeback.device).wait_stream(
@@ -171,6 +179,8 @@ class MasterAdamW(torch.optim.AdamW):
             [_local(s["master"]) for s in states] if "master" in states[0] else leaves
         )
         beta1, beta2 = group["betas"]
+        if self.gradient_multiplier is not None:
+            torch._foreach_mul_(grads, self.gradient_multiplier)
         adamw(
             weights,
             grads,

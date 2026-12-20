@@ -6,10 +6,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
+from loom.kernels.rounding import RoundingKey, model_rounding_key
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -22,30 +22,27 @@ if TYPE_CHECKING:
         NativeNVFP4Weight,
     )
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-    from loom.kernels.rounding_rng import SeedGenerator
     from loom.train import TrainingConfig
 
     FP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
 
 
 def nvfp4_operand(
-    packed: InklingPackedWeight, grad_rng: SeedGenerator | None
+    packed: InklingPackedWeight, grad_key: RoundingKey | None
 ) -> NativeNVFP4Weight:
-    """Use the model's checkpointed stream for both MXFP8 backward casts."""
+    """Round the activation gradient and weight transpose independently."""
     from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
     return NativeNVFP4Weight.prepare(
         packed,
-        adjoint_mode="dynamic-sr" if grad_rng is not None else "dynamic-rne",
-        rounding_rng=grad_rng,
-        grad_rng=grad_rng,
+        adjoint_mode="dynamic-sr" if grad_key is not None else "dynamic-rne",
+        grad_key=grad_key,
     )
 
 
 class FP4ExpertBank(ExpertBank):
     backward_dtype = DType.MXFP8
     weight_format: DType
-    grad_rng: SeedGenerator | None = None
     _reload_operands = False
 
     def __init__(
@@ -90,15 +87,17 @@ class FP4ExpertBank(ExpertBank):
         from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
         from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
+        key = self.grad_key.site(name) if self.grad_key else None
+
         def load() -> FP4Weight:
             weight: BlockScaledTensor = getattr(self, name)
             if weight.format == DType.NVFP4:
                 return nvfp4_operand(
-                    InklingPackedWeight(weight.format, *weight.parts), self.grad_rng
+                    InklingPackedWeight(weight.format, *weight.parts), key
                 )
             return NativeMXFP4Weight.from_checkpoint(
                 *weight.parts,
-                grad_rng=self.grad_rng,
+                grad_key=key,
                 activation_format=self.activation_format,
             )
 
@@ -113,7 +112,7 @@ class FP4ExpertBank(ExpertBank):
             return prepare()
         # Scales are permuted once, the E2M1 data aliases checkpoint bytes.
         stamp = (
-            id(self.grad_rng),
+            id(self.grad_key),
             *(
                 (id(t), t._version)
                 for p in self.parameters(recurse=False)
@@ -206,15 +205,6 @@ class FP4Model(RoutedModel):
         policy = config.activation_checkpointing
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None
-        if config.expert_grad_rounding == "stochastic":
-            from loom.kernels.rounding_rng import SeedGenerator
-
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            self.rounding_rng = SeedGenerator(
-                torch.initial_seed() ^ rank, next(self.parameters()).device
-            )
-        else:
-            self.rounding_rng = None
         for module in self.modules():
             if isinstance(module, GatedMLP):
                 module.save_preactivation = self._save_preactivation
@@ -223,9 +213,14 @@ class FP4Model(RoutedModel):
                 module.checkpoint_heads = (
                     policy is ActivationCheckpointing.LAYER_OFFLOAD
                 )
-        for bank in self.expert_banks():
+        key = (
+            model_rounding_key(self)
+            if config.expert_grad_rounding == "stochastic"
+            else None
+        )
+        for i, bank in enumerate(self.expert_banks()):
             assert isinstance(bank, FP4ExpertBank)
-            bank.grad_rng = self.rounding_rng
+            bank.grad_key = key.site(f"experts.{i}") if key else None
             # Layer checkpointing also releases the duplicate, interleaved
             # scales between layers. The E2M1 data always aliases the weights.
             if policy and policy.whole_layer:

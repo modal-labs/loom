@@ -18,7 +18,7 @@ from cutlass.memory import SmemAllocator
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
-from .rounding_rng import RoundingReservation
+from .rounding import RoundingDraws
 
 
 @dsl_user_op
@@ -357,9 +357,9 @@ def _cast_mxfp8(
     rows: c.Constexpr,
     stages: c.Constexpr,
 ) -> None:
-    xout, qout, sout, cu, src, srcptr, wptr, rng = p
+    xout, qout, sout, cu, src, srcptr, wptr, key = p
     if c.const_expr(stochastic):
-        seed, first_block = view(rng, 0, 2)[0], view(rng, 0, 2)[1]
+        seed, first_block = view(key, 0, 2)[0], view(key, 0, 2)[1]
     tiles = cute.ceil_div(width, tx * v * stages)
     waves = cute.ceil_div(m, experts * rows)
     block, _, _ = cute.arch.block_idx()
@@ -626,9 +626,9 @@ def cast_mxfp8_rows(
     cu: Tensor,
     *,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Encode BF16 rows, consuming one reserved stochastic draw per element if supplied.
+    """Encode BF16 rows, consuming one stochastic draw per element if supplied.
 
     A peer gather writes its BF16 gradients into x during the cast.
     """
@@ -652,11 +652,11 @@ def cast_mxfp8_rows(
     if src is not None and (src.shape != (m,) or src.dtype != torch.int64):
         raise ValueError("Expected one int64 source slot per output row")
     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    rng = rounding.device_state(x.numel(), x.device) if rounding is not None else None
+    key = rounding.device_state(x.numel(), x.device) if rounding is not None else None
     _dispatch(
         _launch_mxfp8,
         x,
-        (x, q, scales, cu, src, data, weights, rng),
+        (x, q, scales, cu, src, data, weights, key),
         (width, cu.numel() - 1, topk, rounding is not None),
     )
     return q, scales.view(torch.float8_e8m0fnu)

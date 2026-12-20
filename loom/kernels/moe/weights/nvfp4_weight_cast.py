@@ -10,7 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._layouts import BlockedLayout, SliceLayout
 
-from ...rounding_rng import RoundingReservation
+from ...rounding import RoundingDraws
 from ...triton_utils import next_power_of_2
 
 
@@ -289,12 +289,12 @@ def requantize_nvfp4_adjoint(
     forward_operand: BlockScaledOperand,
     expert_scales: Tensor,
     *,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
     replica_rounding: Tensor | None = None,
 ) -> BlockScaledOperand:
     """Decode the forward bank directly into a transposed, block-scaled MXFP8 operand.
 
-    Supply SeedGenerator.reserve_rounding(E*K*N) for stochastic rounding of the
+    Supply RoundingKey.packed(E*K*N) for stochastic rounding of the
     full-precision decoded values. Each Philox counter covers 16 weights.
     Replicated banks instead supply the owner's (seed, start block) per slot.
     Omitting the reservation uses the cached weight path's BF16 decoding and
@@ -338,11 +338,11 @@ def requantize_nvfp4_adjoint(
             raise ValueError(
                 "expected one Philox seed and offset per home and guest slot"
             )
-        rng = replica_rounding
+        key = replica_rounding
         home_experts = experts // 2
-        rng.record_stream(torch.cuda.current_stream(device))
+        key.record_stream(torch.cuda.current_stream(device))
     else:
-        rng = (
+        key = (
             rounding.device_state(experts * k * n, device)
             if rounding is not None
             else None
@@ -363,7 +363,7 @@ def requantize_nvfp4_adjoint(
             expert_scales,
             out,
             out_sf,
-            rng,
+            key,
             n,
             k,
             bk,

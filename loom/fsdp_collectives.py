@@ -20,7 +20,7 @@ from .kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
 from .numerics import DType, ParameterNumerics
 
 if TYPE_CHECKING:
-    from .kernels.rounding_rng import SeedGenerator
+    from .kernels.rounding import RoundingKey
 
 
 def _typed(data: Tensor, dtype: torch.dtype) -> Tensor:
@@ -34,7 +34,13 @@ def _typed(data: Tensor, dtype: torch.dtype) -> Tensor:
 class _Wire:
     """Partition each row into MXFP8 spans and byte-preserving spans."""
 
-    def __init__(self, shards: list[tuple[int, torch.dtype, bool]]) -> None:
+    def __init__(
+        self,
+        shards: list[tuple[int, torch.dtype, bool]],
+        *,
+        key: RoundingKey | None = None,
+        site: str = "",
+    ) -> None:
         self.widths: list[int] = []
         self.wire_widths: list[int] = []
         self.dtypes: list[torch.dtype | None] = []
@@ -57,9 +63,13 @@ class _Wire:
                 self.wire_widths.append(wire_bytes(n) if quantize else width)
                 self.dtypes.append(kind)
 
-    def pack(
-        self, tensor: Tensor, rows: int, rng: SeedGenerator | None = None
-    ) -> Tensor:
+        # Each packed region launches a separate stochastic cast.
+        self.keys = [
+            key.site(f"{site}:{i}") if key is not None and dtype is not None else None
+            for i, dtype in enumerate(self.dtypes)
+        ]
+
+    def pack(self, tensor: Tensor, rows: int) -> Tensor:
         raw = tensor.view(torch.uint8).view(rows, -1)
         if raw.size(1) != sum(self.widths):
             raise RuntimeError(
@@ -67,9 +77,9 @@ class _Wire:
                 "trainable parameters must participate in gradient reduction."
             )
         pieces = [
-            pack_mxfp8(_typed(part, dtype), rng=rng) if dtype is not None else part
-            for part, dtype in zip(
-                raw.split(self.widths, dim=1), self.dtypes, strict=True
+            pack_mxfp8(_typed(part, dtype), key=key) if dtype is not None else part
+            for part, dtype, key in zip(
+                raw.split(self.widths, dim=1), self.dtypes, self.keys, strict=True
             )
         ]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)
@@ -115,9 +125,8 @@ class _AllGather(DefaultAllGather):
 
 
 class _MXFP8AllToAll(DefaultAllocMixin, ReduceScatter):
-    def __init__(self, wire: _Wire, rng: SeedGenerator) -> None:
+    def __init__(self, wire: _Wire) -> None:
         self.wire = wire
-        self.rng = rng
 
     def __call__(
         self,
@@ -129,7 +138,7 @@ class _MXFP8AllToAll(DefaultAllocMixin, ReduceScatter):
     ) -> None:
         if op != dist.ReduceOp.SUM:
             raise ValueError("MXFP8 reduce-scatter requires SUM with FSDP post-scaling")
-        send = self.wire.pack(input_tensor, group.size(), self.rng)
+        send = self.wire.pack(input_tensor, group.size())
         received = torch.empty_like(send)
         dist.all_to_all_single(received, send, group=group)
         self.wire.unpack(received, output_tensor, reduce=True)
@@ -139,14 +148,15 @@ def install_fsdp_collectives(
     module: FSDPModule,
     policies: Mapping[Tensor, ParameterNumerics],
     *,
-    rng: SeedGenerator | None = None,
+    key: RoundingKey | None = None,
+    module_name: str = "",
 ) -> None:
     """Install only the requested transports, keyed by post-shard DTensors."""
     if not policies:
         return
     # Only the internal parameter group exposes the exact packing order
     # and padding on uneven shards.
-    for group in module._get_fsdp_state()._fsdp_param_groups:
+    for i, group in enumerate(module._get_fsdp_state()._fsdp_param_groups):
         gather, scatter = [], []
         for param in group.fsdp_params:
             p = param.sharded_param
@@ -175,9 +185,10 @@ def install_fsdp_collectives(
         if any(ag for _, _, ag in gather):
             module.set_custom_all_gather(_AllGather(_Wire(gather)))
         if any(rs for _, _, rs in scatter):
-            if rng is None or rng.device != group.device:
+            if key is None or key.device != group.device:
                 raise ValueError(
-                    "MXFP8 reduce-scatter needs a SeedGenerator on the model device"
+                    "MXFP8 reduce-scatter needs a RoundingKey on the model device"
                 )
             module.set_force_sum_reduction_for_comms(True)
-            module.set_custom_reduce_scatter(_MXFP8AllToAll(_Wire(scatter), rng))
+            wire = _Wire(scatter, key=key, site=f"fsdp:{module_name}:{i}")
+            module.set_custom_reduce_scatter(_MXFP8AllToAll(wire))

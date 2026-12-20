@@ -8,13 +8,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import torch
-import torch.distributed as dist
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.kernels.rounding_rng import SeedGenerator
+from loom.kernels.rounding import model_rounding_key
 from loom.layers.head import head_flops
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.moe import MoEPlan, gated_moe_flops
@@ -45,7 +44,7 @@ class Inkling2(Model):
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
     peer_tokens_per_rank = 0
-    rounding_rng: SeedGenerator | None = None
+    _stochastic_rounding = False
     save_preactivation: DType | None = None
 
     def __init__(
@@ -95,28 +94,24 @@ class Inkling2(Model):
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         device = self.lm_head.weight.device
-        if (
+        self._stochastic_rounding = (
             config.expert_grad_rounding == "stochastic"
             and device.type == "cuda"
             and require_training_gpu(device) == "blackwell"
-        ):
-            if self.rounding_rng is None:
-                rank = dist.get_rank() if dist.is_initialized() else 0
-                self.rounding_rng = SeedGenerator(torch.initial_seed() ^ rank, device)
-        else:
-            self.rounding_rng = None
+        )
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
     def _prepare_experts(self, peer_tokens: int | None = None) -> None:
         self.close_expert_parallel()
-        for layer in self.decoder_layers():
+        key = model_rounding_key(self) if self._stochastic_rounding else None
+        for i, layer in enumerate(self.decoder_layers()):
             self.moe_plan = layer.mlp.prepare(
                 self.expert_parallel,
                 peer_tokens=peer_tokens,
                 plan=self.moe_plan,
                 save_preactivation=self.save_preactivation,
-                grad_rng=self.rounding_rng,
+                grad_key=key.site(f"experts.{i}") if key else None,
             )
 
     def configure_expert_parallel(

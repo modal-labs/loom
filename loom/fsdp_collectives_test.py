@@ -16,12 +16,25 @@ from torch.distributed.tensor import DTensor, Shard
 
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.engine import _moe_replay
 from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
-from loom.kernels.rounding_rng import SeedGenerator
+from loom.kernels.rounding import RoundingKey
 from loom.numerics import DType
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_fsdp_transport, configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
+
+
+def test_seeded_wire_regions_round_independently() -> None:
+    from loom.fsdp_collectives import _Wire
+
+    key = RoundingKey(19)
+    # A partial block forces two separate casts of identical halfway values.
+    wire = _Wire([(63, torch.float32, True)] * 2, key=key, site="fsdp:layer:0")
+    values = torch.full((1, 126), 1.0625)
+    packed = wire.pack(values, 1)
+    assert not torch.equal(*packed.chunk(2, dim=1))
+    assert torch.equal(packed, wire.pack(values, 1))
 
 
 def _packed(experts: int) -> nn.Parameter:
@@ -56,15 +69,17 @@ class _Layer(BlockScaledModule):
 def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     # Observe the actual collective. The optimizer sees BF16 leaf gradients
     # even though FSDP reduces those gradients in FP32.
-    model = nn.Linear(3, 4, device=device, dtype=torch.bfloat16)
+    torch.manual_seed(59 + dist.get_rank())
+    model = nn.Linear(128, 256, device=device, dtype=torch.bfloat16)
     policies = configure_fsdp_transport(model, layout, reduce_scatter="fp32")
     assert policies["weight"].gradient == DType.BF16
     assert policies["weight"].gradient_reduce_scatter == DType.FP32
     layout.configure_fsdp(model)
+    x = torch.ones(1, 128, device=device, dtype=torch.bfloat16)
     with patch.object(
         dist, "reduce_scatter_single", wraps=dist.reduce_scatter_single
     ) as reduce:
-        model(torch.ones(1, 3, device=device, dtype=torch.bfloat16)).sum().backward()
+        model(x).sum().backward()
     assert reduce.call_count == 1
     assert reduce.call_args.kwargs["input"].dtype == torch.float32
     assert reduce.call_args.kwargs["output"].dtype == torch.float32
@@ -72,6 +87,21 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     torch.testing.assert_close(
         model.weight.grad.to_local(), torch.ones_like(model.weight.to_local())
     )
+
+    # The exact sum lies a quarter of a BF16 spacing above 1.
+    with _moe_replay(model, 19 + dist.get_rank()):
+        model(x / 512).sum().backward()
+    grad = model.weight.grad.to_local()
+    assert grad.dtype == torch.bfloat16
+    up = grad == 1 + 1 / 128
+    assert ((grad == 1) | up).all()
+    assert up.float().mean().item() == pytest.approx(0.25, abs=0.025)
+    if layout.dense_replicas > 1:
+        # Replicas of an already reduced shard must round identically.
+        replicas = model.weight.device_mesh.get_group("replicate")
+        first = grad.clone()
+        dist.broadcast(first, group=replicas, group_src=0)
+        assert torch.equal(first, grad)
 
 
 def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
@@ -127,7 +157,7 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
 
 
-def _wire_oracle(rank: int, root: Path, backend: str) -> None:
+def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> None:
     device = torch.device("cpu")
     if backend == "nccl":
         device = torch.device("cuda", rank)
@@ -136,12 +166,14 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         backend,
         init_method=(root / "init").as_uri(),
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         timeout=timedelta(seconds=90),
     )
     try:
-        layout = Parallelism(num_gpus=2, fsdp=2)
+        layout = Parallelism(num_gpus=world_size, fsdp=2)
         _check_fp32_reduction(layout, device)
+        if layout.dense_replicas > 1:
+            return  # The packed wire oracle below models two source ranks.
         torch.manual_seed(91)
         model = _Layer().to(device)
         ref = _Layer().to(device)
@@ -156,7 +188,6 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         assert policies["frozen"].gradient_reduce_scatter is None
         _, optimizer = training_optimizer(model, device, 0.001, parallelism=layout)
         assert configure_parameter_numerics(model) == policies
-        cursor = model.fsdp_rounding_rng.state_dict()
         assert isinstance(model.by_expert, DTensor) and isinstance(
             model.by_row, DTensor
         )
@@ -173,10 +204,10 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
         model.register_forward_pre_hook(check_packed)
 
         # The last shard has one padded row. Quantization starts at each shard boundary.
-        def exchange(t: Tensor, rng: SeedGenerator | None = None) -> Tensor:
+        def exchange(t: Tensor, key: RoundingKey | None = None) -> Tensor:
             rows = nn.functional.pad(t, (0, 0, 0, 1)).view(2, -1)
             unpacked = unpack_mxfp8(
-                pack_mxfp8(rows, rng=rng), rows.size(1), dtype=t.dtype
+                pack_mxfp8(rows, key=key), rows.size(1), dtype=t.dtype
             )
             return unpacked.view(-1, t.size(1))[: t.size(0)]
 
@@ -192,9 +223,9 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
             x = xs[peer].detach().requires_grad_()
             y = ref(x)
             dx, dw, db = torch.autograd.grad(y, (x, ref.weight, ref.bias), dys[peer])
-            rng = SeedGenerator(cursor["seed"] ^ rank ^ peer, device)
-            expected.append((y.detach(), dx, exchange(dw, rng), db))
-        with temporary_update(model, optimizer) as scratch:
+            key = RoundingKey(123, device, rank=peer).site("fsdp::0:0")
+            expected.append((y.detach(), dx, exchange(dw, key), db))
+        with temporary_update(model, optimizer) as scratch, _moe_replay(model, 123):
             x = xs[rank].detach().requires_grad_()
             y = model(x)
             y.backward(dys[rank])
@@ -204,9 +235,7 @@ def _wire_oracle(rank: int, root: Path, backend: str) -> None:
                 mean = (expected[0][i] + expected[1][i]) / 2
                 assert isinstance(p.grad, DTensor)
                 torch.testing.assert_close(p.grad.full_tensor(), mean, rtol=0, atol=0)
-            assert model.fsdp_rounding_rng.state_dict()["block_offset"] > 0
             scratch.step()
-        assert model.fsdp_rounding_rng.state_dict() == cursor
         _check_packed_projection(layout, device)
     finally:
         dist.destroy_process_group()
@@ -229,3 +258,8 @@ def test_mixed_mxfp8_wire_format(tmp_path: Path, backend: str) -> None:
         mp.spawn(_wire_oracle, args=(tmp_path, backend), nprocs=2)
     else:
         run_cpu_workers(_wire_oracle, tmp_path, backend)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_hsdp_replicas_round_identically(tmp_path: Path) -> None:
+    run_cpu_workers(_wire_oracle, tmp_path, "gloo", 4, nprocs=4)

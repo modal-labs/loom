@@ -460,7 +460,7 @@ class MoEGraphs:
             self.staging = ExpertStaging(weights)
         if self.key not in self.buckets:
             if self.staging is not None:
-                weights = self.staging.weights
+                weights = self.staging.for_layer(weights)
             self.pending.append((weights, self._factors(lora or ())))
             return None
         graphs = self.buckets[self.key]

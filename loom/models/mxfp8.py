@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from ..hardware import training_gpu_family
-from ..kernels.rounding_rng import SeedGenerator
+from ..kernels.rounding import model_rounding_key
 from ..layers.linear import Linear, MXFP8Linear
 from .base import Model
 
 
 def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
-    """Bind one checkpointed Philox cursor per rank before EP and FSDP setup."""
+    """Bind stable projection names before EP and FSDP setup."""
     layers = getattr(model, "decoder_layers", None)
     if not isinstance(model, Model) or layers is None:
         raise ValueError("MXFP8 training requires a Loom decoder")
     banks = getattr(model, "expert_banks", lambda: ())()
-    rng = None
+    key = None
     if enabled:
         excluded = model.full_finetuning_exclusions()
         if any(not p.requires_grad and p not in excluded for p in model.parameters()):
@@ -31,30 +30,29 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
         device = head.weight.device
         if training_gpu_family(device) != "blackwell":
             raise ValueError("MXFP8 training requires Blackwell")
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        rng = model.rounding_rng or SeedGenerator(torch.initial_seed() ^ rank, device)
+        key = model_rounding_key(model)
         # Narrow projections spend more time casting than they save on GEMMs.
         minimum = min(head.in_features, 2048)
 
-    for bank in banks:
-        bank.training_grad_rng = rng
+    for i, bank in enumerate(banks):
+        bank.training_grad_key = key.site(f"experts.{i}") if key else None
     converted = False
-    for layer in layers():
-        for parent in layer.modules():
+    for i, layer in enumerate(layers()):
+        for prefix, parent in layer.named_modules():
             for name, child in parent.named_children():
+                site = f"linear.{i}.{prefix}.{name}"
                 if isinstance(child, MXFP8Linear):
-                    child.training_grad_rng = rng
+                    child.training_grad_key = key.site(site) if key else None
                     converted = True
                 elif (
-                    rng is not None
+                    key is not None
                     and type(child) in (nn.Linear, Linear)
                     and child.weight.requires_grad
                     and min(child.weight.shape) >= minimum
                     and all(d % 32 == 0 for d in child.weight.shape)
                 ):
-                    setattr(parent, name, MXFP8Linear(child, rng))
+                    setattr(parent, name, MXFP8Linear(child, key.site(site)))
                     converted = True
     if enabled and not converted and not banks:
         raise ValueError("No projections support MXFP8 training in this decoder")
-    model.rounding_rng = rng
     model.mxfp8_training = enabled

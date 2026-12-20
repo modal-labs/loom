@@ -114,11 +114,10 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse)
-        if self.rounding_rng is not None:
-            # All layers and TrainingState share this cursor.
+        if self._sr_key is not None:
             device = self.backbone.embed_tokens.weight.device
             if device.type != "meta":
-                self.rounding_rng.to(device)
+                self._sr_key.to(device)
         return self
 
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
@@ -213,25 +212,16 @@ def configure_gpt_oss_training(
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
     expert_compute = configure_experts(model.backbone, compute=expert_compute)
     model._compute = expert_compute
-    rng = None
+    key = None
     if (
         expert_compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8)
         and expert_grad_rounding == "stochastic"
     ):
-        from torch import distributed as dist
+        from loom.kernels.rounding import model_rounding_key
 
-        from loom.kernels.rounding_rng import SeedGenerator
-
-        rng = getattr(model, "rounding_rng", None)
-        if rng is None:
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            rng = SeedGenerator(
-                torch.initial_seed() ^ rank, model.backbone.embed_tokens.weight.device
-            )
-    if not model.mxfp8_training:
-        model.rounding_rng = rng
-    for layer in model.backbone.layers:
-        layer.mlp.experts.grad_rng = rng
+        key = model_rounding_key(model)
+    for i, layer in enumerate(model.backbone.layers):
+        layer.mlp.experts.grad_key = key.site(f"experts.{i}") if key else None
     model.checkpointing = activation_checkpointing
 
 

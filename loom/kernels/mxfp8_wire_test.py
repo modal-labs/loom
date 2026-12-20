@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from .mxfp8_wire import pack_mxfp8, unpack_mxfp8, wire_bytes
-from .rounding_rng import SeedGenerator
+from .rounding import RoundingKey
 
 _DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 
@@ -29,14 +29,12 @@ def test_tail_and_strided_collective_rows(device: str) -> None:
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_stochastic_wire_replay_and_upper_neighbor(device: str) -> None:
-    gen = SeedGenerator(8195, device)
+    key = RoundingKey(8195, device)
     x = torch.full((8, 4099), 456.0, device=device, dtype=torch.bfloat16)
     x[:, 1::2].neg_()
-    saved = gen.state_dict()
-    q = pack_mxfp8(x, rng=gen)
-    assert not torch.equal(q, pack_mxfp8(x, rng=gen))
-    gen.load_state_dict(saved)
-    assert torch.equal(q, pack_mxfp8(x, rng=gen))
+    q = pack_mxfp8(x, key=key)
+    assert not torch.equal(q, pack_mxfp8(x, key=key.site("other")))
+    assert torch.equal(q, pack_mxfp8(x, key=key))
     # 456 rounds to 448 with RNE. SR needs the next scale to represent 480.
     assert torch.equal(unpack_mxfp8(pack_mxfp8(x), x.size(1)), x.sign() * 448)
     y = unpack_mxfp8(q, x.size(1)) * x.sign()

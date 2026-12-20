@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from safetensors import safe_open
 
     from loom.kernels.moe.cute_mlp import ExpertBank
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.parallelism import ExpertParallel
 
     from .checkpoint import Inkling2Config
@@ -117,7 +117,7 @@ class _Experts(BlockScaledModule):
             self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
 
     def operand(
-        self, weight: BlockScaledTensor, grad_rng: SeedGenerator | None
+        self, weight: BlockScaledTensor, grad_key: RoundingKey | None
     ) -> ExpertBank:
         packed = InklingPackedWeight(
             weight.format, weight.blocks, weight.scales, weight.expert_scales
@@ -128,10 +128,10 @@ class _Experts(BlockScaledModule):
         if weight.format == DType.NVFP4:
             from ..fp4 import nvfp4_operand
 
-            return nvfp4_operand(packed, grad_rng)
+            return nvfp4_operand(packed, grad_key)
         from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 
-        return NativeMXFP8Weight.prepare(packed, grad_rng=grad_rng)
+        return NativeMXFP8Weight.prepare(packed, grad_key=grad_key)
 
     def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
         if self.plan is None:
@@ -204,7 +204,7 @@ class MoE(nn.Module):
         peer_tokens: int | None = None,
         plan: MoEPlan | None = None,
         save_preactivation: DType | None = None,
-        grad_rng: SeedGenerator | None = None,
+        grad_key: RoundingKey | None = None,
     ) -> MoEPlan:
         """Prepare layer-specific operands and share routing scratch across formats."""
         group = None if expert_parallel is None else expert_parallel.group
@@ -219,8 +219,12 @@ class MoE(nn.Module):
         compute = bank.w13_weight.format if native else DType.BF16
         bank.forward_dtype = compute
         bank.backward_dtype = DType.MXFP8 if native else DType.BF16
-        bank.w13 = bank.operand(bank.w13_weight, grad_rng)
-        bank.w2 = bank.operand(bank.w2_weight, grad_rng)
+        bank.w13 = bank.operand(
+            bank.w13_weight, grad_key.site("w13_weight") if grad_key else None
+        )
+        bank.w2 = bank.operand(
+            bank.w2_weight, grad_key.site("w2_weight") if grad_key else None
+        )
         if plan is not None:
             bank.plan = plan
             return plan
@@ -233,7 +237,6 @@ class MoE(nn.Module):
                 experts_per_rank=count,
                 compute=None,
                 mxfp8_training=False,
-                rounding_rng=grad_rng,
             )
         bank.plan = build_moe_plan(
             device,

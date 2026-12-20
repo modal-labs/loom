@@ -54,7 +54,7 @@ def project_down(
     # Pass parameters through checkpoint for version checks and saved-tensor hooks.
     if isinstance(down, MXFP8TrainingWeight):
         wrap = partial(
-            MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
+            MXFP8TrainingWeight, grad_key=down.grad_key, replicas=down.replicas
         )
         # Replay uses private rows while the peer buffer carries dY.
         first: MXFP8TrainingWeight | None = down

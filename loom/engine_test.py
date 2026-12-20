@@ -19,14 +19,11 @@ from loom.engine import (
     train_step,
 )
 from loom.kernels.attention._testing import reference_attention
-from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.head import chunked_target_logprobs
 from loom.train import Trainer, TrainingConfig, sft_step, temporary_update
 
 
 class TokenClassifier(nn.Module):
-    rounding_rng: SeedGenerator
-
     def __init__(self) -> None:
         super().__init__()
         self.embedding = nn.Embedding(17, 5)
@@ -198,24 +195,13 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     batches = batches_for_rank(0)
-    model.rounding_rng = SeedGenerator(17)
-    cursor = model.rounding_rng.state_dict()
     torch_state = torch.get_rng_state()
-
-    def draw_randomness(
-        module: TokenClassifier, inputs: tuple[torch.Tensor, ...]
-    ) -> None:
-        module.rounding_rng.reserve_rounding(inputs[0].numel())
-        torch.rand(1)
 
     # A warmup precedes the first update. The second replay sees live AdamW moments.
     for step in range(2):
-        with (
-            model.register_forward_pre_hook(draw_randomness),
-            temporary_update(model, optimizer) as scratch,
-        ):
+        with temporary_update(model, optimizer) as scratch:
+            torch.rand(1)
             train_step(model, scratch, batches, head_chunk_size=chunk)
-        assert model.rounding_rng.state_dict() == cursor
         assert torch.equal(torch.get_rng_state(), torch_state)
         assert bool(optimizer.state) == bool(step)
         assert all(p.grad is None for p in model.parameters())

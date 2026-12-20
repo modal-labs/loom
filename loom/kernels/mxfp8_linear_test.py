@@ -40,13 +40,13 @@ def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None
 
 def test_dense_stochastic_rounding_preserves_row_major_order() -> None:
     from .mxfp8_linear import _cast
-    from .rounding_rng import SeedGenerator
+    from .rounding import RoundingKey
 
     # 456 rounds stochastically and gives every group the same scale. One
     # 32×128 tile must consume Philox words in the same order as four 32×32s.
     def codes(rows: int, cols: int) -> torch.Tensor:
         x = torch.full((rows, cols), 456.0, device="cuda", dtype=torch.bfloat16)
-        h, _, v, _ = _cast(x, True, True, SeedGenerator(42, x.device))
+        h, _, v, _ = _cast(x, True, True, RoundingKey(42, x.device))
         assert h is not None and v is not None
         return torch.stack((h.view(torch.uint8), v.view(torch.uint8))).flatten(1)
 
@@ -57,23 +57,16 @@ def test_dense_stochastic_rounding_preserves_row_major_order() -> None:
 
 def test_stochastic_gradients_replay() -> None:
     from .mxfp8_linear import mxfp8_linear
-    from .rounding_rng import SeedGenerator
+    from .rounding import RoundingKey
 
     torch.manual_seed(123)
-    rng = SeedGenerator(42, "cuda")
     x = torch.randn(129, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn_like(x[:128], requires_grad=True)
     dy = torch.randn_like(x)
 
-    def run() -> tuple[torch.Tensor, ...]:
-        y = mxfp8_linear(x, w, grad_rng=rng)
+    def run(seed: int) -> tuple[torch.Tensor, ...]:
+        y = mxfp8_linear(x, w, grad_key=RoundingKey(seed, x.device))
         return torch.autograd.grad(y, (x, w), dy)
 
-    before = rng.state_dict()
-    first = run()
-    assert rng.state_dict()["block_offset"] == 2 * 160 * 128 // 16
-    second = run()
-    rng.load_state_dict(before)
-    replay = run()
-    for a, b, r in zip(first, second, replay, strict=True):
+    for a, b, r in zip(run(42), run(43), run(42), strict=True):
         assert torch.equal(a, r) and not torch.equal(a, b)

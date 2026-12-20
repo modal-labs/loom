@@ -185,7 +185,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     from loom.kernels.moe.routing.expert_mix import ordered_sum
     from loom.kernels.moe.routing.rows import DispatchRows
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import _project_source, build_moe_plan, run_moe
     from loom.numerics import DType
 
@@ -214,11 +214,10 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         x.device, ordered_bf16_sum=True, save_preactivation=DType.MXFP8
     )
 
-    rng = SeedGenerator(33, x.device)
-    seed = rng.state_dict()
     if mxfp8:
-        gate = MXFP8TrainingWeight(gate, grad_rng=rng)
-        down = MXFP8TrainingWeight(down, grad_rng=rng)
+        key = RoundingKey(33, x.device)
+        gate = MXFP8TrainingWeight(gate, grad_key=key.site("gate"))
+        down = MXFP8TrainingWeight(down, grad_key=key.site("down"))
 
     # Execute the same projections with explicit dispatch and a separate mix.
     keys, order = ids.flatten().sort(stable=True)
@@ -240,8 +239,6 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     reference = ordered_sum(rows, scores, order, inverse)
     leaves = (x, scores, *trainable)
     expected = torch.autograd.grad(reference, leaves, dy)
-    after = rng.state_dict()
-    rng.load_state_dict(seed)
 
     def check_saved(tensor: torch.Tensor) -> torch.Tensor:
         # Neither the expanded input nor the unweighted output should survive
@@ -259,7 +256,6 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     torch.testing.assert_close(
         torch.autograd.grad(actual, leaves, dy), expected, rtol=0, atol=0
     )
-    assert rng.state_dict() == after
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
@@ -271,7 +267,7 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
         NativeNVFP4Weight,
     )
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import build_moe_plan, run_moe
 
     torch.manual_seed(50)
@@ -281,28 +277,20 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     dy = torch.randn_like(x)
     ids = torch.rand(149, 3, device=x.device).topk(2).indices
     scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
-    rng = SeedGenerator(19, x.device)
+    key = RoundingKey(19, x.device)
 
-    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+    def bank(name: str, n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
         weight = torch.randn(4, n, k, device=x.device) * 0.02
         packed = InklingPackedWeight.quantize(weight, fmt)
+        site = key.site(name)
         if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, rounding_rng=rng, grad_rng=rng)
-        return NativeMXFP8Weight.prepare(packed, grad_rng=rng)
+            return NativeNVFP4Weight.prepare(packed, grad_key=site)
+        return NativeMXFP8Weight.prepare(packed, grad_key=site)
 
-    gate, down = bank(448, 352), bank(352, 224)
+    gate, down = bank("gate", 448, 352), bank("down", 352, 224)
     plan = build_moe_plan(x.device, activation="softcapped_swiglu")
-    seed = rng.state_dict()
     actual = run_moe(plan, x, ids, scores, gate, down)
-    assert rng.state_dict() == seed
     grads = torch.autograd.grad(actual, (x, scores), dy)
-    if fmt == "nvfp4":
-        activation_draws = ids.numel() * (448 + 352)
-        weight_draws = 4 * (448 * 352 + 352 * 224)
-        assert (
-            rng.state_dict()["block_offset"] == (activation_draws + weight_draws) // 16
-        )
-    rng.load_state_dict(seed)
     keys, order = ids.flatten().sort(stable=True)
     inverse = order.argsort()
     rows = DispatchRows.apply(x, order // 2, inverse, 2)

@@ -19,6 +19,11 @@ from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
 from .numerics import DType
+from .optimizer.accumulation import (
+    configure_gradient_accumulation,
+    full_fine_tuning,
+    install_fsdp_accumulation,
+)
 from .parallelism import expert_shards
 
 if TYPE_CHECKING:
@@ -107,7 +112,7 @@ def _shard_unit(
         mesh=mesh,
         ignored_params=ignored,
         shard_placement_fn=placement,
-        # Keep accumulation and replica reductions in FP32. The MXFP8 hook
+        # Sum in FP32 before rounding into BF16 gradient buffers. The MXFP8 hook
         # quantizes only for transport and returns an FP32 shard.
         mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.float32),
         reshard_after_forward=True,
@@ -167,6 +172,9 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
         if layout.dense_replicas == 1
         else ("replicate", "fsdp"),
     )
+    if full_fine_tuning(model):
+        replicas = mesh.get_group("replicate") if mesh.ndim == 2 else None
+        configure_gradient_accumulation(model, ignored, replicas)
     for bank in banks:
         prepare = getattr(bank, "prepare_for_fsdp", None)
         if prepare is not None and any(
@@ -190,22 +198,19 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
     for current, following in pairwise(forward_order):
         current.set_modules_to_forward_prefetch([following])
     _shard_unit(model, mesh, ignored)
+    install_fsdp_accumulation(model)
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
     setattr(model, "loom_parallelism", layout)
     if getattr(model, "_fsdp_wire", None):
         from .fsdp_collectives import install_fsdp_collectives
-        from .kernels.rounding_rng import SeedGenerator
+        from .kernels.rounding import model_rounding_key
         from .parameter_policy import wire_policies
 
         policies = wire_policies(model, layout)
-        rng = None
+        key = None
         if any(p.gradient_reduce_scatter == DType.MXFP8 for p in policies.values()):
-            # Reductions run concurrently with expert activation casts. Keep
-            # their random draws independent of cross-stream scheduling.
-            seed = torch.initial_seed() ^ dist.get_rank() ^ 0x46534450
-            rng = SeedGenerator(seed, next(model.parameters()).device)
-            setattr(model, "fsdp_rounding_rng", rng)
-        for module in model.modules():
+            key = model_rounding_key(model)
+        for name, module in model.named_modules():
             if isinstance(module, FSDPModule):
-                install_fsdp_collectives(module, policies, rng=rng)
+                install_fsdp_collectives(module, policies, key=key, module_name=name)

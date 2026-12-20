@@ -19,13 +19,13 @@ from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
 from ...mxfp8_wire_cuda import _encode_sr
+from ...rounding import RoundingKey, RoundingStream
 from ...triton_utils import next_power_of_2
 from .blockscaled import NativeMXFP8Weight, validate_projection_inputs
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
-    from ...rounding_rng import SeedGenerator
     from ..peer.nvlink import PeerPlan
     from ..peer.pipeline import GateWaves
     from ..peer.replicas import _Replicas
@@ -217,7 +217,7 @@ def _activation_parts(
     cu: Tensor,
     horizontal: bool,
     vertical: bool,
-    rng: SeedGenerator | None = None,
+    key: RoundingKey | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     e = cu.numel() - 1
@@ -233,10 +233,12 @@ def _activation_parts(
     qv, sv = buffers(blocks * 32, tiles_k, scale_v_k) if vertical else (None, None)
     qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
     state = None
-    if rng is not None:
+    if key is not None:
         # Reserve the padded grid, including empty experts, without reading cu.
         draws = blocks * 32 * k * (horizontal + vertical)
-        state = rng.reserve_rounding(draws).device_state(draws, x.device)
+        state = key.packed(draws, RoundingStream.EXPERT_GRAD).device_state(
+            draws, x.device
+        )
     _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](
         x,
         cu,
@@ -317,7 +319,7 @@ class _ProjectionCtx(
     plan: PeerPlan | None
     weight_shape: tuple[int, ...]
     weight_dtype: torch.dtype
-    grad_rng: SeedGenerator | None
+    grad_key: RoundingKey | None
 
 
 class _Projection(Function):
@@ -336,7 +338,7 @@ class _Projection(Function):
         routed, peer = bank._routed, bank.peer
         ctx.weight_shape = tuple(master.shape)
         ctx.weight_dtype = master.dtype
-        ctx.grad_rng = bank.grad_rng
+        ctx.grad_key = bank.grad_key
         ctx.replicas = bank.replicas
         ctx.plan = peer if routed is not None else None
         dest = routed.dest if routed is not None else None
@@ -402,7 +404,7 @@ class _Projection(Function):
             )
             return dx, dw, None, None, None
         with torch.cuda.device(grad.device):
-            qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_rng)
+            qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_key)
             # Regather consumes the same peer buffer as the upcoming dX.
             # Finish its input cast before the GEMM publishes the return.
             if need_dw and ctx.regather is not None:
@@ -458,7 +460,7 @@ class MXFP8TrainingWeight:
     shared across calls, and the returned gradient accumulates on that tensor.
     No quantized state can outlive an optimizer update. Frozen masters skip
     saved vertical X and dW. A forward with dX disabled skips the W transpose.
-    With grad_rng, both dY orientations use independent stochastic rounding.
+    With grad_key, both dY orientations use independent stochastic rounding.
     """
 
     native_blockscaled = True
@@ -467,7 +469,7 @@ class MXFP8TrainingWeight:
         self,
         master: Tensor,
         *,
-        grad_rng: SeedGenerator | None = None,
+        grad_key: RoundingKey | None = None,
         replicas: _Replicas | None = None,
     ) -> None:
         if (
@@ -476,8 +478,8 @@ class MXFP8TrainingWeight:
             or not master.is_cuda
         ):
             raise ValueError("expected a CUDA FP32 or BF16 [experts,output,input] bank")
-        if grad_rng is not None and grad_rng.device != master.device:
-            raise ValueError("gradient RNG and expert bank must be on the same device")
+        if grad_key is not None and grad_key.device != master.device:
+            raise ValueError("rounding key and expert bank must be on the same device")
         if min(master.shape) < 1 or any(w % 32 for w in master.shape[1:]):
             raise ValueError(
                 "MXFP8 training requires positive dimensions and input/output widths divisible by 32"
@@ -485,7 +487,7 @@ class MXFP8TrainingWeight:
         if torch.cuda.get_device_capability(master.device)[0] != 10:
             raise ValueError("MXFP8 training requires a Blackwell SM100/SM103 GPU")
         self.master = master
-        self.grad_rng = grad_rng
+        self.grad_key = grad_key
         self.replicas = replicas
         self.peer: PeerPlan | None = None
         self._routed: _RoutedInput | None = None
