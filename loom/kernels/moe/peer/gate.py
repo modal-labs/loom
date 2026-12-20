@@ -212,7 +212,7 @@ def _stage(
         if bank.weight_format == DType.NVFP4
         else None
     )
-    width = 0 if local_low is None else local_low.size(1)
+    lora_width = 0 if local_low is None else local_low.size(1)
     _gather_packed[(m,)](
         pointers,
         source,
@@ -231,11 +231,11 @@ def _stage(
         next_power_of_2(codes),
         max(4, next_power_of_2(k // sf_vec)),
         local_low,
-        width,
-        min(2048, next_power_of_2(max(1, width))),
+        lora_width,
+        min(2048, next_power_of_2(max(1, lora_width))),
         low_offset,
         local,
-        num_warps=2 if sf_vec == 32 and not local and not width else 4,
+        num_warps=2 if sf_vec == 32 and not local and not lora_width else 4,
     )
     sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
     dtype = (
