@@ -211,7 +211,6 @@ class Backbone[C: PretrainedConfig, M: nn.Module](nn.Module):
 
 
 class Decoder[C: PretrainedConfig, M: nn.Module](Model):
-    cp_attention_strategy = "all-gather"
     checkpointing: ActivationCheckpointing | None = None
     lm_head: Linear
 

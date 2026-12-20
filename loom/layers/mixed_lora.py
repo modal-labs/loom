@@ -10,6 +10,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..kernels.grouped_linear import grouped_linear, shared_adapter_linear
+from ..kernels.moe.lora import validate_factors
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -34,35 +35,16 @@ def validate_mixed_lora(
         raise ValueError(
             "adapter_slots must be one integer per source token on the states device"
         )
-    if lora is None or len(lora) != 6 or lora[0].ndim != 3:
+    if lora is None:
         raise ValueError(
             "adapter_slots requires six stacked adapter-major LoRA factors"
         )
-    adapters, rank, hidden = lora[0].shape
-    experts, width, base_hidden = gate_up.shape
+    experts, width, hidden = gate_up.shape
     inner = width // 2
-    shapes = (
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, rank, hidden),
-        (adapters, experts, inner, rank),
-        (adapters, experts, rank, inner),
-        (adapters, hidden, rank),
-    )
-    if (
-        min(adapters, rank) < 1
-        or width % 2
-        or base_hidden != hidden
-        or states.size(1) != hidden
-        or down.shape != (experts, hidden, inner)
-        or any(
-            w.shape != shape or w.device != states.device or not w.is_floating_point()
-            for w, shape in zip(lora, shapes, strict=True)
-        )
-    ):
-        raise ValueError(
-            "stacked LoRA factors must match the adapter, expert, hidden and rank dimensions"
-        )
+    if width % 2 or states.size(1) != hidden or down.shape != (experts, hidden, inner):
+        raise ValueError("stacked LoRA factors require matching expert projections")
+    validate_factors(lora, down.shape, states.device, stacked=True)
+    adapters = lora[0].size(0)
     valid = ((adapter_slots >= 0) & (adapter_slots < adapters)).all() & (
         adapter_slots[1:] >= adapter_slots[:-1]
     ).all()
@@ -110,29 +92,26 @@ def mixed_mlp(
         _activation,
         _activation_cuda,
         _reference_projection,
+        empty_expert_output,
         is_native_weight,
     )
 
     if not rows.size(0):
-        # Preserve every backward edge for empty inputs.
-        y = rows
-        for operand in (shared_reduced, gate_up, down, gate_up_bias, down_bias, *lora):
-            tensor = getattr(operand, "master", operand)
-            if isinstance(tensor, Tensor) and tensor.requires_grad:
-                y = y + tensor.narrow(0, 0, 0).sum().to(rows.dtype)
-        return y
+        return empty_expert_output(
+            rows, shared_reduced, gate_up, down, gate_up_bias, down_bias, *lora
+        )
 
     cu = F.pad(ends, (1, 0))
     if backend == "cute":
-        from ..kernels.moe.cute_mlp import _config, _ExpertProjection
+        from ..kernels.moe.cute_mlp import _config, _project_bank
 
         config = _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
 
     def project(x: Tensor, bank: ExpertBank, waves: GateWaves | None = None) -> Tensor:
+        if backend == "cute":
+            return _project_bank(x, bank, cu, config, waves)
         if is_native_weight(bank):
             return bank.project(x, cu, waves=waves)
-        if backend == "cute":
-            return _ExpertProjection.apply(x, bank, cu, config, waves)
         return _reference_projection(x, bank, ends)
 
     _, gate_b, _, up_b, down_a, down_b = lora
@@ -147,37 +126,29 @@ def mixed_mlp(
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
     gate_r, up_r = shared_reduced.chunk(2, -1)
 
-    def expert_adapter(x: Tensor, factors: Tensor) -> Tensor:
-        return grouped_linear(
-            x,
-            factors.transpose(0, 1).flatten(0, 1),
-            adapter_ends,
-            use_cute=True,
-        )
+    def expert_major(factors: Tensor) -> Tensor:
+        return factors.transpose(0, 1).flatten(0, 1)
 
-    dg, du = expert_adapter(gate_r, gate_b), expert_adapter(up_r, up_b)
-    z = None
-    if save_preactivation is not None:
-        from ..kernels.moe.recompute import checkpointed_activation
+    dg = grouped_linear(gate_r, expert_major(gate_b), adapter_ends, use_cute=True)
+    du = grouped_linear(up_r, expert_major(up_b), adapter_ends, use_cute=True)
+    down_a = expert_major(down_a)
+    if save_preactivation is not None or backend == "cute":
+        from ..kernels.moe.recompute import expert_activation
 
-        act, z = checkpointed_activation(
+        act, z = expert_activation(
             pre,
-            dg,
-            du,
             activation,
             save_preactivation,
-            down_a=down_a.transpose(0, 1).flatten(0, 1),
+            deltas=(dg, du),
+            down_a=down_a,
             ends=adapter_ends,
         )
-    elif backend == "cute":
-        from ..kernels.activation.gated import gated_activation
-
-        act = gated_activation(pre, dg, du, activation=activation)
     else:
         gate_fn = _activation_cuda if rows.is_cuda else _activation
         act = gate_fn(pre, dg, du, activation)
+        z = None
     if z is None:
-        z = expert_adapter(act, down_a)
+        z = grouped_linear(act, down_a, adapter_ends, use_cute=True)
     if combine is not None:
         # Captured layers share an adapter staging buffer. Replay needs the
         # original compact bank after the following layer overwrites it.

@@ -1,11 +1,27 @@
 """User-facing local MoE against explicit per-token dense projections."""
 
+from __future__ import annotations
+
 import pytest
 import torch
 from torch.nn import functional as F
 
 from loom import DType
 from loom.layers import MoEActivation, build_moe_plan, run_moe
+
+
+def test_grouped_routes_restore_bf16_slot_order() -> None:
+    plan = build_moe_plan("cpu", ordered_bf16_sum=True)
+    states = torch.zeros(2, 1, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 2, 1], [0, 1, 2]])
+    scores = torch.ones_like(ids, dtype=torch.float32)
+    gate = states.new_zeros(3, 2, 1)
+    down = states.new_zeros(3, 1, 1)
+    bias = states.new_tensor([[256], [-256], [1]])
+    # BF16 rounds 256 + 1 to 256. Sorting by expert during dispatch must
+    # preserve the original addition order when combining the three slots.
+    out = run_moe(plan, states, ids, scores, gate, down, down_bias=bias)
+    torch.testing.assert_close(out, states.new_tensor([[0], [1]]), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("activation", list(MoEActivation))

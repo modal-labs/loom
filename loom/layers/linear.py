@@ -7,7 +7,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from torch import Tensor, nn
@@ -196,6 +196,25 @@ class FP8BlockLinear(BlockScaledModule, Linear):
         self.weight = nn.Parameter(weight, requires_grad=False)
 
 
+def active_factor(
+    weight: Tensor, rank: int, axis: Literal[-2, -1], padded_rank: int = 0
+) -> Tensor:
+    """Select the live rank of A [..., R, in] or B [..., out, R] before padding."""
+    if rank != weight.size(axis):
+        # An empty slice must leave the gradient unset so Adam skips this leaf.
+        if not rank:
+            weight = weight.detach()
+        weight = weight.narrow(axis, 0, rank)
+    if padded_rank <= rank:
+        return weight
+    pad = padded_rank - rank
+    return F.pad(weight, (0, 0, 0, pad) if axis == -2 else (0, pad))
+
+
+def stack_factors(factors: list[Tensor]) -> Tensor:
+    return factors[0].unsqueeze(0) if len(factors) == 1 else torch.stack(factors)
+
+
 class _LinearFactors(nn.Module):
     def __init__(self, base: nn.Linear, rank: int) -> None:
         super().__init__()
@@ -212,14 +231,12 @@ class _LinearFactors(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def active_weights(self) -> tuple[Tensor, Tensor]:
+    def active_weights(self, *, padded_rank: int = 0) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
-        a, b = self.lora_A.weight, self.lora_B.weight
-        if self.rank == self.lora_A.out_features:
-            return a, b
-        if not self.rank:
-            a, b = a.detach(), b.detach()
-        return a.narrow(0, 0, self.rank), b.narrow(1, 0, self.rank)
+        return (
+            active_factor(self.lora_A.weight, self.rank, -2, padded_rank),
+            active_factor(self.lora_B.weight, self.rank, -1, padded_rank),
+        )
 
 
 def _has_custom_forward(layer: nn.Module) -> bool:
@@ -314,13 +331,10 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         a, b = [], []
         for slot, _, _ in routing.spans:
             factors = self.adapter_for_slot(slot)
-            left, right = factors.active_weights()
-            pad = self.padded_rank - factors.rank
-            a.append(F.pad(left, (0, 0, 0, pad)) if pad else left)
-            b.append(F.pad(right, (0, pad)) if pad else right)
-        if len(a) == 1:
-            return a[0].unsqueeze(0), b[0].unsqueeze(0)
-        return torch.stack(a), torch.stack(b)
+            left, right = factors.active_weights(padded_rank=self.padded_rank)
+            a.append(left)
+            b.append(right)
+        return stack_factors(a), stack_factors(b)
 
     def _has_overrides(self) -> bool:
         # Use the same projection path regardless of which slots are in this pack.
@@ -351,9 +365,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
                 if adapt_precision:
                     reduced = reduced.to(b_dtype)
                 update = F.linear(reduced, b.to(b_dtype))
-                if adapt_precision:
-                    update = update.to(x.dtype)
-        return update
+                return update.to(x.dtype) if adapt_precision else update
 
     def forward(self, x: Tensor) -> Tensor:
         if self.fp32_output:
@@ -442,16 +454,14 @@ def _plain_bf16(
         not allow_fp8_block or layer.weight.format != DType.FP8_BLOCK
     ):
         return False
-    return not (
-        layer.weight.dtype != torch.bfloat16
-        or layer.bias is not None
-        or (
-            layer._has_overrides()
-            if isinstance(layer, LoRALinear)
-            else getattr(layer, "compute_dtypes", None)
-        )
-        or not can_bypass_forward(layer)
+    if layer.weight.dtype != torch.bfloat16 or layer.bias is not None:
+        return False
+    overrides = (
+        layer._has_overrides()
+        if isinstance(layer, LoRALinear)
+        else getattr(layer, "compute_dtypes", None)
     )
+    return not overrides and can_bypass_forward(layer)
 
 
 def trainable_bf16_weight(layer: nn.Module) -> Tensor | None:
@@ -591,7 +601,8 @@ def attach_configured_lora(
         "train_mlp": getattr(model, "lora_mlp_targets", ()),
         "train_unembed": (getattr(model, "lora_unembed_target", "lm_head"),),
     }
-    matched: set[str] = set()
+    matched = {"train_mlp"} if expert_bank else set()
+    attention = set()
     replacements = {}
     for path, module in model.named_modules():
         if not isinstance(module, nn.Linear):
@@ -613,12 +624,9 @@ def attach_configured_lora(
                     )
                     replacements[path].lora_target = field
                     matched.add(field)
+                    if field == "train_attn":
+                        attention.add(name)
                 break
-    if expert_bank:
-        matched.add("train_mlp")
-    attention = {
-        a.projection for a in replacements.values() if a.lora_target == "train_attn"
-    }
     for config in configs:
         config.validate_targets(matched, attention)
     model.requires_grad_(False)

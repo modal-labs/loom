@@ -87,9 +87,13 @@ class _Gate(nn.Module):
 class _Experts(BlockScaledModule):
     w13_weight: BlockScaledTensor
     w2_weight: BlockScaledTensor
+    w13: ExpertBank
+    w2: ExpertBank
+    plan: MoEPlan | None = None
 
     def __init__(self, config: Inkling2Config, layer_idx: int, count: int) -> None:
         super().__init__()
+        self.total_experts = config.n_routed_experts
         self.forward_dtype = config.expert_dtype(layer_idx)
         self.backward_dtype = DType.MXFP8
         nvfp4 = self.forward_dtype == DType.NVFP4
@@ -129,6 +133,11 @@ class _Experts(BlockScaledModule):
 
         return NativeMXFP8Weight.prepare(packed, grad_rng=grad_rng)
 
+    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+        if self.plan is None:
+            raise RuntimeError("prepare the Inkling-2 experts before running the model")
+        return run_moe(self.plan, x, indices, scores, self.w13, self.w2)
+
 
 class MoE(nn.Module):
     def __init__(
@@ -147,14 +156,10 @@ class MoE(nn.Module):
             raise ValueError("invalid Inkling-2 checkpoint expert interval")
         self.gate = _Gate(config)
         self.experts = _Experts(config, layer_idx, stop - start)
-        self.plan: MoEPlan | None = None
-
-    def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
-        return tuple(self.experts.parameters())
 
     def load_experts(self, reader: safe_open, prefix: str) -> None:
         """Read only the local rows. Small can split W13 and W2 across files."""
-        if self.plan is not None:
+        if self.experts.plan is not None:
             raise RuntimeError(
                 "load frozen experts before preparing their GEMM operands"
             )
@@ -214,10 +219,10 @@ class MoE(nn.Module):
         compute = bank.w13_weight.format if native else DType.BF16
         bank.forward_dtype = compute
         bank.backward_dtype = DType.MXFP8 if native else DType.BF16
-        self.w13 = bank.operand(bank.w13_weight, grad_rng)
-        self.w2 = bank.operand(bank.w2_weight, grad_rng)
+        bank.w13 = bank.operand(bank.w13_weight, grad_rng)
+        bank.w2 = bank.operand(bank.w2_weight, grad_rng)
         if plan is not None:
-            self.plan = plan
+            bank.plan = plan
             return plan
         peer = None
         if peer_tokens is not None:
@@ -230,18 +235,16 @@ class MoE(nn.Module):
                 mxfp8_training=False,
                 rounding_rng=grad_rng,
             )
-        self.plan = build_moe_plan(
+        bank.plan = build_moe_plan(
             device,
             group=group,
             activation=MoEActivation.SOFTCAPPED_SWIGLU,
             save_preactivation=save_preactivation,
             peer=peer,
         )
-        return self.plan
+        return bank.plan
 
     def forward(self, x: Tensor) -> Tensor:
-        if self.plan is None:
-            raise RuntimeError("prepare the Inkling-2 experts before running the model")
         rows = x.reshape(-1, x.size(-1))
         ids, scores = self.gate(rows)
-        return run_moe(self.plan, rows, ids, scores, self.w13, self.w2).view_as(x)
+        return self.experts(rows, ids, scores).view_as(x)

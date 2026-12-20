@@ -191,7 +191,6 @@ class MXFP4ExpertBank(FP4ExpertBank):
 class FP4Model(RoutedModel):
     """Decoders with frozen FP4 experts and MXFP8 input gradients."""
 
-    cp_attention_strategy = "all-gather"
     _compute = DType.MXFP4
 
     def configure_training(self, config: TrainingConfig) -> None:

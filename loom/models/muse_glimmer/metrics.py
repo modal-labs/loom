@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.gated_mlp import mlp_flops
+from loom.layers.head import head_flops
 from loom.layers.linear import linear_flops
 from loom.layers.transformer import attention_flops
 
@@ -36,11 +37,4 @@ def flop_count(c: MuseGlimmerTextConfig, batch: FlopBatch) -> FlopCount:
         mlp = mlp_flops(batch, width, c.intermediate_size, bool(attn.backward))
         total += attn + mlp
         grad = bool(mlp.backward)
-    return total + linear_flops(
-        batch,
-        width,
-        c.vocab_size,
-        rows=batch.tokens - len(batch.lengths),
-        input_grad=grad,
-        rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
-    )
+    return total + head_flops(batch, width, c.vocab_size, grad)

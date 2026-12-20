@@ -8,9 +8,9 @@ from typing import cast
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
+from .linear import active_factor, stack_factors
 
 
 class ExpertLoRA(nn.Module):
@@ -61,17 +61,6 @@ class ExpertLoRA(nn.Module):
     def lora_alpha(self) -> int:
         return self.rank
 
-    def _factor(self, name: str) -> Tensor:
-        """Narrow the rank axis while leaving the registered parameter at capacity."""
-        weight: Tensor = getattr(self, name)
-        axis = -2 if name.endswith("_A") else -1
-        if self.rank == weight.size(axis):
-            return weight
-        # An empty slice in a mixed bank must not create a zero Adam gradient.
-        if self.rank == 0:
-            weight = weight.detach()
-        return weight.narrow(axis, 0, self.rank)
-
     def adapter_for_slot(self, slot: int) -> ExpertLoRA:
         if not 0 <= slot < self.num_adapters:
             raise ValueError("expert LoRA slot out of range")
@@ -96,40 +85,30 @@ class ExpertLoRA(nn.Module):
         rank = reserved or max((bank.rank for bank in banks), default=0)
         if not rank:
             return None, None
-        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
-        if not reserved and len(banks) == 1:
-            return tuple(banks[0]._factor(name) for name in names), None
+        slots = None
+        if reserved or len(banks) > 1:
+            slots = routing.slots if routing else expert_ids.new_zeros(len(expert_ids))
+            if not reserved:
+                # Compact banks use only the adapters present across the EP group.
+                slots = torch.searchsorted(slots.new_tensor(active), slots)
 
-        def stacked(name: str) -> Tensor:
-            # Omit inactive leaves entirely so Adam receives None, not a zero
-            # gradient. A shared zero placeholder occupies each unused slot.
-            factors = []
-            for bank in banks:
-                tensor = bank._factor(name)
-                if bank.rank < rank:
-                    pad = (
-                        (0, 0, 0, rank - bank.rank)
-                        if name.endswith("_A")
-                        else (0, rank - bank.rank)
-                    )
-                    tensor = F.pad(tensor, pad)
-                factors.append(tensor)
+        def factor(name: str) -> Tensor:
+            axis = -2 if name.endswith("_A") else -1
+            if slots is None:
+                return active_factor(getattr(banks[0], name), rank, axis)
+            factors = [
+                active_factor(getattr(bank, name), bank.rank, axis, rank)
+                for bank in banks
+            ]
             if reserved and len(active) < self.num_adapters:
+                # Preserve graph slot IDs without attaching inactive leaves to autograd.
                 shape = list(getattr(self, name).shape)
-                shape[-2 if name.endswith("_A") else -1] = rank
+                shape[axis] = rank
                 full = [self.gate_A.new_zeros(shape)] * self.num_adapters
                 for slot, value in zip(active, factors, strict=True):
                     full[slot] = value
                 factors = full
-            return (
-                factors[0].unsqueeze(0) if len(factors) == 1 else torch.stack(factors)
-            )
+            return stack_factors(factors)
 
-        slots = (
-            routing.slots
-            if routing is not None
-            else expert_ids.new_zeros(expert_ids.size(0))
-        )
-        if not reserved:
-            slots = torch.searchsorted(slots.new_tensor(active), slots)
-        return tuple(stacked(name) for name in names), slots
+        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+        return tuple(factor(name) for name in names), slots

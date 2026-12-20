@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -15,7 +17,7 @@ from ..kernels.moe.routing.rows import CombineRows, DispatchRows
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
-from .mixed_lora import mixed_mlp, validate_mixed_lora
+from .mixed_lora import mixed_mlp, project_by_adapter, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
@@ -23,6 +25,11 @@ if TYPE_CHECKING:
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
     from ..kernels.rounding_rng import SeedGenerator
+
+    # The two projections, their biases and any LoRA factors travel together.
+    type _ExpertParams = tuple[
+        ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
+    ]
 
 
 def gated_moe_flops(
@@ -40,20 +47,10 @@ def gated_moe_flops(
     """Top-k router, experts and optional shared-outer LoRA."""
     tokens = batch.tokens
     routes = tokens * top_k
-    router = batch.gemm(
-        tokens,
-        router_width or width,
-        experts,
-        input_grad=input_grad,
-        weight_grad=batch.train_base,
-    )
+    router = linear_flops(batch, router_width or width, experts, input_grad=input_grad)
     projections = 2 if gated else 1
-    gate_up = batch.gemm(
-        routes,
-        width,
-        projections * intermediate,
-        input_grad=input_grad,
-        weight_grad=batch.train_base,
+    gate_up = linear_flops(
+        batch, width, projections * intermediate, rows=routes, input_grad=input_grad
     )
     rank = batch.lora.rank if expert_lora and batch.lora and batch.lora.train_mlp else 0
     if rank:
@@ -76,14 +73,6 @@ def gated_moe_flops(
     return router + gate_up + down
 
 
-def _invert(permutation: Tensor) -> Tensor:
-    inverse = torch.empty_like(permutation)
-    inverse.scatter_(
-        0, permutation, torch.arange(permutation.numel(), device=permutation.device)
-    )
-    return inverse
-
-
 def _project_source(
     rows: Tensor,
     lora: tuple[Tensor, ...],
@@ -91,13 +80,10 @@ def _project_source(
 ) -> Tensor:
     gate_a, _, up_a, _, _, _ = lora
     with torch.profiler.record_function("loom.moe.source_lora_A"):
+        weight = torch.cat((gate_a, up_a), dim=-2)
         if adapter_slots is not None:
-            from .mixed_lora import project_by_adapter
-
-            return project_by_adapter(
-                rows, torch.cat((gate_a, up_a), dim=1), adapter_slots
-            )
-        return project_lora_a(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
+            return project_by_adapter(rows, weight, adapter_slots)
+        return project_lora_a(rows, weight.to(rows.dtype))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -118,6 +104,42 @@ class MoEWorkspace:
     mxfp8_training: bool | None = None
     rounding_rng: SeedGenerator | None = None
     align_experts: bool = False
+
+    def _prepare(
+        self, device: torch.device, group: dist.ProcessGroup
+    ) -> tuple[NativePeerPlan, ReplicaPool]:
+        dims = self.tokens_per_rank, self.hidden, self.experts_per_rank, self.topk
+        if min(dims) <= 0 or self.lora_rank < 0:
+            raise ValueError(
+                "peer dimensions must be positive and LoRA rank nonnegative"
+            )
+        if (
+            self.compute not in (None, DType.BF16)
+            and not DType(self.compute).is_block_scaled
+        ):
+            raise ValueError("unsupported expert peer precision")
+
+        from ..hardware import require_peer_access, require_training_gpu
+        from ..kernels.moe.peer.native import prepare_native_peer_moe
+        from ..kernels.moe.peer.replicas import ReplicaPool
+
+        family = require_training_gpu(device)
+        require_peer_access(group.size())
+        peer_plan = prepare_native_peer_moe(
+            group,
+            device,
+            tokens=self.tokens_per_rank,
+            topk=self.topk,
+            hidden=self.hidden,
+            experts_per_rank=self.experts_per_rank,
+            rank=max(8, (self.lora_rank + 7) // 8 * 8),
+            mxfp8_training=self.mxfp8_training,
+            compute=DType.BF16 if family == "hopper" else self.compute,
+            stochastic_rounding=self.rounding_rng is not None,
+            rounding_rng=self.rounding_rng,
+            align_experts=self.align_experts,
+        )
+        return peer_plan, ReplicaPool(group, rounding_rng=peer_plan.rounding_rng)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -176,60 +198,19 @@ def build_moe_plan(
     activation = MoEActivation(activation)
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
-    if device.type != "cuda":
-        save_preactivation = None
     if group is not None and group.size() == 1:
         group = None
     if backend not in ("auto", "torch", "cute"):
         raise ValueError("backend must be auto, torch or cute")
     if group is not None and peer is None:
         raise ValueError("expert parallelism requires a peer workspace")
-    peer_plan = None
-    replicas = None
+    peer_plan = replicas = None
     if peer is not None:
         if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
-        if (
-            min(peer.tokens_per_rank, peer.hidden, peer.experts_per_rank, peer.topk)
-            <= 0
-            or peer.lora_rank < 0
-        ):
-            raise ValueError(
-                "peer dimensions must be positive and LoRA rank nonnegative"
-            )
-        from ..hardware import require_peer_access, require_training_gpu
-        from ..kernels.moe.peer.native import prepare_native_peer_moe
-        from ..kernels.moe.peer.replicas import ReplicaPool
-
-        if peer.compute not in (
-            None,
-            DType.BF16,
-            DType.MXFP8,
-            DType.MXFP4,
-            DType.NVFP4,
-            DType.FP8_BLOCK,
-        ):
-            raise ValueError("unsupported expert peer precision")
-        family = require_training_gpu(device)
-        require_peer_access(group.size())
-        peer_plan = prepare_native_peer_moe(
-            group,
-            device,
-            tokens=peer.tokens_per_rank,
-            topk=peer.topk,
-            hidden=peer.hidden,
-            experts_per_rank=peer.experts_per_rank,
-            rank=max(8, peer.lora_rank + (-peer.lora_rank % 8)),
-            mxfp8_training=peer.mxfp8_training,
-            compute=DType.BF16 if family == "hopper" else peer.compute,
-            stochastic_rounding=peer.rounding_rng is not None,
-            rounding_rng=peer.rounding_rng,
-            align_experts=peer.align_experts,
-        )
-        replicas = ReplicaPool(group, rounding_rng=peer_plan.rounding_rng)
+        peer_plan, replicas = peer._prepare(device, group)
         backend = "cute"
-
-    if backend == "auto":
+    elif backend == "auto":
         sm100 = (
             device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
         )
@@ -242,7 +223,7 @@ def build_moe_plan(
         group=group,
         activation=activation,
         ordered_bf16_sum=ordered_bf16_sum,
-        save_preactivation=save_preactivation,
+        save_preactivation=save_preactivation if device.type == "cuda" else None,
         _local_mlp=local_mlp,
         _backend=backend,
         _peer=peer_plan,
@@ -266,14 +247,12 @@ def run_moe(
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
     Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
-    squared ReLU) and down [E,H,I]. Each EP rank
-    owns a contiguous checkpoint interval. MoonEP-style balancing moves
-    execution and reduces guest gradients to those owners. Gate/up A and down B
-    are shared across experts. For mixed LoRA, stack all six factors on their
-    leading adapter axis and pass a nondecreasing slot ID per source token.
+    squared ReLU) and down [E,H,I]. EP balances execution across peers and
+    reduces guest gradients to the owners. Gate/up A and down B are shared
+    across experts. For mixed LoRA, stack all six factors on their leading
+    adapter axis and pass a nondecreasing slot ID per source token.
     """
-    local_mlp = plan._local_mlp
-    if local_mlp is None:
+    if plan._local_mlp is None:
         raise RuntimeError("MoE plan is closed")
     if not plan.activation.gated and lora is not None:
         raise ValueError("Routed LoRA factors require gated experts")
@@ -289,176 +268,114 @@ def run_moe(
         raise ValueError("ordered BF16 accumulation requires BF16 states")
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
-    if plan.group is not None and torch.is_grad_enabled() and not states.requires_grad:
+    group = plan.group
+    grad = torch.is_grad_enabled()
+    if group is not None and grad and not states.requires_grad:
         # A frozen source may still serve a remote owner. Every participant
         # must enter both collective adjoints.
         states = states.detach().requires_grad_()
     # Model.forward checks sorted slots once for the whole batch. Standalone
     # layer calls can pass hand-built banks and need their own validation.
-    batch = expert_batch(plan.group)
+    batch = expert_batch(group)
     if adapter_slots is not None and batch is None:
         validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
-    if batch is not None and batch.replay is not None and torch.is_grad_enabled():
+    params = gate_up, down, gate_up_bias, down_bias, lora
+    if grad and batch is not None and batch.replay is not None:
         output = batch.replay.run(
-            plan,
-            states,
-            expert_ids,
-            scores,
-            adapter_slots,
-            batch,
-            gate_up,
-            down,
-            gate_up_bias,
-            down_bias,
-            lora,
+            plan, states, expert_ids, scores, adapter_slots, batch, *params
         )
         if output is not None:
             return output
-    if plan.group is not None:
-        from ..kernels.moe.peer.native import PeerBank, native_peer_moe
-        from ..kernels.moe.peer.placement import place_routes
-        from ..kernels.moe.peer.replicas import ExpertReload, replicate_experts
-        from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+    save = plan.save_preactivation if grad else None
+    adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
+    if group is None:
+        mlp = mixed_mlp if adapter_slots is not None else plan._local_mlp
+        return _grouped_routes(
+            plan, states, expert_ids, scores, params, adapter_slots, adapters, save, mlp
+        )
 
-        peer, pool = plan._peer, plan._replicas
-        assert peer is not None and pool is not None
-        view = peer.for_tokens(states.size(0))
-        view.save_preactivation = (
-            plan.save_preactivation if torch.is_grad_enabled() else None
-        )
-        max_routes = (
-            batch.max_tokens * expert_ids.size(1)
-            if batch is not None
-            else peer.route.max_slots
-        )
-        adapters = 1
-        if adapter_slots is not None:
-            assert lora is not None
-            adapters = lora[0].size(0)
-        capture = peer.capture
-        placement = place_routes(
-            expert_ids,
-            gate_up.shape[0] * plan.group.size(),
-            plan.group,
-            max_routes,
-            adapters=adapters,
-            adapter_slots=adapter_slots,
-            alignment=128 if peer.align_experts else 1,
-            live_tokens=capture.live_tokens if capture is not None else None,
-            max_tokens=capture.max_tokens if capture is not None else None,
-        )
-        view.reload = ExpertReload.for_trainable(
-            pool, placement.replicas, gate_up, down
-        )
-        gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
-            placement.replicas,
-            pool,
-            gate_up,
-            down,
-            gate_up_bias,
-            down_bias,
-            lora,
-            reload=view.reload,
-        )
-        # Trainable MXFP8 uses independent vertical casts for the FP32 dW GEMM.
-        if isinstance(gate_up, MXFP8TrainingWeight) != isinstance(
-            down, MXFP8TrainingWeight
-        ):
-            raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
-        if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
-            return native_peer_moe(
-                states,
-                expert_ids,
-                scores.float(),
-                gate_up,
-                down,
-                plan=view,
-                placement=placement,
-                activation=plan.activation,
-                ordered_bf16_sum=plan.ordered_bf16_sum,
-                lora=lora,
-                adapter_slots=adapter_slots,
-                gate_up_bias=gate_up_bias,
-                down_bias=down_bias,
-            )
-    options: dict[str, Any] = {"activation": plan.activation}
-    if plan.save_preactivation is not None and torch.is_grad_enabled():
-        options["save_preactivation"] = plan.save_preactivation
-    if adapter_slots is not None:
-        options["backend"] = plan.backend
-        local_mlp = mixed_mlp
-    if gate_up_bias is not None:
-        options["gate_up_bias"] = gate_up_bias
-    if down_bias is not None:
-        options["down_bias"] = down_bias
-    if plan.group is not None:
-        from ..kernels.moe.peer.nvlink import peer_moe
+    from ..kernels.moe.peer.native import PeerBank, native_peer_moe
+    from ..kernels.moe.peer.nvlink import peer_moe
+    from ..kernels.moe.peer.placement import place_routes
+    from ..kernels.moe.peer.replicas import ExpertReload, replicate_experts
+    from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
-        view.route.gate_chunk_rows = view.gate_chunk_rows
-        view.route.gather_stream = view.projection_stream
-        return peer_moe(
-            states,
-            expert_ids,
-            scores.float(),
-            gate_up,
-            down,
-            plan=view.route,
-            checkpoint_routes=view.checkpoint_routes,
-            placement=placement,
-            lora=lora,
-            local_mlp=local_mlp,
-            options=options,
-            ordered_bf16_sum=plan.ordered_bf16_sum,
-            adapter_slots=adapter_slots,
-        )
-    return _grouped_routes(
+    peer, pool = plan._peer, plan._replicas
+    assert peer is not None and pool is not None
+    view = peer.for_tokens(states.size(0))
+    view.save_preactivation = save
+    capture = view.capture
+    max_routes = (
+        batch.max_tokens * expert_ids.size(1)
+        if batch is not None
+        else peer.route.max_slots
+    )
+    placement = place_routes(
+        expert_ids,
+        gate_up.shape[0] * group.size(),
+        group,
+        max_routes,
+        adapters=adapters,
+        adapter_slots=adapter_slots,
+        alignment=128 if peer.align_experts else 1,
+        live_tokens=capture.live_tokens if capture is not None else None,
+        max_tokens=capture.max_tokens if capture is not None else None,
+    )
+    view.reload = ExpertReload.for_trainable(pool, placement.replicas, gate_up, down)
+    gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
+        placement.replicas, pool, *params, reload=view.reload
+    )
+    if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
+        kernel = partial(native_peer_moe, gate_up=gate_up, down=down)
+    elif isinstance(gate_up, MXFP8TrainingWeight) and isinstance(
+        down, MXFP8TrainingWeight
+    ):
+        kernel = partial(peer_moe, gate_up=gate_up, down=down)
+    else:
+        raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
+    return kernel(
         states,
         expert_ids,
-        scores,
-        gate_up,
-        down,
-        plan=plan,
+        scores.float(),
+        plan=view,
+        placement=placement,
+        activation=plan.activation,
+        ordered_bf16_sum=plan.ordered_bf16_sum,
         lora=lora,
         adapter_slots=adapter_slots,
-        local_mlp=local_mlp,
-        options=options,
+        gate_up_bias=gate_up_bias,
+        down_bias=down_bias,
     )
 
 
 def _grouped_routes(
+    plan: MoEPlan,
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
-    *,
-    plan: MoEPlan,
-    lora: tuple[Tensor, ...] | None,
+    params: _ExpertParams,
     adapter_slots: Tensor | None,
+    adapters: int,
+    save: DType | None,
     local_mlp: Callable[..., Tensor],
-    options: dict[str, Any],
 ) -> Tensor:
     """Group local rows by expert and adapter, then restore token order."""
-
-    adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
+    gate_up, down, gate_up_bias, down_bias, lora = params
+    options: dict[str, object] = {}
     top_k = expert_ids.size(1)
-    keys = (
-        expert_ids
-        if adapter_slots is None
-        else expert_ids.long() * adapters + adapter_slots[:, None]
-    )
+    keys = expert_ids
+    if adapter_slots is not None:
+        keys = expert_ids.long() * adapters + adapter_slots[:, None]
     values, order = keys.flatten().sort(stable=True)
     boundaries = torch.arange(
         1, gate_up.shape[0] * adapters + 1, device=expert_ids.device
     )
     ends = torch.searchsorted(values, boundaries).int()
-    slot_inverse = _invert(order)
+    slot_inverse = torch.empty_like(order)
+    slot_inverse.scatter_(0, order, torch.arange(order.numel(), device=order.device))
     if adapter_slots is not None:
-        options["adapter_ends"] = ends
-    expert_ends = ends[adapters - 1 :: adapters].contiguous()
-
-    def dispatch(rows: Tensor) -> Tensor:
-        return DispatchRows.apply(rows, order // top_k, slot_inverse, top_k)
+        options.update(backend=plan.backend, adapter_ends=ends)
+        ends = ends[adapters - 1 :: adapters].contiguous()
 
     def combine(returned: Tensor) -> Tensor:
         if plan.ordered_bf16_sum:
@@ -474,29 +391,37 @@ def _grouped_routes(
         options["local_routes"] = order, slot_inverse, top_k
     # A narrow W2 input is cheaper to keep than the per-route output.
     # This applies equally to packed bases, full tuning and mixed adapters.
-    if (
+    replay_down = (
         plan.backend == "cute"
-        and "save_preactivation" in options
-        and states.size(0)
+        and save is not None
+        and states.size(0) > 0
         and scores.requires_grad
         and down.shape[-1] < down.shape[-2]
-    ):
+    )
+    if replay_down:
         options["combine"] = combine
     with torch.profiler.record_function("loom.moe.dispatch"):
-        local_x = states if fuse_local else dispatch(states)
-        local_a = dispatch(reduced) if reduced is not None else None
+        local_x, local_a = states, None
+        if not fuse_local or reduced is not None:
+            tokens = order // top_k
+            if not fuse_local:
+                local_x = DispatchRows.apply(states, tokens, slot_inverse, top_k)
+            if reduced is not None:
+                local_a = DispatchRows.apply(reduced, tokens, slot_inverse, top_k)
     local_y = local_mlp(
         local_x,
-        expert_ends,
+        ends,
         gate_up,
         down,
+        gate_up_bias=gate_up_bias,
+        down_bias=down_bias,
+        activation=plan.activation,
+        save_preactivation=save,
         lora=lora,
         shared_reduced=local_a,
         **options,
     )
-    if "combine" in options:
-        return local_y
-    return combine(local_y)
+    return local_y if replay_down else combine(local_y)
 
 
 def reduce_shared_lora_grads(

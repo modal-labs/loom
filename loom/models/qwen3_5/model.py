@@ -13,7 +13,8 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.gated_mlp import mlp_flops
-from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
+from loom.layers.head import head_flops
+from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.numerics import DType
 
 from ..base import Model, run_layer
@@ -146,7 +147,6 @@ class TextDecoder(Decoder):
 
 class Qwen3_5(Model):
     lm_head: nn.Linear | LoRALinear
-    cp_attention_strategy = "all-gather"
     lora_attention_targets: tuple[str, ...] = (
         "q_proj",
         "k_proj",
@@ -269,14 +269,7 @@ class Qwen3_5(Model):
             mlp = self._mlp_flops(batch, bool(attn.backward))
             count += attn + mlp
             grad = bool(mlp.backward)
-        return count + linear_flops(
-            batch,
-            c.hidden_size,
-            c.vocab_size,
-            rows=batch.tokens - len(batch.lengths),
-            input_grad=grad,
-            rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
-        )
+        return count + head_flops(batch, c.hidden_size, c.vocab_size, grad)
 
     def _attention_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         return gated_attention_flops(self.backbone.config, batch, input_grad)

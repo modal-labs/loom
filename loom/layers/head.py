@@ -14,12 +14,27 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..block_scaled_tensor import BlockScaledTensor
+from ..flops import FlopBatch, FlopCount
 from .adapter_routing import (
     AdapterRouting,
     current_adapter_routing,
     use_adapter_routing,
 )
-from .linear import Linear, LoRALinear, can_bypass_forward
+from .linear import Linear, LoRALinear, can_bypass_forward, linear_flops
+
+
+def head_flops(
+    batch: FlopBatch, width: int, vocab_size: int, input_grad: bool
+) -> FlopCount:
+    """Each document's last token has no next-token target."""
+    return linear_flops(
+        batch,
+        width,
+        vocab_size,
+        rows=batch.tokens - len(batch.lengths),
+        input_grad=input_grad,
+        rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
+    )
 
 
 def validate_head(width: int, vocab_size: int | None, softcap: float | None) -> int:

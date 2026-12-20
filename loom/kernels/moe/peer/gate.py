@@ -30,10 +30,10 @@ from loom.numerics import DType
 
 from ...quack import round_bf16
 from ...triton_utils import next_power_of_2
-from ..weights.blockscaled import NativePeerWeight
+from ..weights.blockscaled import NativeMXFP8Weight, NativePeerWeight
 from ..weights.mxfp8_training import _scale_index
 from .nvlink import PeerPlan
-from .pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
 from .rows import pack_source_rows, record_layout
 
 
@@ -259,6 +259,21 @@ def local_gate_up(
     out = x.new_empty((order.numel(), bank.shape[1]))
     _gate_up(operands, cu, bank, out)
     return out
+
+
+def project_mxfp8_waves(
+    x: torch.Tensor,
+    bank: NativeMXFP8Weight,
+    waves: GateWaves,
+    cast_rows: Callable[
+        [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    ],
+) -> torch.Tensor:
+    def project(rows: torch.Tensor, local: torch.Tensor, out: torch.Tensor) -> None:
+        q, scales = cast_rows(rows, local)
+        _gate_up((q, scales, None), local, bank, out, chunk_rows=rows.size(0))
+
+    return project_waves(x, bank.shape[1], waves, project)
 
 
 def _gate_up(

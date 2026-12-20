@@ -10,45 +10,33 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.context import DecoderContext, contiguous_context
+from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
-from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
-from loom.layers.moe import gated_moe_flops
 from loom.numerics import DType
 
-from ..base import _count_expert_rows, run_layer
-from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
+from ..base import run_layer
+from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
-    from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
-class MoE(nn.Module):
+class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
-        super().__init__()
         h, mid = c.hidden_size, c.moe_intermediate_size
-        self.gate = SigmoidRouter(
-            h, c.n_routed_experts, c.num_experts_per_tok, c.routed_scaling_factor
-        )
-        self.shared_experts = GatedMLP(h, mid, c.activation)
         bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
         start, stop = bank.expert_range
         bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
         bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
         bank.activation = c.activation
-        self.experts = bank
-
-    def forward(self, x: Tensor, routing: LayerRouting) -> Tensor:
-        rows = x.flatten(0, 1)
-        scores, ids = self.gate(rows, routing)
-        shared = self.shared_experts(rows)
-        return (shared + self.experts(rows, ids, scores)).view_as(x)
+        super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
 
 class Layer(nn.Module):
@@ -141,7 +129,6 @@ class Decoder(nn.Module):
 
 
 class Glm5(RoutedModel):
-    cp_attention_strategy = "all-gather"
     lora_attention_targets = (
         "self_attn.q_a_proj",
         "self_attn.q_b_proj",
@@ -193,10 +180,6 @@ class Glm5(RoutedModel):
                 excluded.add(layer.mlp.gate.e_score_correction_bias)
         return excluded
 
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        attach_configured_lora(self, configs, expert_bank=True)
-        self.attach_expert_lora(configs)
-
     def configure_training(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:
             raise ValueError("GLM-5.3 uses BF16 experts")
@@ -210,27 +193,6 @@ class Glm5(RoutedModel):
                 module.recompute_gate = self._save_preactivation is not None
         if config.parallelism.ep == 1:
             self._prepare_experts()
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [
-                layer.mlp.gate
-                for layer in self.decoder_layers()
-                if isinstance(layer.mlp, MoE)
-            ],
-            self.config.n_routed_experts,
-            indices_slot=1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
 
     def forward_hidden(
         self,
@@ -272,7 +234,6 @@ class Glm5(RoutedModel):
         c, lora = self.config, batch.lora
         h = c.hidden_size
         attn = lora.rank if lora and lora.train_attn else 0
-        mlp = lora.rank if lora and lora.train_mlp else 0
         grad = batch.train_base
         total = FlopCount()
 
@@ -298,25 +259,7 @@ class Glm5(RoutedModel):
                 total += mla_flops(batch, c, i, grad, attn)
             grad = grad or bool(attn)
             total += hc(grad)
-            mid = c.intermediate_size
-            if i >= c.first_k_dense_replace:
-                mid = c.moe_intermediate_size
-                total += gated_moe_flops(
-                    batch,
-                    width=h,
-                    intermediate=mid,
-                    experts=c.n_routed_experts,
-                    top_k=c.num_experts_per_tok,
-                    input_grad=grad,
-                )
-            up = linear_flops(batch, h, mid, input_grad=grad, rank=mlp)
-            grad = grad or bool(mlp)
-            total += up + up + linear_flops(batch, mid, h, input_grad=grad, rank=mlp)
-        return total + linear_flops(
-            batch,
-            h,
-            c.vocab_size,
-            input_grad=grad,
-            rows=batch.tokens - len(batch.lengths),
-            rank=lora.rank if lora and lora.train_unembed else 0,
-        )
+            mlp = layer.mlp.flop_count(batch, grad)
+            total += mlp
+            grad = bool(mlp.backward)
+        return total + head_flops(batch, h, c.vocab_size, grad)

@@ -13,7 +13,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ...numerics import DType
-from ..activation.gated import _gate_terms, _swiglu
+from ..activation.gated import _gate_terms, _swiglu, gated_activation
 from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..autograd import Function, FunctionCtx
 
@@ -201,24 +201,29 @@ class _CheckpointedActivation(Function):
         return dpre, dg, du, None, None, dda, None
 
 
-def checkpointed_activation(
+def expert_activation(
     pre: Tensor,
-    gate: Tensor | None,
-    up: Tensor | None,
     activation: str,
-    dtype: DType,
+    save_preactivation: DType | None,
     *,
+    deltas: tuple[Tensor, Tensor] | None = None,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
-    """Save one interleaved gate/up tensor and replay the down adapter input."""
-    if dtype not in (DType.MXFP8, DType.BF16):
+    """Apply the pointwise expert activation and optionally checkpoint down-A."""
+    if activation == "clamped_relu2":
+        from ..activation.relu2 import clamped_relu2
+
+        return clamped_relu2(pre, save_preactivation)
+    if save_preactivation is None:
+        return gated_activation(pre, *(deltas or ()), activation=activation), None
+    gate = up = None
+    if save_preactivation not in (DType.MXFP8, DType.BF16):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
     if pre.ndim != 2 or pre.size(1) % 2:
         raise ValueError("expected interleaved [rows, 2 * intermediate] gate/up")
-    if (gate is None) != (up is None):
-        raise ValueError("gate and up LoRA residuals must be supplied together")
-    if gate is not None and up is not None:
+    if deltas is not None:
+        gate, up = deltas
         if gate.shape != up.shape or gate.shape != (pre.size(0), pre.size(1) // 2):
             raise ValueError("gate/up residuals must match the projection halves")
         gate, up = gate.contiguous(), up.contiguous()
@@ -238,6 +243,6 @@ def checkpointed_activation(
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, dtype, down_a, offsets
+            pre.contiguous(), gate, up, activation, save_preactivation, down_a, offsets
         )
     return act, low[:, :rank] if low is not None else None
