@@ -18,12 +18,8 @@ import torch.distributed as dist
 from torch import nn
 from torch.profiler import ProfilerActivity, profile, supported_activities
 
-from .engine import (
-    Microbatch,
-    _order_step_documents,
-    context_token_counts,
-    train_step,
-)
+from ._sft import train_step
+from .engine import Microbatch, _order_step_documents, context_token_counts
 
 # Autograd can execute backward and checkpoint recomputation on worker threads.
 _cpu_operator_traces: set[object] = set()

@@ -26,11 +26,12 @@ from torch.nn.parallel import DistributedDataParallel
 import loom.engine
 import loom.train
 from loom import LoRAConfig, Parallelism
+from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
-from loom.engine import Microbatch, PackedDocuments, train_step
+from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
-from loom.train import Trainer, TrainingConfig, sft_step
+from loom.train import Trainer, TrainingConfig
 
 
 def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:

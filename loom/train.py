@@ -1,4 +1,4 @@
-"""Shared training setup, warmup and step metrics."""
+"""Training setup, microbatch execution and optimizer updates."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from torch.distributed.tensor import DTensor
 from .engine import (
     Microbatch,
     StepMetrics,
-    StepResult,
     _deterministic_training,
     _document_routing,
     _forward_batch,
@@ -35,7 +34,6 @@ from .engine import (
     _training_group,
     _validate_inputs,
     prepare_microbatch,
-    train_step,
 )
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
@@ -821,58 +819,6 @@ def _count_targets(batch: dict, slots: int) -> Tensor:
         valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
         counts.scatter_add_(0, ids, valid)
     return counts
-
-
-def sft_step(trainer: Trainer, microbatches: Sequence[Microbatch]) -> StepResult:
-    """Time a standalone optimizer step with a single global token mean."""
-    _require_idle(trainer)
-    adapters = getattr(trainer.model, "lora_adapters", ())
-    if any(c is not None and c.scale != 1 for c in adapters):
-        raise ValueError("Adapters with alpha != rank step through Trainer.optim_step")
-    try:
-        return train_step(
-            trainer.model,
-            trainer.optimizer,
-            microbatches,
-            head_chunk_size=trainer.head_chunk_size,
-            context_group=trainer.context_group,
-        )
-    finally:
-        # A failed step must not block the next one with its own gradients.
-        trainer.zero_grad()
-
-
-def warmup(trainer: Trainer, microbatches: Sequence[Microbatch]) -> None:
-    """Compile a complete SFT step without changing weights, optimizer or RNG state."""
-    _require_idle(trainer)
-    with temporary_update(trainer.model, trainer.optimizer) as scratch:
-        train_step(
-            trainer.model,
-            scratch,
-            microbatches,
-            head_chunk_size=trainer.head_chunk_size,
-            context_group=trainer.context_group,
-        )
-
-
-def _require_idle(trainer: Trainer) -> None:
-    if trainer._writer is not None:
-        trainer._writer.fence(range(len(trainer._params)))
-    pending = any(
-        p.grad is not None
-        for group in trainer.optimizer.param_groups
-        for p in group["params"]
-    )
-    if trainer._group is not None:
-        # An adapter may have gradients on one replica only. Agree before a
-        # peer enters the step's collectives.
-        status = trainer._counts.new_tensor(pending)
-        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=trainer._group)
-        pending = bool(status.item())
-    if pending:
-        raise RuntimeError(
-            "Finish or discard accumulated gradients before a standalone step"
-        )
 
 
 @contextmanager

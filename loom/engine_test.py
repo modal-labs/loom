@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss
 from loom.engine import (
     Microbatch,
@@ -16,11 +17,10 @@ from loom.engine import (
     _align_packed_batch,
     _deterministic,
     _deterministic_training,
-    train_step,
 )
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.head import chunked_target_logprobs
-from loom.train import Trainer, TrainingConfig, sft_step, temporary_update
+from loom.train import Trainer, TrainingConfig, temporary_update
 
 
 class TokenClassifier(nn.Module):

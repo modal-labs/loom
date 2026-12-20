@@ -7,12 +7,13 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
+from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, run_cpu_workers
-from loom.engine import Microbatch, train_step
+from loom.engine import Microbatch
 from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
-from loom.train import Trainer, sft_step, training_optimizer
+from loom.train import Trainer, training_optimizer
 from loom.training_state import TrainingState
 
 # DCP warns about single-process mode even with an explicit no_dist=True.

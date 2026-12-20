@@ -72,9 +72,10 @@ def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:
 
 @pytest.mark.gpu(sm=(100, 103))
 def test_mixed_adapter_swap_matches_exact_ranks(tmp_path: Path) -> None:
+    from loom._sft import sft_step
     from loom.checkpoint import save_adapter
     from loom.engine import Microbatch
-    from loom.train import Trainer, TrainingConfig, sft_step
+    from loom.train import Trainer, TrainingConfig
 
     adapters = [LoRAConfig(4, train_mlp=False, train_unembed=False), LoRAConfig(8)]
     torch.manual_seed(17)
