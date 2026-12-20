@@ -29,12 +29,15 @@ except ImportError:
 
 @unique
 class RoundingStream(IntEnum):
-    STANDALONE = 0
-    ADJOINT = 0x10
-    EXPERT_GRAD = 0x11
-    LINEAR_GRAD = 0x12
-    WIRE = 0x20
-    BF16_GRAD = 0x30
+    """Stable operation IDs (0 <= ID < 256) used to derive Philox streams."""
+
+    STANDALONE = 0  # Default for direct calls to RoundingKey.draws().
+    ADJOINT = 0x10  # Requantize transposed NVFP4 expert weights to MXFP8 for dX.
+    EXPERT_GRAD = 0x11  # Cast expert projection output gradients (dY) to MXFP8.
+    LINEAR_GRAD = 0x12  # Cast dense projection output gradients (dY) to MXFP8.
+    WIRE = 0x20  # Pack gradients as MXFP8 for FSDP or ZeRO-1 reduce-scatter.
+    BF16_GRAD = 0x30  # Round accumulated gradients to BF16 after each microbatch.
+    ZERO_REDUCE = 0x31  # Round ZeRO-1 replica averages to BF16 after reduce-scatter.
 
 
 if triton is not None:

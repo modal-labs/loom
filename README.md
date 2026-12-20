@@ -209,7 +209,8 @@ Both `preact_*` policies keep attention state and any routing metadata. MXFP8 co
 
 ### Optimizer state
 
-Full fine-tuning uses stochastic rounding for BF16 gradient accumulation.
+Full fine-tuning uses stochastic rounding for BF16 gradient accumulation
+and shards FP32 master weights and AdamW moments across replicas (ZeRO-1).
 LoRA gradients stay in FP32.
 
 `--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW

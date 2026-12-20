@@ -1,4 +1,4 @@
-"""Communication for the flat, rank-major buffers of one FSDP2 unit."""
+"""Rank-major weight and gradient communication for FSDP2 and ZeRO-1."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ class _Wire:
         *,
         key: RoundingKey | None = None,
         site: str = "",
+        keys: list[RoundingKey | None] | None = None,
     ) -> None:
         self.widths: list[int] = []
         self.wire_widths: list[int] = []
@@ -53,6 +54,7 @@ class _Wire:
             # 32 values would straddle a parameter boundary.
             if (
                 self.dtypes
+                and keys is None
                 and self.dtypes[-1] == kind
                 and (not quantize or self.widths[-1] % (32 * dtype.itemsize) == 0)
             ):
@@ -63,11 +65,17 @@ class _Wire:
                 self.wire_widths.append(wire_bytes(n) if quantize else width)
                 self.dtypes.append(kind)
 
-        # Each packed region launches a separate stochastic cast.
-        self.keys = [
-            key.site(f"{site}:{i}") if key is not None and dtype is not None else None
-            for i, dtype in enumerate(self.dtypes)
-        ]
+        # ZeRO-1 supplies per-parameter keys because the active set can change.
+        self.keys = (
+            keys
+            if keys is not None
+            else [
+                key.site(f"{site}:{i}")
+                if key is not None and dtype is not None
+                else None
+                for i, dtype in enumerate(self.dtypes)
+            ]
+        )
 
     def pack(self, tensor: Tensor, rows: int) -> Tensor:
         raw = tensor.view(torch.uint8).view(rows, -1)
@@ -106,9 +114,9 @@ class _Wire:
             target.copy_(part.view(torch.uint8))
 
 
-class _AllGather(DefaultAllGather):
-    def __init__(self, wire: _Wire) -> None:
-        self.wire = wire
+class MXFP8AllGather(DefaultAllGather):
+    def __init__(self, shards: list[tuple[int, torch.dtype, bool]]) -> None:
+        self.wire = _Wire(shards)
 
     def __call__(
         self,
@@ -124,9 +132,16 @@ class _AllGather(DefaultAllGather):
         self.wire.unpack(received, output_tensor, reduce=False)
 
 
-class _MXFP8AllToAll(DefaultAllocMixin, ReduceScatter):
-    def __init__(self, wire: _Wire) -> None:
-        self.wire = wire
+class MXFP8ReduceScatter(DefaultAllocMixin, ReduceScatter):
+    def __init__(
+        self,
+        shards: list[tuple[int, torch.dtype, bool]],
+        *,
+        key: RoundingKey | None = None,
+        site: str = "",
+        keys: list[RoundingKey | None] | None = None,
+    ) -> None:
+        self.wire = _Wire(shards, key=key, site=site, keys=keys)
 
     def __call__(
         self,
@@ -183,12 +198,13 @@ def install_fsdp_collectives(
             if p.requires_grad:
                 scatter.append((n, mp.reduce_dtype or p.grad_dtype or dtype, rs))
         if any(ag for _, _, ag in gather):
-            module.set_custom_all_gather(_AllGather(_Wire(gather)))
+            module.set_custom_all_gather(MXFP8AllGather(gather))
         if any(rs for _, _, rs in scatter):
             if key is None or key.device != group.device:
                 raise ValueError(
                     "MXFP8 reduce-scatter needs a RoundingKey on the model device"
                 )
             module.set_force_sum_reduction_for_comms(True)
-            wire = _Wire(scatter, key=key, site=f"fsdp:{module_name}:{i}")
-            module.set_custom_reduce_scatter(_MXFP8AllToAll(wire))
+            module.set_custom_reduce_scatter(
+                MXFP8ReduceScatter(scatter, key=key, site=f"fsdp:{module_name}:{i}")
+            )

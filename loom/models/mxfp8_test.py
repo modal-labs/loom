@@ -31,7 +31,7 @@ def test_training_precision_is_independent_of_storage_and_transport(
     configure_mxfp8_training(model, enabled=True)
     assert dict(model.named_parameters()) == original
     assert all(bank.training_grad_key is not None for bank in model.expert_banks())
-    layout = Parallelism(num_gpus=2, fsdp=2)
+    layout = Parallelism(num_gpus=4, fsdp=2)
     policies = configure_parameter_numerics(model, parallelism=layout)
     prefix = "model.language_model.layers.0."
     for name in (
@@ -41,10 +41,10 @@ def test_training_precision_is_independent_of_storage_and_transport(
     ):
         policy = policies[prefix + name]
         assert policy.storage == policy.gradient == DType.BF16
+        assert policy.forward_all_gather == DType.BF16
+        assert policy.gradient_reduce_scatter == DType.FP32
+        assert policy.gradient_all_reduce is None
         assert policy.forward == policy.backward == DType.MXFP8
-    qkv = policies[prefix + "linear_attn.in_proj_qkv.weight"]
-    assert qkv.forward_all_gather == DType.BF16
-    assert qkv.gradient_reduce_scatter == DType.FP32
     for name in (
         "lm_head.weight",
         prefix + "mlp.gate.weight",

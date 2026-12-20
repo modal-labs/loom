@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
@@ -25,6 +24,7 @@ from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
 from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
+from .optimizer.sharding import OptimizerShard, gather_weights, local
 from .parallelism import expert_shards
 
 
@@ -73,7 +73,10 @@ class TrainingState:
                 # Preserve the optimizer's sharding on load, including when
                 # the destination for every FP32 state tensor is on the host.
                 offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
+                master = isinstance(shadow, MasterAdamW) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
+                if isinstance(shadow, MasterAdamW):
+                    param = shadow.state_parameter(param)
                 device = (
                     "cpu"
                     if host_master or (type(param) is nn.Parameter and not sharded)
@@ -83,7 +86,7 @@ class TrainingState:
                     adam_state(
                         param,
                         group,
-                        master=isinstance(shadow, MasterAdamW),
+                        master=master,
                         staging=device,
                         offload_optimizer_state=offload,
                     )
@@ -107,11 +110,13 @@ class TrainingState:
             # can shard the expert axis again, or shard a projection dimension.
             # Prepend EP so DCP computes global offsets in checkpoint order.
             assert inner.mesh_dim_names is not None
-            ranks = torch.arange(dist.get_world_size(), device="cpu")
+            # The optimizer can transpose the replica and compute axes.
+            owners = torch.arange(ep.group.size(), device="cpu")
+            ranks = inner.mesh.unsqueeze(-1) - ep.group.rank() + owners
             return DeviceMesh.from_group(
                 [ep.group, *inner.get_all_groups()],
                 device,
-                ranks.view(*inner.shape, ep.group.size()).movedim(-1, 0),
+                ranks.movedim(-1, 0),
                 mesh_dim_names=("ep", *inner.mesh_dim_names),
             )
 
@@ -171,15 +176,39 @@ class TrainingState:
                     key = name + suffix
                     weights[key] = view(model[key], owner)
                 continue
-            weights[name] = view(model[name], value)
+            owner = value
+            weight = value
+            if isinstance(self.optimizer, MasterAdamW) and name in moments:
+                owner = self.optimizer.state_parameter(value)
+                if value.dtype == torch.float32 and self.optimizer.needs_master(value):
+                    weight = owner
+            weights[name] = view(model[name], weight)
             if name in moments:
                 moments[name] = {
-                    key: view(moment, value, scalar=key == "step")
+                    key: view(moment, owner, scalar=key == "step")
                     if isinstance(moment, torch.Tensor)
                     else moment
                     for key, moment in moments[name].items()
                 }
         return weights, {**optimizer, "state": moments}
+
+    def _compressed_fp32(
+        self,
+    ) -> Iterator[tuple[list[str], torch.Tensor, OptimizerShard]]:
+        if not isinstance(self.optimizer, MasterAdamW) or not self.optimizer.shards:
+            return
+        # Every alias of a tied weight must checkpoint the same exact value.
+        shards = self.optimizer.shards
+        aliases = {}
+        for name, param in self.model.named_parameters(remove_duplicate=False):
+            if (
+                param.dtype == torch.float32
+                and param in shards
+                and shards[param].mxfp8_gather
+            ):
+                aliases.setdefault(param, []).append(name)
+        for param, names in aliases.items():
+            yield names, param, shards[param]
 
     def _shared_readers(self) -> Iterator[tuple[str, torch.Tensor]]:
         model = self.model
@@ -192,7 +221,16 @@ class TrainingState:
         # Keep the same schema when DCP reshards between plain and FSDP models,
         # even before the first update or when a rank has unused parameters.
         opt = self._adam_template(moments=True)
+        # The FP32 model key always holds the exact weight, even when ZeRO-1
+        # keeps a decoded compute copy. This lets DCP change sharding on resume.
+        masters = {}
+        for names, param, shard in self._compressed_fp32():
+            master = opt.state[param].pop("master")
+            if not self.optimizer.state.get(param):
+                local(master).copy_(shard.view(param.detach()))
+            masters.update(dict.fromkeys(names, master))
         model_state, optimizer_state = get_state_dict(self.model, opt)
+        model_state.update(masters)
         model_state, optimizer_state = self._expert_views(
             model_state, optimizer_state, loading=False
         )
@@ -232,14 +270,26 @@ class TrainingState:
         )
         # DCP finished the writer's reads before handing us the state dict.
         model_state.update(self._shared_readers())
-        set_model_state_dict(self.model, model_state)
-        opt = self._adam_template(moments=False)
         # Drop dormant placeholders before Adam installs the restored tensors.
         active = {
             key: entry
             for key, entry in saved["state"].items()
             if entry["step"].item() != -1
         }
+        for names, param, shard in self._compressed_fp32():
+            name = names[0]
+            master = model_state[name]
+            if name in active:
+                active[name]["master"] = master
+            else:
+                # Before its first update the weight has never been compressed.
+                shard = replace(shard, mxfp8_gather=False)
+            shard.view(param.detach()).copy_(local(master))
+            weight = param.detach()
+            gather_weights([weight], {weight: shard}, shard.group)
+            model_state.update(dict.fromkeys(names, weight))
+        set_model_state_dict(self.model, model_state)
+        opt = self._adam_template(moments=False)
         set_optimizer_state_dict(
             self.model,
             opt,

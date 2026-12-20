@@ -17,6 +17,7 @@ from .layers.expert_lora import ExpertLoRA
 from .layers.host_embedding import MXFP8Embedding
 from .layers.linear import _LinearFactors
 from .numerics import DType, ParameterNumerics
+from .optimizer.accumulation import full_fine_tuning
 from .parallelism import Parallelism, expert_shards
 
 
@@ -34,6 +35,7 @@ _WIRE_FIELDS = ("forward_all_gather", "gradient_reduce_scatter")
 def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Weight]:
     from .fsdp import local_parameters
 
+    full = full_fine_tuning(model)
     operands = {}
     local = local_parameters(model, parallelism) if parallelism.fsdp > 1 else set()
     sharded = (
@@ -113,7 +115,15 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             parallelism.fsdp if gathered else parallelism.ep if param in sharded else 1
         )
         replicas = parallelism.num_gpus // degree
-        reduction = DType.FP32 if gathered and gradient is not None else gradient
+        distributed = full and param.ndim > 0 and replicas > 1 and param.requires_grad
+        # Native hybrid FSDP already reduced across replicas if the caller
+        # applied a 2D mesh before building the optimizer.
+        scatter = distributed and not (
+            isinstance(param, DTensor) and param.device_mesh.ndim == 2
+        )
+        reduction = (
+            DType.FP32 if (gathered or scatter) and gradient is not None else gradient
+        )
         weights[name] = _Weight(
             param,
             ParameterNumerics(
@@ -122,9 +132,9 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                 backward=backward,
                 master=DType.FP32 if param.requires_grad else None,
                 gradient=gradient,
-                forward_all_gather=storage if gathered else None,
-                gradient_reduce_scatter=reduction if gathered else None,
-                gradient_all_reduce=reduction if replicas > 1 else None,
+                forward_all_gather=storage if gathered or distributed else None,
+                gradient_reduce_scatter=reduction if gathered or scatter else None,
+                gradient_all_reduce=reduction if replicas > 1 and not scatter else None,
             ),
             layer,
             operand,
@@ -151,11 +161,10 @@ def wire_policies(
     model: nn.Module, layout: Parallelism
 ) -> dict[torch.Tensor, ParameterNumerics]:
     """Resolve only parameters with a non-default transport format."""
+    if not (wire := getattr(model, "_fsdp_wire", None)):
+        return {}
     weights = _model_weights(model, layout)
-    return {
-        weights[name].tensor: weights[name].policy
-        for name in getattr(model, "_fsdp_wire")
-    }
+    return {weights[name].tensor: weights[name].policy for name in wire}
 
 
 def configure_fsdp_transport(
@@ -165,12 +174,12 @@ def configure_fsdp_transport(
     all_gather: str = "native",
     reduce_scatter: str | None = None,
 ) -> dict[str, ParameterNumerics]:
-    """Resolve communication after EP placement and before FSDP2 sharding."""
+    """Resolve FSDP and ZeRO-1 communication after EP placement, before sharding."""
     if all_gather not in ("native", "mxfp8"):
         raise ValueError(f"unsupported FSDP all-gather format: {all_gather}")
     if reduce_scatter not in (None, "fp32", "mxfp8_a2a"):
         raise ValueError(f"unsupported FSDP reduce-scatter strategy: {reduce_scatter}")
-    if layout.fsdp == 1:
+    if layout.fsdp == 1 and (layout.num_gpus == 1 or not full_fine_tuning(model)):
         if all_gather != "native" or reduce_scatter is not None:
             raise ValueError("FSDP communication requires fsdp > 1")
         return configure_parameter_numerics(model, parallelism=layout)
@@ -180,7 +189,7 @@ def configure_fsdp_transport(
     if not (compress_weights or compress_grads or getattr(model, "_fsdp_wire", None)):
         return configure_parameter_numerics(model, parallelism=layout)
 
-    # Only matrices with an actual FSDP collective are eligible. Packed weights
+    # Only matrices exchanged by FSDP or ZeRO-1 are eligible. Packed weights
     # keep their checkpoint bytes, and frozen weights have no gradient.
     rules = {}
     for name, weight in _model_weights(model, layout).items():

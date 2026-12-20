@@ -337,6 +337,9 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
         p = next(job.model.parameters())
         assert isinstance(job.optimizer, MasterAdamW)
         job.optimizer.synchronize_offload()
+        if job.optimizer.shards:
+            master = job.optimizer.state[p]["master"]
+            assert isinstance(master, DTensor) and master.to_local().numel() < p.numel()
         tensors = {}
         for name, t in {"weight": p, **job.optimizer.state[p]}.items():
             if (
