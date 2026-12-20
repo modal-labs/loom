@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from functools import cache, partial
-from hashlib import blake2b
 from typing import Any
 
 import torch
@@ -12,6 +11,7 @@ from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 from torch import nn
 
 from loom.engine import _deterministic_training
+from loom.kernels.rounding import microstep_seed
 from loom.train import Trainer, training_optimizer
 
 from .forward import miles_microbatch
@@ -118,8 +118,7 @@ class PolicyRunner:
 
         logs = []
         for batch in batches:
-            key = f"{self.run_seed}:{self.micro_step}".encode()
-            seed = int.from_bytes(blake2b(key, digest_size=8).digest())
+            seed = microstep_seed(self.run_seed, self.micro_step)
             microbatch = self.microbatch(self.trainer.model, batch, sr_seed=seed)
             logs.append(
                 self.trainer.forward_backward(

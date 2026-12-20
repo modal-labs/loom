@@ -98,6 +98,12 @@ class RoundingDraws:
         return ((bits >> 8).float() * 2.0**-24).view(shape)
 
 
+def microstep_seed(run_seed: int, micro_step: int) -> int:
+    """Derive the stochastic rounding seed for one backward pass."""
+    key = f"{run_seed}:{micro_step}".encode()
+    return int.from_bytes(blake2b(key, digest_size=8).digest())
+
+
 def validate_sr_seed(seed: int | None) -> None:
     if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
         raise ValueError("sr_seed must be an unsigned 64-bit integer")

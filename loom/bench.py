@@ -36,6 +36,7 @@ from .engine import (
 )
 from .hardware import host_fingerprint, resolve_peak
 from .kernels.attention.cp.layout import aligned_document_lengths
+from .kernels.rounding import microstep_seed
 from .models import MODEL_NAMES, PRESETS, Model, build_model
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
@@ -155,7 +156,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help=f"rank for all adapter targets, 0 for full training (default {DEFAULT_LORA_RANK} on presets, 0 on custom factories)",
     )
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="seed for model initialization, synthetic inputs and stochastic rounding",
+    )
     parser.add_argument(
         "--routing",
         action="store_true",
@@ -648,15 +654,25 @@ def _benchmark(
             layout = [tuple(real_lengths[i] for i in pack) or (0,) for pack in packs]
             document_slots = [document_slots[i] for pack in packs for i in pack]
             real_lengths = [n for pack in layout for n in pack if n]
+
+    def step_batches(step: int) -> list[Microbatch]:
+        return [
+            replace(batch, sr_seed=microstep_seed(args.seed, i))
+            for i, batch in enumerate(batches, start=step * len(batches))
+        ]
+
     host = host_fingerprint()
     # Benchmark warmup advances AdamW so timed steps use steady-state buffers.
-    for _ in range(args.warmup):
-        sft_step(trainer, batches)
+    for step in range(args.warmup):
+        sft_step(trainer, step_batches(step))
     if world_size > 1:
         dist.barrier()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    results = [asdict(sft_step(trainer, batches)) for _ in range(args.steps)]
+    results = [
+        asdict(sft_step(trainer, step_batches(args.warmup + i)))
+        for i in range(args.steps)
+    ]
     counts = [
         context_token_counts(batch, lengths, cp, cp_rank)
         for batch, lengths in zip(batches, layout, strict=True)
@@ -752,7 +768,7 @@ def _benchmark(
         capture_trace(
             runner,
             optimizer,
-            batches,
+            step_batches(args.warmup + args.steps),
             head_chunk_size=args.head_chunk_size,
             activities=activities,
             with_stack=args.trace_stacks,
