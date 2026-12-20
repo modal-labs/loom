@@ -26,7 +26,7 @@ def test_microbatch_rounding_is_stateless() -> None:
         for op in RoundingStream
     }
     assert len(ids) == 4 * len(RoundingStream)
-    draws = key.site("layer.1").draws(127)
+    draws = key.site("layer.1").draws(127, RoundingStream.GRAD_ACCUMULATION)
     bind_rounding_seed(model, 2**64 - 1)
     expected = draws.uniform((127,))
     bind_rounding_seed(model, None)

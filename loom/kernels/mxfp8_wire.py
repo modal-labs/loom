@@ -26,7 +26,7 @@ def _cpu_pack(x: Tensor, key: RoundingKey | None) -> Tensor:
     if key is not None:
         # Each row starts at a Philox block boundary.
         draws = n + (-n % 4)
-        u = key.draws(rows * draws, RoundingStream.MXFP8_REDUCE_SCATTER).uniform(
+        u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
             (rows, draws)
         )[:, :n]
         _, e = torch.frexp(z.abs())
@@ -65,7 +65,7 @@ def pack_mxfp8(x: Tensor, *, key: RoundingKey | None = None) -> Tensor:
         native_sr = key is not None and major == 10
         if key is not None:
             state = key.draws(
-                x.numel(), RoundingStream.MXFP8_REDUCE_SCATTER
+                x.numel(), RoundingStream.GRAD_REDUCE_SCATTER
             ).kernel_args(x.numel(), x.device)
         _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
             x,

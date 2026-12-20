@@ -176,7 +176,7 @@ class _NativeWeight:
     def activation_rounding(self, n: int) -> RoundingDraws | None:
         if self.grad_key is None:
             return None
-        return self.grad_key.draws(n, RoundingStream.MXFP8_EXPERT_DY)
+        return self.grad_key.draws(n, RoundingStream.EXPERT_DY)
 
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
@@ -371,7 +371,7 @@ class NativeNVFP4Weight(_NativeWeight):
 
     def adjoint_rounding(self) -> RoundingDraws:
         key = self.grad_key or RoundingKey(randbits(64), self.device)
-        return key.draws(prod(self.shape), RoundingStream.MXFP8_ADJOINT_WEIGHT)
+        return key.draws(prod(self.shape), RoundingStream.ADJOINT_WEIGHT)
 
     @torch.no_grad()
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:

@@ -299,8 +299,8 @@ def requantize_nvfp4_adjoint(
 ) -> BlockScaledOperand:
     """Decode the forward bank directly into a transposed, block-scaled MXFP8 operand.
 
-    Supply RoundingKey.draws(E*K*N) for stochastic rounding of the
-    full-precision decoded values. Each Philox counter covers 16 weights.
+    Supply E*K*N draws from RoundingStream.ADJOINT_WEIGHT to stochastically
+    round the decoded weights. Each Philox counter covers 16 weights.
     Replicated banks instead supply the owner's Philox key per slot.
     Omitting the key uses the cached weight path's BF16 decoding and
     nearest-even rounding.
