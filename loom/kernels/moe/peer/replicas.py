@@ -402,25 +402,29 @@ class _Replicas:
         )
 
 
+def _expert_indices(factors: tuple[Tensor, ...]) -> tuple[int, ...]:
+    # Only gate-B (if present), up-B and down-A have an expert axis.
+    return (1, 3, 4) if len(factors) == 6 else (1, 2)
+
+
 def _pack_lora(factors: tuple[Tensor, ...]) -> Tensor:
-    # Exchange gate-B, up-B and down-A together in expert-major order.
-    # The other three factors are shared across experts.
+    """Exchange the sharded factors together in expert-major order."""
+
     def pack(x: Tensor) -> Tensor:
         flat = x.flatten(-2)
         return flat.transpose(0, 1) if x.ndim == 4 else flat
 
-    return torch.stack([pack(factors[i]) for i in (1, 3, 4)], dim=1)
+    return torch.stack([pack(factors[i]) for i in _expert_indices(factors)], dim=1)
 
 
 def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, ...]:
-    ga, gb, ua, ub, da, db = factors
-
-    def unpack(x: Tensor, shape: torch.Size) -> Tensor:
-        flat = x.transpose(0, 1) if gb.ndim == 4 else x
-        return flat.contiguous().view(*flat.shape[:-1], *shape[-2:])
-
-    g, u, d = stacked.unbind(1)
-    return ga, unpack(g, gb.shape), ua, unpack(u, ub.shape), unpack(d, da.shape), db
+    result = list(factors)
+    for i, flat in zip(_expert_indices(factors), stacked.unbind(1), strict=True):
+        weight = factors[i]
+        if weight.ndim == 4:
+            flat = flat.transpose(0, 1)
+        result[i] = flat.contiguous().view(*flat.shape[:-1], *weight.shape[-2:])
+    return tuple(result)
 
 
 def replicate_experts(

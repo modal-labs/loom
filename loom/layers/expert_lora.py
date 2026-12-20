@@ -14,7 +14,7 @@ from .linear import active_factor, stack_factors
 
 
 class ExpertLoRA(nn.Module):
-    """Six ordinary FP32 factors. A maps in -> rank and B maps rank -> out."""
+    """One FP32 factor pair per projection. A maps in -> rank and B maps rank -> out."""
 
     def __init__(
         self,
@@ -24,6 +24,7 @@ class ExpertLoRA(nn.Module):
         rank: int,
         device: torch.device | str,
         *,
+        gated: bool = True,
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
     ) -> None:
@@ -41,20 +42,24 @@ class ExpertLoRA(nn.Module):
             allocate = torch.zeros if zero else torch.empty
             return nn.Parameter(allocate(shape, device=device, dtype=torch.float32))
 
-        self.gate_A = factor(rank, hidden)
+        self.gated = gated
+        if gated:
+            self.gate_A = factor(rank, hidden)
+            nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         self.up_A = factor(rank, hidden)
-        self.gate_B = factor(experts, intermediate, rank, zero=True)
+        if gated:
+            self.gate_B = factor(experts, intermediate, rank, zero=True)
         self.up_B = factor(experts, intermediate, rank, zero=True)
         self.down_A = factor(experts, rank, intermediate)
         self.down_B = factor(hidden, rank, zero=True)
-        nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.up_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         nn.init.uniform_(self.down_A, -1 / sqrt(intermediate), 1 / sqrt(intermediate))
 
         if not rank:
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
-            ExpertLoRA(hidden, intermediate, experts, r, device) for r in ranks[1:]
+            ExpertLoRA(hidden, intermediate, experts, r, device, gated=gated)
+            for r in ranks[1:]
         )
 
     @property
@@ -104,11 +109,13 @@ class ExpertLoRA(nn.Module):
                 # Preserve graph slot IDs without attaching inactive leaves to autograd.
                 shape = list(getattr(self, name).shape)
                 shape[axis] = rank
-                full = [self.gate_A.new_zeros(shape)] * self.num_adapters
+                full = [self.up_A.new_zeros(shape)] * self.num_adapters
                 for slot, value in zip(active, factors, strict=True):
                     full[slot] = value
                 factors = full
             return stack_factors(factors)
 
-        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+        names = ("up_A", "up_B", "down_A", "down_B")
+        if self.gated:
+            names = ("gate_A", "gate_B", *names)
         return tuple(factor(name) for name in names), slots

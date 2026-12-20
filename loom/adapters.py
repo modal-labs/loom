@@ -108,8 +108,10 @@ def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
         for slot, scale in scales.items():
             factors = layer.adapter_for_slot(slot)
             if isinstance(factors, ExpertLoRA):
-                for leaf in (factors.gate_B, factors.up_B, factors.down_B):
-                    scaled[leaf] = scale
+                if factors.gated:
+                    scaled[factors.gate_B] = scale
+                scaled[factors.up_B] = scale
+                scaled[factors.down_B] = scale
             else:
                 scaled[factors.lora_B.weight] = scale
     return scaled
@@ -203,7 +205,8 @@ class AdapterSlot:
             if not rank:
                 continue
             if isinstance(factors, ExpertLoRA):
-                initialize_a(factors.gate_A[:rank])
+                if factors.gated:
+                    initialize_a(factors.gate_A[:rank])
                 initialize_a(factors.up_A[:rank])
                 down = factors.down_A[:, :rank]
                 if ep is None:

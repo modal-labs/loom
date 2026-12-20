@@ -9,7 +9,8 @@ from safetensors.torch import save_file
 from torch import Tensor
 
 from loom import BlockScaledTensor, LoRAConfig
-from loom.checkpoint import save_adapter
+from loom.checkpoint import load_adapter, save_adapter
+from loom.flops import FlopBatch
 from loom.layers.linear import LoRALinear
 from loom.models import build_model
 from loom.models._testing_batch_invariance import MISTRAL5_CONFIG
@@ -41,7 +42,55 @@ def test_presets(name: str, parameters: int, bias_on_logits: bool) -> None:
     assert isinstance(layer.mlp, ShortcutMoE)
     assert layer.mlp.gate.bias_on_logits == bias_on_logits
     assert isinstance(layer.mlp.shared_experts.w1, LoRALinear)
-    assert layer.mlp.experts.expert_lora is None
+    c = model.config
+    for bank in model.expert_banks():
+        adapter = bank.expert_lora
+        assert adapter is not None
+        assert adapter.up_B.shape == (c.num_experts, c.expert_hidden_dim, 32)
+        assert adapter.down_A.shape == (c.num_experts, 32, c.expert_hidden_dim)
+        assert adapter.up_A.shape == adapter.down_B.T.shape == (32, c.expert_latent_dim)
+        assert set(dict(adapter.named_parameters())) == {
+            "up_A",
+            "up_B",
+            "down_A",
+            "down_B",
+        }
+
+
+def test_mlp_adapter_round_trip(tmp_path: Path) -> None:
+    c = MISTRAL5_CONFIG
+    model = Mistral5(c)
+    model.base_model_name_or_path = "test-mistral5"
+    config = LoRAConfig(4, train_attn=False, train_unembed=False)
+    model.attach_adapters((config,))
+    adapter = model.expert_banks()[0].expert_lora
+    assert adapter is not None
+    # W1's shared A runs once per token. Its B and both W2 factors run per route.
+    dense = sum(
+        p.numel()
+        for name, p in model.named_parameters()
+        if p.requires_grad and ".expert_lora." not in name
+    )
+    routed = config.rank * (
+        c.expert_latent_dim
+        + c.num_experts_per_token * (2 * c.expert_hidden_dim + c.expert_latent_dim)
+    )
+    batch = FlopBatch(lengths=(3, 7), lora=config)
+    assert model.flop_count(batch).backward_weight == 2 * batch.tokens * (
+        dense + routed
+    )
+
+    with torch.no_grad():
+        for p in adapter.parameters():
+            p.normal_()
+        save_adapter(model, tmp_path)
+        saved = [p.clone() for p in adapter.parameters()]
+        for p in adapter.parameters():
+            p.zero_()
+        load_adapter(model, tmp_path)
+    torch.testing.assert_close(list(adapter.parameters()), saved)
+    metadata = json.loads((tmp_path / "loom_adapter_config.json").read_text())
+    assert set(metadata["expert_axis"]) == {"up_proj", "down_proj"}
 
 
 def _snapshot(path: Path, tensors: dict[str, Tensor]) -> None:
@@ -85,9 +134,16 @@ def test_consolidated_ep_shard(tmp_path: Path) -> None:
     assert bank.down_proj.scales.unique().tolist() == [129]
 
     # The trainable key projection shares its leaf name with the frozen indexer.
-    model.attach_adapters((LoRAConfig(4),))
+    model.attach_adapters((LoRAConfig(4), LoRAConfig(3, train_mlp=False)))
+    adapter = bank.expert_lora
+    assert adapter is not None and adapter.adapter_for_slot(1).rank == 0
+    assert adapter.up_B.shape == (2, hidden, 4)
+    assert adapter.down_A.shape == (2, 4, hidden)
+    shards = set(model.expert_sharded_parameters())
+    assert {adapter.up_B, adapter.down_A} <= shards
+    assert not {adapter.up_A, adapter.down_B} & shards
     out = tmp_path / "adapter"
-    save_adapter(model, out, base_model_name_or_path="test-mistral5")
+    save_adapter(model, out, base_model_name_or_path="test-mistral5", adapter_slot=1)
     targets = json.loads((out / "adapter_config.json").read_text())["target_modules"]
     assert "layers.1.attention.wk" in targets and "wk" not in targets
 

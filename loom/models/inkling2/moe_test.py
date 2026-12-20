@@ -10,8 +10,11 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.engine import _deterministic_training
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-from loom.models.inkling2.checkpoint import Inkling2Config
+from loom.layers.lora_config import LoRAConfig
+from loom.models.inkling2.checkpoint import Inkling2Config, LoopConfig
+from loom.models.inkling2.model import Inkling2
 from loom.models.inkling2.moe import MoE, _RouterProjection
+from loom.train import TrainingConfig
 
 
 @pytest.mark.gpu(sm_min=100)
@@ -31,18 +34,24 @@ def test_frozen_router_prefixes(width: int, experts: int) -> None:
 
 
 @pytest.mark.parametrize("layer_idx", [0, 5], ids=["nvfp4", "mxfp8"])
-def test_split_checkpoint_and_routed_input_gradient(
-    tmp_path: Path, layer_idx: int
+@pytest.mark.parametrize("lora", [False, True])
+def test_split_checkpoint_and_routed_gradients(
+    tmp_path: Path, layer_idx: int, lora: bool
 ) -> None:
     config = Inkling2Config(
+        vocab_size=64,
+        unpadded_vocab_size=64,
         hidden_size=64,
+        head_dim=8,
+        loop_config=LoopConfig(core_start=0, core_end=6, num_passes=2, gate_rank=4),
         num_hidden_layers=6,
         num_attention_heads=8,
         intermediate_size=32,
         n_routed_experts=4,
         num_experts_per_tok=2,
     )
-    mlp = MoE(config, layer_idx)
+    model = Inkling2(config)
+    mlp = model.decoder_layers()[layer_idx].mlp
     owner = MoE(config, layer_idx, expert_range=(2, 4))
     rng = torch.Generator().manual_seed(53)
     mlp.gate.weight.normal_(std=0.05, generator=rng)
@@ -67,17 +76,36 @@ def test_split_checkpoint_and_routed_input_gradient(
         local = owner.experts.state_dict()[key]
         assert torch.equal(local.view(torch.uint8), part[2:].view(torch.uint8))
 
-    mlp.prepare(None)
     x = torch.randn(2, 5, 64, generator=rng, requires_grad=True)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         routed = mlp.gate(x)
     torch.testing.assert_close(routed, mlp.gate(x), atol=0, rtol=0)
-    actual = mlp(x)
+    if lora:
+        torch.manual_seed(17)
+        model.attach_adapters((LoRAConfig(4, train_attn=False, train_unembed=False),))
+        adapter = mlp.experts.expert_lora
+        assert adapter is not None
+        with torch.no_grad():
+            for factor in (
+                adapter.gate_B,
+                adapter.up_B,
+                adapter.down_A,
+                adapter.down_B,
+            ):
+                factor.normal_(std=0.05, generator=rng)
+    model.configure_training(TrainingConfig())
+    actual = mlp(x, pass_index=1)
     probabilities = (x @ mlp.gate.weight.T).sigmoid()
     ids = (probabilities + mlp.gate.bias).topk(2).indices
     scores = probabilities.gather(-1, ids)
     scores = 8 * scores / scores.sum(-1, keepdim=True)
     w13, w2 = dense
+    # Materialize the adapted projections as a reference for the routed path.
+    if adapter := mlp.experts.expert_lora:
+        gate = adapter.gate_B @ adapter.gate_A
+        up = adapter.up_B @ adapter.up_A
+        w13 = w13 + torch.stack((gate, up), dim=2).flatten(1, 2)
+        w2 = w2 + adapter.down_B @ adapter.down_A
     gu = (w13[ids] @ x[:, :, None, :, None]).squeeze(-1)
     gate, up = gu[..., ::2], gu[..., 1::2]
     hidden = 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
@@ -85,8 +113,12 @@ def test_split_checkpoint_and_routed_input_gradient(
     expected = (outputs * scores.unsqueeze(-1)).sum(-2)
     torch.testing.assert_close(actual, expected)
     dy = torch.randn(x.shape, generator=rng)
-    grad = torch.autograd.grad(actual, x, dy)
-    torch.testing.assert_close(grad, torch.autograd.grad(expected, x, dy))
-    replay = checkpoint(mlp, x, use_reentrant=False)
+    leaves = (x, *(p for p in mlp.parameters() if p.requires_grad))
+    grad = torch.autograd.grad(actual, leaves, dy)
+    torch.testing.assert_close(grad, torch.autograd.grad(expected, leaves, dy))
+    # The recurrent passes reuse one set of trainable factors.
+    replay = checkpoint(mlp, x, pass_index=0, use_reentrant=False)
     torch.testing.assert_close(replay, actual, atol=0, rtol=0)
-    torch.testing.assert_close(torch.autograd.grad(replay, x, dy), grad, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(replay, leaves, dy), grad, atol=0, rtol=0
+    )

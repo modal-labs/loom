@@ -53,10 +53,10 @@ def test_run_moe_local_without_distributed(
         else None
     )
     plan = build_moe_plan(x.device, activation=activation)
-    if not activation.gated and rank:
-        with pytest.raises(ValueError, match="require gated experts"):
+    if not activation.gated and factors:
+        with pytest.raises(ValueError, match="A/B pair"):
             run_moe(plan, x, ids, scores, gu, down, lora=factors)
-        return
+        factors = factors[2:]
     y = run_moe(
         plan,
         x,
@@ -75,9 +75,13 @@ def test_run_moe_local_without_distributed(
             pre = F.linear(x[t], gu[n], bg[n])
             g, u = pre[::2], pre[1::2]
             if factors:
-                ga, gb, ua, ub, da, db = factors
-                g = g + gb[n] @ (ga @ x[t])
-                u = u + ub[n] @ (ua @ x[t])
+                ua, ub, da, db = factors[-4:]
+                if activation.gated:
+                    ga, gb = factors[:2]
+                    g = g + gb[n] @ (ga @ x[t])
+                    u = u + ub[n] @ (ua @ x[t])
+                else:
+                    pre = pre + ub[n] @ (ua @ x[t])
             if activation is MoEActivation.CLAMPED_RELU2:
                 act = (16 * torch.tanh(pre / 16)).relu().square()
             elif activation is MoEActivation.CLIPPED_SWIGLU:

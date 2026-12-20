@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -15,14 +16,13 @@ from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
 from loom.kernels.rounding import model_rounding_key
 from loom.layers.head import head_flops
-from loom.layers.linear import attach_configured_lora, linear_flops
-from loom.layers.moe import MoEPlan, gated_moe_flops
+from loom.layers.linear import linear_flops
+from loom.layers.moe import gated_moe_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
-from ..base import Model
-from ..moe import count_expert_rows
+from ..moe import RoutedModel
 from ..snapshot import prepare_snapshot
 from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
 from .decoder import Decoder, _Layer
@@ -31,21 +31,19 @@ from .moe import MoE
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.linear import LoRALinear
-    from loom.layers.lora_config import LoRAConfig
+    from loom.layers.moe import MoEWorkspace
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, ExpertParallel, Parallelism
+    from loom.parallelism import ContextShard, Parallelism
     from loom.train import TrainingConfig
 
     from .moe import _Experts
 
 
-class Inkling2(Model):
+class Inkling2(RoutedModel):
     image_token_id = IMAGE_TOKEN_ID
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
-    peer_tokens_per_rank = 0
     _stochastic_rounding = False
-    save_preactivation: DType | None = None
 
     def __init__(
         self, config: Inkling2Config, *, expert_range: tuple[int, int] | None = None
@@ -62,7 +60,7 @@ class Inkling2(Model):
         self.backbone.unembed = nn.Linear(
             config.hidden_size, config.vocab_size, bias=False
         )
-        self.moe_plan: MoEPlan | None = None
+        self._top_k = config.num_experts_per_tok
         self.requires_grad_(False)
 
     @property
@@ -76,9 +74,6 @@ class Inkling2(Model):
     def decoder_layers(self) -> Sequence[_Layer]:
         return cast(Sequence[_Layer], self.backbone.layers)
 
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        attach_configured_lora(self, configs)
-
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
             raise ValueError("Inkling 2 requires unsharded local expert banks")
@@ -89,8 +84,8 @@ class Inkling2(Model):
         tokens = config.microbatch_tokens
         for layer in self.decoder_layers():
             layer.attn.max_local_tokens = (tokens + cp - 1) // cp if tokens else None
-        self.backbone.checkpointing = policy
-        self.save_preactivation = policy.preactivation if policy else None
+        self.checkpointing = self.backbone.checkpointing = policy
+        self._save_preactivation = policy.preactivation if policy else None
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         device = self.lm_head.weight.device
@@ -102,40 +97,18 @@ class Inkling2(Model):
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
-    def _prepare_experts(self, peer_tokens: int | None = None) -> None:
-        self.close_expert_parallel()
+    def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
+        # The same workspace serves both NVFP4 and MXFP8 layers.
+        if peer is not None:
+            peer = replace(peer, compute=None)
         key = model_rounding_key(self) if self._stochastic_rounding else None
-        for layer in self.decoder_layers():
-            self.moe_plan = layer.mlp.prepare(
-                self.expert_parallel,
-                peer_tokens=peer_tokens,
-                plan=self.moe_plan,
-                save_preactivation=self.save_preactivation,
-                grad_key=key,
-            )
-
-    def configure_expert_parallel(
-        self, ep: ExpertParallel, *, tokens_per_rank: int | None = None
-    ) -> None:
-        if self.expert_parallel is not None:
-            raise ValueError("expert parallelism is already configured")
-        self.expert_parallel = ep
-        if tokens_per_rank is not None:
-            self.reserve_peer_workspace(tokens_per_rank)
-
-    def reserve_peer_workspace(self, tokens_per_rank: int) -> None:
-        """Grow the shared peer workspace collectively between batches."""
-        if self.expert_parallel is None or tokens_per_rank < 1:
-            raise ValueError("a positive capacity and peer EP are required")
-        if tokens_per_rank > self.peer_tokens_per_rank:
-            self._prepare_experts(tokens_per_rank)
-            self.peer_tokens_per_rank = tokens_per_rank
-
-    def close_expert_parallel(self) -> None:
-        if self.moe_plan is not None:
-            self.moe_plan.close()
-            self.moe_plan = None
-        self.peer_tokens_per_rank = 0
+        for bank in self.expert_banks():
+            if self.expert_parallel is None and bank.num_experts != bank.total_experts:
+                raise ValueError(
+                    "checkpoint expert interval does not match the EP group"
+                )
+            bank.prepare_operands(key)
+        super()._prepare_experts(peer)
 
     def expert_banks(self) -> tuple[_Experts, ...]:
         return tuple(layer.mlp.experts for layer in self.decoder_layers())
@@ -146,13 +119,10 @@ class Inkling2(Model):
             "resident_dtype": tuple(dict.fromkeys(b.w13_weight.format for b in banks)),
             "forward_arithmetic": tuple(dict.fromkeys(b.forward_dtype for b in banks)),
             "input_gradient_arithmetic": banks[0].backward_dtype,
-            "experts_per_rank": banks[0].w13_weight.size(0),
+            "experts_per_rank": banks[0].num_experts,
             "router_score_dtype": DType.FP32,
             "expert_projection_weight_gradients": False,
         }
-
-    def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
-        return tuple(p for bank in self.expert_banks() for p in bank.parameters())
 
     def forward_hidden(
         self,
@@ -174,17 +144,6 @@ class Inkling2(Model):
             ).expand_as(input_ids)
         return self.backbone(
             input_ids, positions, context_parallel, packed, images=images
-        )
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return count_expert_rows(
-            self, input_ids, packed=packed, context_parallel=context_parallel
         )
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
@@ -233,7 +192,7 @@ class Inkling2(Model):
                     rows=batch.tokens * heads,
                     input_grad=grad,
                 )
-                count += gated_moe_flops(
+                moe = gated_moe_flops(
                     batch,
                     width=h,
                     intermediate=c.intermediate_size,
@@ -241,6 +200,8 @@ class Inkling2(Model):
                     top_k=c.num_experts_per_tok,
                     input_grad=grad,
                 )
+                count += moe
+                grad = bool(moe.backward)
         return count + head_flops(batch, h, self.vocab_size, grad)
 
 

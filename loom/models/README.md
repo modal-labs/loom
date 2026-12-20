@@ -3,28 +3,30 @@
 Pass a preset to `--model` or [`build_model`](factory.py). The SFT example
 defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
-LoRA adapts attention, the MLP and the output head by default.
+LoRA adapts attention, the MLP and the output head by default. On MoE models,
+the MLP includes routed experts. Set `LoRAConfig(rank=32, train_mlp=False)`
+to skip all MLP adapters.
 
 To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
 Supply the files for the matching preset. Loom reads them locally and records
 the directory as the adapter's base model. Omit `directory` to use the pinned
 Hugging Face revision.
 
-| Architecture | Presets | Context | Multimodal | Full fine-tuning |
-| --- | --- | ---: | --- | :--- |
-| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | ✔️ |
-| [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) |
-| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ |
-| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
-| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ |
-| [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  |
-| [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
-| [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
-| [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
-| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
-| [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
-| [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
+| Architecture | Presets | Context | Multimodal | Full fine-tuning | Routed expert LoRA |
+| --- | --- | ---: | --- | :--- | :---: |
+| [GPT-OSS](gpt_oss/) | `gpt-oss-20b`, `gpt-oss-120b` | 131,072 | Text | ✔️ | ✔️ |
+| [Qwen3](qwen3/) | `qwen3-{4b,8b}`, `qwen3-{4b,8b}-fp8` | 40,960 | Text | ✔️ (non-FP8) | — |
+| [Qwen3.5 dense](qwen3_5/) | `qwen3.5-{0.8b,2b,4b,9b,9b-base,27b}`<br>`qwen3.6-27b`, `qwen3.8-27b` | 262,144 | Text, Image | ✔️ | — |
+| [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ | ✔️ |
+| [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ | ✔️ |
+| [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  | ✔️ |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  | ✔️ |
+| [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  | ✔️ |
+| [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  | ✔️ |
+| [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  | ✔️ |
+| [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ | ✔️ |
+| [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  | ✔️ |
+| [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ | — |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -65,11 +67,11 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 169.7 | 25.21% | 24,201 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 158.3 | 19.02% | 17,444 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 183.3 | 27.15% | 7,477 |
+| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 | 16.80% | 15,125 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 192.1 | 23.22% | 6,322 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
+| [Mistral 5 Nano](mistral5/) | 4× B300 | CP4 EP4 | 64K / 64K | 109.8 | 12.21% | 10,642 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 193.7 | 20.44% | 4,781 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
 
@@ -88,6 +90,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 16.83% | 5,048 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 101.5 | 10.80% | 9,413 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -210,10 +213,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 98304 --steps 2
 ```
 
-Mini and Small use BF16 activations and frozen NVFP4/MXFP8 experts. LoRA
-adapts six attention projections and the output head. Keep FSDP at or below EP.
-Mini shares its middle 12 layers across three passes and rebuilds recurrent
-gates from saved rank-64 intermediates.
+Mini and Small use BF16 activations. LoRA adapts six attention projections,
+the gate, up and down projections of each routed expert, and the output head.
+The router and NVFP4/MXFP8 base weights stay frozen. Keep FSDP at or below EP.
+Mini shares its middle 12 layers and their adapters across three passes and
+rebuilds recurrent gates from saved rank-64 intermediates.
 
 Both models apply learned relative bias to the most recent 1,024 tokens.
 Blackwell uses FA4 for this window and Hopper uses Triton. Global layers
@@ -319,7 +323,12 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 2 --ep 2 --microbatch-tokens 65536 --activation-checkpointing layer \
+    --lr 1e-4 --warmup 1 --steps 2
+
+LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
+    --model mistral-5-nano-preview --weights pretrained --token-file nano-cp4.npz \
+    --cp 4 --ep 4 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
@@ -332,9 +341,19 @@ require Blackwell and LoRA. For 64K context, prepare each token file with
 the matching preset and CP degree. Both models use the Tekken tokenizer
 and interleave gated delta products with sparse multi-query attention.
 
-LoRA adapts the mixer projections, dense and shared MLPs, latent expert
-projections and output head. The routed experts stay frozen in MXFP4
-and use MXFP8 inputs and input gradients.
+LoRA adapts the mixer projections, dense and shared MLPs, latent projections,
+routed experts and output head. Each routed expert has an up and a down
+projection with clamped squared ReLU between them. The MXFP4 base weights
+stay frozen and use MXFP8 inputs and input gradients.
+
+At rank 32 with EP2, Nano's routed adapter weights, gradients and Adam
+moments use about 28 GiB per GPU. For a 64K microbatch with MoE CUDA graphs
+enabled, use whole-layer checkpointing on two B300s or saved preactivations
+on four.
+
+With `train_mlp=True`, Mistral 5 saves adapters in Loom's expert format.
+Older Mistral 5 PEFT snapshots with MLP adapters lack the routed factors
+required by this configuration.
 
 ## Muse Glimmer 1.5 ([#93](https://github.com/modal-labs/loom/pull/93))
 

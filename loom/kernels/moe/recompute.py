@@ -206,17 +206,33 @@ def expert_activation(
     activation: str,
     save_preactivation: DType | None,
     *,
-    deltas: tuple[Tensor, Tensor] | None = None,
+    deltas: tuple[Tensor | None, Tensor] | None = None,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Apply the pointwise expert activation and optionally checkpoint down-A."""
-    if activation == "clamped_relu2":
+    relu2 = activation == "clamped_relu2"
+    if not relu2 and save_preactivation is None:
+        return gated_activation(pre, *(deltas or ()), activation=activation), None
+    # Only BF16 has a grouped down-A kernel. Other compute dtypes use the
+    # caller's ordinary adapter projection on the returned activation.
+    if pre.dtype != torch.bfloat16:
+        down_a = None
+    rank = 0
+    if down_a is not None:
+        if ends is None:
+            raise ValueError("a down adapter requires expert offsets")
+        rank = down_a.size(1)
+        down_a = down_a.to(pre.dtype).contiguous()
+        if rank % 8:
+            down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
+    if relu2:
         from ..activation.relu2 import clamped_relu2
 
-        return clamped_relu2(pre, save_preactivation)
-    if save_preactivation is None:
-        return gated_activation(pre, *(deltas or ()), activation=activation), None
+        if deltas is not None:
+            pre = pre + deltas[1]
+        act, low = clamped_relu2(pre, save_preactivation, down_a=down_a, ends=ends)
+        return act, low[:, :rank] if low is not None else None
     gate = up = None
     if save_preactivation not in (DType.MXFP8, DType.BF16):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
@@ -224,23 +240,14 @@ def expert_activation(
         raise ValueError("expected interleaved [rows, 2 * intermediate] gate/up")
     if deltas is not None:
         gate, up = deltas
-        if gate.shape != up.shape or gate.shape != (pre.size(0), pre.size(1) // 2):
+        if (
+            gate is None
+            or gate.shape != up.shape
+            or gate.shape != (pre.size(0), pre.size(1) // 2)
+        ):
             raise ValueError("gate/up residuals must match the projection halves")
         gate, up = gate.contiguous(), up.contiguous()
-    # Only BF16 has a grouped down-A kernel. Other compute dtypes use the
-    # caller's ordinary adapter projection on the returned activation.
-    if pre.dtype != torch.bfloat16:
-        down_a = None
-    offsets = None
-    rank = 0
-    if down_a is not None:
-        if ends is None:
-            raise ValueError("a down adapter requires expert offsets")
-        offsets = F.pad(ends, (1, 0))
-        rank = down_a.size(1)
-        down_a = down_a.to(pre.dtype).contiguous()
-        if rank % 8:
-            down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
+    offsets = F.pad(ends, (1, 0)) if ends is not None and down_a is not None else None
     with torch.cuda.device(pre.device):
         act, low = _CheckpointedActivation.apply(
             pre.contiguous(), gate, up, activation, save_preactivation, down_a, offsets

@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from .lora import expert_factors, grouped_deltas, source_weight
 
 
 @dataclass(frozen=True)
@@ -141,17 +142,13 @@ def torch_mlp(
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     deltas = da = None
     if lora is not None:
-        ga, gb, ua, ub, da, db = lora
+        gb, ub, da, db = expert_factors(lora, 0)
         shared = (
             shared_reduced
             if shared_reduced is not None
-            else F.linear(x, torch.cat((ga, ua)).to(x.dtype))
+            else F.linear(x, source_weight(lora).to(x.dtype))
         )
-        rg, ru = shared.chunk(2, dim=1)
-        deltas = (
-            grouped_linear(rg, gb, ends, use_cute=True),
-            grouped_linear(ru, ub, ends, use_cute=True),
-        )
+        deltas = grouped_deltas(shared, gb, ub, ends)
     z = None
     if activation == "clamped_relu2" or (save_preactivation is not None and gu.size(0)):
         from .recompute import expert_activation

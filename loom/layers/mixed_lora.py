@@ -10,7 +10,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..kernels.grouped_linear import grouped_linear, shared_adapter_linear
-from ..kernels.moe.lora import validate_factors
+from ..kernels.moe.lora import expert_factors, grouped_deltas, validate_factors
 from ..numerics import DType
 
 if TYPE_CHECKING:
@@ -24,6 +24,8 @@ def validate_mixed_lora(
     down: ExpertBank,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor,
+    *,
+    gated: bool,
 ) -> None:
     """Check the adapter-major banks and the source-token slot assignment."""
     if (
@@ -36,14 +38,16 @@ def validate_mixed_lora(
             "adapter_slots must be one integer per source token on the states device"
         )
     if lora is None:
-        raise ValueError(
-            "adapter_slots requires six stacked adapter-major LoRA factors"
-        )
+        raise ValueError("adapter_slots requires stacked adapter-major LoRA factors")
     experts, width, hidden = gate_up.shape
-    inner = width // 2
-    if width % 2 or states.size(1) != hidden or down.shape != (experts, hidden, inner):
+    inner = width // 2 if gated else width
+    if (
+        (gated and width % 2)
+        or states.size(1) != hidden
+        or down.shape != (experts, hidden, inner)
+    ):
         raise ValueError("stacked LoRA factors require matching expert projections")
-    validate_factors(lora, down.shape, states.device, stacked=True)
+    validate_factors(lora, down.shape, states.device, gated=gated, stacked=True)
     adapters = lora[0].size(0)
     valid = ((adapter_slots >= 0) & (adapter_slots < adapters)).all() & (
         adapter_slots[1:] >= adapter_slots[:-1]
@@ -114,7 +118,7 @@ def mixed_mlp(
             return bank.project(x, cu, waves=waves)
         return _reference_projection(x, bank, ends)
 
-    _, gate_b, _, up_b, down_a, down_b = lora
+    gate_b, up_b, down_a, down_b = expert_factors(lora, 0)
     pre = project(rows, gate_up, gate_waves)
     if gate_up_bias is not None or down_bias is not None:
         experts = torch.searchsorted(
@@ -124,15 +128,22 @@ def mixed_mlp(
         )
     if gate_up_bias is not None:
         pre = pre + gate_up_bias.index_select(0, experts).to(pre.dtype)
-    gate_r, up_r = shared_reduced.chunk(2, -1)
 
     def expert_major(factors: Tensor) -> Tensor:
         return factors.transpose(0, 1).flatten(0, 1)
 
-    dg = grouped_linear(gate_r, expert_major(gate_b), adapter_ends, use_cute=True)
-    du = grouped_linear(up_r, expert_major(up_b), adapter_ends, use_cute=True)
+    dg, du = grouped_deltas(
+        shared_reduced,
+        expert_major(gate_b) if gate_b is not None else None,
+        expert_major(up_b),
+        adapter_ends,
+    )
     down_a = expert_major(down_a)
-    if save_preactivation is not None or backend == "cute":
+    if (
+        activation == "clamped_relu2"
+        or save_preactivation is not None
+        or backend == "cute"
+    ):
         from ..kernels.moe.recompute import expert_activation
 
         act, z = expert_activation(

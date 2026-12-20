@@ -8,12 +8,15 @@ import pytest
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.kernels.moe.weights.mxfp4_decode import decode_weight
+from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.linear import LoRALinear
 from loom.numerics import DType
 
 from ..moe import LayerRouting
 from .checkpoint import Mistral5Config
-from .moe import DenseMLP, Router
+from .moe import DenseMLP, Router, ShortcutMoE
 
 
 @pytest.mark.parametrize("bias_space", ["logit", "score"])
@@ -44,6 +47,51 @@ def test_shortcut_router(bias_space: Literal["logit", "score"]) -> None:
     torch.testing.assert_close(
         torch.autograd.grad(scores, x, dy), torch.autograd.grad(expected, x, dy)
     )
+
+
+def test_routed_lora_outputs_and_gradients() -> None:
+    torch.manual_seed(37)
+    config = Mistral5Config(
+        hidden_size=64, num_experts=3, expert_latent_dim=32, expert_hidden_dim=64
+    )
+    bank = ShortcutMoE(config).experts
+
+    def initialize(weight: Tensor) -> Tensor:
+        assert isinstance(weight, BlockScaledTensor)
+        weight.blocks.random_(0, 256)
+        weight.scales.fill_(122)
+        return decode_weight(weight.blocks, weight.scales).float()
+
+    w1, w2 = initialize(bank.gate_up_proj), initialize(bank.down_proj)
+    ids = torch.tensor([[2, 0], [1, 2], [0, 1], [1, 0]])
+    x = torch.randn(4, 32, requires_grad=True)
+    scores = torch.randn(4, 2, requires_grad=True)
+    base = bank(x, ids, scores)
+    bank.attach_lora((3, 0))
+    adapter = bank.expert_lora
+    assert adapter is not None
+    torch.testing.assert_close(bank(x, ids, scores), base)
+    torch.nn.init.normal_(adapter.up_B, std=0.1)
+    torch.nn.init.normal_(adapter.down_A, std=0.1)
+    torch.nn.init.normal_(adapter.down_B, std=0.1)
+    up = w1 + adapter.up_B @ adapter.up_A
+    down = w2 + adapter.down_B @ adapter.down_A
+    pre = (up[ids] @ x[:, None, :, None]).squeeze(-1)
+    act = (16 * torch.tanh(pre / 16)).relu().square()
+    rows = (down[ids] @ act.unsqueeze(-1)).squeeze(-1)
+    expected = (rows * scores.unsqueeze(-1)).sum(1)
+    actual = bank(x, ids, scores)
+    torch.testing.assert_close(actual, expected)
+    leaves = (x, scores, *adapter.parameters(recurse=False))
+    dy = torch.randn_like(actual)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, leaves, dy),
+        torch.autograd.grad(expected, leaves, dy),
+    )
+    routing = AdapterRouting(torch.tensor([0, 0, 1, 1]), ((0, 0, 2), (1, 2, 4)))
+    with use_adapter_routing(routing):
+        mixed = bank(x, ids, scores)
+    torch.testing.assert_close(mixed, torch.cat([actual[:2], base[2:]]))
 
 
 @pytest.mark.gpu(sm=(100, 103))

@@ -290,10 +290,7 @@ def make_model(name: str, device: torch.device) -> Model:
 
     reserved = name == "qwen3.5-reserved"
     ranks = (7,) if name == "gpt-oss-single" else (7, 13 if reserved else 16, 8)
-    configs = tuple(
-        LoRAConfig(r, train_mlp=name != "inkling" and slot != 2)
-        for slot, r in enumerate(ranks)
-    )
+    configs = tuple(LoRAConfig(r, train_mlp=slot != 2) for slot, r in enumerate(ranks))
     if reserved:
         model.max_lora_rank = 32
         model.attach_adapters((LoRAConfig(32),) * 3)

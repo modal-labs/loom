@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..grouped_linear import FactorProjection
+from ..grouped_linear import FactorProjection, grouped_linear
 
 
 def validate_factors(
@@ -14,43 +14,59 @@ def validate_factors(
     down_shape: tuple[int, ...],
     device: torch.device,
     *,
+    gated: bool,
     stacked: bool = False,
 ) -> int:
-    """Check gate, up and down A/B pairs and return the unpadded rank."""
-    if len(factors) != 6 or factors[0].ndim != (3 if stacked else 2):
-        raise ValueError("expected six LoRA factors with matching adapter dimensions")
+    """Check the optional gate, up and down A/B pairs and return the unpadded rank."""
+    count = 6 if gated else 4
+    if len(factors) != count or factors[0].ndim != (3 if stacked else 2):
+        raise ValueError(
+            f"expected {count} LoRA factors with matching adapter dimensions"
+        )
     experts, hidden, intermediate = down_shape
     rank = factors[0].size(-2)
     prefix = factors[0].shape[:-2]
     # Gate/up A and down B are shared across experts.
-    gate_up = ((*prefix, rank, hidden), (*prefix, experts, intermediate, rank))
+    up = ((*prefix, rank, hidden), (*prefix, experts, intermediate, rank))
     down = ((*prefix, experts, rank, intermediate), (*prefix, hidden, rank))
+    shapes = up + up + down if gated else up + down
     if (
         rank < 1
         or (stacked and not prefix[0])
         or any(
             w.shape != shape or w.device != device or not w.is_floating_point()
-            for w, shape in zip(factors, gate_up + gate_up + down, strict=True)
+            for w, shape in zip(factors, shapes, strict=True)
         )
     ):
         raise ValueError("invalid shapes or devices for shared-outer LoRA factors")
     return rank
 
 
-def pad_shared(shared: Tensor, padding: int) -> Tensor:
-    """Align gate-A and up-A independently, after projecting the source rows."""
+def source_weight(factors: tuple[Tensor, ...]) -> Tensor:
+    """Project the source once, before duplicating rows for the top-k routes."""
+    if len(factors) == 4:
+        return factors[0]
+    return torch.cat((factors[0], factors[2]), dim=-2)
+
+
+def pad_shared(shared: Tensor, padding: int, *, gated: bool) -> Tensor:
+    """Align each source projection independently."""
     if not padding:
         return shared
+    if not gated:
+        return F.pad(shared, (0, padding))
     return F.pad(shared.unflatten(-1, (2, -1)), (0, padding)).flatten(-2)
 
 
 def expert_factors(
     factors: tuple[Tensor, ...], padding: int
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Align the four remaining projections without padding the master weights."""
-    _, gate_b, _, up_b, down_a, down_b = factors
+) -> tuple[Tensor | None, Tensor, Tensor, Tensor]:
+    """Align the remaining projections without padding the master weights."""
+    gate_b = factors[1] if len(factors) == 6 else None
+    _, up_b, down_a, down_b = factors[-4:]
     if padding:
-        gate_b = F.pad(gate_b, (0, padding))
+        if gate_b is not None:
+            gate_b = F.pad(gate_b, (0, padding))
         up_b = F.pad(up_b, (0, padding))
         down_a = F.pad(down_a, (0, 0, 0, padding))
         down_b = F.pad(down_b, (0, padding))
@@ -58,10 +74,25 @@ def expert_factors(
 
 
 def gate_deltas(
-    shared: Tensor, gate_b: Tensor, up_b: Tensor, cu: Tensor
-) -> tuple[Tensor, Tensor]:
+    shared: Tensor, gate_b: Tensor | None, up_b: Tensor, cu: Tensor
+) -> tuple[Tensor | None, Tensor]:
+    if gate_b is None:
+        return None, FactorProjection.apply(
+            shared.contiguous(), up_b.to(shared.dtype), cu
+        )
     gate, up = shared.chunk(2, dim=-1)
     return (
         FactorProjection.apply(gate.contiguous(), gate_b.to(shared.dtype), cu),
         FactorProjection.apply(up.contiguous(), up_b.to(shared.dtype), cu),
     )
+
+
+def grouped_deltas(
+    shared: Tensor, gate_b: Tensor | None, up_b: Tensor, ends: Tensor
+) -> tuple[Tensor | None, Tensor]:
+    """Grouped projections with automatic alignment for Torch and mixed adapters."""
+    gate = None
+    if gate_b is not None:
+        gate_r, shared = shared.chunk(2, dim=-1)
+        gate = grouped_linear(gate_r, gate_b, ends, use_cute=True)
+    return gate, grouped_linear(shared, up_b, ends, use_cute=True)

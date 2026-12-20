@@ -27,6 +27,8 @@
 
 ## Model architecture decisions
 
+- LoRA training should be supported for attention, MLP/experts, and unembed.
+  `LoRAConfig` controls which ones are enabled.
 - Frozen n-gram embeddings (Qwen4 PLE, DeepSeek Engram) should be offloaded to
   pinned host DRAM, one shared copy per host.
 - Head sharding is not ideal, try to keep context parallelism.

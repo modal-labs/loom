@@ -736,11 +736,13 @@ def _project_peer_lora(
     """Overlap the shared A projections with route publication on the main stream."""
     stream.wait_stream(torch.cuda.current_stream(x.device))
     with torch.cuda.stream(stream):
-        for tensor in (x, lora[0], lora[2]):
+        for tensor in (x, *lora[:-2:2]):
             tensor.record_stream(stream)
         if adapter_slots is not None:
             adapter_slots.record_stream(stream)
-        return pad_shared(_project_source(x, lora, adapter_slots), padding)
+        return pad_shared(
+            _project_source(x, lora, adapter_slots), padding, gated=len(lora) == 6
+        )
 
 
 def native_peer_moe(
@@ -775,7 +777,13 @@ def native_peer_moe(
 
     native = isinstance(gate_up, NativePeerWeight)
     gate_op = _PeerGateUp if native else BF16GateUp
-    recompute = native and plan.save_preactivation is not None and lora is not None
+    # Only SwiGLU fuses the input adjoint with the saved activation.
+    recompute = (
+        native
+        and activation.gated
+        and plan.save_preactivation is not None
+        and lora is not None
+    )
     if recompute and plan.save_preactivation not in (DType.BF16, DType.MXFP8):
         raise ValueError("activation replay requires BF16 or MXFP8 saves")
     if lora is None:
@@ -785,12 +793,14 @@ def native_peer_moe(
     else:
         # Inactive adapters may leave a smaller rank than the shared workspace.
         rank = validate_factors(
-            lora, down.shape, x.device, stacked=adapter_slots is not None
+            lora,
+            down.shape,
+            x.device,
+            gated=activation.gated,
+            stacked=adapter_slots is not None,
         )
-        if not activation.gated or rank > plan.rank:
-            raise ValueError(
-                "LoRA factors require gated experts and sufficient rank capacity"
-            )
+        if rank > plan.rank:
+            raise ValueError("LoRA rank exceeds peer workspace capacity")
         padding = plan.rank - rank
         low = _project_peer_lora(
             x, lora, adapter_slots, padding, plan.projection_stream
@@ -858,12 +868,17 @@ def native_peer_moe(
 
     gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
     if adapter_slots is not None:
-        gate_b, up_b, down_a = (
-            w.transpose(0, 1)
-            .to(x.dtype, memory_format=torch.contiguous_format)
-            .flatten(0, 1)
-            for w in (gate_b, up_b, down_a)
-        )
+
+        def expert_major(w: Tensor) -> Tensor:
+            return (
+                w.transpose(0, 1)
+                .to(x.dtype, memory_format=torch.contiguous_format)
+                .flatten(0, 1)
+            )
+
+        if gate_b is not None:
+            gate_b = expert_major(gate_b)
+        up_b, down_a = expert_major(up_b), expert_major(down_a)
     else:
         down_b = down_b.to(x.dtype)
 
@@ -871,6 +886,7 @@ def native_peer_moe(
     if recompute:
         from .gate_activation import PeerGateActivation
 
+        assert gate_b is not None
         act, reduced, mixed = PeerGateActivation.apply(
             x,
             low,
@@ -892,7 +908,7 @@ def native_peer_moe(
             pre, shared = gate_op.apply(*gate_args)
             gate, up = gate_deltas(shared, gate_b, up_b, lora_cu)
         with torch.profiler.record_function("Expert activation"):
-            if isinstance(down, NativeNVFP4Weight):
+            if gate is not None and isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
                     pre,
                     gate,

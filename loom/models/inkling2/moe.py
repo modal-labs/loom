@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -9,24 +10,24 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
+
+from ..moe import ExpertBank
 
 if TYPE_CHECKING:
     from safetensors import safe_open
 
-    from loom.kernels.moe.cute_mlp import ExpertBank
+    from loom.kernels.moe import cute_mlp
     from loom.kernels.moe.weights.blockscaled import (
         NativeMXFP8Weight,
         NativeNVFP4Weight,
     )
     from loom.kernels.rounding import RoundingKey
-    from loom.parallelism import ExpertParallel
 
     from .checkpoint import Inkling2Config
 
@@ -89,21 +90,27 @@ class _Gate(nn.Module):
         return ids, weights * self.scale
 
 
-class _Experts(BlockScaledModule):
+class _Experts(ExpertBank):
+    activation = MoEActivation.SOFTCAPPED_SWIGLU
     w13_weight: BlockScaledTensor
     w2_weight: BlockScaledTensor
-    w13: tuple[ExpertBank, ...]
-    w2: tuple[ExpertBank, ...]
-    plan: MoEPlan | None = None
+    w13: tuple[cute_mlp.ExpertBank, ...]
+    w2: tuple[cute_mlp.ExpertBank, ...]
 
-    def __init__(self, config: Inkling2Config, layer_idx: int, count: int) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        config: Inkling2Config,
+        layer_idx: int,
+        expert_range: tuple[int, int] | None,
+    ) -> None:
+        h, i = config.hidden_size, config.intermediate_size
+        super().__init__(h, i, config.n_routed_experts, expert_range)
+        start, stop = self.expert_range
+        count = stop - start
         self.logical_layers = config.logical_layers(layer_idx)
-        self.total_experts = config.n_routed_experts
         self.forward_dtype = config.expert_dtype(layer_idx)
         self.backward_dtype = DType.MXFP8
         nvfp4 = self.forward_dtype == DType.NVFP4
-        h, i = config.hidden_size, config.intermediate_size
         for name, rows, cols in (("w13_weight", 2 * i, h), ("w2_weight", h, i)):
             shape = (count, rows)
             weight = BlockScaledTensor(
@@ -122,6 +129,16 @@ class _Experts(BlockScaledModule):
             )
             self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
 
+    # Keep the native checkpoint names for packed weights and rounding keys.
+    @property
+    def down_weight(self) -> nn.Parameter:
+        return self.get_parameter("w2_weight")
+
+    def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
+        yield self, "w13_weight"
+        yield self, "w2_weight"
+        yield from self.sharded_lora_leaves()
+
     def operand(
         self, weight: BlockScaledTensor, grad_key: RoundingKey | None
     ) -> InklingPackedWeight | NativeMXFP8Weight | NativeNVFP4Weight:
@@ -139,9 +156,17 @@ class _Experts(BlockScaledModule):
 
         return NativeMXFP8Weight.prepare(packed, grad_key=grad_key)
 
-    def operands(
+    def prepare_operands(self, key: RoundingKey | None) -> None:
+        device = self.w13_weight.device
+        native = device.type == "cuda" and require_training_gpu(device) == "blackwell"
+        self.forward_dtype = self.w13_weight.format if native else DType.BF16
+        self.backward_dtype = DType.MXFP8 if native else DType.BF16
+        self.w13 = self.pass_operands(self.w13_weight, "w13_weight", key)
+        self.w2 = self.pass_operands(self.w2_weight, "w2_weight", key)
+
+    def pass_operands(
         self, weight: BlockScaledTensor, name: str, key: RoundingKey | None
-    ) -> tuple[ExpertBank, ...]:
+    ) -> tuple[cute_mlp.ExpertBank, ...]:
         layers = self.logical_layers
         if key is None:
             return (self.operand(weight, None),) * len(layers)
@@ -154,14 +179,19 @@ class _Experts(BlockScaledModule):
         assert not isinstance(first, InklingPackedWeight)
         return (first, *(replace(first, grad_key=site(i)) for i in layers[1:]))
 
-    def forward(
-        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int
-    ) -> Tensor:
-        if self.plan is None:
+    def operands(
+        self, pass_index: int = 0
+    ) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
+        if self.moe_plan is None:
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
-        return run_moe(
-            self.plan, x, indices, scores, self.w13[pass_index], self.w2[pass_index]
-        )
+        return self.w13[pass_index], self.w2[pass_index]
+
+    def forward(
+        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
+    ) -> Tensor:
+        operands = self.operands(pass_index)
+        assert self.moe_plan is not None
+        return self.run(self.moe_plan, x, indices, scores, *operands)
 
 
 class MoE(nn.Module):
@@ -175,16 +205,12 @@ class MoE(nn.Module):
         super().__init__()
         if (config.mlp_gate_softcap, config.mlp_up_softcap) != (4.0, 25.0):
             raise ValueError("Inkling-2 SwiGLU requires gate/up softcaps of 4 and 25")
-        self.expert_range = expert_range or (0, config.n_routed_experts)
-        start, stop = self.expert_range
-        if not 0 <= start < stop <= config.n_routed_experts:
-            raise ValueError("invalid Inkling-2 checkpoint expert interval")
         self.gate = _Gate(config)
-        self.experts = _Experts(config, layer_idx, stop - start)
+        self.experts = _Experts(config, layer_idx, expert_range)
 
     def load_experts(self, reader: safe_open, prefix: str) -> None:
         """Read only the local rows. Small can split W13 and W2 across files."""
-        if self.experts.plan is not None:
+        if self.experts.moe_plan is not None:
             raise RuntimeError(
                 "load frozen experts before preparing their GEMM operands"
             )
@@ -193,7 +219,7 @@ class MoE(nn.Module):
             stored = reader.get_slice(key)
             if stored.get_shape()[0] != self.gate.weight.size(0):
                 raise ValueError(f"unexpected expert count for {key}")
-            return stored[slice(*self.expert_range)]
+            return stored[slice(*self.experts.expert_range)]
 
         keys = set(reader.keys())
         for name in ("w13_weight", "w2_weight"):
@@ -221,52 +247,6 @@ class MoE(nn.Module):
                     format=target.format,
                 )
             )
-
-    def prepare(
-        self,
-        expert_parallel: ExpertParallel | None,
-        *,
-        peer_tokens: int | None = None,
-        plan: MoEPlan | None = None,
-        save_preactivation: DType | None = None,
-        grad_key: RoundingKey | None = None,
-    ) -> MoEPlan:
-        """Prepare layer-specific operands and share routing scratch across formats."""
-        group = None if expert_parallel is None else expert_parallel.group
-        rank, size = (0, 1) if group is None else (group.rank(), group.size())
-        total, hidden = self.gate.weight.shape
-        count, remainder = divmod(total, size)
-        if remainder or self.expert_range != (rank * count, (rank + 1) * count):
-            raise ValueError("checkpoint expert interval does not match the EP group")
-        bank = self.experts
-        device = bank.w13_weight.device
-        native = device.type == "cuda" and require_training_gpu(device) == "blackwell"
-        compute = bank.w13_weight.format if native else DType.BF16
-        bank.forward_dtype = compute
-        bank.backward_dtype = DType.MXFP8 if native else DType.BF16
-        bank.w13 = bank.operands(bank.w13_weight, "w13_weight", grad_key)
-        bank.w2 = bank.operands(bank.w2_weight, "w2_weight", grad_key)
-        if plan is not None:
-            bank.plan = plan
-            return plan
-        peer = None
-        if peer_tokens is not None:
-            peer = MoEWorkspace(
-                tokens_per_rank=peer_tokens,
-                topk=self.gate.topk,
-                hidden=hidden,
-                experts_per_rank=count,
-                compute=None,
-                mxfp8_training=False,
-            )
-        bank.plan = build_moe_plan(
-            device,
-            group=group,
-            activation=MoEActivation.SOFTCAPPED_SWIGLU,
-            save_preactivation=save_preactivation,
-            peer=peer,
-        )
-        return bank.plan
 
     def forward(self, x: Tensor, pass_index: int = 0) -> Tensor:
         rows = x.reshape(-1, x.size(-1))

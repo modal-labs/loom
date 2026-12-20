@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -12,13 +13,17 @@ import loom
 from loom._testing import check_moe_replay
 from loom.train import ActivationCheckpointing
 
+from ._testing_batch_invariance import MISTRAL5_CONFIG
 from .fp4 import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
+from .mistral5.model import Mistral5
 from .qwen3_5.sparse import Qwen3_5Moe
 
 
-def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2:
+def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
+    if case == "mistral5":
+        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="*E"))
     if case == "qwen":
         from transformers import Qwen3_5MoeTextConfig
 
@@ -96,11 +101,13 @@ def _worker(rank: int, store: str, case: str) -> None:
     with torch.no_grad():
         for name, p in model.named_parameters():
             if isinstance(p, loom.BlockScaledTensor):
-                assert p.expert_scales is not None
                 p.blocks.random_(256)
-                p.scales.fill_(1)
-                # A power-of-two scale would make every FP4 code exact in MXFP8.
-                p.expert_scales.fill_(1.067 / 128)
+                if p.expert_scales is None:
+                    p.scales.fill_(120)
+                else:
+                    p.scales.fill_(1)
+                    # A power-of-two scale would make every FP4 code exact in MXFP8.
+                    p.expert_scales.fill_(1.067 / 128)
             elif name.endswith("e_score_correction_bias"):
                 p.zero_()
             elif p.ndim >= 2:
@@ -108,7 +115,9 @@ def _worker(rank: int, store: str, case: str) -> None:
 
     config = loom.TrainingConfig(
         parallelism=loom.Parallelism(num_gpus=2, cp=2, ep=2),
-        expert_compute=loom.DType.BF16 if case == "qwen" else loom.DType.NVFP4,
+        expert_compute=loom.DType.BF16
+        if case in ("qwen", "mistral5")
+        else loom.DType.NVFP4,
         activation_checkpointing=ActivationCheckpointing.LAYER
         if case == "kimi-layer"
         else ActivationCheckpointing.PREACT_MXFP8,
@@ -125,7 +134,9 @@ def _worker(rank: int, store: str, case: str) -> None:
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
-@pytest.mark.parametrize("case", ["qwen", "kimi", "kimi-layer", "recurrent"])
+@pytest.mark.parametrize(
+    "case", ["qwen", "kimi", "kimi-layer", "recurrent", "mistral5"]
+)
 def test_peer_graphs_match_eager(peer_store: str, case: str) -> None:
     pytest.importorskip("quack")
     torch.multiprocessing.spawn(_worker, args=(peer_store, case), nprocs=2)
