@@ -40,7 +40,7 @@ def test_gated_gradient_matches_separate_cast(
     dpre, dg, du = torch.autograd.grad(expected, (pre, gate, up), combined)
     rounding = None
     if stochastic:
-        rounding = RoundingKey(0x9876543212345678, pre.device, rank=11).packed(
+        rounding = RoundingKey(0x9876543212345678, pre.device, rank=11).draws(
             dpre.numel()
         )
     codes, scales = cast_mxfp8_rows(dpre, cu, rounding=rounding)
@@ -72,7 +72,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
     pre[0] = gate[0] = up[0] = 0
     pre[0, 32], pre[0, 64] = 464, 466
     cu = torch.tensor([0, 117, 117, rows], device="cuda", dtype=torch.int32)
-    draws = RoundingKey(1337, pre.device).packed(pre.numel())
+    draws = RoundingKey(1337, pre.device).draws(pre.numel())
     expected = gated_activation(pre, gate, up, activation=activation)
     post = pre + torch.stack((gate, up), dim=-1).flatten(1)
     for dtype in (DType.BF16, DType.MXFP8):
@@ -121,16 +121,17 @@ def test_saved_preactivation_replay(activation: str) -> None:
 
 def test_row_cast_consumes_all_four_philox_words() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.rounding import RoundingKey
+    from loom.kernels.rounding import RoundingDraws
 
     x = torch.full((1, 32), 1.0625, dtype=torch.bfloat16, device="cuda")
     cu = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
-    draws = RoundingKey(0, x.device).packed(x.numel())
+    draws = RoundingDraws(
+        torch.zeros(1, dtype=torch.uint64, device=x.device), 0, x.numel()
+    )
     codes, _ = cast_mxfp8_rows(x, cu, rounding=draws)
     # The scaled value 272 is halfway between E4M3 codes 0x78 and 0x79.
-    # These four quartets come from direct PTX cvt.rs with Random123's
-    # zero-key, zero-counter words 6627e8d5, e169c58d, bc57ac4c, 9b00dbd8.
-    expected = bytes.fromhex("79797879 79797979 79787979 79787978")
+    # The high and low bits of each half-word in the Philox4x32-7 zero vector.
+    expected = bytes.fromhex("79797879 78787879 78797878 78787879")
     assert codes[0, :16].view(torch.uint8).tolist() == list(expected)
 
 
@@ -147,7 +148,7 @@ def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     up[rows // 2 :, 0] = 912
     cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     dy = torch.ones_like(up)
-    rounding = RoundingKey(314159, pre.device).packed(pre.numel())
+    rounding = RoundingKey(314159, pre.device).draws(pre.numel())
     result = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     replay = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     assert torch.equal(result[0].view(torch.uint8), replay[0].view(torch.uint8))

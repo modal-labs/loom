@@ -20,6 +20,7 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
+from .kernels.rounding import bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
 from .optimizer.adam import MasterAdamW
 from .parallelism import (
@@ -415,10 +416,7 @@ class Microbatch:
             valid = self.packed.target_mask()
         widths = self.packed.physical_lengths if self.packed else None
         count = len(widths or ids)
-        if self.sr_seed is not None and (
-            type(self.sr_seed) is not int or not 0 <= self.sr_seed < 2**64
-        ):
-            raise ValueError("sr_seed must be an unsigned 64-bit integer")
+        validate_sr_seed(self.sr_seed)
         if self.images is not None:
             if len(self.images) != count:
                 raise ValueError("Expected one image entry per document")
@@ -824,9 +822,7 @@ def _moe_replay(
     model: nn.Module, sr_seed: int | None = None
 ) -> AbstractContextManager[None]:
     """Stage the microbatch seed before entering any captured graphs."""
-    from .kernels.rounding import bind_rounding_seed
-
-    bind_rounding_seed(model, sr_seed, dist.get_rank() if dist.is_initialized() else 0)
+    bind_rounding_seed(model, sr_seed)
     graphs = getattr(model, "_moe_graphs", None)
     return graphs.activate() if graphs is not None and model.training else nullcontext()
 

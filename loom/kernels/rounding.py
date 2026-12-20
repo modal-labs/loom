@@ -1,37 +1,30 @@
-"""Stateless Philox4x32-10 draws for stochastic rounding.
+"""Stateless Philox4x32-7 stochastic rounding.
 
-A microbatch supplies the seed, a named operation selects a key, and each
-element indexes the stream directly. No cast consumes another cast's draws.
+A stream ID identifies a projection or parameter, rank and cast. Each kernel
+XORs it with the microbatch seed and indexes the full counter by logical block.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass
 from enum import IntEnum, unique
+from functools import lru_cache
 from hashlib import blake2b
 from math import prod
-from operator import index
 from secrets import randbits
-from typing import Self, SupportsIndex
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
+
+PHILOX_ROUNDS = 7
 
 try:
     import triton
     import triton.language as tl
 except ImportError:
     triton = None
-
-
-_MASK32 = (1 << 32) - 1
-_MASK64 = (1 << 64) - 1
-
-
-# Philox counter layout: [rank:16 | operation:8 | block:40].
-_BLOCK_BITS = 40
 
 
 @unique
@@ -45,214 +38,141 @@ class RoundingStream(IntEnum):
 
 
 if triton is not None:
+    _ROUNDS = tl.constexpr(PHILOX_ROUNDS)
 
     @triton.jit
-    def _derive(
-        Input: tl.tensor, Output: tl.tensor, site: tl.tensor, offset: tl.tensor
-    ) -> None:
-        tl.store(Output, tl.load(Input) ^ site.to(tl.uint64))
-        tl.store(Output + 1, tl.load(Input + 1) | offset.to(tl.uint64))
-
-    @triton.jit
-    def _uniform(
-        Draws: tl.tensor, Out: tl.tensor, n: tl.tensor, BLOCK: tl.constexpr
-    ) -> None:
-        block = tl.program_id(0).to(tl.uint64) * BLOCK + tl.arange(0, BLOCK)
-        seed = tl.load(Draws)
-        counter = tl.load(Draws + 1) + block
-        a, b, c, d = tl.randint4x(seed, counter, n_rounds=10)
-        offsets = block * 4
-        tl.store(
-            Out + offsets, (a >> 8).to(tl.float32) * 5.960464477539063e-08, offsets < n
-        )
-        tl.store(
-            Out + offsets + 1,
-            (b >> 8).to(tl.float32) * 5.960464477539063e-08,
-            offsets + 1 < n,
-        )
-        tl.store(
-            Out + offsets + 2,
-            (c >> 8).to(tl.float32) * 5.960464477539063e-08,
-            offsets + 2 < n,
-        )
-        tl.store(
-            Out + offsets + 3,
-            (d >> 8).to(tl.float32) * 5.960464477539063e-08,
-            offsets + 3 < n,
-        )
+    def philox(key: tl.tuple, block: tl.tensor) -> tl.tuple:
+        seed = tl.load(key[0]) ^ key[1].to(tl.uint64)
+        return tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
 
 
-def _unsigned64(value: SupportsIndex, name: str) -> int:
-    value = index(value)
-    if not 0 <= value <= _MASK64:
-        raise ValueError(f"{name} must be an unsigned 64-bit integer")
-    return value
-
-
-def _cpu_uniform(seed: int, offset: int, n: int) -> Tensor:
-    # torch.int64 multiplication retains the low 64 product bits. Masking the
-    # arithmetic right shift below extracts the high half of a 32x32 product.
-    signed_offset = offset if offset < (1 << 63) else offset - (1 << 64)
-    block = torch.arange((n + 3) // 4, dtype=torch.int64, device="cpu") + signed_offset
-    a, b = block & _MASK32, (block >> 32) & _MASK32
-    c = d = torch.zeros_like(a)
-    k0, k1 = seed & _MASK32, seed >> 32
-    for _ in range(10):
-        p0, p1 = a * 0xD2511F53, c * 0xCD9E8D57
-        a, b, c, d = (
-            ((p1 >> 32) & _MASK32) ^ b ^ k0,
-            p1 & _MASK32,
-            ((p0 >> 32) & _MASK32) ^ d ^ k1,
-            p0 & _MASK32,
+@lru_cache(maxsize=32768)
+def _stream_ids(name: str, rank: int) -> dict[RoundingStream, int]:
+    # Cache only immutable metadata. FSDP may rebuild a projection on each gather.
+    return {
+        op: int.from_bytes(
+            blake2b(f"{rank}:{int(op)}:{name}".encode(), digest_size=8).digest(),
+            signed=True,
         )
-        k0 = (k0 + 0x9E3779B9) & _MASK32
-        k1 = (k1 + 0xBB67AE85) & _MASK32
-    bits = torch.stack((a, b, c, d), dim=1).flatten()[:n]
-    return (bits >> 8).float() * (2.0**-24)
+        for op in RoundingStream
+    }
 
 
 @dataclass(frozen=True)
 class RoundingDraws:
-    """One cast's Philox key, starting block and logical size."""
-
-    _state: torch.Tensor
+    seed: Tensor
+    stream_id: int
     num_values: int
-    num_blocks: int
 
-    @property
-    def seed(self) -> Tensor:
-        return self._state[0]
+    def kernel_args(self, n: int, device: torch.device) -> tuple[Tensor, int]:
+        if self.num_values != n or self.seed.device != device:
+            raise ValueError("rounding draws must match the input size and device")
+        self.seed.record_stream(torch.cuda.current_stream(device))
+        return self.seed, self.stream_id
 
-    @property
-    def block_offset(self) -> Tensor:
-        return self._state[1]
+    def uniform(self, shape: tuple[int, ...]) -> Tensor:
+        """CPU reference, one word per element in logical order."""
+        if prod(shape) != self.num_values or self.seed.device.type != "cpu":
+            raise ValueError("expected CPU draws of the requested size")
+        seed = int(self.seed.item()) ^ self.stream_id
+        mask = (1 << 32) - 1
+        block = torch.arange(
+            (self.num_values + 3) // 4, dtype=torch.int64, device="cpu"
+        )
+        a, b = block & mask, block >> 32
+        c = d = torch.zeros_like(a)
+        k0, k1 = seed & mask, (seed >> 32) & mask
+        for _ in range(PHILOX_ROUNDS):
+            p0, p1 = a * 0xD2511F53, c * 0xCD9E8D57
+            a, b, c, d = (
+                ((p1 >> 32) & mask) ^ b ^ k0,
+                p1 & mask,
+                ((p0 >> 32) & mask) ^ d ^ k1,
+                p0 & mask,
+            )
+            k0 = (k0 + 0x9E3779B9) & mask
+            k1 = (k1 + 0xBB67AE85) & mask
+        bits = torch.stack((a, b, c, d), dim=1).flatten()[: self.num_values]
+        return ((bits >> 8).float() * 2.0**-24).view(shape)
 
-    def device_state(self, num_values: int, device: torch.device) -> Tensor:
-        """Return the key/counter pair for a CUDA kernel consuming this key."""
-        if self._state.device != device or not self._state.is_cuda:
-            raise ValueError("rounding key must be on the input CUDA device")
-        if num_values != self.num_values:
-            raise ValueError("rounding key must cover exactly the input elements")
-        self._state.record_stream(torch.cuda.current_stream(device))
-        return self._state
 
-    def uniform(self, shape: Iterable[SupportsIndex] | None = None) -> Tensor:
-        """Return the FP32 samples for this cast in logical element order."""
-        if self.num_values > 4 * self.num_blocks:
-            raise ValueError("FP32 uniform samples require one word per value")
-        shape = (self.num_values,) if shape is None else tuple(map(index, shape))
-        if any(d < 0 for d in shape) or prod(shape) != self.num_values:
-            raise ValueError("shape must match the number of draws")
-        if not self._state.is_cuda:
-            return _cpu_uniform(*self._state.tolist(), self.num_values).view(shape)
-        if triton is None:
-            raise RuntimeError("CUDA rounding requires Triton")
-        out = torch.empty(shape, device=self._state.device, dtype=torch.float32)
-        if self.num_values:
-            with torch.cuda.device(self._state.device):
-                _uniform[(triton.cdiv(self.num_values, 4 * 256),)](
-                    self._state, out, self.num_values, BLOCK=256
-                )
-            self._state.record_stream(torch.cuda.current_stream(self._state.device))
-        return out
+def validate_sr_seed(seed: int | None) -> None:
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+        raise ValueError("sr_seed must be an unsigned 64-bit integer")
+
+
+@dataclass
+class _SeedInput:
+    """Graph input shared by all sites, including hooks on autograd workers."""
+
+    value: Tensor
+    replicas: tuple[dist.ProcessGroup, RoundingKey] | None = None
 
 
 class RoundingKey:
-    """Philox input for one microbatch or one standalone kernel.
-
-    Named sites share the input address, so captured graphs read the new seed
-    on every replay. Neither draws() nor packed() modifies that input.
-    """
+    """Named sites share one stable seed address for CUDA graph replay."""
 
     def __init__(
         self, seed: int, device: torch.device | str | int = "cpu", *, rank: int = 0
     ) -> None:
-        self._input = torch.tensor(
-            [_unsigned64(seed, "seed"), _unsigned64(rank << 48, "rank offset")],
-            dtype=torch.uint64,
-            device=device,
+        validate_sr_seed(seed)
+        self._input = _SeedInput(
+            torch.tensor([seed], dtype=torch.uint64, device=device)
         )
-        self._parent: RoundingKey | None = None
+        self._rank = rank
         self._name = ""
-        self._site = 0
+        self._ids = _stream_ids("", rank)
 
     @property
     def device(self) -> torch.device:
-        return (self._parent or self)._input.device
+        return self._input.value.device
 
-    def to(self, device: torch.device | str) -> Self:
-        """Move the shared graph input when a model is moved before capture."""
-        root = self._parent or self
-        if root.device.type == "meta":
-            root._input = torch.zeros_like(root._input, device=device)
-        else:
-            root._input = root._input.to(device)
-        return self
+    def to(self, device: torch.device) -> None:
+        seed = self._input.value
+        self._input.value = (
+            torch.zeros_like(seed, device=device)
+            if self.device.type == "meta"
+            else seed.to(device)
+        )
+
+    def share_replica_seed(self, group: dist.ProcessGroup) -> None:
+        # A shard averaged over replicas must round identically on each one.
+        key = RoundingKey(0, self.device, rank=dist.get_global_rank(group, 0))
+        self._input.replicas = group, key
+
+    @property
+    def reduced(self) -> RoundingKey:
+        return self._input.replicas[1] if self._input.replicas else self
 
     def site(self, name: str) -> RoundingKey:
-        """Derive an operation key independent of Python's process-specific hash."""
         child = copy(self)
-        child._parent = self._parent or self
         child._name = f"{self._name}/{name}"
-        digest = blake2b(child._name.encode(), digest_size=8).digest()
-        child._site = int.from_bytes(digest, signed=True)
+        child._ids = _stream_ids(child._name, self._rank)
         return child
 
     def draws(
         self, n: int, stream: RoundingStream = RoundingStream.STANDALONE
     ) -> RoundingDraws:
-        """One 32-bit word per element."""
-        return self._draws(n, 4, stream)
-
-    def packed(
-        self, n: int, stream: RoundingStream = RoundingStream.STANDALONE
-    ) -> RoundingDraws:
-        """One 32-bit word per four elements for packed FP8 conversions."""
-        return self._draws(n, 16, stream)
-
-    def _draws(
-        self, n: int, values_per_block: int, stream: RoundingStream
-    ) -> RoundingDraws:
-        if not 0 <= n <= values_per_block * (1 << _BLOCK_BITS):
-            raise ValueError("draw count exceeds the Philox stream range")
-        source = (self._parent or self)._input
-        offset = stream << _BLOCK_BITS
-        if not (self._site or offset):
-            words = source
-        elif source.is_cuda:
-            if triton is None:
-                raise RuntimeError("CUDA rounding requires Triton")
-            words = torch.empty_like(source)
-            with torch.cuda.device(source.device):
-                _derive[(1,)](source, words, self._site, offset, num_warps=1)
-            source.record_stream(torch.cuda.current_stream(source.device))
-        else:
-            words = source.clone()
-            words.view(torch.int64)[0].bitwise_xor_(self._site)
-            words.view(torch.int64)[1].bitwise_or_(offset)
-        return RoundingDraws(words, n, (n + values_per_block - 1) // values_per_block)
+        return RoundingDraws(self._input.value, self._ids[stream], n)
 
 
 def model_rounding_key(model: nn.Module) -> RoundingKey:
-    """Share a non-persistent CUDA graph input across all of a model's casts."""
     key = getattr(model, "_sr_key", None)
-    if key is None:
-        key = RoundingKey(0, next(model.parameters()).device)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if key is None or key._rank != rank:
+        key = RoundingKey(0, next(model.parameters()).device, rank=rank)
         setattr(model, "_sr_key", key)
     return key
 
 
-def bind_rounding_seed(model: nn.Module, seed: int | None, rank: int) -> None:
-    """Stage the current microbatch's input without consulting any previous batch."""
+def bind_rounding_seed(model: nn.Module, seed: int | None) -> None:
+    validate_sr_seed(seed)
     key = getattr(model, "_sr_key", None)
     if key is None:
         return
-    source = RoundingKey(randbits(64) if seed is None else seed, rank=rank)
-    key._input.copy_(source._input, non_blocking=True)
-    if (shared := getattr(model, "_sr_replicas", None)) is not None:
-        # HSDP rounds a shard that has already been averaged across replicas.
+    value = key._input.value
+    value.fill_(randbits(64) if seed is None else seed)
+    if (shared := key._input.replicas) is not None:
         group, reduced = shared
-        reduced._input.copy_(key._input)
-        torch.distributed.broadcast(
-            reduced._input.view(torch.int64), group=group, group_src=0
-        )
+        shared_seed = reduced._input.value.copy_(value)
+        dist.broadcast(shared_seed.view(torch.int64), group=group, group_src=0)

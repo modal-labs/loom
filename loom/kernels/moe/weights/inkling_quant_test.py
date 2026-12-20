@@ -27,7 +27,7 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     assert torch.all(old_scales.view(torch.uint8)[0, :, 0, :, :, 0] == 127)
     assert torch.all(nearest.float() == x.sign() * 448)
 
-    draws = RoundingKey(17, x.device).packed(x.numel())
+    draws = RoundingKey(17, x.device).draws(x.numel())
     codes, scales = cast_mxfp8_rows(x, cu, rounding=draws)
     assert torch.all(scales.view(torch.uint8)[0, :, 0, :, :, 0] == 128)
     decoded = codes.float() * 2 * x.sign()

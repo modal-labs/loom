@@ -62,14 +62,9 @@ def pack_mxfp8(x: Tensor, *, key: RoundingKey | None = None) -> Tensor:
         major, minor = torch.cuda.get_device_capability(x.device)
         native_sr = key is not None and major == 10
         if key is not None:
-            step = 16 if native_sr else 4
-            draws = rows * triton.cdiv(n, step) * step
-            reservation = (
-                key.packed(draws, RoundingStream.WIRE)
-                if native_sr
-                else key.draws(draws, RoundingStream.WIRE)
+            state = key.draws(x.numel(), RoundingStream.WIRE).kernel_args(
+                x.numel(), x.device
             )
-            state = reservation.device_state(draws, x.device)
         _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
             x,
             out,

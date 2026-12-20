@@ -326,15 +326,14 @@ class _Replicas:
         if sr:
             experts = bank.shape[0]
             if backward:
-                # Publish the owner's seed and starting block with each packed
-                # expert. Each executor can now reproduce the same transpose.
+                # Publish the owner's mixed key, so guest slots replay its transpose.
                 draws = bank.adjoint_rounding()
-                state = draws.device_state(draws.num_values, bank.device)
-                parts.append(state.expand(experts, 2))
+                seed = draws.seed.view(torch.int64).expand(experts)
+                parts.append((seed ^ draws.stream_id).view(torch.uint64))
             else:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
-                min_bytes += _replica_bytes(16 * experts)
+                min_bytes += _replica_bytes(8 * experts)
         adjoint = bank.cached_adjoint if backward else None
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM

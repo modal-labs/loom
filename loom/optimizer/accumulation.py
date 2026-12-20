@@ -52,7 +52,7 @@ def configure_gradient_accumulation(
         return
     key = model_rounding_key(model)
     if replicas is not None:
-        setattr(model, "_sr_replicas", (replicas, RoundingKey(0, key.device)))
+        key.share_replica_seed(replicas)
     nodes = []
     for name, p in bf16.items():
         if ignored is not None and p not in ignored:
@@ -110,8 +110,7 @@ class _ShardAccumulator:
 def install_fsdp_accumulation(model: nn.Module) -> None:
     if not hasattr(model, "_gradient_accumulators"):
         return
-    shared = getattr(model, "_sr_replicas", None)
-    key = shared[1] if shared is not None else model_rounding_key(model)
+    key = model_rounding_key(model).reduced
     names = {p: name for name, p in model.named_parameters()}
 
     def install(module: nn.Module) -> None:

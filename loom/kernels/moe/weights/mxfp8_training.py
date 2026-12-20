@@ -45,7 +45,7 @@ def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
 
 @triton.jit
 def _codes(
-    x: tl.tensor, power: tl.tensor, state: tl.tensor = None, first: tl.tensor = 0
+    x: tl.tensor, power: tl.tensor, state: tl.tuple = None, first: tl.tensor = 0
 ) -> tl.tensor:
     # _power bounds finite values within E4M3's rounding range. Build the
     # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
@@ -155,7 +155,7 @@ def _cast_activation(
     SH: tl.tensor,
     QV: tl.tensor,
     SV: tl.tensor,
-    state: tl.tensor,
+    state: tl.tuple,
     K: tl.constexpr,
     X0: tl.constexpr,
     X1: tl.constexpr,
@@ -234,9 +234,8 @@ def _activation_parts(
     qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
     state = None
     if key is not None:
-        # Reserve the padded grid, including empty experts, without reading cu.
         draws = blocks * 32 * k * (horizontal + vertical)
-        state = key.packed(draws, RoundingStream.EXPERT_GRAD).device_state(
+        state = key.draws(draws, RoundingStream.EXPERT_GRAD).kernel_args(
             draws, x.device
         )
     _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](

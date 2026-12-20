@@ -26,7 +26,7 @@ def _cast_dense_mxfp8(
     SH: tl.tensor,
     V: tl.tensor,
     SV: tl.tensor,
-    State: tl.tensor,
+    State: tl.tuple,
     m: tl.tensor,
     K: tl.constexpr,
     SX0: tl.constexpr,
@@ -68,7 +68,7 @@ def _cast(
     state = None
     if key is not None:
         count = padded * k * (horizontal + vertical)
-        state = key.packed(count, RoundingStream.LINEAR_GRAD).device_state(
+        state = key.draws(count, RoundingStream.LINEAR_GRAD).kernel_args(
             count, x.device
         )
 

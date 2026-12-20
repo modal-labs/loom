@@ -10,6 +10,8 @@ from .rounding import RoundingDraws
 try:
     import triton
     import triton.language as tl
+
+    from .rounding import philox
 except ImportError:
     triton = None
 
@@ -28,7 +30,7 @@ if triton is not None:
     def _accumulate(
         Grad: tl.tensor,
         Out: tl.tensor,
-        State: tl.tensor,
+        State: tl.tuple,
         n: tl.tensor,
         shape: tl.tuple,
         grad_strides: tl.tuple,
@@ -45,9 +47,7 @@ if triton is not None:
             value += tl.load(Out + dst, index < n, 0).to(tl.float32)
 
         first = start // 4 + tl.arange(0, BLOCK // 4)
-        a, b, c, d = tl.randint4x(
-            tl.load(State), tl.load(State + 1) + first.to(tl.uint64)
-        )
+        a, b, c, d = philox(State, first)
         words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
         bits = value.to(tl.uint32, bitcast=True)
         # Increment the truncated magnitude with probability low_bits / 2**16.
@@ -72,12 +72,6 @@ def accumulate_bf16(
     ):
         raise ValueError("expected a matching BF16 accumulation buffer")
     n = grad.numel()
-    if (
-        rounding.num_values != n
-        or 4 * rounding.num_blocks < n
-        or rounding.seed.device != grad.device
-    ):
-        raise ValueError("expected one Philox word per gradient element")
     if previous is None and grad.dtype == torch.bfloat16:
         # A gradient can alias a saved activation or an expanded scalar.
         return grad.clone()
@@ -105,7 +99,7 @@ def accumulate_bf16(
         _accumulate[(triton.cdiv(n, block),)](
             grad,
             out,
-            rounding.device_state(n, grad.device),
+            rounding.kernel_args(n, grad.device),
             n,
             tuple(grad.shape)
             if not (grad.is_contiguous() and out.is_contiguous())

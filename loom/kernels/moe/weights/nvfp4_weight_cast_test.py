@@ -54,14 +54,14 @@ def test_weight_stochastic_rounding_replay_and_probability() -> None:
     outer = torch.tensor([1.067], device="cuda")
     bank = _weight_operand(InklingPackedWeight(DType.NVFP4, values, scales, outer))
     key = RoundingKey(0xA987654398765432, "cuda", rank=13)
-    first = requantize_nvfp4_adjoint(bank, outer, rounding=key.packed(k * n))
+    first = requantize_nvfp4_adjoint(bank, outer, rounding=key.draws(k * n))
     second = requantize_nvfp4_adjoint(
-        bank, outer, rounding=key.site("other").packed(k * n)
+        bank, outer, rounding=key.site("other").draws(k * n)
     )
     assert not torch.equal(
         first.qdata.view(torch.uint8), second.qdata.view(torch.uint8)
     )
-    replay = requantize_nvfp4_adjoint(bank, outer, rounding=key.packed(k * n))
+    replay = requantize_nvfp4_adjoint(bank, outer, rounding=key.draws(k * n))
     assert torch.equal(first.qdata.view(torch.uint8), replay.qdata.view(torch.uint8))
     assert torch.equal(first.scale.view(torch.uint8), replay.scale.view(torch.uint8))
     exp = unpack_scale_blocked_to_2d(first.scale.view(torch.uint8), k, n // 32)
@@ -88,7 +88,7 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
     scales = torch.ones((1, n, k // 16), device="cuda").to(torch.float8_e4m3fn)
     outer = torch.tensor([456.0], device="cuda")
     bank = _weight_operand(InklingPackedWeight(DType.NVFP4, values, scales, outer))
-    rounding = RoundingKey(47321, "cuda").packed(k * n)
+    rounding = RoundingKey(47321, "cuda").draws(k * n)
     nearest = requantize_nvfp4_adjoint(bank, outer)
     assert (nearest.qdata.float() == 448).all()
     assert (
@@ -127,7 +127,7 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
     scales = torch.ones((e, n, k // 16), device="cuda").to(torch.float8_e4m3fn)
     outer = torch.tensor([1.0625, 1.03125, 2.125], device="cuda")
     bank = InklingPackedWeight(DType.NVFP4, values, scales, outer)
-    rounding = RoundingKey(0xFEDCBA9876543210, "cuda", rank=3).packed(e * k * n)
+    rounding = RoundingKey(0xFEDCBA9876543210, "cuda", rank=3).draws(e * k * n)
     actual = requantize_nvfp4_adjoint(_weight_operand(bank), outer, rounding=rounding)
 
     # CuTe consumes four words across consecutive quartets. The weight cast
