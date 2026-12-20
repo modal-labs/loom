@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -10,7 +12,7 @@ from loom import DType, LoRAConfig, Microbatch, Parallelism, Trainer, TrainingCo
 from loom._testing import check_moe_replay, small_gpt_oss_config
 from loom.adapters import set_adapter_layout
 from loom.engine import PackedDocuments, _moe_replay
-from loom.train import ActivationCheckpointing
+from loom.train import ActivationCheckpointing, CustomMicrobatch, CustomTrainer
 from loom.training_state import TrainingState
 from loom_miles.forward import miles_forward
 
@@ -95,7 +97,7 @@ def _multi_lora(
             return first.float().sum() + second.float().square().sum()
 
         def backward() -> torch.Tensor:
-            return trainer.forward_backward(initial, loss)["loss"]
+            return trainer.forward_backward(initial, loss_fn=loss)["loss"]
 
         check_moe_replay(trainer, backward, allow_unused=True, replay_first=True)
         trainer.zero_grad()
@@ -110,24 +112,23 @@ def _multi_lora(
         check(0)
 
 
-def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> None:
-    def loss(logits: torch.Tensor, inputs: dict) -> torch.Tensor:
-        return torch.nn.functional.cross_entropy(
-            logits[0, :-1].float(), inputs["tokens"][0, 1:]
-        )
+def _miles(trainer: CustomTrainer, device: torch.device, vocab: int, rank: int) -> None:
+    def loss(logits: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.cross_entropy(logits[0, :-1].float(), tokens[0, 1:])
 
     # Swap the shorter sender, then reuse that layout with fresh tokens.
     for i, lengths in enumerate(((248, 450), (248, 450), (450, 248), (450, 248))):
         n = lengths[rank]
         tokens = torch.randint(vocab, (1, n), device=device)
-        batch = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
+        inputs = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
+        batch = CustomMicrobatch(partial(miles_forward, batch=inputs), sr_seed=i)
         if i:
             check_moe_replay(
                 trainer,
-                lambda: trainer.forward_backward(batch, loss, sr_seed=i)["loss"],
+                lambda: trainer.forward_backward(batch, loss_fn=loss)["loss"],
             )
         else:
-            trainer.forward_backward(batch, loss, sr_seed=i)
+            trainer.forward_backward(batch, loss_fn=loss)
         trainer.optim_step()
 
 
@@ -163,9 +164,14 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             torch.randint(cfg.vocab_size, (1, n), device=device), sr_seed=n
         )
 
-    forward = miles_forward if case == "miles" else None
+    if case == "miles":
+        with CustomTrainer(model, config) as custom:
+            torch.manual_seed(271 + rank // layout.cp)
+            _miles(custom, device, cfg.vocab_size, rank)
+        dist.destroy_process_group()
+        return
     with (
-        Trainer(model, config, forward_fn=forward) as trainer,
+        Trainer(model, config) as trainer,
         pytest.MonkeyPatch.context() as patch,
     ):
         torch.manual_seed(271 + rank // layout.cp)
@@ -173,8 +179,6 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             _multi_lora(
                 trainer, device, cfg.vocab_size, layout.ep > 1, cfg.num_hidden_layers
             )
-        elif case == "miles":
-            _miles(trainer, device, cfg.vocab_size, rank)
         elif case == "buckets":
             # For the 260-token batch, eager pulls dY per route while
             # padding to the 1024-token graph bucket enables deduplication.

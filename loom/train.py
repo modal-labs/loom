@@ -8,11 +8,11 @@ import os
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self
 
 import torch
 import torch.distributed as dist
@@ -38,6 +38,7 @@ from .engine import (
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
+from .kernels.rounding import validate_sr_seed
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
@@ -209,14 +210,11 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
         )
 
 
-class Trainer[Batch = dict]:
+class _Trainer:
     """Execute one microbatch at a time and independently update LoRA adapters.
 
-    By default, optim_step averages native losses over each slot's global
-    valid targets. With a custom forward_fn it averages across ranks and
-    leaves token normalization to loss_fn. Set loss_reduction="sum" to sum
-    gradients across ranks before clipping in either case. In this mode a
-    host can also call backward() directly and then optim_step().
+    Set loss_reduction="sum" to sum gradients across ranks before clipping.
+    In this mode a host can also call backward() directly and then optim_step().
 
     Without an existing process group, the context creates one for the rest of
     the process, so later contexts need the same num_gpus. Expert-parallel
@@ -229,6 +227,8 @@ class Trainer[Batch = dict]:
     itself. EP and FSDP ranks keep the weights and buffers they were built with.
     """
 
+    _normalize_by_targets = True
+
     def __init__(
         self,
         model: nn.Module,
@@ -236,7 +236,6 @@ class Trainer[Batch = dict]:
         *,
         lr: float = 1e-3,
         broadcast_buffers: bool = True,
-        forward_fn: Callable[[nn.Module, Batch], Tensor] | None = None,
         loss_reduction: Literal["mean", "sum"] = "mean",
     ) -> None:
         if loss_reduction not in ("mean", "sum"):
@@ -244,7 +243,6 @@ class Trainer[Batch = dict]:
         self.loss_reduction = loss_reduction
         self.model = model
         self.config = config
-        self.forward_fn = forward_fn
         self._lr = lr
         self._broadcast_buffers = broadcast_buffers
         self._active = False
@@ -334,27 +332,12 @@ class Trainer[Batch = dict]:
             if self.config.parallelism.ep > 1 and close is not None:
                 close()
 
-    @classmethod
-    def _from_prepared(
-        cls,
-        model: nn.Module,
-        optimizer: torch.optim.AdamW | None,
-        *,
-        forward_fn: Callable[[nn.Module, Batch], Tensor],
-    ) -> Self:
-        """Attach to a host runtime that already owns setup, scheduling and teardown."""
-        trainer = cls(model, forward_fn=forward_fn)
-        trainer._bind(optimizer)
-        return trainer
-
-    def _bind(self, optimizer: torch.optim.AdamW | None) -> None:
+    def _bind(self, optimizer: torch.optim.AdamW) -> None:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
         self._optimizer = optimizer
-        self._params = (
-            parameters_by_slot(self.model, optimizer) if optimizer is not None else []
-        )
+        self._params = parameters_by_slot(self.model, optimizer)
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
@@ -383,112 +366,6 @@ class Trainer[Batch = dict]:
         if self.config.head_chunk_size is not None:
             return self.config.head_chunk_size
         return getattr(self.model, "default_head_chunk_size", 0)
-
-    @property
-    def _score_head_chunk_size(self) -> int:
-        # Chunking changes the output from full logits to target log probabilities.
-        if self.config.head_chunk_size is None and self.context_group is None:
-            return 0
-        return self.head_chunk_size
-
-    def _prepare_batch(
-        self, microbatch: object
-    ) -> tuple[dict, tuple[int, ...] | None, AdapterRouting | None]:
-        if not isinstance(microbatch, Microbatch):
-            raise TypeError("Supply forward_fn for a custom batch type")
-        (batch,), order = _order_step_documents(
-            self.model, [microbatch], self.context_group
-        )
-        module = self.model
-        prepared = prepare_microbatch(
-            batch, self.context_group, pad_token_id=getattr(module, "pad_token_id", 0)
-        )
-        _validate_inputs(
-            module,
-            [batch],
-            self._group,
-            length=prepared["input_ids"].numel() * self.config.parallelism.cp,
-            cap=self.config.microbatch_tokens,
-        )
-        routing = _document_routing(
-            module,
-            batch,
-            prepared,
-            self.context_group,
-        )
-        return (
-            prepared,
-            order[0] if order and batch is not microbatch else None,
-            routing,
-        )
-
-    @torch.no_grad()
-    @_deterministic_training()
-    def forward(self, microbatch: Microbatch | Batch) -> Tensor:
-        """Score one hardware microbatch without modifying accumulated gradients."""
-        if not self._active:
-            raise RuntimeError("Enter the Trainer context before scoring")
-        if self.forward_fn is not None:
-            return self.forward_fn(self.model, cast(Batch, microbatch))
-        batch, order, routing = self._prepare_batch(microbatch)
-        output = _forward_batch(
-            self.model, _lora_batch(batch, routing), self._score_head_chunk_size
-        )
-        if order is None:
-            return output
-        assert isinstance(microbatch, Microbatch)
-        return _restore_scores(output, microbatch, order, self.config.parallelism.cp)
-
-    @_deterministic_training()
-    def forward_backward(
-        self,
-        microbatch: Microbatch | Batch,
-        loss_fn: Callable[[Tensor, Batch], Tensor | tuple[Tensor, dict]] | None = None,
-        *,
-        sr_seed: int | None = None,
-    ) -> dict:
-        """Accumulate one backward pass and return local, detached loss metrics.
-
-        The default objective is next-token cross entropy. A native loss_fn receives
-        (output, local_batch) and returns a sum over the valid local targets.
-        A custom forward_fn owns layout and scaling. Its loss_fn gets the original
-        input. Either loss can return a log dictionary alongside its scalar.
-        Set sr_seed to replay stochastic rounding. Native batches default to
-        Microbatch.sr_seed. All ranks make the same sequence of calls between updates.
-        """
-        if not self._active or self._optimizer is None:
-            raise RuntimeError("forward_backward requires an active optimizer")
-        # Local gradients wait for their slot's update. FSDP reduces its
-        # DTensor parameters in backward.
-        if self.forward_fn is not None:
-            if loss_fn is None:
-                raise ValueError("Custom forward_fn requires loss_fn for training")
-            inputs = cast(Batch, microbatch)
-            with _moe_replay(self.model, sr_seed):
-                return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
-
-        batch, _, routing = self._prepare_batch(microbatch)
-        assert isinstance(microbatch, Microbatch)
-        counts = _count_targets(batch, len(self._params))
-        model_batch = _lora_batch(batch, routing)
-        with _moe_replay(
-            self.model, microbatch.sr_seed if sr_seed is None else sr_seed
-        ):
-            if loss_fn is None:
-                loss, value = _sft_objective(
-                    self.model, model_batch, self.head_chunk_size, 1.0
-                )
-                result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
-            else:
-                output = _forward_batch(
-                    self.model, model_batch, self._score_head_chunk_size
-                )
-                result = loss_fn(output, cast(Batch, batch))
-            log = _backward(result)
-        self._counts.add_(counts)
-        if self.loss_reduction == "sum":
-            self._native_slots.update(microbatch._slots or (0,))
-        return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
         if slot is None:
@@ -552,9 +429,9 @@ class Trainer[Batch = dict]:
                     for i in sorted(selected)
                     if (targets[i] if native[i] else gradients[i])
                 }
-        elif self.forward_fn is None:
+        elif self._normalize_by_targets:
             targets = self._counts.tolist()
-        if self.forward_fn is not None:
+        if not self._normalize_by_targets:
             return dict.fromkeys(sorted(selected), 1.0)
         return {i: world / targets[i] for i in sorted(selected) if targets[i]}
 
@@ -749,6 +626,144 @@ class Trainer[Batch = dict]:
             collective=dist.is_initialized(),
         )
         _finish_snapshot(self._counts.device, write)
+
+
+class Trainer(_Trainer):
+    """Train token microbatches, averaging over each adapter's valid targets."""
+
+    @property
+    def _score_head_chunk_size(self) -> int:
+        # Chunking changes the output from full logits to target log probabilities.
+        if self.config.head_chunk_size is None and self.context_group is None:
+            return 0
+        return self.head_chunk_size
+
+    def _prepare_batch(
+        self, microbatch: Microbatch
+    ) -> tuple[dict, tuple[int, ...] | None, AdapterRouting | None]:
+        if not isinstance(microbatch, Microbatch):
+            raise TypeError("Expected a Microbatch")
+        (batch,), order = _order_step_documents(
+            self.model, [microbatch], self.context_group
+        )
+        module = self.model
+        prepared = prepare_microbatch(
+            batch, self.context_group, pad_token_id=getattr(module, "pad_token_id", 0)
+        )
+        _validate_inputs(
+            module,
+            [batch],
+            self._group,
+            length=prepared["input_ids"].numel() * self.config.parallelism.cp,
+            cap=self.config.microbatch_tokens,
+        )
+        routing = _document_routing(
+            module,
+            batch,
+            prepared,
+            self.context_group,
+        )
+        return (
+            prepared,
+            order[0] if order and batch is not microbatch else None,
+            routing,
+        )
+
+    @torch.no_grad()
+    @_deterministic_training()
+    def forward(self, microbatch: Microbatch) -> Tensor:
+        """Score one hardware microbatch without modifying accumulated gradients."""
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before scoring")
+        batch, order, routing = self._prepare_batch(microbatch)
+        output = _forward_batch(
+            self.model, _lora_batch(batch, routing), self._score_head_chunk_size
+        )
+        if order is None:
+            return output
+        return _restore_scores(output, microbatch, order, self.config.parallelism.cp)
+
+    @_deterministic_training()
+    def forward_backward(
+        self,
+        microbatch: Microbatch,
+        *,
+        loss_fn: Callable[[Tensor, dict], Tensor | tuple[Tensor, dict]] | None = None,
+    ) -> dict:
+        """Accumulate one backward pass and return local, detached loss metrics.
+
+        The default objective is next-token cross entropy. A native loss_fn receives
+        (output, local_batch) and returns a sum over the valid local targets.
+        The loss can also return a log dictionary alongside its scalar.
+        Set Microbatch.sr_seed to replay stochastic rounding.
+        All ranks make the same sequence of calls between updates.
+        """
+        if not self._active or self._optimizer is None:
+            raise RuntimeError("forward_backward requires an active optimizer")
+        # Local gradients wait for their slot's update. FSDP reduces its
+        # DTensor parameters in backward.
+        batch, _, routing = self._prepare_batch(microbatch)
+        counts = _count_targets(batch, len(self._params))
+        model_batch = _lora_batch(batch, routing)
+        with _moe_replay(self.model, microbatch.sr_seed):
+            if loss_fn is None:
+                loss, value = _sft_objective(
+                    self.model, model_batch, self.head_chunk_size, 1.0
+                )
+                result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
+            else:
+                output = _forward_batch(
+                    self.model, model_batch, self._score_head_chunk_size
+                )
+                result = loss_fn(output, batch)
+            log = _backward(result)
+        self._counts.add_(counts)
+        if self.loss_reduction == "sum":
+            self._native_slots.update(microbatch._slots or (0,))
+        return log
+
+
+@dataclass(frozen=True)
+class CustomMicrobatch:
+    """A forward pass over host-prepared inputs, with optional seed for backward."""
+
+    forward: Callable[[nn.Module], Tensor]
+    sr_seed: int | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        validate_sr_seed(self.sr_seed)
+
+
+class CustomTrainer(_Trainer):
+    """The host owns input layout and loss normalization. Loom averages across ranks."""
+
+    _normalize_by_targets = False
+
+    @classmethod
+    def _from_prepared(cls, model: nn.Module, optimizer: torch.optim.AdamW) -> Self:
+        """Attach to a runtime that owns setup, scheduling and teardown."""
+        trainer = cls(model)
+        trainer._bind(optimizer)
+        return trainer
+
+    @torch.no_grad()
+    @_deterministic_training()
+    def forward(self, microbatch: CustomMicrobatch) -> Tensor:
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before scoring")
+        return microbatch.forward(self.model)
+
+    @_deterministic_training()
+    def forward_backward(
+        self,
+        microbatch: CustomMicrobatch,
+        *,
+        loss_fn: Callable[[Tensor], Tensor | tuple[Tensor, dict]],
+    ) -> dict:
+        if not self._active or self._optimizer is None:
+            raise RuntimeError("forward_backward requires an active optimizer")
+        with _moe_replay(self.model, microbatch.sr_seed):
+            return _backward(loss_fn(microbatch.forward(self.model)))
 
 
 def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:

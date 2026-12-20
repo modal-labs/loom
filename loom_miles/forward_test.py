@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,12 @@ from loom.kernels.attention._testing import reference_attention
 from loom.layers.adapter_routing import AdapterRouting
 from loom.layers.context import contiguous_context
 from loom.parallelism import ContextLayout, ContextShard
-from loom.train import ActivationCheckpointing, Trainer, TrainingConfig
+from loom.train import (
+    ActivationCheckpointing,
+    CustomMicrobatch,
+    CustomTrainer,
+    TrainingConfig,
+)
 from loom_miles.forward import miles_forward
 
 
@@ -137,17 +143,21 @@ def test_miles_packed_scores_match_across_batches_and_recomputation() -> None:
         assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k
 
     with (
-        Trainer[dict](model, config, forward_fn=miles_forward) as trainer,
+        CustomTrainer(model, config) as trainer,
         model.get_submodule("model.layers.0").register_forward_pre_hook(check_matmul),
     ):
-        expected = trainer.forward(batch(19))[:, -len(target) :]
+        expected = trainer.forward(
+            CustomMicrobatch(partial(miles_forward, batch=batch(19)))
+        )[:, -len(target) :]
 
-        def loss(logits: torch.Tensor, _: dict) -> torch.Tensor:
+        def loss(logits: torch.Tensor) -> torch.Tensor:
             actual = logits[:, -len(target) :]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             return actual.float().square().mean()
 
-        trainer.forward_backward(batch(2049), loss)
+        trainer.forward_backward(
+            CustomMicrobatch(partial(miles_forward, batch=batch(2049))), loss_fn=loss
+        )
         assert calls == 3  # Scoring, training and activation recomputation.
 
 

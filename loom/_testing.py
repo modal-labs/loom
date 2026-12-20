@@ -22,9 +22,9 @@ if TYPE_CHECKING:
         PreTrainedModel,
     )
 
-    from loom import Trainer
     from loom.models.gpt_oss import GptOss
     from loom.models.qwen3 import Qwen3
+    from loom.train import _Trainer
 
 
 @contextmanager
@@ -267,7 +267,7 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
 
 
 def check_moe_replay(
-    trainer: Trainer,
+    trainer: _Trainer,
     backward: Callable[[], torch.Tensor],
     *,
     allow_unused: bool = False,

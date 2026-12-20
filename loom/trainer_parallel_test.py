@@ -31,7 +31,7 @@ from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
-from loom.train import Trainer, TrainingConfig
+from loom.train import CustomMicrobatch, CustomTrainer, Trainer, TrainingConfig
 
 
 def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:
@@ -103,7 +103,7 @@ def _compare(rank: int, mesh: Parallelism) -> None:
 
         # Only replica zero sees B. CP ranks share the same mixed pack.
         trainer.forward_backward(
-            mixed if replica == 0 else Microbatch(a[replica]), loss
+            mixed if replica == 0 else Microbatch(a[replica]), loss_fn=loss
         )
         if replica and getattr(model, "loom_replicas", False):
             # An adapter this replica did not use waits for its own update.
@@ -199,15 +199,18 @@ def _compare_single(rank: int, mesh: Parallelism, custom: bool) -> None:
         total = F.cross_entropy(logits[0, :-1], row[0, 1:], reduction="sum")
         return total * 2 / targets
 
-    forward = nn.Module.__call__ if custom else None
+    trainer_cls = CustomTrainer if custom else Trainer
     config = TrainingConfig(parallelism=mesh)
-    with Trainer[Tensor](model, config, lr=2e-3, forward_fn=forward) as trainer:
+    with trainer_cls(model, config, lr=2e-3) as trainer:
         for group in trainer.optimizer.param_groups:
             group["eps"] = 1e-4
         for _ in range(2):
             for row in rows[rank]:
-                if custom:
-                    trainer.forward_backward(row, loss)
+                if isinstance(trainer, CustomTrainer):
+                    batch = CustomMicrobatch(lambda model: model(row))
+                    trainer.forward_backward(
+                        batch, loss_fn=lambda logits: loss(logits, row)
+                    )
                 else:
                     trainer.forward_backward(Microbatch(row))
             with patch.object(

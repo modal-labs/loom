@@ -15,6 +15,7 @@ from torch.nn import functional as F
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
+from loom.train import CustomMicrobatch, CustomTrainer
 
 
 def test_invalid_loss_reduction() -> None:
@@ -54,7 +55,7 @@ def _native(rank: int, layout: Parallelism) -> None:
         assert all(p not in trainer.optimizer.state for p in trainer._params[1])
 
         if layout.ep == layout.fsdp == 1:
-            # A host can supply its own backward without forward_fn or counts.
+            # A host can supply its own backward without target counts.
             # Both ranks contribute to slot 0. Only rank zero uses slot 1.
             a, b = (params[0] for params in trainer._params)
             (a.flatten()[0] * (rank + 1)).backward()
@@ -76,10 +77,11 @@ def _callback(rank: int) -> None:
     for row in rows:
         _loss(serial(row), row).backward()
     expected = nn.utils.clip_grad_norm_(serial.parameters(), float("inf")).item()
-    with Trainer[Tensor](
-        model, config, forward_fn=nn.Module.__call__, loss_reduction="sum"
-    ) as trainer:
-        trainer.forward_backward(rows[rank], _loss)
+    with CustomTrainer(model, config, loss_reduction="sum") as trainer:
+        batch = CustomMicrobatch(lambda model: model(rows[rank]))
+        trainer.forward_backward(
+            batch, loss_fn=lambda logits: _loss(logits, rows[rank])
+        )
         assert trainer.optim_step().grad_norm == pytest.approx(expected, rel=3e-5)
 
 

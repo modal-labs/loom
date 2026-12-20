@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
@@ -20,7 +21,13 @@ from loom.engine import (
 )
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.head import chunked_target_logprobs
-from loom.train import Trainer, TrainingConfig, temporary_update
+from loom.train import (
+    CustomMicrobatch,
+    CustomTrainer,
+    Trainer,
+    TrainingConfig,
+    temporary_update,
+)
 
 
 class TokenClassifier(nn.Module):
@@ -177,7 +184,7 @@ def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
             return output.sum()
 
         torch.testing.assert_close(trainer.forward(batch), expected)
-        trainer.forward_backward(batch, objective)
+        trainer.forward_backward(batch, loss_fn=objective)
 
 
 def test_sft_defaults_to_logits_for_plain_modules() -> None:
@@ -266,13 +273,16 @@ def test_actor_callbacks_control_objective_and_update() -> None:
         calls.append(torch.is_grad_enabled())
         return module(batch["features"])
 
-    runner = Trainer[dict]._from_prepared(model, optimizer, forward_fn=forward)
+    runner = CustomTrainer._from_prepared(model, optimizer)
 
     def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
         assert not logits.requires_grad
         return {"uid": batch["uid"], "logits": logits}
 
-    scores = [score(runner.forward(batch), batch) for batch in batches]
+    scores = [
+        score(runner.forward(CustomMicrobatch(partial(forward, batch=batch))), batch)
+        for batch in batches
+    ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False]
     for batch, entry in zip(batches, scores, strict=True):
@@ -304,7 +314,11 @@ def test_actor_callbacks_control_objective_and_update() -> None:
 
     runner.zero_grad()
     logs = [
-        runner.forward_backward(batch, record_objective) for batch in lazy_batches()
+        runner.forward_backward(
+            CustomMicrobatch(partial(forward, batch=batch)),
+            loss_fn=partial(record_objective, batch=batch),
+        )
+        for batch in lazy_batches()
     ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False, True, True]

@@ -24,7 +24,6 @@ from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import _deterministic_training
-from loom.train import Trainer
 
 from . import checkpoint, inkling2, qwen
 from .model import build_model, policy_tflops
@@ -36,6 +35,7 @@ from .weights import build_weight_updater
 class ReferenceRunner(LinearStepRunner):
     """Score the frozen reference in the policy's deterministic mode."""
 
+    @torch.no_grad()
     @_deterministic_training()
     def forward_only_step(
         self,
@@ -122,10 +122,9 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             reference = build_model(
                 args, device, reference=True, expert_parallel=experts
             )
-            scorer = Trainer[dict]._from_prepared(
-                reference, None, forward_fn=self.runner.forward_fn
+            self.ref_runner = ReferenceRunner(
+                partial(self.runner.forward_fn, reference)
             )
-            self.ref_runner = ReferenceRunner(scorer.forward)
         self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)
         self._restore_published_weight_version(int(args.start_rollout_id))
