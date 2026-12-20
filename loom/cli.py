@@ -131,6 +131,13 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
     parser.add_argument(
+        "--optimizer-moments",
+        type=DType,
+        choices=(DType.FP32, DType.BF16),
+        default=DType.FP32,
+        help="AdamW moments of BF16 weights (bf16 rounds stochastically and saves 4 bytes per weight)",
+    )
+    parser.add_argument(
         "--offload-optimizer-state",
         action=argparse.BooleanOptionalAction,
         default=TrainingConfig.offload_optimizer_state,

@@ -84,6 +84,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
+        optimizer_moments=args.optimizer_moments,
     )
     with Trainer(model, config, lr=args.lr, broadcast_buffers=False) as trainer:
         _run_steps(args, config, device, model, trainer)
