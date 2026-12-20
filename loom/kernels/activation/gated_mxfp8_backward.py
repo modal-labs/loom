@@ -10,7 +10,7 @@ from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
 from ..blockscaled_cast import _scale_buffer
-from ..rounding_rng import RoundingReservation
+from ..rounding import RoundingDraws, philox
 from ..triton_utils import next_power_of_2
 from .gated import _decode_blocks, _gate_terms
 
@@ -82,7 +82,7 @@ def _gated_mxfp8_backward(
     scales: tl.tensor,
     gate_grad: tl.tensor,
     up_grad: tl.tensor,
-    rounding: tl.tensor,
+    rounding: tl.tuple,
     pre_scales: tl.tensor,
     replay: tl.tensor,
     WIDTH: tl.constexpr,
@@ -158,11 +158,10 @@ def _gated_mxfp8_backward(
     else:
         group_col = tile_k * (COLS // 2) + tl.arange(0, COLS // 2)
         group = row[:, None].to(tl.int64) * (WIDTH // 2) + group_col[None, :]
-        seed, first = tl.load(rounding), tl.load(rounding + 1)
         # Eight gate/up pairs form a row-major 16-element Philox block.
         block_col = tile_k * (COLS // 8) + tl.arange(0, COLS // 8)
         block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
-        r0, r1, r2, r3 = tl.randint4x(seed, first + block.to(tl.uint64), n_rounds=10)
+        r0, r1, r2, r3 = philox(rounding, block)
         random_bytes = tl.join(tl.join(r0, r2), tl.join(r1, r3)).reshape(
             ROWS, COLS // 2
         )
@@ -203,7 +202,7 @@ def gated_mxfp8_replay_backward(
     activation: str | MoEActivation,
     *,
     grad_lora: Tensor | None = None,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
     reuse_grad_lora: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Recover the BF16 activation for down-A while encoding the gate/up adjoint.
@@ -261,7 +260,7 @@ def _launch_gated_backward(
     grad: Tensor,
     cu: Tensor,
     activation: str | MoEActivation,
-    rounding: RoundingReservation | None,
+    rounding: RoundingDraws | None,
     *,
     grad_lora: Tensor | None = None,
     replay: Tensor | None = None,
@@ -286,8 +285,8 @@ def _launch_gated_backward(
         )
     # One 32-element block corresponds to 16 columns of the upstream gradient.
     scales = _scale_buffer(grad, cu, 16)
-    rng_state = (
-        None if rounding is None else rounding.device_state(pre.numel(), pre.device)
+    rounding_args = (
+        None if rounding is None else rounding.kernel_args(pre.numel(), pre.device)
     )
     codes = torch.empty_like(pre, dtype=torch.float8_e4m3fn)
     dg, du = deltas or (None, None)
@@ -296,7 +295,7 @@ def _launch_gated_backward(
         if deltas is None:
             # One warp covers 4 x 128 gate/up pairs without BF16 LoRA stores.
             tile_rows, tile_cols, warps = 4, 128, 1
-        elif rng_state is not None:
+        elif rounding_args is not None:
             # SR uses eight pairs per Philox block. A narrower two-warp tile
             # keeps that ratio and leaves room for the extra replay store.
             tile_rows, tile_cols, warps = 4, 128, 2
@@ -314,7 +313,7 @@ def _launch_gated_backward(
                 scales,
                 dg,
                 du,
-                rng_state,
+                rounding_args,
                 pre_scales,
                 replay,
                 width,

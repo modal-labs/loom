@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
-    from ..kernels.rounding_rng import SeedGenerator
 
     # The two projections, their biases and any LoRA factors travel together.
     type _ExpertParams = tuple[
@@ -102,7 +101,6 @@ class MoEWorkspace:
     lora_rank: int = 0
     compute: DType | None = DType.BF16
     mxfp8_training: bool | None = None
-    rounding_rng: SeedGenerator | None = None
     align_experts: bool = False
 
     def _prepare(
@@ -135,11 +133,9 @@ class MoEWorkspace:
             rank=max(8, (self.lora_rank + 7) // 8 * 8),
             mxfp8_training=self.mxfp8_training,
             compute=DType.BF16 if family == "hopper" else self.compute,
-            stochastic_rounding=self.rounding_rng is not None,
-            rounding_rng=self.rounding_rng,
             align_experts=self.align_experts,
         )
-        return peer_plan, ReplicaPool(group, rounding_rng=peer_plan.rounding_rng)
+        return peer_plan, ReplicaPool(group)
 
 
 @dataclass(slots=True, kw_only=True)

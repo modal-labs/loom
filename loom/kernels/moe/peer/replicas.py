@@ -29,7 +29,6 @@ from ..weights.mxfp8_training import MXFP8TrainingWeight
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
 
-    from ...rounding_rng import SeedGenerator
     from ..cute_mlp import ExpertBank
 
 
@@ -122,11 +121,8 @@ class ReplicaPool:
     Allocate on first use since mixed layer formats change the byte layout.
     """
 
-    def __init__(
-        self, group: dist.ProcessGroup, *, rounding_rng: SeedGenerator | None = None
-    ) -> None:
+    def __init__(self, group: dist.ProcessGroup) -> None:
         self.group = group
-        self.rounding_rng = rounding_rng
         self._buffers: dict[str, _Buffer] = {}
         self.generation = 0
 
@@ -330,15 +326,14 @@ class _Replicas:
         if sr:
             experts = bank.shape[0]
             if backward:
-                # Publish the owner's seed and starting block with each packed
-                # expert. Each executor can now reproduce the same transpose.
-                draws = bank.reserve_adjoint_rounding(self.pool.rounding_rng)
-                state = draws.device_state(draws.num_values, bank.device)
-                parts.append(state.expand(experts, 2))
+                # Publish the owner's mixed key, so guest slots replay its transpose.
+                draws = bank.adjoint_rounding()
+                seed = draws.seed.view(torch.int64).expand(experts)
+                parts.append((seed ^ draws.stream_id).view(torch.uint64))
             else:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
-                min_bytes += _replica_bytes(16 * experts)
+                min_bytes += _replica_bytes(8 * experts)
         adjoint = bank.cached_adjoint if backward else None
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM
@@ -347,7 +342,7 @@ class _Replicas:
             if key == "gate":
                 q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
                 adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_rng=bank.grad_rng)
+                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
             parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
@@ -397,7 +392,7 @@ class _Replicas:
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
             return MXFP8TrainingWeight(
-                bank.master, grad_rng=bank.grad_rng, replicas=self
+                bank.master, grad_key=bank.grad_key, replicas=self
             )
         if isinstance(bank, Tensor) and bank.requires_grad:
             return self.parameters([bank])[0]

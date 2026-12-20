@@ -83,13 +83,12 @@ class PeerGateActivation(Function):
     ) -> tuple[Tensor | None, ...]:
         pre, pre_scales, down_a, *projection = ctx.saved_tensors
         gate_r, up_r, gate_b, up_b, cu, lora_cu, dest, slots = projection
-        # Reserve owner weight draws before activation draws.
         bank = ctx.load_bank()
         dda = None
         with torch.profiler.record_function(
             "Expert activation backward and MXFP8 cast"
         ):
-            rounding = ctx.plan.reserve_activation_grad(pre.numel())
+            rounding = bank.activation_rounding(pre.numel())
             dlow = grad_lora.contiguous() if grad_lora is not None else None
             dr = (
                 gemm(dlow, down_a, cu_seqlens_m=lora_cu, tuned=False)

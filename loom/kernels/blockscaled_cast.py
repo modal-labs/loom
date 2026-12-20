@@ -18,7 +18,7 @@ from cutlass.memory import SmemAllocator
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
-from .rounding_rng import RoundingReservation
+from .rounding import PHILOX_ROUNDS, RoundingDraws
 
 
 @dsl_user_op
@@ -357,9 +357,9 @@ def _cast_mxfp8(
     rows: c.Constexpr,
     stages: c.Constexpr,
 ) -> None:
-    xout, qout, sout, cu, src, srcptr, wptr, rng = p
+    xout, qout, sout, cu, src, srcptr, wptr, key, stream_id = p
     if c.const_expr(stochastic):
-        seed, first_block = view(rng, 0, 2)[0], view(rng, 0, 2)[1]
+        seed = view(key, 0, 1)[0] ^ c.Uint64(stream_id)
     tiles = cute.ceil_div(width, tx * v * stages)
     waves = cute.ceil_div(m, experts * rows)
     block, _, _ = cute.arch.block_idx()
@@ -427,8 +427,8 @@ def _cast_mxfp8(
                     inv_scale = Int32((127 - power) << 23).bitcast(Float32)
                     # A lane owns 16 consecutive elements and consumes all four
                     # words in register order. The fused SwiGLU uses this order too.
-                    counter = first_block + c.Uint64(idx // 16)
-                    words = philox(c.Uint64(counter), c.Uint64(seed), n_rounds=10)
+                    counter = c.Uint64(idx // 16)
+                    words = philox(counter, seed, n_rounds=PHILOX_ROUNDS)
                     for j in c.range_constexpr(v // 4):
                         qp[j] = cvt_f32x4_f8x4_rs(
                             Float32(f[j * 4]) * inv_scale,
@@ -521,19 +521,29 @@ def _compile(
     with torch.cuda.device(device):
         pointers = tuple(
             make_ptr(dtype, 0, c.AddressSpace.gmem, assumed_align=align)
+            if align
+            else Int64(0)
             for dtype, align in signature
         )
         return cute.compile(launcher, pointers, Int32(1), *config, cuda.CUstream(0))
 
 
 def _dispatch(
-    launcher: Callable, x: Tensor, buffers: tuple[Tensor | None, ...], config: tuple
+    launcher: Callable,
+    x: Tensor,
+    buffers: tuple[Tensor | int | None, ...],
+    config: tuple,
 ) -> None:
     if not x.size(0):
         return
     signature = []
     pointers = []
     for tensor in buffers:
+        if isinstance(tensor, int):
+            # Stream IDs are runtime scalars so all layers share one compiled kernel.
+            signature.append((Int64, 0))
+            pointers.append(Int64(tensor))
+            continue
         if tensor is None:
             dtype, address, alignment = c.Uint8, 0, 1
         else:
@@ -626,9 +636,9 @@ def cast_mxfp8_rows(
     cu: Tensor,
     *,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Encode BF16 rows, consuming one reserved stochastic draw per element if supplied.
+    """Encode BF16 rows, consuming one stochastic draw per element if supplied.
 
     A peer gather writes its BF16 gradients into x during the cast.
     """
@@ -652,11 +662,13 @@ def cast_mxfp8_rows(
     if src is not None and (src.shape != (m,) or src.dtype != torch.int64):
         raise ValueError("Expected one int64 source slot per output row")
     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    rng = rounding.device_state(x.numel(), x.device) if rounding is not None else None
+    key, stream_id = (
+        rounding.kernel_args(x.numel(), x.device) if rounding is not None else (None, 0)
+    )
     _dispatch(
         _launch_mxfp8,
         x,
-        (x, q, scales, cu, src, data, weights, rng),
+        (x, q, scales, cu, src, data, weights, key, stream_id),
         (width, cu.numel() - 1, topk, rounding is not None),
     )
     return q, scales.view(torch.float8_e8m0fnu)

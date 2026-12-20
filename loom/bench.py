@@ -18,6 +18,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from ._sft import sft_step
 from .cli import (
     DEFAULT_LORA_RANK,
     add_checkpoint_arguments,
@@ -58,7 +59,6 @@ from .train import (
     Trainer,
     TrainingConfig,
     batch_flop_count,
-    sft_step,
     training_device,
 )
 

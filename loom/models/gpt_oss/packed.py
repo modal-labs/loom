@@ -116,6 +116,8 @@ class PackedExperts(Experts):
         )
         from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
+        key = self.grad_key.site(name) if self.grad_key else None
+
         # Resolve the parameter on each invocation. FSDP gathers it again before
         # backward and may replace its storage between the two calls.
         def packed() -> InklingPackedWeight:
@@ -123,19 +125,17 @@ class PackedExperts(Experts):
 
         if self.forward_dtype == DType.MXFP8:
             if self._sharded:
-                return NativeMXFP8Weight.prepare_sharded(packed, grad_rng=self.grad_rng)
-            return NativeMXFP8Weight.prepare(packed(), grad_rng=self.grad_rng)
+                return NativeMXFP8Weight.prepare_sharded(packed, grad_key=key)
+            return NativeMXFP8Weight.prepare(packed(), grad_key=key)
 
         def prepare_fp4() -> NativeMXFP4Weight | NativeNVFP4Weight:
             if self.forward_dtype == DType.MXFP4:
                 weight: BlockScaledTensor = getattr(self, name)
-                return NativeMXFP4Weight.from_checkpoint(
-                    *weight.parts, grad_rng=self.grad_rng
-                )
+                return NativeMXFP4Weight.from_checkpoint(*weight.parts, grad_key=key)
             if self.forward_dtype == DType.NVFP4:
                 from ..fp4 import nvfp4_operand
 
-                return nvfp4_operand(packed(), self.grad_rng)
+                return nvfp4_operand(packed(), key)
             raise ValueError("unsupported native expert format")
 
         operand = prepare_fp4()
@@ -207,7 +207,7 @@ class PackedExperts(Experts):
             return prepare()
         stamp = (
             self.forward_dtype,
-            id(self.grad_rng),
+            id(self.grad_key),
             *((id(t), t._version) for bank in banks.values() for t in bank.parts),
         )
         if getattr(self, "_operand_stamp", None) != stamp:

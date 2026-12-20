@@ -281,8 +281,6 @@ def check_moe_replay(
     model = trainer.model
     graphs = getattr(model, "_moe_graphs")
     assert graphs is not None
-    rng = getattr(model, "rounding_rng", None)
-    cursor = rng.state_dict() if rng is not None else None
     replays = []
 
     def step(replay: bool) -> dict[str, torch.Tensor]:
@@ -305,12 +303,7 @@ def check_moe_replay(
 
     first = step(replay_first)
     trainer.zero_grad()
-    if rng is not None:
-        end = rng.state_dict()
-        rng.load_state_dict(cursor)
     second = step(not replay_first)
-    if rng is not None:
-        assert rng.state_dict() == end
     # Unused adapter leaves must keep grad=None.
     assert first.keys() == second.keys()
     for name, value in first.items():

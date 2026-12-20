@@ -8,7 +8,7 @@ from torch import Tensor
 
 from ...blockscaled_cast import cast_mxfp8_rows
 from ...quack import gemm
-from ...rounding_rng import RoundingReservation, SeedGenerator
+from ...rounding import RoundingDraws
 from ..weights.blockscaled import NativePeerWeight
 from .nvlink import PeerPlan
 
@@ -21,8 +21,7 @@ def gather_down_grad(
     route: PeerPlan,
     topk: int,
     *,
-    rounding: RoundingReservation | None = None,
-    weight_rng: SeedGenerator | None = None,
+    rounding: RoundingDraws | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Return the down projection's input gradient and its BF16 residual gradient."""
     dy = torch.empty(
@@ -35,5 +34,5 @@ def gather_down_grad(
         rounding=rounding,
     )
     act = BlockScaledOperand.from_parts(q, scales, "mxfp8_e4m3")
-    weight = bank.materialize_adjoint(rounding_rng=weight_rng, cu=cu)
+    weight = bank.materialize_adjoint(cu=cu)
     return gemm(act, weight, cu_seqlens_m=cu, tuned=False), dy

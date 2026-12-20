@@ -11,13 +11,13 @@ import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
 from torch.utils.checkpoint import checkpoint
 
+from loom._sft import train_step
 from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
     context_token_counts,
     prepare_microbatch,
-    train_step,
 )
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention

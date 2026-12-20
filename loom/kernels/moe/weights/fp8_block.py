@@ -16,7 +16,7 @@ from ...fp8_block import decode_fp8_block
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
-    from ...rounding_rng import SeedGenerator
+    from ...rounding import RoundingKey
     from .blockscaled import NativeMXFP8Weight
 
 
@@ -124,7 +124,7 @@ class FP8BlockWeight:
                     )
 
     def as_native(
-        self, *, grad_rng: SeedGenerator | None = None
+        self, *, grad_key: RoundingKey | None = None
     ) -> NativeMXFP8Weight | None:
         """Prepare both Blackwell operands at load time if all scales are exact E8M0."""
         _, n, k = self.shape
@@ -146,5 +146,5 @@ class FP8BlockWeight:
         return NativeMXFP8Weight(
             _operand(self.values, scales),
             _operand(self.values.mT, scales.mT),
-            grad_rng=grad_rng,
+            grad_key=grad_key,
         )

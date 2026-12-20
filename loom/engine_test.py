@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss
 from loom.engine import (
     Microbatch,
@@ -16,17 +18,17 @@ from loom.engine import (
     _align_packed_batch,
     _deterministic,
     _deterministic_training,
-    train_step,
 )
 from loom.kernels.attention._testing import reference_attention
-from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.head import chunked_target_logprobs
-from loom.train import Trainer, TrainingConfig, sft_step, temporary_update
+from loom.train import (
+    Trainer,
+    TrainingConfig,
+    temporary_update,
+)
 
 
 class TokenClassifier(nn.Module):
-    rounding_rng: SeedGenerator
-
     def __init__(self) -> None:
         super().__init__()
         self.embedding = nn.Embedding(17, 5)
@@ -180,7 +182,7 @@ def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
             return output.sum()
 
         torch.testing.assert_close(trainer.forward(batch), expected)
-        trainer.forward_backward(batch, objective)
+        trainer.forward_backward(batch, loss_fn=objective)
 
 
 def test_sft_defaults_to_logits_for_plain_modules() -> None:
@@ -198,24 +200,13 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     batches = batches_for_rank(0)
-    model.rounding_rng = SeedGenerator(17)
-    cursor = model.rounding_rng.state_dict()
     torch_state = torch.get_rng_state()
-
-    def draw_randomness(
-        module: TokenClassifier, inputs: tuple[torch.Tensor, ...]
-    ) -> None:
-        module.rounding_rng.reserve_rounding(inputs[0].numel())
-        torch.rand(1)
 
     # A warmup precedes the first update. The second replay sees live AdamW moments.
     for step in range(2):
-        with (
-            model.register_forward_pre_hook(draw_randomness),
-            temporary_update(model, optimizer) as scratch,
-        ):
+        with temporary_update(model, optimizer) as scratch:
+            torch.rand(1)
             train_step(model, scratch, batches, head_chunk_size=chunk)
-        assert model.rounding_rng.state_dict() == cursor
         assert torch.equal(torch.get_rng_state(), torch_state)
         assert bool(optimizer.state) == bool(step)
         assert all(p.grad is None for p in model.parameters())
@@ -261,37 +252,39 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     previous_mode = torch.get_deterministic_debug_mode()
     previous_fill = _deterministic.fill_uninitialized_memory
     torch.manual_seed(10)
-    model = nn.Linear(2, 3)
+    model = nn.Embedding(8, 3)
     reference = deepcopy(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
-    batches: list[dict[str, object]] = [
-        {"features": torch.randn(2, 2), "weight": -0.5, "uid": "a"},
-        {"features": torch.randn(1, 2), "weight": 2.0, "uid": "b"},
+    batches: list[dict] = [
+        {"features": torch.randint(8, (2, 2)), "weight": -0.5, "uid": "a"},
+        {"features": torch.randint(8, (1, 2)), "weight": 2.0, "uid": "b"},
     ]
 
     calls = []
 
-    def forward(module: nn.Module, batch: dict) -> torch.Tensor:
+    def observe(module: nn.Module, inputs: tuple) -> None:
         # FlashAttention chooses its backward reduction order during forward.
         assert torch.are_deterministic_algorithms_enabled()
         assert not torch.is_deterministic_algorithms_warn_only_enabled()
         assert not _deterministic.fill_uninitialized_memory
         calls.append(torch.is_grad_enabled())
-        return module(batch["features"])
 
-    runner = Trainer[dict]._from_prepared(model, optimizer, forward_fn=forward)
+    model.register_forward_pre_hook(observe)
+    runner = Trainer._from_prepared(model, optimizer)
 
     def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
         assert not logits.requires_grad
         return {"uid": batch["uid"], "logits": logits}
 
-    scores = [score(runner.forward(batch), batch) for batch in batches]
+    scores = [
+        score(runner.forward(Microbatch(batch["features"])), batch) for batch in batches
+    ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False]
     for batch, entry in zip(batches, scores, strict=True):
         assert entry["uid"] == batch["uid"]
-        torch.testing.assert_close(entry["logits"], model(batch["features"]))
+        torch.testing.assert_close(entry["logits"], reference(batch["features"]))
 
     def objective(
         logits: torch.Tensor, batch: dict[str, object]
@@ -303,7 +296,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
 
     processed = []
 
-    def lazy_batches() -> Iterator[dict[str, object]]:
+    def lazy_batches() -> Iterator[dict]:
         for batch in batches:
             yield batch
             assert (
@@ -311,14 +304,18 @@ def test_actor_callbacks_control_objective_and_update() -> None:
             )  # preserve the producer's context through backward
 
     def record_objective(
-        logits: torch.Tensor, batch: dict[str, object]
+        logits: torch.Tensor, _: dict, batch: dict[str, object]
     ) -> tuple[torch.Tensor, dict[str, object]]:
         logits.register_hook(lambda _: processed.append(batch["uid"]))
         return objective(logits, batch)
 
     runner.zero_grad()
     logs = [
-        runner.forward_backward(batch, record_objective) for batch in lazy_batches()
+        runner.forward_backward(
+            Microbatch(batch["features"]),
+            loss_fn=partial(record_objective, batch=batch),
+        )
+        for batch in lazy_batches()
     ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False, True, True]

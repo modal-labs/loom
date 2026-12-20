@@ -47,7 +47,7 @@ Please see the [models page](loom/models/README.md) for a list of supported mode
 
 Unlike other libraries, tuning Loom is very simple! Usually Loom gets good out-of-the-box performance with full EP, CP, and FSDP. The `modal_bench.py` script allows you to benchmark a training step at a given context length / microbatch size and inspect Perfetto traces. Then, you can set additional options like `--activation-checkpointing` and `--offload-optimizer-state` to save memory as needed.
 
-All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage.
+All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage. For reproducible stochastic rounding, set `Microbatch.sr_seed`.
 
 ### Using Loom with RL libraries
 
@@ -207,7 +207,10 @@ EP requires mutual GPU peer access within each group. On two separate eight-GPU 
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
-### Optimizer offload
+### Optimizer state
+
+Full fine-tuning uses stochastic rounding for BF16 gradient accumulation.
+LoRA gradients stay in FP32.
 
 LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
 `--offload-optimizer-state` or `TrainingConfig(offload_optimizer_state=True)`

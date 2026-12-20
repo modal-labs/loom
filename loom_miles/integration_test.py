@@ -136,9 +136,13 @@ def _sft_step(rank: int, root: Path) -> None:
         assert not score["logits"].requires_grad
         runner.zero_grad()
         # Repeat the pack so two calls must accumulate before the optimizer step.
-        log, _ = runner.forward_backward_step(
-            iter([batch, batch]), partial(_step_loss, config, 2, 2 * count)
-        )
+        with patch.object(
+            runner.trainer, "forward_backward", wraps=runner.trainer.forward_backward
+        ) as backward:
+            log, _ = runner.forward_backward_step(
+                iter([batch, batch]), partial(_step_loss, config, 2, 2 * count)
+            )
+        assert len({call.args[0].sr_seed for call in backward.call_args_list}) == 2
         gradients: dict[str, torch.Tensor] = {}
 
         def capture(

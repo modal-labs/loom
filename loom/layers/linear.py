@@ -22,7 +22,7 @@ from .adapter_routing import AdapterRouting, current_adapter_routing
 from .lora_config import LoRAConfig
 
 if TYPE_CHECKING:
-    from ..kernels.rounding_rng import SeedGenerator
+    from ..kernels.rounding import RoundingKey
 
 
 @dataclass
@@ -165,21 +165,21 @@ class Linear(nn.Linear):
 class MXFP8Linear(Linear):
     """Use block-scaled GEMMs while keeping BF16 parameters and gradients."""
 
-    def __init__(self, source: nn.Linear, rng: SeedGenerator) -> None:
+    def __init__(self, source: nn.Linear, key: RoundingKey) -> None:
         super().__init__(
             source.in_features, source.out_features, bias=False, device="meta"
         )
         self.weight = source.weight
         self.bias = source.bias
         self.training = source.training
-        self.training_grad_rng: SeedGenerator | None = rng
+        self.training_grad_key: RoundingKey | None = key
 
     def forward(self, input: Tensor) -> Tensor:
-        if self.training_grad_rng is None:
+        if self.training_grad_key is None:
             return super().forward(input)
         from ..kernels.mxfp8_linear import mxfp8_linear
 
-        out = mxfp8_linear(input, self.weight, grad_rng=self.training_grad_rng)
+        out = mxfp8_linear(input, self.weight, grad_key=self.training_grad_key)
         return out if self.bias is None else out + self.bias
 
 

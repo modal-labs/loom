@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from functools import cache, partial
+from hashlib import blake2b
 from typing import Any
 
 import torch
@@ -13,7 +14,7 @@ from torch import nn
 from loom.engine import _deterministic_training
 from loom.train import Trainer, training_optimizer
 
-from .forward import miles_forward
+from .forward import miles_microbatch
 from .parallel import parallelism
 
 
@@ -61,6 +62,8 @@ class PolicyRunner:
         backend = args.backend
         layout = parallelism(backend)
         self.cp = layout.cp
+        self.run_seed = backend.seed
+        self.micro_step = 0
         runner, optimizer = training_optimizer(
             model,
             device,
@@ -75,10 +78,8 @@ class PolicyRunner:
                 weight_decay=backend.weight_decay,
             )
         cp_group = get_parallel_state().cp.group if self.cp > 1 else None
-        self.forward_fn = partial(miles_forward, cp_group=cp_group)
-        self.trainer = Trainer[dict]._from_prepared(
-            runner, optimizer, forward_fn=self.forward_fn
-        )
+        self.microbatch = partial(miles_microbatch, cp=self.cp)
+        self.trainer = Trainer._from_prepared(runner, optimizer, context_group=cp_group)
         self.optimizer = optimizer
         self.clip_grad = backend.clip_grad
         self.lr_scheduler = get_lr_scheduler(args, optimizer)
@@ -91,7 +92,12 @@ class PolicyRunner:
         batches: Iterable[dict],
         compute: Callable[[torch.Tensor, dict], dict],
     ) -> list[dict]:
-        return [compute(self.trainer.forward(batch), batch) for batch in batches]
+        return [
+            compute(
+                self.trainer.forward(self.microbatch(self.trainer.model, batch)), batch
+            )
+            for batch in batches
+        ]
 
     def zero_grad(self) -> None:
         self.trainer.zero_grad()
@@ -104,12 +110,24 @@ class PolicyRunner:
     ) -> list[dict]:
         # Miles scales each local loss for a DP mean. Loom averages across
         # DP x CP, so sum the disjoint response slices over CP exactly once.
-        def scaled(logits: torch.Tensor, batch: dict) -> tuple[torch.Tensor, dict]:
+        def scaled(
+            batch: dict, logits: torch.Tensor, _: dict
+        ) -> tuple[torch.Tensor, dict]:
             loss, log = loss_closure(logits, batch)
-            return loss * self.cp, log
+            return (loss * self.cp if self.cp > 1 else loss), log
 
-        loss_fn = scaled if self.cp > 1 else loss_closure
-        return [self.trainer.forward_backward(batch, loss_fn) for batch in batches]
+        logs = []
+        for batch in batches:
+            key = f"{self.run_seed}:{self.micro_step}".encode()
+            seed = int.from_bytes(blake2b(key, digest_size=8).digest())
+            microbatch = self.microbatch(self.trainer.model, batch, sr_seed=seed)
+            logs.append(
+                self.trainer.forward_backward(
+                    microbatch, loss_fn=partial(scaled, batch)
+                )
+            )
+            self.micro_step += 1
+        return logs
 
     def apply_step(self, *, max_grad_norm: float | None = None) -> StepMetrics:
         metrics = self.trainer.optim_step(

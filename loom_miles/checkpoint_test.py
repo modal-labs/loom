@@ -8,7 +8,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from loom import SeedGenerator
 from loom.train import training_optimizer
 
 
@@ -23,8 +22,6 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
     try:
         model = torch.nn.Linear(2, 2, dtype=torch.bfloat16, bias=False)
         torch.nn.init.ones_(model.weight)
-        rounding = SeedGenerator(23, device="cpu")
-        setattr(model, "rounding_rng", rounding)
         _, optimizer = training_optimizer(model, torch.device("cpu"), 1e-3)
         scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
         backend = Namespace(
@@ -51,28 +48,29 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
         actor.micro_step = 3
         master = optimizer.state[model.weight]["master"].clone()
         assert torch.all(master < 1) and torch.all(model.weight == 1)
+        rng = torch.get_rng_state()
         checkpoint.save(actor, 1)
 
         optimizer.state.clear()
         scheduler.last_epoch = 0
-        rounding.reserve(16)
+        torch.rand(1)
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
         assert actor.args.start_rollout_id == 2 and scheduler.last_epoch == 1
-        assert rounding.state_dict()["block_offset"] == 0
+        assert torch.equal(torch.get_rng_state(), rng)
         torch.testing.assert_close(
             optimizer.state[model.weight]["master"], master, rtol=0, atol=0
         )
 
         backend.ckpt_step = 1
         backend.no_load_rng = backend.no_load_optim = True
-        rounding.reserve(16)
-        cursor = rounding.state_dict()
+        torch.rand(1)
+        rng = torch.get_rng_state()
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
         assert actor.args.start_rollout_id == 1 and scheduler.last_epoch == 0
         assert actor.global_step == actor.micro_step == 0
-        assert rounding.state_dict() == cursor
+        assert torch.equal(torch.get_rng_state(), rng)
         torch.testing.assert_close(
             optimizer.state[model.weight]["master"], master, rtol=0, atol=0
         )

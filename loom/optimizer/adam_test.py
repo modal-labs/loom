@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch import nn
 
+from loom.engine import _moe_replay
 from loom.optimizer import MasterAdamW
 from loom.train import temporary_update, training_optimizer
 
@@ -43,8 +44,10 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
             if p is model[-1]:
                 continue
             p.grad = torch.full_like(p, (i + 1) / 8)
-            q.grad = p.grad.float()
+            q.grad = p.grad.float() * (1 / 3)
+        opt.gradient_multiplier = 1 / 3
         opt.step()
+        assert opt.gradient_multiplier is None
         ref.step()
         opt.synchronize_offload()
         for p, q in zip(model, reference, strict=True):
@@ -69,3 +72,32 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
     torch.testing.assert_close(opt.state_dict(), before, rtol=0, atol=0)
     for p, q in zip(model, reference, strict=True):
         torch.testing.assert_close(p, q.to(p.dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_bf16_accumulation_replays_across_leaf_order(device: str) -> None:
+    model = nn.ParameterList(
+        [torch.ones(2048, dtype=torch.bfloat16, device=device) for _ in range(2)]
+    )
+    model, opt = training_optimizer(model, torch.device(device), 0.01)
+    a, b = model.parameters()
+
+    def accumulate(
+        x: torch.Tensor, y: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        opt.zero_grad()
+        (x + y).sum().backward()
+        # A head recomputation must leave the running gradient untouched.
+        (chunk,) = torch.autograd.grad((x * 2).sum(), x)
+        assert (chunk == 2).all() and x.grad is not None and (x.grad == 1).all()
+        ((x + y).sum() / 512).backward()
+        assert a.grad is not None and b.grad is not None
+        return a.grad, b.grad
+
+    with _moe_replay(model, 7):
+        expected = accumulate(a, b)
+    assert not torch.equal(*expected)
+    with _moe_replay(model, 8):
+        assert not torch.equal(accumulate(a, b)[0], expected[0])
+    with _moe_replay(model, 7):
+        torch.testing.assert_close(accumulate(b, a), expected, rtol=0, atol=0)

@@ -20,8 +20,6 @@ from ..moe import ExpertBank
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
-    from loom.kernels.rounding_rng import SeedGenerator
-
     from ..decoder import Backbone
     from .packed import PackedExperts
 
@@ -32,7 +30,6 @@ class Experts(ExpertBank):
     activation = MoEActivation.CLIPPED_SWIGLU
     gate_up_proj_bias: nn.Parameter
     down_proj_bias: nn.Parameter
-    grad_rng: SeedGenerator | None = None
     save_preactivation: DType | None = None
 
     def __init__(

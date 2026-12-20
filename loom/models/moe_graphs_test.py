@@ -72,17 +72,14 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
         (loom.TrainingConfig(expert_grad_rounding="nearest"), "dynamic-rne"),
     ):
         model.configure_training(config)
-        rng = model.rounding_rng
-        assert (rng is not None) == (mode == "dynamic-sr")
+        assert (bank.grad_key is not None) == (mode == "dynamic-sr")
         # Preparing and reloading the packed views works on CPU without a GEMM.
         with patch.object(NativeNVFP4Weight, "_validate"):
             for operand in bank.operands():
                 for weight in (operand, operand.for_backward()()):
                     assert isinstance(weight, NativeNVFP4Weight)
                     assert weight.adjoint_mode == mode
-                    assert weight.rounding_rng is weight.grad_rng is rng
-        if rng is not None:
-            assert rng.state_dict()["block_offset"] == 0
+                    assert (weight.grad_key is None) == (bank.grad_key is None)
 
 
 def _worker(rank: int, store: str, case: str) -> None:
@@ -121,7 +118,7 @@ def _worker(rank: int, store: str, case: str) -> None:
         warmup = torch.randint(128, (1, 2048), device=device)
         trainer.forward_backward(loom.Microbatch(warmup))
         trainer.zero_grad()
-        mb = loom.Microbatch(torch.randint(128, (1, 260), device=device))
+        mb = loom.Microbatch(torch.randint(128, (1, 260), device=device), sr_seed=42)
         n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb)["loss_sum"])
         assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()

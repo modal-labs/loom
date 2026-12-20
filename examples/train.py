@@ -18,6 +18,7 @@ from loom import DType, Parallelism
 import torch
 import torch.distributed as dist
 
+from loom._sft import sft_step, warmup
 from loom.cli import (
     DEFAULT_LORA_RANK,
     add_checkpoint_arguments,
@@ -36,11 +37,9 @@ from loom.tracing import add_trace_arguments, capture_trace, validate_trace_argu
 from loom.train import (
     Trainer,
     TrainingConfig,
-    sft_step,
     step_utilization,
     temporary_update,
     training_device,
-    warmup,
 )
 
 from .sft_data import sharegpt_batches

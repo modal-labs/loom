@@ -6,8 +6,9 @@ from copy import copy, deepcopy
 import pytest
 import torch
 
+from loom._sft import train_step
 from loom._testing import build_test_gpt_oss
-from loom.engine import Microbatch, _deterministic_training, train_step
+from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import chunked_target_logprobs, finalize_logits

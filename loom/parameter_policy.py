@@ -45,7 +45,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
     mxfp8_weights = set()
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
-        if getattr(module, "training_grad_rng", None) is not None:
+        if getattr(module, "training_grad_key", None) is not None:
             if isinstance(module, nn.Linear):
                 mxfp8_weights.add(module.weight)
             else:

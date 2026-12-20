@@ -6,7 +6,6 @@ import json
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from functools import cache
-from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -28,9 +27,6 @@ from .models.base import Model
 from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
 from .parallelism import expert_shards
 
-if TYPE_CHECKING:
-    from .kernels.rounding_rng import SeedGenerator
-
 
 @dataclass
 class TrainingState:
@@ -44,8 +40,6 @@ class TrainingState:
     model: nn.Module
     optimizer: Adam
     step: int = 0
-    rounding_rng: SeedGenerator | None = None
-    fsdp_rounding_rng: SeedGenerator | None = None
 
     def __post_init__(self) -> None:
         # Subclasses can use additional per-parameter state. Never let DCP
@@ -55,17 +49,6 @@ class TrainingState:
                 "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
                 f"only, got {type(self.optimizer).__qualname__}"
             )
-        model = self.model
-        if self.rounding_rng is None:
-            self.rounding_rng = getattr(model, "rounding_rng", None)
-        if self.fsdp_rounding_rng is None:
-            self.fsdp_rounding_rng = getattr(model, "fsdp_rounding_rng", None)
-
-    def _rounding_generators(self) -> Iterator[tuple[str, SeedGenerator]]:
-        if self.rounding_rng is not None:
-            yield "rounding_rng", self.rounding_rng
-        if self.fsdp_rounding_rng is not None:
-            yield "fsdp_rounding_rng", self.fsdp_rounding_rng
 
     def _adam_template(self, *, moments: bool) -> Adam:
         # DCP calls state_dict() both to save and to allocate the destination of
@@ -223,12 +206,6 @@ class TrainingState:
                 {"max_lora_rank": model.max_lora_rank, "configs": model.lora_adapters},
                 default=asdict,
             )
-        for name, generator in self._rounding_generators():
-            # Expert computation and gradient reduction consume draws independently.
-            # Keep each stream's cursor under a distinct DCP key on each rank.
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            world = dist.get_world_size() if dist.is_initialized() else 1
-            state[name] = {"world_size": world, str(rank): generator.state_dict()}
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -270,17 +247,6 @@ class TrainingState:
         )
         self.optimizer.load_state_dict(opt.state_dict())
         self.step = state_dict["step"]
-        for name, generator in self._rounding_generators():
-            if name not in state_dict:
-                continue
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            world = dist.get_world_size() if dist.is_initialized() else 1
-            rngs = state_dict[name]
-            if rngs["world_size"] != world:
-                raise ValueError(
-                    "restoring per-rank rounding cursors requires the saved world size"
-                )
-            generator.load_state_dict(rngs[str(rank)])
         # Restoring frozen expert weights invalidates the prepared operands
         # referenced by captured kernels. Discover them again on the next step.
         if (graphs := getattr(model, "_moe_graphs", None)) is not None:

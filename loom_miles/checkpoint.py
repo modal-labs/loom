@@ -69,9 +69,7 @@ def load(actor: Any) -> None:
     directory = root / f"iter_{iteration:07d}"
     metadata = json.loads((directory / "meta.json").read_text())
     state = TrainingState(actor.model, actor.optimizer)
-    if backend.no_load_rng:
-        state.rounding_rng = state.fsdp_rounding_rng = None
-    elif metadata["world_size"] != dist.get_world_size():
+    if not backend.no_load_rng and metadata["world_size"] != dist.get_world_size():
         raise ValueError("Resuming per-rank RNG requires the saved world size")
 
     train = state.state_dict()

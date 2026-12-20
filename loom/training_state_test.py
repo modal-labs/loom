@@ -7,12 +7,13 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
+from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, run_cpu_workers
-from loom.engine import Microbatch, train_step
+from loom.engine import Microbatch
 from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
-from loom.train import Trainer, sft_step, training_optimizer
+from loom.train import Trainer, training_optimizer
 from loom.training_state import TrainingState
 
 # DCP warns about single-process mode even with an explicit no_dist=True.
@@ -106,7 +107,7 @@ def test_dcp_restores_weights_adamw_and_next_update(
     tmp_path: Path, lora_rank: int
 ) -> None:
     torch.manual_seed(88)
-    batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
+    batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]), sr_seed=19)]
 
     def new_state() -> TrainingState:
         model = build_test_gpt_oss(lora_rank=lora_rank)
@@ -136,7 +137,7 @@ def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
     target = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
     config = LoRAConfig(2, train_unembed=False)
     ids = torch.tensor([[1, 2, 3, 4]])
-    batch = [Microbatch(ids, adapter_slots=torch.tensor([1]))]
+    batch = [Microbatch(ids, adapter_slots=torch.tensor([1]), sr_seed=19)]
     with (
         Trainer(source, lr=0.01) as original,
         Trainer(target, lr=0.01) as resumed,
@@ -195,6 +196,7 @@ def test_dcp_restores_lazy_adamw_slots(
         batch = Microbatch(
             torch.tensor([[1, 2, 3, 4]], device=device),
             adapter_slots=torch.tensor([slot], device=device),
+            sr_seed=state.step,
         )
         train_step(state.model, state.optimizer, [batch])
         state.step += 1
@@ -272,47 +274,6 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
     )
 
 
-def _rounding_resume(rank: int, store: str, checkpoint: str) -> None:
-    import torch.distributed as dist
-
-    from loom import SeedGenerator
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
-    )
-    try:
-
-        def state(seed: int) -> TrainingState:
-            model = torch.nn.Linear(2, 2)
-            setattr(model, "fsdp_rounding_rng", SeedGenerator(seed + 128, device="cpu"))
-            optim = torch.optim.AdamW(model.parameters())
-            model(torch.ones(1, 2)).sum().backward()
-            optim.step()
-            return TrainingState(
-                model, optim, rounding_rng=SeedGenerator(seed, device="cpu")
-            )
-
-        original = state(9 + rank)
-        assert (
-            original.rounding_rng is not None and original.fsdp_rounding_rng is not None
-        )
-        original.rounding_rng.reserve(19 + 11 * rank)
-        original.fsdp_rounding_rng.reserve(7 + 31 * rank)
-        dcp.save({"train": original}, checkpoint_id=checkpoint)
-        restored = state(0)
-        dcp.load({"train": restored}, checkpoint_id=checkpoint)
-        for name in ("rounding_rng", "fsdp_rounding_rng"):
-            expected = getattr(original, name).reserve(7).uniform()
-            actual = getattr(restored, name).reserve(7).uniform()
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    finally:
-        dist.destroy_process_group()
-
-
-def test_dcp_restores_distinct_rank_rounding_cursors(tmp_path: Path) -> None:
-    run_cpu_workers(_rounding_resume, str(tmp_path / "store"), str(tmp_path / "ckpt"))
-
-
 def _check_master_resharding(root: Path, device: torch.device) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
@@ -358,6 +319,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
 
     source = state(1)
     update(source)
+    assert source.state_dict().keys() == {"model", "optimizer", "step"}
     assert torch.all(full(source)["weight"] == 1)
     assert torch.all(full(source)["master"] < 1)
     for degree in (2, 1):
@@ -409,7 +371,7 @@ def _fsdp_resume(rank: int, root: Path) -> None:
 
         # The two ranks see identical examples, so the averaged gradient should
         # give the same update as a single copy of the unsharded model.
-        batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]))]
+        batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]), sr_seed=19)]
         for job in (plain, original):
             train_step(job.model, job.optimizer, batch)
             job.step += 1

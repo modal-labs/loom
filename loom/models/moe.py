@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.kernels.attention.recurrent.kda import KDAState
     from loom.kernels.moe import cute_mlp
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers.lora_config import LoRAConfig
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import ActivationCheckpointing
@@ -115,7 +115,8 @@ class ExpertBank(BlockScaledModule):
     """Local gate/up and down parameters with an optional expert adapter."""
 
     activation = MoEActivation.SWIGLU
-    training_grad_rng: SeedGenerator | None = None
+    grad_key: RoundingKey | None = None
+    training_grad_key: RoundingKey | None = None
     gate_up_proj: nn.Parameter
     down_proj: nn.Parameter
 
@@ -142,13 +143,14 @@ class ExpertBank(BlockScaledModule):
         return self.down_proj.size(0)
 
     def operands(self) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
-        if self.training_grad_rng is None:
+        key = self.training_grad_key
+        if key is None:
             return self.gate_up_proj, self.down_proj
         from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
         return (
-            MXFP8TrainingWeight(self.gate_up_proj, grad_rng=self.training_grad_rng),
-            MXFP8TrainingWeight(self.down_proj, grad_rng=self.training_grad_rng),
+            MXFP8TrainingWeight(self.gate_up_proj, grad_key=key.site("gate_up_proj")),
+            MXFP8TrainingWeight(self.down_proj, grad_key=key.site("down_proj")),
         )
 
     def attach_lora(self, ranks: tuple[int, ...]) -> None:
@@ -383,7 +385,6 @@ class RoutedModel(Model):
                 lora_rank=self._expert_lora_capacity,
                 compute=DType.MXFP8 if self.mxfp8_training else self._compute,
                 mxfp8_training=self.mxfp8_training,
-                rounding_rng=self.rounding_rng,
             )
         )
         self.peer_tokens_per_rank = tokens_per_rank

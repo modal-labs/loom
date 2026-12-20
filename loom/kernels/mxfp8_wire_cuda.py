@@ -6,14 +6,16 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .rounding import philox
+
 
 @triton.jit
 def _encode_sr(
-    x: tl.tensor, state: tl.tensor, first: tl.tensor, BLOCK: tl.constexpr
+    x: tl.tensor, state: tl.tuple, first: tl.tensor, BLOCK: tl.constexpr
 ) -> tl.tensor:
     # One Philox block supplies four packed FP8 conversions on Blackwell.
     pos = first + tl.arange(0, BLOCK // 16)
-    a, b, c, d = tl.randint4x(tl.load(state), tl.load(state + 1) + pos.to(tl.uint64))
+    a, b, c, d = philox(state, pos)
     words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK // 4)
     even, odd = tl.split(x.reshape(BLOCK // 2, 2))
     x0, x2 = tl.split(even.reshape(BLOCK // 4, 2))
@@ -35,7 +37,7 @@ def _encode_sr(
 def _pack_mxfp8_wire(
     x: tl.tensor,
     out: tl.tensor,
-    state: tl.tensor,
+    state: tl.tuple,
     n: tl.tensor,
     stride: tl.tensor,
     width: tl.tensor,
@@ -69,9 +71,7 @@ def _pack_mxfp8_wire(
             rounded = libdevice.rint(units)
         else:
             first = row * tl.cdiv(n, 4) + start // 4 + tl.arange(0, BLOCK // 4)
-            a, b, c, d = tl.randint4x(
-                tl.load(state), tl.load(state + 1) + first.to(tl.uint64)
-            )
+            a, b, c, d = philox(state, first)
             words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
             u = (words >> 8).to(tl.float32) * 2.0**-24
             lo = tl.floor(units)
