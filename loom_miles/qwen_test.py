@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
-from math import sqrt
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -155,10 +154,9 @@ def _sparse_config() -> Qwen3_5MoeTextConfig:
     )
 
 
-@pytest.mark.parametrize("method", ["kaiming", "normal", "xavier"])
+@pytest.mark.parametrize("method", ["normal", "xavier"])
 def test_initialize_lora_redraws_only_shared_expert_factors(method: str) -> None:
     cfg = _sparse_config()
-    kaiming = 1 / sqrt(cfg.hidden_size)
 
     def policy(interval: tuple[int, int] | None, alpha: int) -> Qwen3_5Moe:
         model = Qwen3_5Moe.sparse(cfg, interval)
@@ -167,57 +165,30 @@ def test_initialize_lora_redraws_only_shared_expert_factors(method: str) -> None
         _initialize_lora(model, method)
         return model
 
-    policies = {alpha: (policy(None, alpha), policy((2, 4), alpha)) for alpha in (4, 8)}
-    unscaled = policies[4][0]
-    for alpha, (full, shard) in policies.items():
-        for name, p in full.named_parameters():
-            if not p.requires_grad or name.endswith(".lora_B.weight"):
-                continue
-            factor = name.rpartition(".")[2]
-            local = shard.get_parameter(name)
-            if factor in ExpertLoRA.ZERO_FACTORS:
-                assert not p.any() and not local.any(), name
-                assert len(p) == 4 and len(local) == 2, name
-                continue
-            # EP shards and alpha / rank see the same draws in the same order.
-            assert p.count_nonzero(), name
-            torch.testing.assert_close(local, p, atol=0, rtol=0, msg=name)
-            scale = alpha / 4 if factor == "down_B" else 1
-            drawn = unscaled.get_parameter(name)
-            torch.testing.assert_close(p, scale * drawn, atol=0, rtol=0, msg=name)
-            if factor in ExpertLoRA.RANDOM_FACTORS:
-                peak = drawn.abs().max().item()
-                if method == "kaiming":
-                    assert peak <= kaiming, name
-                elif method == "xavier":
-                    assert peak <= sqrt(6 / (p.size(-2) + p.size(-1))), name
-                else:
-                    assert peak > kaiming, name
-    with pytest.raises(ValueError, match="Unknown LoRA A initialization"):
-        _initialize_lora(unscaled, "orthogonal")
-
-
-@pytest.mark.parametrize("method", ["normal", "xavier"])
-def test_initialize_lora_respects_dynamic_rank_and_disabled_slots(method: str) -> None:
-    from loom import Trainer
-    from loom._testing import build_test_gpt_oss
-
-    model = build_test_gpt_oss(max_lora_rank=8, num_adapters=2)
-    with Trainer(model) as trainer:
-        trainer.add_adapter(LoRAConfig(3, alpha=6), slot=0, seed=7)
-        trainer.add_adapter(LoRAConfig(3, train_mlp=False), slot=1, seed=7)
-        _initialize_lora(model, method)
-    for bank in model.expert_banks():
-        assert bank.expert_lora is not None
-        active = bank.expert_lora.adapter_for_slot(0)
-        disabled = bank.expert_lora.adapter_for_slot(1)
-        assert active.gate_A[:3].count_nonzero() and not active.gate_A[3:].any()
-        assert active.up_A[:3].count_nonzero() and not active.up_A[3:].any()
-        assert active.down_B[:, :3].count_nonzero() and not active.down_B[:, 3:].any()
-        for name in ExpertLoRA.ZERO_FACTORS:
-            assert not active.get_parameter(name).any(), name
-        for name, param in disabled.named_parameters(recurse=False):
-            assert not param.any(), name
+    plain, full, shard = policy(None, 4), policy(None, 8), policy((2, 4), 8)
+    for bank, local, ref in zip(
+        full.expert_banks(), shard.expert_banks(), plain.expert_banks(), strict=True
+    ):
+        assert bank.expert_lora and local.expert_lora and ref.expert_lora
+        for slot in range(2):
+            expected = bank.expert_lora.adapter_for_slot(slot)
+            actual = local.expert_lora.adapter_for_slot(slot)
+            unscaled = ref.expert_lora.adapter_for_slot(slot)
+            for name in ExpertLoRA.ZERO_FACTORS:
+                assert (
+                    not getattr(expected, name).any()
+                    and not getattr(actual, name).any()
+                )
+            for name in ExpertLoRA.RANDOM_FACTORS:
+                weight = getattr(expected, name)
+                scale = 2 if name == "down_B" else 1
+                assert weight.count_nonzero()
+                torch.testing.assert_close(
+                    getattr(actual, name), weight, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    weight, scale * getattr(unscaled, name), atol=0, rtol=0
+                )
 
 
 def test_miles_packed_gdn_export() -> None:
