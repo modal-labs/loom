@@ -99,7 +99,11 @@ class RoundingDraws:
 
 
 def microstep_seed(run_seed: int, micro_step: int) -> int:
-    """Derive the stochastic rounding seed for one backward pass."""
+    """Derive a reproducible stochastic rounding seed from a microstep counter.
+
+    This convention is optional. Callers can set `Microbatch.sr_seed` directly
+    or leave it unset for a fresh random seed on each backward pass.
+    """
     key = f"{run_seed}:{micro_step}".encode()
     return int.from_bytes(blake2b(key, digest_size=8).digest())
 
