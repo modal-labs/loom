@@ -47,7 +47,7 @@ Please see the [models page](loom/models/README.md) for a list of supported mode
 
 Unlike other libraries, tuning Loom is very simple! Usually Loom gets good out-of-the-box performance with full EP, CP, and FSDP. The `modal_bench.py` script allows you to benchmark a training step at a given context length / microbatch size and inspect Perfetto traces. Then, you can set additional options like `--activation-checkpointing` and `--offload-optimizer-state` to save memory as needed.
 
-All models support **bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. For reproducible stochastic rounding, set `Microbatch.sr_seed`. Otherwise each backward draws a fresh seed.
+All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage. For reproducible stochastic rounding, set `Microbatch.sr_seed`.
 
 ### Using Loom with RL libraries
 
