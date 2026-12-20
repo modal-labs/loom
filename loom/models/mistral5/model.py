@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 from torch import Tensor, nn
 
 from loom.layers.context import DecoderContext, contiguous_context
-from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
+from loom.layers.linear import Linear, LoRALinear
 
 from ..base import run_layer
 from ..fp4 import FP4Model
@@ -22,7 +22,6 @@ from .residual import Connection, Readout
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
-    from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
@@ -109,9 +108,6 @@ class Mistral5(FP4Model):
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)
-
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)

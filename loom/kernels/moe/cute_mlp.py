@@ -24,7 +24,13 @@ from ..autograd import Function, FunctionCtx
 from ..grouped_linear import FactorProjection
 from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
-from .lora import expert_factors, gate_deltas, pad_shared, validate_factors
+from .lora import (
+    expert_factors,
+    gate_deltas,
+    pad_shared,
+    source_weight,
+    validate_factors,
+)
 from .recompute import expert_activation, project_down
 from .torch_mlp import empty_expert_output, is_native_weight
 
@@ -429,7 +435,7 @@ def _pointwise_mlp(
     cu: Tensor,
     gate_up: ExpertBank,
     down: ExpertBank,
-    deltas: tuple[Tensor, Tensor] | None,
+    deltas: tuple[Tensor | None, Tensor] | None,
     down_a: Tensor | None,
     down_b: Tensor | None,
     config: GemmConfig | None,
@@ -514,15 +520,15 @@ def routed_mlp(
     the down projection together with the local reduction.
 
     Gated experts support standard, clipped, clamped, and softcapped SwiGLU.
-    The non-gated path uses clamped squared ReLU without expert LoRA.
+    Clamped squared ReLU omits both gate factors and uses a single up projection.
     Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] use a
     separate activation kernel and are added before their BF16 LoRA residuals.
 
     lora contains gate_A [r,H], gate_B [E,I,r], up_A [r,H], up_B [E,I,r],
     down_A [E,r,I], and down_B [H,r], in that order. FP32 master tensors
-    compute in BF16. shared_reduced optionally supplies the routed [M,2r]
-    gate-A/up-A result already computed before dispatch; gradients flow back
-    through it to the source inputs and shared factors.
+    compute in BF16. shared_reduced optionally supplies the A projections
+    computed before dispatch, shaped [M,2r] for SwiGLU or [M,r] for squared
+    ReLU. Gradients flow back through it to the source inputs and shared factors.
 
     BF16 GEMMs can fuse gating into the wide W13 projection. Native block-scaled
     GEMMs use a pointwise kernel to combine LoRA residuals and activation.
@@ -573,17 +579,15 @@ def routed_mlp(
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None:
-        if not gated:
-            raise ValueError("Routed LoRA factors require gated experts")
-        rank = validate_factors(lora, down.shape, rows.device)
+        rank = validate_factors(lora, down.shape, rows.device, gated=gated)
         routed_rows = rows.size(0) if local_routes is None else local_routes[0].numel()
         if shared_reduced is not None and (
-            shared_reduced.shape != (routed_rows, 2 * rank)
+            shared_reduced.shape != (routed_rows, 2 * rank if gated else rank)
             or shared_reduced.device != rows.device
             or shared_reduced.dtype != rows.dtype
         ):
             raise ValueError(
-                "shared_reduced must be BF16 [rows, 2*rank] on the input device"
+                "shared_reduced must match the routed rows and source projections"
             )
 
     if not rows.size(0):
@@ -653,17 +657,16 @@ def routed_mlp(
         preactivation = _project_bank(rows, gate_up, cu, config, gate_waves)
     if lora is not None:
         if shared_reduced is None:
-            shared_reduced = lora_linear(
-                rows, torch.cat((lora[0], lora[2])).to(rows.dtype)
-            )
+            shared_reduced = lora_linear(rows, source_weight(lora).to(rows.dtype))
         # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
         padding = -rank % 8
-        shared_reduced = pad_shared(shared_reduced, padding)
+        shared_reduced = pad_shared(shared_reduced, padding, gated=gated)
         gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
         gate, up = gate_deltas(shared_reduced, gate_b, up_b, cu)
         if pointwise:
             deltas = gate, up
         else:
+            assert gate is not None
             delta = torch.stack((gate, up), dim=-1).flatten(1)
         down_a = down_a.to(shared_reduced.dtype)
         down_b = down_b.to(shared_reduced.dtype)

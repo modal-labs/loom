@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
+from secrets import randbits
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 import torch
@@ -18,13 +19,13 @@ from torch import Tensor
 from loom.numerics import DType
 
 from ...autograd import Function, FunctionCtx
-from ...rounding_rng import SeedGenerator
+from ...rounding import RoundingKey, RoundingStream
 from .inkling_quant import InklingPackedWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
-    from ...rounding_rng import RoundingReservation
+    from ...rounding import RoundingDraws
     from ..peer.pipeline import GateWaves
 
 
@@ -75,7 +76,7 @@ def _project(
     expert_scales: Tensor | None = None,
     *,
     activation_format: DType | None = None,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
 
@@ -154,9 +155,7 @@ class _NativeProjection(Function):
         if not grad.size(0):
             return grad.new_empty((0, ctx.input_width)), None, None, None
         bank = ctx.load_bank()
-        # Reserve in backward: forward checkpoint recomputation consumes no draws.
-        rng = bank.grad_rng
-        rounding = rng.reserve_rounding(grad.numel()) if rng is not None else None
+        rounding = bank.activation_rounding(grad.numel())
         dx = _project(grad, cu, bank.materialize_adjoint(), rounding=rounding)
         return dx, None, None, None
 
@@ -170,9 +169,14 @@ class _NativeWeight:
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
     expert_scales: torch.Tensor | None = None
-    grad_rng: SeedGenerator | None = field(default=None, kw_only=True, repr=False)
+    grad_key: RoundingKey | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
+
+    def activation_rounding(self, n: int) -> RoundingDraws | None:
+        if self.grad_key is None:
+            return None
+        return self.grad_key.draws(n, RoundingStream.EXPERT_DY)
 
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
@@ -180,9 +184,9 @@ class _NativeWeight:
 
     def __post_init__(self) -> None:
         validate_activation_format(self.weight_format, self.activation_format)
-        if self.grad_rng is not None and self.grad_rng.device != self.device:
+        if self.grad_key is not None and self.grad_key.device != self.device:
             raise ValueError(
-                "activation gradient SeedGenerator must be on the expert operand device"
+                "activation gradient RoundingKey must be on the expert operand device"
             )
 
     @classmethod
@@ -206,7 +210,7 @@ class _NativeWeight:
     @classmethod
     @torch.no_grad()
     def prepare(
-        cls, bank: InklingPackedWeight, *, grad_rng: SeedGenerator | None = None
+        cls, bank: InklingPackedWeight, *, grad_key: RoundingKey | None = None
     ) -> Self:
         cls._validate(bank)
         transposed = InklingPackedWeight.quantize(bank.dequantize().mT, DType.MXFP8)
@@ -215,12 +219,10 @@ class _NativeWeight:
             _weight_operand(transposed),
             bank.expert_scales,
             activation_format=cls.weight_format,
-            grad_rng=grad_rng,
+            grad_key=grad_key,
         )
 
-    def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
-    ) -> BlockScaledOperand:
+    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         """Build a dX operand, optionally restricted to groups with rows in cu."""
         assert self.cached_adjoint is not None
         return self.cached_adjoint
@@ -264,7 +266,7 @@ class NativeMXFP4Weight(_NativeWeight):
         blocks: Tensor,
         scales: Tensor,
         *,
-        grad_rng: SeedGenerator | None = None,
+        grad_key: RoundingKey | None = None,
         activation_format: DType = DType.MXFP4,
     ) -> Self:
         """Wrap HF E2M1 bytes [E,N,K/32,16], repacking only their E8M0 scales."""
@@ -297,13 +299,11 @@ class NativeMXFP4Weight(_NativeWeight):
         return cls(
             BlockScaledOperand.from_parts(values.mT, sf, "mxfp4", quant_dim=-2),
             None,
-            grad_rng=grad_rng,
+            grad_key=grad_key,
             activation_format=activation_format,
         )
 
-    def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
-    ) -> BlockScaledOperand:
+    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         from .mxfp4_cast import requantize_mxfp4_adjoint
 
         return requantize_mxfp4_adjoint(self.forward_operand, cu=cu)
@@ -321,7 +321,7 @@ class NativeMXFP8Weight(_NativeWeight):
         cls,
         load: Callable[[], InklingPackedWeight],
         *,
-        grad_rng: SeedGenerator | None = None,
+        grad_key: RoundingKey | None = None,
     ) -> Self:
         """Skip the cached transpose when FSDP discards the forward operand."""
         bank = load()
@@ -329,8 +329,8 @@ class NativeMXFP8Weight(_NativeWeight):
         return cls(
             _weight_operand(bank),
             None,
-            grad_rng=grad_rng,
-            reload=lambda: cls.prepare(load(), grad_rng=grad_rng),
+            grad_key=grad_key,
+            reload=lambda: cls.prepare(load(), grad_key=grad_key),
         )
 
 
@@ -344,8 +344,6 @@ class NativeNVFP4Weight(_NativeWeight):
     weight_format = DType.NVFP4
     activation_format: DType = field(default=DType.NVFP4, kw_only=True)
     adjoint_mode: AdjointMode = "cached"
-    rounding_rng: SeedGenerator | None = None
-    _standalone_rng: SeedGenerator | None = field(default=None, repr=False)
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
     @classmethod
@@ -355,52 +353,28 @@ class NativeNVFP4Weight(_NativeWeight):
         bank: InklingPackedWeight,
         *,
         adjoint_mode: AdjointMode = "dynamic-sr",
-        rounding_rng: SeedGenerator | None = None,
-        grad_rng: SeedGenerator | None = None,
+        grad_key: RoundingKey | None = None,
     ) -> Self:
-        """Prepare the forward operand. Dynamic modes requantize once per backward.
-
-        An explicit generator owns all weight draws, including on the peer path.
-        Without one, peer execution uses the peer plan's generator and standalone
-        projections use a bank-local generator seeded by the CPU PyTorch RNG.
-        """
+        """Prepare the forward operand. Dynamic modes requantize once per backward."""
         if adjoint_mode == "cached":
-            return super().prepare(bank, grad_rng=grad_rng)
+            return super().prepare(bank, grad_key=grad_key)
         if adjoint_mode not in ("dynamic-sr", "dynamic-rne"):
             raise ValueError("adjoint_mode must be dynamic-sr, dynamic-rne or cached")
         cls._validate(bank)
-        if rounding_rng is not None and rounding_rng.device != bank.device:
-            raise ValueError("weight rounding_rng must be on the packed weight device")
-        standalone_rng = None
-        if adjoint_mode == "dynamic-sr" and rounding_rng is None:
-            seed = int(
-                torch.empty((), device="cpu", dtype=torch.int64).random_().item()
-            )
-            standalone_rng = SeedGenerator(seed, bank.device)
         return cls(
             _weight_operand(bank),
             None,
             bank.expert_scales,
             adjoint_mode,
-            rounding_rng,
-            standalone_rng,
-            grad_rng=grad_rng,
+            grad_key=grad_key,
         )
 
-    def reserve_adjoint_rounding(
-        self, rounding_rng: SeedGenerator | None
-    ) -> RoundingReservation:
-        """Reserve only the home weights, once per backward projection."""
-        rng = self.rounding_rng or rounding_rng or self._standalone_rng
-        assert rng is not None
-        if rng.device != self.device:
-            raise ValueError("weight rounding_rng must be on the packed weight device")
-        return rng.reserve_rounding(prod(self.shape))
+    def adjoint_rounding(self) -> RoundingDraws:
+        key = self.grad_key or RoundingKey(randbits(64), self.device)
+        return key.draws(prod(self.shape), RoundingStream.ADJOINT_WEIGHT)
 
     @torch.no_grad()
-    def materialize_adjoint(
-        self, *, rounding_rng: SeedGenerator | None = None, cu: Tensor | None = None
-    ) -> BlockScaledOperand:
+    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         if self.cached_adjoint is not None:
             return self.cached_adjoint
         from .nvfp4_weight_cast import requantize_nvfp4_adjoint
@@ -410,7 +384,7 @@ class NativeNVFP4Weight(_NativeWeight):
         ):
             reservation = None
             if self.adjoint_mode == "dynamic-sr" and self._replica_rounding is None:
-                reservation = self.reserve_adjoint_rounding(rounding_rng)
+                reservation = self.adjoint_rounding()
             assert self.expert_scales is not None
             return requantize_nvfp4_adjoint(
                 self.forward_operand,
@@ -464,8 +438,7 @@ class LocalGateActivation(Function):
 
         pre, scales, cu, inverse = ctx.saved_tensors
         bank = ctx.load_bank()
-        rng = bank.grad_rng
-        rounding = rng.reserve_rounding(pre.numel()) if rng is not None else None
+        rounding = bank.activation_rounding(pre.numel())
         codes, sf = _launch_gated_backward(
             pre, scales, grad, cu, ctx.activation, rounding
         )

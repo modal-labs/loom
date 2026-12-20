@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from .rounding_rng import SeedGenerator
+from .rounding import RoundingKey, RoundingStream
 
 
 def wire_bytes(n: int) -> int:
@@ -15,18 +15,20 @@ def wire_bytes(n: int) -> int:
     return n + (n + 31) // 32
 
 
-def _cpu_pack(x: Tensor, rng: SeedGenerator | None) -> Tensor:
+def _cpu_pack(x: Tensor, key: RoundingKey | None) -> Tensor:
     rows, n = x.shape
     z = torch.nn.functional.pad(x.float(), (0, -n % 32)).view(rows, -1, 32)
     mantissa, exponent = torch.frexp(z.abs().masked_fill(~z.isfinite(), 0).amax(-1))
-    limit = 464 if rng is None else 448
+    limit = 464 if key is None else 448
     power = (exponent - 9 + (mantissa > limit / 512)).clamp(-127, 127)
     power = torch.where(mantissa == 0, -127, power)
     z = torch.ldexp(z, -power[..., None]).flatten(1)[:, :n]
-    if rng is not None:
+    if key is not None:
         # Each row starts at a Philox block boundary.
         draws = n + (-n % 4)
-        u = rng.reserve(rows * draws).uniform((rows, draws))[:, :n]
+        u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
+            (rows, draws)
+        )[:, :n]
         _, e = torch.frexp(z.abs())
         unit = torch.exp2((e - 4).clamp_min(-9).float())
         v = z.abs() / unit
@@ -36,22 +38,22 @@ def _cpu_pack(x: Tensor, rng: SeedGenerator | None) -> Tensor:
     return torch.cat((codes, (power + 127).byte()), dim=1)
 
 
-def pack_mxfp8(x: Tensor, *, rng: SeedGenerator | None = None) -> Tensor:
-    """Quantize each row independently. Supplying a seed generator enables SR."""
+def pack_mxfp8(x: Tensor, *, key: RoundingKey | None = None) -> Tensor:
+    """Quantize each row independently. Supplying a rounding key enables SR."""
     if (
         x.ndim != 2
         or x.stride(1) != 1
         or x.dtype not in (torch.float32, torch.bfloat16)
     ):
         raise ValueError("expected row-major FP32 or BF16 matrix")
-    if rng is not None and rng.device != x.device:
-        raise ValueError("seed generator must be on the input device")
+    if key is not None and key.device != x.device:
+        raise ValueError("rounding key must be on the input device")
     rows, n = x.shape
     width = wire_bytes(n)
     if not x.numel():
         return x.new_empty((rows, width), dtype=torch.uint8)
     if not x.is_cuda:
-        return _cpu_pack(x, rng)
+        return _cpu_pack(x, key)
     import triton
 
     from .mxfp8_wire_cuda import _pack_mxfp8_wire
@@ -60,14 +62,11 @@ def pack_mxfp8(x: Tensor, *, rng: SeedGenerator | None = None) -> Tensor:
     out = x.new_empty((rows, width), dtype=torch.uint8)
     with torch.cuda.device(x.device):
         major, minor = torch.cuda.get_device_capability(x.device)
-        native_sr = rng is not None and major == 10
-        if rng is not None:
-            step = 16 if native_sr else 4
-            draws = rows * triton.cdiv(n, step) * step
-            reservation = (
-                rng.reserve_rounding(draws) if native_sr else rng.reserve(draws)
-            )
-            state = reservation.device_state(draws, x.device)
+        native_sr = key is not None and major == 10
+        if key is not None:
+            state = key.draws(
+                x.numel(), RoundingStream.GRAD_REDUCE_SCATTER
+            ).kernel_args(x.numel(), x.device)
         _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
             x,
             out,

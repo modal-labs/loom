@@ -59,6 +59,15 @@ def test_shard_failures() -> None:
         _summarize([empty, empty])
 
 
+def test_benchmark_clusters_use_full_hosts() -> None:
+    from modal_bench import _worker_layout
+
+    assert _worker_layout("B300", 16) == (2, 8)
+    assert _worker_layout("GB200", 32) == (8, 4)
+    with pytest.raises(ValueError, match="8 GPUs per host"):
+        _worker_layout("B300", 12)
+
+
 def test_compiled_cache_separates_host_instructions(tmp_path: Path) -> None:
     from modal_bench import _compiled_cache_dir
 

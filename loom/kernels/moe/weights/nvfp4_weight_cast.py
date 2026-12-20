@@ -10,7 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._layouts import BlockedLayout, SliceLayout
 
-from ...rounding_rng import RoundingReservation
+from ...rounding import PHILOX_ROUNDS, RoundingDraws
 from ...triton_utils import next_power_of_2
 
 
@@ -26,6 +26,9 @@ def _scale_offset(
     )
 
 
+_ROUNDS = gl.constexpr(PHILOX_ROUNDS)
+
+
 @gluon.jit
 def _philox4x32(
     seed: gl.tensor, counter: gl.tensor
@@ -36,7 +39,7 @@ def _philox4x32(
     word1 = (counter >> 32).to(gl.uint32)
     word2 = word0 ^ word0
     word3 = word2
-    for lane in gl.static_range(10):
+    for lane in gl.static_range(_ROUNDS):
         a = gl.umulhi(word2, 0xCD9E8D57) ^ word1 ^ key0
         b = word2 * 0xCD9E8D57
         c = gl.umulhi(word0, 0xD2511F53) ^ word3 ^ key1
@@ -149,9 +152,7 @@ def _encode_adjoint_rows(
         if outer == 0.0:
             noise = gl.full((BK // 2, BN // 4), 0, gl.uint32, layout=w0.type.layout)
         else:
-            a, b, c, d = _philox4x32(
-                gl.load(rounding), gl.load(rounding + 1) + counter.to(gl.uint64)
-            )
+            a, b, c, d = _philox4x32(rounding, counter.to(gl.uint64))
             words = gl.join(gl.join(a, c), gl.join(b, d)).reshape(BK // 8, BN // 4, 4)
             noise = words.permute(0, 2, 1).reshape(BK // 2, BN // 4)
             noise = gl.convert_layout(noise, w0.type.layout)
@@ -197,7 +198,7 @@ def _requantize_nvfp4_adjoint(
     outer: gl.tensor,
     out: gl.tensor,
     dstsf: gl.tensor,
-    rounding: gl.tensor,
+    rounding: gl.tuple,
     N: gl.constexpr,
     K: gl.constexpr,
     BK: gl.constexpr,
@@ -218,7 +219,11 @@ def _requantize_nvfp4_adjoint(
         # Guest slot E+i holds the donor's expert i. Only the Philox
         # counter uses its home index, all tensor accesses use the slot.
         home = gl.where(expert < HOME_EXPERTS, expert, expert - HOME_EXPERTS)
-        rounding = rounding + 2 * expert
+        seed = gl.load(rounding[0] + expert)
+    elif rounding is not None:
+        seed = gl.load(rounding[0]) ^ rounding[1].to(gl.uint64)
+    else:
+        seed = None
     n = group_n * BN + gl.arange(
         0, BN, layout=gl.constexpr(SliceLayout(1, input_layout))
     )
@@ -268,7 +273,7 @@ def _requantize_nvfp4_adjoint(
             products,
             maximum,
             gl.load(outer + expert),
-            rounding,
+            seed,
             out,
             dstsf,
             expert,
@@ -289,15 +294,15 @@ def requantize_nvfp4_adjoint(
     forward_operand: BlockScaledOperand,
     expert_scales: Tensor,
     *,
-    rounding: RoundingReservation | None = None,
+    rounding: RoundingDraws | None = None,
     replica_rounding: Tensor | None = None,
 ) -> BlockScaledOperand:
     """Decode the forward bank directly into a transposed, block-scaled MXFP8 operand.
 
-    Supply SeedGenerator.reserve_rounding(E*K*N) for stochastic rounding of the
-    full-precision decoded values. Each Philox counter covers 16 weights.
-    Replicated banks instead supply the owner's (seed, start block) per slot.
-    Omitting the reservation uses the cached weight path's BF16 decoding and
+    Supply E*K*N draws from RoundingStream.ADJOINT_WEIGHT to stochastically
+    round the decoded weights. Each Philox counter covers 16 weights.
+    Replicated banks instead supply the owner's Philox key per slot.
+    Omitting the key uses the cached weight path's BF16 decoding and
     nearest-even rounding.
     """
     values = forward_operand.qdata.mT
@@ -330,20 +335,18 @@ def requantize_nvfp4_adjoint(
         if (
             rounding is not None
             or experts % 2
-            or replica_rounding.shape != (experts, 2)
+            or replica_rounding.shape != (experts,)
             or replica_rounding.dtype != torch.uint64
             or replica_rounding.device != device
             or not replica_rounding.is_contiguous()
         ):
-            raise ValueError(
-                "expected one Philox seed and offset per home and guest slot"
-            )
-        rng = replica_rounding
+            raise ValueError("expected one Philox key per home and guest slot")
+        key = (replica_rounding, 0)
         home_experts = experts // 2
-        rng.record_stream(torch.cuda.current_stream(device))
+        replica_rounding.record_stream(torch.cuda.current_stream(device))
     else:
-        rng = (
-            rounding.device_state(experts * k * n, device)
+        key = (
+            rounding.kernel_args(experts * k * n, device)
             if rounding is not None
             else None
         )
@@ -363,7 +366,7 @@ def requantize_nvfp4_adjoint(
             expert_scales,
             out,
             out_sf,
-            rng,
+            key,
             n,
             k,
             bk,

@@ -111,7 +111,6 @@ def _ep_round_trip(rank: int, root: Path) -> None:
     )
     from miles.utils.lora.utils import AdapterSpec
 
-    from loom.kernels.rounding_rng import SeedGenerator
     from loom_miles import checkpoint
     from loom_miles.weights import LoomWeightIterator
 
@@ -165,8 +164,6 @@ def _ep_round_trip(rank: int, root: Path) -> None:
                 publish(model, sender=rank == 0), expected, rtol=0, atol=0
             )
 
-        model.rounding_rng = SeedGenerator(10 + rank)
-        model.rounding_rng.reserve(32 * (rank + 1))
         scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
         owned = set(model.expert_sharded_parameters())
         for p in model.parameters():
@@ -184,29 +181,23 @@ def _ep_round_trip(rank: int, root: Path) -> None:
         actor = Namespace(
             args=Namespace(backend=backend, start_rollout_id=0),
             model=model,
+            runner=Namespace(run_seed=42),
             optimizer=optimizer,
             lr_scheduler=scheduler,
             global_step=5,
             micro_step=13,
         )
         expected = publish(model, sender=True)
-        state = model.rounding_rng.state_dict()
-        torch.manual_seed(500 + rank)
-        rng = torch.get_rng_state()
         checkpoint.save(actor, 2)
         optimizer.step()
         optimizer.state.clear()
         scheduler.step()
         actor.global_step = actor.micro_step = 0
-        model.rounding_rng.reserve(16)
-        torch.manual_seed(17)
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
-        assert torch.equal(torch.get_rng_state(), rng)
         torch.testing.assert_close(
             publish(model, sender=True), expected, rtol=0, atol=0
         )
-        assert model.rounding_rng.state_dict() == state
         assert (actor.global_step, actor.micro_step, actor.args.start_rollout_id) == (
             5,
             13,

@@ -22,7 +22,7 @@ def _positive(scale: float) -> bool:
 
 
 class ExpertLoRA(nn.Module):
-    """Six ordinary FP32 factors. A maps in -> rank and B maps rank -> out.
+    """One FP32 factor pair per projection. A maps in -> rank and B maps rank -> out.
 
     Shared hidden-side factors start random and per-expert factors start at
     zero. An expert's update stays zero until tokens are routed to it, yet its
@@ -40,6 +40,7 @@ class ExpertLoRA(nn.Module):
         rank: int,
         device: torch.device | str,
         *,
+        gated: bool = True,
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
         slot_scales: tuple[float, ...] | None = None,
@@ -60,9 +61,12 @@ class ExpertLoRA(nn.Module):
         def factor(*shape: int) -> nn.Parameter:
             return nn.Parameter(torch.empty(shape, device=device, dtype=torch.float32))
 
-        self.gate_A = factor(rank, hidden)
+        self.gated = gated
+        if gated:
+            self.gate_A = factor(rank, hidden)
         self.up_A = factor(rank, hidden)
-        self.gate_B = factor(experts, intermediate, rank)
+        if gated:
+            self.gate_B = factor(experts, intermediate, rank)
         self.up_B = factor(experts, intermediate, rank)
         self.down_A = factor(experts, rank, intermediate)
         self.down_B = factor(hidden, rank)
@@ -71,7 +75,15 @@ class ExpertLoRA(nn.Module):
         if not rank:
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
-            ExpertLoRA(hidden, intermediate, experts, r, device, slot_scales=(s,))
+            ExpertLoRA(
+                hidden,
+                intermediate,
+                experts,
+                r,
+                device,
+                gated=gated,
+                slot_scales=(s,),
+            )
             for r, s in zip(ranks[1:], scales[1:], strict=True)
         )
 
@@ -94,8 +106,10 @@ class ExpertLoRA(nn.Module):
             weight.zero_()
         if not self.rank:
             return
-        bound = 1 / sqrt(self.gate_A.size(-1))
+        bound = 1 / sqrt(self.up_A.size(-1))
         for name in self.RANDOM_FACTORS:
+            if name == "gate_A" and not self.gated:
+                continue
             axis = -2 if name.endswith("_A") else -1
             active_factor(getattr(self, name), self.rank, axis).uniform_(
                 -bound, bound, generator=generator
@@ -146,11 +160,13 @@ class ExpertLoRA(nn.Module):
                 # Preserve graph slot IDs without attaching inactive leaves to autograd.
                 shape = list(getattr(self, name).shape)
                 shape[axis] = rank
-                full = [self.gate_A.new_zeros(shape)] * self.num_adapters
+                full = [self.up_A.new_zeros(shape)] * self.num_adapters
                 for slot, value in zip(active, factors, strict=True):
                     full[slot] = value
                 factors = full
             return stack_factors(factors)
 
-        names = ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B")
+        names = ("up_A", "up_B", "down_A", "down_B")
+        if self.gated:
+            names = ("gate_A", "gate_B", *names)
         return tuple(factor(name) for name in names), slots

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 
 
@@ -16,7 +17,6 @@ def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
 @pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.rounding_rng import SeedGenerator
 
     # 456 is within the nearest-even overflow midpoint (464), but the upper
     # stochastic neighbor (480) requires a block scale of two.
@@ -27,8 +27,8 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     assert torch.all(old_scales.view(torch.uint8)[0, :, 0, :, :, 0] == 127)
     assert torch.all(nearest.float() == x.sign() * 448)
 
-    reservation = SeedGenerator(17, x.device).reserve_rounding(x.numel())
-    codes, scales = cast_mxfp8_rows(x, cu, rounding=reservation)
+    draws = RoundingKey(17, x.device).draws(x.numel(), RoundingStream.EXPERT_DY)
+    codes, scales = cast_mxfp8_rows(x, cu, rounding=draws)
     assert torch.all(scales.view(torch.uint8)[0, :, 0, :, :, 0] == 128)
     decoded = codes.float() * 2 * x.sign()
     assert torch.all((decoded == 448) | (decoded == 480))
@@ -368,15 +368,13 @@ def test_native_nvfp4_ragged_both_directions() -> None:
 @pytest.mark.gpu(sm=(100, 103))
 def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
     pytest.importorskip("quack")
-    from loom import SeedGenerator
     from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
     torch.manual_seed(1703)
     device = torch.device("cuda", torch.cuda.current_device())
     w = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
     packed = InklingPackedWeight.quantize(w, "nvfp4")
-    gen = SeedGenerator(137, device)
-    bank = NativeNVFP4Weight.prepare(packed, rounding_rng=gen)
+    bank = NativeNVFP4Weight.prepare(packed, grad_key=RoundingKey(137, device))
     cached = NativeNVFP4Weight.prepare(packed, adjoint_mode="cached")
     assert bank.cached_adjoint is None
     assert bank.forward_operand.qdata.data_ptr() == packed.values.data_ptr()
@@ -392,23 +390,13 @@ def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
     with torch.cuda.stream(stream):
         # Warm up autograd and the GEMMs on the stream used for capture.
         y = bank.project(x, cu)
-        start = gen.state_dict()
-        assert start["block_offset"] == 0
         expected = torch.autograd.grad(y, x, dy)[0]
-        after = gen.state_dict()
-        assert after["block_offset"] == w.numel() // 16
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             dx = torch.autograd.grad(bank.project(x, cu), x, dy)[0]
-        gen.load_state_dict(start)
-        graph.replay()
-        torch.testing.assert_close(dx, expected, atol=0, rtol=0)
-        assert gen.state_dict() == after
-        graph.replay()
-        assert not torch.equal(dx, expected)
-        gen.load_state_dict(start)
-        graph.replay()
-        torch.testing.assert_close(dx, expected, atol=0, rtol=0)
+        for _ in range(2):
+            graph.replay()
+            torch.testing.assert_close(dx, expected, atol=0, rtol=0)
 
 
 @pytest.mark.gpu

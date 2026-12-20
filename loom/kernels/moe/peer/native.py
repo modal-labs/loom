@@ -21,7 +21,6 @@ from ...activation.gated import _GatedNVFP4, gated_activation
 from ...autograd import Function, FunctionCtx
 from ...grouped_linear import FactorProjection, shared_adapter_linear
 from ...lora import lora_linear
-from ...rounding_rng import RoundingReservation, SeedGenerator
 from ...triton_utils import next_power_of_2
 from ..cute_mlp import _values
 from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
@@ -71,9 +70,7 @@ class NativePeerPlan:
     experts_per_rank: int
     rank: int
     projection_stream: torch.cuda.Stream
-    rounding_rng: SeedGenerator
     compute: DType | None = None
-    stochastic_rounding: bool = True
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
     align_experts: bool = False
     save_preactivation: DType | None = None
@@ -127,16 +124,6 @@ class NativePeerPlan:
         view._route = copy(route)
         return view
 
-    def reserve_activation_grad(self, num_values: int) -> RoundingReservation | None:
-        """Allocate draws in backward so forward checkpoint recomputation is RNG-free."""
-        if not self.stochastic_rounding:
-            return None
-        if self.capture is not None:
-            return self.rounding_rng.reserve_rounding_prefix(
-                num_values, self.tokens, self.capture.max_tokens
-            )
-        return self.rounding_rng.reserve_rounding(num_values)
-
     def close(self) -> None:
         """Release peer memory collectively after all backwards and graph replays."""
         if self._owns_workspace and self._slots is not None:
@@ -157,8 +144,6 @@ def prepare_native_peer_moe(
     align_experts: bool = False,
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
     compute: DType | None = None,
-    stochastic_rounding: bool = True,
-    rounding_rng: SeedGenerator | None = None,
 ) -> NativePeerPlan:
     """Allocate scratch for one NVLink fabric and a bounded incoming row count.
 
@@ -166,7 +151,6 @@ def prepare_native_peer_moe(
     with the actual source count for each variable-length microbatch.
     Use the plan in the same order on all ranks. Independent concurrent streams
     need their own plans and EP process groups.
-    Pass a rank-local generator shared across layers to checkpoint its cursor.
     """
     if min(tokens, topk, experts_per_rank, rank, hidden) < 1 or hidden % 32 or rank % 8:
         raise ValueError("expected positive dimensions, H % 32 == 0, rank % 8 == 0")
@@ -177,11 +161,6 @@ def prepare_native_peer_moe(
         raise ValueError("incoming expert rows must fit signed int32 offsets")
     if device.index is None:
         device = torch.device(device.type, torch.cuda.current_device())
-    if rounding_rng is None:
-        seed = int(torch.empty((), dtype=torch.int64, device="cpu").random_().item())
-        rounding_rng = SeedGenerator(seed ^ dist.get_rank(), device)
-    elif rounding_rng.device != device:
-        raise ValueError("rounding_rng must be on the peer plan's CUDA device")
     # Only trainable MXFP8 stages wide returns. Native kernels scatter into
     # PeerSlots and stage two narrow LoRA gradients per route. When the bank
     # type varies across layers, reserve both buffers.
@@ -215,9 +194,7 @@ def prepare_native_peer_moe(
         experts_per_rank,
         rank,
         torch.cuda.Stream(device),
-        rounding_rng,
         compute=compute,
-        stochastic_rounding=stochastic_rounding,
         align_experts=align_experts,
         gate_chunk_rows=gate_chunk_rows,
         # Avoid another NVLink exchange for small batches. At 512 MiB per
@@ -277,7 +254,7 @@ def _return_gate_grad(
 
     route = plan.route
     rounding = (
-        plan.reserve_activation_grad(grad.numel())
+        bank.activation_rounding(grad.numel())
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
@@ -294,7 +271,6 @@ def _return_gate_grad(
             table,
             scales=scales,
             rounding=rounding,
-            weight_rng=plan.rounding_rng,
         )
     route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
     route.synchronize()
@@ -345,7 +321,6 @@ class _PeerGateUp(Function):
         ctx: _PeerGateUpCtx, dpre: Tensor, dlow: Tensor
     ) -> tuple[Tensor | None, ...]:
         cu, dest, slots, saved, saved_scales = ctx.saved_tensors
-        # Reserve owner weight draws before activation draws in both gate paths.
         bank = ctx.load_bank()
         scales = None
         if saved is not None:
@@ -354,7 +329,7 @@ class _PeerGateUp(Function):
             from ...activation.gated_mxfp8_backward import _launch_gated_backward
 
             assert ctx.activation is not None
-            rounding = ctx.plan.reserve_activation_grad(saved.numel())
+            rounding = bank.activation_rounding(saved.numel())
             dpre, scales = _launch_gated_backward(
                 saved, saved_scales, dpre, cu, ctx.activation, rounding
             )
@@ -637,7 +612,7 @@ class _PeerDown(Function):
             rounding = (
                 None
                 if isinstance(bank, Tensor)
-                else plan.reserve_activation_grad(source.numel() * plan.hidden)
+                else bank.activation_rounding(source.numel() * plan.hidden)
             )
             if replay:
                 dy, ds = _replay_down_grad(ctx, grad, scores, source, cu, bank, replay)
@@ -656,7 +631,6 @@ class _PeerDown(Function):
                         plan.route,
                         plan.topk,
                         rounding=rounding,
-                        weight_rng=plan.rounding_rng,
                     )
                     return (da, dy if residual_grad else None, ds) + (None,) * 10
                 dy = grad.new_empty((source.numel(), plan.hidden))
@@ -686,7 +660,7 @@ class _PeerDown(Function):
             da = _project(
                 dy,
                 cu,
-                bank.materialize_adjoint(rounding_rng=plan.rounding_rng, cu=cu),
+                bank.materialize_adjoint(cu=cu),
                 rounding=rounding,
             )
             return (da, dy if residual_grad else None, ds) + (None,) * 10
@@ -762,11 +736,13 @@ def _project_peer_lora(
     """Overlap the shared A projections with route publication on the main stream."""
     stream.wait_stream(torch.cuda.current_stream(x.device))
     with torch.cuda.stream(stream):
-        for tensor in (x, lora[0], lora[2]):
+        for tensor in (x, *lora[:-2:2]):
             tensor.record_stream(stream)
         if adapter_slots is not None:
             adapter_slots.record_stream(stream)
-        return pad_shared(_project_source(x, lora, adapter_slots), padding)
+        return pad_shared(
+            _project_source(x, lora, adapter_slots), padding, gated=len(lora) == 6
+        )
 
 
 def native_peer_moe(
@@ -801,7 +777,13 @@ def native_peer_moe(
 
     native = isinstance(gate_up, NativePeerWeight)
     gate_op = _PeerGateUp if native else BF16GateUp
-    recompute = native and plan.save_preactivation is not None and lora is not None
+    # Only SwiGLU fuses the input adjoint with the saved activation.
+    recompute = (
+        native
+        and activation.gated
+        and plan.save_preactivation is not None
+        and lora is not None
+    )
     if recompute and plan.save_preactivation not in (DType.BF16, DType.MXFP8):
         raise ValueError("activation replay requires BF16 or MXFP8 saves")
     if lora is None:
@@ -811,12 +793,14 @@ def native_peer_moe(
     else:
         # Inactive adapters may leave a smaller rank than the shared workspace.
         rank = validate_factors(
-            lora, down.shape, x.device, stacked=adapter_slots is not None
+            lora,
+            down.shape,
+            x.device,
+            gated=activation.gated,
+            stacked=adapter_slots is not None,
         )
-        if not activation.gated or rank > plan.rank:
-            raise ValueError(
-                "LoRA factors require gated experts and sufficient rank capacity"
-            )
+        if rank > plan.rank:
+            raise ValueError("LoRA rank exceeds peer workspace capacity")
         padding = plan.rank - rank
         low = _project_peer_lora(
             x, lora, adapter_slots, padding, plan.projection_stream
@@ -884,12 +868,17 @@ def native_peer_moe(
 
     gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
     if adapter_slots is not None:
-        gate_b, up_b, down_a = (
-            w.transpose(0, 1)
-            .to(x.dtype, memory_format=torch.contiguous_format)
-            .flatten(0, 1)
-            for w in (gate_b, up_b, down_a)
-        )
+
+        def expert_major(w: Tensor) -> Tensor:
+            return (
+                w.transpose(0, 1)
+                .to(x.dtype, memory_format=torch.contiguous_format)
+                .flatten(0, 1)
+            )
+
+        if gate_b is not None:
+            gate_b = expert_major(gate_b)
+        up_b, down_a = expert_major(up_b), expert_major(down_a)
     else:
         down_b = down_b.to(x.dtype)
 
@@ -897,6 +886,7 @@ def native_peer_moe(
     if recompute:
         from .gate_activation import PeerGateActivation
 
+        assert gate_b is not None
         act, reduced, mixed = PeerGateActivation.apply(
             x,
             low,
@@ -918,7 +908,7 @@ def native_peer_moe(
             pre, shared = gate_op.apply(*gate_args)
             gate, up = gate_deltas(shared, gate_b, up_b, lora_cu)
         with torch.profiler.record_function("Expert activation"):
-            if isinstance(down, NativeNVFP4Weight):
+            if gate is not None and isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
                     pre,
                     gate,

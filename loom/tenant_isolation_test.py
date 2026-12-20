@@ -13,10 +13,10 @@ from safetensors.torch import load_file
 from torch import Tensor
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._sft import sft_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
-from loom.train import sft_step
 
 
 def _state(trainer: Trainer, slot: int) -> list[Tensor]:

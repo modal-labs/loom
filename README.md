@@ -47,7 +47,7 @@ Please see the [models page](loom/models/README.md) for a list of supported mode
 
 Unlike other libraries, tuning Loom is very simple! Usually Loom gets good out-of-the-box performance with full EP, CP, and FSDP. The `modal_bench.py` script allows you to benchmark a training step at a given context length / microbatch size and inspect Perfetto traces. Then, you can set additional options like `--activation-checkpointing` and `--offload-optimizer-state` to save memory as needed.
 
-All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage.
+All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage. For reproducible stochastic rounding, set `Microbatch.sr_seed`.
 
 ### Using Loom with RL libraries
 
@@ -192,6 +192,8 @@ Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This fo
 
 EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
+For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
+
 ### Activation checkpointing
 
 `--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
@@ -207,12 +209,13 @@ EP requires mutual GPU peer access within each group. On two separate eight-GPU 
 
 Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
-### Optimizer offload
+### Optimizer state
 
-LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
-`--offload-optimizer-state` or `TrainingConfig(offload_optimizer_state=True)`
-to store them in pinned host memory between updates. FP32 master weights
-stay on the GPU. Use `--no-offload-optimizer-state` to disable offload.
+Full fine-tuning accumulates BF16 gradients with stochastic rounding. LoRA gradients stay in FP32.
+
+`--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
+moments in pinned host memory between steps. LoRA offloads only moments.
+The default is `0`. The bare flag means `1`.
 
 ### Mixture of experts
 

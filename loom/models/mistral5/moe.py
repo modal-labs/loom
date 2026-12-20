@@ -9,7 +9,7 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.activation.relu2 import clamped_relu2
 from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.layers.linear import Linear, bf16_adapters
-from loom.layers.moe import build_moe_plan, run_moe
+from loom.layers.moe import build_moe_plan
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
@@ -79,7 +79,7 @@ class Experts(MXFP4ExpertBank):
             return decode_weight(weight.blocks, weight.scales).to(x.dtype)
 
         plan = build_moe_plan(x.device, activation=self.activation)
-        return run_moe(
+        return self.run(
             plan, x, indices, scores, decode(self.gate_up_proj), decode(self.down_proj)
         )
 

@@ -61,7 +61,7 @@ def test_hopper_routed_experts_use_transient_bf16(
     if expected_storage == DType.MXFP4:
         assert bank.gate_up_proj is original
     assert bank.forward_dtype == bank.backward_dtype == DType.BF16
-    assert bank.grad_rng is None
+    assert bank.grad_key is None
     gate, down = bank.operands()
     assert isinstance(gate, ReloadableWeight) and isinstance(down, ReloadableWeight)
     torch.testing.assert_close(gate.dequantize(), expected, rtol=0, atol=0)
@@ -220,9 +220,9 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
 def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     from quack.blockscaled.quantize import to_mxfp4
 
-    from loom import SeedGenerator
     from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.rounding import RoundingKey
 
     torch.manual_seed(304)
     # Partial scale tiles and one empty expert exercise the ragged SF layout.
@@ -256,14 +256,12 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
         ).to(result.dtype)
         assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
 
-    rng = SeedGenerator(304, x.device)
-    bank = NativeMXFP4Weight.from_checkpoint(blocks, scales, grad_rng=rng)
-    start = rng.state_dict()
+    bank = NativeMXFP4Weight.from_checkpoint(
+        blocks, scales, grad_key=RoundingKey(304, x.device)
+    )
     rounded = bank.project(x, cu)
-    assert rng.state_dict() == start
+    assert torch.equal(rounded, y)
     sr_dx = torch.autograd.grad(rounded, x, dy)[0]
-    assert rng.state_dict()["block_offset"] == (dy.numel() + 15) // 16
     assert not torch.equal(sr_dx, dx)
-    rng.load_state_dict(start)
     replay_dx = torch.autograd.grad(bank.project(x, cu), x, dy)[0]
     torch.testing.assert_close(replay_dx, sr_dx, rtol=0, atol=0)

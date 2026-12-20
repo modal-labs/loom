@@ -36,6 +36,7 @@ from .weights import build_weight_updater
 class ReferenceRunner(LinearStepRunner):
     """Score the frozen reference in the policy's deterministic mode."""
 
+    @torch.no_grad()
     @_deterministic_training()
     def forward_only_step(
         self,
@@ -122,10 +123,12 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             reference = build_model(
                 args, device, reference=True, expert_parallel=experts
             )
-            scorer = Trainer[dict]._from_prepared(
-                reference, None, forward_fn=self.runner.forward_fn
+            scorer = Trainer._from_prepared(
+                reference, None, context_group=self.runner.trainer.context_group
             )
-            self.ref_runner = ReferenceRunner(scorer.forward)
+            self.ref_runner = ReferenceRunner(
+                lambda batch: scorer.forward(self.runner.microbatch(reference, batch))
+            )
         self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)
         self._restore_published_weight_version(int(args.start_rollout_id))
@@ -172,11 +175,11 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         num_microbatches: list[int],
         rollout_id: int,
     ) -> None:
+        # Start from the checkpointed position, discarding any compile warmup.
+        self.runner.micro_step = self.micro_step
         super()._optimizer_steps(runner, data_iterator, num_microbatches, rollout_id)
-        # Miles persists these counters, but the torch-native loop only logs
-        # rollout-local step indices. Exclude forward-only and compile passes.
         self.global_step += len(num_microbatches)
-        self.micro_step += sum(num_microbatches)
+        self.micro_step = self.runner.micro_step
 
     def _save_checkpoint(self, rollout_id: int) -> None:
         checkpoint.save(self, rollout_id)

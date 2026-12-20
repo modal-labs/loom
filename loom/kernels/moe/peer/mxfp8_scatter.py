@@ -11,7 +11,7 @@ from torch import Tensor
 from loom.numerics import DType
 
 from ...blockscaled_cast import cast_mxfp8_rows
-from ...rounding_rng import RoundingReservation, SeedGenerator
+from ...rounding import RoundingDraws
 from ..weights.blockscaled import NativePeerWeight
 from .blockscaled_scatter import _compile
 
@@ -25,8 +25,7 @@ def scatter_input_grad(
     peer_tensor: Tensor,
     *,
     scales: Tensor | None = None,
-    rounding: RoundingReservation | None = None,
-    weight_rng: SeedGenerator | None = None,
+    rounding: RoundingDraws | None = None,
 ) -> None:
     """Project each routed output gradient through the frozen MXFP8 transpose.
 
@@ -89,7 +88,7 @@ def scatter_input_grad(
             if scales is None
             else (grad, scales)
         )
-        weight = bank.materialize_adjoint(rounding_rng=weight_rng, cu=cu)
+        weight = bank.materialize_adjoint(cu=cu)
         fn(
             q,
             weight.qdata,

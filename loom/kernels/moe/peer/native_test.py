@@ -43,7 +43,7 @@ def _check_peer(
         NativeNVFP4Weight,
     )
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-    from loom.kernels.rounding_rng import SeedGenerator
+    from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
     rank = dist.get_rank()
@@ -51,7 +51,7 @@ def _check_peer(
     assert group is not None
     t, k, e, h, i = 131, 2, 3, 256, 128
     r = 5 if biased else 16
-    seed_gen = SeedGenerator(5611 + rank, dev)
+    key = RoundingKey(5611 + rank, dev)
     activation = "clipped_swiglu" if biased else "softcapped_swiglu"
     reference = build_moe_plan(
         dev,
@@ -75,7 +75,6 @@ def _check_peer(
             lora_rank=32 if mixed else r,
             compute=DType(biased) if biased else None,
             mxfp8_training=False if biased else None,
-            rounding_rng=seed_gen,
             align_experts=align_experts,
         ),
     )
@@ -206,8 +205,6 @@ def _check_peer(
             return values
 
         # The serial reference uses deterministic MXFP8 casts.
-        assert plan.stochastic_rounding
-        plan.stochastic_rounding = False
         # Compare the owner reference and peer saves. The first biased
         # microbatch has no expert adapter, the second does.
         expected, got = run(False), run(True)
@@ -253,91 +250,71 @@ def _check_peer(
             for name, value in zip(names, got, strict=True):
                 if name.startswith(("dGate", "dUp", "dDown")):
                     assert torch.count_nonzero(value[2]) == 0
-        assert seed_gen.state_dict()["block_offset"] == 0
         if biased or mixed:
             # The biased cases replay one frozen and one adapted projection.
             # Compare both with identical Philox draws, including dScores.
-            plan.stochastic_rounding = True
-            start = seed_gen.state_dict()
+            gu = replace(gu, grad_key=key.site("gate"))
+            down = replace(down, grad_key=key.site("down"))
             baseline = run(True)
-            end = seed_gen.state_dict()
             for precision in (DType.BF16, DType.MXFP8):
                 prepared.save_preactivation = precision
                 if precision == DType.MXFP8:
                     # Isolate down replay from compression in SwiGLU backward.
                     plan.replay_down = False
-                    seed_gen.load_state_dict(start)
                     baseline = run(True)
                     plan.replay_down = True
-                seed_gen.load_state_dict(start)
                 replay = run(True)
-                assert seed_gen.state_dict() == end
                 for actual, ref in zip(replay, baseline, strict=True):
                     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             prepared.save_preactivation = None
         if not biased:
-            plan.stochastic_rounding = True
-            gu = NativeNVFP4Weight.prepare(packed_gu)
-            down = NativeNVFP4Weight.prepare(packed_down)
-            state = seed_gen.state_dict()
+            gu = NativeNVFP4Weight.prepare(packed_gu, grad_key=key.site("gate"))
+            down = NativeNVFP4Weight.prepare(packed_down, grad_key=key.site("down"))
             first = run(True)
-            # Each backward rounds both activation gradients and both transposes.
-            activation_draws = plan.route.max_rows * (h + 2 * i)
-            weight_draws = e * (2 * i * h + h * i)
-            assert seed_gen.state_dict()["block_offset"] - state["block_offset"] == (
-                len(routes) * (activation_draws + weight_draws) // 16
-            )
+            for a, b in zip(first, run(True), strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+            gu = NativeNVFP4Weight.prepare(packed_gu, grad_key=key.site("other"))
             second = run(True)
             assert not torch.equal(first[2], second[2])  # input gradients
             for name, a, b in zip(names, first, second, strict=True):
                 if name.startswith(("y", "dScores", "dDown")):
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
-            seed_gen.load_state_dict(state)
-            replay = run(True)
-            for a, b in zip(first, replay, strict=True):
-                torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
         prepared.close()
 
 
 def _check_owner_rounding(dev: torch.device) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
-    from ...rounding_rng import SeedGenerator
+    from ...rounding import RoundingKey
     from ..weights.blockscaled import NativeNVFP4Weight
     from ..weights.inkling_quant import InklingPackedWeight
     from .replicas import ReplicaPool, replicate_experts
 
     group = dist.group.WORLD
     assert group is not None and group.size() == 2
-    rng = SeedGenerator(0xFEDCBA9876543210 + group.rank(), dev)
-    rng.reserve_rounding(16 * (2**32 - 17 + group.rank()))
-    # Slot 4 on rank 1 needs rank 0's seed, start block and expert index 1.
+    key = RoundingKey(0xFEDCBA9876543210 + group.rank(), dev, rank=group.rank())
+    # Slot 4 on rank 1 needs rank 0's key and expert index 1.
     ids = torch.tensor([[-1, -1, -1], [-1, 1, -1]], device=dev)
 
     def weight() -> NativeNVFP4Weight:
         x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
         return NativeNVFP4Weight.prepare(
-            InklingPackedWeight.quantize(x, "nvfp4"), rounding_rng=rng
+            InklingPackedWeight.quantize(x, "nvfp4"), grad_key=key
         )
 
     fresh = weight()
     # Simulate an FSDP reshard. The old forward object is now unusable.
     stale = replace(weight(), reload=lambda: fresh)
-    initial = rng.state_dict()
-    expected = [(fresh.materialize_adjoint(), rng.state_dict()) for _ in range(2)]
+    ref = fresh.materialize_adjoint()
     pool = ReplicaPool(group)
     try:
-        rng.load_state_dict(initial)
         gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
-        assert rng.state_dict() == initial
-        for bank, (ref, advanced) in zip((down, gate), expected, strict=True):
+        for bank in (down, gate):
             assert isinstance(bank, NativeNVFP4Weight)
             restored = bank.for_backward()()
-            assert rng.state_dict() == advanced
             assert restored.shape == (6, 256, 128)
             assert restored.cached_adjoint is None
             actual = restored.materialize_adjoint()
-            assert rng.state_dict() == advanced
             for source, result in (
                 (ref.qdata.mT, actual.qdata.mT),
                 (ref.scale, actual.scale),

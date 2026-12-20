@@ -645,7 +645,8 @@ def peer_moe(
     route.gather_stream = plan.projection_stream
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
-    width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
+    projected = _project_source(x, lora, adapter_slots) if lora is not None else None
+    width = x.size(1) + (projected.size(1) if projected is not None else 0)
     if max(placement.rows, x.size(0)) > route.max_rows or width > route.max_width:
         raise ValueError("invalid local geometry for peer routing")
     source, dest = peer_routes(placement, route, ids)
@@ -654,7 +655,6 @@ def peer_moe(
         assert lora is not None
         slots = lora[0].size(0)
         ends = ends[slots - 1 :: slots].contiguous()
-    projected = _project_source(x, lora, adapter_slots) if lora is not None else None
 
     # Peer plans always use CuTe. Both single and mixed LoRA consume gate waves.
     cu = None

@@ -54,6 +54,7 @@ class MoECapture:
         hidden: int,
         topk: int,
         rank: int,
+        gated: bool,
         recompute: bool,
     ) -> None:
         self.recompute = recompute
@@ -64,7 +65,8 @@ class MoECapture:
         self.topk = topk
         if rank:
             rows = tokens * topk
-            self.dlow = self.dy.new_empty(tokens, 2 * rank)
+            self.projections = 2 if gated else 1
+            self.dlow = self.dy.new_empty(tokens, self.projections * rank)
             self.reduced = self.dlow.new_empty(rows, rank)
             self.dresidual = self.dlow.new_empty(rows, hidden)
 
@@ -86,11 +88,11 @@ class MoECapture:
     def lora_gradients(self, x: Tensor, rank: int, maximum: int) -> tuple[Tensor, ...]:
         # Padding the reduction dimension can change cuBLAS's split-K order.
         n = x.size(0)
-        low = self.dlow[:n].view(n, 2, -1)[:, :, :rank]
-        gate, up = weight_gradient(low.reshape(n, -1), x).float().chunk(2)
+        low = self.dlow[:n].view(n, self.projections, -1)[:, :, :rank]
+        source = weight_gradient(low.reshape(n, -1), x).float().chunk(self.projections)
         rows = maximum * self.topk
         down = weight_gradient(self.dresidual[:rows], self.reduced[:rows])
-        return gate, up, down[:, :rank].float()
+        return *source, down[:, :rank].float()
 
 
 class _Factors:
@@ -270,11 +272,12 @@ class _Replay(Function):
         if not factors.deferred:
             dw = tuple(g.clone() for g in factors.grads)
         else:
-            gate, up, down = layer.capture.lora_gradients(
+            *source, down = layer.capture.lora_gradients(
                 layer.x[:n], factors.values[0].size(0), ctx.maximum
             )
-            gb, ub, da = (g.clone() for g in factors.grads)
-            dw = gate, gb, up, ub, da, down
+            *inner, da = (g.clone() for g in factors.grads)
+            pairs = zip(source, inner, strict=True)
+            dw = (*(g for pair in pairs for g in pair), da, down)
         dx, ds = layer.dx[:n], layer.ds[:n]
         if layer.capture.recompute:
             dx, ds = dx.clone(), ds.clone()
@@ -460,7 +463,7 @@ class MoEGraphs:
             self.staging = ExpertStaging(weights)
         if self.key not in self.buckets:
             if self.staging is not None:
-                weights = self.staging.weights
+                weights = self.staging.for_layer(weights)
             self.pending.append((weights, self._factors(lora or ())))
             return None
         graphs = self.buckets[self.key]
@@ -494,7 +497,13 @@ class MoEGraphs:
         if self.capture is None:
             rank = peer.rank if peer is not None and self.pending[0][1].deferred else 0
             self.capture = MoECapture(
-                self.device, self.limit, self.hidden, self.topk, rank, self.recompute
+                self.device,
+                self.limit,
+                self.hidden,
+                self.topk,
+                rank,
+                plan.activation.gated,
+                self.recompute,
             )
             self.pool = torch.cuda.graph_pool_handle()
             # The caching allocator reuses graph storage on the same stream.

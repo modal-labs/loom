@@ -57,7 +57,8 @@ class ParameterNumerics:
 
     Forward and backward describe weight operand precision. Gradient describes
     the local accumulated parameter gradient. Backward all-to-all transports
-    activation adjoints; reduce-scatter and all-reduce transport parameter gradients.
+    activation adjoints. FSDP and ZeRO-1 share the forward all-gather and
+    gradient reduce-scatter formats across both levels of sharding.
     A null wire format means the corresponding collective is absent.
     """
 

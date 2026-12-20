@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..flops import FlopBatch, FlopCount
+from ..kernels.moe.lora import source_weight
 from ..kernels.moe.routing.rows import CombineRows, DispatchRows
 from ..numerics import DType
 from .adapter_routing import expert_batch
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
-    from ..kernels.rounding_rng import SeedGenerator
 
     # The two projections, their biases and any LoRA factors travel together.
     type _ExpertParams = tuple[
@@ -42,7 +42,6 @@ def gated_moe_flops(
     input_grad: bool,
     router_width: int | None = None,
     gated: bool = True,
-    expert_lora: bool = True,
 ) -> FlopCount:
     """Top-k router, experts and optional shared-outer LoRA."""
     tokens = batch.tokens
@@ -52,7 +51,7 @@ def gated_moe_flops(
     gate_up = linear_flops(
         batch, width, projections * intermediate, rows=routes, input_grad=input_grad
     )
-    rank = batch.lora.rank if expert_lora and batch.lora and batch.lora.train_mlp else 0
+    rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
     if rank:
         # Gate and up share their A projections across experts. Their B
         # projections and both down factors run once per routed token.
@@ -78,9 +77,8 @@ def _project_source(
     lora: tuple[Tensor, ...],
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
-    gate_a, _, up_a, _, _, _ = lora
     with torch.profiler.record_function("loom.moe.source_lora_A"):
-        weight = torch.cat((gate_a, up_a), dim=-2)
+        weight = source_weight(lora)
         if adapter_slots is not None:
             return project_by_adapter(rows, weight, adapter_slots)
         return project_lora_a(rows, weight.to(rows.dtype))
@@ -102,7 +100,6 @@ class MoEWorkspace:
     lora_rank: int = 0
     compute: DType | None = DType.BF16
     mxfp8_training: bool | None = None
-    rounding_rng: SeedGenerator | None = None
     align_experts: bool = False
 
     def _prepare(
@@ -135,11 +132,9 @@ class MoEWorkspace:
             rank=max(8, (self.lora_rank + 7) // 8 * 8),
             mxfp8_training=self.mxfp8_training,
             compute=DType.BF16 if family == "hopper" else self.compute,
-            stochastic_rounding=self.rounding_rng is not None,
-            rounding_rng=self.rounding_rng,
             align_experts=self.align_experts,
         )
-        return peer_plan, ReplicaPool(group, rounding_rng=peer_plan.rounding_rng)
+        return peer_plan, ReplicaPool(group)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -249,13 +244,14 @@ def run_moe(
     Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
     squared ReLU) and down [E,H,I]. EP balances execution across peers and
     reduces guest gradients to the owners. Gate/up A and down B are shared
-    across experts. For mixed LoRA, stack all six factors on their leading
-    adapter axis and pass a nondecreasing slot ID per source token.
+    across experts. Pass A/B pairs for gate, up and down in that order,
+    omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
+    leading adapter axis and pass a nondecreasing slot ID per source token.
     """
     if plan._local_mlp is None:
         raise RuntimeError("MoE plan is closed")
-    if not plan.activation.gated and lora is not None:
-        raise ValueError("Routed LoRA factors require gated experts")
+    if lora is not None and len(lora) != (6 if plan.activation.gated else 4):
+        raise ValueError("Expected an A/B pair for each expert projection")
     if (
         expert_ids.ndim != 2
         or expert_ids.shape != scores.shape
@@ -278,7 +274,9 @@ def run_moe(
     # layer calls can pass hand-built banks and need their own validation.
     batch = expert_batch(group)
     if adapter_slots is not None and batch is None:
-        validate_mixed_lora(states, gate_up, down, lora, adapter_slots)
+        validate_mixed_lora(
+            states, gate_up, down, lora, adapter_slots, gated=plan.activation.gated
+        )
     params = gate_up, down, gate_up_bias, down_bias, lora
     if grad and batch is not None and batch.replay is not None:
         output = batch.replay.run(
@@ -430,7 +428,7 @@ def reduce_shared_lora_grads(
     """Sum the contributions to replicated source A and down B after accumulation."""
     if group is None:
         return
-    for factor in (lora[0], lora[2], lora[5]):
+    for factor in (*lora[:-2:2], lora[-1]):
         if factor.grad is not None:
             grad = factor.grad
             wire = grad.contiguous()

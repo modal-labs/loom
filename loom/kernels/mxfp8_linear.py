@@ -16,7 +16,7 @@ from .moe.weights.mxfp8_training import (
     _scale_index,
     _weight_parts,
 )
-from .rounding_rng import SeedGenerator
+from .rounding import RoundingKey, RoundingStream
 
 
 @triton.jit
@@ -26,7 +26,7 @@ def _cast_dense_mxfp8(
     SH: tl.tensor,
     V: tl.tensor,
     SV: tl.tensor,
-    State: tl.tensor,
+    State: tl.tuple,
     m: tl.tensor,
     K: tl.constexpr,
     SX0: tl.constexpr,
@@ -61,14 +61,14 @@ def _cast_dense_mxfp8(
 
 
 def _cast(
-    x: Tensor, horizontal: bool, vertical: bool, rng: SeedGenerator | None = None
+    x: Tensor, horizontal: bool, vertical: bool, key: RoundingKey | None = None
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     padded = triton.cdiv(m, 32) * 32
     state = None
-    if rng is not None:
+    if key is not None:
         count = padded * k * (horizontal + vertical)
-        state = rng.reserve_rounding(count).device_state(count, x.device)
+        state = key.draws(count, RoundingStream.LINEAR_DY).kernel_args(count, x.device)
 
     def buffers(rows: int, cols: int) -> tuple[Tensor, Tensor]:
         q = torch.empty((padded, k), device=x.device, dtype=torch.float8_e4m3fn)
@@ -104,13 +104,13 @@ class _LinearCtx(
     FunctionCtx[Tensor | None, Tensor | None, Tensor | None, Tensor | None]
 ):
     weight_dtype: torch.dtype
-    grad_rng: SeedGenerator | None
+    grad_key: RoundingKey | None
 
 
 class _Linear(Function):
     @staticmethod
     def forward(
-        ctx: _LinearCtx, x: Tensor, weight: Tensor, grad_rng: SeedGenerator | None
+        ctx: _LinearCtx, x: Tensor, weight: Tensor, grad_key: RoundingKey | None
     ) -> Tensor:
         from .quack import gemm
 
@@ -121,7 +121,7 @@ class _Linear(Function):
             assert qx is not None and sx is not None
             y = gemm(_operand(qx, sx, -1), _operand(qw[0].T, sw, -2), tuned=False)
         ctx.weight_dtype = weight.dtype
-        ctx.grad_rng = grad_rng
+        ctx.grad_key = grad_key
         ctx.save_for_backward(wt, st, vx, sv)
         # Trim the padded rows without returning a view from a custom Function.
         return y.resize_(x.size(0), weight.size(0))
@@ -136,7 +136,7 @@ class _Linear(Function):
         need_dx, need_dw = ctx.needs_input_grad[:2]
         dx = dw = None
         with torch.cuda.device(dy.device):
-            qy, sy, vy, ys = _cast(dy, need_dx, need_dw, ctx.grad_rng)
+            qy, sy, vy, ys = _cast(dy, need_dx, need_dw, ctx.grad_key)
             if need_dx:
                 assert qy is not None and sy is not None
                 assert wt is not None and st is not None
@@ -156,11 +156,11 @@ class _Linear(Function):
 
 
 def mxfp8_linear(
-    input: Tensor, weight: Tensor, *, grad_rng: SeedGenerator | None = None
+    input: Tensor, weight: Tensor, *, grad_key: RoundingKey | None = None
 ) -> Tensor:
     """Project BF16 rows using a trainable BF16 or FP32 [out, in] weight.
 
-    A generator enables independent stochastic rounding of dY for dX and dW.
+    A rounding key enables independent stochastic rounding of dY for dX and dW.
     Token counts may be ragged. Padded rows contribute zero to dW.
     """
     if (
@@ -185,5 +185,5 @@ def mxfp8_linear(
     if not torch.is_grad_enabled():
         # FunctionCtx.needs_input_grad only checks requires_grad on its inputs.
         input, weight = input.detach(), weight.detach()
-    y = _Linear.apply(input.reshape(-1, weight.size(1)), weight, grad_rng)
+    y = _Linear.apply(input.reshape(-1, weight.size(1)), weight, grad_key)
     return y.reshape(*input.shape[:-1], weight.size(0))

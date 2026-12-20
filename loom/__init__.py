@@ -25,20 +25,21 @@ if TYPE_CHECKING:
     from .block_scaled_tensor import BlockScaledTensor
     from .engine import Microbatch
     from .kernels.logprobs import logprobs_extract
-    from .kernels.rounding_rng import SeedGenerator
+    from .kernels.rounding import RoundingKey
     from .layers.lora_config import LoRAConfig
-    from .train import Trainer, TrainingConfig
+    from .train import LossReduction, Trainer, TrainingConfig
 
 __all__ = [
     "BlockScaledTensor",
     "DType",
     "LoRAConfig",
+    "LossReduction",
     "Microbatch",
     "Trainer",
     "TrainingConfig",
     "Parallelism",
     "ParameterNumerics",
-    "SeedGenerator",
+    "RoundingKey",
     "logprobs_extract",
 ]
 
@@ -49,10 +50,10 @@ def __getattr__(name: str) -> object:
         from .engine import Microbatch
 
         return Microbatch
-    if name in {"Trainer", "TrainingConfig"}:
-        from .train import Trainer, TrainingConfig
+    if name in {"LossReduction", "Trainer", "TrainingConfig"}:
+        from . import train
 
-        return Trainer if name == "Trainer" else TrainingConfig
+        return getattr(train, name)
     if name == "BlockScaledTensor":
         from .block_scaled_tensor import BlockScaledTensor
 
@@ -65,8 +66,8 @@ def __getattr__(name: str) -> object:
         from .kernels.logprobs import logprobs_extract
 
         return logprobs_extract
-    if name == "SeedGenerator":
-        from .kernels.rounding_rng import SeedGenerator
+    if name == "RoundingKey":
+        from .kernels.rounding import RoundingKey
 
-        return SeedGenerator
+        return RoundingKey
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -5,8 +5,9 @@ from copy import deepcopy
 import pytest
 import torch
 
+from loom._sft import train_step
 from loom._testing import build_test_gpt_oss
-from loom.engine import PackedDocuments, _deterministic_training, train_step
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.fa4 import _window_size, fa4_attention
 from loom.kernels.attention.relative.attention import relative_attention
 from loom.layers.lora_config import LoRAConfig

@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache
-from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
     set_optimizer_state_dict,
@@ -25,11 +24,10 @@ from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
+from .optimizer.accumulation import full_fine_tuning
 from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
+from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
-
-if TYPE_CHECKING:
-    from .kernels.rounding_rng import SeedGenerator
 
 
 @dataclass
@@ -44,8 +42,6 @@ class TrainingState:
     model: nn.Module
     optimizer: Adam
     step: int = 0
-    rounding_rng: SeedGenerator | None = None
-    fsdp_rounding_rng: SeedGenerator | None = None
 
     def __post_init__(self) -> None:
         # Subclasses can use additional per-parameter state. Never let DCP
@@ -55,26 +51,14 @@ class TrainingState:
                 "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
                 f"only, got {type(self.optimizer).__qualname__}"
             )
-        model = self.model
-        if self.rounding_rng is None:
-            self.rounding_rng = getattr(model, "rounding_rng", None)
-        if self.fsdp_rounding_rng is None:
-            self.fsdp_rounding_rng = getattr(model, "fsdp_rounding_rng", None)
-
-    def _rounding_generators(self) -> Iterator[tuple[str, SeedGenerator]]:
-        if self.rounding_rng is not None:
-            yield "rounding_rng", self.rounding_rng
-        if self.fsdp_rounding_rng is not None:
-            yield "fsdp_rounding_rng", self.fsdp_rounding_rng
 
     def _adam_template(self, *, moments: bool) -> Adam:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
         if moments and isinstance(self.optimizer, MasterAdamW):
-            # DCP reads pinned moments directly, outside the CUDA streams.
+            # DCP reads pinned state directly, outside the CUDA streams.
             self.optimizer.synchronize_offload()
         shadow = fresh_optimizer(self.optimizer)
-        offload = isinstance(shadow, MasterAdamW) and shadow.offload_optimizer_state
         sharded = bool(FullyShardedDataParallel.fsdp_modules(self.model))
         for group in shadow.param_groups:
             for param in group["params"]:
@@ -88,18 +72,23 @@ class TrainingState:
                 if not moments:
                     continue
 
-                # Plain parameters stage on the CPU. Distributed tensors retain
-                # their layout and device for DCP resharding.
+                # Preserve the optimizer's sharding on load, including when
+                # the destination for every FP32 state tensor is on the host.
+                offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
+                master = isinstance(shadow, MasterAdamW) and shadow.needs_master(param)
+                host_master = offload and shadow.offload_master
+                if isinstance(shadow, MasterAdamW):
+                    param = shadow.state_parameter(param)
                 device = (
                     "cpu"
-                    if type(param) is nn.Parameter and not sharded
+                    if host_master or (type(param) is nn.Parameter and not sharded)
                     else param.device
                 )
                 entry.update(
                     adam_state(
                         param,
                         group,
-                        master=isinstance(shadow, MasterAdamW),
+                        master=master,
                         staging=device,
                         offload_optimizer_state=offload,
                     )
@@ -114,6 +103,9 @@ class TrainingState:
         if ep is None:
             return model, optimizer
         shards = expert_shards(self.model)
+        # Full fine-tuning synchronizes activity across all ranks, so its
+        # scalar Adam step is independent of the expert partition.
+        full = full_fine_tuning(self.model)
 
         @cache
         def mesh(device: str, inner: DeviceMesh | None = None) -> DeviceMesh:
@@ -123,11 +115,13 @@ class TrainingState:
             # can shard the expert axis again, or shard a projection dimension.
             # Prepend EP so DCP computes global offsets in checkpoint order.
             assert inner.mesh_dim_names is not None
-            ranks = torch.arange(dist.get_world_size(), device="cpu")
+            # The optimizer can transpose the replica and compute axes.
+            owners = torch.arange(ep.group.size(), device="cpu")
+            ranks = inner.mesh.unsqueeze(-1) - ep.group.rank() + owners
             return DeviceMesh.from_group(
                 [ep.group, *inner.get_all_groups()],
                 device,
-                ranks.view(*inner.shape, ep.group.size()).movedim(-1, 0),
+                ranks.movedim(-1, 0),
                 mesh_dim_names=("ep", *inner.mesh_dim_names),
             )
 
@@ -139,7 +133,7 @@ class TrainingState:
                 local = value.to_local()
                 if isinstance(owner, DTensor) and not scalar:
                     # from_local moves data to the mesh device. Reuse the
-                    # owner's layout for CPU moments without a GPU copy.
+                    # owner's layout for CPU state without a GPU copy.
                     if local.device.type != owner.device_mesh.device_type:
                         spec = owner._spec
                         assert spec.tensor_meta is not None
@@ -187,15 +181,39 @@ class TrainingState:
                     key = name + suffix
                     weights[key] = view(model[key], owner)
                 continue
-            weights[name] = view(model[name], value)
+            owner = value
+            weight = value
+            if isinstance(self.optimizer, MasterAdamW) and name in moments:
+                owner = self.optimizer.state_parameter(value)
+                if full and self.optimizer.needs_master(value):
+                    weight = owner
+            weights[name] = view(model[name], weight)
             if name in moments:
                 moments[name] = {
-                    key: view(moment, value, scalar=key == "step")
-                    if isinstance(moment, torch.Tensor)
+                    key: view(moment, owner, scalar=key == "step")
+                    if isinstance(moment, torch.Tensor) and not (key == "step" and full)
                     else moment
                     for key, moment in moments[name].items()
                 }
         return weights, {**optimizer, "state": moments}
+
+    def _masters(self) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None]]:
+        opt = self.optimizer
+        if not isinstance(opt, MasterAdamW) or not full_fine_tuning(self.model):
+            return
+        trained = {p for group in opt.param_groups for p in group["params"]}
+        shards = opt.shards or {}
+        for name, param in self.model.named_parameters():
+            if param in trained and param.requires_grad and opt.needs_master(param):
+                yield name, param, shards.get(param)
+
+    def _aliases(self) -> Iterator[tuple[str, str]]:
+        if full_fine_tuning(self.model):
+            names = {}
+            for name, param in self.model.named_parameters(remove_duplicate=False):
+                canonical = names.setdefault(param, name)
+                if param.requires_grad and canonical != name:
+                    yield name, canonical
 
     def _shared_readers(self) -> Iterator[tuple[str, torch.Tensor]]:
         model = self.model
@@ -208,14 +226,35 @@ class TrainingState:
         # Keep the same schema when DCP reshards between plain and FSDP models,
         # even before the first update or when a rank has unused parameters.
         opt = self._adam_template(moments=True)
+        masters = {}
+        for name, param, shard in self._masters():
+            master = opt.state[param].pop("master")
+            if not self.optimizer.state.get(param):
+                # Before the first update the compute weight is authoritative.
+                local(master).copy_(
+                    shard.view(param.detach()) if shard else local(param.detach())
+                )
+            masters[name] = master
         model_state, optimizer_state = get_state_dict(self.model, opt)
-        model_state, optimizer_state = self._expert_views(
-            model_state, optimizer_state, loading=False
+        model_state.update(masters)
+        return self._checkpoint(model_state, optimizer_state)
+
+    def model_state_dict(self) -> dict:
+        """DCP destination for a weights-only load, with no Adam allocations."""
+        return self._checkpoint(get_model_state_dict(self.model), None)
+
+    def _checkpoint(self, model_state: dict, optimizer_state: dict | None) -> dict:
+        for alias, _ in self._aliases():
+            del model_state[alias]
+        model_state, saved = self._expert_views(
+            model_state, optimizer_state or {"state": {}}, loading=False
         )
         # Only the writer requests shared storage from DCP on load.
         for name, _ in self._shared_readers():
             del model_state[name]
-        state = {"model": model_state, "optimizer": optimizer_state, "step": self.step}
+        state = {"model": model_state, "step": self.step}
+        if optimizer_state is not None:
+            state["optimizer"] = saved
         model = self.model
         if isinstance(model, Model) and model.max_lora_rank is not None:
             # One DCP leaf keeps the schema independent of which slots are vacant.
@@ -223,12 +262,6 @@ class TrainingState:
                 {"max_lora_rank": model.max_lora_rank, "configs": model.lora_adapters},
                 default=asdict,
             )
-        for name, generator in self._rounding_generators():
-            # Expert computation and gradient reduction consume draws independently.
-            # Keep each stream's cursor under a distinct DCP key on each rank.
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            world = dist.get_world_size() if dist.is_initialized() else 1
-            state[name] = {"world_size": world, str(rank): generator.state_dict()}
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -250,18 +283,52 @@ class TrainingState:
             raise ValueError("checkpoint requires a dynamic adapter model")
 
         model_state, saved = self._expert_views(
-            state_dict["model"], state_dict["optimizer"], loading=True
+            state_dict["model"].copy(),
+            state_dict.get("optimizer", {"state": {}}),
+            loading=True,
         )
         # DCP finished the writer's reads before handing us the state dict.
         model_state.update(self._shared_readers())
+        if "optimizer" in state_dict:
+            self._restore_adam(model_state, saved)
+        for alias, name in self._aliases():
+            model_state[alias] = model_state[name]
         set_model_state_dict(self.model, model_state)
-        opt = self._adam_template(moments=False)
-        # Drop dormant placeholders before Adam installs the restored tensors.
+        self.step = state_dict["step"]
+        # Restoring frozen expert weights invalidates the prepared operands
+        # referenced by captured kernels. Discover them again on the next step.
+        if (graphs := getattr(model, "_moe_graphs", None)) is not None:
+            graphs.close()
+
+    def _restore_adam(self, model: dict, saved: dict) -> None:
+        # A step of -1 marks a parameter that has never had a gradient.
         active = {
-            key: entry
-            for key, entry in saved["state"].items()
+            name: entry.copy()
+            for name, entry in saved["state"].items()
             if entry["step"].item() != -1
         }
+
+        # DCP loaded the exact master into its destination shard. Recreate
+        # compute replicas using the same cast and gather as an AdamW update.
+        replicas = {}
+        for name, param, shard in self._masters():
+            weight = param.detach()
+            master = model[name]
+            if name in active:
+                active[name]["master"] = master
+            elif shard and shard.mxfp8_gather:
+                # Untouched weights have never been through MXFP8.
+                shard = replace(shard, mxfp8_gather=False)
+            if shard:
+                replicas[weight] = shard
+            target = shard.view(weight) if shard else local(weight)
+            target.copy_(local(master), non_blocking=True)
+            model[name] = weight
+        for group, params in buckets(list(replicas), replicas):
+            assert group is not None
+            gather_weights(params, replicas, group)
+
+        opt = self._adam_template(moments=False)
         set_optimizer_state_dict(
             self.model,
             opt,
@@ -269,19 +336,3 @@ class TrainingState:
             options=StateDictOptions(strict=False),
         )
         self.optimizer.load_state_dict(opt.state_dict())
-        self.step = state_dict["step"]
-        for name, generator in self._rounding_generators():
-            if name not in state_dict:
-                continue
-            rank = dist.get_rank() if dist.is_initialized() else 0
-            world = dist.get_world_size() if dist.is_initialized() else 1
-            rngs = state_dict[name]
-            if rngs["world_size"] != world:
-                raise ValueError(
-                    "restoring per-rank rounding cursors requires the saved world size"
-                )
-            generator.load_state_dict(rngs[str(rank)])
-        # Restoring frozen expert weights invalidates the prepared operands
-        # referenced by captured kernels. Discover them again on the next step.
-        if (graphs := getattr(model, "_moe_graphs", None)) is not None:
-            graphs.close()

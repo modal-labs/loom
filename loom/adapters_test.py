@@ -12,12 +12,13 @@ from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
 
 from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._sft import sft_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.linear import LoRALinear
-from loom.train import batch_flop_count, sft_step
+from loom.train import batch_flop_count
 
 A = torch.arange(9)[None] + 40
 B = torch.arange(5)[None] + 120

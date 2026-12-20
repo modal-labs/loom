@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import pytest
 
-from .factory import build_model
+from .factory import PRESETS, build_model
+from .moe import ExpertBank
 
 
 def test_directory_requires_a_pretrained_preset(tmp_path: Path) -> None:
@@ -49,3 +50,12 @@ def test_local_preset_records_directory_without_hub_revision(
     model = build_model(name, device="meta", weights="pretrained", directory=tmp_path)
     assert model.base_model_name_or_path == str(tmp_path)
     assert not hasattr(model, "base_model_revision")
+
+
+@pytest.mark.parametrize(
+    "name", [name for name, preset in PRESETS.items() if preset.has_experts]
+)
+def test_default_lora_adapts_all_routed_experts(name: str) -> None:
+    model = build_model(name, device="meta", lora_rank=8)
+    banks = [m for m in model.modules() if isinstance(m, ExpertBank)]
+    assert banks and all(bank.expert_lora is not None for bank in banks)

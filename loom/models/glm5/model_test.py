@@ -8,7 +8,6 @@ import torch
 from safetensors.torch import save_file
 
 from loom.flops import FlopBatch
-from loom.kernels.rounding_rng import SeedGenerator
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear, MXFP8Linear
@@ -71,11 +70,8 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
         assert param.requires_grad != selector, name
 
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
-    model.rounding_rng = SeedGenerator(42)
     configure_mxfp8_training(model, enabled=True)
-    assert all(
-        bank.training_grad_rng is model.rounding_rng for bank in model.expert_banks()
-    )
+    assert all(bank.training_grad_key is not None for bank in model.expert_banks())
     assert isinstance(model.decoder_layers()[0].self_attn.o_proj, MXFP8Linear)
     model.lm_head.weight.requires_grad_(False)
     with pytest.raises(ValueError, match="fully trainable"):

@@ -7,20 +7,20 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
-from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.attention_test import reference_attention
+from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig
 from .decoder import _Controller, _Norm
 from .model import Inkling2
-from .moe import MoE
+from .moe import MoE, _Experts
 
 
 @reference_attention()
@@ -43,7 +43,7 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
         local = prepare_microbatch(batch, dist.group.WORLD)
         columns = local["images"].columns
         projection = model.decoder_layers()[0].attn.wq_du.weight.requires_grad_()
-        with patch.object(MoE, "forward", lambda self, x, **kw: x):
+        with patch.object(MoE, "forward", lambda self, x, pass_index=0: x):
             expected = model.forward_hidden(ids, packed=packed, images=batch._images)
             # Offset positions cannot grant access to the preceding document.
             changed = ids.clone()
@@ -129,6 +129,35 @@ def _small_config() -> Inkling2Config:
     )
 
 
+@reference_attention()
+@patch.object(
+    _Experts,
+    "operand",
+    lambda self, w, key: NativeMXFP8Weight(Mock(qdata=w), None, grad_key=key),
+)
+@patch.object(_Experts, "run", side_effect=lambda plan, x, *args: x)
+def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
+    def streams(config: Inkling2Config) -> list[int]:
+        model = Inkling2(config)
+        model._stochastic_rounding = True
+        model._prepare_experts()
+        ids = torch.arange(7)[None]
+        run.reset_mock()
+        model.backbone(ids, ids)
+        return [
+            bank.activation_rounding(1).stream_id
+            for call in run.call_args_list
+            for bank in call.args[-2:]
+        ]
+
+    config = _small_config()
+    actual = streams(config)
+    layers = 2 + 3 * 4 + 2  # Prefix, three passes over the core, suffix.
+    assert len(actual) == len(set(actual)) == 2 * layers
+    unrolled = replace(config, loop_config=None, num_hidden_layers=layers)
+    assert actual == streams(unrolled)
+
+
 def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -137,7 +166,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     model = Inkling2(config)
     decoder = model.backbone
     # Keep the MLP message active without requiring packed expert weights.
-    monkeypatch.setattr(MoE, "forward", nn.Identity.forward)
+    monkeypatch.setattr(MoE, "forward", lambda self, x, pass_index=0: x)
     ids = torch.randint(config.vocab_size, (1, 7))
     positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]])
     queries = (

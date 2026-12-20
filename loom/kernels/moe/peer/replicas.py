@@ -29,7 +29,6 @@ from ..weights.mxfp8_training import MXFP8TrainingWeight
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
 
-    from ...rounding_rng import SeedGenerator
     from ..cute_mlp import ExpertBank
 
 
@@ -122,11 +121,8 @@ class ReplicaPool:
     Allocate on first use since mixed layer formats change the byte layout.
     """
 
-    def __init__(
-        self, group: dist.ProcessGroup, *, rounding_rng: SeedGenerator | None = None
-    ) -> None:
+    def __init__(self, group: dist.ProcessGroup) -> None:
         self.group = group
-        self.rounding_rng = rounding_rng
         self._buffers: dict[str, _Buffer] = {}
         self.generation = 0
 
@@ -330,15 +326,14 @@ class _Replicas:
         if sr:
             experts = bank.shape[0]
             if backward:
-                # Publish the owner's seed and starting block with each packed
-                # expert. Each executor can now reproduce the same transpose.
-                draws = bank.reserve_adjoint_rounding(self.pool.rounding_rng)
-                state = draws.device_state(draws.num_values, bank.device)
-                parts.append(state.expand(experts, 2))
+                # Publish the owner's mixed key, so guest slots replay its transpose.
+                draws = bank.adjoint_rounding()
+                seed = draws.seed.view(torch.int64).expand(experts)
+                parts.append((seed ^ draws.stream_id).view(torch.uint64))
             else:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
-                min_bytes += _replica_bytes(16 * experts)
+                min_bytes += _replica_bytes(8 * experts)
         adjoint = bank.cached_adjoint if backward else None
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM
@@ -347,7 +342,7 @@ class _Replicas:
             if key == "gate":
                 q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
                 adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_rng=bank.grad_rng)
+                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
             parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
@@ -397,7 +392,7 @@ class _Replicas:
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
             return MXFP8TrainingWeight(
-                bank.master, grad_rng=bank.grad_rng, replicas=self
+                bank.master, grad_key=bank.grad_key, replicas=self
             )
         if isinstance(bank, Tensor) and bank.requires_grad:
             return self.parameters([bank])[0]
@@ -407,25 +402,29 @@ class _Replicas:
         )
 
 
+def _expert_indices(factors: tuple[Tensor, ...]) -> tuple[int, ...]:
+    # Only gate-B (if present), up-B and down-A have an expert axis.
+    return (1, 3, 4) if len(factors) == 6 else (1, 2)
+
+
 def _pack_lora(factors: tuple[Tensor, ...]) -> Tensor:
-    # Exchange gate-B, up-B and down-A together in expert-major order.
-    # The other three factors are shared across experts.
+    """Exchange the sharded factors together in expert-major order."""
+
     def pack(x: Tensor) -> Tensor:
         flat = x.flatten(-2)
         return flat.transpose(0, 1) if x.ndim == 4 else flat
 
-    return torch.stack([pack(factors[i]) for i in (1, 3, 4)], dim=1)
+    return torch.stack([pack(factors[i]) for i in _expert_indices(factors)], dim=1)
 
 
 def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, ...]:
-    ga, gb, ua, ub, da, db = factors
-
-    def unpack(x: Tensor, shape: torch.Size) -> Tensor:
-        flat = x.transpose(0, 1) if gb.ndim == 4 else x
-        return flat.contiguous().view(*flat.shape[:-1], *shape[-2:])
-
-    g, u, d = stacked.unbind(1)
-    return ga, unpack(g, gb.shape), ua, unpack(u, ub.shape), unpack(d, da.shape), db
+    result = list(factors)
+    for i, flat in zip(_expert_indices(factors), stacked.unbind(1), strict=True):
+        weight = factors[i]
+        if weight.ndim == 4:
+            flat = flat.transpose(0, 1)
+        result[i] = flat.contiguous().view(*flat.shape[:-1], *weight.shape[-2:])
+    return tuple(result)
 
 
 def replicate_experts(

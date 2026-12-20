@@ -224,10 +224,6 @@ def build_model(
     elif name in _inkling2:
         from .inkling2 import build_inkling2
 
-        if not configs and lora_rank:
-            configs = (LoRAConfig(lora_rank, train_mlp=False),) * num_adapters
-        if any(c.train_mlp for c in configs):
-            raise ValueError("Inkling 2 LoRA supports attention and unembed only")
         model = build_inkling2(
             name, device, dtype, weights, parallelism=parallelism, directory=directory
         )

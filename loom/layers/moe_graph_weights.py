@@ -72,7 +72,7 @@ class ExpertWeights:
 
         def operand(w: ExpertBank) -> ExpertBank:
             if isinstance(w, MXFP8TrainingWeight):
-                return MXFP8TrainingWeight(leaf(w.master), grad_rng=w.grad_rng)
+                return MXFP8TrainingWeight(leaf(w.master), grad_key=w.grad_key)
             return leaf(w) if isinstance(w, Tensor) else w
 
         return ExpertWeights(
@@ -104,7 +104,7 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
-        return MXFP8TrainingWeight(_leaf(bank.master), grad_rng=bank.grad_rng)
+        return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
     if isinstance(bank, ReloadableWeight):
         return _leaf(bank.dequantize())
     if isinstance(bank, _NativeWeight):
@@ -168,6 +168,30 @@ class ExpertStaging:
             down=_buffer(weights.down),
             gate_up_bias=_leaf(gate) if gate is not None else None,
             down_bias=_leaf(down) if down is not None else None,
+        )
+
+    def for_layer(self, weights: ExpertWeights) -> ExpertWeights:
+        """Share tensor addresses across graphs, but keep each layer's rounding sites."""
+
+        def bind(buf: ExpertBank, bank: ExpertBank) -> ExpertBank:
+            if isinstance(buf, MXFP8TrainingWeight):
+                assert isinstance(bank, MXFP8TrainingWeight)
+                return MXFP8TrainingWeight(buf.master, grad_key=bank.grad_key)
+            if isinstance(buf, _NativeWeight):
+                assert isinstance(bank, _NativeWeight)
+                return replace(
+                    bank,
+                    forward_operand=buf.forward_operand,
+                    cached_adjoint=buf.cached_adjoint,
+                    expert_scales=buf.expert_scales,
+                    reload=None,
+                )
+            return buf
+
+        return replace(
+            self.weights,
+            gate_up=bind(self.weights.gate_up, weights.gate_up),
+            down=bind(self.weights.down, weights.down),
         )
 
     @torch.no_grad()

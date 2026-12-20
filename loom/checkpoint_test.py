@@ -264,7 +264,9 @@ def test_saved_optimizer_state_resumes_fp32_masters(
         p.data = p.data.bfloat16()
     idle, *stepped = params
     cuda = device == "cuda"
-    optimizer = MasterAdamW(params, lr=0.01, fused=cuda, offload_optimizer_state=cuda)
+    optimizer = MasterAdamW(
+        params, lr=0.01, fused=cuda, offload_optimizer_state=0.5 if cuda else 0
+    )
     _random_step(optimizer, stepped, 0)
     save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
     saved = safetensors.load_file(tmp_path / "loom_optimizer.safetensors")
@@ -281,10 +283,12 @@ def test_saved_optimizer_state_resumes_fp32_masters(
     assert idle not in optimizer.state
     assert {int(optimizer.state[p]["step"]) for p in stepped} == {1}
     if cuda:
+        assert 0 < len(optimizer.offloaded) < len(params)
         for p in stepped:
             state = optimizer.state[p]
             assert state["master"].is_cuda and state["step"].is_cuda
-            assert state["exp_avg"].is_pinned() and state["exp_avg_sq"].is_pinned()
+            for name in ("exp_avg", "exp_avg_sq"):
+                assert state[name].is_pinned() == (p in optimizer.offloaded)
     _random_step(optimizer, params, 1)
     for p, weight, master in zip(params, expected, masters, strict=True):
         assert torch.equal(p, weight)

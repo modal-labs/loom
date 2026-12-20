@@ -21,15 +21,15 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from loom import Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._sft import sft_step, train_step
 from loom._testing import run_cpu_workers
-from loom.engine import PackedDocuments, _deterministic_training, train_step
+from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.kernels.attention.qsa.select import prepare_index
 from loom.kernels.residual.hyper_connection import inject
 from loom.layers.linear import MXFP8Linear
 from loom.numerics import DType
 from loom.parallelism import ContextShard
-from loom.train import sft_step
 from loom.training_state import TrainingState
 
 from ..qwen3_5.attention import RMSNorm, rotary_tables
@@ -366,7 +366,9 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
         # own. Its neighbors need padding and the last one uses the indexer.
         lengths = (7, 128, 273)
         ids = torch.randint(model.vocab_size, (1, sum(lengths)), device=device)
-        batch = Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
+        batch = Microbatch(
+            ids, packed=PackedDocuments.from_lengths(lengths, device), sr_seed=42
+        )
         with Trainer(model, config) as trainer:
             assert (
                 model.expert_precision(pretrained=False)["forward_arithmetic"]
@@ -374,7 +376,10 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
             )
             if precision == DType.MXFP8:
                 assert any(isinstance(m, MXFP8Linear) for m in model.modules())
-            documents = [Microbatch(doc) for doc in ids.split(lengths, 1)]
+            documents = [
+                Microbatch(doc, sr_seed=i)
+                for i, doc in enumerate(ids.split(lengths, 1))
+            ]
             standalone = [trainer.forward(doc) for doc in documents]
             logits = torch.cat(standalone, dim=1)
             assert logits.isfinite().all() and logits.count_nonzero()
@@ -382,6 +387,8 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
 
             def step() -> dict[str, Tensor]:
                 optimizer = trainer.optimizer
+                cpu_rng = torch.get_rng_state()
+                cuda_rng = torch.cuda.get_rng_state(device)
                 result = train_step(
                     model,
                     optimizer,
@@ -389,6 +396,8 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                     context_group=trainer.context_group,
                 )
                 assert result.grad_norm > 0
+                assert torch.equal(torch.get_rng_state(), cpu_rng)
+                assert torch.equal(torch.cuda.get_rng_state(device), cuda_rng)
                 snapshot = {}
                 for name, param in model.named_parameters():
                     assert (param.grad is not None) == param.requires_grad, name

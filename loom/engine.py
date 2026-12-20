@@ -1,14 +1,12 @@
-"""Packed microbatches, gradient reduction and standalone SFT timing."""
+"""Packed microbatches, model execution and gradient reduction."""
 
 from __future__ import annotations
 
 import math
-from collections import defaultdict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import accumulate, repeat
-from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -17,10 +15,12 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
-from torch.nn.parallel import DistributedDataParallel
 
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
+from .kernels.rounding import bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
+from .optimizer.adam import MasterAdamW
+from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
 from .parallelism import (
     ContextShard,
     ExpertParallel,
@@ -70,6 +70,7 @@ def _synchronize_local_gradients(
     sharded: set[nn.Parameter],
     ep: ExpertParallel | None,
     group: dist.ProcessGroup,
+    shards: dict[Tensor, OptimizerShard],
 ) -> None:
     """Agree on all used leaves in one host round trip before reducing any gradients."""
     local = [p for params in slots for p in params]
@@ -83,17 +84,21 @@ def _synchronize_local_gradients(
     world_size = dist.get_world_size(group)
     for params in slots:
         # Keep a slot's bucket boundaries independent of its neighbors.
-        replicated_grads, shard_grads = [], []
+        replicated_grads, shard_grads, partitioned = [], [], []
         for parameter in params:
             # AdamW skips globally inactive leaves. If any rank used this
             # parameter, an empty shard participates with a zero gradient.
             if not next(used):
                 continue
             if parameter.grad is None:
-                parameter.grad = torch.zeros_like(parameter)
+                parameter.grad = torch.zeros_like(parameter, dtype=parameter.grad_dtype)
+            if parameter in shards:
+                partitioned.append(parameter)
+                continue
             (shard_grads if parameter in sharded else replicated_grads).append(
                 parameter.grad
             )
+        reduce_scatter_gradients(partitioned, shards)
         _average_gradients(replicated_grads, group, world_size)
         _average_gradients(shard_grads, ep.replica_group if ep else None, world_size)
 
@@ -167,21 +172,6 @@ def _deterministic_training() -> Generator[None]:
         torch.set_deterministic_debug_mode(previous)
 
 
-@contextmanager
-def _accumulate_gradients(model: nn.Module) -> Generator[None]:
-    """Accumulate LoRA locally in microbatch order before the final reduction."""
-    if isinstance(model, FSDPModule) and getattr(model, "num_adapters", 0):
-        # Deferred reduction keeps the unsharded gradients alive. For full
-        # training, reduce-scatter every backward to bound that memory instead.
-        model.set_requires_gradient_sync(False)
-        try:
-            yield
-        finally:
-            model.set_requires_gradient_sync(True)
-    else:
-        yield
-
-
 def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
     """Batch the many small FP32 adapter norms, keeping FP32 accumulation for BF16."""
     if all(
@@ -201,6 +191,7 @@ def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
 
 def _reduce_and_clip(
     model: nn.Module,
+    optimizer: torch.optim.Optimizer,
     slots: list[list[nn.Parameter]],
     scales: dict[int, float],
     *,
@@ -211,14 +202,29 @@ def _reduce_and_clip(
     fsdp = isinstance(model, FSDPModule)
     sharded = expert_shards(model) if ep else set()
     replicas = _training_group(model)
+    full = (
+        optimizer
+        if isinstance(optimizer, MasterAdamW) and optimizer.shards is not None
+        else None
+    )
+    shards = (full.shards if full is not None else None) or {}
     if replicas is not None:
-        # FSDP has already reduced its DTensor gradients in backward.
-        local = [[p for p in slots[i] if not isinstance(p, DTensor)] for i in scales]
-        _synchronize_local_gradients(local, sharded, ep, replicas)
+        # A preconfigured 2D FSDP mesh already synchronized its replicas in
+        # backward. A 1D submesh leaves that reduction to the optimizer step.
+        local = [
+            [
+                p
+                for p in slots[i]
+                if not isinstance(p, DTensor)
+                or (p in shards and p.device_mesh.ndim == 1)
+            ]
+            for i in scales
+        ]
+        _synchronize_local_gradients(local, sharded, ep, replicas, shards)
 
     # Count one copy of every shard. EP groups and FSDP groups may
     # intersect, so use a world reduction when both are present.
-    group = dist.group.WORLD if fsdp else ep.group if ep else None
+    group = dist.group.WORLD if fsdp or shards else ep.group if ep else None
     rank = dist.get_rank(group) if group is not None else 0
     ep_size = ep.group.size() if ep else 1
     norms: dict[int, Tensor] = {}
@@ -229,7 +235,10 @@ def _reduce_and_clip(
             grad = p.grad
             if grad is None:
                 continue
-            if isinstance(grad, DTensor):
+            if p in shards:
+                grad = shards[p].view(grad)
+                count = True
+            elif isinstance(grad, DTensor):
                 mesh = grad.device_mesh
                 count = mesh.ndim != 2 or mesh.get_local_rank(0) == 0
                 grad = grad.to_local()
@@ -238,10 +247,17 @@ def _reduce_and_clip(
             grads.append(grad)
             if count:
                 owned.append(grad)
-        if grads and scale != 1.0:
+        if full is not None:
+            # Full fine-tuning has one slot. Apply normalization and clipping
+            # to the FP32 gradient as Adam stages each bucket, so we avoid
+            # rounding twice more or allocating another model-sized buffer.
+            full.gradient_multiplier = scale if scale != 1.0 else None
+        elif grads and scale != 1.0:
             torch._foreach_mul_(grads, scale)
         if owned:
             norms[i] = _gradient_norm(owned, slots[i][0].device)
+            if full is not None and scale != 1.0:
+                norms[i].mul_(scale)
         elif group is not None and slots[i]:
             norms[i] = torch.zeros((), device=slots[i][0].device)
         if max_grad_norm > 0 and grads:
@@ -253,7 +269,10 @@ def _reduce_and_clip(
         norms = dict(zip(norms, squares.sqrt_().unbind(), strict=True))
     for i, grads in to_clip.items():
         factor = (max_grad_norm / (norms[i] + 1e-6)).clamp(max=1.0)
-        torch._foreach_mul_(grads, factor)
+        if full is not None:
+            full.gradient_multiplier = factor * scales[i]
+        else:
+            torch._foreach_mul_(grads, factor)
     return norms
 
 
@@ -345,8 +364,8 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Set sr_seed to replay stochastic rounding in the LoRA expert backward
-    pass. By default, each call draws from the checkpointed generator.
+    Set sr_seed to replay backward stochastic rounding for LoRA or full
+    fine-tuning. Omit it to use a fresh random seed on each backward.
     """
 
     input_ids: Tensor
@@ -398,10 +417,7 @@ class Microbatch:
             valid = self.packed.target_mask()
         widths = self.packed.physical_lengths if self.packed else None
         count = len(widths or ids)
-        if self.sr_seed is not None and (
-            type(self.sr_seed) is not int or not 0 <= self.sr_seed < 2**64
-        ):
-            raise ValueError("sr_seed must be an unsigned 64-bit integer")
+        validate_sr_seed(self.sr_seed)
         if self.images is not None:
             if len(self.images) != count:
                 raise ValueError("Expected one image entry per document")
@@ -420,12 +436,11 @@ class Microbatch:
             )
         slots = self.adapter_slots
         if slots is not None:
-            if (
-                slots.dtype not in (torch.int32, torch.int64)
-                or slots.device != ids.device
+            if slots.dtype not in (torch.int32, torch.int64) or (
+                slots.device.type != "cpu" and slots.device != ids.device
             ):
                 raise ValueError(
-                    "adapter_slots must contain integer IDs on the token device"
+                    "adapter_slots must contain integer IDs on CPU or the token device"
                 )
             if slots.ndim != 1 or slots.numel() != count:
                 raise ValueError("expected one adapter slot per document")
@@ -433,6 +448,7 @@ class Microbatch:
             if any(slot < 0 for slot in values):
                 raise ValueError("adapter slots must be nonnegative")
             object.__setattr__(self, "_slots", values)
+            slots = slots.to(ids.device, non_blocking=True)
             # Kernels route each token. Documents share a row when packed.
             if widths is None:
                 # Keep the validated routing independent of caller-owned storage.
@@ -478,7 +494,7 @@ def _align_packed_batch(
             packed.position_ids.index_select(1, columns),
             real_lengths=packed.real_lengths,
         ),
-        batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
+        torch.tensor(batch._slots, device="cpu") if batch._slots else None,
         images=batch.images,
         sr_seed=batch.sr_seed,
     )
@@ -606,19 +622,6 @@ def context_token_counts(
     return rows * width, real_tokens, documents
 
 
-@dataclass(frozen=True)
-class StepResult:
-    """Loss and target count are global over all training ranks. Timings are local milliseconds."""
-
-    loss: float
-    grad_norm: float
-    target_tokens: int
-    forward_ms: float
-    backward_ms: float
-    optimizer_ms: float
-    total_ms: float
-
-
 def _loss_sum(output: Tensor, batch: dict, head_chunk_size: int) -> Tensor:
     ids = batch["input_ids"]
     targets = batch["target_ids"]
@@ -640,44 +643,6 @@ def _loss_sum(output: Tensor, batch: dict, head_chunk_size: int) -> Tensor:
     if mask is not None:
         losses = losses.masked_fill(~mask, 0)
     return losses.sum()
-
-
-class _Clock:
-    """CUDA event intervals on the training stream, or wall time on CPU."""
-
-    def __init__(self, device: torch.device) -> None:
-        self.intervals = defaultdict(list)
-        self.stream = (
-            torch.cuda.current_stream(device) if device.type == "cuda" else None
-        )
-
-    def mark(self) -> float | torch.cuda.Event:
-        if self.stream is None:
-            return perf_counter()
-        event = torch.cuda.Event(enable_timing=True)
-        event.record(self.stream)
-        return event
-
-    def sync(self) -> None:
-        if self.stream is not None:
-            self.stream.synchronize()
-
-    @contextmanager
-    def measure(self, phase: str) -> Generator[None]:
-        start = self.mark()
-        yield
-        self.intervals[phase].append((start, self.mark()))
-
-    @contextmanager
-    def trace(self, phase: str) -> Generator[None]:
-        with torch.profiler.record_function(f"loom.{phase}"), self.measure(phase):
-            yield
-
-    def elapsed_ms(self, phase: str) -> float:
-        intervals = self.intervals[phase]
-        if self.stream is None:
-            return sum((end - start) * 1000 for start, end in intervals)
-        return sum(start.elapsed_time(end) for start, end in intervals)
 
 
 def _order_step_documents(
@@ -799,29 +764,17 @@ def _document_routing(
     )
 
 
-@contextmanager
-def _lora_batch(
-    model: nn.Module, batch: dict, routing: AdapterRouting | None, sr_seed: int | None
-) -> Generator[dict]:
-    """Bind document routing and optional per-microbatch stochastic rounding."""
-    if routing is None:
-        yield batch
-        return
-    rng = getattr(model, "rounding_rng", None)
-    rounding = nullcontext()
-    if sr_seed is not None and rng is not None:
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        rounding = rng.fork(sr_seed, rank=rank)
-    with rounding:
-        yield dict(batch, adapter_slots=routing)
+def _lora_batch(batch: dict, routing: AdapterRouting | None) -> dict:
+    return batch if routing is None else dict(batch, adapter_slots=routing)
 
 
-def _moe_replay(model: nn.Module) -> AbstractContextManager[None]:
-    """Lease the shared graph pool for one complete training microbatch."""
+def _moe_replay(
+    model: nn.Module, sr_seed: int | None = None
+) -> AbstractContextManager[None]:
+    """Stage the microbatch seed before entering any captured graphs."""
+    bind_rounding_seed(model, sr_seed)
     graphs = getattr(model, "_moe_graphs", None)
-    if graphs is None or not model.training:
-        return nullcontext()
-    return graphs.activate()
+    return graphs.activate() if graphs is not None and model.training else nullcontext()
 
 
 def _forward_batch(
@@ -865,130 +818,3 @@ def _sft_objective(
         return output, output.detach() / scale
     loss_sum = _loss_sum(output, batch, head_chunk_size)
     return loss_sum * scale, loss_sum.detach()
-
-
-@_deterministic_training()
-def train_step(
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    microbatches: Sequence[Microbatch],
-    *,
-    head_chunk_size: int | None = None,
-    context_group: dist.ProcessGroup | None = None,
-    trace_phases: bool = False,
-    phase_observer: Callable[[str], AbstractContextManager] | None = None,
-) -> StepResult:
-    """Accumulate one gradient per valid target and take one optimizer step.
-
-    All contributing ranks must enter the step with the same positive number of
-    microbatches. Counts and sequence lengths may differ, including zero
-    selected targets on some ranks. Inputs must already be on the model device.
-    Loom models chunk the vocabulary projection by default. Zero selects full logits.
-    CP ranks receive identical logical microbatches within each context group.
-    Configure EP and FSDP before training_optimizer, which also registers replicas.
-    """
-    if len(microbatches) == 0:
-        raise ValueError("a step requires at least one microbatch")
-    if isinstance(model, DistributedDataParallel):
-        # Its token counts would stay local while the wrapper averages gradients.
-        raise TypeError(
-            "Loom reduces replica gradients itself. Give training_optimizer "
-            "and train_step the model, not a DistributedDataParallel wrapper"
-        )
-    device = microbatches[0].input_ids.device
-    if any(batch.input_ids.device != device for batch in microbatches):
-        raise ValueError("all microbatches must be on the same device")
-    group = _training_group(model)
-    if head_chunk_size is None:
-        head_chunk_size = getattr(model, "default_head_chunk_size", 0)
-    if head_chunk_size < 0:
-        raise ValueError("head_chunk_size must be nonnegative")
-    world_size = dist.get_world_size(group) if group is not None else 1
-    if context_group is not None and dist.get_world_size(context_group) > 1:
-        if group is None or not set(
-            dist.get_process_group_ranks(context_group)
-        ).issubset(dist.get_process_group_ranks(group)):
-            raise ValueError(
-                "context-parallel training requires a training group covering every context rank"
-            )
-    microbatches, _ = _order_step_documents(model, microbatches, context_group)
-    batches = [
-        prepare_microbatch(
-            batch,
-            context_group,
-            pad_token_id=getattr(model, "pad_token_id", 0),
-        )
-        for batch in microbatches
-    ]
-    clock = _Clock(device)
-    clock.sync()  # Exclude prior work such as input preparation.
-    start = perf_counter()
-    count = sum(
-        batch["target_mask"].sum()
-        if batch["target_mask"] is not None
-        else batch["target_ids"].numel()
-        for batch in batches
-    )
-    target_tokens = _validate_inputs(model, microbatches, group, count=count)
-    if target_tokens == 0:
-        raise ValueError(
-            "an optimizer step needs at least one selected next-token target"
-        )
-
-    # FSDP and the local reducer both average over the full training group.
-    scale = world_size / target_tokens
-    timer = clock.trace if trace_phases else clock.measure
-    if phase_observer is not None:
-
-        @contextmanager
-        def measure(phase: str) -> Generator[None]:
-            with timer(phase), phase_observer(phase):
-                yield
-    else:
-        measure = timer
-
-    optimizer.zero_grad(set_to_none=True)
-    losses = []
-    for i, batch in enumerate(batches):
-        last = i + 1 == len(batches)
-        routing = _document_routing(model, microbatches[i], batch, context_group)
-        with (
-            nullcontext() if last else _accumulate_gradients(model),
-            _lora_batch(model, batch, routing, microbatches[i].sr_seed) as model_batch,
-            _moe_replay(model),
-        ):
-            with measure("forward"):
-                loss, value = _sft_objective(model, model_batch, head_chunk_size, scale)
-            with measure("backward"):
-                loss.backward()
-        # Release AccumulateGrad before the next forward. The shared expert
-        # projections switch streams when crossing the graph size limit.
-        del loss
-        losses.append(value)
-    with measure("optimizer"):
-        parameters = [
-            p
-            for g in optimizer.param_groups
-            for p in g["params"]
-            if p.requires_grad or p.grad is not None
-        ]
-        norm = _reduce_and_clip(model, [parameters], {0: 1.0}).get(0)
-        grad_norm = norm.item() if norm is not None else 0.0
-        if not math.isfinite(grad_norm):
-            raise FloatingPointError("Nonfinite gradients in standalone training step")
-        optimizer.step()
-    clock.sync()
-    total_ms = (perf_counter() - start) * 1000
-    # Metric-only collectives and host logging belong outside the step timing.
-    loss_total = torch.stack(losses).sum()
-    if group is not None:
-        dist.all_reduce(loss_total, group=group)
-    return StepResult(
-        loss=loss_total.item() / target_tokens,
-        grad_norm=grad_norm,
-        target_tokens=target_tokens,
-        forward_ms=clock.elapsed_ms("forward"),
-        backward_ms=clock.elapsed_ms("backward"),
-        optimizer_ms=clock.elapsed_ms("optimizer"),
-        total_ms=total_ms,
-    )

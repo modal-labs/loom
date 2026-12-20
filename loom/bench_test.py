@@ -2,12 +2,14 @@ import gzip
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import _unpacked_capacity, summarize
+from loom.kernels.rounding import bind_rounding_seed, microstep_seed
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 
@@ -88,14 +90,18 @@ def test_phase_trace_cli_passes_real_lengths(
             "--model",
             "gpt-oss-20b",
             *"--dtype fp32 --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
-            *"--warmup 0 --steps 1 --trace-mode phases --trace-activities cpu".split(),
+            *"--seed 17 --warmup 1 --steps 1 --trace-mode phases --trace-activities cpu".split(),
             "--trace-dir",
             str(tmp_path),
             "--output",
             str(report),
         ],
     )
-    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+    with patch("loom.engine.bind_rounding_seed", wraps=bind_rounding_seed) as bind:
+        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+    assert [call.args[1] for call in bind.call_args_list] == [
+        microstep_seed(17, i) for i in range(6)
+    ]
     rank = json.loads(report.read_text())["ranks"][0]
     assert rank["host"]["usable_cpus"] >= 1
     trace = rank["trace"]
@@ -118,7 +124,9 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
         (["--global-batch-tokens", "1024"], "--token-file"),
         (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
-        (["--offload-optimizer-state", "false"], "unrecognized arguments: false"),
+        (["--offload-optimizer-state", "false"], "fraction between 0 and 1"),
+        (["--offload-optimizer-state", "1.1"], "fraction between 0 and 1"),
+        (["--offload-optimizer-state", "nan"], "fraction between 0 and 1"),
     ],
 )
 def test_cli_rejects_incompatible_options(
@@ -158,8 +166,10 @@ def test_microbatch_token_limit_without_global_budget(
     assert args.pack_tokens == 1024
     assert args.moe_cuda_graph_max_tokens == 16_384
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-    assert args.offload_optimizer_state is False
-    assert TrainingConfig().offload_optimizer_state is False
+    assert args.offload_optimizer_state == 0.0
+    assert TrainingConfig().offload_optimizer_state == 0.0
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--offload-optimizer-state", "0.375"])
+    assert parse_args().offload_optimizer_state == 0.375
 
 
 def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,10 +180,8 @@ def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(sys, "argv", [*base, policy.value])
         assert parse_args().activation_checkpointing is policy
     custom = ["loom.bench", "--model", "custom:factory"]
-    monkeypatch.setattr(sys, "argv", [*custom, "--no-offload-optimizer-state"])
-    args = parse_args()
-    assert args.activation_checkpointing is None
-    assert args.offload_optimizer_state is False
+    monkeypatch.setattr(sys, "argv", custom)
+    assert parse_args().activation_checkpointing is None
     monkeypatch.setattr(sys, "argv", [*custom, "--activation-checkpointing", "layer"])
     with pytest.raises(SystemExit):
         parse_args()
@@ -269,7 +277,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["expert_precision"]["projection_backend"] == "torch"
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
-    assert baseline["offload_optimizer_state"] is False
+    assert baseline["offload_optimizer_state"] == 0.0
     assert (
         baseline["lora_adapters"]
         == [
@@ -310,7 +318,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     checkpointed = json.loads(output.read_text())
     assert checkpointed["activation_checkpointing"] == "layer"
-    assert checkpointed["offload_optimizer_state"] is True
+    assert checkpointed["offload_optimizer_state"] == 1.0
     for actual, expected in zip(checkpointed["steps"], baseline["steps"], strict=True):
         assert actual["target_tokens"] == expected["target_tokens"]
         assert actual["loss"] == pytest.approx(expected["loss"], abs=1e-6)

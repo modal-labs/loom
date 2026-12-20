@@ -14,8 +14,9 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from loom._sft import train_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
-from loom.engine import Microbatch, train_step
+from loom.engine import Microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
