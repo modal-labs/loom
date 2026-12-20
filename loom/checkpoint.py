@@ -278,7 +278,6 @@ def _adam_states(
         )
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
     master = isinstance(optimizer, MasterAdamW)
-    offload = master and optimizer.offload_optimizer_state
     if master and not empty:
         # Snapshot copies of host moments read them directly on the CPU.
         optimizer.synchronize_offload()
@@ -292,7 +291,7 @@ def _adam_states(
                 groups[param],
                 master=master,
                 staging=param.device,
-                offload_optimizer_state=offload,
+                offload_optimizer_state=master and param in optimizer.offloaded,
             )
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.

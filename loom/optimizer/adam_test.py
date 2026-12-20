@@ -16,11 +16,12 @@ from loom.train import temporary_update, training_optimizer
     [
         ("cpu", False),
         pytest.param("cuda", False, marks=pytest.mark.gpu),
+        pytest.param("cuda", 0.5, marks=pytest.mark.gpu),
         pytest.param("cuda", True, marks=pytest.mark.gpu),
     ],
 )
 def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
-    device: str, offload: bool
+    device: str, offload: float
 ) -> None:
     # Include a native FP32 leaf and a never-active parameter in the same group.
     model = nn.ParameterList(
@@ -29,6 +30,8 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
             for d in (torch.bfloat16, torch.float16, torch.float32, torch.bfloat16)
         ]
     )
+    # Half the bytes covers the first two parameters, including their masters.
+    offloaded = set(model[:2] if offload == 0.5 else model) if offload else set()
     reference = deepcopy(model).float()
     runner, opt = training_optimizer(
         model, torch.device(device), 1e-3, offload_optimizer_state=offload
@@ -56,12 +59,14 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
                 assert p not in opt.state
                 continue
             state = dict(opt.state[p])
-            if p.dtype != torch.float32:
-                torch.testing.assert_close(state.pop("master"), q, rtol=0, atol=0)
             assert state["step"].device == q.device
-            for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                assert state[name].device.type == ("cpu" if offload else device)
-                assert state[name].is_pinned() == offload
+            for name in state.keys() - {"step"}:
+                assert state[name].is_pinned() == (p in offloaded)
+                assert state[name].device.type == ("cpu" if p in offloaded else device)
+            if p.dtype != torch.float32:
+                torch.testing.assert_close(
+                    state.pop("master"), q, rtol=0, atol=0, check_device=False
+                )
             torch.testing.assert_close(
                 state, ref.state[q], rtol=0, atol=0, check_device=False
             )

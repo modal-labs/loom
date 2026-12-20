@@ -212,10 +212,9 @@ Both `preact_*` policies keep attention state and any routing metadata. MXFP8 co
 Full fine-tuning uses stochastic rounding for BF16 gradient accumulation.
 LoRA gradients stay in FP32.
 
-LoRA and full fine-tuning keep AdamW moments on the GPU by default. Use
-`--offload-optimizer-state` or `TrainingConfig(offload_optimizer_state=True)`
-to store them in pinned host memory between updates. FP32 master weights
-stay on the GPU. Use `--no-offload-optimizer-state` to disable offload.
+`--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
+moments in pinned host memory between steps. LoRA offloads only moments.
+The default is `0`. The bare flag means `1`.
 
 ### Mixture of experts
 

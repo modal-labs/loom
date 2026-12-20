@@ -304,8 +304,8 @@ LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer --warmup 2 --steps 3
 ```
 
-With EP32 and FSDP32, `--offload-optimizer-state` moves about 73 GiB of
-FP32 AdamW moments per GPU to pinned host memory between updates.
+With EP32 and FSDP32, `--offload-optimizer-state` moves about 109 GiB of
+FP32 master weights and AdamW moments per GPU to pinned host memory.
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
 

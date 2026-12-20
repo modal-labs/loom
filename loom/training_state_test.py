@@ -274,6 +274,40 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
     )
 
 
+@_single_process_dcp
+@pytest.mark.gpu
+def test_dcp_restores_fractional_offload(tmp_path: Path) -> None:
+    def state(fraction: float) -> TrainingState:
+        model = torch.nn.Linear(16, 64, device="cuda", dtype=torch.bfloat16)
+        return TrainingState(
+            *training_optimizer(
+                model, torch.device("cuda"), 1e-3, offload_optimizer_state=fraction
+            )
+        )
+
+    def step(job: TrainingState) -> dict:
+        for p in job.model.parameters():
+            p.grad = torch.ones_like(p)
+        job.optimizer.step()
+        return job.optimizer.state_dict()
+
+    source = state(0.0)
+    step(source)
+    # Half the state bytes falls inside the weight, leaving the bias on GPU.
+    for fraction, pinned in ((0.5, 1), (1.0, 2), (0.0, 0)):
+        path = tmp_path / str(fraction)
+        dcp.save({"train": source}, checkpoint_id=path)
+        resumed = state(fraction)
+        dcp.load({"train": resumed}, checkpoint_id=path)
+        for i, p in enumerate(resumed.model.parameters()):
+            for key in ("master", "exp_avg", "exp_avg_sq"):
+                assert resumed.optimizer.state[p][key].is_pinned() == (i < pinned)
+        torch.testing.assert_close(
+            step(source), step(resumed), rtol=0, atol=0, check_device=False
+        )
+        source = resumed
+
+
 def _check_master_resharding(root: Path, device: torch.device) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
@@ -308,7 +342,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
             if (
                 device.type == "cuda"
                 and isinstance(p, DTensor)
-                and name.startswith("exp_avg")
+                and name not in ("weight", "step")
             ):
                 assert isinstance(t, DTensor) and t.to_local().is_pinned()
                 assert t.device_mesh == p.device_mesh and t.placements == p.placements
