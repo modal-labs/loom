@@ -114,6 +114,7 @@ def delta_scan(
     lower_bound: float | None = None,
     state: KDAState | None = None,
     num_householder: int | None = None,
+    recompute_gdp: bool = False,
 ) -> Tensor:
     """Convolve and scan the same packed row, including rectangular batches."""
     batch, tokens = qkv.shape[:2]
@@ -157,6 +158,7 @@ def delta_scan(
         context,
         cu,
         cpu,
+        silu=num_householder is None,
     )
     q, k, v = (
         q.unflatten(-1, (-1, key_dim)),
@@ -179,6 +181,7 @@ def delta_scan(
         state=state,
         context=context,
         num_householder=num_householder,
+        recompute_gdp=recompute_gdp,
     )
     return out.view(batch, tokens, *out.shape[2:])
 
@@ -191,6 +194,8 @@ def _convolve(
     context: FLACPContext | None,
     cu: Tensor,
     cpu: Tensor,
+    *,
+    silu: bool,
 ) -> tuple[Tensor, ...]:
     if (
         not weight.requires_grad
@@ -209,7 +214,7 @@ def _convolve(
             )
         )
         return QKVConv.apply(
-            qkv.contiguous(), positions, weight.contiguous(), widths, exchange
+            qkv.contiguous(), positions, weight.contiguous(), widths, exchange, silu
         )
 
     from fla.modules.causal_conv1d import causal_conv1d
@@ -231,7 +236,7 @@ def _convolve(
     mixed, _ = convolve(
         qkv,
         weight.squeeze(1),
-        activation="silu",
+        activation="silu" if silu else None,
         initial_state=initial_state,
         cu_seqlens=cu,
         cu_seqlens_cpu=cpu,

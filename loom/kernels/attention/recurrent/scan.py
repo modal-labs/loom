@@ -171,8 +171,9 @@ def delta_rule(
     state: KDAState | None = None,
     context: FLACPContext | None = None,
     num_householder: int | None = None,
+    recompute_gdp: bool = False,
 ) -> Tensor:
-    """Keep the 64-token cuts and token permutation independent of the backend."""
+    """Align 64-token chunks. GDP takes preactivations, GDN and KDA take activated rows."""
     lengths = widths or (q.size(1),)
     # Only the scan moves its boundaries. Convolutions and LoRA keep their rows.
     align = group is not None and any(w % 64 for w in lengths)
@@ -232,11 +233,22 @@ def delta_rule(
         g = -log_decay.float().exp() * F.softplus(g.float() + dt_bias.float())
         if lower_bound is not None:
             g = g.clamp_min(lower_bound)
-        if group is not None and group.size() > 1 and context is None:
-            from .gdp import ParallelGDP
+        # GDP applies SiLU after alignment so the scan and SiLU backward
+        # share the same BF16 preactivations, including rows from other ranks.
+        pre = (q, k, v) if recompute_gdp and torch.is_grad_enabled() else None
+        q, k, v = F.silu(q), F.silu(k), F.silu(v)
+        peers = (
+            group
+            if group is not None and group.size() > 1 and context is None
+            else None
+        )
+        if pre is not None or peers is not None:
+            from .gdp import GDP
 
             return restore(
-                ParallelGDP.apply(q, k, v, g, beta, num_householder, cu, cpu, group)
+                GDP.apply(
+                    q, k, v, g, beta, num_householder, cu, cpu, peers, context, pre
+                )
             )
         options = dict(num_householder=num_householder)
     else:
