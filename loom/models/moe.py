@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import ExitStack
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
@@ -10,23 +11,33 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule
+from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import gather_scores, sigmoid_topk
 from loom.layers.expert_lora import ExpertLoRA
-from loom.layers.gated_mlp import gated_mlp
-from loom.layers.linear import Linear, LoRALinear
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
+from loom.layers.gated_mlp import gated_mlp, mlp_flops
+from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
+from loom.layers.moe import (
+    MoEPlan,
+    MoEWorkspace,
+    build_moe_plan,
+    gated_moe_flops,
+    run_moe,
+)
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
 from .base import Model
 
 if TYPE_CHECKING:
+    from loom.engine import PackedDocuments
     from loom.kernels.attention.recurrent.kda import KDAState
     from loom.kernels.moe import cute_mlp
     from loom.kernels.rounding_rng import SeedGenerator
     from loom.layers.lora_config import LoRAConfig
-    from loom.parallelism import ExpertParallel
+    from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import ActivationCheckpointing
+
+    from .inkling2.model import Inkling2
 
 
 class LayerRouting:
@@ -57,6 +68,10 @@ class GatedMLP(nn.Module):
         self.gate_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
         self.up_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
         self.down_proj = Linear(intermediate, hidden, bias=False, dtype=dtype)
+
+    def flop_count(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
+        gate = self.gate_proj
+        return mlp_flops(batch, gate.in_features, gate.out_features, input_grad)
 
     def forward(self, x: Tensor) -> Tensor:
         return gated_mlp(
@@ -210,6 +225,34 @@ class ExpertBank(BlockScaledModule):
         )
 
 
+class SharedExpertMoE(nn.Module):
+    """A sigmoid router with one shared MLP the same size as a routed expert."""
+
+    def __init__(self, bank: ExpertBank, top_k: int, scale: float) -> None:
+        super().__init__()
+        self.gate = SigmoidRouter(bank.hidden_size, bank.total_experts, top_k, scale)
+        self.shared_experts = GatedMLP(
+            bank.hidden_size, bank.intermediate_size, bank.activation
+        )
+        self.experts = bank
+
+    def forward(self, x: Tensor, routing: LayerRouting) -> Tensor:
+        rows = x.flatten(0, 1)
+        scores, ids = self.gate(rows, routing)
+        shared = self.shared_experts(rows)
+        return (shared + self.experts(rows, ids, scores)).view_as(x)
+
+    def flop_count(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
+        return self.shared_experts.flop_count(batch, input_grad) + gated_moe_flops(
+            batch,
+            width=self.experts.hidden_size,
+            intermediate=self.experts.intermediate_size,
+            experts=self.experts.total_experts,
+            top_k=self.gate.top_k,
+            input_grad=input_grad,
+        )
+
+
 class RoutedModel(Model):
     """Share one execution plan and NVLink workspace across the sparse layers."""
 
@@ -224,6 +267,17 @@ class RoutedModel(Model):
 
     def expert_banks(self) -> tuple[ExpertBank, ...]:
         return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
+
+    def expert_row_counts(
+        self,
+        input_ids: Tensor,
+        *,
+        packed: PackedDocuments | None = None,
+        context_parallel: ContextShard | None = None,
+    ) -> Tensor:
+        return count_expert_rows(
+            self, input_ids, packed=packed, context_parallel=context_parallel
+        )
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         """Require every routed bank and all configured dense/shared MLP targets."""
@@ -249,6 +303,10 @@ class RoutedModel(Model):
             for bank in self.expert_banks()
             for owner, name in bank.sharded_leaves()
         )
+
+    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
+        attach_configured_lora(self, configs, expert_bank=True)
+        self.attach_expert_lora(configs)
 
     def attach_expert_lora(self, configs: tuple[LoRAConfig, ...]) -> None:
         ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
@@ -355,3 +413,31 @@ class RoutedModel(Model):
             "experts_per_rank": bank.num_experts,
             "expert_projection_weight_gradients": bank.gate_up_proj.requires_grad,
         }
+
+
+@torch.no_grad()
+def count_expert_rows(
+    model: RoutedModel | Inkling2,
+    input_ids: Tensor,
+    *,
+    packed: PackedDocuments | None = None,
+    context_parallel: ContextShard | None = None,
+) -> Tensor:
+    """Count routed rows, including padding, in layer execution order."""
+    banks = model.expert_banks()
+    if not banks:
+        raise ValueError("Expert row counts require a routed model")
+    num_experts = banks[0].total_experts
+    counts = []
+
+    def count(_bank: nn.Module, args: tuple[Tensor, ...]) -> None:
+        _, indices, _ = args
+        counts.append(torch.bincount(indices.flatten(), minlength=num_experts))
+
+    with ExitStack() as cleanup:
+        for bank in dict.fromkeys(banks):
+            cleanup.enter_context(bank.register_forward_pre_hook(count))
+        model.forward_hidden(
+            input_ids, packed=packed, context_parallel=context_parallel
+        )
+    return torch.stack(counts)

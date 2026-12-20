@@ -116,7 +116,6 @@ class TextDecoder(nn.Module):
 
 
 class MuseGlimmer(Model):
-    cp_attention_strategy = "all-gather"
     image_token_id = IMAGE_TOKEN_ID
     vision_projection_names = ("q_proj", "k_proj", "v_proj")
     checkpointing: ActivationCheckpointing | None = None

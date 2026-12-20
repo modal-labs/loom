@@ -30,10 +30,10 @@ from loom.numerics import DType
 
 from ...quack import round_bf16
 from ...triton_utils import next_power_of_2
-from ..weights.blockscaled import NativePeerWeight
+from ..weights.blockscaled import NativeMXFP8Weight, NativePeerWeight
 from ..weights.mxfp8_training import _scale_index
 from .nvlink import PeerPlan
-from .pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
+from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
 from .rows import pack_source_rows, record_layout
 
 
@@ -67,6 +67,8 @@ def _gather_packed(
     token = (slot & 0xFFFFFFFF) // TOPK
     peer_base = PEERS.to(tl.int64) if LOCAL else tl.load(PEERS + owner)
     record = (peer_base + token * STRIDE).to(tl.pointer_type(tl.uint8))
+    if not LOCAL and STRIDE % 16 == 0:
+        record = tl.multiple_of(record, 16)
     col = tl.arange(0, WIDTH)
     q = tl.load(record + col, (col < CODE_BYTES) & (slot >= 0), 0)
     tl.store(Q + row.to(tl.int64) * CODE_BYTES + col, q, col < CODE_BYTES)
@@ -210,7 +212,7 @@ def _stage(
         if bank.weight_format == DType.NVFP4
         else None
     )
-    width = 0 if local_low is None else local_low.size(1)
+    lora_width = 0 if local_low is None else local_low.size(1)
     _gather_packed[(m,)](
         pointers,
         source,
@@ -229,11 +231,11 @@ def _stage(
         next_power_of_2(codes),
         max(4, next_power_of_2(k // sf_vec)),
         local_low,
-        width,
-        min(2048, next_power_of_2(max(1, width))),
+        lora_width,
+        min(2048, next_power_of_2(max(1, lora_width))),
         low_offset,
         local,
-        num_warps=4,
+        num_warps=2 if sf_vec == 32 and not local and not lora_width else 4,
     )
     sf_dtype = torch.float8_e8m0fnu if outer is None else torch.float8_e4m3fn
     dtype = (
@@ -257,6 +259,21 @@ def local_gate_up(
     out = x.new_empty((order.numel(), bank.shape[1]))
     _gate_up(operands, cu, bank, out)
     return out
+
+
+def project_mxfp8_waves(
+    x: torch.Tensor,
+    bank: NativeMXFP8Weight,
+    waves: GateWaves,
+    cast_rows: Callable[
+        [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    ],
+) -> torch.Tensor:
+    def project(rows: torch.Tensor, local: torch.Tensor, out: torch.Tensor) -> None:
+        q, scales = cast_rows(rows, local)
+        _gate_up((q, scales, None), local, bank, out, chunk_rows=rows.size(0))
+
+    return project_waves(x, bank.shape[1], waves, project)
 
 
 def _gate_up(

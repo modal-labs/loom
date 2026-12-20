@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator, Sequence
 from math import sqrt
 
 import torch
@@ -51,13 +51,14 @@ def _layers(
 
 
 def _validate(
-    config: LoRAConfig, layers: Iterable[tuple[str, str | None, object]]
+    configs: tuple[LoRAConfig | None, ...],
+    layers: Sequence[tuple[str, str | None, object]],
 ) -> None:
-    names = [(target, name) for target, name, _ in layers]
-    config.validate_targets(
-        {target for target, _ in names},
-        {name for target, name in names if target == "train_attn" and name},
-    )
+    available = {target for target, _, _ in layers}
+    attention = {name for target, name, _ in layers if target == "train_attn" and name}
+    for config in configs:
+        if config is not None:
+            config.validate_targets(available, attention)
 
 
 def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> None:
@@ -67,9 +68,7 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
     if any(c is not None and c.rank > model.max_lora_rank for c in configs):
         raise ValueError("Adapter rank exceeds max_lora_rank")
     layers = list(_layers(model))
-    for config in configs:
-        if config is not None:
-            _validate(config, layers)
+    _validate(configs, layers)
     for target, name, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (
@@ -87,6 +86,13 @@ def _parameters(factors: _LinearFactors | ExpertLoRA) -> Iterator[torch.Tensor]:
         yield factors.lora_B.weight
 
 
+def _banks(model: nn.Module, size: int) -> Iterator[LoRALinear | ExpertLoRA]:
+    # Extra expert slots are ExpertLoRA modules. Only the parent owns all slots.
+    for bank in model.modules():
+        if isinstance(bank, (LoRALinear, ExpertLoRA)) and bank.num_adapters == size:
+            yield bank
+
+
 def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
     """Each B leaf of an adapter with alpha != rank, and the alpha / rank it stores."""
     configs = getattr(model, "lora_adapters", ())
@@ -95,23 +101,17 @@ def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
         for slot, config in enumerate(configs)
         if config is not None and config.scale != 1
     }
+    if not scales:
+        return {}
     scaled: dict[torch.Tensor, float] = {}
-    for layer in model.modules() if scales else ():
-        if not isinstance(layer, (LoRALinear, ExpertLoRA)):
-            continue
-        # Extra expert slots are themselves ExpertLoRA modules. Only the
-        # parent bank knows which slot each B factor belongs to.
-        if layer.num_adapters != len(configs):
-            continue
+    for layer in _banks(model, len(configs)):
         for slot, scale in scales.items():
             factors = layer.adapter_for_slot(slot)
-            leaves = (
-                [factors.get_parameter(n) for n in ("gate_B", "up_B", "down_B")]
-                if isinstance(factors, ExpertLoRA)
-                else [factors.lora_B.weight]
-            )
-            for leaf in leaves:
-                scaled[leaf] = scale
+            if isinstance(factors, ExpertLoRA):
+                for leaf in (factors.gate_B, factors.up_B, factors.down_B):
+                    scaled[leaf] = scale
+            else:
+                scaled[factors.lora_B.weight] = scale
     return scaled
 
 
@@ -125,9 +125,7 @@ def parameters_by_slot(
         return [params]
     owners = {
         p: slot
-        for layer in model.modules()
-        if isinstance(layer, (LoRALinear, ExpertLoRA))
-        and layer.num_adapters == num_adapters
+        for layer in _banks(model, num_adapters)
         for slot in range(num_adapters)
         for p in _parameters(layer.adapter_for_slot(slot))
     }
@@ -166,7 +164,7 @@ class AdapterSlot:
             raise ValueError(
                 f"Expected a LoRAConfig with rank <= max_lora_rank ({self.capacity})"
             )
-        _validate(config, self.factors)
+        _validate((config,), self.factors)
 
     @torch.no_grad()
     def reset(

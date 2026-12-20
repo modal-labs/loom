@@ -12,7 +12,7 @@ from loom.adapters import scaled_factors
 from loom.flops import FlopBatch
 from loom.hardware import require_training_gpu
 from loom.layers.expert_lora import ExpertLoRA
-from loom.layers.linear import attach_configured_lora
+from loom.layers.linear import active_factor, attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
 from loom.models.deepseek_v41.checkpoint import DeepseekV41Preset
@@ -198,14 +198,14 @@ def _initialize_lora(model: nn.Module, method: str) -> None:
         if isinstance(owner, ExpertLoRA):
             if factor not in ExpertLoRA.RANDOM_FACTORS or not owner.rank:
                 continue
-            target = owner._factor(factor)
+            target = active_factor(p, owner.rank, -2 if factor.endswith("_A") else -1)
         elif name.endswith(".lora_A.weight"):
             parent_path = path.rpartition(".")[0]
             parent = model.get_submodule(parent_path) if parent_path else model
             rank = getattr(parent, "rank", p.size(0))
             if not rank:
                 continue
-            target = p.narrow(0, 0, rank)
+            target = active_factor(p, rank, -2)
         else:
             continue
         if method == "normal":

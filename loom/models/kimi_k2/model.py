@@ -8,38 +8,27 @@ from typing import TYPE_CHECKING, cast
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.linear import Linear, LoRALinear, attach_configured_lora, linear_flops
+from loom.layers.head import head_flops
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mla import MLA, mla_flops
-from loom.layers.moe import gated_moe_flops
 from loom.numerics import DType
 
-from ..base import _count_expert_rows, run_layer
+from ..base import run_layer
 from ..fp4 import FP4Model, NVFP4ExpertBank
-from ..moe import GatedMLP, LayerRouting, SigmoidRouter
+from ..moe import GatedMLP, LayerRouting, SharedExpertMoE
 from .checkpoint import KimiK2Config
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
-    from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
 
 
-class MoE(nn.Module):
+class MoE(SharedExpertMoE):
     def __init__(self, c: KimiK2Config, expert_range: tuple[int, int] | None) -> None:
-        super().__init__()
         h, mid = c.hidden_size, c.moe_intermediate_size
-        self.gate = SigmoidRouter(
-            h, c.n_routed_experts, c.num_experts_per_tok, c.routed_scaling_factor
-        )
-        self.shared_experts = GatedMLP(h, mid)
-        self.experts = NVFP4ExpertBank(h, mid, c.n_routed_experts, expert_range)
-
-    def forward(self, x: Tensor, routing: LayerRouting) -> Tensor:
-        rows = x.flatten(0, 1)
-        scores, ids = self.gate(rows, routing)
-        shared = self.shared_experts(rows)
-        return (shared + self.experts(rows, ids, scores)).view_as(x)
+        bank = NVFP4ExpertBank(h, mid, c.n_routed_experts, expert_range)
+        super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
 
 class Layer(nn.Module):
@@ -110,31 +99,6 @@ class KimiK2(FP4Model):
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.model.layers)
 
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        attach_configured_lora(self, configs, expert_bank=True)
-        self.attach_expert_lora(configs)
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [
-                layer.mlp.gate
-                for layer in self.decoder_layers()
-                if isinstance(layer.mlp, MoE)
-            ],
-            self.config.n_routed_experts,
-            indices_slot=1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
-
     def forward_hidden(
         self,
         input_ids: Tensor,
@@ -156,32 +120,13 @@ class KimiK2(FP4Model):
         c, lora = self.config, batch.lora
         h = c.hidden_size
         attn = lora.rank if lora and lora.train_attn else 0
-        mlp = lora.rank if lora and lora.train_mlp else 0
         grad = batch.train_base
         total = FlopCount()
 
-        for i in range(c.num_hidden_layers):
+        for i, layer in enumerate(self.decoder_layers()):
             total += mla_flops(batch, c, i, grad, attn)
             grad = grad or bool(attn)
-            mid = c.intermediate_size
-            if i >= c.first_k_dense_replace:
-                mid = c.moe_intermediate_size
-                total += gated_moe_flops(
-                    batch,
-                    width=h,
-                    intermediate=mid,
-                    experts=c.n_routed_experts,
-                    top_k=c.num_experts_per_tok,
-                    input_grad=grad,
-                )
-            up = linear_flops(batch, h, mid, input_grad=grad, rank=mlp)
-            grad = grad or bool(mlp)
-            total += up + up + linear_flops(batch, mid, h, input_grad=grad, rank=mlp)
-        return total + linear_flops(
-            batch,
-            h,
-            c.vocab_size,
-            input_grad=grad,
-            rows=batch.tokens - len(batch.lengths),
-            rank=lora.rank if lora and lora.train_unembed else 0,
-        )
+            mlp = layer.mlp.flop_count(batch, grad)
+            total += mlp
+            grad = bool(mlp.backward)
+        return total + head_flops(batch, h, c.vocab_size, grad)

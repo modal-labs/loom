@@ -21,10 +21,12 @@ from torch.nn import functional as F
 from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from ..grouped_linear import FactorProjection
 from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
-from .recompute import checkpointed_activation, project_down
-from .torch_mlp import is_native_weight
+from .lora import expert_factors, gate_deltas, pad_shared, validate_factors
+from .recompute import expert_activation, project_down
+from .torch_mlp import empty_expert_output, is_native_weight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
@@ -69,55 +71,6 @@ def _project(
     out = x.new_empty((x.size(0), weights.size(-1)))
     gemm_tuned.fn(x, weights, out, C=residual, cu_seqlens_m=cu, config=config)
     return out
-
-
-def _factor_bank(bank: Tensor) -> Tensor:
-    # Materialize the shared down-B only for the grouped GEMM.
-    return bank.flatten(0, 1).contiguous() if bank.ndim == 4 else bank
-
-
-class _FactorProjection(Function):
-    @staticmethod
-    def forward(ctx: FunctionCtx, x: Tensor, bank: Tensor, cu: Tensor) -> Tensor:
-        from ..quack import gemm
-
-        if bank.ndim == 4:
-            # [experts, adapters, hidden, rank] with a zero expert stride.
-            bank = bank[0].to(x.dtype).expand_as(bank)
-        ctx.save_for_backward(x, bank, cu)
-        return gemm(x, _factor_bank(bank).mT, cu_seqlens_m=cu, tuned=False)
-
-    @staticmethod
-    def backward(
-        ctx: FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None]:
-        x, bank, cu = ctx.saved_tensors
-        dx, dw = _factor_gradients(
-            grad,
-            x,
-            _factor_bank(bank) if ctx.needs_input_grad[0] else bank,
-            cu,
-            input_grad=ctx.needs_input_grad[0],
-            weight_grad=ctx.needs_input_grad[1],
-        )
-        return dx, dw.view_as(bank) if dw is not None else None, None
-
-
-def _factor_gradients(
-    grad: Tensor,
-    x: Tensor,
-    bank: Tensor,
-    cu: Tensor,
-    *,
-    input_grad: bool,
-    weight_grad: bool,
-) -> tuple[Tensor | None, Tensor | None]:
-    from ..quack import gemm
-
-    grad = grad.contiguous()
-    dx = gemm(grad, bank, cu_seqlens_m=cu, tuned=False) if input_grad else None
-    dw = gemm(grad.T, x, cu_seqlens_k=cu, tuned=False) if weight_grad else None
-    return dx, dw
 
 
 class _ExpertProjectionCtx(FunctionCtx[Tensor | None, Tensor | None, Tensor]):
@@ -285,14 +238,12 @@ class _RoutedMLP(Function):
             tuned=False,
         )
         act = activations["activated"]
-        reduced = None
-        if down_a is None:
-            out = _project(act, _values(down).mT, cu, config)
-        else:
+        reduced = residual = None
+        if down_a is not None:
             assert down_b is not None
             reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
             residual = F.linear(reduced, down_b)
-            out = _project(act, _values(down).mT, cu, config, residual=residual)
+        out = _project(act, _values(down).mT, cu, config, residual=residual)
         # Tensor banks use save_for_backward for normal pytorch version checks.
         # Packed banks are immutable descriptors of non-trainable tensors.
         ctx.packed_gate_up = None if isinstance(gate_up, torch.Tensor) else gate_up
@@ -489,8 +440,6 @@ def _pointwise_mlp(
     save_preactivation: DType | None,
     combine: Callable[[Tensor], Tensor] | None,
 ) -> Tensor:
-    from ..activation.gated import gated_activation
-
     if preactivation is None:
         preactivation = _project_bank(rows, gate_up, cu, config)
     expert_ids = None
@@ -503,22 +452,14 @@ def _pointwise_mlp(
     if gate_up_bias is not None:
         assert expert_ids is not None
         preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
-    if activation == MoEActivation.CLAMPED_RELU2:
-        from ..activation.relu2 import clamped_relu2
-
-        act, low = clamped_relu2(preactivation, save_preactivation)
-    elif save_preactivation is not None:
-        act, low = checkpointed_activation(
-            preactivation,
-            *(deltas or (None, None)),
-            activation,
-            save_preactivation,
-            down_a=down_a,
-            ends=cu[1:],
-        )
-    else:
-        act = gated_activation(preactivation, *(deltas or ()), activation=activation)
-        low = None
+    act, low = expert_activation(
+        preactivation,
+        activation,
+        save_preactivation,
+        deltas=deltas,
+        down_a=down_a,
+        ends=cu[1:],
+    )
 
     def project_output(x: Tensor, bank: ExpertBank) -> Tensor:
         if low is not None and down_bias is None and isinstance(bank, Tensor):
@@ -532,7 +473,7 @@ def _pointwise_mlp(
             out = _add_expert_bias(out, down_bias, expert_ids, cu)
         if down_a is not None:
             assert down_b is not None
-            reduced = low if low is not None else _FactorProjection.apply(x, down_a, cu)
+            reduced = low if low is not None else FactorProjection.apply(x, down_a, cu)
             out = out + lora_linear(reduced, down_b)
         return out
 
@@ -634,17 +575,7 @@ def routed_mlp(
     if lora is not None:
         if not gated:
             raise ValueError("Routed LoRA factors require gated experts")
-        gate_a, gate_b, up_a, up_b, down_a, down_b = lora
-        rank = gate_a.size(0)
-        expected = ((rank, hidden), (experts, intermediate, rank)) * 2 + (
-            (experts, rank, intermediate),
-            (hidden, rank),
-        )
-        if rank < 1 or any(
-            v.shape != s or v.device != rows.device or not v.is_floating_point()
-            for v, s in zip(lora, expected, strict=True)
-        ):
-            raise ValueError("invalid shapes or devices for shared-outer LoRA factors")
+        rank = validate_factors(lora, down.shape, rows.device)
         routed_rows = rows.size(0) if local_routes is None else local_routes[0].numel()
         if shared_reduced is not None and (
             shared_reduced.shape != (routed_rows, 2 * rank)
@@ -656,22 +587,9 @@ def routed_mlp(
             )
 
     if not rows.size(0):
-        # Retain zero gradients for every differentiable input without
-        # launching a zero-tile GEMM.
-        out = rows
-        tensors = [
-            gate_up,
-            down,
-            gate_up_bias,
-            down_bias,
-            *(lora or ()),
-            shared_reduced,
-        ]
-        for value in tensors:
-            value = getattr(value, "master", value)
-            if isinstance(value, torch.Tensor) and value.requires_grad:
-                out = out + value.narrow(0, 0, 0).sum().to(rows.dtype)
-        return out
+        return empty_expert_output(
+            rows, gate_up, down, gate_up_bias, down_bias, *(lora or ()), shared_reduced
+        )
 
     cu = F.pad(ends, (1, 0))
     if tile_n is None:
@@ -734,22 +652,15 @@ def routed_mlp(
         # The last wave also fences the gathered shared-A features for LoRA.
         preactivation = _project_bank(rows, gate_up, cu, config, gate_waves)
     if lora is not None:
-        gate_a, gate_b, up_a, up_b, down_a, down_b = lora
         if shared_reduced is None:
-            shared_reduced = lora_linear(rows, torch.cat((gate_a, up_a)).to(rows.dtype))
+            shared_reduced = lora_linear(
+                rows, torch.cat((lora[0], lora[2])).to(rows.dtype)
+            )
         # Grouped BF16 GEMMs use 16-byte vectors along the rank dimension.
-        # Pad operands only; checkpoint tensors and their gradients retain r.
-        extra = -rank % 8
-        if extra:
-            shared_reduced = F.pad(
-                shared_reduced.reshape(-1, 2, rank), (0, extra)
-            ).flatten(1)
-            gate_b, up_b = F.pad(gate_b, (0, extra)), F.pad(up_b, (0, extra))
-            down_a = F.pad(down_a, (0, 0, 0, extra))
-            down_b = F.pad(down_b, (0, extra))
-        gate_r, up_r = shared_reduced.chunk(2, dim=-1)
-        gate = _FactorProjection.apply(gate_r.contiguous(), gate_b.to(rows.dtype), cu)
-        up = _FactorProjection.apply(up_r.contiguous(), up_b.to(rows.dtype), cu)
+        padding = -rank % 8
+        shared_reduced = pad_shared(shared_reduced, padding)
+        gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
+        gate, up = gate_deltas(shared_reduced, gate_b, up_b, cu)
         if pointwise:
             deltas = gate, up
         else:

@@ -71,7 +71,8 @@ def _check_peer(
             topk=k,
             hidden=h,
             experts_per_rank=e,
-            lora_rank=r,
+            # The active mixed adapters can be narrower than the reserved workspace.
+            lora_rank=32 if mixed else r,
             compute=DType(biased) if biased else None,
             mxfp8_training=False if biased else None,
             rounding_rng=seed_gen,

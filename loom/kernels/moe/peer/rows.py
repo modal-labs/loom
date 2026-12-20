@@ -11,6 +11,7 @@ from loom.numerics import DType
 from ...activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ...triton_utils import next_power_of_2
 from ..weights.inkling_dequant_cuda import _nvfp4_candidate
+from ..weights.mxfp8_training import _codes, _power
 from .nvlink import PeerPlan
 
 
@@ -54,13 +55,23 @@ def _pack_mxfp8_rows(
     K: tl.constexpr,
     STRIDE: tl.constexpr,
     TILE: tl.constexpr,
+    TRAINING: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     start = tl.program_id(1) * TILE
     col = start + tl.arange(0, TILE)
     x = tl.load(X + row * K + col, col < K, 0)
-    even, odd = tl.split(x.reshape(TILE // 2, 2))
     record = Packed + row * STRIDE
+    if TRAINING:
+        # Match the grouped training cast even for NaN and infinity.
+        values = x.to(tl.float32).reshape(TILE // 32, 32)
+        power = _power(tl.max(tl.abs(values), 1))
+        codes = _codes(values, power[:, None]).reshape(TILE)
+        tl.store(record + col, codes.to(tl.uint8, bitcast=True), col < K)
+        group = start // 32 + tl.arange(0, TILE // 32)
+        tl.store(record + K + group, (power + 127).to(tl.uint8), group < K // 32)
+        return
+    even, odd = tl.split(x.reshape(TILE // 2, 2))
     # Saved preactivations use the same RNE E4M3 pairs and one scale per 32.
     _save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
 
@@ -75,7 +86,11 @@ def record_layout(k: int, fmt: DType) -> tuple[int, int, int]:
 
 
 def pack_source_rows(
-    x: torch.Tensor, fmt: DType, route: PeerPlan | None = None
+    x: torch.Tensor,
+    fmt: DType,
+    route: PeerPlan | None = None,
+    *,
+    mxfp8_training: bool = False,
 ) -> torch.Tensor:
     """Write local records or publish into the peer buffer's hidden-state region."""
     m, k = x.shape
@@ -108,7 +123,7 @@ def pack_source_rows(
         tile = min(2048, next_power_of_2(k))
         with torch.cuda.device(x.device):
             _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
-                x, records, k, stride, tile, num_warps=2
+                x, records, k, stride, tile, mxfp8_training, num_warps=2
             )
     elif fmt == DType.NVFP4:
         _pack_nvfp4_rows[(m,)](

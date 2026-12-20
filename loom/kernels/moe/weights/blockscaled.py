@@ -38,6 +38,24 @@ def validate_activation_format(weight: DType, activation: DType) -> None:
         raise ValueError(f"{weight} expert weights do not support {activation} inputs")
 
 
+def validate_projection_inputs(
+    x: Tensor, cu: Tensor, shape: tuple[int, ...], device: torch.device
+) -> None:
+    if (
+        x.ndim != 2
+        or x.size(1) != shape[-1]
+        or x.dtype != torch.bfloat16
+        or cu.shape != (shape[0] + 1,)
+        or cu.dtype != torch.int32
+        or not cu.is_contiguous()
+        or x.device != device
+        or cu.device != device
+    ):
+        raise ValueError(
+            "expected BF16 [rows,K] and contiguous int32 [experts+1] offsets on the bank device"
+        )
+
+
 def _weight_operand(bank: InklingPackedWeight) -> BlockScaledOperand:
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
@@ -114,25 +132,12 @@ class _NativeProjection(Function):
         ctx.load_bank = bank.for_backward()
         ctx.input_width = x.size(1)
         if waves:
+            if not isinstance(bank, NativeMXFP8Weight):
+                raise ValueError("use the packed FP4 peer plan for FP4 waves")
             from ...blockscaled_cast import cast_mxfp8_rows
-            from ..peer.gate import gate_mm
-            from ..peer.pipeline import project_waves
+            from ..peer.gate import project_mxfp8_waves
 
-            weight = bank.forward_operand
-
-            def project(rows: Tensor, local: Tensor, out: Tensor) -> None:
-                q, scales = cast_mxfp8_rows(rows, local)
-                gate_mm(
-                    q,
-                    weight.qdata,
-                    local,
-                    out,
-                    fmt=DType.MXFP8,
-                    scales=scales,
-                    weight_scales=weight.scale,
-                )
-
-            return project_waves(x, bank.shape[1], waves, project)
+            return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
         return _project(
             x,
             cu,
@@ -152,12 +157,8 @@ class _NativeProjection(Function):
         # Reserve in backward: forward checkpoint recomputation consumes no draws.
         rng = bank.grad_rng
         rounding = rng.reserve_rounding(grad.numel()) if rng is not None else None
-        return (
-            _project(grad, cu, bank.materialize_adjoint(), rounding=rounding),
-            None,
-            None,
-            None,
-        )
+        dx = _project(grad, cu, bank.materialize_adjoint(), rounding=rounding)
+        return dx, None, None, None
 
 
 @dataclass(frozen=True)
@@ -246,21 +247,7 @@ class _NativeWeight:
         self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
     ) -> Tensor:
         """Inputs are BF16 [routed rows, K] and int32 E+1 cumulative row offsets."""
-        if (
-            x.ndim != 2
-            or x.size(-1) != self.shape[-1]
-            or x.dtype != torch.bfloat16
-            or cu.shape != (self.shape[0] + 1,)
-            or cu.dtype != torch.int32
-            or not cu.is_contiguous()
-            or x.device != self.device
-            or cu.device != self.device
-        ):
-            raise ValueError(
-                "expected BF16 [rows,K] and contiguous int32 [experts+1] offsets on the bank device"
-            )
-        if waves and not isinstance(self, NativeMXFP8Weight):
-            raise ValueError("use the packed FP4 peer plan for FP4 waves")
+        validate_projection_inputs(x, cu, self.shape, self.device)
         return _NativeProjection.apply(x, cu, self, waves)
 
 

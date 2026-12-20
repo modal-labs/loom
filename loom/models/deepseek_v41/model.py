@@ -9,10 +9,10 @@ import torch
 from torch import Tensor, nn
 
 from loom.layers.context import contiguous_context
-from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
-from ..base import _count_expert_rows, run_layer
+from ..base import run_layer
 from ..fp4 import FP4Model
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
@@ -22,7 +22,6 @@ from .moe import MoE
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
-    from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
@@ -131,31 +130,10 @@ class DeepseekV41(FP4Model):
     def decoder_layers(self) -> LayerSequence[Layer]:
         return cast(LayerSequence[Layer], self.layers)
 
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        attach_configured_lora(self, configs, expert_bank=True)
-        self.attach_expert_lora(configs)
-
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
         for layer in self.decoder_layers():
             layer.ffn.shared_experts.save_preactivation = self._save_preactivation
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [layer.ffn.gate for layer in self.decoder_layers()],
-            self.config.n_routed_experts,
-            indices_slot=1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
 
     def forward_hidden(
         self,

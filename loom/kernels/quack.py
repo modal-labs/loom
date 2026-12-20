@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         cu_seqlens_k: Tensor | None = None,
         A_idx: Tensor | None = None,
         out_dtype: dtype | None = None,
+        out: Tensor | None = None,
         tuned: bool,
     ) -> Tensor: ...
 else:

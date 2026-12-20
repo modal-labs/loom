@@ -1,9 +1,8 @@
-"""Shared model forward pass and expert routing diagnostics."""
+"""Shared model forward pass and layer checkpointing."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -306,34 +305,3 @@ class Model(nn.Module, ABC):
                 self.logit_softcap,
                 self.logit_scale,
             )
-
-
-@torch.no_grad()
-def _count_expert_rows(
-    model: Model,
-    input_ids: Tensor,
-    routers: Sequence[nn.Module],
-    num_experts: int,
-    *,
-    indices_slot: int,
-    packed: PackedDocuments | None = None,
-    context_parallel: ContextShard | None = None,
-) -> Tensor:
-    """Count routed rows (including padding) by layer and expert in a separate pass."""
-    counts = []
-
-    def count(
-        router: nn.Module, args: tuple[Tensor, ...], output: tuple[Tensor, ...]
-    ) -> None:
-        indices = output[indices_slot]
-        counts.append(torch.bincount(indices.flatten(), minlength=num_experts))
-
-    if not routers:
-        raise ValueError("Expert row counts require a routed model")
-    with ExitStack() as cleanup:
-        for router in routers:
-            cleanup.enter_context(router.register_forward_hook(count))
-        model.forward_hidden(
-            input_ids, packed=packed, context_parallel=context_parallel
-        )
-    return torch.stack(counts)

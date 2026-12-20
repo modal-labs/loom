@@ -9,8 +9,8 @@ from torch import Tensor
 
 from ...activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
 from ...autograd import Function, FunctionCtx
+from ...grouped_linear import factor_gradients
 from ...quack import gemm
-from ..cute_mlp import _factor_gradients
 from ..recompute import activate_and_save
 from ..weights.blockscaled import NativePeerWeight
 from .native import NativePeerPlan, _dispatch_gate_up, _return_gate_grad
@@ -113,7 +113,7 @@ class PeerGateActivation(Function):
                 dda = gemm(dlow.T, act, cu_seqlens_k=lora_cu, tuned=False)
             del dr, act
         with torch.profiler.record_function("Gate/up projection backward"):
-            dgr, dgb = _factor_gradients(
+            dgr, dgb = factor_gradients(
                 dg,
                 gate_r,
                 gate_b,
@@ -121,7 +121,7 @@ class PeerGateActivation(Function):
                 input_grad=True,
                 weight_grad=ctx.needs_input_grad[2],
             )
-            dur, dub = _factor_gradients(
+            dur, dub = factor_gradients(
                 du,
                 up_r,
                 up_b,

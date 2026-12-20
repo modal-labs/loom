@@ -1,6 +1,13 @@
 # Loom
 
-Loom is a distributed LLM training library for [Spindle](https://github.com/modal-labs/spindle), focused on multi-LoRA.
+Loom is a lightweight, fast LLM training library for [Spindle](https://github.com/modal-labs/spindle) focused on multi-LoRA.
+
+<p align="center">
+  <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
+    <img src=".github/assets/loom-training-performance.png" alt="Loom achieved 1.24× to 10.77× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
+  </a><br>
+  <sup><em>Performance comparison of Loom with Megatron. See the <a href="loom/models/README.md">models page</a> for a full list of supported models.</em></sup>
+</p>
 
 ## Design principles
 
@@ -44,7 +51,7 @@ All models and configurations run with **full bitwise determinism**, **batch inv
 
 ### Using Loom with RL libraries
 
-Loom is the native and best-supported backend for [Spindle](https://github.com/modal-labs/spindle), an open-source Tinker-compatible API that you can self host. We've measured that Loom can run multi-LoRA training up to 5x faster than Megatron-LM.
+Loom is the native and best-supported backend for [Spindle](https://github.com/modal-labs/spindle), an open-source Tinker-compatible API that you can self host. We've measured that Loom can run multi-LoRA training [several times faster than Megatron-LM](.github/assets/loom-training-performance-mfu.png).
 
 There is also [`loom_miles`](loom_miles/README.md), a native integration with the [Miles](https://miles.radixark.com/docs) RL framework.
 

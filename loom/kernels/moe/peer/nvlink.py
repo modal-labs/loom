@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -20,7 +19,10 @@ from .pipeline import GateWaves, stage_waves
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import _SymmetricMemory
 
-    from ..cute_mlp import ExpertBank
+    from loom.layers.moe_config import MoEActivation
+
+    from ..weights.mxfp8_training import MXFP8TrainingWeight
+    from .native import NativePeerPlan
     from .placement import Placement
 
 
@@ -113,16 +115,20 @@ def _pull_sum(
     BLOCK: tl.constexpr,
     ORDERED: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    # Issue adjacent column panels for the same token. Interleave the
+    # partial last panel instead of leaving an entire wave of short reads.
+    panel = tl.program_id(0)
+    row = (panel // tl.cdiv(W, BLOCK)).to(tl.int64)
+    col = (panel % tl.cdiv(W, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
     slot = row * K + tl.arange(0, next_power_of_2(K))
     valid_route = slot < (row + 1) * K
     addr = tl.load(Map + slot, valid_route, 0)
     bases = tl.load(Ptrs + (addr >> 32))
     offsets = (addr & 0xFFFFFFFF) * W
-    ptrs = (bases[:, None] + 2 * (offsets[:, None] + col[None, :])).to(
-        tl.pointer_type(tl.bfloat16)
-    )
+    rows = bases.to(tl.pointer_type(tl.bfloat16))
+    if not WEIGHT and BLOCK == 2048:
+        rows = tl.multiple_of(rows, 8)
+    ptrs = rows[:, None] + offsets[:, None] + col[None, :]
     mask = valid_route[:, None] & (col[None, :] < W)
     x = tl.load(ptrs, mask, 0)
     if SAVE:
@@ -246,6 +252,20 @@ def _dots(
     tl.store(Out + slot, tl.sum(product, axis=0))
 
 
+def score_gradients(
+    grad: Tensor, scores: Tensor, saved: Tensor | None, ordered: bool
+) -> Tensor | None:
+    """Dot the source gradient with each unweighted expert output in slot order."""
+    if saved is None or not scores.numel():
+        return None
+    ds = torch.empty_like(scores)
+    width = grad.size(1)
+    _dots[(scores.numel(),)](
+        grad, saved, ds, width, scores.size(1), next_power_of_2(width), ordered
+    )
+    return ds
+
+
 @dataclass
 class PeerPlan:
     group: dist.ProcessGroup
@@ -272,13 +292,22 @@ class PeerPlan:
         # stream, including writes to the separate score and route buffers.
         self.buffers[0][1].barrier()
 
+    def return_rows(self, rows: int, width: int) -> Tensor:
+        # The next GEMM writes the outgoing rows in place. Wait for peers
+        # still reading this buffer from dispatch or the dW regather.
+        self.synchronize()
+        return self.buffers[0][0][: rows * width].view(rows, width)
+
     def stage(
         self, rows: Tensor, scores: Tensor | None = None, extra: Tensor | None = None
     ) -> None:
         # Both phases read peer memory asynchronously. The first barrier protects
         # the previous readers; the second publishes the newly written snapshot.
         self.synchronize()
-        self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
+        # A direct return already occupies the published buffer. Every rank
+        # still joins both barriers, including those with an empty gradient.
+        if rows.data_ptr() != self.buffers[0][0].data_ptr():
+            self.buffers[0][0][: rows.numel()].copy_(rows.reshape(-1))
         if extra is not None:
             start = self.max_rows * rows.size(1)
             self.buffers[0][0][start : start + extra.numel()].copy_(extra.reshape(-1))
@@ -334,8 +363,8 @@ def prepare_peer_plan(
     )
 
 
-def _grid(rows: int, width: int) -> tuple[int, int]:
-    return (rows, triton.cdiv(width, 512))
+def _grid(rows: int, width: int, block: int = 512) -> tuple[int]:
+    return (rows * triton.cdiv(width, block),)
 
 
 def use_grouped_pulls(plan: PeerPlan, source: Tensor, topk: int, width: int) -> bool:
@@ -364,7 +393,10 @@ def _group_rows(plan: PeerPlan, source: Tensor, topk: int, width: int) -> Tensor
 def sum_peer_rows(pointers: Tensor, dest: Tensor, width: int) -> Tensor:
     out = torch.empty((dest.size(0), width), device=dest.device, dtype=torch.bfloat16)
     if out.numel():
-        _pull_sum[_grid(*out.shape)](
+        # Eight warps load eight BF16s per lane. A full 2048-column tile
+        # keeps the reduction over routes local to each thread.
+        block = 2048 if width >= 2048 and width % 8 == 0 else 512
+        _pull_sum[_grid(*out.shape, block)](
             pointers,
             dest,
             dest,
@@ -374,7 +406,7 @@ def sum_peer_rows(pointers: Tensor, dest: Tensor, width: int) -> Tensor:
             dest.size(1),
             False,
             False,
-            512,
+            block,
             num_warps=8,
         )
     return out
@@ -507,6 +539,7 @@ class _Dispatch(Function):
 class _CombineCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
     plan: PeerPlan
     ordered: bool
+    executor_scores: bool
 
 
 class _Combine(Function):
@@ -516,13 +549,21 @@ class _Combine(Function):
         y: Tensor,
         scores: Tensor,
         source: Tensor,
-        dest: Tensor,
+        dest: Tensor | None,
         plan: PeerPlan,
         ordered: bool,
+        executor_scores: bool,
     ) -> Tensor:
         ctx.ordered = ordered
+        ctx.plan = plan
+        ctx.executor_scores = executor_scores
+        if dest is None:
+            # Recompute stops at the local W2 rows needed by the score dots.
+            ctx.save_for_backward(source, scores, y)
+            return y
         plan.stage(y)
         out = y.new_empty(scores.size(0), y.size(1))
+        # SAVE changes the generated reduction even when replay replaces the snapshot.
         keep = ctx.needs_input_grad[1]
         saved = y.new_empty(scores.numel(), y.size(1)) if keep else None
         if out.size(0):
@@ -540,8 +581,7 @@ class _Combine(Function):
                 ordered,
                 enable_fp_fusion=not ordered,
             )
-        ctx.save_for_backward(source, scores, saved)
-        ctx.plan = plan
+        ctx.save_for_backward(source, scores, y if executor_scores else saved)
         return out
 
     @staticmethod
@@ -549,21 +589,20 @@ class _Combine(Function):
         source, scores, saved = ctx.saved_tensors
         plan = ctx.plan
         grad = grad.contiguous()
+        local = saved if ctx.executor_scores else None
+        ds = None
+        if local is not None:
+            ds = plan.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores)
+            ds.zero_()
         plan.stage(grad, scores)
         dy = grad.new_empty(source.numel(), grad.size(1))
-        gather_dy(plan, source, scores.size(1), dy)
-        ds = torch.empty_like(scores) if saved is not None else None
-        if ds is not None and scores.numel():
-            _dots[(scores.numel(),)](
-                grad,
-                saved,
-                ds,
-                grad.size(1),
-                scores.size(1),
-                next_power_of_2(grad.size(1)),
-                ctx.ordered,
-            )
-        return dy, ds, None, None, None, None
+        gather_dy(plan, source, scores.size(1), dy, values=local, ordered=ctx.ordered)
+        if ds is not None:
+            plan.synchronize()
+            ds = ds.clone()
+        else:
+            ds = score_gradients(grad, scores, saved, ctx.ordered)
+        return dy, ds, None, None, None, None, None
 
 
 def peer_routes(
@@ -583,72 +622,102 @@ def peer_moe(
     x: Tensor,
     ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: MXFP8TrainingWeight,
+    down: MXFP8TrainingWeight,
     *,
-    plan: PeerPlan,
+    plan: NativePeerPlan,
     placement: Placement,
     lora: tuple[Tensor, ...] | None,
-    local_mlp: Callable[..., Tensor],
-    options: dict[str, object],
-    checkpoint_routes: bool = False,
-    ordered_bf16_sum: bool = False,
-    adapter_slots: Tensor | None = None,
+    adapter_slots: Tensor | None,
+    gate_up_bias: Tensor | None,
+    down_bias: Tensor | None,
+    ordered_bf16_sum: bool,
+    activation: MoEActivation,
 ) -> Tensor:
+    """Run the peer gather path for trainable MXFP8 projections."""
+    from loom.layers.mixed_lora import mixed_mlp
     from loom.layers.moe import _project_source
 
+    from ..cute_mlp import routed_mlp
+
+    route = plan.route
+    route.gate_chunk_rows = plan.gate_chunk_rows
+    route.gather_stream = plan.projection_stream
     if x.dtype != torch.bfloat16 or not x.is_cuda or scores.dtype != torch.float32:
         raise ValueError("direct peer gathers require CUDA BF16 states and FP32 scores")
     width = x.size(1) + (2 * lora[0].size(-2) if lora is not None else 0)
-    if max(placement.rows, x.size(0)) > plan.max_rows or width > plan.max_width:
+    if max(placement.rows, x.size(0)) > route.max_rows or width > route.max_width:
         raise ValueError("invalid local geometry for peer routing")
-    source, dest = peer_routes(placement, plan, ids)
+    source, dest = peer_routes(placement, route, ids)
     ends = placement.ends
     if adapter_slots is not None:
         assert lora is not None
         slots = lora[0].size(0)
-        options["adapter_ends"] = ends
         ends = ends[slots - 1 :: slots].contiguous()
     projected = _project_source(x, lora, adapter_slots) if lora is not None else None
-    from loom.layers.mixed_lora import mixed_mlp
 
-    from ..cute_mlp import routed_mlp
-    from ..weights.blockscaled import NativeFP4Weight
-
+    # Peer plans always use CuTe. Both single and mixed LoRA consume gate waves.
     cu = None
-    if (
-        local_mlp in (routed_mlp, mixed_mlp)
-        and options.get("backend", "cute") == "cute"
-        # FP4 waves use the packed transport in NativePeerPlan. A plain
-        # PeerPlan with FP4 weights still supports its original BF16 wire.
-        and not isinstance(gate_up, NativeFP4Weight)
-        and plan.gather_stream is not None
-        and plan.gate_chunk_rows is not None
-        and source.numel() > plan.gate_chunk_rows
-    ):
+    if plan.gate_chunk_rows is not None and source.numel() > plan.gate_chunk_rows:
         cu = torch.nn.functional.pad(ends, (1, 0))
-    local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, plan, cu)
-    if waves is not None:
-        options["gate_waves"] = waves
-    if lora is None:
-        shared = None
+    checkpoint = plan.checkpoint_routes and plan.save_preactivation is not None
+    direct = checkpoint and lora is None
+    packed = direct and cu is not None and ids.size(1) > 1 and x.size(1) >= 64
+    if checkpoint and ids.size(1) > 1:
+        gather = partial(regather_rows, topk=ids.size(1), plan=route)
+        gate_up = gate_up.with_routed_input(x, source, gather, dest if packed else None)
+        if direct:
+            gate_up.peer = route
+    if direct and down_bias is None:
+        down.peer = route
+    if packed:
+        # The gate consumes source tokens and pulls packed records itself.
+        local_x, shared, waves = x, None, None
+    else:
+        local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, route, cu)
+        if lora is None:
+            shared = None
+
+    replay = checkpoint and down.shape[-1] < down.shape[-2]
+    destination: Tensor | None = dest
 
     def combine(outputs: Tensor) -> Tensor:
         return _Combine.apply(
-            outputs, scores.contiguous(), source, dest, plan, ordered_bf16_sum
+            outputs,
+            scores.contiguous(),
+            source,
+            destination,
+            route,
+            ordered_bf16_sum,
+            replay,
         )
 
-    if checkpoint_routes and options.get("save_preactivation") is not None:
-        from ..weights.mxfp8_training import MXFP8TrainingWeight
-
-        if isinstance(gate_up, MXFP8TrainingWeight) and ids.size(1) > 1:
-            gather = partial(regather_rows, topk=ids.size(1), plan=plan)
-            gate_up = gate_up.with_routed_input(x, source, gather)
-        # All ranks replay the same collectives, including empty expert owners.
-        if down.shape[-1] < down.shape[-2]:
-            options["combine"] = combine
-
+    if adapter_slots is None:
+        local_mlp = partial(routed_mlp, lora=lora, shared_reduced=shared)
+    else:
+        assert lora is not None and shared is not None
+        local_mlp = partial(
+            mixed_mlp,
+            lora=lora,
+            shared_reduced=shared,
+            adapter_ends=placement.ends,
+            backend="cute",
+        )
     y = local_mlp(
-        local_x, ends, gate_up, down, lora=lora, shared_reduced=shared, **options
+        local_x,
+        ends,
+        gate_up,
+        down,
+        activation=activation,
+        save_preactivation=plan.save_preactivation,
+        gate_up_bias=gate_up_bias,
+        down_bias=down_bias,
+        gate_waves=waves,
+        combine=combine if replay else None,
     )
-    return y if "combine" in options else combine(y)
+    if replay:
+        # Only forward needs the return map. Backward replays the projection
+        # locally and sends one scalar per route with the existing dY pull.
+        destination = None
+        return y
+    return combine(y)
