@@ -90,7 +90,6 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 16.83% | 5,048 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 101.5 | 10.80% | 9,413 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -321,13 +320,8 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 
 ```bash
 export LOOM_HF_VOLUME=your-hf-cache
-LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
-    --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 2 --ep 2 --microbatch-tokens 65536 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
-
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
-    --model mistral-5-nano-preview --weights pretrained --token-file nano-cp4.npz \
+    --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
     --cp 4 --ep 4 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
@@ -345,11 +339,6 @@ LoRA adapts the mixer projections, dense and shared MLPs, latent projections,
 routed experts and output head. Each routed expert has an up and a down
 projection with clamped squared ReLU between them. The MXFP4 base weights
 stay frozen and use MXFP8 inputs and input gradients.
-
-At rank 32 with EP2, Nano's routed adapter weights, gradients and Adam
-moments use about 28 GiB per GPU. For a 64K microbatch with MoE CUDA graphs
-enabled, use whole-layer checkpointing on two B300s or saved preactivations
-on four.
 
 With `train_mlp=True`, Mistral 5 saves adapters in Loom's expert format.
 Older Mistral 5 PEFT snapshots with MLP adapters lack the routed factors
