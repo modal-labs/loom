@@ -67,6 +67,16 @@ class Inkling2Config:
     def local_layer_ids(self) -> tuple[int, ...]:
         return tuple(i for i in range(self.num_hidden_layers) if (i + 1) % 6)
 
+    def logical_layers(self, layer_idx: int) -> range:
+        """Positions of one physical layer in the unrolled decoder."""
+        loop = self.loop_config
+        if loop and layer_idx >= loop.core_start:
+            width = loop.core_end - loop.core_start
+            if layer_idx < loop.core_end:
+                return range(layer_idx, layer_idx + loop.num_passes * width, width)
+            layer_idx += (loop.num_passes - 1) * width
+        return range(layer_idx, layer_idx + 1)
+
     def expert_dtype(self, layer_idx: int) -> DType:
         # Both releases use MXFP8 for the final sixth of the physical layers.
         return (

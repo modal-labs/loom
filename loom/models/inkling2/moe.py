@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,6 +21,10 @@ if TYPE_CHECKING:
     from safetensors import safe_open
 
     from loom.kernels.moe.cute_mlp import ExpertBank
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
     from loom.kernels.rounding import RoundingKey
     from loom.parallelism import ExpertParallel
 
@@ -87,12 +92,13 @@ class _Gate(nn.Module):
 class _Experts(BlockScaledModule):
     w13_weight: BlockScaledTensor
     w2_weight: BlockScaledTensor
-    w13: ExpertBank
-    w2: ExpertBank
+    w13: tuple[ExpertBank, ...]
+    w2: tuple[ExpertBank, ...]
     plan: MoEPlan | None = None
 
     def __init__(self, config: Inkling2Config, layer_idx: int, count: int) -> None:
         super().__init__()
+        self.logical_layers = config.logical_layers(layer_idx)
         self.total_experts = config.n_routed_experts
         self.forward_dtype = config.expert_dtype(layer_idx)
         self.backward_dtype = DType.MXFP8
@@ -118,7 +124,7 @@ class _Experts(BlockScaledModule):
 
     def operand(
         self, weight: BlockScaledTensor, grad_key: RoundingKey | None
-    ) -> ExpertBank:
+    ) -> InklingPackedWeight | NativeMXFP8Weight | NativeNVFP4Weight:
         packed = InklingPackedWeight(
             weight.format, weight.blocks, weight.scales, weight.expert_scales
         )
@@ -133,10 +139,29 @@ class _Experts(BlockScaledModule):
 
         return NativeMXFP8Weight.prepare(packed, grad_key=grad_key)
 
-    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+    def operands(
+        self, weight: BlockScaledTensor, name: str, key: RoundingKey | None
+    ) -> tuple[ExpertBank, ...]:
+        layers = self.logical_layers
+        if key is None:
+            return (self.operand(weight, None),) * len(layers)
+
+        def site(i: int) -> RoundingKey:
+            return key.site(f"experts.{i}").site(name)
+
+        # Share the packed weights and cached transpose across passes.
+        first = self.operand(weight, site(layers[0]))
+        assert not isinstance(first, InklingPackedWeight)
+        return (first, *(replace(first, grad_key=site(i)) for i in layers[1:]))
+
+    def forward(
+        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int
+    ) -> Tensor:
         if self.plan is None:
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
-        return run_moe(self.plan, x, indices, scores, self.w13, self.w2)
+        return run_moe(
+            self.plan, x, indices, scores, self.w13[pass_index], self.w2[pass_index]
+        )
 
 
 class MoE(nn.Module):
@@ -219,12 +244,8 @@ class MoE(nn.Module):
         compute = bank.w13_weight.format if native else DType.BF16
         bank.forward_dtype = compute
         bank.backward_dtype = DType.MXFP8 if native else DType.BF16
-        bank.w13 = bank.operand(
-            bank.w13_weight, grad_key.site("w13_weight") if grad_key else None
-        )
-        bank.w2 = bank.operand(
-            bank.w2_weight, grad_key.site("w2_weight") if grad_key else None
-        )
+        bank.w13 = bank.operands(bank.w13_weight, "w13_weight", grad_key)
+        bank.w2 = bank.operands(bank.w2_weight, "w2_weight", grad_key)
         if plan is not None:
             bank.plan = plan
             return plan
@@ -247,7 +268,7 @@ class MoE(nn.Module):
         )
         return bank.plan
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, pass_index: int = 0) -> Tensor:
         rows = x.reshape(-1, x.size(-1))
         ids, scores = self.gate(rows)
-        return self.experts(rows, ids, scores).view_as(x)
+        return self.experts(rows, ids, scores, pass_index=pass_index).view_as(x)
