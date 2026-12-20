@@ -10,6 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.engine import _deterministic_training
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+from loom.layers.moe import build_moe_plan
 from loom.models.inkling2.checkpoint import Inkling2Config
 from loom.models.inkling2.moe import MoE, _RouterProjection
 
@@ -67,7 +68,8 @@ def test_split_checkpoint_and_routed_input_gradient(
         local = owner.experts.state_dict()[key]
         assert torch.equal(local.view(torch.uint8), part[2:].view(torch.uint8))
 
-    mlp.prepare(None)
+    mlp.experts.prepare_operands(None)
+    mlp.experts.moe_plan = build_moe_plan("cpu", activation=mlp.experts.activation)
     x = torch.randn(2, 5, 64, generator=rng, requires_grad=True)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         routed = mlp.gate(x)

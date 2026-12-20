@@ -38,7 +38,6 @@ def flop_count(c: Mistral5Config, b: FlopBatch) -> FlopCount:
                 top_k=c.num_experts_per_token,
                 input_grad=shortcut_grad or bool(mlp),
                 gated=False,
-                expert_lora=False,
             )
             total += linear_flops(
                 b, d, h, input_grad=shortcut_grad or bool(mlp), rank=mlp

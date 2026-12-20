@@ -46,9 +46,11 @@ def _slot_weights(
     for path, layer in experts.items():
         bank = path.removesuffix(".expert_lora")
         factors = layer.adapter_for_slot(slot)
-        if not factors.gate_A.size(0):
+        if not factors.up_A.size(0):
             continue
         for projection, axes in _EXPERT_AXES.items():
+            if projection == "gate_proj" and not factors.gated:
+                continue
             for factor in axes:
                 attr = (
                     f"{projection.removesuffix('_proj')}_{factor.removeprefix('lora_')}"
@@ -187,10 +189,13 @@ def _adapter(
             raise ValueError(
                 "The model has trainable parameters outside the expert adapter snapshot"
             )
+        axes = _EXPERT_AXES.copy()
+        if not any(bank.gated for bank in active_experts.values()):
+            del axes["gate_proj"]
         config.update(
             format=getattr(model, "expert_adapter_format", _EXPERT_FORMAT),
-            expert_axis=_EXPERT_AXES,
-            target_modules=targets + [f"experts.{p}" for p in _EXPERT_AXES],
+            expert_axis=axes,
+            target_modules=targets + [f"experts.{p}" for p in axes],
         )
         files = _EXPERT_FILES
     else:

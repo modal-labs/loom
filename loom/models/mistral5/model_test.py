@@ -41,7 +41,8 @@ def test_presets(name: str, parameters: int, bias_on_logits: bool) -> None:
     assert isinstance(layer.mlp, ShortcutMoE)
     assert layer.mlp.gate.bias_on_logits == bias_on_logits
     assert isinstance(layer.mlp.shared_experts.w1, LoRALinear)
-    assert layer.mlp.experts.expert_lora is None
+    adapter = layer.mlp.experts.expert_lora
+    assert adapter is not None and not adapter.gated
 
 
 def _snapshot(path: Path, tensors: dict[str, Tensor]) -> None:
@@ -88,7 +89,9 @@ def test_consolidated_ep_shard(tmp_path: Path) -> None:
     model.attach_adapters((LoRAConfig(4),))
     out = tmp_path / "adapter"
     save_adapter(model, out, base_model_name_or_path="test-mistral5")
-    targets = json.loads((out / "adapter_config.json").read_text())["target_modules"]
+    config = json.loads((out / "loom_adapter_config.json").read_text())
+    assert set(config["expert_axis"]) == {"up_proj", "down_proj"}
+    targets = config["target_modules"]
     assert "layers.1.attention.wk" in targets and "wk" not in targets
 
 

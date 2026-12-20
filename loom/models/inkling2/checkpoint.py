@@ -89,7 +89,6 @@ class Inkling2Preset(ModelPreset):
     config: Inkling2Config
 
     has_experts = True
-    supports_mlp_lora = False
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

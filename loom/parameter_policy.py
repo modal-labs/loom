@@ -67,11 +67,13 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
             # Expert factors use the bank's activation dtype, even for packed weights.
             for slot in range(expert.num_adapters):
                 group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
-                for factor in ("gate_A", "gate_B", "up_A", "up_B", "down_A", "down_B"):
+                for factor, _ in expert.adapter_for_slot(slot).named_parameters(
+                    recurse=False
+                ):
                     projection, letter = factor.split("_")
                     name = f"{prefix}{group}{projection}_proj.lora_{letter}.weight"
                     key = f"{prefix}expert_lora.{group}{factor}"
-                    operands[key] = (name, None, None, module.down_proj.dtype)
+                    operands[key] = (name, None, None, module.down_weight.dtype)
         if isinstance(module, (BlockScaledModule, MXFP8Embedding)):
             for param in module.parameters(recurse=False):
                 packed_owners[param] = module

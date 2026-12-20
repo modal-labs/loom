@@ -3,7 +3,7 @@
 Pass a preset to `--model` or [`build_model`](factory.py). The SFT example
 defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
-LoRA adapts attention, the MLP and the output head by default.
+LoRA adapts attention, MLP / experts and the output head by default.
 
 To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
 Supply the files for the matching preset. Loom reads them locally and records
@@ -65,11 +65,11 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 169.7 | 25.21% | 24,201 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 158.3 | 19.02% | 17,444 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 183.3 | 27.15% | 7,477 |
+| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 | 16.80% | 15,125 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 192.1 | 23.22% | 6,322 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 222.5 | 15.34% | 13,623 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 177.4 | 22.02% | 5,210 |
+| [Mistral 5 Nano](mistral5/) | 4× B300 | CP4 EP4 | 96K / 64K | 186.7 | 13.15% | 11,454 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 193.7 | 20.44% | 4,781 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
 
@@ -210,10 +210,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 98304 --steps 2
 ```
 
-Mini and Small use BF16 activations and frozen NVFP4/MXFP8 experts. LoRA
-adapts six attention projections and the output head. Keep FSDP at or below EP.
-Mini shares its middle 12 layers across three passes and rebuilds recurrent
-gates from saved rank-64 intermediates.
+Mini and Small use BF16 activations. LoRA adapts six attention projections,
+the gate, up and down projections of each routed expert, and the output head.
+The router and NVFP4/MXFP8 base weights stay frozen. Keep FSDP at or below EP.
+Mini shares its middle 12 layers and their adapters across three passes and
+rebuilds recurrent gates from saved rank-64 intermediates.
 
 Both models apply learned relative bias to the most recent 1,024 tokens.
 Blackwell uses FA4 for this window and Hopper uses Triton. Global layers
@@ -317,9 +318,9 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 
 ```bash
 export LOOM_HF_VOLUME=your-hf-cache
-LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
+LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 4 --ep 4 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
@@ -332,9 +333,14 @@ require Blackwell and LoRA. For 64K context, prepare each token file with
 the matching preset and CP degree. Both models use the Tekken tokenizer
 and interleave gated delta products with sparse multi-query attention.
 
-LoRA adapts the mixer projections, dense and shared MLPs, latent expert
-projections and output head. The routed experts stay frozen in MXFP4
-and use MXFP8 inputs and input gradients.
+LoRA adapts the mixer projections, dense and shared MLPs, latent projections,
+routed experts and output head. Each routed expert has an up and a down
+projection with clamped squared ReLU between them. The MXFP4 base weights
+stay frozen and use MXFP8 inputs and input gradients.
+
+With `train_mlp=True`, Mistral 5 saves adapters in Loom's expert format.
+Older Mistral 5 PEFT snapshots with MLP adapters lack the routed factors
+required by this configuration.
 
 ## Muse Glimmer 1.5 ([#93](https://github.com/modal-labs/loom/pull/93))
 

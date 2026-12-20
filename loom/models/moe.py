@@ -37,8 +37,6 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import ActivationCheckpointing
 
-    from .inkling2.model import Inkling2
-
 
 class LayerRouting:
     """Save routing decisions and recurrent boundary states for layer replay."""
@@ -139,8 +137,13 @@ class ExpertBank(BlockScaledModule):
         self.moe_plan: MoEPlan | None = None
 
     @property
+    def down_weight(self) -> nn.Parameter:
+        """The local down projection, including banks with native checkpoint names."""
+        return self.down_proj
+
+    @property
     def num_experts(self) -> int:
-        return self.down_proj.size(0)
+        return self.down_weight.size(0)
 
     def operands(self) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
         key = self.training_grad_key
@@ -164,7 +167,8 @@ class ExpertBank(BlockScaledModule):
             self.intermediate_size,
             self.total_experts,
             max(ranks),
-            self.down_proj.device,
+            self.down_weight.device,
+            gated=self.activation.gated,
             num_adapters=len(ranks),
             slot_ranks=ranks,
         )
@@ -174,10 +178,15 @@ class ExpertBank(BlockScaledModule):
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
         yield self, "gate_up_proj"
         yield self, "down_proj"
+        yield from self.sharded_lora_leaves()
+
+    def sharded_lora_leaves(self) -> Iterator[tuple[nn.Module, str]]:
         if self.expert_lora is not None:
             for i in range(self.expert_lora.num_adapters):
                 adapter = self.expert_lora.adapter_for_slot(i)
-                for name in ("gate_B", "up_B", "down_A"):
+                if adapter.gated:
+                    yield adapter, "gate_B"
+                for name in ("up_B", "down_A"):
                     yield adapter, name
 
     def shard(self, start: int, stop: int) -> None:
@@ -206,6 +215,17 @@ class ExpertBank(BlockScaledModule):
                 and x.dtype == torch.bfloat16,
                 save_preactivation=None,
             )
+        return self.run(plan, x, indices, scores, *self.operands())
+
+    def run(
+        self,
+        plan: MoEPlan,
+        x: Tensor,
+        indices: Tensor,
+        scores: Tensor,
+        gate_up: cute_mlp.ExpertBank,
+        down: cute_mlp.ExpertBank,
+    ) -> Tensor:
         factors, slots = (
             self.expert_lora.routed_factors(indices, plan.group)
             if self.expert_lora is not None
@@ -220,7 +240,8 @@ class ExpertBank(BlockScaledModule):
             x,
             indices,
             scores,
-            *self.operands(),
+            gate_up,
+            down,
             lora=factors,
             adapter_slots=slots,
         )
@@ -314,20 +335,19 @@ class RoutedModel(Model):
         if not any(ranks):
             return
         self._expert_lora_capacity = max(ranks)
-        for bank in self.expert_banks():
+        banks = self.expert_banks()
+        for bank in banks:
             bank.attach_lora(ranks)
-        self.lora_targets += (
-            "experts.gate_proj",
-            "experts.up_proj",
-            "experts.down_proj",
-        )
+        if any(bank.activation.gated for bank in banks):
+            self.lora_targets += ("experts.gate_proj",)
+        self.lora_targets += ("experts.up_proj", "experts.down_proj")
 
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
         banks = self.expert_banks()
         bank = banks[0]
         group = self.expert_parallel.group if self.expert_parallel is not None else None
         plan = build_moe_plan(
-            bank.down_proj.device,
+            bank.down_weight.device,
             group=group,
             backend="cute" if self._compute.is_block_scaled else "auto",
             ordered_bf16_sum=self._ordered_sum,
@@ -416,7 +436,7 @@ class RoutedModel(Model):
 
 @torch.no_grad()
 def count_expert_rows(
-    model: RoutedModel | Inkling2,
+    model: RoutedModel,
     input_ids: Tensor,
     *,
     packed: PackedDocuments | None = None,

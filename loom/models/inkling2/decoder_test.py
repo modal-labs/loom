@@ -135,7 +135,7 @@ def _small_config() -> Inkling2Config:
     "operand",
     lambda self, w, key: NativeMXFP8Weight(Mock(qdata=w), None, grad_key=key),
 )
-@patch("loom.models.inkling2.moe.run_moe", side_effect=lambda plan, x, *args: x)
+@patch.object(_Experts, "run", side_effect=lambda plan, x, *args: x)
 def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
     def streams(config: Inkling2Config) -> list[int]:
         model = Inkling2(config)
