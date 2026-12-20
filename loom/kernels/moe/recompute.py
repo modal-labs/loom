@@ -56,7 +56,15 @@ def project_down(
         wrap = partial(
             MXFP8TrainingWeight, grad_rng=down.grad_rng, replicas=down.replicas
         )
-        return run(lambda x, w: combine(project(x, wrap(w))), act, down.master)
+        # Replay uses private rows while the peer buffer carries dY.
+        first: MXFP8TrainingWeight | None = down
+
+        def trainable(x: Tensor, w: Tensor) -> Tensor:
+            return combine(project(x, first if first is not None else wrap(w)))
+
+        out = run(trainable, act, down.master)
+        first = None
+        return out
     return run(lambda x, w: combine(project(x, w)), act, down)
 
 

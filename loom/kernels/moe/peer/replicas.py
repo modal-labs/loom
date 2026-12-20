@@ -7,7 +7,9 @@ experts. Checkpoints, optimizer state and gradients belong to the home rank.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from math import prod
 from typing import TYPE_CHECKING
 
 import torch
@@ -44,22 +46,39 @@ def _publish(
     width: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    # A single read can serve multiple receivers. Remote stores go directly
-    # into the corresponding expert's position in the guest half.
-    # Interleave experts so writes to a hot expert's replicas overlap
-    # the local copies for other experts.
+    # Replicate from an existing tensor or from an in-place home cast.
     e = tl.program_id(0) % experts
     col = tl.program_id(0) // experts * BLOCK + tl.arange(0, BLOCK)
     idx = e.to(tl.int64) * width + col
-    vals = tl.load(X + idx, col < width, 0)
-    tl.store(Out + idx, vals, col < width)
-    if tl.load(Ids + rank * experts + e) < 0:
-        # The last expert may have padding even if no real rows arrived.
+    vacant = tl.load(Ids + rank * experts + e) < 0
+    if X is not None:
+        vals = tl.load(X + idx, col < width, 0)
+        tl.store(Out + idx, vals, col < width)
+    # Only the last vacant expert can own padding for an in-place cast.
+    if vacant and (X is not None or e == experts - 1):
         tl.store(Out + experts * width + idx, 0, col < width)
-    for peer in tl.range(world):
+    for peer in tl.static_range(world):
         if tl.load(Ids + peer * experts + e) == rank * experts + e:
-            ptr = tl.load(Peers + peer).to(tl.pointer_type(X.dtype.element_ty))
+            ptr = tl.load(Peers + peer).to(tl.pointer_type(Out.dtype.element_ty))
+            if X is None:
+                vals = tl.load(Out + idx, col < width, 0)
             tl.store(tl.multiple_of(ptr, 16) + offset + idx, vals, col < width)
+
+
+@triton.jit
+def _stage_guest(
+    X: tl.tensor,
+    Out: tl.tensor,
+    Ids: tl.tensor,
+    width: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    # The rank-ordered sum only reads active guest slots.
+    e = tl.program_id(1)
+    if tl.load(Ids + e) >= 0:
+        col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        idx = e.to(tl.int64) * width + col
+        tl.store(Out + idx, tl.load(X + idx, col < width, 0), col < width)
 
 
 @triton.jit
@@ -124,10 +143,16 @@ class ReplicaPool:
         home = home.contiguous()
         buf = self._reserve("parameters", guest.nbytes, guest.device)
         buf.handle.barrier()
-        buf.data[: guest.nbytes].view(guest.dtype).view_as(guest).copy_(guest)
-        buf.handle.barrier()
         world, experts = ids.shape
         n = home.numel() // experts
+        staged = buf.data[: guest.nbytes].view(guest.dtype).view_as(guest)
+        if n >= 16384 and guest.is_contiguous():
+            _stage_guest[(triton.cdiv(n, 2048), experts)](
+                guest, staged, ids[self.group.rank()], n, 2048
+            )
+        else:
+            staged.copy_(guest)
+        buf.handle.barrier()
         tile = min(1024, next_power_of_2(n))
         out = torch.empty_like(home)
         _reduce[(triton.cdiv(n, tile) * experts,)](
@@ -223,50 +248,60 @@ class _Replicas:
             self.pending = None
 
     def stage(
-        self, key: str, parts: list[Tensor], *, defer: bool = False, min_bytes: int = 0
+        self,
+        key: str,
+        source: list[Tensor] | Callable[[list[Tensor]], None],
+        *,
+        layout: Sequence[tuple[tuple[int, ...], torch.dtype]] = (),
+        defer: bool = False,
+        min_bytes: int = 0,
     ) -> list[Tensor]:
-        ids = self.ids
-        # Share fences across codes and scale grids. Copy bytes, including
-        # FP4 pairs and E8M0 scales, without any floating point conversion.
-        world, experts = ids.shape
-        if any(
-            x.device != ids.device or x.size(0) != experts or not x.numel()
-            for x in parts
+        """Publish existing weights or cast directly into the reserved home slots."""
+        world, experts = self.ids.shape
+        if not callable(source):
+            if any(x.device != self.ids.device for x in source):
+                raise ValueError("expected weights on the replica device")
+            layout = [(tuple(x.shape), x.dtype) for x in source]
+        if not layout or any(
+            not shape or shape[0] != experts or not prod(shape) for shape, _ in layout
         ):
             raise ValueError("expected one nonempty weight or factor per home expert")
-        sizes = [_replica_bytes(x.nbytes) for x in parts]
-        buf = self.pool._reserve(key, max(sum(sizes), min_bytes), ids.device)
+        sizes = [prod(shape) * dtype.itemsize for shape, dtype in layout]
+        size = sum(_replica_bytes(n) for n in sizes)
+        buf = self.pool._reserve(key, max(size, min_bytes), self.ids.device)
         if self.pending is None:
-            # All ranks use one stream for the whole batch. Fence prior readers
-            # of every buffer before the first local or remote overwrite.
+            # One fence protects all local and remote writes in this batch.
             self.pending = buf.handle
             self.pending.barrier()
         start = 0
         outputs = []
-        for x, size in zip(parts, sizes, strict=True):
-            x = x.contiguous()
-            out = buf.data[start : start + 2 * x.nbytes].view(x.dtype)
-            outputs.append(out.view(2 * experts, *x.shape[1:]))
-            aligned = (
-                x.nbytes % (4 * experts) == 0
-                and x.storage_offset() * x.element_size() % 4 == 0
+        for (shape, dtype), nbytes in zip(layout, sizes, strict=True):
+            out = buf.data[start : start + 2 * nbytes].view(dtype)
+            outputs.append(out.view(2 * experts, *shape[1:]))
+            start += _replica_bytes(nbytes)
+        if callable(source):
+            source([out[:experts] for out in outputs])
+        for i, out in enumerate(outputs):
+            x = None if callable(source) else source[i].contiguous()
+            aligned = out.nbytes % (8 * experts) == 0 and (
+                x is None or x.storage_offset() * x.element_size() % 4 == 0
             )
-            dtype = torch.int32 if aligned else torch.uint8
-            n = x.nbytes // experts // dtype.itemsize
-            tile = min(2048, next_power_of_2(n))
-            _publish[(triton.cdiv(n, tile) * experts,)](
-                x.view(torch.uint8).reshape(-1).view(dtype),
-                out.view(dtype),
-                ids,
+            word = torch.int32 if aligned else torch.uint8
+            dest = out.view(-1).view(word)
+            n = dest.numel() // (2 * experts)
+            block = min(2048, next_power_of_2(n))
+            _publish[(experts * triton.cdiv(n, block),)](
+                None if x is None else x.view(-1).view(word),
+                dest,
+                self.ids,
                 buf.pointers,
                 self.pool.group.rank(),
-                (start + x.nbytes) // dtype.itemsize,
+                dest.storage_offset() + experts * n,
                 world,
                 experts,
                 n,
-                tile,
+                block,
             )
-            start += size
         if not defer:
             self.finish()
         return outputs
