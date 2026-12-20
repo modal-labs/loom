@@ -20,6 +20,7 @@ from torch import Tensor
 from ...autograd import Function, FunctionCtx
 from ...mxfp8_wire_cuda import _encode_sr
 from ...triton_utils import next_power_of_2
+from .blockscaled import NativeMXFP8Weight, validate_projection_inputs
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -222,22 +223,15 @@ def _activation_parts(
     e = cu.numel() - 1
     blocks = m // 32 + e
     scale_v_k = triton.cdiv(blocks, 4) + e - 1
-    qv = (
-        torch.empty((blocks * 32, k), device=x.device, dtype=torch.float8_e4m3fn)
-        if vertical
-        else None
-    )
-    sv = _scales((1, triton.cdiv(k, 128), scale_v_k), x.device) if vertical else None
-    qh = (
-        torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
-        if horizontal
-        else None
-    )
-    sh = (
-        _scales((1, triton.cdiv(m, 128) + e - 1, triton.cdiv(k, 128)), x.device)
-        if horizontal
-        else None
-    )
+    scale_h_m = triton.cdiv(m, 128) + e - 1
+    tiles_k = triton.cdiv(k, 128)
+
+    def buffers(rows: int, sm: int, sk: int) -> tuple[Tensor, Tensor]:
+        q = x.new_empty((rows, k), dtype=torch.float8_e4m3fn)
+        return q, _scales((1, sm, sk), x.device)
+
+    qv, sv = buffers(blocks * 32, tiles_k, scale_v_k) if vertical else (None, None)
+    qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
     state = None
     if rng is not None:
         # Reserve the padded grid, including empty experts, without reading cu.
@@ -271,11 +265,40 @@ def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
     )
 
 
+def _cast_wave(rows: Tensor, cu: Tensor) -> tuple[Tensor, Tensor]:
+    q, scales, _, _ = _activation_parts(rows, cu, True, False)
+    assert q is not None and scales is not None
+    return q, scales.view(torch.float8_e8m0fnu)
+
+
 class _RoutedInput(NamedTuple):
     tokens: Tensor
     source: Tensor
     gather: Callable[[Tensor, Tensor], Tensor]
     dest: Tensor | None = None
+
+    def project_packed(
+        self, x: Tensor, cu: Tensor, weights: BlockScaledOperand, peer: PeerPlan
+    ) -> Tensor:
+        """Publish one packed record per token before peers pull their gate rows."""
+        from loom.numerics import DType
+
+        from ..peer.gate import gather_gate_up
+        from ..peer.rows import pack_source_rows
+
+        assert self.dest is not None
+        peer.synchronize()
+        pack_source_rows(x.contiguous(), DType.MXFP8, peer, mxfp8_training=True)
+        peer.synchronize()
+        return gather_gate_up(
+            self.source,
+            cu,
+            NativeMXFP8Weight(weights, None),
+            peer,
+            self.dest.size(1),
+            gather_stream=peer.gather_stream,
+            chunk_rows=peer.gate_chunk_rows,
+        )
 
 
 class _ProjectionCtx(
@@ -325,54 +348,21 @@ class _Projection(Function):
             ctx.save_for_backward(cu, None, None, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
-            qw, sw, qt, st = _weight_parts(
-                master, need_dx and not need_dw and bank.replicas is None, bank.replicas
-            )
+            cache_adjoint = need_dx and not need_dw and bank.replicas is None
+            qw, sw, qt, st = _weight_parts(master, cache_adjoint, bank.replicas)
             weights = _operand(qw.mT, sw, -2)
+            vx = vs = None
             if dest is not None:
-                from loom.numerics import DType
-
-                from ..peer.gate import gather_gate_up
-                from ..peer.rows import pack_source_rows
-                from .blockscaled import NativeMXFP8Weight
-
                 assert routed is not None and peer is not None
-                peer.synchronize()
-                pack_source_rows(x.contiguous(), DType.MXFP8, peer, mxfp8_training=True)
-                peer.synchronize()
-                y = gather_gate_up(
-                    routed.source,
-                    cu,
-                    NativeMXFP8Weight(weights, None),
-                    peer,
-                    dest.size(1),
-                    gather_stream=peer.gather_stream,
-                    chunk_rows=peer.gate_chunk_rows,
-                )
-                vx = vs = None
+                y = routed.project_packed(x, cu, weights, peer)
             elif waves:
-                from loom.numerics import DType
+                from ..peer.gate import project_mxfp8_waves
 
-                from ..peer.gate import gate_mm
-                from ..peer.pipeline import project_waves
-
-                def project(rows: Tensor, local: Tensor, out: Tensor) -> None:
-                    qx, sx, _, _ = _activation_parts(rows, local, True, False)
-                    assert qx is not None and sx is not None
-                    gate_mm(
-                        qx,
-                        weights.qdata,
-                        local,
-                        out,
-                        fmt=DType.MXFP8,
-                        scales=sx.view(torch.float8_e8m0fnu),
-                        weight_scales=weights.scale,
-                    )
-
-                y = project_waves(x, master.size(1), waves, project)
+                y = project_mxfp8_waves(
+                    x, NativeMXFP8Weight(weights, None), waves, _cast_wave
+                )
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
-                vx = vs = None
                 if save_vertical:
                     _, _, vx, vs = _activation_parts(x, cu, False, True)
             else:
@@ -526,19 +516,7 @@ class MXFP8TrainingWeight:
     def project(
         self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
     ) -> Tensor:
-        if (
-            x.ndim != 2
-            or x.size(1) != self.shape[-1]
-            or x.device != self.device
-            or x.dtype != torch.bfloat16
-            or cu.shape != (self.shape[0] + 1,)
-            or cu.device != x.device
-            or cu.dtype != torch.int32
-            or not cu.is_contiguous()
-        ):
-            raise ValueError(
-                "expected BF16 rows and contiguous int32 cumulative offsets on the master device"
-            )
+        validate_projection_inputs(x, cu, self.shape, self.device)
         # Keep the master as an explicit autograd input. Only the metadata
         # needed for backward survives this call.
         return _Projection.apply(x, self.master, cu, waves, self)

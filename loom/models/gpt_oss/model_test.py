@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.models.gpt_oss import GptOss
@@ -37,6 +38,20 @@ def test_gpt_oss_dimensions_without_allocating_weights(
     assert (config.num_local_experts, config.num_experts_per_tok) == (experts, 4)
     assert config.layer_types == ["sliding_attention", "full_attention"] * (layers // 2)
     assert config.sliding_window == 128
+
+
+@reference_attention()
+def test_expert_row_counts_include_idle_experts_in_layer_order() -> None:
+    pytest.importorskip("transformers")
+    model = build_test_gpt_oss()
+    with torch.no_grad():
+        for i, layer in enumerate(model.backbone.layers):
+            router = layer.mlp.router
+            router.weight.zero_()
+            router.bias.zero_()
+            router.bias[i : i + 2].fill_(1)
+    counts = model.expert_row_counts(torch.tensor([[1, 2, 3]]))
+    assert counts.tolist() == [[3, 3, 0, 0], [0, 3, 3, 0]]
 
 
 def test_20b_rank_64_adapter_counts_and_frozen_base() -> None:

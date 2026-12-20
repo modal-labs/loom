@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.gated_mlp import mlp_flops
+from loom.layers.head import head_flops
 from loom.layers.kda import kda_flops
 from loom.layers.linear import linear_flops
 from loom.layers.mla import mla_flops
@@ -50,15 +52,8 @@ def flop_count(c: KimiConfig, b: FlopBatch) -> FlopCount:
                 input_grad=grad,
             )
             total += linear_flops(b, d, h, input_grad=grad or bool(mlp))
-        up = linear_flops(b, h, mid, input_grad=grad, rank=mlp)
-        grad = grad or bool(mlp)
-        total += up + up + linear_flops(b, mid, h, input_grad=grad, rank=mlp)
+        shared = mlp_flops(b, h, mid, grad)
+        total += shared
+        grad = bool(shared.backward)
     total += read()
-    return total + linear_flops(
-        b,
-        h,
-        c.vocab_size,
-        rows=b.tokens - len(b.lengths),
-        input_grad=grad,
-        rank=b.lora.rank if b.lora and b.lora.train_unembed else 0,
-    )
+    return total + head_flops(b, h, c.vocab_size, grad)

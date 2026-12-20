@@ -18,11 +18,7 @@ from ..kernels.moe._testing import reference_moe
 def _weights(
     adapters: int, experts: int, hidden: int, inner: int, rank: int, device: str
 ) -> tuple[Tensor, ...]:
-    shapes = (
-        (rank, hidden),
-        (experts, inner, rank),
-        (rank, hidden),
-        (experts, inner, rank),
+    shapes = ((rank, hidden), (experts, inner, rank)) * 2 + (
         (experts, rank, inner),
         (hidden, rank),
     )
@@ -86,10 +82,7 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
         for w in lora[:-1]:
             w.requires_grad_(False)
     plan = build_moe_plan(x.device, activation=activation, backend="torch")
-    opts = _MoEOptions(
-        gate_up_bias=bg,
-        down_bias=bd,
-    )
+    opts = _MoEOptions(gate_up_bias=bg, down_bias=bd)
     actual = run_moe(
         plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots, **opts
     )
@@ -109,41 +102,43 @@ def test_mixed_outputs_and_gradients_match_separate_calls(
 
 
 @pytest.mark.parametrize(
-    "bad_slots",
+    "bad_slots, message",
     [
-        torch.tensor([0.0]),
-        torch.tensor([-1]),
-        torch.tensor([3]),
-        torch.ones(1, 1, dtype=torch.int32),
+        (torch.tensor([0.0]), "adapter_slots"),
+        (torch.tensor([-1]), "inside"),
+        (torch.tensor([3]), "inside"),
+        (torch.ones(1, 1, dtype=torch.int32), "adapter_slots"),
+        (torch.tensor([0, 1, 0]), "sorted"),
     ],
 )
-def test_mixed_rejects_invalid_slot_map(bad_slots: Tensor) -> None:
-    lora = _weights(3, 1, 2, 2, 1, "cpu")
-    with pytest.raises(ValueError, match="adapter"):
+def test_mixed_rejects_invalid_slot_map(bad_slots: Tensor, message: str) -> None:
+    rows = len(bad_slots)
+    with pytest.raises(ValueError, match=message):
         run_moe(
             build_moe_plan("cpu"),
-            torch.ones(1, 2),
-            torch.zeros(1, 1, dtype=torch.long),
-            torch.ones(1, 1),
+            torch.ones(rows, 2),
+            torch.zeros(rows, 1, dtype=torch.long),
+            torch.ones(rows, 1),
             torch.ones(1, 4, 2),
             torch.ones(1, 2, 2),
             adapter_slots=bad_slots,
-            lora=lora,
+            lora=_weights(3, 1, 2, 2, 1, "cpu"),
         )
 
 
-def test_mixed_expert_source_rejects_fragmented_adapter_rows() -> None:
-    with pytest.raises(ValueError, match="sorted"):
-        run_moe(
-            build_moe_plan("cpu"),
-            torch.ones(3, 2),
-            torch.zeros(3, 1, dtype=torch.long),
-            torch.ones(3, 1),
-            torch.ones(1, 4, 2),
-            torch.ones(1, 2, 2),
-            lora=_weights(2, 1, 2, 2, 1, "cpu"),
-            adapter_slots=torch.tensor([0, 1, 0]),
-        )
+def test_empty_mixed_routes_preserve_zero_gradients() -> None:
+    x = torch.empty(0, 7, requires_grad=True)
+    ids = torch.empty(0, 2, dtype=torch.long)
+    scores = torch.empty_like(ids, dtype=x.dtype, requires_grad=True)
+    gate = torch.randn(3, 10, 7, requires_grad=True)
+    down = torch.randn(3, 7, 5, requires_grad=True)
+    lora = _weights(2, 3, 7, 5, 3, "cpu")
+    slots = torch.empty(0, dtype=torch.long)
+    plan = build_moe_plan("cpu")
+    out = run_moe(plan, x, ids, scores, gate, down, lora=lora, adapter_slots=slots)
+    assert out.shape == x.shape
+    grads = torch.autograd.grad(out.sum(), (x, scores, gate, down, *lora))
+    assert all(not grad.count_nonzero() for grad in grads)
 
 
 def _mixed_worker(rank: int, store: str) -> None:

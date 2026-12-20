@@ -10,7 +10,9 @@ from transformers import Qwen3Config
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.layers.linear import attach_configured_lora, linear_flops
+from loom.layers.gated_mlp import mlp_flops
+from loom.layers.head import head_flops
+from loom.layers.linear import attach_configured_lora
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 
@@ -64,7 +66,6 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         config = self.backbone.config
         width, intermediate = config.hidden_size, config.intermediate_size
-        rank = batch.lora.rank if batch.lora and batch.lora.train_mlp else 0
         input_grad = batch.train_base
         count = FlopCount()
         assert config.layer_types is not None and config.num_key_value_heads is not None
@@ -80,22 +81,10 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
                 else None,
                 input_grad=input_grad,
             )
-            gate = linear_flops(
-                batch, width, intermediate, input_grad=bool(attn.backward), rank=rank
-            )
-            down = linear_flops(
-                batch, intermediate, width, input_grad=bool(gate.backward), rank=rank
-            )
-            count += attn + gate + gate + down
-            input_grad = bool(down.backward)
-        return count + linear_flops(
-            batch,
-            width,
-            config.vocab_size,
-            rows=batch.tokens - len(batch.lengths),
-            input_grad=input_grad,
-            rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
-        )
+            mlp = mlp_flops(batch, width, intermediate, bool(attn.backward))
+            count += attn + mlp
+            input_grad = bool(mlp.backward)
+        return count + head_flops(batch, width, config.vocab_size, input_grad)
 
 
 def load_pretrained(

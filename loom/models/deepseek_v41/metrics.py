@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.gated_mlp import mlp_flops
+from loom.layers.head import head_flops
 from loom.layers.linear import linear_flops
 from loom.layers.moe import gated_moe_flops
 
@@ -20,7 +22,6 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
     h, d, t = c.hidden_size, c.head_dim, b.tokens
     lora = b.lora
     attn = lora.rank if lora and lora.train_attn else 0
-    mlp = lora.rank if lora and lora.train_mlp else 0
     grad = b.train_base
 
     def dense(width: int, out: int, backward: bool = False, rows: int = t) -> FlopCount:
@@ -92,14 +93,7 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
             top_k=c.num_experts_per_tok,
             input_grad=grad,
         )
-        up = linear_flops(b, h, mid, rank=mlp, input_grad=grad)
-        grad = grad or bool(mlp)
-        total += up + up + linear_flops(b, mid, h, rank=mlp, input_grad=grad)
-    return total + linear_flops(
-        b,
-        h,
-        c.vocab_size,
-        rows=t - len(b.lengths),
-        input_grad=grad,
-        rank=lora.rank if lora and lora.train_unembed else 0,
-    )
+        shared = mlp_flops(b, h, mid, grad)
+        total += shared
+        grad = bool(shared.backward)
+    return total + head_flops(b, h, c.vocab_size, grad)

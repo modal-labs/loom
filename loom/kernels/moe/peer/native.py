@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -19,11 +19,13 @@ from loom.numerics import DType
 
 from ...activation.gated import _GatedNVFP4, gated_activation
 from ...autograd import Function, FunctionCtx
-from ...grouped_linear import shared_adapter_linear
+from ...grouped_linear import FactorProjection, shared_adapter_linear
 from ...lora import lora_linear
 from ...rounding_rng import RoundingReservation, SeedGenerator
 from ...triton_utils import next_power_of_2
-from ..cute_mlp import _FactorProjection, _values
+from ..cute_mlp import _values
+from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
+from ..recompute import expert_activation
 from ..torch_mlp import ReloadableWeight
 from ..weights.blockscaled import (
     NativeNVFP4Weight,
@@ -36,10 +38,10 @@ from .bf16 import BF16GateUp, weight_grads
 from .blockscaled_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
-    _dots,
     gather_dy,
     peer_routes,
     prepare_peer_plan,
+    score_gradients,
     sum_peer_rows,
     use_grouped_pulls,
 )
@@ -432,23 +434,18 @@ def _return_slots(
 
 
 def _replay_down_grad(
-    plan: NativePeerPlan,
+    ctx: _PeerDownCtx,
     grad: Tensor,
     scores: Tensor,
     source: Tensor,
     cu: Tensor,
     bank: NativePeerWeight | Tensor,
-    ordered: bool,
-    activation: str,
-    reduced: Tensor | None,
-    down_b: Tensor | None,
-    lora_cu: Tensor | None,
-    bias: Tensor | None,
-    operand: Tensor,
-    scales: Tensor | None,
-    outer: Tensor | None,
+    replay: tuple[Tensor | None, ...],
 ) -> tuple[Tensor, Tensor]:
     """Replay W2 on its expert owner. Only a scalar per route travels back."""
+    reduced, down_b, lora_cu, bias, operand, scales, outer = replay
+    assert operand is not None
+    plan = ctx.plan
     route = plan.route
     route.stage(grad, scores)
     residual = None
@@ -491,31 +488,19 @@ def _replay_down_grad(
                 tuned=False,
             )
         elif scales is None:
-            act = gated_activation(operand, activation=activation)
+            act = gated_activation(operand, activation=ctx.activation)
             scatter_down(act, cu, bank, None, values, residual, bias=bias)
             del act
         else:
             scatter_packed_down(
                 (operand, scales, outer), cu, bank, None, values, residual, bias
             )
-        gather_dy(route, source, plan.topk, dy, values=values, ordered=ordered)
+        gather_dy(route, source, plan.topk, dy, values=values, ordered=ctx.ordered)
     route.synchronize()
     ds = (
         route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
     )
     return dy, ds
-
-
-# Optional LoRA inputs and bias, followed by the W2 operand and its scales.
-type _DownReplay = tuple[
-    Tensor | None,
-    Tensor | None,
-    Tensor | None,
-    Tensor | None,
-    Tensor,
-    Tensor | None,
-    Tensor | None,
-]
 
 
 class _PeerDownCtx(
@@ -655,31 +640,10 @@ class _PeerDown(Function):
                 else plan.reserve_activation_grad(source.numel() * plan.hidden)
             )
             if replay:
-                dy, ds = _replay_down_grad(
-                    plan,
-                    grad,
-                    scores,
-                    source,
-                    cu,
-                    bank,
-                    ctx.ordered,
-                    ctx.activation,
-                    *cast(_DownReplay, replay),
-                )
+                dy, ds = _replay_down_grad(ctx, grad, scores, source, cu, bank, replay)
             else:
                 plan.route.stage(grad, scores)
-                ds = None
-                if saved is not None:
-                    ds = torch.empty_like(scores)
-                    _dots[(scores.numel(),)](
-                        grad,
-                        saved,
-                        ds,
-                        plan.hidden,
-                        plan.topk,
-                        next_power_of_2(plan.hidden),
-                        ctx.ordered,
-                    )
+                ds = score_gradients(grad, scores, saved, ctx.ordered)
                 if isinstance(bank, NativePeerWeight) and not use_grouped_pulls(
                     plan.route, source, plan.topk, plan.hidden
                 ):
@@ -728,23 +692,15 @@ class _PeerDown(Function):
             return (da, dy if residual_grad else None, ds) + (None,) * 10
 
 
-def native_peer_moe(
-    x: Tensor,
-    ids: Tensor,
-    scores: Tensor,
+def _validate_peer_banks(
+    plan: NativePeerPlan,
     gate_up: PeerBank,
     down: PeerBank,
-    *,
-    lora: tuple[Tensor, ...] | None = None,
-    plan: NativePeerPlan,
-    placement: Placement,
-    adapter_slots: Tensor | None = None,
-    gate_up_bias: Tensor | None = None,
-    down_bias: Tensor | None = None,
-    ordered_bf16_sum: bool = False,
-    activation: str | MoEActivation = MoEActivation.SWIGLU,
-) -> Tensor:
-    """Run one routed layer. All ranks participate in each forward and backward."""
+    gate_up_bias: Tensor | None,
+    down_bias: Tensor | None,
+    activation: MoEActivation,
+) -> None:
+    """Check the owner's and its guests' projection banks against the workspace."""
     if plan.slots.owner is None:
         raise RuntimeError("the native peer plan has been closed")
     native = isinstance(gate_up, NativePeerWeight)
@@ -770,151 +726,163 @@ def native_peer_moe(
             raise ValueError(
                 f"peer plan expects {plan.compute} arithmetic, received {arithmetic} operands"
             )
-    recompute = native and plan.save_preactivation is not None and lora is not None
-    if recompute and plan.save_preactivation not in (DType.BF16, DType.MXFP8):
-        raise ValueError("activation replay requires BF16 or MXFP8 saves")
-    e, h = 2 * plan.experts_per_rank, plan.hidden
-    i = down.shape[-1]
-    gated = MoEActivation(activation).gated
-    up_width = 2 * i if gated else i
-    for bias, width in ((gate_up_bias, up_width), (down_bias, h)):
+    experts = 2 * plan.experts_per_rank
+    hidden = plan.hidden
+    intermediate = down.shape[-1]
+    up_width = 2 * intermediate if activation.gated else intermediate
+    device = plan.slots.owner.device
+    if (
+        down.shape != (experts, hidden, intermediate)
+        or gate_up.shape != (experts, up_width, hidden)
+        or intermediate % 32
+        or gate_up.device != device
+        or down.device != device
+    ):
+        raise ValueError("expert banks must match the prepared EP geometry")
+    for bias, width in ((gate_up_bias, up_width), (down_bias, hidden)):
         if bias is not None and (
-            bias.shape != (e, width)
-            or bias.device != x.device
+            bias.shape != (experts, width)
+            or bias.device != device
             or (native and bias.requires_grad)
-            or bias.dtype != x.dtype
+            or bias.dtype != torch.bfloat16
             or not bias.is_contiguous()
         ):
             raise ValueError(
                 "expected BF16 [experts, output] biases, frozen for native block-scaled banks"
             )
-    # The workspace covers the largest configured rank. Inactive adapters
-    # can leave a smaller rank, or no adapter at all, in a particular batch.
-    r = lora[0].size(-2) if lora and lora[0].ndim >= 2 else 0
-    pad = plan.rank - r
-    shapes = ((r, h), (e, i, r), (r, h), (e, i, r), (e, r, i), (h, r))
-    num_adapters = 1
-    if adapter_slots is not None:
-        assert lora is not None
-        num_adapters = lora[0].shape[0]
-        shapes = tuple((num_adapters, *shape) for shape in shapes)
+
+
+def _project_peer_lora(
+    x: Tensor,
+    lora: tuple[Tensor, ...],
+    adapter_slots: Tensor | None,
+    padding: int,
+    stream: torch.cuda.Stream,
+) -> Tensor:
+    """Overlap the shared A projections with route publication on the main stream."""
+    stream.wait_stream(torch.cuda.current_stream(x.device))
+    with torch.cuda.stream(stream):
+        for tensor in (x, lora[0], lora[2]):
+            tensor.record_stream(stream)
+        if adapter_slots is not None:
+            adapter_slots.record_stream(stream)
+        return pad_shared(_project_source(x, lora, adapter_slots), padding)
+
+
+def native_peer_moe(
+    x: Tensor,
+    ids: Tensor,
+    scores: Tensor,
+    gate_up: PeerBank,
+    down: PeerBank,
+    *,
+    lora: tuple[Tensor, ...] | None = None,
+    plan: NativePeerPlan,
+    placement: Placement,
+    adapter_slots: Tensor | None = None,
+    gate_up_bias: Tensor | None = None,
+    down_bias: Tensor | None = None,
+    ordered_bf16_sum: bool = False,
+    activation: str | MoEActivation = MoEActivation.SWIGLU,
+) -> Tensor:
+    """Run one routed layer. All ranks participate in each forward and backward."""
+    activation = MoEActivation(activation)
+    _validate_peer_banks(plan, gate_up, down, gate_up_bias, down_bias, activation)
     if (
-        x.shape != (plan.tokens, h)
+        x.shape != (plan.tokens, plan.hidden)
         or ids.shape != (plan.tokens, plan.topk)
         or scores.shape != ids.shape
         or ids.dtype not in (torch.int32, torch.int64)
         or scores.dtype != torch.float32
         or x.dtype != torch.bfloat16
-        or down.shape != (e, h, i)
-        or gate_up.shape != (e, up_width, h)
-        or i % 32
-        or (
-            lora is not None
-            and (
-                not gated
-                or not 1 <= r <= plan.rank
-                or len(lora) != len(shapes)
-                or any(
-                    v.shape != s or not v.is_floating_point()
-                    for v, s in zip(lora, shapes)
-                )
-            )
-        )
-        or any(
-            v.device != plan.slots.owner.device
-            for v in (x, ids, scores, gate_up, down, *(lora or ()))
-        )
+        or not (x.device == ids.device == scores.device == gate_up.device)
     ):
-        raise ValueError(
-            "peer inputs and shared-outer LoRA factors must match the prepared EP geometry"
-        )
-    # The shared A factors only need source tokens. Project them while the
-    # main stream publishes routes and source rows.
+        raise ValueError("peer inputs must match the prepared EP geometry")
+
+    native = isinstance(gate_up, NativePeerWeight)
     gate_op = _PeerGateUp if native else BF16GateUp
-    # For narrow experts the exact W2 input is cheaper to keep than the
-    # per-route outputs needed for the gradient through the router.
-    replay_bf16 = (
-        plan.replay_down
-        and plan.save_preactivation is not None
-        and (
-            isinstance(down, ReloadableWeight)
-            or (
-                isinstance(down, Tensor)
-                and (not down.requires_grad or plan.checkpoint_routes)
-            )
-        )
-        and i < h
-    )
+    recompute = native and plan.save_preactivation is not None and lora is not None
+    if recompute and plan.save_preactivation not in (DType.BF16, DType.MXFP8):
+        raise ValueError("activation replay requires BF16 or MXFP8 saves")
     if lora is None:
+        if adapter_slots is not None:
+            raise ValueError("adapter slots require stacked LoRA factors")
         low = x.new_empty((plan.tokens, 0))
     else:
-        plan.projection_stream.wait_stream(torch.cuda.current_stream(x.device))
-        with torch.cuda.stream(plan.projection_stream):
-            for tensor in (x, lora[0], lora[2]):
-                tensor.record_stream(plan.projection_stream)
-            if adapter_slots is not None:
-                adapter_slots.record_stream(plan.projection_stream)
-            low = _project_source(x, lora, adapter_slots)
-            # Match grouped routing's source GEMM shape and BF16 rounding.
-            # The grouped B projections need aligned features on the wire.
-            if pad:
-                low = F.pad(low.reshape(-1, 2, r), (0, pad)).flatten(1)
+        # Inactive adapters may leave a smaller rank than the shared workspace.
+        rank = validate_factors(
+            lora, down.shape, x.device, stacked=adapter_slots is not None
+        )
+        if not activation.gated or rank > plan.rank:
+            raise ValueError(
+                "LoRA factors require gated experts and sufficient rank capacity"
+            )
+        padding = plan.rank - rank
+        low = _project_peer_lora(
+            x, lora, adapter_slots, padding, plan.projection_stream
+        )
+
     source, dest = peer_routes(placement, plan.route, ids)
     ends = placement.ends
     lora_cu = F.pad(ends, (1, 0))
-    cu = (
-        lora_cu
-        if adapter_slots is None
-        else F.pad(ends[num_adapters - 1 :: num_adapters], (1, 0))
-    )
+    cu = lora_cu
+    if adapter_slots is not None:
+        assert lora is not None
+        adapters = lora[0].size(0)
+        cu = F.pad(ends[adapters - 1 :: adapters], (1, 0))
     slots = torch.empty_like(source, dtype=torch.int32)
     _return_slots[(triton.cdiv(source.numel(), 256),)](
         source, slots, source.numel(), plan.slots.stride, 256
     )
-    gate_args = x, low, source, dest, slots, cu, gate_up, plan, gate_up_bias
-    if lora is None:
-        if not gated:
-            from ...activation.relu2 import clamped_relu2
 
-            pre, _ = gate_op.apply(*gate_args)
-            act, _ = clamped_relu2(pre, plan.save_preactivation)
-        elif native and plan.save_preactivation is not None:
-            act, _ = _PeerGateUp.apply(*gate_args, MoEActivation(activation).value)
-        else:
-            pre, _ = gate_op.apply(*gate_args)
-            if plan.save_preactivation is None:
-                act = gated_activation(pre, activation=activation)
-            else:
-                from ..recompute import checkpointed_activation
-
-                act, _ = checkpointed_activation(
-                    pre,
-                    None,
-                    None,
-                    MoEActivation(activation).value,
-                    plan.save_preactivation,
+    def project_down(
+        act: Tensor,
+        residual: Tensor | None = None,
+        packed: PackedDown | None = None,
+        reduced: Tensor | None = None,
+        down_b: Tensor | None = None,
+        mixed: Tensor | None = None,
+    ) -> Tensor:
+        # For narrow experts the exact W2 input is cheaper to keep than the
+        # per-route outputs needed for the gradient through the router.
+        replay = ()
+        if plan.replay_down and plan.save_preactivation is not None:
+            if recompute:
+                replay = reduced, down_b, lora_cu, mixed
+            elif down.shape[-1] < plan.hidden and (
+                isinstance(down, ReloadableWeight)
+                or (
+                    isinstance(down, Tensor)
+                    and (not down.requires_grad or plan.checkpoint_routes)
                 )
+            ):
+                replay = reduced, down_b, lora_cu if lora is not None else None, act
         return _PeerDown.apply(
             act,
-            None,
+            residual,
             scores.contiguous(),
             source,
             slots,
             cu,
             down,
             plan,
-            None,
+            packed,
             down_bias,
             ordered_bf16_sum,
-            MoEActivation(activation).value,
-            (None, None, None, act) if replay_bf16 else (),
+            activation.value,
+            replay,
         )
 
-    gate_b, up_b, down_a, down_b = (lora[idx] for idx in (1, 3, 4, 5))
-    if pad:
-        gate_b, up_b = F.pad(gate_b, (0, pad)), F.pad(up_b, (0, pad))
-        down_a = F.pad(down_a, (0, 0, 0, pad))
-        down_b = F.pad(down_b, (0, pad))
+    gate_args = x, low, source, dest, slots, cu, gate_up, plan, gate_up_bias
+    if lora is None:
+        if native and activation.gated and plan.save_preactivation is not None:
+            act, _ = _PeerGateUp.apply(*gate_args, activation.value)
+        else:
+            pre, _ = gate_op.apply(*gate_args)
+            act, _ = expert_activation(pre, activation.value, plan.save_preactivation)
+        return project_down(act)
+
+    gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
     if adapter_slots is not None:
         gate_b, up_b, down_a = (
             w.transpose(0, 1)
@@ -924,9 +892,6 @@ def native_peer_moe(
         )
     else:
         down_b = down_b.to(x.dtype)
-
-    def factor(rows: Tensor, weight: Tensor) -> Tensor:
-        return _FactorProjection.apply(rows.contiguous(), weight.to(x.dtype), lora_cu)
 
     reduced = packed = mixed = None
     if recompute:
@@ -944,44 +909,39 @@ def native_peer_moe(
             lora_cu,
             gate_up,
             plan,
-            MoEActivation(activation).value,
+            activation.value,
             gate_up_bias,
             down_a.to(x.dtype),
         )
     else:
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = gate_op.apply(*gate_args)
-            gate_r, up_r = shared.chunk(2, dim=-1)
-            gate = factor(gate_r, gate_b)
-            up = factor(up_r, up_b)
+            gate, up = gate_deltas(shared, gate_b, up_b, lora_cu)
         with torch.profiler.record_function("Expert activation"):
             if isinstance(down, NativeNVFP4Weight):
                 act, q, scales, outer = _GatedNVFP4.apply(
                     pre,
                     gate,
                     up,
-                    MoEActivation(activation).value,
+                    activation.value,
                     cu,
                     down.expert_scales,
                 )
                 packed = q, scales, outer
-            elif plan.save_preactivation is not None:
-                from ..recompute import checkpointed_activation
-
-                act, reduced = checkpointed_activation(
+            else:
+                act, reduced = expert_activation(
                     pre,
-                    gate,
-                    up,
-                    MoEActivation(activation).value,
+                    activation.value,
                     plan.save_preactivation,
+                    deltas=(gate, up),
                     down_a=down_a,
                     ends=lora_cu[1:],
                 )
-            else:
-                act = gated_activation(pre, gate, up, activation=activation)
     with torch.profiler.record_function("Down projection"):
         if reduced is None:
-            reduced = factor(act, down_a)
+            reduced = FactorProjection.apply(
+                act.contiguous(), down_a.to(x.dtype), lora_cu
+            )
         if adapter_slots is None:
             residual = lora_linear(reduced, down_b)
         else:
@@ -992,23 +952,4 @@ def native_peer_moe(
         # Mixed LoRA uses grouped reductions with explicit span boundaries.
         if plan.capture is not None and adapter_slots is None:
             plan.capture.defer_shared_gradients(low, reduced, residual)
-        replay = ()
-        if replay_bf16:
-            replay = (reduced, down_b, lora_cu, act)
-        elif recompute and plan.replay_down:
-            replay = (reduced, down_b, lora_cu, mixed)
-        return _PeerDown.apply(
-            act,
-            residual,
-            scores.contiguous(),
-            source,
-            slots,
-            cu,
-            down,
-            plan,
-            packed,
-            down_bias,
-            ordered_bf16_sum,
-            MoEActivation(activation).value,
-            replay,
-        )
+        return project_down(act, residual, packed, reduced, down_b, mixed)

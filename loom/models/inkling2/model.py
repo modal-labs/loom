@@ -15,13 +15,15 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
 from loom.kernels.rounding_rng import SeedGenerator
+from loom.layers.head import head_flops
 from loom.layers.linear import attach_configured_lora, linear_flops
 from loom.layers.moe import MoEPlan, gated_moe_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
-from ..base import Model, _count_expert_rows
+from ..base import Model
+from ..moe import count_expert_rows
 from ..snapshot import prepare_snapshot
 from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
 from .decoder import Decoder, _Layer
@@ -39,7 +41,6 @@ if TYPE_CHECKING:
 
 
 class Inkling2(Model):
-    cp_attention_strategy = "all-gather"
     image_token_id = IMAGE_TOKEN_ID
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
@@ -156,11 +157,7 @@ class Inkling2(Model):
         }
 
     def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
-        return tuple(
-            p
-            for layer in self.decoder_layers()
-            for p in layer.mlp.expert_sharded_parameters()
-        )
+        return tuple(p for bank in self.expert_banks() for p in bank.parameters())
 
     def forward_hidden(
         self,
@@ -191,14 +188,8 @@ class Inkling2(Model):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
     ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [layer.mlp.gate for layer in self.decoder_layers()],
-            self.backbone.config.n_routed_experts,
-            indices_slot=0,
-            packed=packed,
-            context_parallel=context_parallel,
+        return count_expert_rows(
+            self, input_ids, packed=packed, context_parallel=context_parallel
         )
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
@@ -258,14 +249,7 @@ class Inkling2(Model):
                     top_k=c.num_experts_per_tok,
                     input_grad=grad,
                 )
-        return count + linear_flops(
-            batch,
-            h,
-            self.vocab_size,
-            input_grad=grad,
-            rows=batch.tokens - len(batch.lengths),
-            rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
-        )
+        return count + head_flops(batch, h, self.vocab_size, grad)
 
 
 @torch.no_grad()

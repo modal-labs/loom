@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.head import head_flops
 from loom.layers.linear import linear_flops
 from loom.layers.moe import gated_moe_flops
 
@@ -45,11 +46,4 @@ def flop_count(c: Mistral5Config, b: FlopBatch) -> FlopCount:
         total += linear_flops(b, h, mid, input_grad=grad, rank=mlp)
         grad = grad or bool(mlp)
         total += linear_flops(b, mid, h, input_grad=grad, rank=mlp)
-    return total + linear_flops(
-        b,
-        h,
-        c.vocab_size,
-        rows=b.tokens - len(b.lengths),
-        input_grad=grad,
-        rank=b.lora.rank if b.lora and b.lora.train_unembed else 0,
-    )
+    return total + head_flops(b, h, c.vocab_size, grad)

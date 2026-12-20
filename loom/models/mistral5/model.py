@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 
-from ..base import _count_expert_rows, run_layer
+from ..base import run_layer
 from ..fp4 import FP4Model
 from ..moe import LayerRouting
 from .attention import Attention
@@ -120,27 +120,6 @@ class Mistral5(FP4Model):
                 module.recompute_gate = self._save_preactivation is not None
             if isinstance(module, DenseMLP):
                 module.save_preactivation = self._save_preactivation
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [
-                layer.mlp.gate
-                for layer in self.decoder_layers()
-                if isinstance(layer.mlp, ShortcutMoE)
-            ],
-            self.config.num_experts,
-            indices_slot=1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
 
     def forward_hidden(
         self,

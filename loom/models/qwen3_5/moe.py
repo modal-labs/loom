@@ -11,13 +11,10 @@ from torch.nn import functional as F
 from loom.kernels.moe.routing.router import softmax_topk
 from loom.numerics import DType
 
-from ..base import _count_expert_rows
 from ..moe import ExpertBank, RoutedModel
 from .mlp import MLP, MLPConfig
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -144,15 +141,6 @@ class SparseMoESupport(RoutedModel):
     def _moe_blocks(self) -> tuple[SparseMoE, ...]:
         return tuple(m for m in self.modules() if isinstance(m, SparseMoE))
 
-    def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
-        blocks = [name for name, m in self.named_modules() if isinstance(m, SparseMoE)]
-        if experts != {f"{p}.experts.expert_lora" for p in blocks} or not {
-            f"{p}.shared_expert.{proj}_proj"
-            for p in blocks
-            for proj in ("gate", "up", "down")
-        }.issubset(dense):
-            raise ValueError("Qwen MLP adapters require every shared and routed expert")
-
     def configure_moe(self, config: TrainingConfig) -> None:
         if config.expert_compute != DType.BF16:
             raise ValueError("Qwen supports BF16 experts")
@@ -165,21 +153,3 @@ class SparseMoESupport(RoutedModel):
         self._ordered_sum = blocks[0].experts.down_proj.dtype == torch.bfloat16
         if config.parallelism.ep == 1:
             self._prepare_experts()
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        blocks = self._moe_blocks()
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [m.gate for m in blocks],
-            blocks[0].experts.total_experts,
-            indices_slot=2,
-            packed=packed,
-            context_parallel=context_parallel,
-        )

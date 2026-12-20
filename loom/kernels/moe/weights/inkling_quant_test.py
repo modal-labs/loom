@@ -229,6 +229,7 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     pytest.importorskip("quack")
     from torch.nn import functional as F
 
+    from loom.kernels.moe.peer.pipeline import stage_waves
     from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 
     device = "cuda"
@@ -243,6 +244,9 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     dy = noise((299, 224))
     cu = torch.tensor([0, 117, 117, 299], device=device, dtype=torch.int32)
     y = bank.project(x, cu)
+    # Split both active experts across waves with an empty expert between them.
+    waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
+    assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # Independent cast and explicit BF16 oracle for each directional operand.
     quant_x = InklingPackedWeight.quantize(x.detach()[None], "mxfp8").dequantize()[0]

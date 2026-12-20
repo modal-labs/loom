@@ -12,13 +12,13 @@ from transformers import GptOssConfig
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.layers.linear import linear_flops, replay_lora_inputs
+from loom.layers.head import head_flops
+from loom.layers.linear import replay_lora_inputs
 from loom.layers.moe import gated_moe_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
-from ..base import _count_expert_rows
 from ..decoder import Decoder
 from ..moe import RoutedModel
 from .dense import GptOssAttention, RMSNorm
@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from loom.engine import PackedDocuments
-    from loom.layers.lora_config import LoRAConfig
     from loom.layers.moe import MoEWorkspace
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, Parallelism
@@ -89,12 +88,6 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
 
     def expert_banks(self) -> tuple[DenseExperts | PackedExperts, ...]:
         return tuple(layer.mlp.experts for layer in self.decoder_layers())
-
-    def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
-        from loom.layers.linear import attach_configured_lora
-
-        attach_configured_lora(self, configs, expert_bank=True)
-        self.attach_expert_lora(configs)
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         layers = range(len(self.decoder_layers()))
@@ -190,38 +183,12 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
             )
             count += attn + moe
             input_grad = bool(moe.backward)
-        return count + linear_flops(
-            batch,
-            width,
-            config.vocab_size,
-            rows=batch.tokens - len(batch.lengths),
-            input_grad=input_grad,
-            rank=batch.lora.rank if batch.lora and batch.lora.train_unembed else 0,
-        )
+        return count + head_flops(batch, width, config.vocab_size, input_grad)
 
     def expert_precision(self, pretrained: bool) -> dict[str, Any]:
         from .metrics import expert_precision
 
         return expert_precision(self, pretrained)
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        config = self.backbone.config
-        routers = [layer.mlp.router for layer in self.backbone.layers]
-        return _count_expert_rows(
-            self,
-            input_ids,
-            routers,
-            config.num_local_experts,
-            indices_slot=-1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
 
 
 def configure_gpt_oss_training(

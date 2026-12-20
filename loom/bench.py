@@ -805,9 +805,6 @@ def _benchmark(
         "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "cp_layout": ContextLayout.ZIGZAG if cp > 1 else None,
-        "cp_attention_strategy": getattr(model, "cp_attention_strategy", None)
-        if cp > 1
-        else None,
         "expert_weights": None,
         "expert_compute": None,
         "expert_grad_rounding": None,

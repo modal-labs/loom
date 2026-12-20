@@ -33,6 +33,16 @@ if TYPE_CHECKING:
     DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
 
 
+def empty_expert_output(rows: Tensor, *operands: ExpertBank | None) -> Tensor:
+    """Keep every gradient edge on an idle expert owner without running a GEMM."""
+    out = rows
+    for operand in operands:
+        value = getattr(operand, "master", operand)
+        if isinstance(value, Tensor) and value.requires_grad:
+            out = out + value.narrow(0, 0, 0).sum().to(rows.dtype)
+    return out
+
+
 def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
     return getattr(bank, "native_blockscaled", False)
 
@@ -129,7 +139,7 @@ def torch_mlp(
     gu = _reference_projection(x, gate_up, ends)
     if gate_up_bias is not None:
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
-    dg = du = None
+    deltas = da = None
     if lora is not None:
         ga, gb, ua, ub, da, db = lora
         shared = (
@@ -138,32 +148,24 @@ def torch_mlp(
             else F.linear(x, torch.cat((ga, ua)).to(x.dtype))
         )
         rg, ru = shared.chunk(2, dim=1)
-        dg = grouped_linear(rg, gb, ends, use_cute=True)
-        du = grouped_linear(ru, ub, ends, use_cute=True)
+        deltas = (
+            grouped_linear(rg, gb, ends, use_cute=True),
+            grouped_linear(ru, ub, ends, use_cute=True),
+        )
     z = None
-    if activation == "clamped_relu2":
-        from ..activation.relu2 import clamped_relu2
+    if activation == "clamped_relu2" or (save_preactivation is not None and gu.size(0)):
+        from .recompute import expert_activation
 
-        act, _ = clamped_relu2(gu, save_preactivation)
-    elif save_preactivation is not None and gu.size(0):
-        from .recompute import checkpointed_activation
-
-        act, z = checkpointed_activation(
-            gu,
-            dg,
-            du,
-            activation,
-            save_preactivation,
-            down_a=da if lora is not None else None,
-            ends=ends,
+        act, z = expert_activation(
+            gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=ends
         )
     else:
         gate_fn = _activation_cuda if gu.is_cuda else _activation
-        act = gate_fn(gu, dg, du, activation)
+        act = gate_fn(gu, *(deltas or (None, None)), activation)
     y = _reference_projection(act, down, ends)
     if down_bias is not None:
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
-    if lora is not None:
+    if da is not None:
         if z is None:
             z = grouped_linear(act, da, ends, use_cute=True)
         y = y + F.linear(z, db.to(x.dtype))

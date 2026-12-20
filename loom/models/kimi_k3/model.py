@@ -14,7 +14,7 @@ from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
 
-from ..base import _count_expert_rows, run_layer
+from ..base import run_layer
 from ..fp4 import FP4Model, MXFP4ExpertBank
 from ..moe import GatedMLP, LayerRouting, SigmoidRouter
 from .checkpoint import KimiConfig
@@ -196,27 +196,6 @@ class KimiK3(FP4Model):
         for layer in self.decoder_layers():
             if isinstance(layer.self_attn, KDA):
                 layer.self_attn.recompute_gate = self._save_preactivation is not None
-
-    def expert_row_counts(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        return _count_expert_rows(
-            self,
-            input_ids,
-            [
-                layer.block_sparse_moe.gate
-                for layer in self.decoder_layers()
-                if layer.block_sparse_moe is not None
-            ],
-            self.config.num_experts,
-            indices_slot=1,
-            packed=packed,
-            context_parallel=context_parallel,
-        )
 
     def forward_hidden(
         self,

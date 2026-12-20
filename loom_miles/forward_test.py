@@ -111,7 +111,7 @@ def test_miles_multi_lora_requires_valid_document_slots() -> None:
             miles_forward(policy, dict(batch, adapter_slots=slots))
 
 
-@pytest.mark.gpu
+@pytest.mark.gpu(sm=(90, 100, 103))
 def test_miles_packed_scores_match_across_batches_and_recomputation() -> None:
     from loom.models._testing_batch_invariance import make_model
 
