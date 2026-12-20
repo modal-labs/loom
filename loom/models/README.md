@@ -294,18 +294,24 @@ the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
 Full fine-tuning on Flash updates the router weights. The sparse attention
 indexer and expert selection biases stay frozen because they only choose
-discrete indices. To benchmark BF16 full fine-tuning on 32 GB200s,
-use a Flash token file with documents up to 32K tokens.
+discrete indices. Use a Flash token file with documents up to 32K tokens.
 
 ```bash
 LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
     --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 32768 \
     --activation-checkpointing layer --warmup 2 --steps 3
+
+LOOM_GPU=B300:16 uv run modal run -m modal_bench::main \
+    --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
+    --lora-rank 0 --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768 \
+    --activation-checkpointing layer --offload-optimizer-state 0.7 --warmup 2 --steps 3
 ```
 
 With EP32 and FSDP32, `--offload-optimizer-state` moves about 109 GiB of
 FP32 master weights and AdamW moments per GPU to pinned host memory.
+
+At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 host.
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
 

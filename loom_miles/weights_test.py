@@ -181,23 +181,20 @@ def _ep_round_trip(rank: int, root: Path) -> None:
         actor = Namespace(
             args=Namespace(backend=backend, start_rollout_id=0),
             model=model,
+            runner=Namespace(run_seed=42),
             optimizer=optimizer,
             lr_scheduler=scheduler,
             global_step=5,
             micro_step=13,
         )
         expected = publish(model, sender=True)
-        torch.manual_seed(500 + rank)
-        rng = torch.get_rng_state()
         checkpoint.save(actor, 2)
         optimizer.step()
         optimizer.state.clear()
         scheduler.step()
         actor.global_step = actor.micro_step = 0
-        torch.manual_seed(17)
         with patch.object(torch.cuda, "synchronize"):
             checkpoint.load(actor)
-        assert torch.equal(torch.get_rng_state(), rng)
         torch.testing.assert_close(
             publish(model, sender=True), expected, rtol=0, atol=0
         )

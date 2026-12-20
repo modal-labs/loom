@@ -151,10 +151,12 @@ def test_sft_head_chunk_size_without_cp(chunk: int | None, expected: int) -> Non
         Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer,
         model.register_forward_hook(observe, with_kwargs=True),
     ):
+        cpu_rng = torch.get_rng_state()
         trainer.forward_backward(batch)
         trainer.zero_grad()
         sft_step(trainer, [batch])
         train_step(model, trainer.optimizer, [batch], head_chunk_size=chunk)
+        assert torch.equal(torch.get_rng_state(), cpu_rng)
     # The chunked SFT head returns a scalar loss directly.
     shape = () if expected else (1, 8, model.vocab_size)
     assert calls == [(expected, shape)] * 3

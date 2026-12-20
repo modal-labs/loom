@@ -175,6 +175,7 @@ class _Layer(nn.Module):
         mlp_query: Tensor,
         previous: tuple[Tensor, ...],
         message_queries: Tensor | None,
+        pass_index: int,
     ) -> tuple[Tensor, ...]:
         positions, context_parallel = sequence.history, sequence.context_parallel
         inputs = (
@@ -217,7 +218,7 @@ class _Layer(nn.Module):
             x = self.controllers["mlp"](x, mlp_message, self.mlp_norm)
         else:
             x = self.mlp_norm(x)
-        mlp = self.mlp_sconv(self.mlp(x), positions, context_parallel)
+        mlp = self.mlp_sconv(self.mlp(x, pass_index), positions, context_parallel)
         return (*completed, (updated + mlp).to(partial.dtype))
 
 
@@ -258,6 +259,7 @@ class Decoder(nn.Module):
         blocks: tuple[Tensor, ...],
         sequence: Sequence,
         previous: tuple[Tensor, ...] = (),
+        pass_index: int = 0,
     ) -> tuple[Tensor, ...]:
         for offset, i in enumerate(indices):
             layer = cast(_Layer, self.layers[i])
@@ -278,6 +280,7 @@ class Decoder(nn.Module):
                 self.attn_res.mlp_queries[i],
                 previous,
                 messages,
+                pass_index,
                 keep_input=layer.starts_block,
             )
         return blocks
@@ -313,10 +316,10 @@ class Decoder(nn.Module):
             prefix = self._layers(range(loop.core_start), blocks, sequence)
             core = range(loop.core_start, loop.core_end)
             previous = ()
-            for _ in range(loop.num_passes):
+            for pass_index in range(loop.num_passes):
                 # Restart from the same prefix. Only sums written by the last
                 # pass, including its final partial block, supply messages.
-                blocks = self._layers(core, prefix, sequence, previous)
+                blocks = self._layers(core, prefix, sequence, previous, pass_index)
                 previous = blocks[len(prefix) :]
             start = loop.core_end
         blocks = self._layers(range(start, len(self.layers)), blocks, sequence)

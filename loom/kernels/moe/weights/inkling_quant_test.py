@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 
 
@@ -16,7 +17,6 @@ def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
 @pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.rounding import RoundingKey
 
     # 456 is within the nearest-even overflow midpoint (464), but the upper
     # stochastic neighbor (480) requires a block scale of two.
@@ -27,7 +27,7 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     assert torch.all(old_scales.view(torch.uint8)[0, :, 0, :, :, 0] == 127)
     assert torch.all(nearest.float() == x.sign() * 448)
 
-    draws = RoundingKey(17, x.device).draws(x.numel())
+    draws = RoundingKey(17, x.device).draws(x.numel(), RoundingStream.EXPERT_DY)
     codes, scales = cast_mxfp8_rows(x, cu, rounding=draws)
     assert torch.all(scales.view(torch.uint8)[0, :, 0, :, :, 0] == 128)
     decoded = codes.float() * 2 * x.sign()
@@ -369,7 +369,6 @@ def test_native_nvfp4_ragged_both_directions() -> None:
 def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
     pytest.importorskip("quack")
     from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
-    from loom.kernels.rounding import RoundingKey
 
     torch.manual_seed(1703)
     device = torch.device("cuda", torch.cuda.current_device())

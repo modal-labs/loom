@@ -192,6 +192,8 @@ Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This fo
 
 EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
+For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
+
 ### Activation checkpointing
 
 `--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).
@@ -209,8 +211,7 @@ Both `preact_*` policies keep attention state and any routing metadata. MXFP8 co
 
 ### Optimizer state
 
-Full fine-tuning uses stochastic rounding for BF16 gradient accumulation.
-LoRA gradients stay in FP32.
+Full fine-tuning accumulates BF16 gradients with stochastic rounding. LoRA gradients stay in FP32.
 
 `--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
 moments in pinned host memory between steps. LoRA offloads only moments.

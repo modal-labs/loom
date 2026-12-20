@@ -275,6 +275,37 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
 
 
 @_single_process_dcp
+def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
+    model = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+    model.register_parameter("tied", model.get_parameter("weight"))
+    state = TrainingState(*training_optimizer(model, torch.device("cpu"), 1e-3))
+    model.weight.grad = torch.ones_like(model.weight)
+    state.optimizer.step()  # The bias has no Adam state yet.
+    master = state.optimizer.state[model.weight]["master"].clone()
+    bias = model.bias.detach().clone()
+    path = tmp_path / "current"
+    keys = dcp.save({"train": state}, checkpoint_id=path).state_dict_metadata
+    assert not any(k.endswith(".master") or k.endswith(".tied") for k in keys)
+    for name in ("weight", "bias"):
+        info = keys[f"train.model.{name}"]
+        assert (
+            isinstance(info, dcp.TensorStorageMetadata)
+            and info.properties.dtype == torch.float32
+        )
+
+    state.optimizer.state.clear()
+    for p in model.parameters():
+        p.detach().zero_()
+    weights = state.model_state_dict()
+    dcp.load({"train": weights}, checkpoint_id=path)
+    state.load_state_dict(weights)
+    assert not state.optimizer.state and torch.equal(model.weight, master.bfloat16())
+    dcp.load({"train": state}, checkpoint_id=path)
+    assert torch.equal(state.optimizer.state[model.weight]["master"], master)
+    assert torch.equal(model.bias, bias) and model.bias not in state.optimizer.state
+
+
+@_single_process_dcp
 @pytest.mark.gpu
 def test_dcp_restores_fractional_offload(tmp_path: Path) -> None:
     def state(fraction: float) -> TrainingState:
@@ -337,6 +368,9 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
         p = next(job.model.parameters())
         assert isinstance(job.optimizer, MasterAdamW)
         job.optimizer.synchronize_offload()
+        if job.optimizer.shards:
+            master = job.optimizer.state[p]["master"]
+            assert isinstance(master, DTensor) and master.to_local().numel() < p.numel()
         tensors = {}
         for name, t in {"weight": p, **job.optimizer.state[p]}.items():
             if (

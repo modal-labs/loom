@@ -872,11 +872,13 @@ def training_optimizer(
     offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas, keeping AdamW masters and moments in FP32."""
-    from .fsdp import local_parameters
+    from .fsdp import local_parameters, shard_model
     from .optimizer.accumulation import (
         configure_gradient_accumulation,
         full_fine_tuning,
     )
+    from .optimizer.sharding import optimizer_shards
+    from .parameter_policy import wire_policies
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
@@ -892,7 +894,7 @@ def training_optimizer(
         configure_gradient_accumulation(model)
     if layout.fsdp > 1:
         if configured is None:
-            layout.configure_fsdp(model)
+            shard_model(model, layout, defer_replica_sync=full)
     elif (
         dist.is_initialized()
         and dist.get_world_size() > 1
@@ -900,11 +902,12 @@ def training_optimizer(
     ):
         _register_replicas(model, broadcast_buffers)
     # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
-    # Keep the same split when saving or loading at a different FSDP degree.
+    # Keep full fine-tuning groups stable across changes to FSDP and EP.
     local = local_parameters(model, layout)
     owners = (
         expert_shards(model)
         if getattr(model, "expert_parallel", None) is not None
+        or (full and hasattr(model, "expert_sharded_parameters"))
         else set()
     )
     params = [p for p in model.parameters() if p.requires_grad]
@@ -918,8 +921,13 @@ def training_optimizer(
         if group
     ]
     cuda = device.type == "cuda"
-    if (cuda and offload_optimizer_state) or any(
-        p.dtype in (torch.float16, torch.bfloat16) for p in params
+    shards = None
+    if full:
+        shards = optimizer_shards(model, params, owners, wire_policies(model, layout))
+    if (
+        shards
+        or (cuda and offload_optimizer_state)
+        or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
     ):
         optimizer = MasterAdamW(
             groups,
@@ -927,7 +935,7 @@ def training_optimizer(
             fused=cuda,
             foreach=False,
             offload_optimizer_state=offload_optimizer_state if cuda else 0.0,
-            full_fine_tuning=full,
+            shards=shards,
         )
     else:
         optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)

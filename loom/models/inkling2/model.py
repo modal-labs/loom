@@ -105,13 +105,13 @@ class Inkling2(Model):
     def _prepare_experts(self, peer_tokens: int | None = None) -> None:
         self.close_expert_parallel()
         key = model_rounding_key(self) if self._stochastic_rounding else None
-        for i, layer in enumerate(self.decoder_layers()):
+        for layer in self.decoder_layers():
             self.moe_plan = layer.mlp.prepare(
                 self.expert_parallel,
                 peer_tokens=peer_tokens,
                 plan=self.moe_plan,
                 save_preactivation=self.save_preactivation,
-                grad_key=key.site(f"experts.{i}") if key else None,
+                grad_key=key,
             )
 
     def configure_expert_parallel(
@@ -196,10 +196,7 @@ class Inkling2(Model):
         count = FlopCount()
         for i in range(c.num_hidden_layers):
             local = i in c.local_layer_ids
-            repeats = (
-                loop.num_passes if loop and loop.core_start <= i < loop.core_end else 1
-            )
-            for step in range(repeats):
+            for step, _ in enumerate(c.logical_layers(i)):
                 attn = attention_flops(
                     batch,
                     width=h,

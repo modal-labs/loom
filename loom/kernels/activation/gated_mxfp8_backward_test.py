@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from loom.kernels.rounding import RoundingKey, RoundingStream
+
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
@@ -21,7 +23,6 @@ def test_gated_gradient_matches_separate_cast(
     from loom.kernels.activation.gated import gated_activation
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
-    from loom.kernels.rounding import RoundingKey
 
     rng = torch.Generator(device="cuda").manual_seed(7423)
     rows, width = 299, 208
@@ -41,7 +42,7 @@ def test_gated_gradient_matches_separate_cast(
     rounding = None
     if stochastic:
         rounding = RoundingKey(0x9876543212345678, pre.device, rank=11).draws(
-            dpre.numel()
+            dpre.numel(), RoundingStream.EXPERT_DY
         )
     codes, scales = cast_mxfp8_rows(dpre, cu, rounding=rounding)
 
@@ -59,7 +60,6 @@ def test_saved_preactivation_replay(activation: str) -> None:
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
     from loom.kernels.blockscaled_cast import cast_mxfp8_rows
     from loom.kernels.moe.recompute import activate_and_save
-    from loom.kernels.rounding import RoundingKey
     from loom.numerics import DType
 
     rows, width = 299, 208
@@ -72,7 +72,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
     pre[0] = gate[0] = up[0] = 0
     pre[0, 32], pre[0, 64] = 464, 466
     cu = torch.tensor([0, 117, 117, rows], device="cuda", dtype=torch.int32)
-    draws = RoundingKey(1337, pre.device).draws(pre.numel())
+    draws = RoundingKey(1337, pre.device).draws(pre.numel(), RoundingStream.EXPERT_DY)
     expected = gated_activation(pre, gate, up, activation=activation)
     post = pre + torch.stack((gate, up), dim=-1).flatten(1)
     for dtype in (DType.BF16, DType.MXFP8):
@@ -137,7 +137,6 @@ def test_row_cast_consumes_all_four_philox_words() -> None:
 
 def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.rounding import RoundingKey
 
     rows, width = 16384, 16
     pre = torch.zeros(rows, width * 2, device="cuda", dtype=torch.bfloat16)
@@ -148,7 +147,9 @@ def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     up[rows // 2 :, 0] = 912
     cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     dy = torch.ones_like(up)
-    rounding = RoundingKey(314159, pre.device).draws(pre.numel())
+    rounding = RoundingKey(314159, pre.device).draws(
+        pre.numel(), RoundingStream.EXPERT_DY
+    )
     result = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     replay = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     assert torch.equal(result[0].view(torch.uint8), replay[0].view(torch.uint8))

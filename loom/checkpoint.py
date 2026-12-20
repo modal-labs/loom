@@ -277,21 +277,22 @@ def _adam_states(
             f"MasterAdamW only, got {type(optimizer).__qualname__}"
         )
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
-    master = isinstance(optimizer, MasterAdamW)
-    if master and not empty:
+    if isinstance(optimizer, MasterAdamW) and not empty:
         # Snapshot copies of host moments read them directly on the CPU.
         optimizer.synchronize_offload()
     states = {}
     for key, param in params.items():
         if param not in groups:
             raise ValueError(f"The optimizer does not train {key}")
+        master = isinstance(optimizer, MasterAdamW) and optimizer.needs_master(param)
         if empty:
             state = adam_state(
                 param,
                 groups[param],
                 master=master,
                 staging=param.device,
-                offload_optimizer_state=master and param in optimizer.offloaded,
+                offload_optimizer_state=isinstance(optimizer, MasterAdamW)
+                and param in optimizer.offloaded,
             )
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.

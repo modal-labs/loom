@@ -387,6 +387,8 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
 
             def step() -> dict[str, Tensor]:
                 optimizer = trainer.optimizer
+                cpu_rng = torch.get_rng_state()
+                cuda_rng = torch.cuda.get_rng_state(device)
                 result = train_step(
                     model,
                     optimizer,
@@ -394,6 +396,8 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                     context_group=trainer.context_group,
                 )
                 assert result.grad_norm > 0
+                assert torch.equal(torch.get_rng_state(), cpu_rng)
+                assert torch.equal(torch.cuda.get_rng_state(device), cuda_rng)
                 snapshot = {}
                 for name, param in model.named_parameters():
                     assert (param.grad is not None) == param.requires_grad, name

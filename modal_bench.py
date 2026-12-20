@@ -1,4 +1,4 @@
-"""Run Loom on Modal. LOOM_GPU=GB200:16 uses four hosts on one NVLink fabric."""
+"""Run Loom on Modal, including multi-host B300 and GB200 benchmarks."""
 
 import argparse
 import hashlib
@@ -16,17 +16,25 @@ from tempfile import TemporaryDirectory
 import modal
 import modal.experimental
 
+
+def _worker_layout(product: str, total: int) -> tuple[int, int]:
+    """Clustered functions require full hosts. Single workers can use fewer GPUs."""
+    width = {"GB200": 4, "B300": 8}.get(product, total)
+    if total <= width:
+        return 1, total
+    hosts, extra = divmod(total, width)
+    if extra:
+        raise ValueError(f"A {product} cluster requires {width} GPUs per host")
+    return hosts, width
+
+
 app = modal.App("loom-bench")
 gpu = os.environ.get("LOOM_GPU", "H200")
 product, _, count = gpu.partition(":")
 platform = "linux/arm64" if product == "GB200" else None
-hosts = 1
-worker_gpu = gpu
-if product == "GB200" and int(count or 1) > 4:
-    hosts, extra = divmod(int(count), 4)
-    if extra:
-        raise ValueError("A GB200 cluster requires four GPUs per host")
-    worker_gpu = "GB200:4"
+hosts, per_host = _worker_layout(product, int(count or 1))
+worker_gpu = f"{product}:{per_host}" if hosts > 1 else gpu
+shared_fabric = product == "GB200" and hosts > 1
 if modal.is_local() and product == "GB200":
     # Grace hosts use runc.
     os.environ.setdefault("MODAL_FUNCTION_RUNTIME", "runc")
@@ -55,6 +63,12 @@ source_ignore = [
     "**/__pycache__",
 ]
 image = base_image.env({"LOOM_GPU": gpu}) if hosts > 1 else base_image
+if product == "B300" and hosts > 1:
+    # The EFA NCCL plugin loads the unversioned CUDA runtime by name.
+    # The CUDA base image ships only the versioned library.
+    image = image.apt_install("libibverbs1", "ibverbs-providers").run_commands(
+        "cd /usr/local/cuda/lib64 && test -f libcudart.so.13 && ln -s libcudart.so.13 libcudart.so"
+    )
 image = image.add_local_python_source("loom", ignore=source_ignore)
 train_image = examples_image.add_local_python_source(
     "loom", "examples", ignore=source_ignore
@@ -199,7 +213,7 @@ def _gather_traces(master: str, rank: int, directory: Path) -> None:
                     store.queue_push(path.name, chunk)
                 store.queue_push(path.name, b"")
     else:
-        for i in range(4, 4 * hosts):
+        for i in range(per_host, per_host * hosts):
             path = directory / f"rank-{i:04d}.json.gz"
             with path.open("wb") as file:
                 while chunk := store.queue_pop(path.name):
@@ -212,7 +226,7 @@ def _gather_traces(master: str, rank: int, directory: Path) -> None:
     cpu=8,
     timeout=3600,
     volumes=kernel_volumes,
-    experimental_options={"fabric_size": hosts} if hosts > 1 else None,
+    experimental_options={"fabric_size": hosts} if shared_fabric else None,
 )
 @(modal.clustered(size=hosts, rdma=True) if hosts > 1 else _single_node)
 def benchmark(
@@ -227,10 +241,13 @@ def benchmark(
         cluster = modal.Cluster.from_context()
         rank = cluster.container_rank()
         master = cluster.container_ips()[0]
-        peers = modal.experimental.get_fabric_peers()
-        if peers != list(range(hosts)):
-            raise RuntimeError("GB200 hosts do not share the requested NVLink fabric")
-        env["LOOM_FABRIC_PEERS"] = ",".join(map(str, peers))
+        if shared_fabric:
+            peers = modal.experimental.get_fabric_peers()
+            if peers != list(range(hosts)):
+                raise RuntimeError(
+                    "GB200 hosts do not share the requested NVLink fabric"
+                )
+            env["LOOM_FABRIC_PEERS"] = ",".join(map(str, peers))
         rendezvous = [
             f"--nnodes={hosts}",
             f"--node-rank={rank}",

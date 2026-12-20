@@ -109,6 +109,7 @@ def test_discover_packed_and_trainable_storage() -> None:
     assert (
         low_precision.forward
         == low_precision.storage
+        == low_precision.gradient
         == low_precision.gradient_all_reduce
         == DType.FP16
     )

@@ -126,6 +126,7 @@ def _shard_experts(
     ranks: torch.Tensor,
     device: str,
     ignored: set[nn.Parameter],
+    defer_replica_sync: bool,
 ) -> None:
     # Hold the EP coordinate fixed. Ranks at that position in consecutive
     # dispatch groups store complementary pieces of the same expert weights.
@@ -134,19 +135,25 @@ def _shard_experts(
         ranks.view(layout.expert_replicas, layout.efsdp, layout.ep),
         mesh_dim_names=("replicate", "efsdp", "ep"),
     )
-    mesh = grid["efsdp"] if layout.expert_replicas == 1 else grid["replicate", "efsdp"]
+    mesh = (
+        grid["efsdp"]
+        if layout.expert_replicas == 1 or defer_replica_sync
+        else grid["replicate", "efsdp"]
+    )
 
     for bank in banks:
         _shard_unit(bank, mesh, ignored, expert_bank=True)
         assert isinstance(bank, FSDPModule)
         # Dispatch already summed contributions from every source in an EP
-        # group. Average over the whole training world just like dense weights.
-        bank.set_gradient_divide_factor(float(layout.num_gpus))
+        # group. The optimizer handles the remaining replica average.
+        bank.set_gradient_divide_factor(float(mesh.size() * layout.ep))
         if device == "cpu":
             bank.set_force_sum_reduction_for_comms(True)
 
 
-def shard_model(model: nn.Module, layout: Parallelism) -> None:
+def shard_model(
+    model: nn.Module, layout: Parallelism, *, defer_replica_sync: bool = False
+) -> None:
     """Shard expert banks, decoder blocks and the remaining root parameters."""
     if not dist.is_initialized():
         raise ValueError("FSDP requires an initialized torch.distributed process group")
@@ -172,6 +179,10 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
         if layout.dense_replicas == 1
         else ("replicate", "fsdp"),
     )
+    # For ZeRO-1, FSDP reduces only within a compute shard group. Retain
+    # the parent mesh for the optimizer's replica collectives at step time.
+    if defer_replica_sync and mesh.ndim == 2:
+        mesh = mesh["fsdp"]
     if full_fine_tuning(model):
         replicas = mesh.get_group("replicate") if mesh.ndim == 2 else None
         configure_gradient_accumulation(model, ignored, replicas)
@@ -184,7 +195,7 @@ def shard_model(model: nn.Module, layout: Parallelism) -> None:
             prepare()
     sharded_banks = set()
     if layout.ep > 1 and layout.efsdp > 1:
-        _shard_experts(banks, layout, ranks, device, ignored)
+        _shard_experts(banks, layout, ranks, device, ignored, defer_replica_sync)
         sharded_banks = set(banks)
     forward_order = []
     for block in blocks:

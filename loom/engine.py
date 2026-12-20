@@ -20,6 +20,7 @@ from .kernels.attention.cp.layout import aligned_document_lengths, document_zigz
 from .kernels.rounding import bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
 from .optimizer.adam import MasterAdamW
+from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
 from .parallelism import (
     ContextShard,
     ExpertParallel,
@@ -69,6 +70,7 @@ def _synchronize_local_gradients(
     sharded: set[nn.Parameter],
     ep: ExpertParallel | None,
     group: dist.ProcessGroup,
+    shards: dict[Tensor, OptimizerShard],
 ) -> None:
     """Agree on all used leaves in one host round trip before reducing any gradients."""
     local = [p for params in slots for p in params]
@@ -82,17 +84,21 @@ def _synchronize_local_gradients(
     world_size = dist.get_world_size(group)
     for params in slots:
         # Keep a slot's bucket boundaries independent of its neighbors.
-        replicated_grads, shard_grads = [], []
+        replicated_grads, shard_grads, partitioned = [], [], []
         for parameter in params:
             # AdamW skips globally inactive leaves. If any rank used this
             # parameter, an empty shard participates with a zero gradient.
             if not next(used):
                 continue
             if parameter.grad is None:
-                parameter.grad = torch.zeros_like(parameter)
+                parameter.grad = torch.zeros_like(parameter, dtype=parameter.grad_dtype)
+            if parameter in shards:
+                partitioned.append(parameter)
+                continue
             (shard_grads if parameter in sharded else replicated_grads).append(
                 parameter.grad
             )
+        reduce_scatter_gradients(partitioned, shards)
         _average_gradients(replicated_grads, group, world_size)
         _average_gradients(shard_grads, ep.replica_group if ep else None, world_size)
 
@@ -198,17 +204,27 @@ def _reduce_and_clip(
     replicas = _training_group(model)
     full = (
         optimizer
-        if isinstance(optimizer, MasterAdamW) and optimizer.full_fine_tuning
+        if isinstance(optimizer, MasterAdamW) and optimizer.shards is not None
         else None
     )
+    shards = (full.shards if full is not None else None) or {}
     if replicas is not None:
-        # FSDP has already reduced its DTensor gradients in backward.
-        local = [[p for p in slots[i] if not isinstance(p, DTensor)] for i in scales]
-        _synchronize_local_gradients(local, sharded, ep, replicas)
+        # A preconfigured 2D FSDP mesh already synchronized its replicas in
+        # backward. A 1D submesh leaves that reduction to the optimizer step.
+        local = [
+            [
+                p
+                for p in slots[i]
+                if not isinstance(p, DTensor)
+                or (p in shards and p.device_mesh.ndim == 1)
+            ]
+            for i in scales
+        ]
+        _synchronize_local_gradients(local, sharded, ep, replicas, shards)
 
     # Count one copy of every shard. EP groups and FSDP groups may
     # intersect, so use a world reduction when both are present.
-    group = dist.group.WORLD if fsdp else ep.group if ep else None
+    group = dist.group.WORLD if fsdp or shards else ep.group if ep else None
     rank = dist.get_rank(group) if group is not None else 0
     ep_size = ep.group.size() if ep else 1
     norms: dict[int, Tensor] = {}
@@ -219,7 +235,10 @@ def _reduce_and_clip(
             grad = p.grad
             if grad is None:
                 continue
-            if isinstance(grad, DTensor):
+            if p in shards:
+                grad = shards[p].view(grad)
+                count = True
+            elif isinstance(grad, DTensor):
                 mesh = grad.device_mesh
                 count = mesh.ndim != 2 or mesh.get_local_rank(0) == 0
                 grad = grad.to_local()

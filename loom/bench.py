@@ -165,6 +165,8 @@ def parse_args() -> argparse.Namespace:
         "--output", type=Path, help="also write the rank-zero JSON report here"
     )
     args = parser.parse_args()
+    if args.lora_rank is None and args.lora_adapters is None:
+        args.lora_rank = DEFAULT_LORA_RANK if args.model in MODEL_NAMES else 0
     try:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         args.parallelism = parallelism_from_args(args, world_size)
@@ -251,8 +253,6 @@ def parse_args() -> argparse.Namespace:
         args.lora_adapters = [asdict(slot) for slot in slots]
         args.num_adapters = len(slots)
         args.lora_rank = max(slot.rank for slot in slots)
-    if args.lora_rank is None:
-        args.lora_rank = DEFAULT_LORA_RANK if args.model in MODEL_NAMES else 0
     if args.lr is None:
         args.lr = 1e-3 if args.lora_rank else 1e-5
     if args.training_precision == DType.MXFP8 and (
