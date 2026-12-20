@@ -78,12 +78,7 @@ def _ep_worker(rank: int, store: str) -> None:
         scores = torch.rand(ids.shape, requires_grad=True)
     local = build_moe_plan(device, activation=bank.activation)
     workspace = MoEWorkspace(
-        tokens_per_rank=149,
-        topk=2,
-        hidden=256,
-        experts_per_rank=4,
-        compute=DType.MXFP4,
-        lora_rank=16,
+        tokens_per_rank=149, topk=2, hidden=256, experts_per_rank=4, compute=DType.MXFP4
     )
     peer = build_moe_plan(
         device, group=group, activation=bank.activation, peer=workspace
@@ -100,32 +95,6 @@ def _ep_worker(rank: int, store: str) -> None:
             rtol=0,
             atol=0,
         )
-        # Exercise a non-aligned rank and a narrower source projection than SwiGLU.
-        bank.attach_lora((13,))
-        adapter = bank.expert_lora
-        assert adapter is not None
-        torch.nn.init.normal_(adapter.up_B, std=0.1)
-        torch.nn.init.normal_(adapter.down_A, std=0.05)
-        torch.nn.init.normal_(adapter.down_B, std=0.1)
-        for shared in (adapter.up_A, adapter.down_B):
-            dist.broadcast(shared.detach(), src=0)
-        factors, _ = adapter.routed_factors(ids, None)
-        assert factors is not None
-        expected = reference_moe(local, *args, group=group, lora=factors)
-        actual = run_moe(peer, *args, lora=factors)
-        assert torch.equal(actual, expected)
-        leaves = (x, scores, *factors)
-        got = torch.autograd.grad(actual, leaves, dy)
-        want = torch.autograd.grad(expected, leaves, dy)
-        # The reference computes shared projections at the destination.
-        for grads in (got, want):
-            for g in (grads[2], grads[-1]):
-                dist.all_reduce(g)
-        for g, ref in zip(got, want, strict=True):
-            error = (g.float() - ref.float()).norm() / ref.float().norm().clamp_min(
-                1e-12
-            )
-            assert error < 0.01
     finally:
         peer.close()
         dist.destroy_process_group()

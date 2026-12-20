@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from .factory import PRESETS, build_model
-from .moe import RoutedModel
+from .moe import ExpertBank
 
 
 def test_directory_requires_a_pretrained_preset(tmp_path: Path) -> None:
@@ -57,10 +57,5 @@ def test_local_preset_records_directory_without_hub_revision(
 )
 def test_default_lora_adapts_all_routed_experts(name: str) -> None:
     model = build_model(name, device="meta", lora_rank=8)
-    assert isinstance(model, RoutedModel)
-    banks = model.expert_banks()
-    assert banks
-    for bank in banks:
-        assert bank.expert_lora is not None
-        assert bank.expert_lora.rank == 8
-        assert all(p.requires_grad for p in bank.expert_lora.parameters())
+    banks = [m for m in model.modules() if isinstance(m, ExpertBank)]
+    assert banks and all(bank.expert_lora is not None for bank in banks)

@@ -68,7 +68,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 | 16.80% | 15,125 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 192.1 | 23.22% | 6,322 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
-| [Mistral 5 Nano](mistral5/) | 4× B300 | CP4 EP4 | 128K / 64K | 175.7 | 13.54% | 11,797 |
+| [Mistral 5 Nano](mistral5/) | 4× B300 | CP4 EP4 | 96K / 64K | 186.7 | 13.15% | 11,454 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 193.7 | 20.44% | 4,781 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
@@ -320,8 +320,7 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 4 --ep 4 --microbatch-tokens 131072 --moe-cuda-graph-max-tokens 32768 \
-    --lr 1e-4 --warmup 1 --steps 2
+    --cp 4 --ep 4 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
@@ -333,7 +332,6 @@ and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
 require Blackwell and LoRA. For 64K context, prepare each token file with
 the matching preset and CP degree. Both models use the Tekken tokenizer
 and interleave gated delta products with sparse multi-query attention.
-Nano's 32K graph limit covers the full 128K microbatch split across four GPUs.
 
 LoRA adapts the mixer projections, dense and shared MLPs, latent projections,
 routed experts and output head. Each routed expert has an up and a down

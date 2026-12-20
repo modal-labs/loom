@@ -40,23 +40,12 @@ def test_run_moe_local_without_distributed(
     bg, bd = w(e, width), w(e, h)
     ids = torch.tensor([[0, 1], [2, 1], [0, 2]])
     scores = w(*ids.shape)
-    factors = (
-        (
-            w(rank, h),
-            w(e, i, rank),
-            w(rank, h),
-            w(e, i, rank),
-            w(e, rank, i),
-            w(h, rank),
-        )
-        if rank
-        else None
-    )
+    factors = None
+    if rank:
+        factors = (w(rank, h), w(e, i, rank), w(e, rank, i), w(h, rank))
+        if activation.gated:
+            factors = (w(rank, h), w(e, i, rank), *factors)
     plan = build_moe_plan(x.device, activation=activation)
-    if not activation.gated and factors:
-        with pytest.raises(ValueError, match="A/B pair"):
-            run_moe(plan, x, ids, scores, gu, down, lora=factors)
-        factors = factors[2:]
     y = run_moe(
         plan,
         x,
@@ -73,17 +62,15 @@ def test_run_moe_local_without_distributed(
         outs = []
         for slot, n in enumerate(experts):
             pre = F.linear(x[t], gu[n], bg[n])
-            g, u = pre[::2], pre[1::2]
+            g, u = (pre[::2], pre[1::2]) if activation.gated else (None, pre)
             if factors:
                 ua, ub, da, db = factors[-4:]
-                if activation.gated:
+                if g is not None:
                     ga, gb = factors[:2]
                     g = g + gb[n] @ (ga @ x[t])
-                    u = u + ub[n] @ (ua @ x[t])
-                else:
-                    pre = pre + ub[n] @ (ua @ x[t])
-            if activation is MoEActivation.CLAMPED_RELU2:
-                act = (16 * torch.tanh(pre / 16)).relu().square()
+                u = u + ub[n] @ (ua @ x[t])
+            if g is None:
+                act = (16 * torch.tanh(u / 16)).relu().square()
             elif activation is MoEActivation.CLIPPED_SWIGLU:
                 g = g.clamp(max=7)
                 act = (u.clamp(-7, 7) + 1) * g * torch.sigmoid(1.702 * g)
