@@ -136,8 +136,6 @@ By default, `trainer.forward(batch)` and custom losses receive full logits witho
 
 ### Checkpoints
 
-Full fine-tuning checkpoints store FP32 masters under the model keys and rebuild compute weights on load. For older checkpoints with separate masters, pass `planner=TrainingLoadPlanner()` from [`loom.training_state`](loom/training_state.py) to `dcp.load`.
-
 `save_adapter_async()` snapshots a single adapter slot. Each rank calls save and wait in the same order.
 
 ```python

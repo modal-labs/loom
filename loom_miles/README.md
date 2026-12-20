@@ -33,5 +33,3 @@ For synchronous multi-LoRA training, add `--multi-lora-n-adapters 2` alongside `
 Slots share the rank, targets, loss normalization, learning rate schedule and published weight version. Loom clips gradients and maintains Adam state separately for each slot. Use the default weight transfer protocol. Custom generation and conversion hooks must set the request's `lora_path` and the training batch's `adapter_slots` consistently. See [the default hooks](loom_miles/rollout.py).
 
 With `--use-dynamic-batch-size` and expert parallelism, use the largest `--max-tokens-per-gpu` that fits. Small microbatches can leave the GPUs waiting on kernel launches.
-
-`--load` restores the run seed and microstep for stochastic rounding across world sizes and leaves PyTorch's global generators untouched. With `--no-load-rng` or older checkpoints missing the seed, Loom uses the configured `--seed`. Use `--no-load-optim` to skip Adam state while restoring weights, the learning rate schedule and rollout progress.

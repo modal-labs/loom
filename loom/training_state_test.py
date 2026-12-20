@@ -14,7 +14,7 @@ from loom.layers.lora_config import LoRAConfig
 from loom.optimizer.adam import MasterAdamW
 from loom.parallelism import Parallelism
 from loom.train import Trainer, training_optimizer
-from loom.training_state import TrainingLoadPlanner, TrainingState
+from loom.training_state import TrainingState
 
 # DCP warns about single-process mode even with an explicit no_dist=True.
 _single_process_dcp = pytest.mark.filterwarnings(
@@ -293,15 +293,6 @@ def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
             and info.properties.dtype == torch.float32
         )
 
-    # Simulate the old layout, including its zero master for an idle leaf.
-    old = state.state_dict()
-    for name in ("weight", "bias"):
-        value = old["model"][name]
-        old["optimizer"]["state"][name]["master"] = (
-            value if name == "weight" else torch.zeros_like(value)
-        )
-        old["model"][name] = value.bfloat16()
-    dcp.save({"train": old}, checkpoint_id=tmp_path / "old")
     state.optimizer.state.clear()
     for p in model.parameters():
         p.detach().zero_()
@@ -309,9 +300,7 @@ def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
     dcp.load({"train": weights}, checkpoint_id=path)
     state.load_state_dict(weights)
     assert not state.optimizer.state and torch.equal(model.weight, master.bfloat16())
-    dcp.load(
-        {"train": state}, checkpoint_id=tmp_path / "old", planner=TrainingLoadPlanner()
-    )
+    dcp.load({"train": state}, checkpoint_id=path)
     assert torch.equal(state.optimizer.state[model.weight]["master"], master)
     assert torch.equal(model.bias, bias) and model.bias not in state.optimizer.state
 

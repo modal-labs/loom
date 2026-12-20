@@ -14,7 +14,7 @@ from miles.backends.training_utils.checkpoint.tracker import (
     read_checkpoint_tracker_iteration,
 )
 
-from loom.training_state import TrainingLoadPlanner, TrainingState
+from loom.training_state import TrainingState
 
 
 def save(actor: Any, rollout_id: int) -> None:
@@ -61,11 +61,9 @@ def load(actor: Any) -> None:
     dcp.load(
         {"train": train, "scheduler": actor.lr_scheduler},
         checkpoint_id=directory / "loom",
-        planner=TrainingLoadPlanner(),
     )
     state.load_state_dict(train)
     miles.finalize_load(actor, {"metadata": metadata, "iteration": iteration})
-    # Older checkpoints only stored per-rank PyTorch RNG snapshots.
-    if not backend.no_load_rng and "run_seed" in metadata:
+    if not backend.no_load_rng:
         actor.runner.run_seed = metadata["run_seed"]
     actor.runner.micro_step = actor.micro_step

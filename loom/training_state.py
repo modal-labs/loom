@@ -9,11 +9,6 @@ from functools import cache
 
 import torch
 from torch import nn
-from torch.distributed.checkpoint import (
-    DefaultLoadPlanner,
-    Metadata,
-    TensorStorageMetadata,
-)
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
@@ -35,53 +30,10 @@ from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
 
-class TrainingLoadPlanner(DefaultLoadPlanner):
-    """Read older full fine-tuning checkpoints with separate FP32 masters."""
-
-    def set_up_planner(
-        self,
-        state_dict: dict,
-        metadata: Metadata | None = None,
-        is_coordinator: bool = False,
-    ) -> None:
-        tensors = metadata.state_dict_metadata if metadata else {}
-        for root, state in state_dict.items():
-            if (
-                not isinstance(state, dict)
-                or not {"model", "optimizer"} <= state.keys()
-            ):
-                continue
-            model, optimizer = state["model"], state["optimizer"]
-            # Older runs without EP grouped experts with dense parameters.
-            groups = optimizer["param_groups"]
-            prefix = f"{root}.optimizer.param_groups."
-            count = sum(k.startswith(prefix) and k.endswith(".params") for k in tensors)
-            if count and count != len(groups):
-                groups[:] = [groups[0].copy() for _ in range(count)]
-            for name, entry in optimizer["state"].items():
-                key = f"{root}.optimizer.state.{name}"
-                info = tensors.get(key + ".step")
-                # Earlier EP checkpoints saved one step per owner.
-                step = entry["step"]
-                if isinstance(info, TensorStorageMetadata) and info.size != step.shape:
-                    entry["step"] = local(step).new_empty(info.size)
-                if "master" in entry or key + ".master" not in tensors:
-                    continue
-                # Dormant parameters have zero placeholder masters. Keep the
-                # old compute value until we know whether Adam updated it.
-                info = tensors[f"{root}.model.{name}"]
-                assert isinstance(info, TensorStorageMetadata)
-                entry["master"] = model[name]
-                model[name] = torch.empty_like(model[name], dtype=info.properties.dtype)
-        super().set_up_planner(state_dict, metadata, is_coordinator)
-
-
 @dataclass
 class TrainingState:
     """Pass {"train": TrainingState(...)} to DCP save/load on every rank.
 
-    Full fine-tuning saves each FP32 master as the model weight. Use
-    planner=TrainingLoadPlanner() for checkpoints with separate masters.
     Supports PyTorch Adam, AdamW and Loom's FP32 master variant. To resume an
     older mixed-adapter checkpoint with absent moment keys,
     load into a fresh optimizer with DefaultLoadPlanner(allow_partial_load=True).
@@ -177,8 +129,6 @@ class TrainingState:
             value: torch.Tensor, owner: torch.Tensor, *, scalar: bool = False
         ) -> torch.Tensor:
             if loading:
-                if scalar and not isinstance(value, DTensor):
-                    return value
                 assert isinstance(value, DTensor)
                 local = value.to_local()
                 if isinstance(owner, DTensor) and not scalar:
@@ -351,18 +301,12 @@ class TrainingState:
             graphs.close()
 
     def _restore_adam(self, model: dict, saved: dict) -> None:
-        active = {}
-        for name, entry in saved["state"].items():
-            step = entry["step"]
-            if step.ndim:
-                # Legacy EP steps must agree to resume on a different mesh.
-                if not torch.equal(step, step[0].expand_as(step)):
-                    raise ValueError(
-                        f"inconsistent Adam steps across EP ranks for {name}"
-                    )
-                step = step[0]
-            if step.item() != -1:
-                active[name] = {**entry, "step": step}
+        # A step of -1 marks a parameter that has never had a gradient.
+        active = {
+            name: entry.copy()
+            for name, entry in saved["state"].items()
+            if entry["step"].item() != -1
+        }
 
         # DCP loaded the exact master into its destination shard. Recreate
         # compute replicas using the same cast and gather as an AdamW update.
@@ -371,7 +315,7 @@ class TrainingState:
             weight = param.detach()
             master = model[name]
             if name in active:
-                master = active[name].setdefault("master", master)
+                active[name]["master"] = master
             elif shard and shard.mxfp8_gather:
                 # Untouched weights have never been through MXFP8.
                 shard = replace(shard, mxfp8_gather=False)
@@ -385,17 +329,10 @@ class TrainingState:
             gather_weights(params, replicas, group)
 
         opt = self._adam_template(moments=False)
-        groups = saved["param_groups"]
-        if len(groups) != len(opt.param_groups):
-            # Split or combine legacy groups by canonical parameter name.
-            by_name = {name: g for g in groups for name in g["params"]}
-            names = {p: n for n, p in self.model.named_parameters()}
-            groups = []
-            for group in opt.param_groups:
-                params = [names[p] for p in group["params"]]
-                groups.append({**by_name[params[0]], "params": params})
-        restored: dict = {"param_groups": groups, "state": active}
         set_optimizer_state_dict(
-            self.model, opt, restored, options=StateDictOptions(strict=False)
+            self.model,
+            opt,
+            {**saved, "state": active},
+            options=StateDictOptions(strict=False),
         )
         self.optimizer.load_state_dict(opt.state_dict())
