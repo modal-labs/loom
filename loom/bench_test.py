@@ -2,12 +2,14 @@ import gzip
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from loom._testing import small_gpt_oss_config, use_small_gpt_oss
 from loom.bench import _unpacked_capacity, summarize
+from loom.kernels.rounding import bind_rounding_seed, microstep_seed
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 
@@ -88,14 +90,18 @@ def test_phase_trace_cli_passes_real_lengths(
             "--model",
             "gpt-oss-20b",
             *"--dtype fp32 --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
-            *"--warmup 0 --steps 1 --trace-mode phases --trace-activities cpu".split(),
+            *"--seed 17 --warmup 1 --steps 1 --trace-mode phases --trace-activities cpu".split(),
             "--trace-dir",
             str(tmp_path),
             "--output",
             str(report),
         ],
     )
-    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+    with patch("loom.engine.bind_rounding_seed", wraps=bind_rounding_seed) as bind:
+        bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+    assert [call.args[1] for call in bind.call_args_list] == [
+        microstep_seed(17, i) for i in range(6)
+    ]
     rank = json.loads(report.read_text())["ranks"][0]
     assert rank["host"]["usable_cpus"] >= 1
     trace = rank["trace"]
