@@ -22,8 +22,6 @@ from loom.engine import (
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.head import chunked_target_logprobs
 from loom.train import (
-    CustomMicrobatch,
-    CustomTrainer,
     Trainer,
     TrainingConfig,
     temporary_update,
@@ -254,40 +252,39 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     previous_mode = torch.get_deterministic_debug_mode()
     previous_fill = _deterministic.fill_uninitialized_memory
     torch.manual_seed(10)
-    model = nn.Linear(2, 3)
+    model = nn.Embedding(8, 3)
     reference = deepcopy(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
-    batches: list[dict[str, object]] = [
-        {"features": torch.randn(2, 2), "weight": -0.5, "uid": "a"},
-        {"features": torch.randn(1, 2), "weight": 2.0, "uid": "b"},
+    batches: list[dict] = [
+        {"features": torch.randint(8, (2, 2)), "weight": -0.5, "uid": "a"},
+        {"features": torch.randint(8, (1, 2)), "weight": 2.0, "uid": "b"},
     ]
 
     calls = []
 
-    def forward(module: nn.Module, batch: dict) -> torch.Tensor:
+    def observe(module: nn.Module, inputs: tuple) -> None:
         # FlashAttention chooses its backward reduction order during forward.
         assert torch.are_deterministic_algorithms_enabled()
         assert not torch.is_deterministic_algorithms_warn_only_enabled()
         assert not _deterministic.fill_uninitialized_memory
         calls.append(torch.is_grad_enabled())
-        return module(batch["features"])
 
-    runner = CustomTrainer._from_prepared(model, optimizer)
+    model.register_forward_pre_hook(observe)
+    runner = Trainer._from_prepared(model, optimizer)
 
     def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
         assert not logits.requires_grad
         return {"uid": batch["uid"], "logits": logits}
 
     scores = [
-        score(runner.forward(CustomMicrobatch(partial(forward, batch=batch))), batch)
-        for batch in batches
+        score(runner.forward(Microbatch(batch["features"])), batch) for batch in batches
     ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False]
     for batch, entry in zip(batches, scores, strict=True):
         assert entry["uid"] == batch["uid"]
-        torch.testing.assert_close(entry["logits"], model(batch["features"]))
+        torch.testing.assert_close(entry["logits"], reference(batch["features"]))
 
     def objective(
         logits: torch.Tensor, batch: dict[str, object]
@@ -299,7 +296,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
 
     processed = []
 
-    def lazy_batches() -> Iterator[dict[str, object]]:
+    def lazy_batches() -> Iterator[dict]:
         for batch in batches:
             yield batch
             assert (
@@ -307,7 +304,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
             )  # preserve the producer's context through backward
 
     def record_objective(
-        logits: torch.Tensor, batch: dict[str, object]
+        logits: torch.Tensor, _: dict, batch: dict[str, object]
     ) -> tuple[torch.Tensor, dict[str, object]]:
         logits.register_hook(lambda _: processed.append(batch["uid"]))
         return objective(logits, batch)
@@ -315,7 +312,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     runner.zero_grad()
     logs = [
         runner.forward_backward(
-            CustomMicrobatch(partial(forward, batch=batch)),
+            Microbatch(batch["features"]),
             loss_fn=partial(record_objective, batch=batch),
         )
         for batch in lazy_batches()

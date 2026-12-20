@@ -417,12 +417,11 @@ class Microbatch:
             )
         slots = self.adapter_slots
         if slots is not None:
-            if (
-                slots.dtype not in (torch.int32, torch.int64)
-                or slots.device != ids.device
+            if slots.dtype not in (torch.int32, torch.int64) or (
+                slots.device.type != "cpu" and slots.device != ids.device
             ):
                 raise ValueError(
-                    "adapter_slots must contain integer IDs on the token device"
+                    "adapter_slots must contain integer IDs on CPU or the token device"
                 )
             if slots.ndim != 1 or slots.numel() != count:
                 raise ValueError("expected one adapter slot per document")
@@ -430,6 +429,7 @@ class Microbatch:
             if any(slot < 0 for slot in values):
                 raise ValueError("adapter slots must be nonnegative")
             object.__setattr__(self, "_slots", values)
+            slots = slots.to(ids.device, non_blocking=True)
             # Kernels route each token. Documents share a row when packed.
             if widths is None:
                 # Keep the validated routing independent of caller-owned storage.
@@ -475,7 +475,7 @@ def _align_packed_batch(
             packed.position_ids.index_select(1, columns),
             real_lengths=packed.real_lengths,
         ),
-        batch.input_ids.new_tensor(batch._slots) if batch._slots else None,
+        torch.tensor(batch._slots, device="cpu") if batch._slots else None,
         images=batch.images,
         sr_seed=batch.sr_seed,
     )

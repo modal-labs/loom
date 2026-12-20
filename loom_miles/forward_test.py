@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -11,16 +10,23 @@ import torch.distributed as dist
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
-from loom.layers.adapter_routing import AdapterRouting
 from loom.layers.context import contiguous_context
 from loom.parallelism import ContextLayout, ContextShard
 from loom.train import (
     ActivationCheckpointing,
-    CustomMicrobatch,
-    CustomTrainer,
+    LossReduction,
+    Trainer,
     TrainingConfig,
 )
-from loom_miles.forward import miles_forward
+from loom_miles.forward import miles_microbatch
+
+
+def miles_forward(
+    model: torch.nn.Module, batch: dict, *, cp_group: dist.ProcessGroup | None = None
+) -> torch.Tensor:
+    # Keep gradients live for comparison to a serial per-document reference.
+    inputs = miles_microbatch(model, batch, cp=cp_group.size() if cp_group else 1)
+    return Trainer._from_prepared(model, None, context_group=cp_group)._score(inputs)
 
 
 @pytest.mark.parametrize("layout", ["thd", "bshd"])
@@ -143,21 +149,19 @@ def test_miles_packed_scores_match_across_batches_and_recomputation() -> None:
         assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k
 
     with (
-        CustomTrainer(model, config) as trainer,
+        Trainer(model, config, loss_reduction=LossReduction.RANK_MEAN) as trainer,
         model.get_submodule("model.layers.0").register_forward_pre_hook(check_matmul),
     ):
-        expected = trainer.forward(
-            CustomMicrobatch(partial(miles_forward, batch=batch(19)))
-        )[:, -len(target) :]
+        expected = trainer.forward(miles_microbatch(model, batch(19)))[
+            :, -len(target) :
+        ]
 
-        def loss(logits: torch.Tensor) -> torch.Tensor:
+        def loss(logits: torch.Tensor, _: dict) -> torch.Tensor:
             actual = logits[:, -len(target) :]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             return actual.float().square().mean()
 
-        trainer.forward_backward(
-            CustomMicrobatch(partial(miles_forward, batch=batch(2049))), loss_fn=loss
-        )
+        trainer.forward_backward(miles_microbatch(model, batch(2049)), loss_fn=loss)
         assert calls == 3  # Scoring, training and activation recomputation.
 
 
@@ -173,14 +177,18 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
             [0, 1, 6, 7, 8, 9, 10, 17, 18, 19, 20, 23],
             [2, 3, 4, 5, 11, 12, 13, 14, 15, 16, 21, 22],
         )[rank]
-        tokens = torch.tensor([rows])
+        columns = torch.tensor([rows])
+        keep = (columns < 5) | ((columns >= 8) & (columns < 18))
+        tokens = columns.masked_fill(~keep, 0)
+        docs = [torch.arange(5), torch.arange(8, 18)]
         positions = torch.cat([torch.arange(n) for n in (8, 12, 4)])
-        miles_positions = positions.clone()
-        miles_positions[5:8] = miles_positions[18:] = 0
+        positions[5:8] = 4
+        positions[18:20] = 9
         batch = dict(
             tokens=tokens,
+            unconcat_tokens=docs,
             total_lengths=(5, 10),
-            position_ids=miles_positions[tokens],
+            position_ids=positions[columns].masked_fill(~keep, 0),
             cu_seqlens_host=(0, 8, 20, 24),
             cu_seqlens=torch.tensor([0, 8, 20, 24], dtype=torch.int32),
             adapter_slots=[0, 2],
@@ -189,6 +197,7 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
 
         class Probe(torch.nn.Module):
             num_adapters = 3
+            lora_adapters = (object(), None, object())
 
             def __init__(self) -> None:
                 super().__init__()
@@ -199,21 +208,20 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
                 ids: torch.Tensor,
                 *,
                 context_parallel: ContextShard,
-                adapter_slots: AdapterRouting,
+                adapter_slots: torch.Tensor,
             ) -> torch.Tensor:
-                assert adapter_slots.spans == ((0, 0, 4), (2, 4, 12))
-                assert adapter_slots.slots.tolist() == [0] * 4 + [2] * 8
+                assert adapter_slots.flatten().tolist() == [0] * 4 + [2] * 8
                 cp = context_parallel
                 assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
                 assert cp.sequence_layout is ContextLayout.ZIGZAG
                 torch.testing.assert_close(ids, tokens)
-                torch.testing.assert_close(cp.position_ids, miles_positions[ids])
+                torch.testing.assert_close(cp.position_ids, positions[columns])
                 self.hidden = ids.unsqueeze(-1) * self.scale
                 self.hidden.retain_grad()
                 layout = contiguous_context(cp)
                 local = layout.shard
                 assert local is not None
-                rows = layout.to_contiguous(ids)
+                rows = layout.to_contiguous(columns)
                 expected = torch.tensor(
                     (
                         [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 20, 21],
@@ -228,7 +236,7 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
         model = Probe()
         output = miles_forward(model, batch, cp_group=group)
         owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
-        torch.testing.assert_close(output[..., 0], tokens.float() + owners[tokens])
+        torch.testing.assert_close(output[..., 0], tokens.float() + owners[columns])
         output.backward(output.detach())
         torch.testing.assert_close(model.hidden.grad, output)
 
@@ -243,14 +251,12 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
         reference = deepcopy(policy)
         policy.checkpointing = ActivationCheckpointing.LAYER
         actual = miles_forward(policy, batch, cp_group=group)
-        docs = [torch.arange(5), torch.arange(8, 18)]
         expected = torch.cat(
             [
                 reference(doc[None], adapter_slots=torch.full_like(doc[None], slot))[0]
                 for doc, slot in zip(docs, (0, 2), strict=True)
             ]
         )
-        keep = (tokens < 5) | ((tokens >= 8) & (tokens < 18))
         selected = tokens[keep]
         indices = torch.where(selected < 5, selected, selected - 3)
         torch.testing.assert_close(actual[keep], expected[indices])

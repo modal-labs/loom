@@ -27,12 +27,13 @@ if TYPE_CHECKING:
     from .kernels.logprobs import logprobs_extract
     from .kernels.rounding import RoundingKey
     from .layers.lora_config import LoRAConfig
-    from .train import Trainer, TrainingConfig
+    from .train import LossReduction, Trainer, TrainingConfig
 
 __all__ = [
     "BlockScaledTensor",
     "DType",
     "LoRAConfig",
+    "LossReduction",
     "Microbatch",
     "Trainer",
     "TrainingConfig",
@@ -49,10 +50,10 @@ def __getattr__(name: str) -> object:
         from .engine import Microbatch
 
         return Microbatch
-    if name in {"Trainer", "TrainingConfig"}:
-        from .train import Trainer, TrainingConfig
+    if name in {"LossReduction", "Trainer", "TrainingConfig"}:
+        from . import train
 
-        return Trainer if name == "Trainer" else TrainingConfig
+        return getattr(train, name)
     if name == "BlockScaledTensor":
         from .block_scaled_tensor import BlockScaledTensor
 

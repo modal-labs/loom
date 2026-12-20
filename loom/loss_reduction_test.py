@@ -12,14 +12,20 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import (
+    LoRAConfig,
+    LossReduction,
+    Microbatch,
+    Parallelism,
+    Trainer,
+    TrainingConfig,
+)
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.kernels.attention._testing import reference_attention
-from loom.train import CustomMicrobatch, CustomTrainer
 
 
 def test_invalid_loss_reduction() -> None:
-    with pytest.raises(ValueError, match="loss_reduction"):
+    with pytest.raises(ValueError, match="LossReduction"):
         Trainer(nn.Linear(2, 2), loss_reduction="none")  # ty: ignore[invalid-argument-type]
 
 
@@ -38,7 +44,7 @@ def _native(rank: int, layout: Parallelism) -> None:
     assert expected > 0.05
 
     config = TrainingConfig(parallelism=layout)
-    with Trainer(model, config, loss_reduction="sum") as trainer:
+    with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
         row = rows[rank // layout.cp]
         trainer.forward_backward(Microbatch(row))
         # A fully masked adapter can have materialized zero gradients. It
@@ -77,10 +83,10 @@ def _callback(rank: int) -> None:
     for row in rows:
         _loss(serial(row), row).backward()
     expected = nn.utils.clip_grad_norm_(serial.parameters(), float("inf")).item()
-    with CustomTrainer(model, config, loss_reduction="sum") as trainer:
-        batch = CustomMicrobatch(lambda model: model(rows[rank]))
+    with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
+        batch = Microbatch(rows[rank])
         trainer.forward_backward(
-            batch, loss_fn=lambda logits: _loss(logits, rows[rank])
+            batch, loss_fn=lambda logits, _: _loss(logits, rows[rank])
         )
         assert trainer.optim_step().grad_norm == pytest.approx(expected, rel=3e-5)
 

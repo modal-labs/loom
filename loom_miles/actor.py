@@ -24,6 +24,7 @@ from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import _deterministic_training
+from loom.train import Trainer
 
 from . import checkpoint, inkling2, qwen
 from .model import build_model, policy_tflops
@@ -122,8 +123,11 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             reference = build_model(
                 args, device, reference=True, expert_parallel=experts
             )
+            scorer = Trainer._from_prepared(
+                reference, None, context_group=self.runner.trainer.context_group
+            )
             self.ref_runner = ReferenceRunner(
-                partial(self.runner.forward_fn, reference)
+                lambda batch: scorer.forward(self.runner.microbatch(reference, batch))
             )
         self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)

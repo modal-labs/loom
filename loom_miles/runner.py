@@ -12,9 +12,9 @@ from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 from torch import nn
 
 from loom.engine import _deterministic_training
-from loom.train import CustomMicrobatch, CustomTrainer, training_optimizer
+from loom.train import Trainer, training_optimizer
 
-from .forward import miles_forward
+from .forward import miles_microbatch
 from .parallel import parallelism
 
 
@@ -78,8 +78,8 @@ class PolicyRunner:
                 weight_decay=backend.weight_decay,
             )
         cp_group = get_parallel_state().cp.group if self.cp > 1 else None
-        self.forward_fn = partial(miles_forward, cp_group=cp_group)
-        self.trainer = CustomTrainer._from_prepared(runner, optimizer)
+        self.microbatch = partial(miles_microbatch, cp=self.cp)
+        self.trainer = Trainer._from_prepared(runner, optimizer, context_group=cp_group)
         self.optimizer = optimizer
         self.clip_grad = backend.clip_grad
         self.lr_scheduler = get_lr_scheduler(args, optimizer)
@@ -93,7 +93,9 @@ class PolicyRunner:
         compute: Callable[[torch.Tensor, dict], dict],
     ) -> list[dict]:
         return [
-            compute(self.forward_fn(self.trainer.model, batch), batch)
+            compute(
+                self.trainer.forward(self.microbatch(self.trainer.model, batch)), batch
+            )
             for batch in batches
         ]
 
@@ -108,7 +110,9 @@ class PolicyRunner:
     ) -> list[dict]:
         # Miles scales each local loss for a DP mean. Loom averages across
         # DP x CP, so sum the disjoint response slices over CP exactly once.
-        def scaled(batch: dict, logits: torch.Tensor) -> tuple[torch.Tensor, dict]:
+        def scaled(
+            batch: dict, logits: torch.Tensor, _: dict
+        ) -> tuple[torch.Tensor, dict]:
             loss, log = loss_closure(logits, batch)
             return (loss * self.cp if self.cp > 1 else loss), log
 
@@ -116,9 +120,7 @@ class PolicyRunner:
         for batch in batches:
             key = f"{self.run_seed}:{self.micro_step}".encode()
             seed = int.from_bytes(blake2b(key, digest_size=8).digest())
-            microbatch = CustomMicrobatch(
-                partial(self.forward_fn, batch=batch), sr_seed=seed
-            )
+            microbatch = self.microbatch(self.trainer.model, batch, sr_seed=seed)
             logs.append(
                 self.trainer.forward_backward(
                     microbatch, loss_fn=partial(scaled, batch)

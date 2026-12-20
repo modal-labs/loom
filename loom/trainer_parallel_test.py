@@ -25,13 +25,13 @@ from torch.nn.parallel import DistributedDataParallel
 
 import loom.engine
 import loom.train
-from loom import LoRAConfig, Parallelism
+from loom import LoRAConfig, LossReduction, Parallelism
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
-from loom.train import CustomMicrobatch, CustomTrainer, Trainer, TrainingConfig
+from loom.train import Trainer, TrainingConfig
 
 
 def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:
@@ -199,20 +199,21 @@ def _compare_single(rank: int, mesh: Parallelism, custom: bool) -> None:
         total = F.cross_entropy(logits[0, :-1], row[0, 1:], reduction="sum")
         return total * 2 / targets
 
-    trainer_cls = CustomTrainer if custom else Trainer
     config = TrainingConfig(parallelism=mesh)
-    with trainer_cls(model, config, lr=2e-3) as trainer:
+    with Trainer(
+        model,
+        config,
+        lr=2e-3,
+        loss_reduction=LossReduction.RANK_MEAN if custom else LossReduction.MEAN,
+    ) as trainer:
         for group in trainer.optimizer.param_groups:
             group["eps"] = 1e-4
         for _ in range(2):
             for row in rows[rank]:
-                if isinstance(trainer, CustomTrainer):
-                    batch = CustomMicrobatch(lambda model: model(row))
-                    trainer.forward_backward(
-                        batch, loss_fn=lambda logits: loss(logits, row)
-                    )
-                else:
-                    trainer.forward_backward(Microbatch(row))
+                trainer.forward_backward(
+                    Microbatch(row),
+                    loss_fn=(lambda logits, _: loss(logits, row)) if custom else None,
+                )
             with patch.object(
                 loom.engine,
                 "_synchronize_local_gradients",
