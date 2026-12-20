@@ -207,7 +207,9 @@ For full fine-tuning, Loom automatically shards optimizer state across FSDP repl
 
 `layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
 
-Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
+Both `preact_*` policies save routing decisions. MoE CUDA graphs share one layer's activation buffers. When a later layer overwrites them, backward replays the expert forward, including peer communication. Eager microbatches keep their own saved activations.
+
+MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
 ### Optimizer state
 

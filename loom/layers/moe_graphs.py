@@ -1,9 +1,9 @@
 """Replay the shared MoE with fresh routes from each model's router.
 
 The first eager training microbatch warms the experts and records their operands.
-Each call owns one set of buffers shared across sizes, including when the
-same weights appear twice. Each size has its own forward/backward graph
-pair per call. Only one microbatch at a time may use the pool.
+Each call has a graph pair per size, even when weights are reused. With
+checkpointing they share one layer's buffers and replay a forward if a later
+call overwrote its activations. Only one microbatch at a time may use the pool.
 """
 
 from __future__ import annotations
@@ -141,7 +141,7 @@ class _Factors:
 
 
 class _LayerBuffers:
-    """One set of activations per layer invocation across all graph sizes."""
+    """Layer operands and staging buffers shared across graph sizes."""
 
     def __init__(
         self,
@@ -204,7 +204,7 @@ class _GraphPair:
         ids: Tensor,
         scores: Tensor,
         slots: Tensor | None,
-        *params: Tensor,
+        *lora: Tensor,
     ) -> None:
         layer, factors = self.layer, self.layer.factors
         n = self.capacity
@@ -212,8 +212,8 @@ class _GraphPair:
         _stage(layer.ids, ids, n)
         _stage(layer.scores, scores, n)
         if slots is not None:
-            _stage(layer.slots, slots, n, params[0].size(0) - 1)
-        factors.stage(params[: len(factors.values)])
+            _stage(layer.slots, slots, n, lora[0].size(0) - 1)
+        factors.stage(lora)
         self.forward.replay()
 
 
@@ -243,9 +243,12 @@ class _Replay(Function):
         ctx.graphs = graphs
         ctx.tokens = x.size(0)
         ctx.maximum = maximum
+        # Base weights are bound to the graph or reloaded by refresh, including
+        # after FSDP resharding. Only the LoRA factors need restaging here.
+        lora = params[: len(graphs.layer.factors.values)]
         if graphs.layer.capture.recompute:
-            ctx.save_for_backward(x, ids, scores, slots, *params)
-        graphs.run(x, ids, scores, slots, *params)
+            ctx.save_for_backward(x, ids, scores, slots, *lora)
+        graphs.run(x, ids, scores, slots, *lora)
         y = graphs.layer.y[: ctx.tokens]
         if graphs.layer.capture.recompute:
             graphs.layer.capture.tape_owner = graphs.forward

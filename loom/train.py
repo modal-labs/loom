@@ -210,11 +210,12 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
         cp = config.parallelism.cp
         limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
     if limit:
-        policy = config.activation_checkpointing
         model._moe_graphs = MoEGraphs(
             limit,
             variable=model.num_adapters > 1 or model.max_lora_rank is not None,
-            recompute=bool(policy and policy.whole_layer),
+            # Share one layer's graph buffers even with selective checkpointing.
+            # Otherwise every layer pins its largest bucket during eager batches.
+            recompute=config.activation_checkpointing is not None,
             exact=config.parallelism.ep == 1 or not model.lora_adapters,
             sharded=config.parallelism.efsdp > 1
             and bool(getattr(model, "expert_banks", None)),

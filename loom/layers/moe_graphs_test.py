@@ -38,7 +38,11 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
     batch = Microbatch(
         ids, packed=PackedDocuments.from_lengths((96, 160), device), sr_seed=42
     )
-    with Trainer(model, TrainingConfig(microbatch_tokens=256)) as trainer:
+    config = TrainingConfig(
+        microbatch_tokens=256,
+        activation_checkpointing=ActivationCheckpointing.PREACT_BF16,
+    )
+    with Trainer(model, config) as trainer:
 
         def tokens() -> torch.Tensor:
             with _moe_replay(model, batch.sr_seed):
@@ -53,7 +57,8 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
         for backward in (tokens, documents, tokens):
             backward()
             trainer.zero_grad()
-            assert check_moe_replay(trainer, backward) == 2 * cfg.num_hidden_layers
+            # The last forward still owns the shared activation buffers.
+            assert check_moe_replay(trainer, backward) == 3 * cfg.num_hidden_layers - 1
             trainer.zero_grad()
 
 
@@ -84,8 +89,7 @@ def _multi_lora(
         replays = check_moe_replay(
             trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
         )
-        # One forward and one backward submission per layer, even for repeated slots.
-        assert replays == 2 * layers
+        assert replays == 3 * layers - 1
         for i, params in enumerate(trainer._params):
             if i not in slots:
                 assert all(p.grad is None for p in params)
@@ -216,7 +220,10 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
                 losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
                 return torch.stack(losses)
 
-            assert check_moe_replay(trainer, accumulate) == 4 * cfg.num_hidden_layers
+            # Two graph buckets and one eager microbatch.
+            assert check_moe_replay(trainer, accumulate) == 2 * (
+                3 * cfg.num_hidden_layers - 1
+            )
         else:
             # Exact EP replay needs the whole shape even if only one rank is shorter.
             n = 252 if layout.ep > layout.cp and rank else 512
