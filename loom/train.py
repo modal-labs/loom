@@ -446,6 +446,8 @@ class Trainer[Batch = dict]:
         self,
         microbatch: Microbatch | Batch,
         loss_fn: Callable[[Tensor, Batch], Tensor | tuple[Tensor, dict]] | None = None,
+        *,
+        sr_seed: int | None = None,
     ) -> dict:
         """Accumulate one backward pass and return local, detached loss metrics.
 
@@ -453,7 +455,8 @@ class Trainer[Batch = dict]:
         (output, local_batch) and returns a sum over the valid local targets.
         A custom forward_fn owns layout and scaling. Its loss_fn gets the original
         input. Either loss can return a log dictionary alongside its scalar.
-        All ranks make the same sequence of calls between updates.
+        Set sr_seed to replay stochastic rounding. Native batches default to
+        Microbatch.sr_seed. All ranks make the same sequence of calls between updates.
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
@@ -463,19 +466,16 @@ class Trainer[Batch = dict]:
             if loss_fn is None:
                 raise ValueError("Custom forward_fn requires loss_fn for training")
             inputs = cast(Batch, microbatch)
-            seed = (
-                microbatch.get("sr_seed")
-                if isinstance(microbatch, dict)
-                else getattr(microbatch, "sr_seed", None)
-            )
-            with _moe_replay(self.model, seed):
+            with _moe_replay(self.model, sr_seed):
                 return _backward(loss_fn(self.forward_fn(self.model, inputs), inputs))
 
         batch, _, routing = self._prepare_batch(microbatch)
         assert isinstance(microbatch, Microbatch)
         counts = _count_targets(batch, len(self._params))
         model_batch = _lora_batch(batch, routing)
-        with _moe_replay(self.model, microbatch.sr_seed):
+        with _moe_replay(
+            self.model, microbatch.sr_seed if sr_seed is None else sr_seed
+        ):
             if loss_fn is None:
                 loss, value = _sft_objective(
                     self.model, model_batch, self.head_chunk_size, 1.0

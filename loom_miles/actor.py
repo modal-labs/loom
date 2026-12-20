@@ -172,11 +172,11 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
         num_microbatches: list[int],
         rollout_id: int,
     ) -> None:
+        # Start from the checkpointed position, discarding any compile warmup.
+        self.runner.micro_step = self.micro_step
         super()._optimizer_steps(runner, data_iterator, num_microbatches, rollout_id)
-        # Miles persists these counters, but the torch-native loop only logs
-        # rollout-local step indices. Exclude forward-only and compile passes.
         self.global_step += len(num_microbatches)
-        self.micro_step += sum(num_microbatches)
+        self.micro_step = self.runner.micro_step
 
     def _save_checkpoint(self, rollout_id: int) -> None:
         checkpoint.save(self, rollout_id)

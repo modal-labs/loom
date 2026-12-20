@@ -120,18 +120,14 @@ def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> Non
     for i, lengths in enumerate(((248, 450), (248, 450), (450, 248), (450, 248))):
         n = lengths[rank]
         tokens = torch.randint(vocab, (1, n), device=device)
-        batch = {
-            "tokens": tokens,
-            "total_lengths": [n],
-            "max_seq_lens": [n],
-            "sr_seed": i,
-        }
+        batch = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
         if i:
             check_moe_replay(
-                trainer, lambda: trainer.forward_backward(batch, loss)["loss"]
+                trainer,
+                lambda: trainer.forward_backward(batch, loss, sr_seed=i)["loss"],
             )
         else:
-            trainer.forward_backward(batch, loss)
+            trainer.forward_backward(batch, loss, sr_seed=i)
         trainer.optim_step()
 
 

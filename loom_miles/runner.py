@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from functools import cache, partial
+from hashlib import blake2b
 from typing import Any
 
 import torch
@@ -61,6 +62,8 @@ class PolicyRunner:
         backend = args.backend
         layout = parallelism(backend)
         self.cp = layout.cp
+        self.run_seed = backend.seed
+        self.micro_step = 0
         runner, optimizer = training_optimizer(
             model,
             device,
@@ -109,7 +112,13 @@ class PolicyRunner:
             return loss * self.cp, log
 
         loss_fn = scaled if self.cp > 1 else loss_closure
-        return [self.trainer.forward_backward(batch, loss_fn) for batch in batches]
+        logs = []
+        for batch in batches:
+            key = f"{self.run_seed}:{self.micro_step}".encode()
+            seed = int.from_bytes(blake2b(key, digest_size=8).digest())
+            logs.append(self.trainer.forward_backward(batch, loss_fn, sr_seed=seed))
+            self.micro_step += 1
+        return logs
 
     def apply_step(self, *, max_grad_norm: float | None = None) -> StepMetrics:
         metrics = self.trainer.optim_step(
