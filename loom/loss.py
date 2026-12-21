@@ -23,6 +23,10 @@ class LossChunk:
     [N] for one target or [N, K] for K candidates. `mask` has the same shape
     and marks the targets to include in the loss.
 
+    With a positive `head_chunk_size`, gradients flow back to the model
+    through `logits` and `logprobs`. Extra tensors you pass into the loss,
+    such as weights or advantages, are treated as constants.
+
     Use `gather` to line up your own data with the predictions. This example
     computes weighted cross entropy with one weight per explicit target.
 
