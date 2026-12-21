@@ -13,12 +13,44 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
+from ..cp.exchange import HaloExchange
+from ..short_conv import QKVConv
 from .scan import delta_rule
 
 
 def _assert_bits(actual: Tensor, expected: Tensor) -> None:
     assert actual.dtype == expected.dtype in (torch.bfloat16, torch.float16)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("heads", [2, 24])
+@_deterministic_training()
+def test_gdp_conv_layout(heads: int) -> None:
+    torch.manual_seed(651)
+    updates, taps = 3, 4
+    widths = (heads * 128, heads * updates * 128, heads * updates * 64)
+    docs = (1, 22, 65)
+    x = torch.randn(1, sum(docs), sum(widths), device="cuda", dtype=torch.bfloat16)
+    x.requires_grad_()
+    weight = x.new_empty(sum(widths), taps).normal_()
+    positions = torch.cat([torch.arange(n, device="cuda") for n in docs]).int()
+    conv = partial(
+        QKVConv.apply, x, positions, weight, widths, HaloExchange(None, taps - 1), False
+    )
+    q, k, v = conv(0)
+
+    def transpose(t: Tensor) -> Tensor:
+        return t.unflatten(-1, (heads, updates, -1)).transpose(2, 3).flatten(2)
+
+    expected = q, transpose(k), transpose(v)
+    actual = conv(heads)
+    for got, want in zip(actual, expected, strict=True):
+        _assert_bits(got, want)
+    dy = tuple(torch.randn_like(y) for y in expected)
+    _assert_bits(
+        torch.autograd.grad(actual, x, dy)[0], torch.autograd.grad(expected, x, dy)[0]
+    )
 
 
 @pytest.mark.gpu(sm_min=90)

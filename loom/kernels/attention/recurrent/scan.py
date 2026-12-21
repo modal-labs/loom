@@ -172,6 +172,7 @@ def delta_rule(
     context: FLACPContext | None = None,
     num_householder: int | None = None,
     recompute_gdp: bool = False,
+    kv_update_major: bool = False,
 ) -> Tensor:
     """Align 64-token chunks. GDP takes preactivations, GDN and KDA take activated rows."""
     lengths = widths or (q.size(1),)
@@ -227,7 +228,13 @@ def delta_rule(
             # For one token, flatten alone leaves the heads strided.
             return rows.flatten(1, 2).contiguous()
 
-        k, v = updates(k), updates(v)
+        if kv_update_major:
+            # The frozen convolution has already transposed the inner axes.
+            k, v = (
+                x.view(1, x.size(1) * num_householder, -1, x.size(-1)) for x in (k, v)
+            )
+        else:
+            k, v = updates(k), updates(v)
         beta = updates(beta).float().sigmoid()
         g = -log_decay.float().exp() * F.softplus(g.float() + dt_bias.float())
         if lower_bound is not None:
