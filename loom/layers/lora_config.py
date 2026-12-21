@@ -13,7 +13,7 @@ class LoRAConfig:
     train_mlp: bool = True
     train_unembed: bool = True
     alpha: float | None = None
-    # Attention projections to adapt, by name. None adapts every one the model lists.
+    # Attention projections to adapt, by name. None selects all available projections.
     attn_targets: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
@@ -48,8 +48,8 @@ class LoRAConfig:
         return 0 if skipped and projection not in self.attn_targets else self.rank
 
     def validate_targets(self, available: set[str], attention: set[str]) -> None:
+        if unknown := set(self.attn_targets or ()) - attention:
+            raise ValueError(f"Model has no attention projections {sorted(unknown)}")
         for field in ("train_attn", "train_mlp", "train_unembed"):
             if getattr(self, field) and field not in available:
                 raise ValueError(f"Model has no configured LoRA targets for {field}")
-        if unknown := set(self.attn_targets or ()) - attention:
-            raise ValueError(f"Model has no attention projections {sorted(unknown)}")

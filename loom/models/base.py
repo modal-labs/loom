@@ -127,6 +127,7 @@ class Model(nn.Module, ABC):
     base_model_name_or_path: str
     base_model_revision: str
     lora_adapters: tuple[LoRAConfig | None, ...] = ()
+    max_lora_config: LoRAConfig | None = None
     max_lora_rank: int | None = None
     num_adapters = 0
     pad_token_id = 0

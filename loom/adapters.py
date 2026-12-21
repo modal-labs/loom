@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from math import sqrt
 
 import torch
@@ -50,6 +51,20 @@ def _layers(
             yield "train_mlp", None, expert
 
 
+def _resolve(model: Model, config: LoRAConfig | None) -> LoRAConfig | None:
+    """Record the projections actually selected by an implicit per-slot request."""
+    maximum = model.max_lora_config
+    if (
+        config is not None
+        and config.train_attn
+        and config.attn_targets is None
+        and maximum is not None
+        and maximum.attn_targets is not None
+    ):
+        return replace(config, attn_targets=maximum.attn_targets)
+    return config
+
+
 def _validate(
     configs: tuple[LoRAConfig | None, ...],
     layers: Sequence[tuple[str, str | None, object]],
@@ -69,12 +84,15 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
         raise ValueError("Adapter rank exceeds max_lora_rank")
     layers = list(_layers(model))
     _validate(configs, layers)
+    if model.max_lora_config is None:
+        # Custom models can attach their own adapters and set only max_lora_rank.
+        model.max_lora_config = LoRAConfig(model.max_lora_rank)
     for target, name, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (
                 config.rank_for(target, name) if config is not None else 0
             )
-    model.lora_adapters = configs
+    model.lora_adapters = tuple(_resolve(model, c) for c in configs)
 
 
 def _parameters(factors: _LinearFactors | ExpertLoRA) -> Iterator[torch.Tensor]:
@@ -147,7 +165,7 @@ class AdapterSlot:
     def __init__(self, model: nn.Module, slot: int) -> None:
         if not isinstance(model, Model) or model.max_lora_rank is None:
             raise ValueError(
-                "Reserve dynamic adapters with max_lora_rank when building the model"
+                "Reserve dynamic adapters with max_lora_rank or max_lora_config when building the model"
             )
         if type(slot) is not int or not 0 <= slot < model.num_adapters:
             raise ValueError(f"adapter_slot must be in [0, {model.num_adapters})")
@@ -183,7 +201,7 @@ class AdapterSlot:
                 param.zero_()
             factors.rank = config.rank_for(target, name) if config is not None else 0
         configs = list(self.model.lora_adapters)
-        configs[self.slot] = config
+        configs[self.slot] = _resolve(self.model, config)
         self.model.lora_adapters = tuple(configs)
 
     @torch.no_grad()
