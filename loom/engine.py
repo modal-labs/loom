@@ -17,7 +17,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
-from .kernels.rounding import bind_rounding_seed, validate_sr_seed
+from .kernels.rounding import RoundingKey, bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
 from .optimizer.adam import MasterAdamW
 from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
@@ -71,17 +71,27 @@ def _synchronize_local_gradients(
     ep: ExpertParallel | None,
     group: dist.ProcessGroup,
     shards: dict[Tensor, OptimizerShard],
+    rounding: RoundingKey | None,
 ) -> None:
     """Agree on all used leaves in one host round trip before reducing any gradients."""
     local = [p for params in slots for p in params]
     if not local:
         return
-    active = torch.tensor(
-        [p.grad is not None for p in local], dtype=torch.int32, device=local[0].device
-    )
+    world_size = group.size()
+    flags: list[int] = [p.grad is not None for p in local]
+    if rounding is not None:
+        # MAX over negated ranks picks the lowest contributor. An idle
+        # owner still rounds its share of the gradients from other ranks.
+        idle = not any(flags)
+        source = world_size if idle else group.rank()
+        flags = [idle, -source, *flags]
+    active = torch.tensor(flags, dtype=torch.int32, device=local[0].device)
     dist.all_reduce(active, op=dist.ReduceOp.MAX, group=group)
     used = iter(active.tolist())
-    world_size = dist.get_world_size(group)
+    if rounding is not None:
+        any_idle, source = next(used), -next(used)
+        if any_idle and source < world_size:
+            rounding.seed_idle_ranks(group, source, idle=idle)
     for params in slots:
         # Keep a slot's bucket boundaries independent of its neighbors.
         replicated_grads, shard_grads, partitioned = [], [], []
@@ -224,7 +234,13 @@ def _reduce_and_clip(
             ]
             for i in scales
         ]
-        _synchronize_local_gradients(local, sharded, ep, replicas, shards)
+        rounding = None
+        if not fsdp and ep is None:
+            # All ZeRO-1 rounding sites on this rank share one seed.
+            rounding = next(
+                (s.rounding for s in shards.values() if s.rounding is not None), None
+            )
+        _synchronize_local_gradients(local, sharded, ep, replicas, shards, rounding)
 
     # Count one copy of every shard. EP groups and FSDP groups may
     # intersect, so use a world reduction when both are present.

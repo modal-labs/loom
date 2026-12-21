@@ -340,15 +340,53 @@ def _uneven(rank: int) -> None:
                     )
 
     if layout.cp == 1:
-        # Idle ZeRO-1 owners can reduce FP32 gradients, but have no local
-        # microbatch seed to round their BF16 shard with.
         with Trainer(build_test_gpt_oss(), config) as trainer:
             if rank == 0:
                 trainer.forward_backward(Microbatch(rows[0]))
             assert trainer.optim_step().grad_norm > 0
-        with Trainer(build_test_gpt_oss(dtype=torch.bfloat16), config) as trainer:
-            with pytest.raises(ValueError, match="outside model vocabulary"):
-                trainer.forward_backward(Microbatch(rows[0] if rank else -rows[0]))
+    else:
+        _uneven_zero_replay(rank)
+
+
+def _uneven_zero_replay(rank: int) -> None:
+    from loom.optimizer.sharding import local
+
+    # Rank zero must round its shard of the three active replicas' gradients
+    # even though it has no new microbatch seed.
+    row = torch.arange(7)[None] + 20 * rank
+
+    def replay(
+        config: TrainingConfig, discarded_seed: int | None
+    ) -> tuple[float, dict, list]:
+        torch.manual_seed(41)
+        model = build_test_gpt_oss(dtype=torch.bfloat16)
+        with Trainer(model, config) as trainer:
+            if discarded_seed is not None:
+                trainer.forward_backward(Microbatch(row, sr_seed=discarded_seed))
+                trainer.zero_grad()
+            if rank != 0:
+                trainer.forward_backward(Microbatch(row, sr_seed=37 + rank))
+            elif discarded_seed is None:
+                # The reference contributes zero using rank one's seed.
+                mask = torch.zeros_like(row, dtype=torch.bool)
+                trainer.forward_backward(Microbatch(row, mask, sr_seed=38))
+                assert any(p.grad is not None for p in model.parameters())
+            # beta1=0 stores the normalized gradient in the first moment.
+            norm = trainer.optim_step(betas=(0.0, 0.999)).grad_norm
+            assert norm > 0
+            state = [
+                {k: local(v) for k, v in entry.items()}
+                for entry in trainer.optimizer.state.values()
+            ]
+            return norm, model.state_dict(), state
+
+    for transport in (None, "mxfp8_a2a"):
+        config = TrainingConfig(
+            parallelism=Parallelism(num_gpus=4), fsdp_reduce_scatter=transport
+        )
+        expected = replay(config, None)
+        for seed in (11, 29):
+            torch.testing.assert_close(replay(config, seed), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("world", [2, 4])
