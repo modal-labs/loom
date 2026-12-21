@@ -89,7 +89,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
-| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 FSDP4 | 256K / 256K | 209.5 / 221.7 | 17.65% | 5,295 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -288,7 +288,7 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
-    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 262144 \
+    --cp 4 --ep 4 --microbatch-tokens 262144 \
     --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
 ```
 
