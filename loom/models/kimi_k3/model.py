@@ -13,6 +13,7 @@ from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
+from loom.numerics import DType
 
 from ..base import run_layer
 from ..fp4 import FP4Model, MXFP4ExpertBank
@@ -45,6 +46,7 @@ class LatentMoE(nn.Module):
             c.num_experts,
             expert_range,
             activation=MoEActivation.SOFTCAPPED_SWIGLU,
+            activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
         self.routed_expert_up_proj = Linear(d, h, bias=False)
