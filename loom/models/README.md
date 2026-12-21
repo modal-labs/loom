@@ -85,7 +85,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.1 / 103.7 | 16.55% | 1,766 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 32K | 115.2 / 132.4 | 21.03% | 2,244 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 116.1 / 133.8 | 28.46% | 1,392 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
@@ -247,12 +247,12 @@ of pinned memory** for the MXFP8 Engram tables.
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model kimi-k2.6-nvfp4 --weights pretrained --token-file kimi-32k.npz \
-    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768 --activation-checkpointing layer \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 131072 --activation-checkpointing layer \
     --lr 1e-4 --warmup 1 --steps 2
 ```
 
-At 32K, use `--activation-checkpointing preact_mxfp8` to avoid layer replay.
-For 128K, keep `layer`, supply a 128K token file and set `--microbatch-tokens 131072`.
+For 128K / 128K, use a 128K token file. For 32K / 32K, set
+`--microbatch-tokens 32768 --activation-checkpointing preact_mxfp8`.
 
 The [NVIDIA checkpoint](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)
 requires Blackwell and LoRA. The text decoder uses dense MLA with YaRN.
