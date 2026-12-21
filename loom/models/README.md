@@ -70,8 +70,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 225.4 / 228.3 | 19.43% | 17,488 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.5 / 229.7 | 16.43% | 14,311 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.9 / 219.0 | 22.29% | 5,212 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
