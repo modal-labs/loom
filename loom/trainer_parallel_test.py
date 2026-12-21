@@ -244,10 +244,13 @@ def _replicas(rank: int) -> None:
     _compare_single(rank, Parallelism(num_gpus=2, fsdp=2), custom=False)
 
 
+@reference_ep()
 def _rejections(rank: int) -> None:
-    """A request that is bad on one replica is refused on both."""
+    """Reject bad inputs everywhere before FSDP or EP collectives."""
     row = torch.arange(9)[None] + 40
-    config = TrainingConfig(parallelism=Parallelism(num_gpus=2), microbatch_tokens=12)
+    config = TrainingConfig(
+        parallelism=Parallelism(num_gpus=2, fsdp=2), microbatch_tokens=12
+    )
 
     def refuse(trainer: Trainer, bad: dict[str, Microbatch]) -> None:
         for message, microbatch in bad.items():
@@ -268,6 +271,7 @@ def _rejections(rank: int) -> None:
         )
 
     # A single adapter skips grouping.
+    config = TrainingConfig(parallelism=Parallelism(num_gpus=2, ep=2))
     _, model = _pair(lora_rank=4)
     stray = Microbatch(row, adapter_slots=torch.tensor([1]))
     with Trainer(model, config) as trainer:
@@ -280,12 +284,87 @@ def _rejections(rank: int) -> None:
         assert {int(s["step"]) for s in trainer.optimizer.state.values()} == {1}
 
 
+def _uneven(rank: int) -> None:
+    world = dist.get_world_size()
+    layout = Parallelism(num_gpus=world, cp=world // 2)
+    replica = rank // layout.cp
+    serial, model = _pair(lora_adapters=[LoRAConfig(4), LoRAConfig(3)])
+    adam = torch.optim.AdamW(serial.parameters(), eps=1e-4)
+    config = TrainingConfig(
+        parallelism=layout, head_chunk_size=3, microbatch_tokens=None
+    )
+
+    def loss(scores: Tensor, local: dict) -> Tensor:
+        if (mask := local["target_mask"]) is not None:
+            scores = scores.masked_fill(~mask, 0)
+        return -scores.sum()
+
+    with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
+        # Only one CP group enters validation. Its first rank has a bad ID.
+        if replica == 0:
+            bad = Microbatch(torch.tensor([[0, -1 if rank == 0 else 1]]))
+            with pytest.raises(ValueError, match="outside model vocabulary"):
+                trainer.forward(bad)
+
+        # Unequal work, one entirely idle replica, then no work anywhere.
+        rows = [torch.arange(5 + i)[None] + 20 * i for i in range(4)]
+        for steps in (([0, 1], [2]), ([], [3]), ([], [])):
+            for i in steps[replica]:
+                batch = Microbatch(
+                    rows[i], adapter_slots=torch.tensor([i % 2]), sr_seed=i
+                )
+                assert trainer.forward(batch).isfinite().all()
+                trainer.forward_backward(batch, loss_fn=loss)
+
+            adam.zero_grad(set_to_none=True)
+            for i in steps[0] + steps[1]:
+                row = rows[i]
+                logits = serial(row, adapter_slots=torch.full_like(row, i % 2))
+                F.cross_entropy(logits[0, :-1], row[0, 1:], reduction="sum").backward()
+            norm = nn.utils.clip_grad_norm_(serial.parameters(), float("inf"))
+            adam.step()
+            metrics = trainer.optim_step(eps=1e-4)
+            expected = tuple(sorted({i % 2 for i in steps[0] + steps[1]}))
+            assert metrics.updated_slots == expected
+            assert metrics.skipped_slots == ()
+            assert metrics.grad_norm == pytest.approx(norm.item(), rel=3e-5)
+            for name, p in model.named_parameters():
+                if p.requires_grad:
+                    ref = serial.get_parameter(name)
+                    torch.testing.assert_close(p, ref, atol=2e-6, rtol=3e-5)
+                    torch.testing.assert_close(
+                        trainer.optimizer.state[p],
+                        adam.state[ref],
+                        atol=5e-8,
+                        rtol=6e-5,
+                    )
+
+    if layout.cp == 1:
+        # Idle ZeRO-1 owners can reduce FP32 gradients, but have no local
+        # microbatch seed to round their BF16 shard with.
+        with Trainer(build_test_gpt_oss(), config) as trainer:
+            if rank == 0:
+                trainer.forward_backward(Microbatch(rows[0]))
+            assert trainer.optim_step().grad_norm > 0
+        with Trainer(build_test_gpt_oss(dtype=torch.bfloat16), config) as trainer:
+            with pytest.raises(ValueError, match="outside model vocabulary"):
+                trainer.forward_backward(Microbatch(rows[0] if rank else -rows[0]))
+
+
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_uneven_dp_matches_serial(tmp_path: Path, world: int) -> None:
+    run_cpu_workers(_worker, tmp_path, _uneven, world, nprocs=world)
+
+
 @reference_attention()
-def _worker(rank: int, root: Path, scenario: Callable[[int], None]) -> None:
+def _worker(
+    rank: int, root: Path, scenario: Callable[[int], None], world_size: int = 2
+) -> None:
     dist.init_process_group(
         "gloo",
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         init_method=(root / "store").as_uri(),
         timeout=timedelta(seconds=30),
     )

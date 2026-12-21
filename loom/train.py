@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Self
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from .engine import (
@@ -29,7 +30,6 @@ from .engine import (
     _invalid_adapter_slots,
     _lora_batch,
     _moe_replay,
-    _order_step_documents,
     _reduce_and_clip,
     _sft_objective,
     _training_group,
@@ -229,7 +229,18 @@ class Trainer:
 
     MEAN divides each adapter's summed gradients by its global target count.
     SUM keeps the sum and also supports calling backward() directly.
-    RANK_MEAN averages gradients across ranks for a caller-normalized loss_fn.
+    RANK_MEAN averages over all ranks, including idle ones, for a
+    caller-normalized loss_fn.
+
+    Data replicas can process different numbers of microbatches, including
+    zero. CP peers process each microbatch together. EP, FSDP and ZeRO-1
+    with stochastic rounding require matching calls across all ranks.
+    Uneven workloads require models and losses that do not communicate
+    across data replicas during a microbatch.
+
+    Input validation runs within each replica unless all ranks must participate.
+    If a replica rejects a batch, others may have accumulated gradients.
+    Coordinate retries or discard the partial work before calling optim_step.
 
     Without an existing process group, the context creates one for the rest of
     the process, so later contexts need the same num_gpus. Expert-parallel
@@ -362,6 +373,15 @@ class Trainer:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
+        # EP and FSDP communicate during the model call. Stochastic ZeRO-1
+        # uses the last microbatch seed at the step, so no owner can be idle.
+        shards = optimizer.shards if isinstance(optimizer, MasterAdamW) else None
+        synchronize = (
+            isinstance(self.model, FSDPModule)
+            or getattr(self.model, "expert_parallel", None) is not None
+            or any(s.rounding is not None for s in (shards or {}).values())
+        )
+        self._batch_group = self._group if synchronize else self.context_group
         self._optimizer = optimizer
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
@@ -408,14 +428,20 @@ class Trainer:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Expected a Microbatch")
         module, cp = self.model, self.context_group
-        (batch,), order = _order_step_documents(module, [microbatch], cp)
+        # Sorting within one microbatch cannot change the call count.
+        # Only a standalone, repacked optimizer batch needs to negotiate it.
+        batch, order = microbatch, None
+        if batch.adapter_slots is not None:
+            from .batch_order import order_adapter_microbatches
+
+            (batch,), (order,) = order_adapter_microbatches([microbatch])
         prepared = prepare_microbatch(
             batch, cp, pad_token_id=getattr(module, "pad_token_id", 0)
         )
         _validate_inputs(
             module,
             [batch],
-            self._group,
+            self._batch_group,
             length=prepared["input_ids"].numel() * (cp.size() if cp else 1),
             cap=self.config.microbatch_tokens,
         )
@@ -424,7 +450,7 @@ class Trainer:
         routing = _document_routing(module, batch, prepared, cp)
         return (
             prepared,
-            order[0] if order and batch is not microbatch else None,
+            order if batch is not microbatch else None,
             routing,
         )
 
@@ -464,7 +490,6 @@ class Trainer:
         averaging across ranks when using LossReduction.RANK_MEAN.
         The loss can also return a log dictionary alongside its scalar.
         Set Microbatch.sr_seed to replay stochastic rounding.
-        All ranks make the same sequence of calls between updates.
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
@@ -574,6 +599,7 @@ class Trainer:
     ) -> StepMetrics:
         """Normalize and clip each selected slot independently, then clear only those gradients.
 
+        All ranks, including idle replicas, must request the same update.
         Supplied AdamW settings apply to this update only. Omitting slot selects
         all adapters. The reported norm combines finite updates before clipping.
         updated_slots excludes slots with no valid targets across all ranks.

@@ -75,9 +75,15 @@ def _scores(t: Trainer, rank: int, cp: int) -> None:
 
 
 def _updates(t: Trainer, rank: int) -> None:
-    with pytest.raises(ValueError, match="outside model vocabulary"):
-        t.forward_backward(_mixed(700 if rank else 6))
-    assert not t._counts.any()
+    if rank or t.context_group is not None:
+        with pytest.raises(ValueError, match="outside model vocabulary"):
+            t.forward_backward(_mixed(700 if rank else 6))
+        assert not t._counts.any()
+    else:
+        # The independent replica can finish before learning of its peer's error.
+        t.forward_backward(_mixed())
+        assert t._counts.all()
+    t.zero_grad()
 
     buf = torch.tensor([0])
     batch = Microbatch(torch.tensor([[1, 2, 3, 4]]), adapter_slots=buf)
