@@ -95,6 +95,22 @@ def _logprobs_extract(
 
 
 @triton.jit
+def _sum_weights(
+    targets: tl.tensor,
+    upstream: tl.tensor,
+    totals: tl.tensor,
+    K: tl.tensor,
+    BK: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    j = tl.arange(0, BK)
+    idx = row * K + j
+    ids = tl.load(targets + idx, j < K, other=-100)
+    weights = tl.load(upstream + idx, ids != -100, other=0.0)
+    tl.store(totals + row, tl.sum(weights, 0))
+
+
+@triton.jit
 def _logprobs_extract_backward(
     logits: tl.tensor,
     targets: tl.tensor,
@@ -105,8 +121,7 @@ def _logprobs_extract_backward(
     grad_width: tl.constexpr,
     vocab: tl.constexpr,
     tiles: tl.constexpr,
-    K: tl.constexpr,
-    BK: tl.constexpr,
+    SINGLE_TARGET: tl.constexpr,
     BLOCK: tl.constexpr,
     SOFTCAP: tl.constexpr,
     LOGIT_SCALE: tl.constexpr,
@@ -120,16 +135,13 @@ def _logprobs_extract_backward(
         logits + row.to(tl.int64) * stride + col, col < vocab, other=-float("inf")
     ).to(tl.float32)
     p = tl.exp(z - peak) * inv
-    if K == 1:
-        g = tl.load(upstream + row)
+    g = tl.load(upstream + row)
+    if SINGLE_TARGET:
         target = tl.load(targets + row)
         complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
         dx = tl.where(target == -100, 0.0, tl.where(col == target, complement, -p) * g)
     else:
-        j = tl.arange(0, BK)
-        ids = tl.load(targets + row * K + j, j < K, other=-100)
-        weights = tl.load(upstream + row * K + j, j < K, other=0.0)
-        dx = -p * tl.sum(tl.where(ids == -100, 0.0, weights), 0)
+        dx = -p * g
     if SOFTCAP is not None:
         dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
     dx *= LOGIT_SCALE
@@ -141,44 +153,69 @@ def _logprobs_extract_backward(
 
 
 @triton.jit
+def _merge_runs(
+    left_id: tl.tensor,
+    left_sum: tl.tensor,
+    left_other: tl.tensor,
+    right_id: tl.tensor,
+    right_sum: tl.tensor,
+    right_other: tl.tensor,
+) -> tuple[tl.tensor, tl.tensor, tl.tensor]:
+    # In sorted order only the last run can extend into the next block.
+    same = left_id == right_id
+    own = right_sum + tl.where(same, left_sum, 0.0)
+    other = left_other + right_other + tl.where(same, 0.0, left_sum)
+    return right_id, own, other
+
+
+@triton.jit
 def _logprobs_extract_selected_gradients(
     logits: tl.tensor,
     targets: tl.tensor,
+    order: tl.tensor,
     stats: tl.tensor,
     upstream: tl.tensor,
     grad: tl.tensor,
     stride: tl.constexpr,
     grad_width: tl.constexpr,
     vocab: tl.constexpr,
-    K: tl.constexpr,
+    K: tl.tensor,
     BK: tl.constexpr,
     SOFTCAP: tl.constexpr,
     LOGIT_SCALE: tl.constexpr,
 ) -> None:
-    # Fix only the K selected columns. One writer per distinct ID gives a
-    # deterministic sum for repeated targets without atomics or a [T,K,D] mask.
-    i = tl.program_id(0)
-    row = i // K
-    label = tl.load(targets + i)
+    row = tl.program_id(0)
     j = tl.arange(0, BK)
-    ids = tl.load(targets + row * K + j, j < K, other=-100)
-    same = ids == label
-    if (
-        (label >= 0)
-        & (label < vocab)
-        & (tl.sum((same & (j < i % K)).to(tl.int32), 0) == 0)
-    ):
-        weights = tl.load(upstream + row * K + j, j < K, other=0.0)
-        own = tl.sum(tl.where(same, weights, 0.0), 0)
-        other = tl.sum(tl.where((ids != -100) & ~same, weights, 0.0), 0)
-        z = tl.load(logits + row.to(tl.int64) * stride + label).to(tl.float32)
-        peak = tl.load(stats + 3 * row)
-        p = tl.exp(z - peak) * tl.load(stats + 3 * row + 1)
-        complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
-        dx = own * complement - other * p
-        if SOFTCAP is not None:
-            dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
-        tl.store(grad + row.to(tl.int64) * grad_width + label, dx * LOGIT_SCALE)
+    idx = row * K + j
+    ids = tl.load(targets + idx, j < K, other=-100)
+    if order is None:
+        # Up to one warp of candidates, comparing IDs directly avoids a sort.
+        weights = tl.load(upstream + idx, ids != -100, other=0.0)
+        same = ids[:, None] == ids[None, :]
+        own = tl.sum(tl.where(same, weights[None, :], 0.0), 1)
+        other = tl.sum(tl.where(same, 0.0, weights[None, :]), 1)
+        last = tl.max(tl.where(same, j[None, :], -1), 1) == j
+    else:
+        src = tl.load(order + idx, j < K, other=0)
+        weights = tl.load(upstream + row * K + src, ids != -100, other=0.0)
+        # Sum weights outside each run independently so subtracting a
+        # dominant weight cannot erase them.
+        runs = (ids, weights, tl.zeros_like(weights))
+        _, own, before = tl.associative_scan(runs, 0, _merge_runs)
+        _, _, after = tl.associative_scan(runs, 0, _merge_runs, reverse=True)
+        other = before + after
+        last = ids != tl.load(targets + idx + 1, j + 1 < K, other=-100)
+    write = (ids >= 0) & (ids < vocab) & last
+    z = tl.load(logits + row.to(tl.int64) * stride + ids, write, other=0.0).to(
+        tl.float32
+    )
+    peak = tl.load(stats + 3 * row)
+    p = tl.exp(z - peak) * tl.load(stats + 3 * row + 1)
+    complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
+    dx = own * complement - other * p
+    if SOFTCAP is not None:
+        dx *= 1.0 - (z / SOFTCAP) * (z / SOFTCAP)
+    tl.store(grad + row.to(tl.int64) * grad_width + ids, dx * LOGIT_SCALE, write)
 
 
 # Only the grid grows with T. Keep each row's reduction order independent
@@ -246,27 +283,37 @@ def _adjoint(
     k = labels.size(1)
     if not rows:
         return
+    totals = upstream
+    if k > 1:
+        # Compute the shared softmax term once per row, across all vocabulary tiles.
+        totals = upstream.new_empty(rows)
+        _sum_weights[(rows,)](labels, upstream, totals, k, next_power_of_2(k))
     tiles = triton.cdiv(grad.size(1), _BACKWARD_BLOCK)
     _logprobs_extract_backward[(rows * tiles,)](
         logits,
         labels,
         stats,
-        upstream,
+        totals,
         grad,
         logits.stride(0),
         grad.size(1),
         vocab,
         tiles,
-        k,
-        next_power_of_2(k),
+        k == 1,
         _BACKWARD_BLOCK,
         softcap,
         logit_scale,
     )
     if k > 1:
-        _logprobs_extract_selected_gradients[(rows * k,)](
+        sorted_ids, order = labels, None
+        if k > 32:
+            # Sort by token ID once per row. Repeated IDs keep their input order.
+            keys = labels.int() if vocab <= 2**31 else labels
+            sorted_ids, order = keys.sort(dim=1, stable=True)
+        _logprobs_extract_selected_gradients[(rows,)](
             logits,
-            labels,
+            sorted_ids,
+            order,
             stats,
             upstream,
             grad,
@@ -277,7 +324,7 @@ def _adjoint(
             next_power_of_2(k),
             softcap,
             logit_scale,
-            num_warps=1,
+            num_warps=4 if k <= 1024 else 16,
         )
 
 
@@ -304,8 +351,7 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
     """Gather FP32 log probabilities for [T,K] IDs from CUDA logits [T,D].
 
     The output matches target_tokens in shape and order. Repeated IDs accumulate
-    gradients. -100 contributes zero value and gradient. K is intended to be small.
-    Nonzero K can be used for score centering.
+    gradients in a fixed order. -100 contributes zero value and gradient.
     """
     if (
         logits.ndim != 2
