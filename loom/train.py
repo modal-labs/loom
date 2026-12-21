@@ -225,32 +225,37 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
 
 
 class Trainer:
-    """Execute one microbatch at a time and independently update LoRA adapters.
+    """Accumulate gradients over microbatches and choose when to apply them.
 
-    MEAN divides each adapter's summed gradients by its global target count.
-    SUM keeps the sum and also supports calling backward() directly.
-    RANK_MEAN averages over all ranks, including idle ones, for a
-    caller-normalized loss_fn.
+    Inside a `with Trainer(model) as trainer` block, call `forward_backward`
+    once per microbatch. Call `optim_step()` to update all adapters, or
+    `optim_step(slot=i)` to update just one and keep the others' gradients.
 
-    Data replicas can process different numbers of microbatches, including
-    zero. CP peers process each microbatch together. EP, FSDP and ZeRO-1
-    with stochastic rounding require matching calls across all ranks.
-    Uneven workloads require models and losses that do not communicate
-    across data replicas during a microbatch.
+    By default, `MEAN` divides each adapter's total gradient by its number of
+    valid targets across all ranks. Use `SUM` to keep the total or to call
+    `backward()` yourself. If your loss function already normalizes each
+    rank's loss, `RANK_MEAN` averages gradients across ranks, counting idle
+    ranks as zero.
 
-    Input validation runs within each replica unless all ranks must participate.
-    If a replica rejects a batch, others may have accumulated gradients.
-    Coordinate retries or discard the partial work before calling optim_step.
+    Independent data replicas can process different numbers of microbatches.
+    One replica can even go straight to `optim_step()` while another processes
+    several batches. All ranks must call `optim_step()` for the same slots.
+    If one replica rejects a batch, others may already have gradients.
+    Coordinate a retry or call `zero_grad()` on all replicas to start over.
 
-    Without an existing process group, the context creates one for the rest of
-    the process, so later contexts need the same num_gpus. Expert-parallel
-    loaders read only the local shard when the group exists before
-    build_model, as it does inside training_device().
+    Context-parallel ranks split each microbatch and process it together.
+    With EP, FSDP or ZeRO-1 with stochastic rounding, all ranks must make
+    matching calls. The same applies if a custom model or loss communicates
+    across replicas during a microbatch.
 
-    Without EP or FSDP, replicas start from rank 0's weights, and
-    broadcast_buffers also copies rank 0's buffers, once, when the context
-    starts. A model whose forward updates a buffer keeps it synchronized
-    itself. EP and FSDP ranks keep the weights and buffers they were built with.
+    For multi-GPU training, the first trainer creates a process group if needed.
+    Later trainers reuse it and need the same `num_gpus`. For expert parallelism,
+    call `build_model` inside `training_device()` so each rank loads only its shard.
+
+    At startup, replicas copy rank 0's weights and, by default, its buffers.
+    Set `broadcast_buffers=False` to skip the buffer copy. The model must keep
+    later buffer changes in sync. EP and FSDP ranks keep their own initial
+    weights and buffers.
     """
 
     def __init__(
