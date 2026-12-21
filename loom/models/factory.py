@@ -95,8 +95,10 @@ def build_model(
 
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
-    Set max_lora_config to reserve num_adapters empty slots with a rank ceiling
-    and a set of projections. max_lora_rank reserves all preset targets.
+
+    To add adapters later, reserve space with num_adapters and max_lora_rank.
+    Use max_lora_config instead of max_lora_rank if you also want to limit
+    which layers adapters can train.
 
     For a pretrained preset, pass directory to load a local snapshot of the
     checkpoint. Without it, Loom downloads the preset's pinned revision.
