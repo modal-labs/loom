@@ -169,20 +169,20 @@ Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapt
 
 We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 
-| GPUs | Tokens/GPU | MoE | Peak GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| GPUs | Tokens/GPU | MoE | Peak HBM (GiB/GPU) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 26.8 | 21.58% | 28,130 | 13,811 |
-| 2× B300 | 8,192 | Graph | 30.7 | 28.37% | 36,983 | 27,188 |
-| 2× B300 | 16,384 | Graph | 38.3 | 33.09% | 43,123 | 40,680 |
-| 2× B300 | 32,768 | Eager | 76.4 | 37.07% | 48,316 | 48,093 |
-| 2× B300 | 65,536 | Eager | 129.0 | 38.90% | 50,698 | 50,650 |
-| 2× GB200 | 4,096 | Graph | 26.8 | 17.13% | 24,811 | 11,065 |
-| 2× GB200 | 8,192 | Graph | 30.7 | 25.45% | 36,860 | 21,642 |
-| 2× GB200 | 16,384 | Graph | 38.3 | 30.11% | 43,606 | 37,034 |
-| 2× GB200 | 32,768 | Eager | 76.4 | 33.34% | 48,279 | 48,575 |
-| 2× GB200 | 65,536 | Eager | 129.0 | 35.85% | 51,911 | 51,829 |
+| 2× B300 | 4,096 | Graph | 22.6 / 25.8 | 24.95% | 32,516 | 26,422 |
+| 2× B300 | 8,192 | Graph | 29.0 / 33.7 | 30.52% | 39,784 | 38,241 |
+| 2× B300 | 16,384 | Graph | 41.7 / 47.0 | 35.41% | 46,150 | 48,339 |
+| 2× B300 | 32,768 | Eager | 62.9 / 72.9 | 39.82% | 51,904 | 51,836 |
+| 2× B300 | 65,536 | Eager | 110.3 / 123.3 | 41.75% | 54,411 | 54,850 |
+| 2× GB200 | 4,096 | Graph | 22.6 / 25.6 | 17.15% | 24,830 | 13,684 |
+| 2× GB200 | 8,192 | Graph | 29.0 / 33.4 | 25.78% | 37,327 | 26,036 |
+| 2× GB200 | 16,384 | Graph | 41.7 / 46.7 | 32.37% | 46,871 | 40,038 |
+| 2× GB200 | 32,768 | Eager | 62.9 / 71.4 | 33.31% | 48,238 | 48,010 |
+| 2× GB200 | 65,536 | Eager | 110.3 / 122.5 | 38.86% | 56,274 | 56,743 |
 
-Each pair used the same host and training state with graphs resident.
+Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory.
 
 ## Configuration
 
