@@ -147,6 +147,17 @@ trainer.optim_step(slot=0)
 save.wait()  # Files are ready. Writer errors propagate to every rank.
 ```
 
+For an in-memory checkpoint, capture a detached CPU `LoRASnapshot`. It contains the native config, weights at the active rank in global expert order, and optional per-parameter Adam state. The B factors retain Loom's live `alpha / rank` scaling for exact replay.
+
+```python
+# Single process, with two slots reserved.
+snapshot = trainer.capture_adapter(slot=0, optimizer_state=True)
+assert snapshot is not None
+trainer.restore_adapter(snapshot, slot=1)
+```
+
+In distributed training, all ranks call capture and only rank zero receives the snapshot. Supply the same complete snapshot on every rank when calling restore. Loom validates it before replacing the slot and clearing its pending gradients. A weights-only snapshot starts fresh Adam state.
+
 ## Benchmarking
 
 Loom's benchmark replays one batch, with microbatch packing and uniform random document sizes up to the context length.
