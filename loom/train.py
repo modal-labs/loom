@@ -60,7 +60,13 @@ DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
 class LossReduction(StrEnum):
-    """How to combine accumulated gradients at the optimizer step."""
+    """How `optim_step` combines gradients across microbatches and ranks.
+
+    `MEAN` (default) gives every valid target equal weight within its adapter.
+    `SUM` keeps the total gradient. Use it when calling `backward()` directly.
+    `RANK_MEAN` gives each rank equal weight, counting idle ranks as zero.
+    It requires a custom loss that normalizes each rank's contribution.
+    """
 
     MEAN = "mean"
     SUM = "sum"
@@ -225,37 +231,21 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
 
 
 class Trainer:
-    """Accumulate gradients over microbatches and choose when to apply them.
+    """Train a model or its LoRA adapters one microbatch at a time.
 
-    Inside a `with Trainer(model) as trainer` block, call `forward_backward`
-    once per microbatch. Call `optim_step()` to update all adapters, or
-    `optim_step(slot=i)` to update just one and keep the others' gradients.
+    `forward_backward` accumulates gradients. `optim_step` applies them.
 
-    By default, `MEAN` divides each adapter's total gradient by its number of
-    valid targets across all ranks. Use `SUM` to keep the total or to call
-    `backward()` yourself. If your loss function already normalizes each
-    rank's loss, `RANK_MEAN` averages gradients across ranks, counting idle
-    ranks as zero.
+        with Trainer(model) as trainer:
+            for batch in local_batches:
+                trainer.forward_backward(batch)
+            trainer.optim_step()
 
-    Independent data replicas can process different numbers of microbatches.
-    One replica can even go straight to `optim_step()` while another processes
-    several batches. All ranks must call `optim_step()` for the same slots.
-    If one replica rejects a batch, others may already have gradients.
-    Coordinate a retry or call `zero_grad()` on all replicas to start over.
+    Independent data replicas can have different numbers of microbatches.
+    Even if `local_batches` is empty, call `optim_step()` so this replica
+    receives the update from the others.
 
-    Context-parallel ranks split each microbatch and process it together.
-    With EP, FSDP or ZeRO-1 with stochastic rounding, all ranks must make
-    matching calls. The same applies if a custom model or loss communicates
-    across replicas during a microbatch.
-
-    For multi-GPU training, the first trainer creates a process group if needed.
-    Later trainers reuse it and need the same `num_gpus`. For expert parallelism,
-    call `build_model` inside `training_device()` so each rank loads only its shard.
-
-    At startup, replicas copy rank 0's weights and, by default, its buffers.
-    Set `broadcast_buffers=False` to skip the buffer copy. The model must keep
-    later buffer changes in sync. EP and FSDP ranks keep their own initial
-    weights and buffers.
+    To update just one adapter, call `optim_step(slot=i)` on every rank.
+    The other adapters keep their accumulated gradients.
     """
 
     def __init__(
@@ -267,6 +257,16 @@ class Trainer:
         broadcast_buffers: bool = True,
         loss_reduction: LossReduction = LossReduction.MEAN,
     ) -> None:
+        """Set up training when entering the context.
+
+        See `LossReduction` for how to scale gradients. In multi-GPU runs,
+        the trainer reuses the process group or creates one for the lifetime
+        of the process. Later trainers must use the same `num_gpus`.
+
+        Replicas start with rank 0's weights. `broadcast_buffers=True` also
+        copies its buffers once. The model handles later buffer updates.
+        EP and FSDP ranks keep their initial weights and buffers.
+        """
         self.loss_reduction = LossReduction(loss_reduction)
         self.model = model
         self.config = config
@@ -495,6 +495,14 @@ class Trainer:
         averaging across ranks when using LossReduction.RANK_MEAN.
         The loss can also return a log dictionary alongside its scalar.
         Set Microbatch.sr_seed to replay stochastic rounding.
+
+        Context-parallel ranks process each microbatch together. All ranks
+        must make matching calls with EP, FSDP or stochastic ZeRO-1, or if
+        the model or loss communicates across replicas during a microbatch.
+
+        Independent replicas validate inputs locally. If one rejects a batch,
+        others may have accumulated gradients. Coordinate a retry or call
+        `zero_grad()` on all replicas before starting over.
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
@@ -860,7 +868,11 @@ def _restore_scores(
 
 @contextmanager
 def training_device() -> Generator[torch.device]:
-    """Bind this worker to its device and initialize the torchrun process group."""
+    """Bind this worker to its device and initialize the torchrun process group.
+
+    For expert parallelism, call `build_model` inside this context so each
+    rank can load just its own shard.
+    """
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     require_training_gpu(device)
     torch.cuda.set_device(device)
