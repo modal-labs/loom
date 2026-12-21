@@ -58,7 +58,7 @@ def _compare(
         run = partial(scan, *local, group=group, widths=widths)
         out = run()
         actual = torch.autograd.grad(out, local, dy[:, part])
-        replay = run()
+        replay = run(recompute_gdp=True)
         repeated = torch.autograd.grad(replay, local, dy[:, part])
         _assert_bits(out, expected[:, part])
         _assert_bits(replay, out)

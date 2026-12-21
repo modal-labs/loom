@@ -23,7 +23,7 @@ from .qwen3_5.sparse import Qwen3_5Moe
 
 def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
     if case == "mistral5":
-        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="*E"))
+        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="ME*E"))
     if case == "qwen":
         from transformers import Qwen3_5MoeTextConfig
 
@@ -59,7 +59,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
         )
     )
     if case == "recurrent":
-        # Each invocation of the same frozen bank needs its own activations.
+        # The same bank runs twice with different activations.
         model.set_submodule("model.layers.1.mlp.experts", model.expert_banks()[0])
     return model
 

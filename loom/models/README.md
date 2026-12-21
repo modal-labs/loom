@@ -39,56 +39,59 @@ expert assignments so routing skew doesn't increase saved preactivation memory.
 
 ## LoRA performance
 
-These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) used
-rank-32 LoRA and about a million input tokens per step. Timing includes
-forward, backward and AdamW after warmup. MFU counts unpadded model FLOPs
-against dense BF16 peak.
+These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) use
+rank-32 LoRA and 1 million input tokens per step. Timing includes forward,
+backward and AdamW after warmup. MFU counts unpadded model FLOPs against
+dense BF16 peak.
 
-Document lengths are roughly uniform in `[512, context]`. Kimi, GLM and
-Mistral 5 use Project Gutenberg excerpts. The other models use ShareGPT.
-The microbatch size bounds the context length, subject to the checkpoint limit.
+The Peak HBM column reports the highest `torch.cuda.max_memory_allocated()`
+and `torch.cuda.max_memory_reserved()` across GPUs, in that order.
+Reserved memory includes CUDA graph pools.
+
+“Batch” means microbatch size, which bounds the maximum context length
+supported by the trainer.
 
 ### Saved preactivations
 
 These runs use `--activation-checkpointing preact_mxfp8` (default), which saves
 attention data and MoE/MLP intermediates to avoid recompute.
 
-| Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 105.6 | 40.41% | 42,671 |
-| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 185.6 | 37.33% | 27,233 |
-| [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 | 45.03% | 28,248 |
-| [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 | 44.55% | 27,946 |
-| [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 | 44.94% | 20,160 |
-| [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 216.3 | 44.68% | 20,042 |
-| [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 | 35.12% | 30,253 |
-| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 169.7 | 25.21% | 24,201 |
-| [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 | 16.80% | 15,125 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 192.1 | 23.22% | 6,322 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 212.9 | 22.41% | 2,392 |
-| [Mistral 5 Nano](mistral5/) | 4× B300 | CP4 EP4 | 96K / 64K | 186.7 | 13.15% | 11,454 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 193.7 | 20.44% | 4,781 |
-| [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 | 50.03% | 9,694 |
-| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 | 46.76% | 8,661 |
+| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 105.6 / 117.6 | 40.41% | 42,671 |
+| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 185.6 / 199.3 | 37.33% | 27,233 |
+| [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 / 168.9 | 45.03% | 28,248 |
+| [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 / 165.5 | 44.55% | 27,946 |
+| [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 / 224.6 | 44.94% | 20,160 |
+| [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 216.3 / 220.9 | 44.68% | 20,042 |
+| [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
+| [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
+| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 / 169.1 | 16.80% | 15,125 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 215.8 / 228.5 | 22.10% | 2,358 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
 ### Whole-layer checkpointing
 
 These runs use `--activation-checkpointing layer`, which only saves residuals of
 each layer for the backward pass. This reduces long-context memory usage.
 
-| Model | GPUs | Parallelism | Microbatch / context | Peak GiB/GPU | MFU | Tokens/s/GPU |
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 | 18.87% | 5,510 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.1 | 16.55% | 1,766 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 116.1 | 28.46% | 1,392 |
-| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 | 21.29% | 653 |
-| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 | 19.82% | 1,099 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 | 17.05% | 1,827 |
-| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 | 16.83% | 5,048 |
-| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 | 36.91% | 4,262 |
+| [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.1 / 103.7 | 16.55% | 1,766 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 116.1 / 133.8 | 28.46% | 1,392 |
+| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
+| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 / 166.5 | 16.83% | 5,048 |
+| [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
@@ -176,16 +179,14 @@ projection from its BF16 input to compute router gradients.
 
 These runs use BF16 training with pretrained weights on eight B300s,
 FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
-synthetic tokens in two microbatches per GPU. MFU includes AdamW and uses
-the mean duration of five steps after two warmups. Peak memory is the
-maximum allocated by PyTorch on any rank.
+synthetic tokens in two microbatches per GPU. MFU includes AdamW.
 
-| CP | Microbatch cap / longest document | Peak GiB/GPU | Step ms | MFU | Tokens/s/GPU |
+| CP | Batch / context | Peak HBM (GiB) | Step ms | MFU | Tokens/s/GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 32,768 / 32,768 | 235.4 | 3,531 | 17.44% | 18,558 |
-| 2 | 65,536 / 65,536 | 236.8 | 3,706 | 16.66% | 17,683 |
-| 4 | 139,264 / 64,512 | 248.1 | 3,774 | 16.35% | 17,363 |
-| 8 | 262,144 / 64,512 | 241.3 | 3,873 | 15.93% | 16,919 |
+| 1 | 32,768 / 32,768 | 235.4 / 241.7 | 3,531 | 17.44% | 18,558 |
+| 2 | 65,536 / 65,536 | 236.8 / 242.9 | 3,706 | 16.66% | 17,683 |
+| 4 | 139,264 / 64,512 | 248.1 / 254.7 | 3,774 | 16.35% | 17,363 |
+| 8 | 262,144 / 64,512 | 241.3 / 247.8 | 3,873 | 15.93% | 16,919 |
 
 CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
 of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
@@ -318,9 +319,9 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 
 ```bash
 export LOOM_HF_VOLUME=your-hf-cache
-LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
+LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 4 --ep 4 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
+    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \

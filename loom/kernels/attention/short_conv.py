@@ -291,7 +291,7 @@ def short_conv(
 
 
 @triton.jit
-def _silu_qkv(
+def _qkv_conv(
     X: tl.tensor,
     Halo: tl.tensor,
     Pos: tl.tensor,
@@ -306,6 +306,7 @@ def _silu_qkv(
     K_WIDTH: tl.constexpr,
     TAPS: tl.constexpr,
     BACKWARD: tl.constexpr,
+    SILU: tl.constexpr,
     Tiles: tl.tensor,
     ROWS: tl.constexpr,
     DIM: tl.constexpr,
@@ -325,7 +326,7 @@ def _silu_qkv(
         first -= TAPS - 1
 
     # Keep the overlapping windows in registers. In backward each source
-    # row contributes to TAPS later outputs, with one SiLU derivative per row.
+    # row contributes to TAPS later outputs.
     weights = ()
     for i in tl.static_range(TAPS):
         weights += (tl.load(Weight + col * TAPS + i).to(tl.float32),)
@@ -337,9 +338,11 @@ def _silu_qkv(
         valid = (row >= 0) & (row < count)
         if BACKWARD:
             dy = tl.load(ptr + idx * stride + local, valid, 0.0).to(tl.float32)
-            z = tl.load(Pre + idx * WIDTH + col, valid, 0.0).to(tl.float32)
-            gate = tl.sigmoid(z)
-            value = dy * gate * (1.0 + z * (1.0 - gate))
+            value = dy
+            if SILU:
+                z = tl.load(Pre + idx * WIDTH + col, valid, 0.0).to(tl.float32)
+                gate = tl.sigmoid(z)
+                value = dy * gate * (1.0 + z * (1.0 - gate))
         else:
             value = tl.load(X + idx * WIDTH + col, valid, 0.0).to(tl.float32)
             if Halo is not None:
@@ -377,7 +380,9 @@ def _silu_qkv(
             else:
                 if Pre is not None:
                     tl.store(Pre + idx * WIDTH + col, acc, valid)
-                tl.store(ptr + idx * stride + local, acc * tl.sigmoid(acc), valid)
+                if SILU:
+                    acc = acc * tl.sigmoid(acc)
+                tl.store(ptr + idx * stride + local, acc, valid)
 
 
 def _run_qkv(
@@ -391,6 +396,7 @@ def _run_qkv(
     pre: Tensor | None,
     *,
     backward: bool,
+    silu: bool,
     documents: tuple[int, ...],
 ) -> None:
     batch, tokens, width = x.shape
@@ -401,7 +407,7 @@ def _run_qkv(
     tiles = _tiles(documents, rows, extra, x.device) if documents else None
     strips = len(tiles) if tiles is not None else triton.cdiv(tokens + extra, rows)
     grid = ((width // dim) * strips, batch)
-    _silu_qkv[grid](
+    _qkv_conv[grid](
         x,
         halo,
         positions,
@@ -416,6 +422,7 @@ def _run_qkv(
         k.size(-1),
         taps,
         backward,
+        silu,
         tiles,
         rows,
         dim,
@@ -428,7 +435,7 @@ class _QKVContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
 
 
 class QKVConv(Function):
-    """Depthwise SiLU convolution with frozen taps and contiguous scan inputs."""
+    """Depthwise convolution with frozen taps and optional fused SiLU."""
 
     @staticmethod
     def forward(
@@ -438,6 +445,7 @@ class QKVConv(Function):
         weight: Tensor,
         widths: tuple[int, int, int],
         exchange: HaloExchange,
+        silu: bool,
     ) -> tuple[Tensor, Tensor, Tensor]:
         ctx.exchange = exchange
         halo = exchange.fetch(x)
@@ -446,7 +454,7 @@ class QKVConv(Function):
         if not exchange.widths:
             positions = positions.expand(x.shape[:2]).contiguous()
         q, k, v = (x.new_empty(*x.shape[:2], width) for width in widths)
-        pre = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+        pre = torch.empty_like(x) if silu and ctx.needs_input_grad[0] else None
         _run_qkv(
             x,
             halo,
@@ -457,6 +465,7 @@ class QKVConv(Function):
             v,
             pre,
             backward=False,
+            silu=silu,
             documents=exchange.widths,
         )
         ctx.save_for_backward(positions, weight, pre)
@@ -467,8 +476,7 @@ class QKVConv(Function):
         ctx: _QKVContext, dq: Tensor, dk: Tensor, dv: Tensor
     ) -> tuple[Tensor | None, ...]:
         positions, weight, pre = ctx.saved_tensors
-        assert pre is not None
-        dx = torch.empty_like(pre)
+        dx = dq.new_empty(*dq.shape[:2], weight.size(0))
         dh = ctx.exchange.empty_grad(dx)
         _run_qkv(
             dx,
@@ -480,7 +488,8 @@ class QKVConv(Function):
             dv.contiguous(),
             pre,
             backward=True,
+            silu=pre is not None,
             documents=ctx.exchange.widths,
         )
         ctx.exchange.add_grad(dx, dh)
-        return dx, None, None, None, None
+        return dx, None, None, None, None, None

@@ -40,5 +40,5 @@ def test_packed_gdp() -> None:
     actual = run(layer.cuda(), x.cuda())
     for got, ref in zip(actual, expected, strict=True):
         assert (got.float().cpu() - ref).norm() < 0.05 * ref.norm()
-    layer.recompute_gate = True
+    layer.checkpoint_preactivations = True
     torch.testing.assert_close(run(layer, x.cuda()), actual, atol=0, rtol=0)
