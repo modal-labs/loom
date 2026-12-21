@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Self
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from .engine import (
@@ -29,7 +30,6 @@ from .engine import (
     _invalid_adapter_slots,
     _lora_batch,
     _moe_replay,
-    _order_step_documents,
     _reduce_and_clip,
     _sft_objective,
     _training_group,
@@ -60,7 +60,13 @@ DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
 class LossReduction(StrEnum):
-    """How to combine accumulated gradients at the optimizer step."""
+    """How `optim_step` combines gradients across microbatches and ranks.
+
+    `MEAN` (default) gives every valid target equal weight within its adapter.
+    `SUM` keeps the total gradient. Use it when calling `backward()` directly.
+    `RANK_MEAN` gives each rank equal weight, counting idle ranks as zero.
+    It requires a custom loss that normalizes each rank's contribution.
+    """
 
     MEAN = "mean"
     SUM = "sum"
@@ -225,21 +231,21 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
 
 
 class Trainer:
-    """Execute one microbatch at a time and independently update LoRA adapters.
+    """Train a model or its LoRA adapters one microbatch at a time.
 
-    MEAN divides each adapter's summed gradients by its global target count.
-    SUM keeps the sum and also supports calling backward() directly.
-    RANK_MEAN averages gradients across ranks for a caller-normalized loss_fn.
+    `forward_backward` accumulates gradients. `optim_step` applies them.
 
-    Without an existing process group, the context creates one for the rest of
-    the process, so later contexts need the same num_gpus. Expert-parallel
-    loaders read only the local shard when the group exists before
-    build_model, as it does inside training_device().
+        with Trainer(model) as trainer:
+            for batch in local_batches:
+                trainer.forward_backward(batch)
+            trainer.optim_step()
 
-    Without EP or FSDP, replicas start from rank 0's weights, and
-    broadcast_buffers also copies rank 0's buffers, once, when the context
-    starts. A model whose forward updates a buffer keeps it synchronized
-    itself. EP and FSDP ranks keep the weights and buffers they were built with.
+    Independent data replicas can have different numbers of microbatches.
+    Even if `local_batches` is empty, call `optim_step()` so this replica
+    receives the update from the others.
+
+    To update just one adapter, call `optim_step(slot=i)` on every rank.
+    The other adapters keep their accumulated gradients.
     """
 
     def __init__(
@@ -251,6 +257,16 @@ class Trainer:
         broadcast_buffers: bool = True,
         loss_reduction: LossReduction = LossReduction.MEAN,
     ) -> None:
+        """Set up training when entering the context.
+
+        See `LossReduction` for how to scale gradients. In multi-GPU runs,
+        the trainer reuses the process group or creates one for the lifetime
+        of the process. Later trainers must use the same `num_gpus`.
+
+        Replicas start with rank 0's weights. `broadcast_buffers=True` also
+        copies its buffers once. The model handles later buffer updates.
+        EP and FSDP ranks keep their initial weights and buffers.
+        """
         self.loss_reduction = LossReduction(loss_reduction)
         self.model = model
         self.config = config
@@ -362,6 +378,15 @@ class Trainer:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
+        # EP and FSDP communicate during the model call. Stochastic ZeRO-1
+        # uses the last microbatch seed at the step, so no owner can be idle.
+        shards = optimizer.shards if isinstance(optimizer, MasterAdamW) else None
+        synchronize = (
+            isinstance(self.model, FSDPModule)
+            or getattr(self.model, "expert_parallel", None) is not None
+            or any(s.rounding is not None for s in (shards or {}).values())
+        )
+        self._batch_group = self._group if synchronize else self.context_group
         self._optimizer = optimizer
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
@@ -408,14 +433,20 @@ class Trainer:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Expected a Microbatch")
         module, cp = self.model, self.context_group
-        (batch,), order = _order_step_documents(module, [microbatch], cp)
+        # Sorting within one microbatch cannot change the call count.
+        # Only a standalone, repacked optimizer batch needs to negotiate it.
+        batch, order = microbatch, None
+        if batch.adapter_slots is not None:
+            from .batch_order import order_adapter_microbatches
+
+            (batch,), (order,) = order_adapter_microbatches([microbatch])
         prepared = prepare_microbatch(
             batch, cp, pad_token_id=getattr(module, "pad_token_id", 0)
         )
         _validate_inputs(
             module,
             [batch],
-            self._group,
+            self._batch_group,
             length=prepared["input_ids"].numel() * (cp.size() if cp else 1),
             cap=self.config.microbatch_tokens,
         )
@@ -424,7 +455,7 @@ class Trainer:
         routing = _document_routing(module, batch, prepared, cp)
         return (
             prepared,
-            order[0] if order and batch is not microbatch else None,
+            order if batch is not microbatch else None,
             routing,
         )
 
@@ -464,7 +495,14 @@ class Trainer:
         averaging across ranks when using LossReduction.RANK_MEAN.
         The loss can also return a log dictionary alongside its scalar.
         Set Microbatch.sr_seed to replay stochastic rounding.
-        All ranks make the same sequence of calls between updates.
+
+        Context-parallel ranks process each microbatch together. All ranks
+        must make matching calls with EP, FSDP or stochastic ZeRO-1, or if
+        the model or loss communicates across replicas during a microbatch.
+
+        Independent replicas validate inputs locally. If one rejects a batch,
+        others may have accumulated gradients. Coordinate a retry or call
+        `zero_grad()` on all replicas before starting over.
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
@@ -574,6 +612,7 @@ class Trainer:
     ) -> StepMetrics:
         """Normalize and clip each selected slot independently, then clear only those gradients.
 
+        All ranks, including idle replicas, must request the same update.
         Supplied AdamW settings apply to this update only. Omitting slot selects
         all adapters. The reported norm combines finite updates before clipping.
         updated_slots excludes slots with no valid targets across all ranks.
@@ -829,7 +868,11 @@ def _restore_scores(
 
 @contextmanager
 def training_device() -> Generator[torch.device]:
-    """Bind this worker to its device and initialize the torchrun process group."""
+    """Bind this worker to its device and initialize the torchrun process group.
+
+    For expert parallelism, call `build_model` inside this context so each
+    rank can load just its own shard.
+    """
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     require_training_gpu(device)
     torch.cuda.set_device(device)

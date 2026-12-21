@@ -711,7 +711,7 @@ def _validate_inputs(
     length: int = 0,
     cap: int | None = None,
 ) -> list[int]:
-    """Reject invalid requests on every rank before model collectives or GPU indexing."""
+    """Reject invalid inputs across the group before model collectives or GPU indexing."""
     adapters = getattr(model, "lora_adapters", ())
     invalid = (
         _invalid_adapter_slots(batches, adapters)

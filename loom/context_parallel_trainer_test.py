@@ -33,7 +33,7 @@ from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import GptOss
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
-from loom.train import Trainer, TrainingConfig, step_utilization
+from loom.train import Trainer, step_utilization
 from loom.training_state import TrainingState
 
 _ADAPTERS = (
@@ -299,8 +299,7 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     # A document passed alone and in a pack must route the same expert rows,
     # including its masked padding after the recurrent stack's CP exchange.
     model = build_test_gpt_oss(lora_adapters=_ADAPTERS, dtype=torch.bfloat16)
-    runner = Trainer(model, TrainingConfig(parallelism=Parallelism(num_gpus=2, cp=2)))
-    runner.context_group = group
+    runner = Trainer._from_prepared(model, None, context_group=group)
     plain, _, _ = runner._prepare_batch(Microbatch(ids, valid))
     single, _, _ = runner._prepare_batch(
         Microbatch(ids, valid, packed=PackedDocuments.from_lengths((9,), "cpu"))
