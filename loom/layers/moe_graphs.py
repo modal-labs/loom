@@ -206,7 +206,10 @@ def _borrow(address: int, size: int, device: torch.device) -> Tensor:
     # The graphs own the pool for the lifetime of the pair. Keeping the
     # original tensors alive would prevent recycling their blocks at capture.
     storage = torch._C._construct_storage_from_data_pointer(address, device, size)
-    return torch.empty(0, dtype=torch.uint8, device=device).set_(storage)
+    # Copy whole words when possible. This widens the foreach loads and
+    # stores without converting the underlying activations.
+    dtype = torch.int32 if size % 4 == 0 else torch.uint8
+    return torch.empty(0, dtype=dtype, device=device).set_(storage)
 
 
 @dataclass(slots=True)
