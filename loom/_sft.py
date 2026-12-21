@@ -210,13 +210,8 @@ def train_step(
     clock = _Clock(device)
     clock.sync()  # Exclude prior work such as input preparation.
     start = perf_counter()
-    count = sum(
-        batch["target_mask"].sum()
-        if batch["target_mask"] is not None
-        else batch["target_ids"].numel()
-        for batch in batches
-    )
-    target_tokens = _validate_inputs(model, microbatches, group, count=count)
+    counts = _validate_inputs(model, microbatches, group, prepared=batches)
+    target_tokens = sum(counts)
     if target_tokens == 0:
         raise ValueError(
             "an optimizer step needs at least one selected next-token target"
@@ -254,6 +249,15 @@ def train_step(
         del loss
         losses.append(value)
     with measure("optimizer"):
+        if 0 in counts:
+            from .adapters import parameters_by_slot
+
+            # A zero gradient still advances Adam momentum and weight decay.
+            slots = parameters_by_slot(model, optimizer)
+            for count, params in zip(counts, slots, strict=True):
+                if not count:
+                    for p in params:
+                        p.grad = None
         parameters = [
             p
             for g in optimizer.param_groups

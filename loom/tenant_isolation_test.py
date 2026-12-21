@@ -12,7 +12,14 @@ import torch.distributed as dist
 from safetensors.torch import load_file
 from torch import Tensor
 
-from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import (
+    LoRAConfig,
+    LossReduction,
+    Microbatch,
+    Parallelism,
+    Trainer,
+    TrainingConfig,
+)
 from loom._sft import sft_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import PackedDocuments
@@ -93,6 +100,7 @@ def _updates(t: Trainer, rank: int) -> None:
         grad.fill_(float("nan"))
     metrics = t.optim_step(max_grad_norm=0.5)
     assert metrics.skipped_slots == (1,)
+    assert metrics.updated_slots == (0,)
     assert 0 < metrics.grad_norm < float("inf")
     assert any(
         not torch.equal(u, v) for u, v in zip(prev[0], _state(t, 0), strict=True)
@@ -190,3 +198,44 @@ def test_standalone_step_rejects_bad_gradients() -> None:
             sft_step(t, [batch])
         assert not t.optimizer.state and torch.equal(initial, p)
         assert sft_step(t, [batch]).grad_norm > 0
+
+
+@pytest.mark.parametrize("reduction", list(LossReduction))
+@reference_attention()
+def test_masked_update_preserves_momentum(reduction: LossReduction) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    ids = torch.arange(6)[None]
+    valid = Microbatch(ids)
+    masked = Microbatch(ids, loss_mask=torch.zeros_like(ids, dtype=torch.bool))
+    with Trainer(model, loss_reduction=reduction) as trainer:
+        trainer.forward_backward(valid, loss_fn=lambda logits, _: logits.square().sum())
+        assert trainer.optim_step().updated_slots == (0,)
+        before = _state(trainer, 0)
+
+        def zero(logits: Tensor, _: dict) -> Tensor:
+            return logits.sum() * 0
+
+        trainer.forward_backward(masked, loss_fn=zero)
+        assert trainer.optim_step(weight_decay=0.1).updated_slots == ()
+        torch.testing.assert_close(_state(trainer, 0), before, atol=0, rtol=0)
+        trainer.forward_backward(valid, loss_fn=zero)
+        trainer.forward_backward(masked, loss_fn=zero)
+        metrics = trainer.optim_step()
+        assert metrics.grad_norm == 0 and metrics.updated_slots == (0,)
+        assert any(
+            not torch.equal(a, b)
+            for a, b in zip(before, _state(trainer, 0), strict=True)
+        )
+
+
+@reference_attention()
+def test_standalone_skips_only_the_masked_slot() -> None:
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(4), LoRAConfig(2)])
+    ids = torch.arange(12).view(2, 6)
+    slots = torch.tensor([0, 1])
+    with Trainer(model) as trainer:
+        sft_step(trainer, [Microbatch(ids, adapter_slots=slots)])
+        before = _state(trainer, 1)
+        batch = Microbatch(ids, loss_mask=ids < 6, adapter_slots=slots)
+        assert sft_step(trainer, [batch]).target_tokens == 5
+        torch.testing.assert_close(_state(trainer, 1), before, atol=0, rtol=0)

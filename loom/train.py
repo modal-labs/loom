@@ -22,6 +22,7 @@ from torch.distributed.tensor import DTensor
 from .engine import (
     Microbatch,
     StepMetrics,
+    _count_targets,
     _deterministic_training,
     _document_routing,
     _forward_batch,
@@ -472,15 +473,10 @@ class Trainer:
         # Local gradients wait for their slot's update. FSDP reduces its
         # DTensor parameters in backward.
         batch, _, routing = self._prepare_batch(microbatch)
-        counts = (
-            None
-            if self.loss_reduction is LossReduction.RANK_MEAN
-            else _count_targets(batch, len(self._params))
-        )
+        counts = _count_targets(batch, len(self._params))
         model_batch = _lora_batch(batch, routing)
         with _moe_replay(self.model, microbatch.sr_seed):
             if loss_fn is None:
-                assert counts is not None
                 loss, value = _sft_objective(
                     self.model, model_batch, self.head_chunk_size, 1.0
                 )
@@ -491,8 +487,7 @@ class Trainer:
                 )
                 result = loss_fn(output, batch)
             log = _backward(result)
-        if counts is not None:
-            self._counts.add_(counts)
+        self._counts.add_(counts)
         if self.loss_reduction is LossReduction.SUM:
             self._native_slots.update(microbatch._slots or (0,))
         return log
@@ -559,11 +554,12 @@ class Trainer:
                     for i in sorted(selected)
                     if (targets[i] if native[i] else gradients[i])
                 }
-        elif self.loss_reduction is LossReduction.MEAN:
+        else:
             targets = self._counts.tolist()
+        active = [i for i in sorted(selected) if targets[i]]
         if self.loss_reduction is LossReduction.RANK_MEAN:
-            return dict.fromkeys(sorted(selected), 1.0)
-        return {i: world / targets[i] for i in sorted(selected) if targets[i]}
+            return dict.fromkeys(active, 1.0)
+        return {i: world / targets[i] for i in active}
 
     @_deterministic_training()
     def optim_step(
@@ -580,6 +576,7 @@ class Trainer:
 
         Supplied AdamW settings apply to this update only. Omitting slot selects
         all adapters. The reported norm combines finite updates before clipping.
+        updated_slots excludes slots with no valid targets across all ranks.
         Nonfinite slots are skipped and listed in the result. If every computed
         norm is nonfinite, raise FloatingPointError without taking an Adam step.
         Rejected arguments leave gradients pending. Otherwise selected gradients
@@ -828,21 +825,6 @@ def _restore_scores(
         output = torch.nn.functional.pad(output, (0, 1))
     pieces = output.split(widths, 1)
     return torch.cat([pieces[i] for i in inverse], 1)[:, :size]
-
-
-def _count_targets(batch: dict, slots: int) -> Tensor:
-    """Attribute each valid label to the adapter that produced its prediction."""
-    targets = batch["target_ids"]
-    mask = batch["target_mask"]
-    routes = batch["adapter_slots"]
-    counts = targets.new_zeros(slots)
-    if routes is None:
-        counts[0] = targets.numel() if mask is None else mask.sum()
-    else:
-        ids = routes[:, : targets.size(1)].reshape(-1).long()
-        valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
-        counts.scatter_add_(0, ids, valid)
-    return counts
 
 
 @contextmanager

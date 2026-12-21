@@ -108,6 +108,7 @@ class StepMetrics:
     grad_norm: float
     extra_metrics: dict[str, float] = field(default_factory=dict)
     skipped_slots: tuple[int, ...] = ()
+    updated_slots: tuple[int, ...] = ()
 
     @classmethod
     def from_slot_norms(cls, norms: dict[int, Tensor]) -> StepMetrics:
@@ -123,6 +124,9 @@ class StepMetrics:
         return cls(
             math.hypot(*(n for n in per_slot if math.isfinite(n))),
             skipped_slots=skipped,
+            updated_slots=tuple(
+                i for i, n in zip(norms, per_slot, strict=True) if math.isfinite(n)
+            ),
         )
 
 
@@ -683,15 +687,30 @@ def _invalid_adapter_slots(
     )
 
 
+def _count_targets(batch: dict, slots: int) -> Tensor:
+    """Attribute each valid label to the adapter that produced its prediction."""
+    targets = batch["target_ids"]
+    mask = batch["target_mask"]
+    routes = batch["adapter_slots"]
+    counts = targets.new_zeros(slots)
+    if routes is None:
+        counts[0] = targets.numel() if mask is None else mask.sum()
+    else:
+        ids = routes[:, : targets.size(1)].reshape(-1).long()
+        valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
+        counts.scatter_add_(0, ids, valid)
+    return counts
+
+
 def _validate_inputs(
     model: nn.Module,
     batches: Sequence[Microbatch],
     group: dist.ProcessGroup | None,
     *,
-    count: Tensor | int = 0,
+    prepared: Sequence[dict] = (),
     length: int = 0,
     cap: int | None = None,
-) -> int:
+) -> list[int]:
     """Reject invalid requests on every rank before model collectives or GPU indexing."""
     adapters = getattr(model, "lora_adapters", ())
     invalid = (
@@ -701,19 +720,22 @@ def _validate_inputs(
     )
     vocab = getattr(model, "vocab_size", None)
     # Piggyback on the standalone step's target-count reduction.
+    slots = max(1, len(adapters)) if prepared else 0
     status = batches[0].input_ids.new_tensor(
-        [0, invalid, cap is not None and length > cap, 0, 0]
+        [invalid, cap is not None and length > cap, 0, 0, *([0] * slots)]
     )
-    status[0] = count
+    if not invalid:
+        for local in prepared:
+            status[4:].add_(_count_targets(local, slots))
     for batch in batches:
         ids = batch.input_ids
         if vocab is not None:
-            status[3] += ((ids < 0) | (ids >= vocab)).any()
+            status[2] += ((ids < 0) | (ids >= vocab)).any()
         if batch._images is not None:
-            status[4] += batch._images.invalid_for(model, ids)
+            status[3] += batch._images.invalid_for(model, ids)
     if group is not None:
         dist.all_reduce(status, group=group)
-    total, invalid, over, bad_ids, bad_images = status.tolist()
+    invalid, over, bad_ids, bad_images, *counts = status.tolist()
     if invalid:
         raise ValueError(
             "A microbatch references an invalid or unloaded LoRA adapter slot"
@@ -726,7 +748,7 @@ def _validate_inputs(
         raise ValueError("Token ID outside model vocabulary")
     if bad_images:
         raise ValueError("Image features do not match model or image placeholders")
-    return total
+    return counts
 
 
 def _document_routing(
