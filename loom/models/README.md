@@ -70,7 +70,6 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 / 169.1 | 16.80% | 15,125 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 215.8 / 228.5 | 22.10% | 2,358 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
@@ -85,8 +84,8 @@ each layer for the backward pass. This reduces long-context memory usage.
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 93.1 / 103.7 | 16.55% | 1,766 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 128K / 128K | 116.1 / 133.8 | 28.46% | 1,392 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 215.0 / 234.1 | 27.38% | 2,922 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
@@ -245,14 +244,13 @@ of pinned memory** for the MXFP8 Engram tables.
 ## Kimi K2.6 NVFP4 ([#18](https://github.com/modal-labs/loom/pull/18))
 
 ```bash
-LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model kimi-k2.6-nvfp4 --weights pretrained --token-file kimi-32k.npz \
-    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768 --activation-checkpointing layer \
+    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 131072 --activation-checkpointing layer \
     --lr 1e-4 --warmup 1 --steps 2
 ```
 
-At 32K, use `--activation-checkpointing preact_mxfp8` to avoid layer replay.
-For 128K, keep `layer`, supply a 128K token file and set `--microbatch-tokens 131072`.
+For 128K context, use a 128K token file.
 
 The [NVIDIA checkpoint](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)
 requires Blackwell and LoRA. The text decoder uses dense MLA with YaRN.
