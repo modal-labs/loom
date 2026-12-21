@@ -427,10 +427,7 @@ def _own_group(rank: int, port: int) -> None:
     faulthandler.dump_traceback_later(120, exit=True)
     config = TrainingConfig(parallelism=Parallelism(num_gpus=2))
     hook = loom.train._destroy_process_group
-    with (
-        patch.object(atexit, "register", wraps=atexit.register) as register,
-        patch.object(atexit, "unregister", wraps=atexit.unregister) as unregister,
-    ):
+    with patch.object(loom.train, "atexit", wraps=atexit) as cleanup:
         for _ in range(2):
             _, model = _pair(lora_rank=4)
             with Trainer(model, config) as trainer:
@@ -440,14 +437,14 @@ def _own_group(rank: int, port: int) -> None:
             # Ranks rarely reach the next context together.
             time.sleep(0.5 * rank)
         # The creating context closes the group at exit, unless a worker fails.
-        register.assert_called_once_with(hook)
-        unregister.assert_not_called()
+        cleanup.register.assert_called_once_with(hook)
+        cleanup.unregister.assert_not_called()
         with (
             pytest.raises(RuntimeError, match="worker failed"),
             Trainer(_pair(lora_rank=4)[1], config),
         ):
             raise RuntimeError("worker failed")
-        unregister.assert_called_once_with(hook)
+        cleanup.unregister.assert_called_once_with(hook)
     dist.destroy_process_group()
     faulthandler.cancel_dump_traceback_later()
 
