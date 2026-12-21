@@ -239,7 +239,7 @@ class Trainer:
     For multi-LoRA training, `optim_step(slot=i)` updates only adapter `i`.
     The other adapters keep their gradients so each can train on its own schedule.
 
-    Supported loss reductions
+    Supported loss reductions:
 
     - `MEAN` (default) divides the summed gradients by the number of valid
       targets across all ranks, separately for each adapter.
