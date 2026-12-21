@@ -57,8 +57,8 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
         for backward in (tokens, documents, tokens):
             backward()
             trainer.zero_grad()
-            # The last forward still owns the shared activation buffers.
-            assert check_moe_replay(trainer, backward) == 3 * cfg.num_hidden_layers - 1
+            # Saving preactivations must not replay any expert forwards.
+            assert check_moe_replay(trainer, backward) == 2 * cfg.num_hidden_layers
             trainer.zero_grad()
 
 
@@ -89,7 +89,7 @@ def _multi_lora(
         replays = check_moe_replay(
             trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
         )
-        assert replays == 3 * layers - 1
+        assert replays == 2 * layers
         for i, params in enumerate(trainer._params):
             if i not in slots:
                 assert all(p.grad is None for p in params)
@@ -221,9 +221,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
                 return torch.stack(losses)
 
             # Two graph buckets and one eager microbatch.
-            assert check_moe_replay(trainer, accumulate) == 2 * (
-                3 * cfg.num_hidden_layers - 1
-            )
+            assert check_moe_replay(trainer, accumulate) == 4 * cfg.num_hidden_layers
         else:
             # Exact EP replay needs the whole shape even if only one rank is shorter.
             n = 252 if layout.ep > layout.cp and rank else 512

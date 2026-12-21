@@ -1,9 +1,8 @@
 """Replay the shared MoE with fresh routes from each model's router.
 
 The first eager training microbatch warms the experts and records their operands.
-Each call has a graph pair per size, even when weights are reused. With
-checkpointing they share one layer's buffers and replay a forward if a later
-call overwrote its activations. Only one microbatch at a time may use the pool.
+Each call has a graph pair per size, even when weights are reused. All
+pairs share one layer's buffers. Only one microbatch at a time may use the pool.
 """
 
 from __future__ import annotations
@@ -191,30 +190,79 @@ class _LayerBuffers:
         return y, (x, scores, *inner, *w.parameters())
 
 
+def _live_blocks(pool: torch.cuda._POOL_HANDLE, device: torch.device) -> dict[int, int]:
+    # Capture only. Some kernels hold backward inputs in closures, where
+    # saved_tensors_hooks would miss them. Count each backing allocation once.
+    return {
+        block["address"]: block["requested_size"]
+        for segment in torch.cuda.memory_snapshot(pool, include_traces=False)
+        if segment["device"] == device.index
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    }
+
+
+def _borrow(address: int, size: int, device: torch.device) -> Tensor:
+    # The graphs own the pool for the lifetime of the pair. Keeping the
+    # original tensors alive would prevent recycling their blocks at capture.
+    storage = torch._C._construct_storage_from_data_pointer(address, device, size)
+    return torch.empty(0, dtype=torch.uint8, device=device).set_(storage)
+
+
 @dataclass(slots=True)
 class _GraphPair:
     layer: _LayerBuffers
     capacity: int
     forward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
     backward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
+    tape: tuple[Tensor, ...] = ()
 
-    def run(
+    def stage(
         self,
         x: Tensor,
         ids: Tensor,
         scores: Tensor,
         slots: Tensor | None,
-        *lora: Tensor,
     ) -> None:
-        layer, factors = self.layer, self.layer.factors
+        layer = self.layer
         n = self.capacity
         _stage(layer.x, x, n)
         _stage(layer.ids, ids, n)
         _stage(layer.scores, scores, n)
         if slots is not None:
-            _stage(layer.slots, slots, n, lora[0].size(0) - 1)
-        factors.stage(lora)
-        self.forward.replay()
+            _stage(layer.slots, slots, n, layer.factors.values[0].size(0) - 1)
+
+    def capture(
+        self, plan: MoEPlan, pool: torch.cuda._POOL_HANDLE, stream: torch.cuda.Stream
+    ) -> None:
+        # Capture F1, B1, F2, B2, ... so all layers can reuse the same blocks.
+        layer, n = self.layer, self.capacity
+        device = layer.x.device
+        recompute = layer.capture.recompute
+        before = {} if recompute else _live_blocks(pool, device)
+        with torch.cuda.graph(self.forward, pool=pool, stream=stream):
+            y, inputs = layer.forward(plan, n)
+            layer.y[:n].copy_(y.detach())
+        # Release the output unless backward itself retains its storage.
+        edge = torch.autograd.graph.get_gradient_edge(y)
+        del y
+        if not recompute:
+            live = _live_blocks(pool, device)
+            self.tape = tuple(
+                _borrow(addr, size, device)
+                for addr, size in live.items()
+                if addr not in before
+            )
+            if not self.tape:
+                raise RuntimeError("Missing MoE activations in the CUDA graph pool")
+        with torch.cuda.graph(self.backward, pool=pool, stream=stream):
+            grads = torch.autograd.grad(edge, inputs, layer.capture.dy[:n])
+            for dst, src in zip(
+                (layer.dx[:n], layer.ds[:n], *layer.factors.grads, *layer.base_grads),
+                grads,
+                strict=True,
+            ):
+                dst.copy_(src)
 
 
 class _ReplayCtx(
@@ -243,31 +291,37 @@ class _Replay(Function):
         ctx.graphs = graphs
         ctx.tokens = x.size(0)
         ctx.maximum = maximum
-        # Base weights are bound to the graph or reloaded by refresh, including
-        # after FSDP resharding. Only the LoRA factors need restaging here.
-        lora = params[: len(graphs.layer.factors.values)]
-        if graphs.layer.capture.recompute:
-            ctx.save_for_backward(x, ids, scores, slots, *lora)
-        graphs.run(x, ids, scores, slots, *lora)
-        y = graphs.layer.y[: ctx.tokens]
-        if graphs.layer.capture.recompute:
-            graphs.layer.capture.tape_owner = graphs.forward
-            return y.clone()
-        return y
+        layer = graphs.layer
+        lora = params[: len(layer.factors.values)]
+        graphs.stage(x, ids, scores, slots)
+        layer.factors.stage(lora)
+        graphs.forward.replay()
+        if layer.capture.recompute:
+            layer.capture.tape_owner = graphs.forward
+            saved = lora
+        else:
+            # These copies live in the ordinary allocator only until backward.
+            saved = tuple(torch.empty_like(t) for t in graphs.tape)
+            torch._foreach_copy_(saved, graphs.tape)
+        ctx.save_for_backward(x, ids, scores, slots, *saved)
+        return layer.y[: ctx.tokens].clone()
 
     @staticmethod
     def backward(ctx: _ReplayCtx, dy: Tensor) -> tuple[Tensor | None, ...]:
         graphs, n = ctx.graphs, ctx.tokens
         layer, factors = graphs.layer, graphs.layer.factors
-        # Unpacking can re-enter the checkpointed layer and restore its tape.
-        # Another expert in the same checkpoint may have overwritten it since.
-        saved = ctx.saved_tensors if layer.capture.recompute else None
+        # Unpacking a whole-layer checkpoint can itself restore this tape.
+        x, ids, scores, slots, *saved = ctx.saved_tensors
         if ctx.refresh is not None:
             ctx.refresh()
-        if saved is not None:
-            if layer.capture.tape_owner is not graphs.forward:
-                graphs.run(*saved)
-            layer.capture.tape_owner = None
+        if layer.capture.tape_owner is not graphs.forward:
+            graphs.stage(x, ids, scores, slots)
+            if layer.capture.recompute:
+                factors.stage(tuple(saved))
+                graphs.forward.replay()
+            else:
+                torch._foreach_copy_(graphs.tape, saved)
+        layer.capture.tape_owner = None
         _stage(layer.capture.dy, dy, graphs.capacity)
         graphs.backward.replay()
         # A variable bank shares gradient scratch across layers. AccumulateGrad
@@ -281,63 +335,9 @@ class _Replay(Function):
             *inner, da = (g.clone() for g in factors.grads)
             pairs = zip(source, inner, strict=True)
             dw = (*(g for pair in pairs for g in pair), da, down)
-        dx, ds = layer.dx[:n], layer.ds[:n]
-        if layer.capture.recompute:
-            dx, ds = dx.clone(), ds.clone()
+        dx, ds = layer.dx[:n].clone(), layer.ds[:n].clone()
         base = (g.clone() for g in layer.base_grads)
         return None, None, dx, None, ds, None, None, *dw, *base
-
-
-def _capture_bucket(
-    plan: MoEPlan,
-    layers: list[_LayerBuffers],
-    n: int,
-    pool: torch.cuda._POOL_HANDLE,
-    stream: torch.cuda.Stream,
-) -> list[_GraphPair]:
-    """Capture in execution order, like make_graphed_callables.
-
-    That helper retains independent outputs and gradients for every size.
-    Copying into layer buffers here lets the pool recycle those allocations.
-    """
-    graphs = [_GraphPair(layer, n) for layer in layers]
-    if layers[0].capture.recompute:
-        # Checkpointed layers share one tape, so capture each backward
-        # immediately after its forward.
-        for pair in graphs:
-            _capture_group(plan, [pair], n, pool, stream)
-    else:
-        _capture_group(plan, graphs, n, pool, stream)
-    return graphs
-
-
-def _capture_group(
-    plan: MoEPlan,
-    graphs: list[_GraphPair],
-    n: int,
-    pool: torch.cuda._POOL_HANDLE,
-    stream: torch.cuda.Stream,
-) -> None:
-    tape = []
-    for pair in graphs:
-        with torch.cuda.graph(pair.forward, pool=pool, stream=stream):
-            y, inputs = pair.layer.forward(plan, n)
-            pair.layer.y[:n].copy_(y.detach())
-        tape.append((y, inputs))
-
-    for pair in reversed(graphs):
-        layer = pair.layer
-        y, inputs = tape.pop()
-        with torch.cuda.graph(pair.backward, pool=pool, stream=stream):
-            grads = torch.autograd.grad(y, inputs, layer.capture.dy[:n])
-            for dst, src in zip(
-                (layer.dx[:n], layer.ds[:n], *layer.factors.grads, *layer.base_grads),
-                grads,
-                strict=True,
-            ):
-                dst.copy_(src)
-            # Release temporary dW before capturing the next layer in this pool.
-            del grads, src
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,7 +529,7 @@ class MoEGraphs:
                     torch.empty_like(p) for p in self.pending[0][0].parameters()
                 )
                 for w, factors in self.pending:
-                    if self.recompute and self.layers:
+                    if self.layers:
                         layer = copy(self.layers[0])
                         layer.weights = w
                         layer.factors = factors
@@ -551,9 +551,10 @@ class MoEGraphs:
                         (0,),
                     )
                 ):
-                    self.buckets[replace(self.key, tokens=n)] = _capture_bucket(
-                        borrowed, self.layers, n, self.pool, stream
-                    )
+                    graphs = [_GraphPair(layer, n) for layer in self.layers]
+                    for pair in graphs:
+                        pair.capture(borrowed, self.pool, stream)
+                    self.buckets[replace(self.key, tokens=n)] = graphs
         stream.synchronize()
         if plan._replicas is not None:
             # A second, eager forward can grow the pool before the captured

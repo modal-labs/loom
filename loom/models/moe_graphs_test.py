@@ -129,9 +129,7 @@ def _worker(rank: int, store: str, case: str) -> None:
         trainer.zero_grad()
         mb = loom.Microbatch(torch.randint(128, (1, 260), device=device), sr_seed=42)
         n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb)["loss_sum"])
-        # Whole-layer replay also recomputes the last MoE.
-        layers = len(model.decoder_layers())
-        assert n == (3 * layers if case == "kimi-layer" else 3 * layers - 1)
+        assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()
 
 
