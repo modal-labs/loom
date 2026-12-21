@@ -68,7 +68,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 / 169.1 | 16.80% | 15,125 |
+| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 225.4 / 228.3 | 19.43% | 17,488 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
@@ -201,9 +201,9 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
 
 ```bash
-LOOM_GPU=B300:4 uv run modal run -m modal_train::main \
-    --model inkling-2-mini --cp 4 --ep 4 \
-    --context-length 32768 --microbatch-tokens 98304 --steps 2
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model inkling-2-mini --cp 2 --ep 2 \
+    --context-length 32768 --microbatch-tokens 65536 --steps 2
 
 LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --model inkling-2-small --cp 8 --ep 8 \
