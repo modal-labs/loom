@@ -134,6 +134,8 @@ def parameters_by_slot(
     slots: list[list[nn.Parameter]] = [[] for _ in range(num_adapters)]
     for p in params:
         if p not in owners:
+            if not p.requires_grad and p.grad is None:
+                continue
             raise ValueError("Multi-adapter training requires a frozen base")
         slots[owners[p]].append(p)
     return slots

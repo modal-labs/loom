@@ -58,6 +58,7 @@ def _native(rank: int, layout: Parallelism) -> None:
         )
         metrics = trainer.optim_step(max_grad_norm=0.05)
         assert metrics.grad_norm == pytest.approx(expected, rel=3e-5)
+        assert metrics.updated_slots == (0,)
         assert all(p not in trainer.optimizer.state for p in trainer._params[1])
 
         if layout.ep == layout.fsdp == 1:
