@@ -2,6 +2,71 @@
 
 ## Latest
 
+### 0.3.0 (2026-12-21)
+
+**Trainer APIs and chunked loss functions**
+
+- We rewrote `Trainer.forward` and `Trainer.forward_backward` to share the
+  same API. Both take a `Microbatch` and return a `MicrobatchResult` with
+  the loss, target log probabilities and custom metrics in input order.
+  Only `forward_backward` accumulates gradients.
+- Pass `Microbatch.target_ids` to score one or more candidates at each input
+  position. Use `loom.IGNORE_INDEX` for missing candidates. Backpropagation
+  is faster for large candidate sets.
+- Both methods accept [`chunk_loss_fn`](README.md#targets-and-custom-losses).
+  Loom sums the loss across chunks. In this weighted cross-entropy example,
+  `chunk.gather` selects the weights for the current chunk's targets.
+
+  ```python
+  def weighted_ce(chunk):
+      losses = -chunk.gather(weights) * chunk.logprobs
+      return losses.masked_fill(~chunk.mask, 0).sum()
+
+  result = trainer.forward_backward(batch, chunk_loss_fn=weighted_ce)
+  ```
+
+**LoRA and distributed training**
+
+- Select attention projections per adapter with `LoRAConfig.attn_targets`.
+  Use `max_lora_config` to limit the rank and projections available to
+  dynamic adapters.
+- You can now capture and restore a LoRA adapter in memory with
+  `capture_adapter()` and `restore_adapter()`, optionally including its
+  optimizer state.
+- Independent data replicas can process different numbers of microbatches,
+  including zero, before a shared optimizer step. AdamW skips adapters with
+  no valid targets across all replicas.
+- Full fine-tuning now shards optimizer state across replicas with ZeRO-1
+  and uses stochastic rounding for BF16 gradients.
+  Use `--offload-optimizer-state 0.5` to keep about half
+  the FP32 master weights and AdamW moments in host memory.
+
+**Models and performance**
+
+- Train Muse Glimmer 1.5 with LoRA or full fine-tuning of the text model.
+- LoRA now covers routed experts in Inkling 2 and Mistral 5. Kimi K3 and
+  K3.1 Pro use W4A8 for routed experts.
+- Mistral 5 LoRA and MXFP8 expert training are faster. MoE layers share
+  buffers to reduce memory use, and layer offload prefetches inputs during
+  the backward pass.
+
+**Upgrading from 0.2.0**
+
+- `Trainer` no longer accepts custom batches via `forward_fn`. Pass a
+  `Microbatch` to `forward` or `forward_backward` and migrate `loss_fn`
+  callbacks to `chunk_loss_fn`.
+- For reproducible stochastic rounding, set `Microbatch.sr_seed` in place
+  of `loom.SeedGenerator`.
+- Remove `fsdp_all_gather` and `--fsdp-all-gather`. Loom gathers weights in
+  their stored dtype. Remove `--no-offload-optimizer-state` from commands
+  since offload is disabled by default.
+- You cannot resume 0.2.0 training checkpoints directly if they use dense
+  GPT-OSS weights or dynamic LoRA slots. The expert weight layout and the
+  saved slot configuration changed. Miles also needs `run_seed` in
+  `meta.json` to restore the random seed.
+- Older Mistral 5 PEFT adapters with MLP weights lack the routed expert
+  weights now required by `train_mlp=True`.
+
 ### 0.2.0 (2026-12-18)
 
 - Train LoRA adapters for Mistral 5
