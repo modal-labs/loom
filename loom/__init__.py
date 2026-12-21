@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .kernels.logprobs import logprobs_extract
     from .kernels.rounding import RoundingKey
     from .layers.lora_config import LoRAConfig
+    from .loss import LossChunk, MicrobatchResult
     from .train import LossReduction, Trainer, TrainingConfig
 
 __all__ = [
@@ -35,8 +36,10 @@ __all__ = [
     "DType",
     "LoRAConfig",
     "LoRASnapshot",
+    "LossChunk",
     "LossReduction",
     "Microbatch",
+    "MicrobatchResult",
     "Trainer",
     "TrainingConfig",
     "Parallelism",
@@ -56,6 +59,10 @@ def __getattr__(name: str) -> object:
         from .engine import Microbatch
 
         return Microbatch
+    if name in {"LossChunk", "MicrobatchResult"}:
+        from . import loss
+
+        return getattr(loss, name)
     if name in {"LossReduction", "Trainer", "TrainingConfig"}:
         from . import train
 

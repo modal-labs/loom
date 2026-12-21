@@ -348,10 +348,11 @@ class _Extract(Function):
 
 
 def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
-    """Gather FP32 log probabilities for [T,K] IDs from CUDA logits [T,D].
+    """Score target tokens against CUDA FP32 logits shaped [rows, vocab].
 
-    The output matches target_tokens in shape and order. Repeated IDs accumulate
-    gradients in a fixed order. -100 contributes zero value and gradient.
+    Pass [rows] IDs for one target per row or [rows, K] for K candidates.
+    The log probabilities match the targets in shape and order. Repeated IDs
+    accumulate gradients in a fixed order. -100 contributes zero value and gradient.
     """
     if (
         logits.ndim != 2
@@ -362,12 +363,12 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
         raise ValueError("logits must be CUDA FP32 [T,D] with positive D")
     if (
         target_tokens.device != logits.device
-        or target_tokens.ndim != 2
+        or target_tokens.ndim not in (1, 2)
         or target_tokens.size(0) != logits.size(0)
         or target_tokens.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError(
-            "target_tokens must be int32 or int64 [T,K] on the logits device"
+            "target_tokens must be int32 or int64 [T] or [T,K] on the logits device"
         )
     if not target_tokens.numel():
         return logits[:, :0].reshape(target_tokens.shape)
@@ -380,4 +381,7 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
     )
     if logits.stride(1) != 1:
         logits = logits.contiguous()
-    return _Extract.apply(logits, target_tokens.contiguous())
+    ids = target_tokens.contiguous()
+    if ids.ndim == 1:
+        return _Extract.apply(logits, ids[:, None]).squeeze(1)
+    return _Extract.apply(logits, ids)

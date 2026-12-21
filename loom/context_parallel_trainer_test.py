@@ -300,8 +300,8 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     # including its masked padding after the recurrent stack's CP exchange.
     model = build_test_gpt_oss(lora_adapters=_ADAPTERS, dtype=torch.bfloat16)
     runner = Trainer._from_prepared(model, None, context_group=group)
-    plain, _, _ = runner._prepare_batch(Microbatch(ids, valid))
-    single, _, _ = runner._prepare_batch(
+    plain, _ = runner._prepare_batch(Microbatch(ids, valid))
+    single, _ = runner._prepare_batch(
         Microbatch(ids, valid, packed=PackedDocuments.from_lengths((9,), "cpu"))
     )
     for key in ("input_ids", "target_mask", "score_mask"):

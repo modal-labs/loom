@@ -30,6 +30,11 @@ def test_logprobs_extract(index_dtype: torch.dtype, k: int) -> None:
     # A larger absolute tolerance would accept zero loss and gradient at margin 18.
     torch.testing.assert_close(values, expected.float(), atol=1e-12, rtol=1e-5)
     torch.testing.assert_close(dx, grad.float(), atol=1e-12, rtol=1e-5)
+    if k == 1:
+        scores = logprobs_extract(x, ids[:, 0])
+        (g,) = torch.autograd.grad(scores, x, weights[:, 0])
+        assert torch.equal(scores.view(torch.int32), values[:, 0].view(torch.int32))
+        assert torch.equal(g.view(torch.int32), dx.view(torch.int32))
     # Changing the batch size must leave each row's reduction tree unchanged.
     for part in (slice(0, 1), slice(1, 4)):
         rows = x[part]
@@ -39,7 +44,7 @@ def test_logprobs_extract(index_dtype: torch.dtype, k: int) -> None:
         assert torch.equal(g.view(torch.int32), dx[part].view(torch.int32))
 
 
-def test_logprobs_extract_requires_fp32_and_matrix_targets() -> None:
+def test_logprobs_extract_validates_inputs() -> None:
     from loom import logprobs_extract
 
     x = torch.zeros(3, 8, device="cuda", dtype=torch.float32)
@@ -47,7 +52,8 @@ def test_logprobs_extract_requires_fp32_and_matrix_targets() -> None:
     with pytest.raises(ValueError, match="FP32"):
         logprobs_extract(x.bfloat16(), ids)
     with pytest.raises(ValueError, match="target_tokens"):
-        logprobs_extract(x, ids[:, 0])
+        logprobs_extract(x, ids[:, None])
+    assert logprobs_extract(x[:0], ids[:0, 0]).shape == (0,)
 
 
 @pytest.mark.parametrize("k", [32, 257, 1024, 4096])

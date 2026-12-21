@@ -22,7 +22,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from loom import Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._sft import sft_step, train_step
-from loom._testing import run_cpu_workers
+from loom._testing import full_logits, run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.kernels.attention.qsa.select import prepare_index
@@ -380,10 +380,12 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                 Microbatch(doc, sr_seed=i)
                 for i, doc in enumerate(ids.split(lengths, 1))
             ]
-            standalone = [trainer.forward(doc) for doc in documents]
+            standalone = [full_logits(trainer, doc) for doc in documents]
             logits = torch.cat(standalone, dim=1)
             assert logits.isfinite().all() and logits.count_nonzero()
-            torch.testing.assert_close(trainer.forward(batch), logits, rtol=0, atol=0)
+            torch.testing.assert_close(
+                full_logits(trainer, batch), logits, rtol=0, atol=0
+            )
 
             def step() -> dict[str, Tensor]:
                 optimizer = trainer.optimizer

@@ -22,7 +22,7 @@ from ..layers.adapter_routing import (
     use_adapter_routing,
     use_expert_batch,
 )
-from ..layers.head import chunked_target_logprobs, finalize_logits
+from ..layers.head import HeadLoss, chunked_target_logprobs, finalize_logits
 from ..numerics import DType
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
@@ -190,17 +190,12 @@ class Model(nn.Module, ABC):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
         target_ids: Tensor | None = None,
-        loss_scale: float | None = None,
-        target_mask: Tensor | None = None,
+        head_loss: HeadLoss | None = None,
     ) -> Tensor:
         if context_parallel is not None and packed is not None:
             raise ValueError("pass global packed offsets in context_parallel.packed")
-        if not head_chunk_size and any(
-            arg is not None for arg in (target_ids, loss_scale, target_mask)
-        ):
-            raise ValueError(
-                "target_ids and SFT loss arguments require a chunked output head"
-            )
+        if not head_chunk_size and (target_ids is not None or head_loss is not None):
+            raise ValueError("target_ids and head_loss require a chunked output head")
         # Keep a single plain document on the same variable-length attention
         # and scan paths it takes when packed with other adapters.
         if (
@@ -293,8 +288,7 @@ class Model(nn.Module, ABC):
                     input_ids,
                     head_chunk_size,
                     target_ids=target_ids,
-                    loss_scale=loss_scale,
-                    target_mask=target_mask,
+                    head_loss=head_loss,
                     softcap=self.logit_softcap,
                     logit_scale=self.logit_scale,
                     vocab_size=self.vocab_size,

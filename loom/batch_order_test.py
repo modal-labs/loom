@@ -92,6 +92,21 @@ def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     assert b.adapter_slots.tolist() == [0, 1, 2]
 
 
+def test_repacking_separates_target_layouts() -> None:
+    ids = torch.arange(4)[None]
+    slots = torch.tensor([1, 0])
+    layout = PackedDocuments.from_lengths((1, 3), "cpu")
+    batches = [
+        Microbatch(ids, packed=layout, adapter_slots=slots, target_ids=t)
+        for t in (None, ids, ids[..., None])
+    ]
+    result, _ = order_adapter_microbatches(batches)
+    assert [
+        b.target_ids.ndim if b.target_ids is not None else None for b in result
+    ] == [None, 2, 3, 2, 2, 3]
+    assert result[3].target_ids is not None and result[3].target_ids.item() == -100
+
+
 def test_padding_call_preserves_rounding_seed() -> None:
     batch = Microbatch(torch.arange(4)[None], sr_seed=42)
     # A peer needs a second call. This rank has no more documents to split.

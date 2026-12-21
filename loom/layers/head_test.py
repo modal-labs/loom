@@ -11,7 +11,7 @@ from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.head import chunked_target_logprobs, finalize_logits
+from loom.layers.head import HeadLoss, chunked_target_logprobs, finalize_logits
 
 
 def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
@@ -217,9 +217,8 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 head,
                 ids,
                 5,
-                target_ids=ids,
-                target_mask=mask,
-                loss_scale=scale,
+                target_ids=ids.masked_fill(~mask, -100),
+                head_loss=HeadLoss(lambda scores, _: -scores.sum(), scale=scale),
                 vocab_size=vocab_size,
                 softcap=softcap,
                 logit_scale=logit_scale,
@@ -323,7 +322,14 @@ def test_head_preserves_tiny_confident_target_gradient(lora: bool) -> None:
     x = torch.zeros(1, 1, 32, device="cuda", dtype=torch.bfloat16)
     x[..., 0] = 1
     ids = torch.zeros(1, 1, device="cuda", dtype=torch.long)
-    loss = chunked_target_logprobs(x, head, ids, 1, target_ids=ids, loss_scale=1.0)
+    loss = chunked_target_logprobs(
+        x,
+        head,
+        ids,
+        1,
+        target_ids=ids,
+        head_loss=HeadLoss(lambda scores, _: -scores.sum()),
+    )
     loss.backward()
     assert loss.item() == pytest.approx(math.log1p(math.exp(-18)), rel=1e-5)
     grad = head.lora_B.weight.grad if isinstance(head, LoRALinear) else head.weight.grad
@@ -451,9 +457,8 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
         head,
         ids,
         5,
-        target_ids=ids,
-        target_mask=mask,
-        loss_scale=0.125,
+        target_ids=ids.masked_fill(~mask, -100),
+        head_loss=HeadLoss(lambda scores, _: -scores.sum(), scale=0.125),
         vocab_size=251,
     )
     expected_loss = -expected[..., 0][mask].sum() * 0.125

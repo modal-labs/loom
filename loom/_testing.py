@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         PreTrainedModel,
     )
 
-    from loom import Trainer
+    from loom import Microbatch, Trainer
     from loom.models.gpt_oss import GptOss
     from loom.models.qwen3 import Qwen3
 
@@ -264,6 +264,17 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
             reference.set_submodule(name, deepcopy(layer))
     reference.load_state_dict(hf_state_dict(native), strict=True)
     return reference
+
+
+def full_logits(trainer: Trainer, batch: Microbatch) -> torch.Tensor:
+    """Keep all vocabulary columns and the final row for batch invariance tests."""
+    from dataclasses import replace
+
+    result = trainer.forward(
+        replace(batch, target_ids=batch.input_ids),
+        chunk_loss_fn=lambda chunk: (chunk.logprobs.sum(), {"logits": chunk.logits}),
+    )
+    return result.metrics["logits"]
 
 
 def check_moe_replay(

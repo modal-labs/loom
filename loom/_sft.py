@@ -24,7 +24,6 @@ from .engine import (
     _moe_replay,
     _order_step_documents,
     _reduce_and_clip,
-    _sft_objective,
     _training_group,
     _validate_inputs,
     prepare_microbatch,
@@ -174,6 +173,8 @@ def train_step(
     CP ranks receive identical logical microbatches within each context group.
     Configure EP and FSDP before training_optimizer, which also registers replicas.
     """
+    from .loss import _sft_objective
+
     if len(microbatches) == 0:
         raise ValueError("a step requires at least one microbatch")
     if isinstance(model, DistributedDataParallel):
