@@ -84,6 +84,9 @@ def set_adapter_layout(model: Model, configs: tuple[LoRAConfig | None, ...]) -> 
         raise ValueError("Adapter rank exceeds max_lora_rank")
     layers = list(_layers(model))
     _validate(configs, layers)
+    if model.max_lora_config is None:
+        # Custom models can attach their own adapters and set only max_lora_rank.
+        model.max_lora_config = LoRAConfig(model.max_lora_rank)
     for target, name, layer in layers:
         for slot, config in enumerate(configs):
             layer.adapter_for_slot(slot).rank = (

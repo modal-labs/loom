@@ -146,7 +146,7 @@ def test_dcp_requires_matching_max_lora_config() -> None:
 def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
     torch.manual_seed(91)
     source = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
-    target = build_test_gpt_oss(max_lora_rank=5, num_adapters=2)
+    target = build_test_gpt_oss(max_lora_config=LoRAConfig(5), num_adapters=2)
     config = LoRAConfig(2, train_unembed=False)
     ids = torch.tensor([[1, 2, 3, 4]])
     batch = [Microbatch(ids, adapter_slots=torch.tensor([1]), sr_seed=19)]
