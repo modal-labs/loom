@@ -159,7 +159,7 @@ def _direct(tensors: list[Tensor], n: int) -> bool:
 
 
 def _unpack_gradient(part: Tensor, target: Tensor, key: RoundingKey | None) -> Tensor:
-    # Use the last microbatch seed with a separate stream for the replica average.
+    # The replica average has its own stream, separate from local accumulation.
     value = part[: target.numel()].view_as(target)
     if target.dtype != torch.bfloat16:
         return value

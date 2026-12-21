@@ -147,6 +147,15 @@ class RoundingKey:
             else seed.to(device)
         )
 
+    def seed_idle_ranks(
+        self, group: dist.ProcessGroup, source: int, *, idle: bool
+    ) -> None:
+        """Give idle ZeRO-1 owners a current seed without changing active ranks."""
+        seed = self._input.value.view(torch.int64)
+        if not idle and group.rank() != source:
+            seed = torch.empty_like(seed)
+        dist.broadcast(seed, group=group, group_src=source)
+
     def share_replica_seed(self, group: dist.ProcessGroup) -> None:
         # A shard averaged over replicas must round identically on each one.
         key = RoundingKey(0, self.device, rank=dist.get_global_rank(group, 0))
