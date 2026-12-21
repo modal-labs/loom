@@ -11,7 +11,14 @@ import torch.distributed as dist
 from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
 
-from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import (
+    LoRAConfig,
+    LoRASnapshot,
+    Microbatch,
+    Parallelism,
+    Trainer,
+    TrainingConfig,
+)
 from loom._sft import sft_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.adapters import scaled_factors
@@ -240,6 +247,100 @@ def test_attn_targets_select_projections_and_round_trip(tmp_path: Path) -> None:
         assert model.lora_adapters[1] == subset
 
 
+@reference_attention()
+def test_capture_survives_reuse_and_resumes_in_a_larger_slot() -> None:
+    model = build_test_gpt_oss(max_lora_rank=4)
+    model.base_model_name_or_path = "fixtures/base"
+    spec = LoRAConfig(3, alpha=5)
+    with Trainer(model) as training:
+        training.add_adapter(spec)
+        training.forward_backward(Microbatch(A))
+        training.optim_step()
+        # Mimic a newly activated projection beside trained leaves.
+        fresh = model.get_parameter("lm_head.lora_A.weight")
+        del training.optimizer.state[fresh]
+        snapshot = training.capture_adapter(optimizer_state=True)
+        assert isinstance(snapshot, LoRASnapshot)
+        assert snapshot.optimizer_state is not None
+        assert not snapshot.optimizer_state["lm_head.lora_A.weight.step"].item()
+        assert fresh not in training.optimizer.state
+        head = model.get_parameter("lm_head.lora_B.weight")
+        expected = head.detach()[:, :3].clone()
+        training.remove_adapter()
+        assert torch.equal(snapshot.weights["lm_head.lora_B.weight"], expected)
+        for tensor in (*snapshot.weights.values(), *snapshot.optimizer_state.values()):
+            assert tensor.device.type == "cpu" and not tensor.requires_grad
+
+    other = build_test_gpt_oss(max_lora_rank=7, num_adapters=2)
+    other.base_model_name_or_path = "fixtures/base"
+    with Trainer(other) as training:
+        training.add_adapter(LoRAConfig(2))
+        training.restore_adapter(snapshot, slot=1)
+        assert other.lora_adapters == (LoRAConfig(2), spec)
+        assert (
+            other.get_parameter("lm_head.extra_adapters.0.lora_A.weight")
+            not in training.optimizer.state
+        )
+        again = training.capture_adapter(slot=1, optimizer_state=True)
+        assert again is not None and again.config == snapshot.config
+        torch.testing.assert_close(again.weights, snapshot.weights, atol=0, rtol=0)
+        torch.testing.assert_close(
+            again.optimizer_state, snapshot.optimizer_state, atol=0, rtol=0
+        )
+
+        batch = Microbatch(A, adapter_slots=torch.tensor([1]))
+        training.forward_backward(batch)
+        training.optim_step(slot=1)
+        after = training.capture_adapter(slot=1, optimizer_state=True)
+        training.forward_backward(batch)
+        training.restore_adapter(snapshot, slot=1)
+        assert all(p.grad is None for p in training._params[1])
+        assert not training._counts[1].item()
+        training.forward_backward(batch)
+        training.optim_step(slot=1)
+        replay = training.capture_adapter(slot=1, optimizer_state=True)
+        assert after is not None and replay is not None
+        torch.testing.assert_close(replay.weights, after.weights, atol=0, rtol=0)
+        torch.testing.assert_close(
+            replay.optimizer_state, after.optimizer_state, atol=0, rtol=0
+        )
+        training.restore_adapter(
+            LoRASnapshot(snapshot.config, snapshot.weights), slot=1
+        )
+        assert not training.optimizer.state
+
+
+@reference_attention()
+def test_bad_snapshot_leaves_slot_and_pending_gradients_intact() -> None:
+    model = build_test_gpt_oss(max_lora_rank=4)
+    model.base_model_name_or_path = "fixtures/base"
+    with Trainer(model) as training:
+        training.add_adapter(LoRAConfig(3, train_mlp=False))
+        sft_step(training, [Microbatch(A)])
+        snapshot = training.capture_adapter(optimizer_state=True)
+        assert snapshot is not None and snapshot.optimizer_state is not None
+        training.forward_backward(Microbatch(B))
+        head = model.get_parameter("lm_head.lora_B.weight")
+        weight, gradient, history = (
+            head.detach().clone(),
+            head.grad,
+            training.optimizer.state[head],
+        )
+        assert gradient is not None
+        counts = training._counts.clone()
+        snapshot.weights["base_model.model.lm_head.lora_B.weight"].zero_()
+        key = "base_model.model.lm_head.lora_B.weight.exp_avg_sq"
+        for bad, message in ((-1.0, "Negative Adam"), (1e45, "out-of-range")):
+            snapshot.optimizer_state[key] = (
+                snapshot.optimizer_state[key].double().fill_(bad)
+            )
+            with pytest.raises(ValueError, match=message):
+                training.restore_adapter(snapshot)
+            assert torch.equal(head, weight) and head.grad is gradient
+            assert training.optimizer.state[head] is history
+            assert torch.equal(training._counts, counts)
+
+
 @reference_ep()
 def _resume_distributed(rank: int, root: Path) -> None:
     dist.init_process_group(
@@ -272,6 +373,28 @@ def _resume_distributed(rank: int, root: Path) -> None:
             for p, weight, entry in zip(leaves, expected, history, strict=True):
                 assert torch.equal(p, weight)
                 assert all(torch.equal(state[p][k], v) for k, v in entry.items())
+
+            snapshot = training.capture_adapter(optimizer_state=True)
+            assert (snapshot is None) == (rank != 0)
+            snapshots = [snapshot]
+            dist.broadcast_object_list(snapshots)
+            snapshot = snapshots[0]
+            assert snapshot is not None and snapshot.optimizer_state is not None
+            training.restore_adapter(snapshot, slot=1)
+            assert model.lora_adapters[1] == LoRAConfig(3)
+            # Neither bad values nor divergent valid inputs can commit on one rank.
+            if rank:
+                snapshot.weights["lm_head.lora_B.weight"].add_(1)
+            with pytest.raises(RuntimeError, match="Inconsistent"):
+                training.restore_adapter(snapshot, slot=1)
+            if rank:
+                snapshot.optimizer_state["lm_head.lora_B.weight.exp_avg_sq"].fill_(-1)
+            with pytest.raises(ValueError if rank else RuntimeError):
+                training.restore_adapter(snapshot, slot=1)
+            assert all(
+                torch.equal(p, weight)
+                for p, weight in zip(leaves, expected, strict=True)
+            )
 
             # Ranks judge every saved row, so they refuse a bad file together.
             training.save_adapter(root / "bad", optimizer_state=True)

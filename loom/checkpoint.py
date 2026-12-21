@@ -1,10 +1,29 @@
-"""PEFT linear adapters and Loom snapshots with shared expert factors."""
+"""Save and restore a single LoRA adapter.
+
+LoRA keeps the base weights frozen. To reuse an adapter on the same base
+model, save its configuration and weights. Include its optimizer state to
+resume training.
+
+For linear layers, Loom targets Hugging Face's PEFT LoRA checkpoint format
+(`adapter_config.json` and `adapter_model.safetensors`). When experts share
+LoRA factors, Loom uses its own format to preserve that sharing.
+
+See https://huggingface.co/docs/peft/en/developer_guides/checkpoint for the
+PEFT file layout.
+
+Full fine-tuning changes the base weights too. Use
+`loom.training_state.TrainingState` with PyTorch distributed checkpointing
+to save the model, optimizer and training step together.
+"""
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +51,30 @@ _EXPERT_AXES = {
     "up_proj": {"lora_A": None, "lora_B": 0},
     "down_proj": {"lora_A": 0, "lora_B": None},
 }
+
+
+@dataclass(frozen=True)
+class LoRASnapshot:
+    """One slot in Loom's native layout, detached on CPU.
+
+    The config and tensor names match the native files. Weights retain Loom's
+    live B scaling (alpha / rank) to allow exact replay. Expert rows are in
+    global order. Optimizer keys append the Adam field to the weight name,
+    e.g. ".exp_avg". A zero ".step" denotes a leaf that has never stepped.
+    """
+
+    config: dict[str, Any]
+    weights: dict[str, Tensor]
+    optimizer_state: dict[str, Tensor] | None = None
+
+    def _identity(self) -> bytes:
+        """Reject divergent per-rank inputs before a distributed restore."""
+        digest = hashlib.sha256(json.dumps(self.config, sort_keys=True).encode())
+        for values in (self.weights, self.optimizer_state or {}):
+            for key, value in sorted(values.items()):
+                digest.update(repr((key, value.dtype, value.shape)).encode())
+                digest.update(value.detach().contiguous().view(torch.uint8).numpy())
+        return digest.digest()
 
 
 def _slot_weights(
@@ -189,7 +232,7 @@ def _adapter(
             raise ValueError(
                 "The model has trainable parameters outside the expert adapter snapshot"
             )
-        axes = _EXPERT_AXES.copy()
+        axes = deepcopy(_EXPERT_AXES)
         if not any(bank.gated for bank in active_experts.values()):
             del axes["gate_proj"]
         config.update(
@@ -214,16 +257,8 @@ def _adapter(
     return config, weights, files
 
 
-def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
+def _snapshot_config(config: dict[str, Any], slot: AdapterSlot) -> LoRAConfig:
     """Infer logical targets. The full config and key set are checked before writing."""
-    names = [
-        name
-        for name in (_PEFT_FILES[0], _EXPERT_FILES[0])
-        if (directory / name).is_file()
-    ]
-    if len(names) != 1:
-        raise ValueError("Expected exactly one PEFT or Loom adapter config")
-    config = json.loads((directory / names[0]).read_text())
     targets = config.get("target_modules")
     if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
         raise ValueError("Expected a list of adapter target_modules")
@@ -245,9 +280,9 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
     }
     kept = {layer.projection for layer in saved} & attention
     spec = LoRAConfig(
-        rank=config.get("r"),
+        rank=config.get("r", 0),
         train_attn="train_attn" in enabled,
-        train_mlp="train_mlp" in enabled or names[0] == _EXPERT_FILES[0],
+        train_mlp="train_mlp" in enabled or "expert_axis" in config,
         train_unembed="train_unembed" in enabled,
         alpha=config.get("lora_alpha"),
         attn_targets=tuple(kept) if kept and kept < attention else None,
@@ -313,7 +348,12 @@ def _adam_states(
 
 
 def _owned_rows(
-    key: str, value: Tensor, target: Tensor, ep: ExpertParallel | None
+    key: str,
+    value: Tensor,
+    target: Tensor,
+    ep: ExpertParallel | None,
+    *,
+    scale: float = 1,
 ) -> Tensor:
     """Validate a saved tensor, selecting this rank's experts from global order."""
     if ep is not None:
@@ -327,6 +367,10 @@ def _owned_rows(
         raise ValueError(
             f"Incompatible adapter tensor {key}: {value.shape}, {value.dtype}"
         )
+    if value.device.type != "cpu" or value.layout != torch.strided:
+        raise ValueError(f"Expected a dense CPU tensor for {key}")
+    if scale != 1 and key.endswith(".lora_B.weight"):
+        value = value * scale
     # Check the destination precision before replacing a live slot. A bad
     # moment can poison a healthy adapter on its very next update.
     if value.numel():
@@ -427,7 +471,6 @@ def save_adapter(
         write()
 
 
-@torch.no_grad()
 def _stage_snapshot(
     model: nn.Module,
     directory: str | Path,
@@ -439,6 +482,33 @@ def _stage_snapshot(
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
 ) -> Callable[[], None] | None:
+    snapshot = _capture_adapter(
+        model,
+        slot,
+        optimizer,
+        collective=collective,
+        stream=stream,
+        base_model_name_or_path=base_model_name_or_path,
+        revision=revision,
+        directory=str(directory),
+    )
+    if snapshot is None:
+        return None
+    return partial(_write_snapshot, Path(directory), snapshot)
+
+
+@torch.no_grad()
+def _capture_adapter(
+    model: nn.Module,
+    slot: int,
+    optimizer: torch.optim.Optimizer | None,
+    *,
+    collective: bool,
+    stream: torch.cuda.Stream | None = None,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+    directory: str | None = None,
+) -> LoRASnapshot | None:
     """Schedule copies in collective order. Only the writer keeps host tensors."""
     ep = getattr(model, "expert_parallel", None)
     device = next(model.parameters()).device
@@ -451,7 +521,7 @@ def _stage_snapshot(
     pin_budget = 4 << 30 if stream is not None else 0
     request = None
     try:
-        config, params, names = _adapter(model, base_model_name_or_path, revision, slot)
+        config, params, _ = _adapter(model, base_model_name_or_path, revision, slot)
         experts = _expert_leaves(model)
         states = (
             {} if optimizer is None else _adam_states(optimizer, params, empty=False)
@@ -482,7 +552,7 @@ def _stage_snapshot(
                     (tensors if name == key else moments)[name] = dst
                 if writer or gather:
                     copies.append((value, dst, gather))
-        request = (slot, config, optimizer is not None, str(directory), layout)
+        request = (slot, config, optimizer is not None, directory, layout)
     finally:
         if collective:
             # Every rank must finish validation and host allocation before the
@@ -506,26 +576,20 @@ def _stage_snapshot(
                 dst.copy_(value, non_blocking=stream is not None)
     if not writer:
         return None
-    return partial(
-        _write_snapshot,
-        Path(directory),
-        config,
-        names,
-        tensors,
-        None if optimizer is None else moments,
-    )
+    return LoRASnapshot(config, tensors, None if optimizer is None else moments)
 
 
-def _write_snapshot(
-    directory: Path,
-    config: dict[str, Any],
-    names: tuple[str, str],
-    tensors: dict[str, Tensor],
-    moments: dict[str, Tensor] | None,
-) -> None:
+def _write_snapshot(directory: Path, snapshot: LoRASnapshot) -> None:
     from safetensors.torch import save_file
 
-    config_name, weights_name = names
+    config, tensors, moments = (
+        snapshot.config,
+        snapshot.weights,
+        snapshot.optimizer_state,
+    )
+    config_name, weights_name = (
+        _EXPERT_FILES if "expert_axis" in config else _PEFT_FILES
+    )
     scale = config["lora_alpha"] / config["r"]
     for key, value in tensors.items():
         if scale != 1 and key.endswith(".lora_B.weight"):
@@ -583,7 +647,7 @@ def load_adapter(
 @torch.no_grad()
 def _stage_adapter(
     model: nn.Module,
-    directory: str | Path,
+    source: str | Path | LoRASnapshot,
     *,
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
@@ -594,21 +658,37 @@ def _stage_adapter(
     """Read and validate a snapshot before replacing any live state."""
     from safetensors.torch import load_file
 
-    directory = Path(directory)
+    if isinstance(source, LoRASnapshot):
+        actual, state, saved = source.config, source.weights, source.optimizer_state
+        files = None
+    else:
+        directory = Path(source)
+        matches = [
+            pair
+            for pair in (_PEFT_FILES, _EXPERT_FILES)
+            if (directory / pair[0]).is_file()
+        ]
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one PEFT or Loom adapter config")
+        files = matches[0]
+        actual = json.loads((directory / files[0]).read_text())
+        state = load_file(directory / files[1])
+        saved = None
+        if optimizer_state and (directory / _OPTIMIZER_FILE).is_file():
+            saved = load_file(directory / _OPTIMIZER_FILE)
+
     slot = None
     requested = None
     if getattr(model, "max_lora_rank", None) is not None:
         slot = AdapterSlot(model, adapter_slot)
-        requested = _snapshot_config(directory, slot)
-    config, params, (config_name, weights_name) = _adapter(
+        requested = _snapshot_config(actual, slot)
+    config, params, expected_files = _adapter(
         model, base_model_name_or_path, revision, adapter_slot, requested
     )
-    if not (directory / config_name).is_file() and any(
-        (directory / name).is_file() for name in (_PEFT_FILES[0], _EXPERT_FILES[0])
-    ):
+    if files is not None and files != expected_files:
         raise ValueError("Snapshot requires a model with the matching LoRA scope")
-    _check_config(json.loads((directory / config_name).read_text()), config)
-    state = load_file(directory / weights_name)
+    _check_config(actual, config)
+    scale = config["lora_alpha"] / config["r"] if files is not None else 1
     if state.keys() != params.keys():
         raise ValueError(
             f"Adapter tensor keys differ: {sorted(state.keys() ^ params.keys())}"
@@ -617,15 +697,15 @@ def _stage_adapter(
     if optimizer_state:
         if optimizer is None:
             raise ValueError("Restoring optimizer state requires the optimizer")
-        if not (directory / _OPTIMIZER_FILE).is_file():
+        if saved is None:
             raise ValueError("Snapshot was saved without optimizer state")
         states = _adam_states(optimizer, params, empty=True)
         expected = {f"{key}.{n}" for key, entry in states.items() for n in entry}
-        state.update(saved := load_file(directory / _OPTIMIZER_FILE))
         if saved.keys() != expected:
             raise ValueError(
                 f"Optimizer state keys differ: {sorted(saved.keys() ^ expected)}"
             )
+        state = state | saved
     ep = getattr(model, "expert_parallel", None)
     experts = _expert_leaves(model)
     copies = []
@@ -636,13 +716,11 @@ def _stage_adapter(
         rows = len(param) if param in experts else 1
         for name, target in entries.items():
             view = _logical_view(key, target, config["r"], rows)
-            value = _owned_rows(name, state[name], view, owner)
-            if name.endswith(".lora_B.weight") and config["lora_alpha"] != config["r"]:
-                value = value * (config["lora_alpha"] / config["r"])
+            value = _owned_rows(name, state[name], view, owner, scale=scale)
             if not target.ndim:
                 # Judge every saved row, so all ranks accept or all refuse.
-                saved, step = state[name], value[0]
-                if not ((saved == step).all() and step >= 0 and step % 1 == 0):
+                step = value[0]
+                if not ((state[name] == step).all() and step >= 0 and step % 1 == 0):
                     raise ValueError(
                         f"Incompatible adapter tensor {name}: expected one "
                         "nonnegative whole step count"

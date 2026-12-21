@@ -23,6 +23,7 @@ os.environ["PYTORCH_ALLOC_CONF"] = _allocator.lstrip(",")
 
 if TYPE_CHECKING:
     from .block_scaled_tensor import BlockScaledTensor
+    from .checkpoint import LoRASnapshot
     from .engine import Microbatch
     from .kernels.logprobs import logprobs_extract
     from .kernels.rounding import RoundingKey
@@ -33,6 +34,7 @@ __all__ = [
     "BlockScaledTensor",
     "DType",
     "LoRAConfig",
+    "LoRASnapshot",
     "LossReduction",
     "Microbatch",
     "Trainer",
@@ -46,6 +48,10 @@ __all__ = [
 
 def __getattr__(name: str) -> object:
     # Configuration and Modal launchers can import Loom without loading Torch.
+    if name == "LoRASnapshot":
+        from .checkpoint import LoRASnapshot
+
+        return LoRASnapshot
     if name == "Microbatch":
         from .engine import Microbatch
 

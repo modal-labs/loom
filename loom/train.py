@@ -53,6 +53,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
+    from .checkpoint import LoRASnapshot
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
 DEFAULT_HEAD_CHUNK_SIZE = 4096
@@ -690,27 +691,72 @@ class Trainer:
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
     ) -> None:
         """Load a snapshot into one index. AdamW state starts fresh unless restored."""
+        self._restore_adapter(directory, slot, optimizer_state=optimizer_state)
+
+    def restore_adapter(self, snapshot: LoRASnapshot, *, slot: int = 0) -> None:
+        """Replace a slot and restore any included Adam state, otherwise start fresh.
+
+        Every rank supplies the same complete CPU snapshot. All ranks validate
+        before any rank replaces the slot or clears pending gradients.
+        """
+        self._restore_adapter(snapshot, slot)
+
+    def _restore_adapter(
+        self,
+        source: str | Path | LoRASnapshot,
+        slot: int,
+        *,
+        optimizer_state: bool = False,
+    ) -> None:
         from .adapters import agree_on_adapter
-        from .checkpoint import _stage_adapter
+        from .checkpoint import LoRASnapshot, _stage_adapter
 
         if self._writer is not None:
             self._writer.flush()
         request = None
         try:
+            if isinstance(source, LoRASnapshot):
+                optimizer_state = source.optimizer_state is not None
             commit = _stage_adapter(
                 self.model,
-                directory,
+                source,
                 adapter_slot=slot,
                 optimizer=self.optimizer,
                 optimizer_state=optimizer_state,
             )
-            request = (slot, optimizer_state, str(directory))
+            if self._group is not None:
+                identity = (
+                    source._identity()
+                    if isinstance(source, LoRASnapshot)
+                    else str(source)
+                )
+                request = (slot, optimizer_state, identity)
         finally:
             # A local read error must leave every rank's live state intact.
             if self._group is not None:
                 agree_on_adapter(self._counts.device, request, "load")
         commit()
         self._reset_counts(slot)
+
+    def capture_adapter(
+        self, *, slot: int = 0, optimizer_state: bool = False
+    ) -> LoRASnapshot | None:
+        """Collect one slot on rank zero without file I/O or pending gradients.
+
+        Call on all ranks in the same order. Other ranks return None.
+        """
+        from .checkpoint import _capture_adapter
+
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before capturing")
+        if self._writer is not None:
+            self._writer.flush()
+        return _capture_adapter(
+            self.model,
+            slot,
+            self.optimizer if optimizer_state else None,
+            collective=dist.is_initialized(),
+        )
 
     def save_adapter_async(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
