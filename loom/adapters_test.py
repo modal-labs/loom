@@ -215,6 +215,43 @@ def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) 
         torch.testing.assert_close(model(ids), before, rtol=0, atol=0)
 
 
+def test_max_lora_config_validation() -> None:
+    for conflict in (
+        {"max_lora_rank": 4},
+        {"lora_rank": 2},
+        {"lora_adapters": [LoRAConfig(2)]},
+    ):
+        with pytest.raises(ValueError, match="max_lora_config"):
+            build_test_gpt_oss(max_lora_config=LoRAConfig(4), **conflict)
+    with pytest.raises(ValueError, match="alpha"):
+        build_test_gpt_oss(max_lora_config=LoRAConfig(4, alpha=8))
+    with pytest.raises(ValueError, match="train_mlp"):
+        build_test_gpt_oss(max_lora_config=LoRAConfig(4, train_routed_experts=False))
+    with pytest.raises(ValueError, match="requires train_mlp"):
+        LoRAConfig(4, train_mlp=False, train_routed_experts=True)
+    with pytest.raises(ValueError, match="no attention projections"):
+        build_test_gpt_oss(max_lora_config=LoRAConfig(4, attn_targets=("invalid",)))
+
+
+def test_limited_attention_slots_with_experts(tmp_path: Path) -> None:
+    max_config = LoRAConfig(4, train_unembed=False, attn_targets=("q_proj", "v_proj"))
+    model = build_test_gpt_oss(max_lora_config=max_config, num_adapters=2)
+    model.base_model_name_or_path = "fixtures/base"
+    assert not isinstance(model.lm_head, LoRALinear)
+    subset = LoRAConfig(2, train_unembed=False, attn_targets=("v_proj",), alpha=8)
+    with Trainer(model) as training:
+        with pytest.raises(ValueError, match="train_unembed"):
+            training.add_adapter(LoRAConfig(4))
+        with pytest.raises(ValueError, match="k_proj"):
+            training.add_adapter(
+                LoRAConfig(4, train_unembed=False, attn_targets=("k_proj",))
+            )
+        training.add_adapter(subset)
+        training.save_adapter(tmp_path)
+        training.load_adapter(tmp_path, slot=1)
+        assert model.lora_adapters == (subset, subset)
+
+
 def test_attn_targets_select_projections_and_round_trip(tmp_path: Path) -> None:
     model = build_test_gpt_oss(max_lora_rank=4, num_adapters=2)
     model.base_model_name_or_path = "fixtures/base"

@@ -259,7 +259,11 @@ class TrainingState:
         if isinstance(model, Model) and model.max_lora_rank is not None:
             # One DCP leaf keeps the schema independent of which slots are vacant.
             state["adapter_layout"] = json.dumps(
-                {"max_lora_rank": model.max_lora_rank, "configs": model.lora_adapters},
+                {
+                    "max_lora_config": model.max_lora_config
+                    or LoRAConfig(model.max_lora_rank),
+                    "configs": model.lora_adapters,
+                },
                 default=asdict,
             )
         return state
@@ -272,8 +276,18 @@ class TrainingState:
             if "adapter_layout" not in state_dict:
                 raise ValueError("checkpoint is missing the dynamic adapter layout")
             layout = json.loads(state_dict["adapter_layout"])
-            if layout["max_lora_rank"] != model.max_lora_rank:
-                raise ValueError("checkpoint adapter capacity differs from model")
+            # Older checkpoints reserved every projection at the given rank.
+            saved_config = (
+                LoRAConfig(**layout["max_lora_config"])
+                if "max_lora_config" in layout
+                else LoRAConfig(layout["max_lora_rank"])
+            )
+            if saved_config != (
+                model.max_lora_config or LoRAConfig(model.max_lora_rank)
+            ):
+                raise ValueError(
+                    "checkpoint maximum LoRA configuration differs from model"
+                )
             configs = tuple(
                 LoRAConfig(**c) if c is not None else None for c in layout["configs"]
             )

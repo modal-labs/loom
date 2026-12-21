@@ -288,6 +288,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
                 train_unembed=False,
                 alpha=None,
                 attn_targets=None,
+                train_routed_experts=None,
             )
         ]
         * 2

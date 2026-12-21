@@ -138,7 +138,7 @@ def _adapter(
             if layer.lora_target
             and requested.rank_for(layer.lora_target, layer.projection)
         }
-        active_experts = experts if requested.train_mlp else {}
+        active_experts = experts if requested.rank_for("train_routed_experts") else {}
         rank = requested.rank
 
     # PEFT suffixes must identify exactly the selected modules. A numeric leaf
@@ -244,10 +244,15 @@ def _snapshot_config(directory: Path, slot: AdapterSlot) -> LoRAConfig:
         if layer.lora_target == "train_attn"
     }
     kept = {layer.projection for layer in saved} & attention
+    routed = names[0] == _EXPERT_FILES[0]
+    shared_only = (
+        "train_mlp" in enabled and not routed and hasattr(slot.model, "expert_banks")
+    )
     spec = LoRAConfig(
         rank=config.get("r"),
         train_attn="train_attn" in enabled,
-        train_mlp="train_mlp" in enabled or names[0] == _EXPERT_FILES[0],
+        train_mlp="train_mlp" in enabled or routed,
+        train_routed_experts=False if shared_only else None,
         train_unembed="train_unembed" in enabled,
         alpha=config.get("lora_alpha"),
         attn_targets=tuple(kept) if kept and kept < attention else None,

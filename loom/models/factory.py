@@ -82,6 +82,7 @@ def build_model(
     dtype: torch.dtype | DType = torch.bfloat16,
     lora_rank: int = 0,
     max_lora_rank: int | None = None,
+    max_lora_config: LoRAConfig | None = None,
     num_adapters: int = 1,
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
@@ -94,7 +95,8 @@ def build_model(
 
     A positive lora_rank creates identical adapters on all preset targets.
     Use lora_adapters to choose ranks and targets separately for each adapter.
-    Set max_lora_rank to reserve num_adapters empty, reusable indices instead.
+    Set max_lora_config to reserve num_adapters empty slots with a rank ceiling
+    and a set of projections. max_lora_rank reserves all preset targets.
 
     For a pretrained preset, pass directory to load a local snapshot of the
     checkpoint. Without it, Loom downloads the preset's pinned revision.
@@ -113,11 +115,22 @@ def build_model(
     if max_lora_rank is not None:
         if type(max_lora_rank) is not int or max_lora_rank < 1:
             raise ValueError("max_lora_rank must be a positive integer")
+        if max_lora_config is not None:
+            raise ValueError("Specify only one of max_lora_rank and max_lora_config")
+        max_lora_config = LoRAConfig(max_lora_rank)
+    if max_lora_config is not None:
+        if (
+            not isinstance(max_lora_config, LoRAConfig)
+            or max_lora_config.alpha is not None
+        ):
+            raise ValueError(
+                "max_lora_config must be a LoRAConfig without a per-adapter alpha"
+            )
         if lora_rank or lora_adapters is not None:
             raise ValueError(
-                "max_lora_rank is exclusive with lora_rank and lora_adapters"
+                "max_lora_rank and max_lora_config are exclusive with lora_rank and lora_adapters"
             )
-        lora_rank = max_lora_rank
+        lora_rank = max_lora_config.rank
     if lora_adapters is not None:
         if not lora_adapters or lora_rank or num_adapters != 1:
             raise ValueError(
@@ -263,23 +276,24 @@ def build_model(
             raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
         attach = getattr(model, "attach_adapters", None)
-        if max_lora_rank is not None and not isinstance(model, Model):
-            raise ValueError("Dynamic adapters require a loom.models.Model")
+        if max_lora_config is not None:
+            if not isinstance(model, Model):
+                raise ValueError("Dynamic adapters require a loom.models.Model")
+            configs = (max_lora_config,) * num_adapters
         if attach is not None:
             attach(configs or (LoRAConfig(lora_rank),) * num_adapters)
-        elif configs or max_lora_rank is not None:
+        elif configs:
             from ..layers.linear import attach_configured_lora
 
-            attach_configured_lora(
-                model, configs or (LoRAConfig(lora_rank),) * num_adapters
-            )
+            attach_configured_lora(model, configs)
         else:
             attach_lora(model, lora_rank, num_adapters=num_adapters)
-        if max_lora_rank is not None:
+        if max_lora_config is not None:
             from ..adapters import set_adapter_layout
 
             assert isinstance(model, Model)
-            model.max_lora_rank = max_lora_rank
+            model.max_lora_config = max_lora_config
+            model.max_lora_rank = max_lora_config.rank
             set_adapter_layout(model, (None,) * num_adapters)
     if numerics is not None:
         from ..parameter_policy import configure_parameter_numerics

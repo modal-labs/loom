@@ -21,7 +21,10 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
     total = FlopCount()
     h, d, t = c.hidden_size, c.head_dim, b.tokens
     lora = b.lora
-    attn = lora.rank if lora and lora.train_attn else 0
+    q_a, q_b, kv, o_a, o_b = (
+        lora.rank_for("train_attn", name) if lora else 0
+        for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
+    )
     grad = b.train_base
 
     def dense(width: int, out: int, backward: bool = False, rows: int = t) -> FlopCount:
@@ -40,13 +43,14 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
             )
 
         total += hc(grad)
-        total += linear_flops(b, h, c.q_lora_rank, input_grad=grad, rank=attn)
-        total += linear_flops(b, h, d, input_grad=grad, rank=attn)
+        total += linear_flops(b, h, c.q_lora_rank, input_grad=grad, rank=q_a)
+        total += linear_flops(b, h, d, input_grad=grad, rank=kv)
         source_grad = grad
-        grad = grad or bool(attn)
+        grad = grad or bool(q_a)
         total += linear_flops(
-            b, c.q_lora_rank, c.num_attention_heads * d, input_grad=grad, rank=attn
+            b, c.q_lora_rank, c.num_attention_heads * d, input_grad=grad, rank=q_b
         )
+        grad = grad or bool(q_b or kv)
         ratio = c.compress_ratios[i]
         if i in c.kv_source_layer_ids:
             total += dense(h, d * ratio, source_grad)
@@ -77,12 +81,14 @@ def flop_count(c: DeepseekV41Config, b: FlopBatch) -> FlopCount:
             c.num_attention_heads * d // c.o_groups,
             c.o_lora_rank,
             input_grad=grad,
-            rank=attn,
+            rank=o_a,
             rows=t * c.o_groups,
         )
+        grad = grad or bool(o_a)
         total += linear_flops(
-            b, c.o_groups * c.o_lora_rank, h, input_grad=grad, rank=attn
+            b, c.o_groups * c.o_lora_rank, h, input_grad=grad, rank=o_b
         )
+        grad = grad or bool(o_b)
         total += hc(grad)
         mid = c.moe_intermediate_size
         total += gated_moe_flops(

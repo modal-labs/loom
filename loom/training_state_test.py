@@ -130,6 +130,18 @@ def test_dcp_restores_weights_adamw_and_next_update(
     )
 
 
+def test_dcp_requires_matching_max_lora_config() -> None:
+    source = build_test_gpt_oss(max_lora_config=LoRAConfig(5, train_mlp=False))
+    target = build_test_gpt_oss(max_lora_rank=5)
+    state = TrainingState(
+        source, torch.optim.Adam(source.parameters())
+    ).model_state_dict()
+    with pytest.raises(ValueError, match="maximum LoRA configuration"):
+        TrainingState(target, torch.optim.Adam(target.parameters())).load_state_dict(
+            state
+        )
+
+
 @_single_process_dcp
 def test_dcp_restores_adapter_layout_and_moments(tmp_path: Path) -> None:
     torch.manual_seed(91)
