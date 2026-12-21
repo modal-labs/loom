@@ -70,7 +70,6 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 / 169.1 | 16.80% | 15,125 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 215.8 / 228.5 | 22.10% | 2,358 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
@@ -251,9 +250,7 @@ LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For 128K / 128K, use a 128K token file. For 32K / 32K, use `LOOM_GPU=B300:8`
-with `--cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768` and
-`--activation-checkpointing preact_mxfp8`.
+For 128K context, use a 128K token file.
 
 The [NVIDIA checkpoint](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)
 requires Blackwell and LoRA. The text decoder uses dense MLA with YaRN.
