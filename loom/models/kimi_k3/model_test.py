@@ -14,6 +14,7 @@ from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA
 from loom.models import build_model
+from loom.numerics import DType
 
 from .checkpoint import KimiConfig
 from .loader import load_weights
@@ -53,6 +54,8 @@ def test_kimi_text_and_latent_expert_layout(
     moe = layers[3].block_sparse_moe
     assert moe is not None
     assert moe.gate.weight.shape == (896, 7168)
+    assert moe.experts.weight_format == DType.MXFP4
+    assert moe.experts.activation_format == DType.MXFP8
     assert moe.experts.gate_up_proj.shape == (896, 6144, 3584)
     assert moe.experts.expert_lora is not None
     assert moe.experts.expert_lora.down_A.shape == (896, 32, 3072)

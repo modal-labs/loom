@@ -86,8 +86,8 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 215.0 / 234.1 | 27.38% | 2,922 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
-| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
-| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
+| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.5 | 21.72% | 666 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
@@ -268,15 +268,12 @@ LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
 
 K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
 uses sparse MLA. CP gathers compact KV latents and runs MLA on zigzag
-queries. FSDP shards dense weights. Routed experts use MXFP4 forward and
-MXFP8 input gradients. Data preparation runs custom tokenizer code from
-each [pinned revision](kimi_k3/checkpoint.py).
+queries. FSDP shards dense weights. Routed experts use MXFP4 weights and
+MXFP8 activations (W4A8) with MXFP8 input gradients. Data preparation runs
+custom tokenizer code from each [pinned revision](kimi_k3/checkpoint.py).
 
 At 256K with CP16, `layer_offload` keeps 8 residual block inputs on the GPU
-and offloads the other 85 (18.6 GiB per GPU in BF16). Budget **32 GiB of
-pinned host memory per GPU** for this batch. PyTorch reserved 31.9 GiB
-across its different microbatch sizes in a checkpoint storage test.
-With `layer`, K3 ran out of memory and K3.1 Pro used 18.2 GiB more GPU memory.
+and offloads the other 85 (18.6 GiB per GPU in BF16).
 
 ## GLM-5.3 and GLM-5.3-Flash ([#11](https://github.com/modal-labs/loom/pull/11))
 
