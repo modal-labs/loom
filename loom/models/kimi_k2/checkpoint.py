@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
-import torch
+from loom.presets import ModelPreset
 
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+if TYPE_CHECKING:
+    import torch
+
+    from ..vision import ImageTower, VisionCheckpoint
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,7 +50,8 @@ class KimiK2Config:
 
 
 class KimiK2Preset(ModelPreset):
-    has_experts = True
+    max_context_length = KimiK2Config.max_position_embeddings
+    num_experts = KimiK2Config.n_routed_experts
     custom_tokenizer = True
 
     def load_vision(

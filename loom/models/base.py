@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor, nn
@@ -24,6 +24,7 @@ from ..layers.adapter_routing import (
 )
 from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 from ..numerics import DType
+from ..presets import ModelPreset as ModelPreset
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
 if TYPE_CHECKING:
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
     from loom.layers.moe_graphs import MoEGraphs
-    from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
@@ -74,39 +74,6 @@ def run_layer(
             use_reentrant=False,
             context_fn=checkpoint_adapter_context,
         )
-
-
-@dataclass(frozen=True)
-class ModelPreset:
-    """Checkpoint identity and capabilities needed before loading its weights."""
-
-    checkpoint: str
-    revision: str
-    tokenizer_subfolder: ClassVar[str] = ""
-    weight_index: ClassVar[str] = "model.safetensors.index.json"
-    custom_tokenizer: ClassVar[bool] = False
-    has_experts: ClassVar[bool] = False
-    supports_mlp_lora: ClassVar[bool] = True
-    lora_expert_weights: ClassVar[DType | None] = None
-
-    @property
-    def recurrent_chunk_size(self) -> int:
-        """Local token alignment that avoids recurrent CP boundary exchanges."""
-        return 1
-
-    @property
-    def supports_full_finetuning(self) -> bool:
-        return False
-
-    @property
-    def tokenizer_source(self) -> tuple[str, str]:
-        return self.checkpoint, self.revision
-
-    def load_vision(
-        self, checkpoint: VisionCheckpoint, device: torch.device
-    ) -> ImageTower | None:
-        """Load the frozen image tower, or return None for text-only presets."""
-        return None
 
 
 class Model(nn.Module, ABC):

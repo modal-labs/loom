@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-
-import torch
+from typing import TYPE_CHECKING
 
 from loom.numerics import DType
+from loom.presets import ModelPreset
 
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+if TYPE_CHECKING:
+    import torch
+
+    from ..vision import ImageTower, VisionCheckpoint
+
 
 IMAGE_TOKEN_ID = 200054  # <|unused_200054|> in the checkpoint's chat template
 
@@ -88,11 +91,18 @@ class Inkling2Config:
 class Inkling2Preset(ModelPreset):
     config: Inkling2Config
 
-    has_experts = True
+    @property
+    def max_context_length(self) -> int:
+        return self.config.model_max_length
+
+    @property
+    def num_experts(self) -> int:
+        return self.config.n_routed_experts
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower:
+        from ..vision import ImageTower
         from .vision import encode_image
 
         keys = (k for k in checkpoint.weight_map if k.startswith("model.visual."))

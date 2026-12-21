@@ -17,8 +17,9 @@ if TYPE_CHECKING:
 
 
 class Qwen4MoePreset(HybridPreset):
+    max_context_length = 1048576
     supports_full_finetuning = True
-    has_experts = True
+    num_experts = 256
     tokenizer_subfolder = "tokenizer-compat"
 
     def build(self, parallelism: Parallelism | None) -> Qwen4Moe:
@@ -36,10 +37,10 @@ class Qwen4MoePreset(HybridPreset):
         )
 
         return Qwen4ExpTextConfig(
-            num_experts=256,
+            num_experts=self.num_experts,
             num_experts_per_tok=8,
             eos_token_id=248044,
-            max_position_embeddings=1048576,
+            max_position_embeddings=self.max_context_length,
             hc_lowrank=256,
             ple_layer_ids=[2],
             ngram_vocab_size_base=10000000,

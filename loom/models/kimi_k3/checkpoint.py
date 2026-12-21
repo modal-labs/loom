@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
-import torch
+from loom.presets import ModelPreset
 
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+if TYPE_CHECKING:
+    import torch
+
+    from ..vision import ImageTower, VisionCheckpoint
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,9 +54,16 @@ class KimiConfig:
 @dataclass(frozen=True, kw_only=True)
 class KimiPreset(ModelPreset):
     recurrent_chunk_size = 64
-    has_experts = True
     custom_tokenizer = True
     config: KimiConfig
+
+    @property
+    def max_context_length(self) -> int:
+        return self.config.max_position_embeddings
+
+    @property
+    def num_experts(self) -> int:
+        return self.config.num_experts
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

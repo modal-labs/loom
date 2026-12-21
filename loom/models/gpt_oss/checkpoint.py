@@ -7,15 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import torch
-from torch import nn
-
 from loom.numerics import DType
 from loom.parallelism import owned_expert_range
-
-from ..base import ModelPreset
+from loom.presets import ModelPreset
 
 if TYPE_CHECKING:
+    import torch
+
     from loom.parallelism import Parallelism
 
     from .model import GptOss
@@ -27,8 +25,12 @@ class GptOssPreset(ModelPreset):
     num_local_experts: int
 
     supports_full_finetuning = True
-    has_experts = True
+    max_context_length = 131072
     lora_expert_weights = DType.MXFP4
+
+    @property
+    def num_experts(self) -> int:
+        return self.num_local_experts
 
     @property
     def tokenizer_source(self) -> tuple[str, str]:
@@ -60,6 +62,7 @@ def load_packed_snapshot(
     expert_range: tuple[int, int] | None = None,
 ) -> GptOss:
     """Stream released tensors into a meta-initialized decoder, preserving the raw expert bytes."""
+    import torch
     from safetensors import safe_open
     from transformers import GptOssConfig
 
@@ -122,6 +125,8 @@ def load_pretrained(
     parallelism: Parallelism | None = None,
     directory: str | Path | None = None,
 ) -> GptOss:
+    import torch
+
     if dtype != torch.bfloat16:
         raise ValueError(
             "Pretrained GPT-OSS uses BF16 parameters. Select --dtype bf16."
@@ -150,6 +155,9 @@ def load_pretrained(
 
 def _dequantize_experts(model: GptOss) -> None:
     """Decode one bank at a time, keeping the released [expert, out, in] order."""
+    import torch
+    from torch import nn
+
     from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
     from .experts import DenseExperts

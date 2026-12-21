@@ -4,19 +4,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING
 
-import torch
+from loom.presets import ModelPreset
 
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+if TYPE_CHECKING:
+    import torch
+
+    from ..vision import ImageTower, VisionCheckpoint
 
 
 class DeepseekV41Preset(ModelPreset):
-    has_experts = True
+    @property
+    def max_context_length(self) -> int:
+        return DeepseekV41Config.max_position_embeddings
+
+    @property
+    def num_experts(self) -> int:
+        return DeepseekV41Config.n_routed_experts
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower:
+        from ..vision import ImageTower
         from .vision import encode_image
 
         keys = (

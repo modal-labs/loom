@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from functools import cached_property, partial
+from typing import TYPE_CHECKING
 
-import torch
+from loom.presets import ModelPreset
 
-from loom.layers.moe_config import MoEActivation
+if TYPE_CHECKING:
+    import torch
 
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+    from loom.layers.moe_config import MoEActivation
+
+    from ..vision import ImageTower, VisionCheckpoint
+
+
+def _default_activation() -> MoEActivation:
+    from loom.layers.moe_config import MoEActivation
+
+    return MoEActivation.SWIGLU
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -40,7 +49,7 @@ class Glm5Config:
     index_n_heads: int = 32
     index_topk: int = 2048
     index_kpool: int = 1
-    activation: MoEActivation = MoEActivation.SWIGLU
+    activation: MoEActivation = field(default_factory=_default_activation)
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
@@ -58,8 +67,12 @@ class Glm5Config:
 
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
-    has_experts = True
+    max_context_length = Glm5Config.max_position_embeddings
     flash: bool = False
+
+    @property
+    def num_experts(self) -> int:
+        return 288 if self.flash else Glm5Config.n_routed_experts
 
     @property
     def recurrent_chunk_size(self) -> int:
@@ -74,6 +87,7 @@ class Glm5Preset(ModelPreset):
     ) -> ImageTower | None:
         if not self.flash:
             return None
+        from ..vision import ImageTower
         from .vision import encode_image
 
         config = json.loads(checkpoint.path("processor_config.json").read_text())[
@@ -85,13 +99,15 @@ class Glm5Preset(ModelPreset):
         return ImageTower.from_features(checkpoint.config["image_token_id"], project)
 
     def config(self) -> Glm5Config:
+        from loom.layers.moe_config import MoEActivation
+
         if not self.flash:
             return Glm5Config()
         return Glm5Config(
             hidden_size=4096,
             mla_norm_eps=1e-5,
             num_hidden_layers=45,
-            n_routed_experts=288,
+            n_routed_experts=self.num_experts,
             q_lora_rank=1536,
             qk_nope_head_dim=256,
             qk_rope_head_dim=0,

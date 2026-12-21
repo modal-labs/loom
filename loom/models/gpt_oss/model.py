@@ -46,6 +46,7 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     return GptOssConfig(
         num_hidden_layers=preset.num_hidden_layers,
         num_local_experts=preset.num_local_experts,
+        max_position_embeddings=preset.max_context_length,
         num_experts_per_tok=4,
         router_aux_loss_coef=0.9,
         hidden_size=2880,

@@ -6,20 +6,18 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import torch
-
 from loom.parallelism import owned_expert_range
-
-from ..base import ModelPreset
-from ..vision import ImageTower, VisionCheckpoint
+from loom.presets import ModelPreset
 
 IMAGE_TOKEN_ID = 248056
 
 if TYPE_CHECKING:
+    import torch
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
     from loom.parallelism import Parallelism
 
+    from ..vision import ImageTower, VisionCheckpoint
     from .model import Qwen3_5
     from .sparse import Qwen3_5Moe
 
@@ -28,6 +26,7 @@ class HybridPreset(ModelPreset, ABC):
     """BF16 text models with interleaved attention and Gated DeltaNet."""
 
     recurrent_chunk_size = 64
+    max_context_length = 262144
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
@@ -70,7 +69,7 @@ class Qwen3_5Preset(HybridPreset):
             linear_num_value_heads=self.linear_num_value_heads,
             tie_word_embeddings=self.tie_word_embeddings,
             eos_token_id=248044,
-            max_position_embeddings=262144,
+            max_position_embeddings=self.max_context_length,
             rope_parameters={
                 "rope_type": "default",
                 "rope_theta": 10000000,
@@ -83,7 +82,6 @@ class Qwen3_5Preset(HybridPreset):
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5MoePreset(HybridPreset):
     supports_full_finetuning = True
-    has_experts = True
     hidden_size: int = 2048
     num_hidden_layers: int = 40
     num_attention_heads: int = 16
@@ -114,7 +112,7 @@ class Qwen3_5MoePreset(HybridPreset):
             num_experts=self.num_experts,
             num_experts_per_tok=self.num_experts_per_tok,
             eos_token_id=248044,
-            max_position_embeddings=262144,
+            max_position_embeddings=self.max_context_length,
             rope_parameters={
                 "rope_type": "default",
                 "rope_theta": 10000000,

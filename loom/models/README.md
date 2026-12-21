@@ -5,6 +5,17 @@ defaults to `gpt-oss-20b`. Context is the checkpoint limit in tokens.
 See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, MLP / experts and the output head by default.
 
+Use `get_preset` to inspect a model by its Loom name or Hugging Face repository
+ID. This works without importing PyTorch or downloading weights.
+
+```python
+from loom.presets import get_preset
+
+preset = get_preset("openai/gpt-oss-120b")  # also accepts "gpt-oss-120b"
+print(preset.name, preset.revision)
+print(preset.max_context_length, preset.num_experts)  # 131072, 128
+```
+
 To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
 Supply the files for the matching preset. Loom reads them locally and records
 the directory as the adapter's base model. Omit `directory` to use the pinned

@@ -6,11 +6,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import torch
-
-from ..base import ModelPreset
+from loom.presets import ModelPreset
 
 if TYPE_CHECKING:
+    import torch
     from transformers import Qwen3Config
 
     from .model import Qwen3
@@ -18,6 +17,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Qwen3Preset(ModelPreset):
+    max_context_length = 40960
+
     hidden_size: int
     intermediate_size: int
     tie_word_embeddings: bool
@@ -42,7 +43,7 @@ class Qwen3Preset(ModelPreset):
             vocab_size=151936,
             bos_token_id=151643,
             eos_token_id=151645,
-            max_position_embeddings=40960,
+            max_position_embeddings=self.max_context_length,
             rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0},
             use_cache=False,
         )
@@ -96,6 +97,7 @@ def fp8_model(
     revision: str | None = None,
 ) -> Qwen3:
     """Install packed linears on a meta decoder before reading any weights."""
+    import torch
     from torch import nn
 
     from loom.block_scaled_tensor import BlockScaledTensor

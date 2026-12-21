@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..base import ModelPreset
+from loom.presets import ModelPreset
 
 if TYPE_CHECKING:
     import torch
@@ -21,6 +21,8 @@ IMAGE_TOKEN_ID = 200092
 
 
 class MuseGlimmerPreset(ModelPreset):
+    max_context_length = 1048576
+
     @property
     def supports_full_finetuning(self) -> bool:
         return True
@@ -46,7 +48,7 @@ class MuseGlimmerPreset(ModelPreset):
             head_dim=128,
             sliding_window=2048,
             rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
-            max_position_embeddings=1048576,
+            max_position_embeddings=self.max_context_length,
             vocab_size=202048,
             pad_token_id=200018,
             use_cache=False,

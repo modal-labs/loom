@@ -16,33 +16,22 @@ from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType, ParameterNumerics
 from ..parallelism import Parallelism, SupportsContextParallel
-from .base import Model, ModelPreset
-from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
-from .glm5.checkpoint import PRESETS as _glm5
-from .gpt_oss.checkpoint import PRESETS as _gpt_oss
-from .inkling2.checkpoint import PRESETS as _inkling2
-from .kimi_k2.checkpoint import PRESETS as _kimi_k2
-from .kimi_k3.checkpoint import PRESETS as _kimi_k3
-from .mistral5.checkpoint import PRESETS as _mistral5
-from .muse_glimmer.checkpoint import PRESETS as _muse_glimmer
-from .qwen3.checkpoint import PRESETS as _qwen3
-from .qwen3_5.checkpoint import PRESETS as _qwen3_5
-from .qwen4.checkpoint import PRESETS as _qwen4
-
-PRESETS: dict[str, ModelPreset] = {
-    **_gpt_oss,
-    **_qwen3,
-    **_inkling2,
-    **_qwen3_5,
-    **_qwen4,
-    **_deepseek_v41,
-    **_kimi_k2,
-    **_kimi_k3,
-    **_glm5,
-    **_mistral5,
-    **_muse_glimmer,
-}
-MODEL_NAMES = tuple(PRESETS)
+from . import (
+    MODEL_NAMES,
+    PRESETS,
+    _deepseek_v41,
+    _glm5,
+    _gpt_oss,
+    _inkling2,
+    _kimi_k2,
+    _kimi_k3,
+    _mistral5,
+    _muse_glimmer,
+    _qwen3,
+    _qwen3_5,
+    _qwen4,
+)
+from .base import Model
 
 
 def _custom_model(
