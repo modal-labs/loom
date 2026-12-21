@@ -601,7 +601,7 @@ def attach_configured_lora(
         "train_mlp": getattr(model, "lora_mlp_targets", ()),
         "train_unembed": (getattr(model, "lora_unembed_target", "lm_head"),),
     }
-    matched = {"train_routed_experts"} if expert_bank else set()
+    matched = {"train_mlp"} if expert_bank else set()
     attention = set()
     replacements = {}
     for path, module in model.named_modules():

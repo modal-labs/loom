@@ -89,7 +89,7 @@ Loom runs fused, CUDA-graphable, batch invariant multi-LoRA kernels.
 
 The trainer allocates FP32 parameters and optimizer state for each LoRA slot. For fixed adapters, setting `lora_adapters` to a list of `LoRAConfig` allocates exact sizes.
 
-To limit which layers can get adapter weights, use `max_lora_config` in place of `max_lora_rank`. For example, `max_lora_config=LoRAConfig(rank=32, train_routed_experts=False)` keeps DeepSeek’s shared MLPs and skips routed experts.
+To limit which layers can get adapter weights, use `max_lora_config` in place of `max_lora_rank`. For example, `max_lora_config=LoRAConfig(rank=32, train_mlp=False)` reserves space for attention and the output head only.
 
 ### Full fine-tuning
 

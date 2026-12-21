@@ -126,7 +126,7 @@ def _layer_config() -> DeepseekV41Config:
     )
 
 
-def test_shared_only_slots_and_restore_to_broader_bank(tmp_path: Path) -> None:
+def test_attention_only_slots_and_restore_to_broader_bank(tmp_path: Path) -> None:
     def build(max_config: LoRAConfig) -> DeepseekV41:
         model = DeepseekV41(_layer_config())
         model.base_model_name_or_path = "fixtures/deepseek"
@@ -143,28 +143,29 @@ def test_shared_only_slots_and_restore_to_broader_bank(tmp_path: Path) -> None:
 
     attention = ("wq_a", "wkv", "wq_b", "wo_b")
     max_config = LoRAConfig(
-        8, attn_targets=attention, train_routed_experts=False, train_unembed=False
+        8, attn_targets=attention, train_mlp=False, train_unembed=False
     )
     model = build(max_config)
-    assert set(model.lora_targets) == {
-        *(f"layers.0.attn.{name}" for name in attention),
-        *(f"layers.0.ffn.shared_experts.w{i}" for i in range(1, 4)),
-    }
+    assert set(model.lora_targets) == {f"layers.0.attn.{name}" for name in attention}
     assert model.expert_banks()[0].expert_lora is None
     assert model.lora_adapters == (None, None)
     batch = FlopBatch(lengths=(11,), lora=max_config)
     per_slot = sum(p.numel() for p in model.parameters() if p.requires_grad) // 2
     assert model.flop_count(batch).backward_weight == 2 * batch.tokens * per_slot
     slot = AdapterSlot(model, 1)
-    with pytest.raises(ValueError, match="train_routed_experts"):
-        slot.validate(LoRAConfig(3, train_unembed=False, train_routed_experts=True))
+    with pytest.raises(ValueError, match="train_mlp"):
+        slot.validate(LoRAConfig(3, train_unembed=False))
     with pytest.raises(ValueError, match="wo_a"):
-        slot.validate(LoRAConfig(3, train_unembed=False, attn_targets=("wo_a",)))
+        slot.validate(
+            LoRAConfig(3, train_mlp=False, train_unembed=False, attn_targets=("wo_a",))
+        )
     slot.initialize(
-        LoRAConfig(3, train_unembed=False), torch.optim.Adam(model.parameters()), seed=1
+        LoRAConfig(3, train_mlp=False, train_unembed=False),
+        torch.optim.Adam(model.parameters()),
+        seed=1,
     )
     assert slot.config == LoRAConfig(
-        3, attn_targets=attention, train_routed_experts=False, train_unembed=False
+        3, attn_targets=attention, train_mlp=False, train_unembed=False
     )
     save_adapter(model, tmp_path, adapter_slot=1)
 
@@ -174,8 +175,16 @@ def test_shared_only_slots_and_restore_to_broader_bank(tmp_path: Path) -> None:
     bank = broader.expert_banks()[0].expert_lora
     assert bank is not None and bank.rank == 0
     shared = broader.get_submodule("layers.0.ffn.shared_experts.w1")
-    assert isinstance(shared, LoRALinear) and shared.rank == 3
+    assert isinstance(shared, LoRALinear) and shared.rank == 0
     assert broader.get_submodule("layers.0.attn.wo_a").rank == 0
+
+    # A single train_mlp choice controls both kinds of expert in the other slot.
+    AdapterSlot(broader, 1).initialize(
+        LoRAConfig(3, train_attn=False, train_unembed=False),
+        torch.optim.Adam(broader.parameters()),
+        seed=2,
+    )
+    assert bank.adapter_for_slot(1).rank == shared.adapter_for_slot(1).rank == 3
 
 
 def test_custom_rotary_positions_keep_window_and_engram_document_local() -> None:

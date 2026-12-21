@@ -331,7 +331,7 @@ class RoutedModel(Model):
         self.attach_expert_lora(configs)
 
     def attach_expert_lora(self, configs: tuple[LoRAConfig, ...]) -> None:
-        ranks = tuple(c.rank_for("train_routed_experts") for c in configs)
+        ranks = tuple(c.rank if c.train_mlp else 0 for c in configs)
         if not any(ranks):
             return
         self._expert_lora_capacity = max(ranks)

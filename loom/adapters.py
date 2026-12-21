@@ -48,22 +48,20 @@ def _layers(
             yield layer.lora_target, layer.projection, layer
         expert = getattr(layer, "expert_lora", None)
         if isinstance(expert, ExpertLoRA):
-            yield "train_routed_experts", None, expert
+            yield "train_mlp", None, expert
 
 
 def _resolve(model: Model, config: LoRAConfig | None) -> LoRAConfig | None:
     """Record the projections actually selected by an implicit per-slot request."""
-    max_config = model.max_lora_config
-    if config is None or max_config is None:
-        return config
-    if config.train_attn and config.attn_targets is None and max_config.attn_targets:
-        config = replace(config, attn_targets=max_config.attn_targets)
+    maximum = model.max_lora_config
     if (
-        config.train_mlp
-        and config.train_routed_experts is None
-        and max_config.train_routed_experts is False
+        config is not None
+        and config.train_attn
+        and config.attn_targets is None
+        and maximum is not None
+        and maximum.attn_targets is not None
     ):
-        config = replace(config, train_routed_experts=False)
+        return replace(config, attn_targets=maximum.attn_targets)
     return config
 
 

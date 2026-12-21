@@ -225,10 +225,6 @@ def test_max_lora_config_validation() -> None:
             build_test_gpt_oss(max_lora_config=LoRAConfig(4), **conflict)
     with pytest.raises(ValueError, match="alpha"):
         build_test_gpt_oss(max_lora_config=LoRAConfig(4, alpha=8))
-    with pytest.raises(ValueError, match="train_mlp"):
-        build_test_gpt_oss(max_lora_config=LoRAConfig(4, train_routed_experts=False))
-    with pytest.raises(ValueError, match="requires train_mlp"):
-        LoRAConfig(4, train_mlp=False, train_routed_experts=True)
     with pytest.raises(ValueError, match="no attention projections"):
         build_test_gpt_oss(max_lora_config=LoRAConfig(4, attn_targets=("invalid",)))
 
