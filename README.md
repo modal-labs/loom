@@ -169,7 +169,7 @@ Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapt
 
 We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 
-| GPUs | Tokens/GPU | MoE | Peak HBM (GiB/GPU) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
 | 2× B300 | 4,096 | Graph | 22.6 / 25.6 | 25.27% | 32,939 | 26,422 |
 | 2× B300 | 8,192 | Graph | 29.0 / 33.7 | 31.52% | 41,076 | 38,625 |
@@ -182,7 +182,7 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and s
 | 2× GB200 | 32,768 | Eager | 62.9 / 71.4 | 34.05% | 49,305 | 50,816 |
 | 2× GB200 | 65,536 | Eager | 110.3 / 122.5 | 38.19% | 55,300 | 54,638 |
 
-Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory.
+Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
 
 ## Configuration
 

@@ -48,14 +48,15 @@ The Peak HBM column reports the highest `torch.cuda.max_memory_allocated()`
 and `torch.cuda.max_memory_reserved()` across GPUs, in that order.
 Reserved memory includes CUDA graph pools.
 
-Microbatch size bounds the maximum context length supported by the trainer.
+“Batch” means microbatch size, which bounds the maximum context length
+supported by the trainer.
 
 ### Saved preactivations
 
 These runs use `--activation-checkpointing preact_mxfp8` (default), which saves
 attention data and MoE/MLP intermediates to avoid recompute.
 
-| Model | GPUs | Parallelism | Microbatch / context | Peak HBM (GiB/GPU) | MFU | Tokens/s/GPU |
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 105.6 / 117.6 | 40.41% | 42,671 |
 | [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 185.6 / 199.3 | 37.33% | 27,233 |
@@ -80,7 +81,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 These runs use `--activation-checkpointing layer`, which only saves residuals of
 each layer for the backward pass. This reduces long-context memory usage.
 
-| Model | GPUs | Parallelism | Microbatch / context | Peak HBM (GiB/GPU) | MFU | Tokens/s/GPU |
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
@@ -180,7 +181,7 @@ These runs use BF16 training with pretrained weights on eight B300s,
 FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
 synthetic tokens in two microbatches per GPU. MFU includes AdamW.
 
-| CP | Microbatch cap / longest document | Peak HBM (GiB/GPU) | Step ms | MFU | Tokens/s/GPU |
+| CP | Batch / context | Peak HBM (GiB) | Step ms | MFU | Tokens/s/GPU |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 32,768 / 32,768 | 235.4 / 241.7 | 3,531 | 17.44% | 18,558 |
 | 2 | 65,536 / 65,536 | 236.8 / 242.9 | 3,706 | 16.66% | 17,683 |
