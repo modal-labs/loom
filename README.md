@@ -145,7 +145,7 @@ result = trainer.forward(batch)
 
 Use `[B, S]` targets for one token per position or `[B, S, K]` for K candidates. Set missing targets to `loom.IGNORE_INDEX`. They score zero. To score a target without training on it, set its `loss_mask` entry to `False`.
 
-`forward` and `forward_backward` both return a [`MicrobatchResult`](loom/loss.py) in input order. Only `forward_backward` accumulates gradients. Both accept a custom loss that returns a sum over each chunk of predictions.
+`forward` and `forward_backward` both return a [`MicrobatchResult`](loom/loss.py) in input order. Only `forward_backward` accumulates gradients. Both accept a custom loss that returns a sum for each [`LossChunk`](loom/loss.py).
 
 ```python
 from loom import LossChunk
@@ -159,7 +159,7 @@ def weighted_ce(chunk: LossChunk):
 result = trainer.forward_backward(batch, chunk_loss_fn=weighted_ce)
 ```
 
-Here `weights` has the same shape as the explicit targets. `chunk.gather` selects the weights for the current positions. With `TrainingConfig(head_chunk_size=2)`, Loom calls the loss twice, once for the first two positions and once for the last. See [`LossChunk`](loom/loss.py) for importance sampling and per-token metrics.
+The prediction for `40` gets twice the weight of the prediction for `20`. `chunk.gather(weights)` keeps each weight paired with its target, even when Loom splits or reorders the batch.
 
 ### Checkpoints
 
