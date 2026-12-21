@@ -40,13 +40,15 @@ expert assignments so routing skew doesn't increase saved preactivation memory.
 ## LoRA performance
 
 These [fixed-batch benchmarks](../../README.md#benchmark-a-fixed-batch) use
-rank-32 LoRA. Timing includes forward, backward and AdamW after warmup. MFU
-counts unpadded model FLOPs against dense BF16 peak.
-The microbatch size bounds the context length, subject to the checkpoint limit.
+rank-32 LoRA and 1 million input tokens per step. Timing includes forward,
+backward and AdamW after warmup. MFU counts unpadded model FLOPs against
+dense BF16 peak.
 
 The Peak HBM column reports the highest `torch.cuda.max_memory_allocated()`
 and `torch.cuda.max_memory_reserved()` across GPUs, in that order.
 Reserved memory includes CUDA graph pools.
+
+Microbatch size bounds the maximum context length supported by the trainer.
 
 ### Saved preactivations
 
@@ -62,14 +64,14 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 / 224.6 | 44.94% | 20,160 |
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 216.3 / 220.9 | 44.68% | 20,042 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
-| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 24.37% | 23,395 |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
 | [Inkling 2 Mini](inkling2/) | 4× B300 | CP4 EP4 | 96K / 32K | 166.8 / 169.1 | 16.80% | 15,125 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.75% | 7,013 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 215.8 / 228.5 | 22.76% | 2,429 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 229.0 | 13.86% | 12,074 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.59% | 4,580 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 8× B300 | CP8 EP8 FSDP8 | 32K / 32K | 215.8 / 228.5 | 22.10% | 2,358 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.7 / 230.6 | 13.83% | 12,052 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 207.0 / 219.9 | 19.78% | 4,626 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
