@@ -130,11 +130,36 @@ batch = Microbatch(ids[None], images=(image,))
 
 Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents.
 
-### Custom losses and inputs
+### Targets and custom losses
 
-Custom losses are supported. `forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all).
+With input `[10, 20, 30]`, Loom predicts `20` after `10` and `30` after `10, 20`. To also score `40` after the full sequence, give each position an explicit target.
 
-By default, `trainer.forward(batch)` and custom losses receive full logits without CP and next-token log probabilities with CP. Set `head_chunk_size` explicitly to select the same output in both cases. A positive value selects next-token log probabilities and `0` selects full logits.
+```python
+batch = Microbatch(
+    input_ids=torch.tensor([[10, 20, 30]], device="cuda"),
+    target_ids=torch.tensor([[20, 30, 40]], device="cuda"),
+)
+result = trainer.forward(batch)
+# result.logprobs[0, 2] is the log probability of 40.
+```
+
+Use `[B, S]` targets for one token per position or `[B, S, K]` for K candidates. Set missing targets to `loom.IGNORE_INDEX`. They score zero. To score a target without training on it, set its `loss_mask` entry to `False`.
+
+`forward` and `forward_backward` both return a [`MicrobatchResult`](loom/loss.py) in input order. Only `forward_backward` accumulates gradients. Both accept a custom loss that returns a sum for each [`LossChunk`](loom/loss.py).
+
+```python
+from loom import LossChunk
+
+weights = torch.tensor([[1.0, 0.5, 2.0]], device="cuda")
+
+def weighted_ce(chunk: LossChunk):
+    losses = -chunk.gather(weights) * chunk.logprobs
+    return losses.masked_fill(~chunk.mask, 0).sum()
+
+result = trainer.forward_backward(batch, chunk_loss_fn=weighted_ce)
+```
+
+The prediction for `40` gets twice the weight of the prediction for `20`. `chunk.gather(weights)` keeps each weight paired with its target, even when Loom splits or reorders the batch.
 
 ### Checkpoints
 

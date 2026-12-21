@@ -9,6 +9,7 @@ import torch.distributed as dist
 from loom import (
     DType,
     LoRAConfig,
+    LossChunk,
     LossReduction,
     Microbatch,
     Parallelism,
@@ -17,10 +18,10 @@ from loom import (
 )
 from loom._testing import check_moe_replay, small_gpt_oss_config
 from loom.adapters import set_adapter_layout
-from loom.engine import PackedDocuments, _moe_replay
+from loom.engine import PackedDocuments, _moe_replay, prepare_microbatch
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
-from loom_miles.forward import miles_microbatch
+from loom_miles.forward import miles_logits, miles_microbatch
 
 
 @pytest.mark.gpu(sm_min=90)
@@ -51,7 +52,7 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
             return loss.detach()
 
         def documents() -> torch.Tensor:
-            return trainer.forward_backward(batch)["loss_sum"]
+            return trainer.forward_backward(batch).loss
 
         # The token count and adapter slot stay the same across transitions.
         for backward in (tokens, documents, tokens):
@@ -87,7 +88,7 @@ def _multi_lora(
             sr_seed=43,
         )
         replays = check_moe_replay(
-            trainer, lambda: trainer.forward_backward(mb)["loss_sum"], allow_unused=True
+            trainer, lambda: trainer.forward_backward(mb).loss, allow_unused=True
         )
         assert replays == 2 * layers
         for i, params in enumerate(trainer._params):
@@ -97,17 +98,19 @@ def _multi_lora(
 
     if peer:
         # Exercise a second forward before the graph backward.
-        def loss(first: torch.Tensor, inputs: dict) -> torch.Tensor:
+        inputs = prepare_microbatch(initial, trainer.context_group)
+
+        def loss(chunk: LossChunk) -> torch.Tensor:
             ids = inputs["input_ids"]
             slots = torch.zeros_like(ids)
             slots[:, ids.size(1) // 2 :] = 1
             second = trainer.model(
                 ids, adapter_slots=slots, context_parallel=inputs["context_parallel"]
             )
-            return first.float().sum() + second.float().square().sum()
+            return chunk.logprobs.sum() + second.float().square().sum()
 
         def backward() -> torch.Tensor:
-            return trainer.forward_backward(initial, loss_fn=loss)["loss"]
+            return trainer.forward_backward(initial, chunk_loss_fn=loss).loss
 
         check_moe_replay(trainer, backward, allow_unused=True, replay_first=True)
         trainer.zero_grad()
@@ -123,10 +126,13 @@ def _multi_lora(
 
 
 def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> None:
-    def loss(logits: torch.Tensor, batch: dict) -> torch.Tensor:
-        return torch.nn.functional.cross_entropy(
-            logits[0, :-1].float(), batch["input_ids"][0, 1:]
-        )
+    def backward(batch: Microbatch) -> torch.Tensor:
+        with miles_logits(trainer, batch) as logits:
+            loss = torch.nn.functional.cross_entropy(
+                logits[0, :-1], batch.input_ids[0, 1:]
+            )
+            loss.backward()
+            return loss.detach()
 
     # Swap the shorter sender, then reuse that layout with fresh tokens.
     for i, lengths in enumerate(((248, 450), (248, 450), (450, 248), (450, 248))):
@@ -135,12 +141,9 @@ def _miles(trainer: Trainer, device: torch.device, vocab: int, rank: int) -> Non
         inputs = {"tokens": tokens, "total_lengths": [n], "max_seq_lens": [n]}
         batch = miles_microbatch(trainer.model, inputs, sr_seed=i)
         if i:
-            check_moe_replay(
-                trainer,
-                lambda: trainer.forward_backward(batch, loss_fn=loss)["loss"],
-            )
+            check_moe_replay(trainer, lambda: backward(batch))
         else:
-            trainer.forward_backward(batch, loss_fn=loss)
+            backward(batch)
         trainer.optim_step()
 
 
@@ -217,7 +220,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             batches = [batch(n) for n in (260, 2064, 2080)]
 
             def accumulate() -> torch.Tensor:
-                losses = [trainer.forward_backward(b)["loss_sum"] for b in batches]
+                losses = [trainer.forward_backward(b).loss for b in batches]
                 return torch.stack(losses)
 
             # Two graph buckets and one eager microbatch.
@@ -235,9 +238,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
                 sizes = n, 384
             for size in sizes:
                 inputs = batch(size)
-                check_moe_replay(
-                    trainer, lambda: trainer.forward_backward(inputs)["loss_sum"]
-                )
+                check_moe_replay(trainer, lambda: trainer.forward_backward(inputs).loss)
                 trainer.optim_step()
     assert model._moe_graphs is None
     dist.destroy_process_group()
@@ -278,6 +279,8 @@ def test_moe_replay(peer_store: str, case: str, layout: Parallelism) -> None:
         parallelism=layout,
         expert_compute=DType.BF16 if case in ("full", "mxfp8") else DType.MXFP4,
         training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
+        # The nested forward needs one call per microbatch.
+        head_chunk_size=0 if case == "multi" and layout.ep > 1 else None,
         microbatch_tokens=2080 if case == "buckets" else 1024,
         moe_cuda_graph_max_tokens=1032 if case == "buckets" else 16384,
         activation_checkpointing=ActivationCheckpointing.LAYER

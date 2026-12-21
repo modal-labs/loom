@@ -86,16 +86,13 @@ def main() -> None:
         config = TrainingConfig(parallelism=layout)
         with Trainer(model, config, lr=1e-5) as trainer:
             trainer.add_adapter(LoRAConfig(rank=32))
-            metrics = trainer.forward_backward(batch)
+            result = trainer.forward_backward(batch)
             trainer.optim_step()
             trainer.save_adapter(args.output)
-            totals = torch.stack((metrics["loss_sum"], metrics["target_tokens"]))
-            if dist.is_initialized():
-                dist.all_reduce(totals)
             if device.index == 0:
-                print(
-                    f"Loss {float(totals[0] / totals[1]):.4f} over {int(totals[1])} targets"
-                )
+                assert batch.loss_mask is not None
+                targets = int(batch.loss_mask[:, 1:].sum())
+                print(f"Loss {float(result.loss / targets):.4f} over {targets} targets")
 
 
 if __name__ == "__main__":

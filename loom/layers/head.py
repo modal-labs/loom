@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
-from functools import partial
+from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import repeat
 from typing import Any, TypeGuard
 
@@ -13,6 +13,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .. import IGNORE_INDEX
 from ..block_scaled_tensor import BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
 from .adapter_routing import (
@@ -125,17 +126,15 @@ def project_head(
     )
 
 
-class _ChunkedSFTLoss(torch.autograd.Function):
+class _ChunkedLoss(torch.autograd.Function):
     """Compute each head VJP while its logits are live, before visiting the next chunk."""
 
     @staticmethod
     def forward(
         ctx: Any,
         states: Tensor,
-        targets: Tensor,
         chunk_size: int,
-        project: Callable,
-        routes: Iterator,
+        objective: Callable[[Tensor, int], Tensor],
         scale: float,
         *params: Tensor,
     ) -> Tensor:
@@ -144,22 +143,20 @@ class _ChunkedSFTLoss(torch.autograd.Function):
         total = states.new_zeros((), dtype=torch.float32)
         dx = torch.empty_like(states)
         grads: list[Tensor | None] = [None] * len(params)
-        for rows, labels, dest in zip(
-            states.split(chunk_size),
-            targets.flatten().split(chunk_size),
-            dx.split(chunk_size),
-            strict=True,
-        ):
+        chunks = zip(states.split(chunk_size), dx.split(chunk_size), strict=True)
+        for i, (rows, dest) in enumerate(chunks):
             # Detaching here keeps the decoder graph intact for a single backward.
             with torch.enable_grad(), operator_range("head.forward"):
                 x = rows.detach().requires_grad_()
-                loss = -project(x, labels, next(routes)).sum()
+                loss = objective(x, i * chunk_size)
                 scaled_loss = loss * scale
             with operator_range("head.backward"):
                 total.add_(loss.detach())
                 drows, *chunk_grads = torch.autograd.grad(
                     scaled_loss, (x, *params), allow_unused=True
                 )
+                if drows is None:
+                    raise ValueError("Chunk loss must depend on the projected logits")
                 dest.copy_(drows)
                 for i, grad in enumerate(chunk_grads):
                     if grad is not None:
@@ -180,10 +177,39 @@ class _ChunkedSFTLoss(torch.autograd.Function):
             None,
             None,
             None,
-            None,
-            None,
             *(g * upstream if g is not None else None for g in grads),
         )
+
+
+def selected_logprobs(logits: Tensor, labels: Tensor) -> Tensor:
+    """Select one or K targets per row from finalized logits."""
+    if logits.is_cuda:
+        from ..kernels.logprobs import logprobs_extract
+
+        return logprobs_extract(logits.float(), labels)
+    if labels.ndim == 1:
+        return -F.cross_entropy(
+            logits.float(), labels, ignore_index=IGNORE_INDEX, reduction="none"
+        )
+    ignore = labels == IGNORE_INDEX
+    scores = F.log_softmax(logits.float(), dim=-1)
+    selected = scores.gather(1, labels.masked_fill(ignore, 0).long())
+    return selected.masked_fill(ignore, 0)
+
+
+@dataclass(frozen=True)
+class _HeadLoss:
+    """Reduce one projection at a time and release its vocabulary activations.
+
+    The callback receives selected log probabilities and a row offset.
+    Set `needs_logits` for objectives that consume the full vocabulary
+    instead. Standalone training scales gradients by the global target
+    count before the head backward rounds them to model precision.
+    """
+
+    fn: Callable[[Tensor, int], Tensor]
+    needs_logits: bool = False
+    scale: float = 1.0
 
 
 def chunked_target_logprobs(
@@ -193,64 +219,33 @@ def chunked_target_logprobs(
     head_chunk_size: int,
     *,
     target_ids: Tensor | None = None,
-    loss_scale: float | None = None,
-    target_mask: Tensor | None = None,
+    head_loss: _HeadLoss | None = None,
     vocab_size: int | None = None,
     softcap: float | None = None,
     logit_scale: float = 1.0,
 ) -> Tensor:
-    """Project one vocabulary chunk at a time.
-
-    Without explicit targets, score the next token in each row. Pass [B,S]
-    or [B,S,K] IDs to score aligned tokens or sets of candidates. Only the
-    one-target SFT objective can compute its adjoint immediately in forward.
-    """
+    """Project chunks of positions, returning target scores or a scalar loss."""
     if head_chunk_size <= 0:
         raise ValueError("head_chunk_size must be positive")
     if target_ids is not None and target_ids.shape != hidden.shape[:-1]:
-        if (
-            target_ids.shape[:-1] != hidden.shape[:-1]
-            or not target_ids.size(-1)
-            or loss_scale is not None
-        ):
+        if target_ids.shape[:-1] != hidden.shape[:-1] or not target_ids.size(-1):
             raise ValueError(
                 "expected one target per row or [B,S,K] candidates for scoring"
             )
     targets = input_ids[:, 1:] if target_ids is None else target_ids
-    if target_mask is not None:
-        if loss_scale is None:
-            raise ValueError("target_mask requires an SFT loss scale")
-        targets = targets.masked_fill(~target_mask, -100)
-    states = (hidden[:, :-1] if target_ids is None else hidden).reshape(
-        -1, hidden.size(-1)
-    )
-
+    states = (hidden[:, :-1] if target_ids is None else hidden).flatten(0, 1)
     routing = current_adapter_routing() if isinstance(lm_head, LoRALinear) else None
     if routing is not None and target_ids is None:
         routing = routing.without_last_column(input_ids.size(1))
+    routes = routing.chunks(head_chunk_size) if routing is not None else repeat(None)
 
-    def project_linear(
-        rows: Tensor, labels: Tensor, route: AdapterRouting | None
-    ) -> Tensor:
-        # Autograd replays this function after the model forward's context has exited.
-        with use_adapter_routing(route):
-            logits = finalize_logits(lm_head(rows), vocab_size, softcap, logit_scale)
-            if logits.is_cuda:
-                from ..kernels.logprobs import logprobs_extract
-
-                ids = labels[:, None] if labels.ndim == 1 else labels
-                return logprobs_extract(logits.float(), ids).view_as(labels)
-            if labels.ndim == 2:
-                ignore = labels == -100
-                scores = F.log_softmax(logits.float(), dim=-1)
-                selected = scores.gather(1, labels.masked_fill(ignore, 0).long())
-                return selected.masked_fill(ignore, 0)
-            return -F.cross_entropy(logits.float(), labels, reduction="none")
-
-    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor] = project_linear
-    # Only chunked scoring bypasses the module and its forward hooks.
-    if supports_head_projection(lm_head, states) and can_bypass_forward(lm_head):
-        vocab_size = validate_head(lm_head.out_features, vocab_size, softcap)
+    fast_head = (
+        lm_head
+        if supports_head_projection(lm_head, states) and can_bypass_forward(lm_head)
+        else None
+    )
+    if fast_head is not None:
+        vocab_size = validate_head(fast_head.out_features, vocab_size, softcap)
         if (
             targets.dtype not in (torch.int32, torch.int64)
             or targets.device != hidden.device
@@ -259,58 +254,60 @@ def chunked_target_logprobs(
                 "head targets must be int32 or int64 on the hidden-state device"
             )
         torch._assert_async(
-            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
+            (
+                (targets == IGNORE_INDEX) | ((targets >= 0) & (targets < vocab_size))
+            ).all(),
             "invalid target for the LM head",
         )
-        project = partial(
-            project_head,
-            lm_head,
-            vocab_size=vocab_size,
-            softcap=softcap,
-            logit_scale=logit_scale,
-        )
-    return _project_chunks(
-        states,
-        targets,
-        head_chunk_size,
-        project,
-        routing,
-        lm_head,
-        loss_scale,
-    )
 
+    raw = head_loss is not None and head_loss.needs_logits
 
-def _project_chunks(
-    states: Tensor,
-    targets: Tensor,
-    chunk_size: int,
-    project: Callable[[Tensor, Tensor, AdapterRouting | None], Tensor],
-    routing: AdapterRouting | None,
-    lm_head: nn.Module,
-    loss_scale: float | None,
-) -> Tensor:
-    routes: Iterator[AdapterRouting | None] = (
-        routing.chunks(chunk_size) if routing is not None else repeat(None)
-    )
-    if loss_scale is not None:
-        params = tuple(p for p in lm_head.parameters() if p.requires_grad)
-        return _ChunkedSFTLoss.apply(
-            states, targets, chunk_size, project, routes, loss_scale, *params
-        )
+    def project(rows: Tensor, labels: Tensor, route: AdapterRouting | None) -> Tensor:
+        if fast_head is not None:
+            if not raw:
+                return project_head(
+                    fast_head,
+                    rows,
+                    labels,
+                    route,
+                    vocab_size=vocab_size,
+                    softcap=softcap,
+                    logit_scale=logit_scale,
+                )
+            logits = project_head(fast_head, rows, route=route, vocab_size=vocab_size)
+        else:
+            # Checkpoint replay runs after the original routing context exits.
+            with use_adapter_routing(route):
+                logits = lm_head(rows)
+        logits = finalize_logits(logits, vocab_size, softcap, logit_scale)
+        return logits.float() if raw else selected_logprobs(logits, labels)
 
-    labels_by_row = targets.reshape(states.size(0), *targets.shape[2:])
+    labels = targets.flatten(0, 1)
+    if head_loss is not None:
+
+        def objective(rows: Tensor, start: int) -> Tensor:
+            values = project(rows, labels[start : start + rows.size(0)], next(routes))
+            return head_loss.fn(values, start)
+
+        if torch.is_grad_enabled():
+            params = tuple(p for p in lm_head.parameters() if p.requires_grad)
+            return _ChunkedLoss.apply(
+                states, head_chunk_size, objective, head_loss.scale, *params
+            )
+        total = states.new_zeros((), dtype=torch.float32)
+        for i, rows in enumerate(states.split(head_chunk_size)):
+            total.add_(objective(rows, i * head_chunk_size))
+        return total * head_loss.scale
+
+    # Only direct differentiable scoring needs to replay the projection.
     logprobs = []
-    # A single SplitBackward joins chunk gradients. Independent slices would
-    # each zero and accumulate a full hidden-state gradient in backward.
-    for rows, labels in zip(
-        states.split(chunk_size),
-        labels_by_row.split(chunk_size),
-        strict=True,
+    for rows, ids in zip(
+        states.split(head_chunk_size), labels.split(head_chunk_size), strict=True
     ):
         route = next(routes)
         if torch.is_grad_enabled():
-            values = checkpoint(project, rows, labels, route, use_reentrant=False)
+            values = checkpoint(project, rows, ids, route, use_reentrant=False)
         else:
-            values = project(rows, labels, route)
+            values = project(rows, ids, route)
         logprobs.append(values)
     return torch.cat(logprobs).view_as(targets)

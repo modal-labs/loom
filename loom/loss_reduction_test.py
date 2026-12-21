@@ -87,7 +87,7 @@ def _callback(rank: int) -> None:
     with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
         batch = Microbatch(rows[rank])
         trainer.forward_backward(
-            batch, loss_fn=lambda logits, _: _loss(logits, rows[rank])
+            batch, chunk_loss_fn=lambda chunk: -chunk.logprobs.sum()
         )
         assert trainer.optim_step().grad_norm == pytest.approx(expected, rel=3e-5)
 

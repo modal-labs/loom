@@ -5,8 +5,8 @@ from __future__ import annotations
 import atexit
 import math
 import os
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,12 +26,10 @@ from .engine import (
     _count_targets,
     _deterministic_training,
     _document_routing,
-    _forward_batch,
     _invalid_adapter_slots,
     _lora_batch,
     _moe_replay,
     _reduce_and_clip,
-    _sft_objective,
     _training_group,
     _validate_inputs,
     prepare_microbatch,
@@ -41,6 +39,7 @@ from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
+from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer._config import validate_offload_fraction
 from .optimizer.adam import MasterAdamW
@@ -96,9 +95,9 @@ class ActivationCheckpointing(StrEnum):
 class TrainingConfig:
     """Execution settings shared by policy, reference and standalone training.
 
-    By default, Loom models chunk the built-in SFT loss and use full logits
-    for scoring and custom losses outside context parallelism. Set
-    head_chunk_size to a positive value to chunk all three, or 0 to disable.
+    `head_chunk_size` limits the number of input positions projected to the
+    vocabulary at once. Leave it unset for the model default or use zero
+    to process every local position in one chunk.
 
     FSDP and ZeRO-1 gather compute weights in their stored dtype.
     fsdp_reduce_scatter controls gradient communication only.
@@ -418,21 +417,14 @@ class Trainer:
 
     @property
     def head_chunk_size(self) -> int:
-        """Effective number of target rows per GPU for each SFT head chunk."""
+        """Maximum input positions per head projection on this GPU."""
         if self.config.head_chunk_size is not None:
             return self.config.head_chunk_size
         return getattr(self.model, "default_head_chunk_size", 0)
 
-    @property
-    def _score_head_chunk_size(self) -> int:
-        # Chunking changes the output from full logits to target log probabilities.
-        if self.config.head_chunk_size is None and self.context_group is None:
-            return 0
-        return self.head_chunk_size
-
     def _prepare_batch(
         self, microbatch: Microbatch
-    ) -> tuple[dict, tuple[int, ...] | None, AdapterRouting | None]:
+    ) -> tuple[dict, AdapterRouting | None]:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Expected a Microbatch")
         module, cp = self.model, self.context_group
@@ -444,7 +436,10 @@ class Trainer:
 
             (batch,), (order,) = order_adapter_microbatches([microbatch])
         prepared = prepare_microbatch(
-            batch, cp, pad_token_id=getattr(module, "pad_token_id", 0)
+            batch,
+            cp,
+            pad_token_id=getattr(module, "pad_token_id", 0),
+            order=order if batch is not microbatch else None,
         )
         _validate_inputs(
             module,
@@ -455,49 +450,58 @@ class Trainer:
         )
         if self.config.microbatch_tokens is None:
             _reserve_peer_workspace(module, prepared["input_ids"].numel(), cp)
-        routing = _document_routing(module, batch, prepared, cp)
-        return (
-            prepared,
-            order if batch is not microbatch else None,
-            routing,
-        )
+        return prepared, _document_routing(module, batch, prepared, cp)
 
-    @torch.no_grad()
-    @_deterministic_training()
-    def forward(self, microbatch: Microbatch) -> Tensor:
-        """Score one hardware microbatch without modifying accumulated gradients."""
+    @contextmanager
+    def _execution(self, microbatch: Microbatch, *, backward: bool) -> Generator[dict]:
+        """Share routing, rounding and gradient accounting with host runtimes."""
+        with _deterministic_training(), torch.set_grad_enabled(backward):
+            batch, routing = self._prepare_batch(microbatch)
+            with (
+                _moe_replay(self.model, microbatch.sr_seed)
+                if backward
+                else nullcontext()
+            ):
+                yield _lora_batch(batch, routing)
+            if backward:
+                self._counts.add_(_count_targets(batch, len(self._params)))
+                if self.loss_reduction is LossReduction.SUM:
+                    self._native_slots.update(microbatch._slots or (0,))
+
+    def forward(
+        self,
+        microbatch: Microbatch,
+        *,
+        chunk_loss_fn: ChunkLossFn | None = None,
+    ) -> MicrobatchResult:
+        """Evaluate the same loss as `forward_backward` without accumulating gradients."""
         if not self._active:
             raise RuntimeError("Enter the Trainer context before scoring")
-        return self._score(microbatch)
+        return self._run(microbatch, chunk_loss_fn, backward=False)
 
-    def _score(self, microbatch: Microbatch) -> Tensor:
-        batch, order, routing = self._prepare_batch(microbatch)
-        output = _forward_batch(
-            self.model, _lora_batch(batch, routing), self._score_head_chunk_size
-        )
-        if order is None:
-            return output
-        return _restore_scores(
-            output,
-            microbatch,
-            order,
-            self.context_group.size() if self.context_group is not None else 1,
-        )
-
-    @_deterministic_training()
     def forward_backward(
         self,
         microbatch: Microbatch,
         *,
-        loss_fn: Callable[[Tensor, dict], Tensor | tuple[Tensor, dict]] | None = None,
-    ) -> dict:
-        """Accumulate one backward pass and return local, detached loss metrics.
+        chunk_loss_fn: ChunkLossFn | None = None,
+    ) -> MicrobatchResult:
+        """Compute one microbatch's loss and accumulate its gradients.
 
-        The default objective is next-token cross entropy. loss_fn receives
-        (output, local_batch) and returns a local sum, or a loss scaled for
-        averaging across ranks when using LossReduction.RANK_MEAN.
-        The loss can also return a log dictionary alongside its scalar.
-        Set Microbatch.sr_seed to replay stochastic rounding.
+        By default, Loom sums cross entropy over the valid targets. Pass
+        `chunk_loss_fn(chunk)` to define a different loss. Each call receives
+        a `LossChunk` with the logits and target log probabilities for up to
+        `head_chunk_size` positions. Loom computes their head gradients before
+        projecting the next chunk. A size of zero uses one local chunk.
+
+        Apply `chunk.mask` and return a differentiable sum, even for a fully
+        masked chunk. Averaging chunks gives extra weight to a short final
+        chunk. You can also return a pair of the sum and a dictionary of
+        per-position tensors on the input device. Keep the same keys, dtypes
+        and trailing dimensions across chunks and context-parallel ranks.
+        See `LossChunk` for weighted cross entropy and importance sampling.
+
+        Both methods return a detached `MicrobatchResult` in input order.
+        Set `Microbatch.sr_seed` to replay backward stochastic rounding.
 
         Context-parallel ranks process each microbatch together. All ranks
         must make matching calls when using EP or FSDP, or when the model
@@ -509,29 +513,22 @@ class Trainer:
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
-        if self.loss_reduction is LossReduction.RANK_MEAN and loss_fn is None:
-            raise ValueError("rank_mean requires a caller-normalized loss_fn")
-        # Local gradients wait for their slot's update. FSDP reduces its
-        # DTensor parameters in backward.
-        batch, _, routing = self._prepare_batch(microbatch)
-        counts = _count_targets(batch, len(self._params))
-        model_batch = _lora_batch(batch, routing)
-        with _moe_replay(self.model, microbatch.sr_seed):
-            if loss_fn is None:
-                loss, value = _sft_objective(
-                    self.model, model_batch, self.head_chunk_size, 1.0
-                )
-                result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
-            else:
-                output = _forward_batch(
-                    self.model, model_batch, self._score_head_chunk_size
-                )
-                result = loss_fn(output, batch)
-            log = _backward(result)
-        self._counts.add_(counts)
-        if self.loss_reduction is LossReduction.SUM:
-            self._native_slots.update(microbatch._slots or (0,))
-        return log
+        if self.loss_reduction is LossReduction.RANK_MEAN and chunk_loss_fn is None:
+            raise ValueError("rank_mean requires a caller-normalized chunk_loss_fn")
+        return self._run(microbatch, chunk_loss_fn, backward=True)
+
+    def _run(
+        self, microbatch: Microbatch, fn: ChunkLossFn | None, *, backward: bool
+    ) -> MicrobatchResult:
+        with self._execution(microbatch, backward=backward) as batch:
+            loss, scores, metrics = microbatch_loss(
+                self.model, batch, self.head_chunk_size, fn
+            )
+            if backward:
+                loss.backward()
+        return restore_result(
+            microbatch, self.context_group, batch["row_indices"], loss, scores, metrics
+        )
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
         if slot is None:
@@ -863,14 +860,6 @@ def _reserve_peer_workspace(
         reserve(1 << (count - 1).bit_length())
 
 
-def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:
-    loss, log = (
-        result if isinstance(result, tuple) else (result, {"loss": result.detach()})
-    )
-    loss.backward()
-    return log
-
-
 def _step_by_scale(
     optimizer: torch.optim.Optimizer, scaled: dict[Tensor, float]
 ) -> None:
@@ -896,26 +885,6 @@ def _step_by_scale(
 def _destroy_process_group() -> None:
     if dist.is_initialized():
         dist.destroy_process_group()
-
-
-def _restore_scores(
-    output: Tensor, batch: Microbatch, order: tuple[int, ...], cp: int
-) -> Tensor:
-    """Undo adapter grouping, preserving the local zigzag slice of each document."""
-    inverse = sorted(range(len(order)), key=order.__getitem__)
-    if batch.packed is None:
-        return output.index_select(0, batch.input_ids.new_tensor(inverse))
-    lengths = aligned_document_lengths(
-        batch.packed.physical_lengths, 2 * cp if cp > 1 else 1
-    )
-    widths = [lengths[i] // cp for i in order]
-    # A single-rank chunked head omits the very last prediction. Complete
-    # the final document with a masked value before permuting it back.
-    size = output.size(1)
-    if size < sum(widths):
-        output = torch.nn.functional.pad(output, (0, 1))
-    pieces = output.split(widths, 1)
-    return torch.cat([pieces[i] for i in inverse], 1)[:, :size]
 
 
 @contextmanager

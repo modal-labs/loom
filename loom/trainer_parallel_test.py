@@ -25,7 +25,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 import loom.engine
 import loom.train
-from loom import LoRAConfig, LossReduction, Parallelism
+from loom import LoRAConfig, LossChunk, LossReduction, Parallelism
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments
@@ -42,6 +42,11 @@ def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:
             if p.requires_grad:
                 p.normal_(0, 0.03)
     return serial, deepcopy(serial)
+
+
+def _custom_ce(chunk: LossChunk) -> Tensor:
+    assert chunk.logprobs.shape == chunk.target_ids.shape
+    return -chunk.logprobs.masked_fill(~chunk.mask, 0).sum()
 
 
 def _compare(rank: int, mesh: Parallelism) -> None:
@@ -95,15 +100,9 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             adapter_slots=torch.tensor([0, 1]),
         )
 
-        def loss(scores: Tensor, local: dict) -> Tensor:
-            assert scores.shape == local["target_ids"].shape
-            if (mask := local["target_mask"]) is not None:
-                scores = scores.masked_fill(~mask, 0)
-            return -scores.sum()
-
         # Only replica zero sees B. CP ranks share the same mixed pack.
         trainer.forward_backward(
-            mixed if replica == 0 else Microbatch(a[replica]), loss_fn=loss
+            mixed if replica == 0 else Microbatch(a[replica]), chunk_loss_fn=_custom_ce
         )
         if replica and getattr(model, "loom_replicas", False):
             # An adapter this replica did not use waits for its own update.
@@ -162,19 +161,18 @@ def _compare(rank: int, mesh: Parallelism) -> None:
         result = sft_step(trainer, [Microbatch(row) for row in rows[replica]])
         assert result.target_tokens == sum(count(part) for part in rows)
 
-        if mesh.cp == 1:
-            # Grouping by adapter is not its own inverse here.
-            ids, lengths, slots = torch.arange(15)[None] + 5, (4, 6, 5), [1, 1, 0]
-            packed = PackedDocuments.from_lengths(lengths, "cpu")
-            scores = trainer.forward(
-                Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+        # Grouping by adapter is not its own inverse here.
+        ids, lengths, slots = torch.arange(15)[None] + 5, (4, 6, 5), [1, 1, 0]
+        packed = PackedDocuments.from_lengths(lengths, "cpu")
+        scores = trainer.forward(
+            Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+        ).logprobs
+        for n, slot, start in zip(lengths, slots, (0, 4, 10), strict=True):
+            one = Microbatch(
+                ids[:, start : start + n], adapter_slots=torch.tensor([slot])
             )
-            for n, slot, start in zip(lengths, slots, (0, 4, 10), strict=True):
-                one = Microbatch(
-                    ids[:, start : start + n], adapter_slots=torch.tensor([slot])
-                )
-                expected = trainer.forward(one)
-                torch.testing.assert_close(scores[:, start : start + n - 1], expected)
+            expected = trainer.forward(one).logprobs
+            torch.testing.assert_close(scores[:, start : start + n - 1], expected)
 
 
 @reference_ep()
@@ -212,7 +210,9 @@ def _compare_single(rank: int, mesh: Parallelism, custom: bool) -> None:
             for row in rows[rank]:
                 trainer.forward_backward(
                     Microbatch(row),
-                    loss_fn=(lambda logits, _: loss(logits, row)) if custom else None,
+                    chunk_loss_fn=(lambda chunk: _custom_ce(chunk) * 2 / targets)
+                    if custom
+                    else None,
                 )
             with patch.object(
                 loom.engine,
@@ -294,11 +294,6 @@ def _uneven(rank: int) -> None:
         parallelism=layout, head_chunk_size=3, microbatch_tokens=None
     )
 
-    def loss(scores: Tensor, local: dict) -> Tensor:
-        if (mask := local["target_mask"]) is not None:
-            scores = scores.masked_fill(~mask, 0)
-        return -scores.sum()
-
     with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
         # Only one CP group enters validation. Its first rank has a bad ID.
         if replica == 0:
@@ -313,8 +308,8 @@ def _uneven(rank: int) -> None:
                 batch = Microbatch(
                     rows[i], adapter_slots=torch.tensor([i % 2]), sr_seed=i
                 )
-                assert trainer.forward(batch).isfinite().all()
-                trainer.forward_backward(batch, loss_fn=loss)
+                assert trainer.forward(batch).logprobs.isfinite().all()
+                trainer.forward_backward(batch, chunk_loss_fn=_custom_ce)
 
             adam.zero_grad(set_to_none=True)
             for i in steps[0] + steps[1]:

@@ -95,6 +95,8 @@ def test_bf16_decoder_matches_transformers() -> None:
 
 
 def test_chunked_sft(models: Models) -> None:
+    from loom.layers.head import _HeadLoss
+
     model, hf = models
     ids = torch.arange(1, 23).view(2, 11)
     logits = hf(ids).logits
@@ -103,7 +105,11 @@ def test_chunked_sft(models: Models) -> None:
         logits[:, :-1].transpose(1, 2), ids[:, 1:], reduction="none"
     )
     torch.testing.assert_close(model(ids, head_chunk_size=7), scores)
-    loss = model(ids, head_chunk_size=7, loss_scale=1 / scores.numel())
+    loss = model(
+        ids,
+        head_chunk_size=7,
+        head_loss=_HeadLoss(lambda lp, _: -lp.sum(), scale=1 / scores.numel()),
+    )
     torch.testing.assert_close(loss, -scores.mean())
     loss.backward()
     (-scores.mean()).backward()

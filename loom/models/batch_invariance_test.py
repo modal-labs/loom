@@ -11,11 +11,8 @@ import torch.multiprocessing as mp
 from torch import Tensor
 
 from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom._testing import full_logits
 from loom.engine import PackedDocuments
-from loom.kernels.attention.cp.layout import (
-    aligned_document_lengths,
-    document_zigzag_spans,
-)
 from loom.train import ActivationCheckpointing
 
 from ._testing_batch_invariance import make_model
@@ -77,13 +74,9 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
                 if any(slots)
                 else None,
             )
-            output = trainer.forward(batch)
-            if layout.cp > 1:
-                lengths = aligned_document_lengths(lengths, 2 * layout.cp)
-            else:
-                # Score masks zero internal boundaries. The last one is omitted.
-                output = torch.nn.functional.pad(output, (0, 1))
-            return output.split([n // layout.cp for n in lengths], dim=1)
+            # Score masks zero internal boundaries. The last one is omitted.
+            output = torch.nn.functional.pad(trainer.forward(batch).logprobs, (0, 1))
+            return output.split(lengths, dim=1)
 
         a, b = (target, 113 + 12 * source), (target, 273)
         expected = (scores(a)[0], scores(b)[0])
@@ -104,19 +97,10 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
 
 
 def _check_prefix(trainer: Trainer, device: torch.device) -> None:
-    rank = dist.get_rank()
-
     def scores(n: int) -> Tensor:
         ids = ((torch.arange(n, device=device) * 19 + 13) % 1024)[None]
         batch = Microbatch(ids, adapter_slots=ids.new_tensor([1]))
-        output = trainer.forward(batch)
-        lengths = aligned_document_lengths((n,), 4)
-        spans = document_zigzag_spans(lengths, 2, rank)
-        owned = torch.cat([torch.arange(i, j, device=device) for i, j in spans])
-        full = output.new_zeros(sum(lengths))
-        full[owned] = output[0]
-        dist.all_reduce(full)
-        return full[: n - 1]
+        return trainer.forward(batch).logprobs[0]
 
     # Vary the cut inside a recurrent chunk, across an attention
     # tile and past the sliding window. Compare real predictions.
@@ -246,7 +230,9 @@ def test_expert_rounding_seed_controls_only_gradients(
             adapter_slots=ids.new_tensor([0, 1]),
             sr_seed=124,
         )
-        assert torch.equal(trainer.forward(first), trainer.forward(mixed)[:, :113])
+        assert torch.equal(
+            full_logits(trainer, first), full_logits(trainer, mixed)[:, :113]
+        )
         cpu_rng, cuda_rng = torch.get_rng_state(), torch.cuda.get_rng_state(device)
         target = gradients(first)
         assert torch.equal(target, gradients(second)) == (rounding == "nearest")
@@ -277,7 +263,7 @@ def test_packed_update_replay(name: str, policy: ActivationCheckpointing) -> Non
     def run() -> tuple[Tensor, ...]:
         model = make_model(name, device)
         with Trainer(model, config) as trainer:
-            loss = trainer.forward_backward(batch)["loss_sum"]
+            loss = trainer.forward_backward(batch).loss
             params = [p for p in model.parameters() if p.grad is not None]
             grads = torch.cat([p.grad.flatten() for p in params if p.grad is not None])
             before = torch.cat([p.detach().flatten() for p in params])
