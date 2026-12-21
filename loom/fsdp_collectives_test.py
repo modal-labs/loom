@@ -1,4 +1,4 @@
-"""Check a mixed wire format against explicit quantization on both source ranks."""
+"""Check exact weight gathers and mixed gradient reduction on both source ranks."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from torch.distributed.tensor import DTensor, Shard
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.engine import _moe_replay
-from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
+from loom.kernels.mxfp8_wire import pack_mxfp8
 from loom.kernels.rounding import RoundingKey
 from loom.numerics import DType
 from loom.parallelism import Parallelism
@@ -26,15 +26,15 @@ from loom.train import temporary_update, training_optimizer
 
 
 def test_seeded_wire_regions_round_independently() -> None:
-    from loom.fsdp_collectives import _Wire
+    from loom.fsdp_collectives import MXFP8ReduceScatter
 
     key = RoundingKey(19)
     # A partial block forces two separate casts of identical halfway values.
-    wire = _Wire([(63, torch.float32, True)] * 2, key=key, site="fsdp:layer:0")
+    scatter = MXFP8ReduceScatter.from_fsdp([(63, True)] * 2, key, "fsdp:layer:0")
     values = torch.full((1, 126), 1.0625)
-    packed = wire.pack(values, 1)
+    packed = scatter._pack(values, 1)
     assert not torch.equal(*packed.chunk(2, dim=1))
-    assert torch.equal(packed, wire.pack(values, 1))
+    assert torch.equal(packed, scatter._pack(values, 1))
 
 
 def _packed(experts: int) -> nn.Parameter:
@@ -178,13 +178,13 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         model = _Layer().to(device)
         ref = _Layer().to(device)
         ref.load_state_dict(model.state_dict())
-        policies = configure_fsdp_transport(
-            model, layout, all_gather="mxfp8", reduce_scatter="mxfp8_a2a"
-        )
+        policies = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
         assert policies["by_row"].forward_all_gather == DType.NVFP4
         assert policies["bias"].forward_all_gather == DType.FP32
         assert policies["bias"].gradient_reduce_scatter == DType.FP32
-        assert policies["frozen"].forward_all_gather == DType.MXFP8
+        assert policies["weight"].forward_all_gather == DType.FP32
+        assert policies["weight"].gradient_reduce_scatter == DType.MXFP8
+        assert policies["frozen"].forward_all_gather == DType.BF16
         assert policies["frozen"].gradient_reduce_scatter is None
         _, optimizer = training_optimizer(model, device, 0.001, parallelism=layout)
         assert configure_parameter_numerics(model) == policies
@@ -194,26 +194,30 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         assert model.by_expert.placements == (Shard(0),)
         assert model.by_row.placements == (Shard(1),)
 
-        def check_packed(layer: nn.Module, inputs: tuple[Tensor, ...]) -> None:
+        def check_gathered(layer: nn.Module, inputs: tuple[Tensor, ...]) -> None:
+            for name in ("weight", "bias", "frozen"):
+                actual = getattr(layer, name)
+                expected = getattr(ref, name)
+                assert actual.dtype == expected.dtype
+                assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             for name in ("by_expert", "by_row"):
                 actual = getattr(layer, name).parts
                 expected = getattr(ref, name).parts
                 for a, b in zip(actual, expected, strict=True):
                     assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
-        model.register_forward_pre_hook(check_packed)
+        model.register_forward_pre_hook(check_gathered)
 
         # The last shard has one padded row. Quantization starts at each shard boundary.
-        def exchange(t: Tensor, key: RoundingKey | None = None) -> Tensor:
+        def exchange_gradient(t: Tensor, key: RoundingKey) -> Tensor:
             rows = nn.functional.pad(t, (0, 0, 0, 1)).view(2, -1)
-            unpacked = unpack_mxfp8(
-                pack_mxfp8(rows, key=key), rows.size(1), dtype=t.dtype
-            )
+            packed = pack_mxfp8(rows, key=key)
+            n = rows.size(1)
+            codes = packed[:, :n].view(torch.float8_e4m3fn).float()
+            scales = packed[:, n:].view(torch.float8_e8m0fnu).float()
+            unpacked = codes * scales.repeat_interleave(32, dim=1)[:, :n]
             return unpacked.view(-1, t.size(1))[: t.size(0)]
 
-        with torch.no_grad():
-            ref.weight.copy_(exchange(ref.weight))
-            ref.frozen.copy_(exchange(ref.frozen))
         expected = []
         xs, dys = (
             torch.randn(2, 5, 11, device=device),
@@ -224,7 +228,7 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
             y = ref(x)
             dx, dw, db = torch.autograd.grad(y, (x, ref.weight, ref.bias), dys[peer])
             key = RoundingKey(123, device, rank=peer).site("fsdp::0:0")
-            expected.append((y.detach(), dx, exchange(dw, key), db))
+            expected.append((y.detach(), dx, exchange_gradient(dw, key), db))
         with temporary_update(model, optimizer) as scratch, _moe_replay(model, 123):
             x = xs[rank].detach().requires_grad_()
             y = model(x)

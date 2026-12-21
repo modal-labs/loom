@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from .rounding import philox
 
@@ -42,40 +41,33 @@ def _pack_mxfp8_wire(
     stride: tl.tensor,
     width: tl.tensor,
     NATIVE_SR: tl.constexpr,
-    FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     row = tl.program_id(1).to(tl.int64)
     start = tl.program_id(0).to(tl.int64) * BLOCK
     cols = start + tl.arange(0, BLOCK)
-    v = tl.load(x + row * stride + cols, cols < n, 0).to(tl.float32)
+    v = tl.load(x + row * stride + cols, cols < n, 0)
     mag = tl.abs(v).to(tl.int32, bitcast=True)
     finite = mag < 0x7F800000
     maximum = tl.max(tl.where(finite, mag, 0).reshape(BLOCK // 32, 32), axis=1)
-    # RNE maps the midpoint 464 to 448. SR needs both neighbors finite.
-    limit: tl.constexpr = 0x680000 if state is None else 0x600000
-    scale = tl.maximum(0, (maximum >> 23) - 8 + ((maximum & 0x7FFFFF) > limit))
+    # Keep both neighbors finite when the maximum exceeds 448 at this scale.
+    scale = tl.maximum(0, (maximum >> 23) - 8 + ((maximum & 0x7FFFFF) > 0x600000))
     inv = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     z = (v.reshape(BLOCK // 32, 32) * inv[:, None]).reshape(BLOCK)
     if NATIVE_SR:
         q = _encode_sr(z, state, row * tl.cdiv(n, 16) + start // 16, BLOCK)
-    elif state is None and FP8:
-        q = z.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     else:
         # Software conversion for GPUs without cvt.rs. The smallest step
         # between E4M3 subnormals is 2^-9.
         sign = (v.to(tl.uint32, bitcast=True) >> 24) & 128
         exponent = tl.maximum(121, tl.abs(z).to(tl.int32, bitcast=True) >> 23)
         units = tl.abs(z) * ((257 - exponent) << 23).to(tl.float32, bitcast=True)
-        if state is None:
-            rounded = libdevice.rint(units)
-        else:
-            first = row * tl.cdiv(n, 4) + start // 4 + tl.arange(0, BLOCK // 4)
-            a, b, c, d = philox(state, first)
-            words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
-            u = (words >> 8).to(tl.float32) * 2.0**-24
-            lo = tl.floor(units)
-            rounded = lo + (u < units - lo)
+        first = row * tl.cdiv(n, 4) + start // 4 + tl.arange(0, BLOCK // 4)
+        a, b, c, d = philox(state, first)
+        words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
+        u = (words >> 8).to(tl.float32) * 2.0**-24
+        lo = tl.floor(units)
+        rounded = lo + (u < units - lo)
         q = (sign | ((exponent - 121) * 8 + rounded.to(tl.int32))).to(tl.uint8)
     out += row * width
     tl.store(out + cols, tl.where(finite, q, 127), cols < n)
@@ -84,7 +76,7 @@ def _pack_mxfp8_wire(
 
 
 @triton.jit
-def _unpack_mxfp8_wire(
+def _reduce_mxfp8_wire(
     packed: tl.tensor,
     out: tl.tensor,
     n: tl.tensor,
@@ -93,11 +85,10 @@ def _unpack_mxfp8_wire(
     FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    row = tl.program_id(1).to(tl.int64)
     cols = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0.0, tl.float32)
     for i in range(SOURCES):
-        base = packed + (row + i) * stride
+        base = packed + i * stride.to(tl.int64)
         q = tl.load(base + cols, cols < n, 0)
         s = tl.load(base + n + cols // 32, cols < n, 0).to(tl.int32)
         scale = tl.where(s == 0, 1 << 22, s << 23).to(tl.float32, bitcast=True)
@@ -114,4 +105,4 @@ def _unpack_mxfp8_wire(
             acc = decoded
         else:
             acc += decoded
-    tl.store(out + row * n + cols, acc, cols < n)
+    tl.store(out + cols, acc, cols < n)

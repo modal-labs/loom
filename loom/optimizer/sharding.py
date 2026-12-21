@@ -13,7 +13,6 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
 from ..kernels.bf16_grad import accumulate_bf16
 from ..kernels.rounding import RoundingKey, RoundingStream, model_rounding_key
-from ..numerics import DType, ParameterNumerics
 
 
 def local(tensor: Tensor) -> Tensor:
@@ -30,7 +29,6 @@ class OptimizerShard:
     start: int
     length: int
     rounding: RoundingKey | None
-    mxfp8_gather: bool
     mxfp8_reduce: bool
 
     def view(self, tensor: Tensor) -> Tensor:
@@ -52,7 +50,7 @@ def optimizer_shards(
     model: nn.Module,
     params: list[nn.Parameter],
     experts: set[nn.Parameter],
-    policies: dict[Tensor, ParameterNumerics],
+    compressed: set[Tensor],
 ) -> dict[Tensor, OptimizerShard]:
     world = dist.group.WORLD
     if world is None or world.size() == 1:
@@ -112,13 +110,11 @@ def optimizer_shards(
         length, start = Shard.local_shard_size_and_offset(
             local(p).size(dim), n, group.rank()
         )
-        policy = policies.get(p)
-        gather = policy is not None and policy.forward_all_gather == DType.MXFP8
-        reduce = policy is not None and policy.gradient_reduce_scatter == DType.MXFP8
+        reduce = p in compressed
         key = None
         if p.dtype == torch.bfloat16 or reduce:
             key = model_rounding_key(model).site(f"zero:{names[p]}")
-        shards[p] = OptimizerShard(mesh, group, dim, start, length, key, gather, reduce)
+        shards[p] = OptimizerShard(mesh, group, dim, start, length, key, reduce)
     return shards
 
 
@@ -136,8 +132,7 @@ def buckets(
     for p in params:
         shard = shards.get(p)
         group = shard.group if shard is not None else None
-        wire = (shard.mxfp8_gather, shard.mxfp8_reduce) if shard else None
-        key = group, p.dtype, wire
+        key = group, p.dtype, shard.mxfp8_reduce if shard else False
         batch, size = pending.get(key, ([], 0))
         # The FP32 reduction can be twice as large as the compute weight.
         nbytes = local(p).numel() * 4
@@ -203,9 +198,7 @@ def reduce_scatter_gradients(
         if shards[bucket[0]].mxfp8_reduce:
             from ..fsdp_collectives import MXFP8ReduceScatter
 
-            scatter = MXFP8ReduceScatter(
-                [(w, packed.dtype, True) for w in widths], keys=keys
-            )
+            scatter = MXFP8ReduceScatter(widths, keys)
             scatter(reduced, packed.flatten(), group, dist.ReduceOp.SUM)
         else:
             dist.reduce_scatter_single(reduced, packed.flatten(), group=group)
@@ -238,16 +231,10 @@ def gather_weights(
     if not weights:
         return
     n = group.size()
-    widths = _widths(weights, n)
-    gather = dist.all_gather_single
-    if shards[params[0]].mxfp8_gather:
-        from ..fsdp_collectives import MXFP8AllGather
-
-        # Each owner sends one padded row. Keep scale blocks within a parameter.
-        gather = MXFP8AllGather([(w, weights[0].dtype, True) for w in widths])
     if _direct(weights, n):
-        gather(weights[0].view(-1), sources[0].view(-1), group=group)
+        dist.all_gather_single(weights[0].view(-1), sources[0].view(-1), group=group)
         return
+    widths = _widths(weights, n)
     send = weights[0].new_zeros(sum(widths))
     torch._foreach_copy_(
         [
@@ -257,7 +244,7 @@ def gather_weights(
         sources,
     )
     received = send.new_empty((n, send.numel()))
-    gather(received.flatten(), send, group=group)
+    dist.all_gather_single(received.flatten(), send, group=group)
     for t, part in zip(weights, received.split(widths, dim=1), strict=True):
         rows = part.view(n, -1, *t.shape[1:])
         if t.size(0) % n == 0:

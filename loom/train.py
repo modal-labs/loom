@@ -97,6 +97,9 @@ class TrainingConfig:
     By default, Loom models chunk the built-in SFT loss and use full logits
     for scoring and custom losses outside context parallelism. Set
     head_chunk_size to a positive value to chunk all three, or 0 to disable.
+
+    FSDP and ZeRO-1 gather compute weights in their stored dtype.
+    fsdp_reduce_scatter controls gradient communication only.
     """
 
     parallelism: Parallelism = Parallelism()
@@ -110,7 +113,6 @@ class TrainingConfig:
     )
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
-    fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
@@ -286,10 +288,7 @@ class Trainer:
             self.context_group = layout.create_context_group()
             try:
                 self.policies = configure_fsdp_transport(
-                    model,
-                    layout,
-                    all_gather=config.fsdp_all_gather,
-                    reduce_scatter=config.fsdp_reduce_scatter,
+                    model, layout, reduce_scatter=config.fsdp_reduce_scatter
                 )
             except UnrepresentedDType as error:
                 if layout.fsdp > 1:
@@ -878,7 +877,7 @@ def training_optimizer(
         full_fine_tuning,
     )
     from .optimizer.sharding import optimizer_shards
-    from .parameter_policy import wire_policies
+    from .parameter_policy import mxfp8_gradients
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
@@ -923,7 +922,7 @@ def training_optimizer(
     cuda = device.type == "cuda"
     shards = None
     if full:
-        shards = optimizer_shards(model, params, owners, wire_policies(model, layout))
+        shards = optimizer_shards(model, params, owners, mxfp8_gradients(model))
     if (
         shards
         or (cuda and offload_optimizer_state)

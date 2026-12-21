@@ -55,10 +55,11 @@ _SCALAR_DTYPES = {DType.FP32: "float32", DType.FP16: "float16", DType.BF16: "bfl
 class ParameterNumerics:
     """Formats for one logical weight or LoRA factor, including optional wire formats.
 
-    Forward and backward describe weight operand precision. Gradient describes
-    the local accumulated parameter gradient. Backward all-to-all transports
-    activation adjoints. FSDP and ZeRO-1 share the forward all-gather and
-    gradient reduce-scatter formats across both levels of sharding.
+    Storage describes the compute weight that FSDP and ZeRO-1 gather verbatim.
+    Forward and backward describe operand precision inside kernels. Gradient
+    describes the local accumulated parameter gradient. Backward all-to-all
+    transports activation adjoints. Both levels of sharding share the gradient
+    reduce-scatter format.
     A null wire format means the corresponding collective is absent.
     """
 
@@ -83,6 +84,8 @@ class ParameterNumerics:
                 raise ValueError(f"invalid {field.name} dtype: {value!r}") from error
         if self.master not in (None, DType.FP32):
             raise ValueError("master weights must be fp32")
+        if self.forward_all_gather not in (None, self.storage):
+            raise ValueError("forward_all_gather must match compute weight storage")
         if self.gradient is None and (
             self.gradient_reduce_scatter or self.gradient_all_reduce
         ):

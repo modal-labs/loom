@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
 import torch
@@ -23,13 +23,11 @@ from .parallelism import Parallelism, expert_shards
 
 @dataclass
 class _Weight:
+    path: str
     tensor: torch.Tensor
     policy: ParameterNumerics
     layer: Linear | LoRALinear | _LinearFactors | None = None
     operand: str | None = None
-
-
-_WIRE_FIELDS = ("forward_all_gather", "gradient_reduce_scatter")
 
 
 def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Weight]:
@@ -44,6 +42,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
     declared = getattr(model, "weight_operand_dtypes", {})
     weights = {}
     packed_owners = {}
+    compressed = getattr(model, "_mxfp8_gradients", ())
     mxfp8_weights = set()
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
@@ -126,7 +125,15 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
         reduction = (
             DType.FP32 if (gathered or scatter) and gradient is not None else gradient
         )
+        reduce_scatter = reduction if gathered or scatter else None
+        if path in compressed:
+            if reduce_scatter is None or gradient not in (DType.FP32, DType.BF16):
+                raise ValueError(
+                    f"{name}: MXFP8 reduction requires a sharded FP32 or BF16 gradient"
+                )
+            reduce_scatter = DType.MXFP8
         weights[name] = _Weight(
+            path,
             param,
             ParameterNumerics(
                 storage=storage,
@@ -135,7 +142,7 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
                 master=DType.FP32 if param.requires_grad else None,
                 gradient=gradient,
                 forward_all_gather=storage if gathered or distributed else None,
-                gradient_reduce_scatter=reduction if gathered or scatter else None,
+                gradient_reduce_scatter=reduce_scatter,
                 gradient_all_reduce=reduction if replicas > 1 and not scatter else None,
             ),
             layer,
@@ -146,72 +153,45 @@ def _model_weights(model: nn.Module, parallelism: Parallelism) -> dict[str, _Wei
         raise ValueError(
             f"unknown provider weight operand names: {', '.join(sorted(missing))}"
         )
-    # FSDP replaces Parameter objects. Keep the wire choices under canonical
-    # names, then resolve them to the actual shards after fully_shard.
-    for name, formats in getattr(model, "_fsdp_wire", {}).items():
-        weight = weights[name]
-        for field in formats:
-            if getattr(weight.policy, field) not in (DType.FP32, DType.BF16):
-                raise ValueError(
-                    f"{name}: {field} requires a sharded FP32 or BF16 tensor"
-                )
-        weight.policy = replace(weight.policy, **formats)
     return weights
 
 
-def wire_policies(
-    model: nn.Module, layout: Parallelism
-) -> dict[torch.Tensor, ParameterNumerics]:
-    """Resolve only parameters with a non-default transport format."""
-    if not (wire := getattr(model, "_fsdp_wire", None)):
-        return {}
-    weights = _model_weights(model, layout)
-    return {weights[name].tensor: weights[name].policy for name in wire}
+def mxfp8_gradients(model: nn.Module) -> set[torch.Tensor]:
+    """Resolve paths after FSDP replaces the model's parameters."""
+    return {
+        model.get_parameter(path) for path in getattr(model, "_mxfp8_gradients", ())
+    }
 
 
 def configure_fsdp_transport(
     model: nn.Module,
     layout: Parallelism,
     *,
-    all_gather: str = "native",
     reduce_scatter: str | None = None,
 ) -> dict[str, ParameterNumerics]:
-    """Resolve FSDP and ZeRO-1 communication after EP placement, before sharding."""
-    if all_gather not in ("native", "mxfp8"):
-        raise ValueError(f"unsupported FSDP all-gather format: {all_gather}")
+    """Select gradient reduction for FSDP and ZeRO-1 before sharding."""
     if reduce_scatter not in (None, "fp32", "mxfp8_a2a"):
         raise ValueError(f"unsupported FSDP reduce-scatter strategy: {reduce_scatter}")
-    if layout.fsdp == 1 and (layout.num_gpus == 1 or not full_fine_tuning(model)):
-        if all_gather != "native" or reduce_scatter is not None:
-            raise ValueError("FSDP communication requires fsdp > 1")
-        return configure_parameter_numerics(model, parallelism=layout)
-
-    compress_weights = all_gather == "mxfp8"
-    compress_grads = reduce_scatter == "mxfp8_a2a"
-    if not (compress_weights or compress_grads or getattr(model, "_fsdp_wire", None)):
-        return configure_parameter_numerics(model, parallelism=layout)
-
-    # Only matrices exchanged by FSDP or ZeRO-1 are eligible. Packed weights
-    # keep their checkpoint bytes, and frozen weights have no gradient.
-    rules = {}
-    for name, weight in _model_weights(model, layout).items():
-        policy = weight.policy
-        if weight.tensor.ndim < 2 or policy.forward_all_gather is None:
-            continue
-        if policy.storage not in (DType.FP32, DType.BF16):
-            continue
-        rules[name] = {
-            "forward_all_gather": DType.MXFP8 if compress_weights else policy.storage
-        }
-        if policy.gradient_reduce_scatter is not None:
-            rules[name]["gradient_reduce_scatter"] = (
-                DType.MXFP8 if compress_grads else DType.FP32
-            )
-    if compress_weights and not rules:
-        raise ValueError("no sharded FP32/BF16 matrices eligible for MXFP8 all-gather")
-    if compress_grads and not any(
-        "gradient_reduce_scatter" in rule for rule in rules.values()
+    if (
+        reduce_scatter is not None
+        and layout.fsdp == 1
+        and (layout.num_gpus == 1 or not full_fine_tuning(model))
     ):
+        raise ValueError(
+            "gradient reduce-scatter requires fsdp > 1 or distributed full fine-tuning"
+        )
+
+    compress = reduce_scatter == "mxfp8_a2a"
+    if not compress and not getattr(model, "_mxfp8_gradients", None):
+        return configure_parameter_numerics(model, parallelism=layout)
+    rules = {
+        name: {"gradient_reduce_scatter": DType.MXFP8 if compress else DType.FP32}
+        for name, weight in _model_weights(model, layout).items()
+        if weight.tensor.ndim >= 2
+        and weight.policy.gradient in (DType.FP32, DType.BF16)
+        and weight.policy.gradient_reduce_scatter is not None
+    }
+    if compress and not rules:
         raise ValueError("no sharded matrix gradients eligible for MXFP8 all-to-all")
     return configure_parameter_numerics(model, rules, parallelism=layout)
 
@@ -290,7 +270,7 @@ def configure_parameter_numerics(
             tied_rules[id(weights[name].tensor)].add(selector)
 
     updates = []
-    wire = dict(getattr(model, "_fsdp_wire", {}))
+    compressed: set[str] = set(getattr(model, "_mxfp8_gradients", ()))
     for name, weight in weights.items():
         rules = tied_rules.get(id(weight.tensor))
         if not rules:
@@ -303,23 +283,16 @@ def configure_parameter_numerics(
             raise ValueError(f"conflicting numerical rules on tied weight {name!r}")
         requested = candidates.pop()
         supported = {"forward", "backward"} if weight.layer is not None else set()
-        formats = {}
-        for field in _WIRE_FIELDS:
-            actual = getattr(weight.policy, field)
-            desired = getattr(requested, field)
-            if actual is None or weight.policy.storage not in (DType.FP32, DType.BF16):
-                continue
-            native = (
-                weight.policy.storage if field == "forward_all_gather" else DType.FP32
-            )
-            if desired in (DType.MXFP8, native):
-                supported.add(field)
-                if desired == DType.MXFP8:
-                    formats[field] = desired
-        if formats:
-            wire[name] = formats
-        else:
-            wire.pop(name, None)
+        if (
+            weight.policy.gradient_reduce_scatter is not None
+            and weight.policy.gradient in (DType.FP32, DType.BF16)
+            and requested.gradient_reduce_scatter in (DType.FP32, DType.MXFP8)
+        ):
+            supported.add("gradient_reduce_scatter")
+            if requested.gradient_reduce_scatter == DType.MXFP8:
+                compressed.add(weight.path)
+            else:
+                compressed.discard(weight.path)
         for field, value in requested.to_dict().items():
             actual = getattr(weight.policy, field)
             if field not in supported and value != actual:
@@ -343,11 +316,11 @@ def configure_parameter_numerics(
                     (weight.layer, weight.operand, requested.forward.as_torch())
                 )
         result[name] = requested
-    if wire != getattr(model, "_fsdp_wire", {}):
+    if compressed != getattr(model, "_mxfp8_gradients", set()):
         if configured is not None:
-            raise ValueError("configure FSDP wire formats before sharding the model")
-        setattr(model, "_fsdp_wire", wire)
-        if wire:
+            raise ValueError("configure gradient reduction before sharding the model")
+        setattr(model, "_mxfp8_gradients", compressed)
+        if compressed:
             setattr(model, "_fsdp_wire_layout", parallelism)
         else:
             del model._fsdp_wire_layout
