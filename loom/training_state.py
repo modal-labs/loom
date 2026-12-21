@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from functools import cache
 
 import torch
@@ -316,9 +316,6 @@ class TrainingState:
             master = model[name]
             if name in active:
                 active[name]["master"] = master
-            elif shard and shard.mxfp8_gather:
-                # Untouched weights have never been through MXFP8.
-                shard = replace(shard, mxfp8_gather=False)
             if shard:
                 replicas[weight] = shard
             target = shard.view(weight) if shard else local(weight)

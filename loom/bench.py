@@ -512,7 +512,6 @@ def _benchmark(
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
-        fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
     )
@@ -807,7 +806,6 @@ def _benchmark(
         if not args.lora_rank and dtype == torch.bfloat16
         else None,
         "numerics": numerics,
-        "fsdp_all_gather": args.fsdp_all_gather,
         "fsdp_reduce_scatter": args.fsdp_reduce_scatter,
         "parameters": parameter_count,
         "trainable_by_dtype": trainable_by_dtype,

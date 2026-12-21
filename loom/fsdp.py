@@ -18,7 +18,6 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
-from .numerics import DType
 from .optimizer.accumulation import (
     configure_gradient_accumulation,
     full_fine_tuning,
@@ -213,15 +212,13 @@ def shard_model(
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
     setattr(model, "loom_parallelism", layout)
-    if getattr(model, "_fsdp_wire", None):
+    if getattr(model, "_mxfp8_gradients", None):
         from .fsdp_collectives import install_fsdp_collectives
         from .kernels.rounding import model_rounding_key
-        from .parameter_policy import wire_policies
+        from .parameter_policy import mxfp8_gradients
 
-        policies = wire_policies(model, layout)
-        key = None
-        if any(p.gradient_reduce_scatter == DType.MXFP8 for p in policies.values()):
-            key = model_rounding_key(model)
+        compressed = mxfp8_gradients(model)
+        key = model_rounding_key(model)
         for name, module in model.named_modules():
             if isinstance(module, FSDPModule):
-                install_fsdp_collectives(module, policies, key=key, module_name=name)
+                install_fsdp_collectives(module, compressed, key=key, module_name=name)
