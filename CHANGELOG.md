@@ -4,7 +4,7 @@
 
 ### 0.3.0 (2026-12-21)
 
-#### Targets and custom losses
+**Targets and custom losses**
 
 - Pass `Microbatch.target_ids` to score one or more candidates at each input
   position. Use `loom.IGNORE_INDEX` for missing candidates. Backpropagation
@@ -15,7 +15,7 @@
   Each chunk includes logits and target log probabilities. `head_chunk_size`
   controls how many positions Loom processes at once.
 
-#### LoRA and distributed training
+**LoRA and distributed training**
 
 - Select attention projections per adapter with `LoRAConfig.attn_targets`.
   Use `max_lora_config` to limit the rank and projections available to
@@ -30,7 +30,7 @@
   Use `--offload-optimizer-state 0.5` to keep about half
   the FP32 master weights and AdamW moments in host memory.
 
-#### Models and performance
+**Models and performance**
 
 - Train Muse Glimmer 1.5 with LoRA or full fine-tuning of the text model.
 - LoRA now covers routed experts in Inkling 2 and Mistral 5. Kimi K3 and
@@ -39,7 +39,7 @@
   buffers to reduce memory use, and layer offload prefetches inputs during
   the backward pass.
 
-#### Upgrading from 0.2.0
+**Upgrading from 0.2.0**
 
 - `Trainer` no longer accepts custom batches via `forward_fn`. Pass a
   `Microbatch` to `forward` or `forward_backward` and migrate `loss_fn`
