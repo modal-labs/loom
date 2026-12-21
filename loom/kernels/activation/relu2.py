@@ -82,8 +82,19 @@ class _ReLU2(Function):
             scales = x.new_empty((x.size(0), x.size(1) // 32), dtype=torch.uint8)
         y = torch.empty_like(x)
         with torch.cuda.device(x.device):
-            _relu2[(triton.cdiv(x.numel(), 1024),)](
-                x, y, saved, scales, None, None, None, x.numel(), round_clamp, 1024
+            tile = 2048 if scales is not None else 1024
+            _relu2[(triton.cdiv(x.numel(), tile),)](
+                x,
+                y,
+                saved,
+                scales,
+                None,
+                None,
+                None,
+                x.numel(),
+                round_clamp,
+                tile,
+                num_warps=2 if scales is not None else 4,
             )
         ctx.save_for_backward(saved, scales, down_a, ends)
         low = None

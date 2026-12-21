@@ -307,6 +307,7 @@ def _qkv_conv(
     TAPS: tl.constexpr,
     BACKWARD: tl.constexpr,
     SILU: tl.constexpr,
+    GDP_HEADS: tl.constexpr,
     Tiles: tl.tensor,
     ROWS: tl.constexpr,
     DIM: tl.constexpr,
@@ -321,6 +322,19 @@ def _qkv_conv(
     ptr = tl.where(is_q, Q, tl.where(is_v, V, K))
     col = base + tl.arange(0, DIM)
     local = col - tl.where(is_q, 0, tl.where(is_v, Q_WIDTH + K_WIDTH, Q_WIDTH))
+    if GDP_HEADS:
+        # Checkpoint channels are [head, update, channel]. Write K/V in
+        # scan order and read their gradients with the identical mapping.
+        UPDATES: tl.constexpr = K_WIDTH // Q_WIDTH
+        DK: tl.constexpr = Q_WIDTH // GDP_HEADS
+        DV: tl.constexpr = (WIDTH - Q_WIDTH - K_WIDTH) // (GDP_HEADS * UPDATES)
+        k_offset = (
+            (local // DK % UPDATES) * GDP_HEADS + local // (UPDATES * DK)
+        ) * DK + local % DK
+        v_offset = (
+            (local // DV % UPDATES) * GDP_HEADS + local // (UPDATES * DV)
+        ) * DV + local % DV
+        local = tl.where(is_q, local, tl.where(is_v, v_offset, k_offset))
     batch, start, count, first = _bounds(Tiles, tokens, tile // (WIDTH // DIM), ROWS)
     if not BACKWARD or Halo is not None:
         first -= TAPS - 1
@@ -397,6 +411,7 @@ def _run_qkv(
     *,
     backward: bool,
     silu: bool,
+    gdp_heads: int,
     documents: tuple[int, ...],
 ) -> None:
     batch, tokens, width = x.shape
@@ -423,6 +438,7 @@ def _run_qkv(
         taps,
         backward,
         silu,
+        gdp_heads,
         tiles,
         rows,
         dim,
@@ -431,6 +447,7 @@ def _run_qkv(
 
 
 class _QKVContext(FunctionCtx[Tensor, Tensor, Tensor | None]):
+    gdp_heads: int
     exchange: HaloExchange
 
 
@@ -446,7 +463,9 @@ class QKVConv(Function):
         widths: tuple[int, int, int],
         exchange: HaloExchange,
         silu: bool,
+        gdp_heads: int,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        ctx.gdp_heads = gdp_heads
         ctx.exchange = exchange
         halo = exchange.fetch(x)
         if halo is not None:
@@ -466,6 +485,7 @@ class QKVConv(Function):
             pre,
             backward=False,
             silu=silu,
+            gdp_heads=gdp_heads,
             documents=exchange.widths,
         )
         ctx.save_for_backward(positions, weight, pre)
@@ -489,7 +509,8 @@ class QKVConv(Function):
             pre,
             backward=True,
             silu=pre is not None,
+            gdp_heads=ctx.gdp_heads,
             documents=ctx.exchange.widths,
         )
         ctx.exchange.add_grad(dx, dh)
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None, None, None

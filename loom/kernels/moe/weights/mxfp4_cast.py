@@ -190,7 +190,7 @@ def requantize_mxfp4_adjoint(
     )
     scales = _scales((e, triton.cdiv(k, 128), triton.cdiv(n, 128)), values.device)
     with torch.cuda.device(values.device):
-        _requantize_mxfp4_adjoint[(triton.cdiv(k, 64), n // 32, e)](
+        _requantize_mxfp4_adjoint[(triton.cdiv(k, 128), n // 32, e)](
             weight.qdata.view(torch.uint8),
             weight.scale.view(torch.uint8),
             values,
@@ -198,7 +198,7 @@ def requantize_mxfp4_adjoint(
             cu,
             n,
             k,
-            64,
-            num_warps=1,
+            128,
+            num_warps=4,
         )
     return BlockScaledOperand.from_parts(values.mT, scales, "mxfp8_e4m3", quant_dim=-2)

@@ -148,7 +148,7 @@ def delta_scan(
         assert cu is not None and cpu is not None
     else:
         cu, cpu = document_offsets(lengths, qkv.device)
-    q, k, v = _convolve(
+    (q, k, v), kv_update_major = _convolve(
         qkv,
         weight,
         channels,
@@ -159,6 +159,7 @@ def delta_scan(
         cu,
         cpu,
         silu=num_householder is None,
+        gdp_heads=channels[0] // key_dim if num_householder else 0,
     )
     q, k, v = (
         q.unflatten(-1, (-1, key_dim)),
@@ -182,6 +183,7 @@ def delta_scan(
         context=context,
         num_householder=num_householder,
         recompute_gdp=recompute_gdp,
+        kv_update_major=kv_update_major,
     )
     return out.view(batch, tokens, *out.shape[2:])
 
@@ -196,7 +198,8 @@ def _convolve(
     cpu: Tensor,
     *,
     silu: bool,
-) -> tuple[Tensor, ...]:
+    gdp_heads: int,
+) -> tuple[tuple[Tensor, ...], bool]:
     if (
         not weight.requires_grad
         and all(w % 128 == 0 for w in widths)
@@ -214,8 +217,14 @@ def _convolve(
             )
         )
         return QKVConv.apply(
-            qkv.contiguous(), positions, weight.contiguous(), widths, exchange, silu
-        )
+            qkv.contiguous(),
+            positions,
+            weight.contiguous(),
+            widths,
+            exchange,
+            silu,
+            gdp_heads,
+        ), bool(gdp_heads)
 
     from fla.modules.causal_conv1d import causal_conv1d
 
@@ -241,7 +250,7 @@ def _convolve(
         cu_seqlens=cu,
         cu_seqlens_cpu=cpu,
     )
-    return mixed.split(widths, -1)
+    return mixed.split(widths, -1), False
 
 
 def gated_norm(
