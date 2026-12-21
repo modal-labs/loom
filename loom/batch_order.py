@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from . import IGNORE_INDEX
 from .engine import Microbatch, PackedDocuments
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .multimodal import ImageFeatures
@@ -84,7 +85,7 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
     # Sorting can isolate a single-token document with no successor.
     # Keep its backward call, explicitly ignoring the sole prediction.
     if not labels and input_ids.numel() == 1:
-        labels = [torch.full_like(ids[0], -100)]
+        labels = [torch.full_like(ids[0], IGNORE_INDEX)]
     masks = [d.source.loss_mask for d in docs]
     mask = None
     if any(m is not None for m in masks):

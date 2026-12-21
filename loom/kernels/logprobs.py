@@ -15,8 +15,11 @@ import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
+from .. import IGNORE_INDEX
 from .autograd import Function, FunctionCtx
 from .triton_utils import next_power_of_2
+
+_IGNORE_INDEX = tl.constexpr(IGNORE_INDEX)
 
 
 @triton.jit
@@ -85,7 +88,7 @@ def _logprobs_extract(
     tl.store(stats + 3 * row + 2, tail * inv)
     k = tl.arange(0, BK)
     idx = row * K + k
-    label = tl.load(targets + idx, k < K, other=-100)
+    label = tl.load(targets + idx, k < K, other=_IGNORE_INDEX)
     valid = (label >= 0) & (label < vocab)
     z = tl.load(logits + row.to(tl.int64) * stride + label, valid, other=0.0).to(
         tl.float32
@@ -105,8 +108,8 @@ def _sum_weights(
     row = tl.program_id(0)
     j = tl.arange(0, BK)
     idx = row * K + j
-    ids = tl.load(targets + idx, j < K, other=-100)
-    weights = tl.load(upstream + idx, ids != -100, other=0.0)
+    ids = tl.load(targets + idx, j < K, other=_IGNORE_INDEX)
+    weights = tl.load(upstream + idx, ids != _IGNORE_INDEX, other=0.0)
     tl.store(totals + row, tl.sum(weights, 0))
 
 
@@ -139,7 +142,9 @@ def _logprobs_extract_backward(
     if SINGLE_TARGET:
         target = tl.load(targets + row)
         complement = tl.where(z == peak, tl.load(stats + 3 * row + 2), 1.0 - p)
-        dx = tl.where(target == -100, 0.0, tl.where(col == target, complement, -p) * g)
+        dx = tl.where(
+            target == _IGNORE_INDEX, 0.0, tl.where(col == target, complement, -p) * g
+        )
     else:
         dx = -p * g
     if SOFTCAP is not None:
@@ -187,24 +192,24 @@ def _logprobs_extract_selected_gradients(
     row = tl.program_id(0)
     j = tl.arange(0, BK)
     idx = row * K + j
-    ids = tl.load(targets + idx, j < K, other=-100)
+    ids = tl.load(targets + idx, j < K, other=_IGNORE_INDEX)
     if order is None:
         # Up to one warp of candidates, comparing IDs directly avoids a sort.
-        weights = tl.load(upstream + idx, ids != -100, other=0.0)
+        weights = tl.load(upstream + idx, ids != _IGNORE_INDEX, other=0.0)
         same = ids[:, None] == ids[None, :]
         own = tl.sum(tl.where(same, weights[None, :], 0.0), 1)
         other = tl.sum(tl.where(same, 0.0, weights[None, :]), 1)
         last = tl.max(tl.where(same, j[None, :], -1), 1) == j
     else:
         src = tl.load(order + idx, j < K, other=0)
-        weights = tl.load(upstream + row * K + src, ids != -100, other=0.0)
+        weights = tl.load(upstream + row * K + src, ids != _IGNORE_INDEX, other=0.0)
         # Sum weights outside each run independently so subtracting a
         # dominant weight cannot erase them.
         runs = (ids, weights, tl.zeros_like(weights))
         _, own, before = tl.associative_scan(runs, 0, _merge_runs)
         _, _, after = tl.associative_scan(runs, 0, _merge_runs, reverse=True)
         other = before + after
-        last = ids != tl.load(targets + idx + 1, j + 1 < K, other=-100)
+        last = ids != tl.load(targets + idx + 1, j + 1 < K, other=_IGNORE_INDEX)
     write = (ids >= 0) & (ids < vocab) & last
     z = tl.load(logits + row.to(tl.int64) * stride + ids, write, other=0.0).to(
         tl.float32
@@ -352,7 +357,8 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
 
     Pass [rows] IDs for one target per row or [rows, K] for K candidates.
     The log probabilities match the targets in shape and order. Repeated IDs
-    accumulate gradients in a fixed order. -100 contributes zero value and gradient.
+    accumulate gradients in a fixed order. `loom.IGNORE_INDEX` contributes
+    zero value and gradient.
     """
     if (
         logits.ndim != 2
@@ -374,7 +380,7 @@ def logprobs_extract(logits: Tensor, target_tokens: Tensor) -> Tensor:
         return logits[:, :0].reshape(target_tokens.shape)
     torch._assert_async(
         (
-            (target_tokens == -100)
+            (target_tokens == IGNORE_INDEX)
             | ((target_tokens >= 0) & (target_tokens < logits.size(1)))
         ).all(),
         "invalid logprob target",

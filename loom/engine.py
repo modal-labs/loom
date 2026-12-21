@@ -15,6 +15,7 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from . import IGNORE_INDEX
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
 from .kernels.rounding import RoundingKey, bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
@@ -28,7 +29,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .layers.adapter_routing import AdapterRouting
-    from .layers.head import HeadLoss
+    from .layers.head import _HeadLoss
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -388,9 +389,10 @@ class Microbatch:
     K targets for every input position, including the last. Cross entropy
     counts each valid target once, including duplicates.
 
-    Use -100 to ignore a label. To keep its score but exclude it from the
-    loss, set the corresponding boolean `loss_mask` entry to False. The mask
-    can match the inputs (all candidates at a position) or the targets.
+    Use `loom.IGNORE_INDEX` for a missing label. Its score is zero.
+    To keep the score but exclude it from the loss, set the corresponding
+    boolean `loss_mask` entry to False. The mask can match the inputs
+    (all candidates at a position) or the targets.
     For next-token prediction, the mask applies to the token being predicted.
 
     Image offsets refer to real tokens within a document. Include a None entry
@@ -482,7 +484,7 @@ class Microbatch:
                     valid = valid.unsqueeze(-1)
                 if mask is not None and mask.ndim == 2:
                     mask = mask.unsqueeze(-1)
-            labels = targets != -100
+            labels = targets != IGNORE_INDEX
             valid = labels if valid is None else labels & valid
         if valid is not None:
             # Keep scores for prompts excluded only from the training loss.
@@ -657,7 +659,7 @@ def prepare_microbatch(
         valid = valid & batch.loss_mask.index_select(1, target_columns)
     local_targets = targets.index_select(1, target_columns)
     if not shift:
-        local_targets.masked_fill_(~score_mask, -100)
+        local_targets.masked_fill_(~score_mask, IGNORE_INDEX)
     packed = batch.packed
     if packed is None:
         positions = local_columns.expand(ids.size(0), -1)
@@ -816,7 +818,7 @@ def _validate_inputs(
             status[2] += ((ids < 0) | (ids >= vocab)).any()
             if (targets := batch.target_ids) is not None:
                 status[2] += (
-                    (targets != -100) & ((targets < 0) | (targets >= vocab))
+                    (targets != IGNORE_INDEX) & ((targets < 0) | (targets >= vocab))
                 ).any()
         if batch._images is not None:
             status[3] += batch._images.invalid_for(model, ids)
@@ -890,7 +892,7 @@ def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
     head_chunk_size: int,
-    head_loss: HeadLoss | None = None,
+    head_loss: _HeadLoss | None = None,
 ) -> Tensor:
     """Run a prepared model with raw logits, selected scores or a head objective."""
     kwargs = {

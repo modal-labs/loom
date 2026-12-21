@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 from .numerics import DType, ParameterNumerics
 from .parallelism import Parallelism
 
+# Match the default ignore_index in PyTorch cross entropy.
+IGNORE_INDEX = -100
+
 # Packed batches and routed expert counts change allocation sizes every layer.
 # Set the default before importing torch, preserving explicit allocator options.
 _allocator = os.environ.get(
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BlockScaledTensor",
     "DType",
+    "IGNORE_INDEX",
     "LoRAConfig",
     "LoRASnapshot",
     "LossChunk",

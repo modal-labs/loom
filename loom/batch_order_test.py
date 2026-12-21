@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from loom import IGNORE_INDEX
 from loom._testing import build_test_gpt_oss
 from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
@@ -104,7 +105,9 @@ def test_repacking_separates_target_layouts() -> None:
     assert [
         b.target_ids.ndim if b.target_ids is not None else None for b in result
     ] == [None, 2, 3, 2, 2, 3]
-    assert result[3].target_ids is not None and result[3].target_ids.item() == -100
+    assert (
+        result[3].target_ids is not None and result[3].target_ids.item() == IGNORE_INDEX
+    )
 
 
 def test_padding_call_preserves_rounding_seed() -> None:

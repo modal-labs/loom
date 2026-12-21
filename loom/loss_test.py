@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from loom import LossChunk, Microbatch, Trainer, TrainingConfig
+from loom import IGNORE_INDEX, LossChunk, Microbatch, Trainer, TrainingConfig
 from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
@@ -22,7 +22,7 @@ def test_candidate_loss_matches_full_projection(custom: bool) -> None:
     reference = deepcopy(model)
     ids = torch.arange(10).view(2, 5)
     labels = torch.stack((ids, ids, ids + 1), -1)
-    labels[0, 3, 1] = -100
+    labels[0, 3, 1] = IGNORE_INDEX
     mask = labels % 3 != 0
     batch = Microbatch(ids, mask, target_ids=labels)
     weights = torch.linspace(-1, 1, labels.numel()).view_as(labels)
@@ -33,8 +33,8 @@ def test_candidate_loss_matches_full_projection(custom: bool) -> None:
 
     logits = reference(ids)
     scores = logits.log_softmax(-1).gather(-1, labels.clamp_min(0))
-    scores = scores.masked_fill(labels == -100, 0)
-    valid = mask & (labels != -100)
+    scores = scores.masked_fill(labels == IGNORE_INDEX, 0)
+    valid = mask & (labels != IGNORE_INDEX)
     losses = -scores * weights if custom else -scores
     loss = losses[valid].sum()
     loss.backward()

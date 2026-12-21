@@ -143,7 +143,7 @@ result = trainer.forward(batch)
 # result.logprobs[0, 2] is the log probability of 40.
 ```
 
-Use `[B, S]` targets for one token per position or `[B, S, K]` for K candidates. Set a target to `-100` to ignore it, or put `False` in `loss_mask` at that position to keep its score and exclude it from cross entropy.
+Use `[B, S]` targets for one token per position or `[B, S, K]` for K candidates. Set missing targets to `loom.IGNORE_INDEX`. They score zero. To score a target without training on it, set its `loss_mask` entry to `False`.
 
 `forward` and `forward_backward` both return a [`MicrobatchResult`](loom/loss.py) in input order. Only `forward_backward` accumulates gradients. Both accept a custom loss that returns a sum over each chunk of predictions.
 

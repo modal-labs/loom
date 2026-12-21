@@ -22,7 +22,7 @@ from ..layers.adapter_routing import (
     use_adapter_routing,
     use_expert_batch,
 )
-from ..layers.head import HeadLoss, chunked_target_logprobs, finalize_logits
+from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 from ..numerics import DType
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
@@ -190,7 +190,7 @@ class Model(nn.Module, ABC):
         packed: PackedDocuments | None = None,
         context_parallel: ContextShard | None = None,
         target_ids: Tensor | None = None,
-        head_loss: HeadLoss | None = None,
+        head_loss: _HeadLoss | None = None,
     ) -> Tensor:
         if context_parallel is not None and packed is not None:
             raise ValueError("pass global packed offsets in context_parallel.packed")

@@ -13,6 +13,7 @@ from safetensors.torch import load_file
 from torch import Tensor
 
 from loom import (
+    IGNORE_INDEX,
     LoRAConfig,
     LossChunk,
     LossReduction,
@@ -248,7 +249,7 @@ def test_masked_update_preserves_momentum(reduction: LossReduction) -> None:
         def zero(chunk: LossChunk) -> Tensor:
             return chunk.logits.sum() * 0
 
-        ignored = Microbatch(ids[:, :1], target_ids=torch.tensor([[-100]]))
+        ignored = Microbatch(ids[:, :1], target_ids=torch.tensor([[IGNORE_INDEX]]))
         trainer.forward_backward(ignored, chunk_loss_fn=zero)
         trainer.forward_backward(masked, chunk_loss_fn=zero)
         assert trainer.optim_step(weight_decay=0.1).updated_slots == ()

@@ -10,6 +10,7 @@ import torch
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 from torch import nn
 
+from loom import IGNORE_INDEX
 from loom.engine import _deterministic_training
 from loom.kernels.rounding import microstep_seed
 from loom.train import Trainer, training_optimizer
@@ -45,7 +46,9 @@ def enable_loom_scoring() -> None:
             and logits.is_cuda
             and logits.dtype == torch.float32
         ):
-            selected = logprobs_extract(logits, ids.masked_fill(ids == -1, -100))
+            selected = logprobs_extract(
+                logits, ids.masked_fill(ids == -1, IGNORE_INDEX)
+            )
             return selected, logits.new_zeros(logits.size(0))
         return original(logits, ids, group, vocab_size, with_entropy)
 

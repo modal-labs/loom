@@ -9,8 +9,9 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from . import IGNORE_INDEX
 from .engine import Microbatch, _forward_batch
-from .layers.head import HeadLoss, selected_logprobs
+from .layers.head import _HeadLoss, selected_logprobs
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,7 @@ class MicrobatchResult:
 
 
 def _run_head(
-    model: nn.Module, batch: dict, chunk_size: int, objective: HeadLoss
+    model: nn.Module, batch: dict, chunk_size: int, objective: _HeadLoss
 ) -> tuple[Tensor, Tensor]:
     """Return the loss for backward and the original sum for reporting."""
     scale = objective.scale
@@ -137,7 +138,7 @@ def _sft_objective(
         active = mask[start : start + scores.size(0)] if mask is not None else None
         return _cross_entropy(scores, active)
 
-    return _run_head(model, batch, chunk_size, HeadLoss(objective, scale=scale))
+    return _run_head(model, batch, chunk_size, _HeadLoss(objective, scale=scale))
 
 
 def microbatch_loss(
@@ -157,7 +158,9 @@ def microbatch_loss(
         rows = rows[:, : targets.size(1)].flatten()
         labels = targets.flatten(0, 1)
         if batch["score_mask"] is not None:
-            labels = labels.masked_fill(~batch["score_mask"].flatten(0, 1), -100)
+            labels = labels.masked_fill(
+                ~batch["score_mask"].flatten(0, 1), IGNORE_INDEX
+            )
 
     def objective(values: Tensor, start: int) -> Tensor:
         section = slice(start, start + values.size(0))
@@ -197,7 +200,7 @@ def microbatch_loss(
         return loss
 
     loss, _ = _run_head(
-        model, batch, chunk_size, HeadLoss(objective, needs_logits=fn is not None)
+        model, batch, chunk_size, _HeadLoss(objective, needs_logits=fn is not None)
     )
     if fn is None and batch["score_mask"] is not None:
         scores.masked_fill_(~batch["score_mask"], 0)

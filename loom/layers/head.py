@@ -13,6 +13,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .. import IGNORE_INDEX
 from ..block_scaled_tensor import BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
 from .adapter_routing import (
@@ -187,15 +188,17 @@ def selected_logprobs(logits: Tensor, labels: Tensor) -> Tensor:
 
         return logprobs_extract(logits.float(), labels)
     if labels.ndim == 1:
-        return -F.cross_entropy(logits.float(), labels, reduction="none")
-    ignore = labels == -100
+        return -F.cross_entropy(
+            logits.float(), labels, ignore_index=IGNORE_INDEX, reduction="none"
+        )
+    ignore = labels == IGNORE_INDEX
     scores = F.log_softmax(logits.float(), dim=-1)
     selected = scores.gather(1, labels.masked_fill(ignore, 0).long())
     return selected.masked_fill(ignore, 0)
 
 
 @dataclass(frozen=True)
-class HeadLoss:
+class _HeadLoss:
     """Reduce one projection at a time and release its vocabulary activations.
 
     The callback receives selected log probabilities and a row offset.
@@ -216,7 +219,7 @@ def chunked_target_logprobs(
     head_chunk_size: int,
     *,
     target_ids: Tensor | None = None,
-    head_loss: HeadLoss | None = None,
+    head_loss: _HeadLoss | None = None,
     vocab_size: int | None = None,
     softcap: float | None = None,
     logit_scale: float = 1.0,
@@ -251,7 +254,9 @@ def chunked_target_logprobs(
                 "head targets must be int32 or int64 on the hidden-state device"
             )
         torch._assert_async(
-            ((targets == -100) | ((targets >= 0) & (targets < vocab_size))).all(),
+            (
+                (targets == IGNORE_INDEX) | ((targets >= 0) & (targets < vocab_size))
+            ).all(),
             "invalid target for the LM head",
         )
 
