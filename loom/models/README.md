@@ -89,7 +89,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 165.6 | 21.29% | 653 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.7 / 165.9 | 19.82% | 1,099 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
-| [GLM-5.3-Flash](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 160.7 / 166.5 | 16.83% | 5,048 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -285,10 +285,14 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.3 --weights pretrained --token-file glm.npz \
     --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
     --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+
+LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
+    --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
+    --cp 4 --ep 4 --microbatch-tokens 262144 \
+    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
 ```
 
-For Flash LoRA, use `--model glm-5.3-flash` with its own token file and omit
-`--fsdp 8`. Both models decode 128×128 FP8 blocks to BF16 at load time.
+Both models decode 128×128 FP8 blocks to BF16 at load time.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
