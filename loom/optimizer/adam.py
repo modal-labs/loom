@@ -79,7 +79,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
 class MasterAdamW(torch.optim.AdamW):
     """Keep model parameters in the optimizer groups for replicas, FSDP and DCP.
 
-    AdamW keeps FP32 masters for low-precision or compressed weights. Replicas
+    AdamW keeps FP32 masters for low-precision weights. Replicas
     own disjoint slices of the master and moments. Offloaded state lives
     in pinned host memory between updates.
     Parameters without a gradient keep their previous state untouched.
@@ -109,12 +109,9 @@ class MasterAdamW(torch.optim.AdamW):
     def offload_master(self) -> bool:
         return self.shards is not None
 
-    def needs_master(self, param: Tensor) -> bool:
-        # An MXFP8 gather overwrites even the owner's slice with decoded values.
-        shard = self.shards.get(param) if self.shards else None
-        return param.dtype in (torch.float16, torch.bfloat16) or (
-            shard is not None and shard.mxfp8_gather
-        )
+    @staticmethod
+    def needs_master(param: Tensor) -> bool:
+        return param.dtype in (torch.float16, torch.bfloat16)
 
     def _offload_plan(self) -> set[Tensor]:
         """Take whole local states in parameter order, independent of first use."""

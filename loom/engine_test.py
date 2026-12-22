@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from loom import LossChunk
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss
 from loom.engine import (
@@ -55,7 +56,8 @@ def test_sr_seed_survives_padding() -> None:
     packed = PackedDocuments.from_lengths((2, 7, 3), "cpu")
     batch = Microbatch(ids, packed=packed, sr_seed=2**64 - 1)
     assert (
-        _align_packed_batch(batch, alignment=4, pad_token_id=0).sr_seed == batch.sr_seed
+        _align_packed_batch(batch, alignment=4, pad_token_id=0)[0].sr_seed
+        == batch.sr_seed
     )
     for invalid in (-1, 2**64, True):
         with pytest.raises(ValueError, match="sr_seed"):
@@ -170,21 +172,18 @@ def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
     batch = Microbatch(ids)
     with Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer:
         with torch.no_grad():
-            expected = model(ids)
-            if chunk:
-                expected = (
-                    expected[:, :-1]
-                    .log_softmax(-1)
-                    .gather(-1, ids[:, 1:, None])
-                    .squeeze(-1)
-                )
+            logits = model(ids)[0, :-1]
+            expected = logits.log_softmax(-1).gather(-1, ids[0, 1:, None]).T
 
-        def objective(output: torch.Tensor, local_batch: dict) -> torch.Tensor:
-            torch.testing.assert_close(output, expected)
-            return output.sum()
+        def objective(part: LossChunk) -> torch.Tensor:
+            torch.testing.assert_close(part.logits, logits[part.row_indices])
+            torch.testing.assert_close(part.logprobs, expected[0, part.row_indices])
+            return part.logprobs.sum()
 
-        torch.testing.assert_close(trainer.forward(batch), expected)
-        trainer.forward_backward(batch, loss_fn=objective)
+        torch.testing.assert_close(trainer.forward(batch).logprobs, expected)
+        result = trainer.forward_backward(batch, chunk_loss_fn=objective)
+        torch.testing.assert_close(result.logprobs, expected)
+        torch.testing.assert_close(result.loss, expected.sum())
 
 
 def test_sft_defaults_to_logits_for_plain_modules() -> None:
@@ -254,7 +253,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     previous_mode = torch.get_deterministic_debug_mode()
     previous_fill = _deterministic.fill_uninitialized_memory
     torch.manual_seed(10)
-    model = nn.Embedding(8, 3)
+    model = nn.Embedding(8, 8)
     reference = deepcopy(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
@@ -275,26 +274,24 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     model.register_forward_pre_hook(observe)
     runner = Trainer._from_prepared(model, optimizer)
 
-    def score(logits: torch.Tensor, batch: dict[str, object]) -> dict[str, object]:
-        assert not logits.requires_grad
-        return {"uid": batch["uid"], "logits": logits}
+    def inputs(batch: dict) -> Microbatch:
+        return Microbatch(batch["features"], target_ids=batch["features"])
 
-    scores = [
-        score(runner.forward(Microbatch(batch["features"])), batch) for batch in batches
-    ]
+    def score(chunk: LossChunk) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        assert not chunk.logits.requires_grad
+        return chunk.logprobs.sum(), {"logits": chunk.logits}
+
+    scores = [runner.forward(inputs(batch), chunk_loss_fn=score) for batch in batches]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False]
     for batch, entry in zip(batches, scores, strict=True):
-        assert entry["uid"] == batch["uid"]
-        torch.testing.assert_close(entry["logits"], reference(batch["features"]))
+        torch.testing.assert_close(
+            entry.metrics["logits"], reference(batch["features"])
+        )
 
-    def objective(
-        logits: torch.Tensor, batch: dict[str, object]
-    ) -> tuple[torch.Tensor, dict[str, object]]:
+    def objective(logits: torch.Tensor, batch: dict) -> torch.Tensor:
         # The closure supplies an arbitrary objective with its own step-wide scale.
-        weight = batch["weight"]
-        assert isinstance(weight, float)
-        return logits.square().sum() * weight, {"uid": batch["uid"]}
+        return logits.square().sum() * batch["weight"]
 
     processed = []
 
@@ -305,26 +302,27 @@ def test_actor_callbacks_control_objective_and_update() -> None:
                 processed[-1] == batch["uid"]
             )  # preserve the producer's context through backward
 
-    def record_objective(
-        logits: torch.Tensor, _: dict, batch: dict[str, object]
-    ) -> tuple[torch.Tensor, dict[str, object]]:
-        logits.register_hook(lambda _: processed.append(batch["uid"]))
-        return objective(logits, batch)
+    def record_objective(chunk: LossChunk, batch: dict) -> torch.Tensor:
+        chunk.logits.register_hook(lambda _: processed.append(batch["uid"]))
+        return objective(chunk.logits, batch)
 
     runner.zero_grad()
-    logs = [
+    results = [
         runner.forward_backward(
-            Microbatch(batch["features"]),
-            loss_fn=partial(record_objective, batch=batch),
+            inputs(batch),
+            chunk_loss_fn=partial(record_objective, batch=batch),
         )
         for batch in lazy_batches()
     ]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False, True, True]
-    assert logs == [{"uid": "a"}, {"uid": "b"}]
+    assert processed == ["a", "b"]
     loss = torch.stack(
-        [objective(reference(batch["features"]), batch)[0] for batch in batches]
+        [objective(reference(batch["features"]), batch) for batch in batches]
     ).sum()
+    torch.testing.assert_close(
+        torch.stack([entry.loss for entry in results]).sum(), loss
+    )
     loss.backward()
     # No weights have changed until optim_step and the closure's scale is exact.
     assert_update_agrees(model, reference)

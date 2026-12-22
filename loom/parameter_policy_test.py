@@ -35,13 +35,14 @@ def test_fsdp_wire_formats_follow_storage_and_gradient() -> None:
     assert hybrid["lora_A.weight"].gradient_all_reduce == DType.FP32
 
 
-def test_fsdp_transport_directions_are_independent() -> None:
+def test_only_gradient_transport_can_be_overridden() -> None:
     model = adapted_layer()
     layout = Parallelism(num_gpus=4, fsdp=2)
     native = configure_parameter_numerics(model, parallelism=layout)
-    gather = configure_fsdp_transport(model, layout, all_gather="mxfp8")
-    assert gather["weight"].forward_all_gather == DType.MXFP8
-    assert gather["lora_A.weight"].gradient_reduce_scatter == DType.FP32
+    with pytest.raises(ValueError, match="forward_all_gather must match"):
+        configure_parameter_numerics(
+            model, {"weight": {"forward_all_gather": "mxfp8"}}, parallelism=layout
+        )
     scatter = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
     assert scatter["weight"] == native["weight"]
     assert scatter["lora_A.weight"].forward_all_gather == DType.FP32
@@ -126,9 +127,8 @@ def test_discover_packed_and_trainable_storage() -> None:
     sharded = configure_parameter_numerics(model, parallelism=layout)
     assert sharded["mlp.experts.down_proj"].forward_all_gather == DType.MXFP4
     assert configure_parameter_numerics(model, sharded, parallelism=layout) == sharded
-    transport = configure_fsdp_transport(model, layout, all_gather="mxfp8")
-    assert transport[name].forward_all_gather == DType.MXFP8
-    assert transport[name].forward == transport[name].backward == DType.BF16
+    assert sharded[name].forward_all_gather == sharded[name].storage == DType.FP32
+    assert sharded[name].forward == sharded[name].backward == DType.BF16
     bank.forward_dtype = DType.MXFP4
     native = configure_parameter_numerics(model, parallelism=layout)[
         "mlp.experts.down_proj"

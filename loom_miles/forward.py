@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from itertools import accumulate
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
-from loom.engine import Microbatch, PackedDocuments
+from loom.engine import Microbatch, PackedDocuments, _forward_batch
 from loom.kernels.attention.cp.layout import aligned_document_lengths
+from loom.train import Trainer
 
 
 def miles_microbatch(
@@ -90,7 +94,7 @@ def miles_microbatch(
                 raise ValueError("Expected complete Miles documents in unconcat_tokens")
             tokens = torch.cat(docs)[None]
             if padding:
-                tokens = torch.nn.functional.pad(tokens, (0, padding))
+                tokens = F.pad(tokens, (0, padding))
             positions = None
 
         widths = (*lengths, padding) if padding else lengths
@@ -109,9 +113,51 @@ def miles_microbatch(
     ):
         # The masked alignment tail belongs to the last adapter.
         slots = torch.cat((slots, slots[-1:]))
+
+    # Slot activity depends on supervised responses. Under CP the input mask
+    # is already sharded, so rebuild it from the complete responses before
+    # Loom shifts the targets and assigns each prediction to its rank.
+    mask = batch.get("input_loss_masks") if cp == 1 else None
+    if mask is None and (responses := batch.get("loss_masks")) is not None:
+        mask = torch.cat(
+            [
+                F.pad(m, (n - m.numel(), 0 if packed else width - n))
+                for m, n in zip(responses, lengths, strict=True)
+            ]
+        )
+        mask = F.pad(mask, (0, tokens.numel() - mask.numel())).view_as(tokens)
+    if mask is not None:
+        mask = mask.to(device=device, dtype=torch.bool)
+    elif packed is None and min(lengths) < width:
+        mask = (
+            torch.arange(width, device=device)
+            < torch.tensor(lengths, device=device)[:, None]
+        )
     return Microbatch(
         tokens.to(device),
+        loss_mask=mask,
         packed=packed,
         adapter_slots=slots,
         sr_seed=sr_seed,
     )
+
+
+@contextmanager
+def miles_logits(
+    trainer: Trainer, inputs: Microbatch, *, backward: bool = True
+) -> Generator[torch.Tensor]:
+    """Miles scores only the local response tokens and runs backward here."""
+    with trainer._execution(inputs, backward=backward) as batch:
+        logits = _forward_batch(trainer.model, batch, 0)
+        if inputs._slots != tuple(sorted(inputs._slots)):
+            # Unsorted documents only occur without CP, with any padding last.
+            rows = batch["row_indices"].flatten()
+            order = rows.masked_fill(rows < 0, len(rows)).argsort(stable=True)
+            logits = logits.flatten(0, 1).index_select(0, order).view_as(logits)
+        yield logits
+
+
+def miles_forward(trainer: Trainer, batch: dict, *, cp: int) -> torch.Tensor:
+    inputs = miles_microbatch(trainer.model, batch, cp=cp)
+    with miles_logits(trainer, inputs, backward=False) as logits:
+        return logits

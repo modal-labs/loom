@@ -80,7 +80,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
-        fsdp_all_gather=args.fsdp_all_gather,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
     )
@@ -153,7 +152,6 @@ def _run_steps(
                         else None,
                         lora=asdict(adapter) if adapter else None,
                         parallelism=layout.report(),
-                        fsdp_all_gather=args.fsdp_all_gather,
                         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
                         microbatch_tokens=args.pack_tokens,
                         microbatches_per_rank=len(microbatches),

@@ -45,6 +45,7 @@ def test_public_dtypes_and_policy_json_roundtrip() -> None:
         {"storage": None},
         {"forward": "guessed"},
         {"master": "fp16"},
+        {"storage": "bf16", "forward_all_gather": "mxfp8"},
         {"gradient": None, "gradient_all_reduce": "bf16"},
     ],
 )

@@ -20,6 +20,10 @@
   straightforward. `preact` checkpointing is default and should save before
   activation in MoE and MLP, as well as any other bottlenecks on a case-by-case
   basis, like Inkling 2 Mini's recurrent controller.
+- In `preact_*` modes, choose what to save based on memory and replay cost
+  across the whole model. Recompute large, cheap intermediates and keep small,
+  expensive ones. Replay GEMMs or distributed operations only when doing so
+  saves substantial memory.
 - When onboarding a new model, include details in a table for parallelism
   configs with: microbatch size (context length), peak GPU memory, MFU, tokens
   per second per GPU, and revenue $/GPU-hr at market price.

@@ -97,12 +97,14 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
             )
 
         attention = dense - {"lm_head"}
-        if attention and attention != {
+        projections = {name.rsplit(".", 1)[-1] for name in attention}
+        if attention != {
             f"model.layers.{i}.self_attn.{target}"
             for i in layers
             for target in self.lora_attention_targets
+            if target in projections
         }:
-            raise ValueError("Attention LoRA requires all Q/K/V/O projections")
+            raise ValueError("Attention LoRA projections must match across all layers")
 
     def configure_training(self, config: TrainingConfig) -> None:
         configure_gpt_oss_training(

@@ -14,7 +14,6 @@ from torch.distributed.tensor import DTensor
 from loom import Parallelism, Trainer, TrainingConfig
 from loom._testing import run_cpu_workers
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.mxfp8_wire import pack_mxfp8, unpack_mxfp8
 from loom.parallelism import ExpertParallel
 from loom.train import LossReduction
 from loom.training_state import TrainingState
@@ -51,14 +50,13 @@ class _Model(nn.Module):
 
 
 def _compare(
-    rank: int, layout: Parallelism, dtype: torch.dtype, *, compress: bool = False
+    rank: int, layout: Parallelism, dtype: torch.dtype, *, compress_grads: bool = False
 ) -> None:
     model, ref = _Model(dtype), _Model(torch.float32)
     adam = torch.optim.AdamW(ref.parameters(), lr=0.01, foreach=False)
     config = TrainingConfig(
         parallelism=layout,
-        fsdp_all_gather="mxfp8" if compress else "native",
-        fsdp_reduce_scatter="mxfp8_a2a" if compress else None,
+        fsdp_reduce_scatter="mxfp8_a2a" if compress_grads else None,
     )
     with Trainer(model, config, lr=0.01, loss_reduction=LossReduction.SUM) as trainer:
         for _ in range(2):
@@ -66,16 +64,27 @@ def _compare(
             adam.zero_grad()
             for peer in range(layout.num_gpus):
                 ref(peer).backward()
-            with patch.object(
-                dist, "all_to_all_single", wraps=dist.all_to_all_single
-            ) as a2a:
+            with (
+                patch.object(
+                    dist, "all_to_all_single", wraps=dist.all_to_all_single
+                ) as a2a,
+                patch.object(
+                    dist, "all_gather_single", wraps=dist.all_gather_single
+                ) as gather,
+            ):
                 norm = trainer.optim_step(max_grad_norm=1.0).grad_norm
-            assert a2a.call_count == (2 if compress else 0)  # dense and expert replicas
+            # The gain stays in FP32. Both matrices use the compute weight dtype
+            # even when their gradients are exchanged in MXFP8.
+            assert {call.args[1].dtype for call in gather.call_args_list} == {
+                dtype,
+                torch.float32,
+            }
+            assert a2a.call_count == (2 if compress_grads else 0)
             expected_norm = nn.utils.clip_grad_norm_(ref.parameters(), 1.0)
             assert norm == pytest.approx(expected_norm.item())
             adam.step()
 
-        if compress or dtype == torch.bfloat16:
+        if layout.fsdp > 1:
             # Native FSDP resumes directly from the exact FP32 model keys.
             saved = TrainingState(model, trainer.optimizer).state_dict()
             for name in ("dense", "expert"):
@@ -88,18 +97,8 @@ def _compare(
         for name, p in model.named_parameters():
             q = ref.get_parameter(name)
             actual = {"weight": p, **trainer.optimizer.state[p]}
-            weight = q.detach().to(p.dtype, copy=True)
-            compressed = compress and p.ndim == 2
-            if compressed:
-                # Each FSDP/EP shard splits across two owners, by column for
-                # the uneven dense matrix and by row for the expert bank.
-                dim = 1 if name == "dense" else 0
-                for shard in weight.chunk(2):
-                    for part in shard.movedim(dim, 0).chunk(2):
-                        packed = pack_mxfp8(part.reshape(1, -1))
-                        part.copy_(unpack_mxfp8(packed, part.numel()).view_as(part))
-            expected = {"weight": weight, **adam.state[q]}
-            if p.dtype != q.dtype or compressed:
+            expected = {"weight": q.detach().to(p.dtype), **adam.state[q]}
+            if p.dtype != q.dtype:
                 expected["master"] = q
             for key, value in actual.items():
                 if key not in ("weight", "step"):
@@ -124,7 +123,7 @@ def _worker(rank: int, store: str) -> None:
             layout = Parallelism(num_gpus=4, fsdp=2, ep=2)
             _compare(rank, layout, torch.bfloat16)
             for dtype in (torch.bfloat16, torch.float32):
-                _compare(rank, layout, dtype, compress=True)
+                _compare(rank, layout, dtype, compress_grads=True)
     finally:
         dist.destroy_process_group()
 

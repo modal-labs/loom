@@ -5,8 +5,8 @@ from __future__ import annotations
 import atexit
 import math
 import os
-from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,20 +17,19 @@ from typing import TYPE_CHECKING, Self
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from .engine import (
     Microbatch,
     StepMetrics,
+    _count_targets,
     _deterministic_training,
     _document_routing,
-    _forward_batch,
     _invalid_adapter_slots,
     _lora_batch,
     _moe_replay,
-    _order_step_documents,
     _reduce_and_clip,
-    _sft_objective,
     _training_group,
     _validate_inputs,
     prepare_microbatch,
@@ -40,6 +39,7 @@ from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
+from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer._config import validate_offload_fraction
 from .optimizer.adam import MasterAdamW
@@ -52,6 +52,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
+    from .checkpoint import LoRASnapshot
 
 DEFAULT_MICROBATCH_TOKENS = 1 << 16
 DEFAULT_HEAD_CHUNK_SIZE = 4096
@@ -59,7 +60,7 @@ DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS = 16_384
 
 
 class LossReduction(StrEnum):
-    """How to combine accumulated gradients at the optimizer step."""
+    """How `Trainer.optim_step` combines gradients across microbatches and ranks."""
 
     MEAN = "mean"
     SUM = "sum"
@@ -94,9 +95,12 @@ class ActivationCheckpointing(StrEnum):
 class TrainingConfig:
     """Execution settings shared by policy, reference and standalone training.
 
-    By default, Loom models chunk the built-in SFT loss and use full logits
-    for scoring and custom losses outside context parallelism. Set
-    head_chunk_size to a positive value to chunk all three, or 0 to disable.
+    `head_chunk_size` limits the number of input positions projected to the
+    vocabulary at once. Leave it unset for the model default or use zero
+    to process every local position in one chunk.
+
+    FSDP and ZeRO-1 gather compute weights in their stored dtype.
+    fsdp_reduce_scatter controls gradient communication only.
     """
 
     parallelism: Parallelism = Parallelism()
@@ -110,7 +114,6 @@ class TrainingConfig:
     )
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
-    fsdp_all_gather: str = "native"
     fsdp_reduce_scatter: str | None = None
 
     def __post_init__(self) -> None:
@@ -222,21 +225,32 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
 
 
 class Trainer:
-    """Execute one microbatch at a time and independently update LoRA adapters.
+    """Handles the lifecycle of a training run.
 
-    MEAN divides each adapter's summed gradients by its global target count.
-    SUM keeps the sum and also supports calling backward() directly.
-    RANK_MEAN averages gradients across ranks for a caller-normalized loss_fn.
+    Each call to `forward_backward(batch)` computes the loss for one microbatch
+    and accumulates gradients. After one or more microbatches, `optim_step()`
+    updates the weights and clears the accumulated gradients.
 
-    Without an existing process group, the context creates one for the rest of
-    the process, so later contexts need the same num_gpus. Expert-parallel
-    loaders read only the local shard when the group exists before
-    build_model, as it does inside training_device().
+        with Trainer(model) as trainer:
+            for batch in local_batches:
+                trainer.forward_backward(batch)
+            trainer.optim_step()
 
-    Without EP or FSDP, replicas start from rank 0's weights, and
-    broadcast_buffers also copies rank 0's buffers, once, when the context
-    starts. A model whose forward updates a buffer keeps it synchronized
-    itself. EP and FSDP ranks keep the weights and buffers they were built with.
+    For multi-LoRA training, `optim_step(slot=i)` updates only adapter `i`.
+    The other adapters keep their gradients so each can train on its own schedule.
+
+    Supported loss reductions:
+
+    - `MEAN` (default) divides the summed gradients by the number of valid
+      targets across all ranks, separately for each adapter.
+    - `SUM` keeps the summed gradients. Use it when calling `backward()` directly.
+    - `RANK_MEAN` averages gradients across ranks, counting idle ranks as zero.
+      Use it with a custom loss that normalizes each rank's contribution.
+
+    Independent data-parallel replicas can process different numbers of
+    microbatches. This is useful in multi-tenant training when one replica
+    has several requests and another has none. Every rank must still call
+    `optim_step` for the same slots, even when `local_batches` is empty.
     """
 
     def __init__(
@@ -248,6 +262,16 @@ class Trainer:
         broadcast_buffers: bool = True,
         loss_reduction: LossReduction = LossReduction.MEAN,
     ) -> None:
+        """Set up training when entering the context.
+
+        In multi-GPU runs, the trainer reuses the process group or creates
+        one for the lifetime of the process. Later trainers must use the
+        same `num_gpus`.
+
+        Replicas start with rank 0's weights. `broadcast_buffers=True` also
+        copies its buffers once. The model handles later buffer updates.
+        EP and FSDP ranks keep their initial weights and buffers.
+        """
         self.loss_reduction = LossReduction(loss_reduction)
         self.model = model
         self.config = config
@@ -286,10 +310,7 @@ class Trainer:
             self.context_group = layout.create_context_group()
             try:
                 self.policies = configure_fsdp_transport(
-                    model,
-                    layout,
-                    all_gather=config.fsdp_all_gather,
-                    reduce_scatter=config.fsdp_reduce_scatter,
+                    model, layout, reduce_scatter=config.fsdp_reduce_scatter
                 )
             except UnrepresentedDType as error:
                 if layout.fsdp > 1:
@@ -362,6 +383,12 @@ class Trainer:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
+        # EP and FSDP communicate across replicas during the model call.
+        synchronize = (
+            isinstance(self.model, FSDPModule)
+            or getattr(self.model, "expert_parallel", None) is not None
+        )
+        self._batch_group = self._group if synchronize else self.context_group
         self._optimizer = optimizer
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
@@ -390,113 +417,118 @@ class Trainer:
 
     @property
     def head_chunk_size(self) -> int:
-        """Effective number of target rows per GPU for each SFT head chunk."""
+        """Maximum input positions per head projection on this GPU."""
         if self.config.head_chunk_size is not None:
             return self.config.head_chunk_size
         return getattr(self.model, "default_head_chunk_size", 0)
 
-    @property
-    def _score_head_chunk_size(self) -> int:
-        # Chunking changes the output from full logits to target log probabilities.
-        if self.config.head_chunk_size is None and self.context_group is None:
-            return 0
-        return self.head_chunk_size
-
     def _prepare_batch(
         self, microbatch: Microbatch
-    ) -> tuple[dict, tuple[int, ...] | None, AdapterRouting | None]:
+    ) -> tuple[dict, AdapterRouting | None]:
         if not isinstance(microbatch, Microbatch):
             raise TypeError("Expected a Microbatch")
         module, cp = self.model, self.context_group
-        (batch,), order = _order_step_documents(module, [microbatch], cp)
+        # Sorting within one microbatch cannot change the call count.
+        # Only a standalone, repacked optimizer batch needs to negotiate it.
+        batch, order = microbatch, None
+        if batch.adapter_slots is not None:
+            from .batch_order import order_adapter_microbatches
+
+            (batch,), (order,) = order_adapter_microbatches([microbatch])
         prepared = prepare_microbatch(
-            batch, cp, pad_token_id=getattr(module, "pad_token_id", 0)
+            batch,
+            cp,
+            pad_token_id=getattr(module, "pad_token_id", 0),
+            order=order if batch is not microbatch else None,
         )
         _validate_inputs(
             module,
             [batch],
-            self._group,
+            self._batch_group,
             length=prepared["input_ids"].numel() * (cp.size() if cp else 1),
             cap=self.config.microbatch_tokens,
         )
         if self.config.microbatch_tokens is None:
             _reserve_peer_workspace(module, prepared["input_ids"].numel(), cp)
-        routing = _document_routing(module, batch, prepared, cp)
-        return (
-            prepared,
-            order[0] if order and batch is not microbatch else None,
-            routing,
-        )
+        return prepared, _document_routing(module, batch, prepared, cp)
 
-    @torch.no_grad()
-    @_deterministic_training()
-    def forward(self, microbatch: Microbatch) -> Tensor:
-        """Score one hardware microbatch without modifying accumulated gradients."""
+    @contextmanager
+    def _execution(self, microbatch: Microbatch, *, backward: bool) -> Generator[dict]:
+        """Share routing, rounding and gradient accounting with host runtimes."""
+        with _deterministic_training(), torch.set_grad_enabled(backward):
+            batch, routing = self._prepare_batch(microbatch)
+            with (
+                _moe_replay(self.model, microbatch.sr_seed)
+                if backward
+                else nullcontext()
+            ):
+                yield _lora_batch(batch, routing)
+            if backward:
+                self._counts.add_(_count_targets(batch, len(self._params)))
+                if self.loss_reduction is LossReduction.SUM:
+                    self._native_slots.update(microbatch._slots or (0,))
+
+    def forward(
+        self,
+        microbatch: Microbatch,
+        *,
+        chunk_loss_fn: ChunkLossFn | None = None,
+    ) -> MicrobatchResult:
+        """Evaluate the same loss as `forward_backward` without accumulating gradients."""
         if not self._active:
             raise RuntimeError("Enter the Trainer context before scoring")
-        return self._score(microbatch)
+        return self._run(microbatch, chunk_loss_fn, backward=False)
 
-    def _score(self, microbatch: Microbatch) -> Tensor:
-        batch, order, routing = self._prepare_batch(microbatch)
-        output = _forward_batch(
-            self.model, _lora_batch(batch, routing), self._score_head_chunk_size
-        )
-        if order is None:
-            return output
-        return _restore_scores(
-            output,
-            microbatch,
-            order,
-            self.context_group.size() if self.context_group is not None else 1,
-        )
-
-    @_deterministic_training()
     def forward_backward(
         self,
         microbatch: Microbatch,
         *,
-        loss_fn: Callable[[Tensor, dict], Tensor | tuple[Tensor, dict]] | None = None,
-    ) -> dict:
-        """Accumulate one backward pass and return local, detached loss metrics.
+        chunk_loss_fn: ChunkLossFn | None = None,
+    ) -> MicrobatchResult:
+        """Compute one microbatch's loss and accumulate its gradients.
 
-        The default objective is next-token cross entropy. loss_fn receives
-        (output, local_batch) and returns a local sum, or a loss scaled for
-        averaging across ranks when using LossReduction.RANK_MEAN.
-        The loss can also return a log dictionary alongside its scalar.
-        Set Microbatch.sr_seed to replay stochastic rounding.
-        All ranks make the same sequence of calls between updates.
+        By default, Loom sums cross entropy over the valid targets. Pass
+        `chunk_loss_fn(chunk)` to define a different loss. Each call receives
+        a `LossChunk` with the logits and target log probabilities for up to
+        `head_chunk_size` positions. Loom computes their head gradients before
+        projecting the next chunk. A size of zero uses one local chunk.
+
+        Apply `chunk.mask` and return a differentiable sum, even for a fully
+        masked chunk. Averaging chunks gives extra weight to a short final
+        chunk. You can also return a pair of the sum and a dictionary of
+        per-position tensors on the input device. Keep the same keys, dtypes
+        and trailing dimensions across chunks and context-parallel ranks.
+        See `LossChunk` for weighted cross entropy and importance sampling.
+
+        Both methods return a detached `MicrobatchResult` in input order.
+        Set `Microbatch.sr_seed` to replay backward stochastic rounding.
+
+        Context-parallel ranks process each microbatch together. All ranks
+        must make matching calls when using EP or FSDP, or when the model
+        or loss communicates across replicas during a microbatch.
+
+        Independent replicas validate inputs locally. If one rejects a batch,
+        others may have accumulated gradients. Coordinate a retry or call
+        `zero_grad()` on all replicas before starting over.
         """
         if not self._active or self._optimizer is None:
             raise RuntimeError("forward_backward requires an active optimizer")
-        if self.loss_reduction is LossReduction.RANK_MEAN and loss_fn is None:
-            raise ValueError("rank_mean requires a caller-normalized loss_fn")
-        # Local gradients wait for their slot's update. FSDP reduces its
-        # DTensor parameters in backward.
-        batch, _, routing = self._prepare_batch(microbatch)
-        counts = (
-            None
-            if self.loss_reduction is LossReduction.RANK_MEAN
-            else _count_targets(batch, len(self._params))
+        if self.loss_reduction is LossReduction.RANK_MEAN and chunk_loss_fn is None:
+            raise ValueError("rank_mean requires a caller-normalized chunk_loss_fn")
+        return self._run(microbatch, chunk_loss_fn, backward=True)
+
+    def _run(
+        self, microbatch: Microbatch, fn: ChunkLossFn | None, *, backward: bool
+    ) -> MicrobatchResult:
+        with self._execution(microbatch, backward=backward) as batch:
+            loss, scores, metrics = microbatch_loss(
+                self.model, batch, self.head_chunk_size, fn
+            )
+            if backward:
+                loss.backward()
+        return restore_result(
+            microbatch, self.context_group, batch["row_indices"], loss, scores, metrics
         )
-        model_batch = _lora_batch(batch, routing)
-        with _moe_replay(self.model, microbatch.sr_seed):
-            if loss_fn is None:
-                assert counts is not None
-                loss, value = _sft_objective(
-                    self.model, model_batch, self.head_chunk_size, 1.0
-                )
-                result = loss, {"loss_sum": value, "target_tokens": counts.sum()}
-            else:
-                output = _forward_batch(
-                    self.model, model_batch, self._score_head_chunk_size
-                )
-                result = loss_fn(output, batch)
-            log = _backward(result)
-        if counts is not None:
-            self._counts.add_(counts)
-        if self.loss_reduction is LossReduction.SUM:
-            self._native_slots.update(microbatch._slots or (0,))
-        return log
 
     def _select(self, slot: int | Sequence[int] | None) -> tuple[int, ...]:
         if slot is None:
@@ -560,11 +592,12 @@ class Trainer:
                     for i in sorted(selected)
                     if (targets[i] if native[i] else gradients[i])
                 }
-        elif self.loss_reduction is LossReduction.MEAN:
+        else:
             targets = self._counts.tolist()
+        active = [i for i in sorted(selected) if targets[i]]
         if self.loss_reduction is LossReduction.RANK_MEAN:
-            return dict.fromkeys(sorted(selected), 1.0)
-        return {i: world / targets[i] for i in sorted(selected) if targets[i]}
+            return dict.fromkeys(active, 1.0)
+        return {i: world / targets[i] for i in active}
 
     @_deterministic_training()
     def optim_step(
@@ -579,8 +612,14 @@ class Trainer:
     ) -> StepMetrics:
         """Normalize and clip each selected slot independently, then clear only those gradients.
 
+        All ranks, including idle replicas, must request the same update.
+        For ZeRO-1 stochastic rounding, each active rank keeps the seed from
+        its last `forward_backward` call. Idle ranks use the seed from the
+        lowest-numbered rank with local gradients.
+
         Supplied AdamW settings apply to this update only. Omitting slot selects
         all adapters. The reported norm combines finite updates before clipping.
+        updated_slots excludes slots with no valid targets across all ranks.
         Nonfinite slots are skipped and listed in the result. If every computed
         norm is nonfinite, raise FloatingPointError without taking an Adam step.
         Rejected arguments leave gradients pending. Otherwise selected gradients
@@ -694,27 +733,72 @@ class Trainer:
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
     ) -> None:
         """Load a snapshot into one index. AdamW state starts fresh unless restored."""
+        self._restore_adapter(directory, slot, optimizer_state=optimizer_state)
+
+    def restore_adapter(self, snapshot: LoRASnapshot, *, slot: int = 0) -> None:
+        """Replace a slot and restore any included Adam state, otherwise start fresh.
+
+        Every rank supplies the same complete CPU snapshot. All ranks validate
+        before any rank replaces the slot or clears pending gradients.
+        """
+        self._restore_adapter(snapshot, slot)
+
+    def _restore_adapter(
+        self,
+        source: str | Path | LoRASnapshot,
+        slot: int,
+        *,
+        optimizer_state: bool = False,
+    ) -> None:
         from .adapters import agree_on_adapter
-        from .checkpoint import _stage_adapter
+        from .checkpoint import LoRASnapshot, _stage_adapter
 
         if self._writer is not None:
             self._writer.flush()
         request = None
         try:
+            if isinstance(source, LoRASnapshot):
+                optimizer_state = source.optimizer_state is not None
             commit = _stage_adapter(
                 self.model,
-                directory,
+                source,
                 adapter_slot=slot,
                 optimizer=self.optimizer,
                 optimizer_state=optimizer_state,
             )
-            request = (slot, optimizer_state, str(directory))
+            if self._group is not None:
+                identity = (
+                    source._identity()
+                    if isinstance(source, LoRASnapshot)
+                    else str(source)
+                )
+                request = (slot, optimizer_state, identity)
         finally:
             # A local read error must leave every rank's live state intact.
             if self._group is not None:
                 agree_on_adapter(self._counts.device, request, "load")
         commit()
         self._reset_counts(slot)
+
+    def capture_adapter(
+        self, *, slot: int = 0, optimizer_state: bool = False
+    ) -> LoRASnapshot | None:
+        """Collect one slot on rank zero without file I/O or pending gradients.
+
+        Call on all ranks in the same order. Other ranks return None.
+        """
+        from .checkpoint import _capture_adapter
+
+        if not self._active:
+            raise RuntimeError("Enter the Trainer context before capturing")
+        if self._writer is not None:
+            self._writer.flush()
+        return _capture_adapter(
+            self.model,
+            slot,
+            self.optimizer if optimizer_state else None,
+            collective=dist.is_initialized(),
+        )
 
     def save_adapter_async(
         self, directory: str | Path, *, slot: int = 0, optimizer_state: bool = False
@@ -776,14 +860,6 @@ def _reserve_peer_workspace(
         reserve(1 << (count - 1).bit_length())
 
 
-def _backward(result: Tensor | tuple[Tensor, dict]) -> dict:
-    loss, log = (
-        result if isinstance(result, tuple) else (result, {"loss": result.detach()})
-    )
-    loss.backward()
-    return log
-
-
 def _step_by_scale(
     optimizer: torch.optim.Optimizer, scaled: dict[Tensor, float]
 ) -> None:
@@ -811,44 +887,13 @@ def _destroy_process_group() -> None:
         dist.destroy_process_group()
 
 
-def _restore_scores(
-    output: Tensor, batch: Microbatch, order: tuple[int, ...], cp: int
-) -> Tensor:
-    """Undo adapter grouping, preserving the local zigzag slice of each document."""
-    inverse = sorted(range(len(order)), key=order.__getitem__)
-    if batch.packed is None:
-        return output.index_select(0, batch.input_ids.new_tensor(inverse))
-    lengths = aligned_document_lengths(
-        batch.packed.physical_lengths, 2 * cp if cp > 1 else 1
-    )
-    widths = [lengths[i] // cp for i in order]
-    # A single-rank chunked head omits the very last prediction. Complete
-    # the final document with a masked value before permuting it back.
-    size = output.size(1)
-    if size < sum(widths):
-        output = torch.nn.functional.pad(output, (0, 1))
-    pieces = output.split(widths, 1)
-    return torch.cat([pieces[i] for i in inverse], 1)[:, :size]
-
-
-def _count_targets(batch: dict, slots: int) -> Tensor:
-    """Attribute each valid label to the adapter that produced its prediction."""
-    targets = batch["target_ids"]
-    mask = batch["target_mask"]
-    routes = batch["adapter_slots"]
-    counts = targets.new_zeros(slots)
-    if routes is None:
-        counts[0] = targets.numel() if mask is None else mask.sum()
-    else:
-        ids = routes[:, : targets.size(1)].reshape(-1).long()
-        valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
-        counts.scatter_add_(0, ids, valid)
-    return counts
-
-
 @contextmanager
 def training_device() -> Generator[torch.device]:
-    """Bind this worker to its device and initialize the torchrun process group."""
+    """Bind this worker to its device and initialize the torchrun process group.
+
+    For expert parallelism, call `build_model` inside this context so each
+    rank can load just its own shard.
+    """
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     require_training_gpu(device)
     torch.cuda.set_device(device)
@@ -878,7 +923,7 @@ def training_optimizer(
         full_fine_tuning,
     )
     from .optimizer.sharding import optimizer_shards
-    from .parameter_policy import wire_policies
+    from .parameter_policy import mxfp8_gradients
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
@@ -923,7 +968,7 @@ def training_optimizer(
     cuda = device.type == "cuda"
     shards = None
     if full:
-        shards = optimizer_shards(model, params, owners, wire_policies(model, layout))
+        shards = optimizer_shards(model, params, owners, mxfp8_gradients(model))
     if (
         shards
         or (cuda and offload_optimizer_state)

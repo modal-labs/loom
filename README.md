@@ -1,6 +1,8 @@
 # Loom
 
-Loom is a lightweight, fast LLM training library for [Spindle](https://github.com/modal-labs/spindle) focused on multi-LoRA.
+Loom is a lightweight LLM training library for [Spindle](https://github.com/modal-labs/spindle) focused on multi-LoRA.
+
+It's correctness-first and easy to configure. It also happens to be exceptionally fast compared to alternatives like Megatron, for large-scale training of modern MoE architectures.
 
 <p align="center">
   <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
@@ -89,6 +91,8 @@ Loom runs fused, CUDA-graphable, batch invariant multi-LoRA kernels.
 
 The trainer allocates FP32 parameters and optimizer state for each LoRA slot. For fixed adapters, setting `lora_adapters` to a list of `LoRAConfig` allocates exact sizes.
 
+To limit which layers can get adapter weights, use `max_lora_config` in place of `max_lora_rank`. For example, `max_lora_config=LoRAConfig(rank=32, train_mlp=False)` reserves space for attention and the output head only.
+
 ### Full fine-tuning
 
 > [!WARNING]
@@ -128,11 +132,36 @@ batch = Microbatch(ids[None], images=(image,))
 
 Pass one [`ImageFeatures`](loom/multimodal.py) per document, using `None` for text-only documents.
 
-### Custom losses and inputs
+### Targets and custom losses
 
-Custom losses are supported. `forward_backward(batch, loss_fn)` calls `loss_fn(output, local_batch)` after adapter grouping and CP sharding. Return a sum over valid targets, optionally with a metrics dictionary. `local_batch` holds `target_ids` and `target_mask` (`None` selects all).
+With input `[10, 20, 30]`, Loom predicts `20` after `10` and `30` after `10, 20`. To also score `40` after the full sequence, give each position an explicit target.
 
-By default, `trainer.forward(batch)` and custom losses receive full logits without CP and next-token log probabilities with CP. Set `head_chunk_size` explicitly to select the same output in both cases. A positive value selects next-token log probabilities and `0` selects full logits.
+```python
+batch = Microbatch(
+    input_ids=torch.tensor([[10, 20, 30]], device="cuda"),
+    target_ids=torch.tensor([[20, 30, 40]], device="cuda"),
+)
+result = trainer.forward(batch)
+# result.logprobs[0, 2] is the log probability of 40.
+```
+
+Use `[B, S]` targets for one token per position or `[B, S, K]` for K candidates. Set missing targets to `loom.IGNORE_INDEX`. They score zero. To score a target without training on it, set its `loss_mask` entry to `False`.
+
+`forward` and `forward_backward` both return a [`MicrobatchResult`](loom/loss.py) in input order. Only `forward_backward` accumulates gradients. Both accept a custom loss that returns a sum for each [`LossChunk`](loom/loss.py).
+
+```python
+from loom import LossChunk
+
+weights = torch.tensor([[1.0, 0.5, 2.0]], device="cuda")
+
+def weighted_ce(chunk: LossChunk):
+    losses = -chunk.gather(weights) * chunk.logprobs
+    return losses.masked_fill(~chunk.mask, 0).sum()
+
+result = trainer.forward_backward(batch, chunk_loss_fn=weighted_ce)
+```
+
+The prediction for `40` gets twice the weight of the prediction for `20`. `chunk.gather(weights)` keeps each weight paired with its target, even when Loom splits or reorders the batch.
 
 ### Checkpoints
 
@@ -144,6 +173,17 @@ trainer.forward_backward(next_batch)
 trainer.optim_step(slot=0)
 save.wait()  # Files are ready. Writer errors propagate to every rank.
 ```
+
+For an in-memory checkpoint, capture a detached CPU `LoRASnapshot`. It contains the native config, weights at the active rank in global expert order, and optional per-parameter Adam state. The B factors retain Loom's live `alpha / rank` scaling for exact replay.
+
+```python
+# Single process, with two slots reserved.
+snapshot = trainer.capture_adapter(slot=0, optimizer_state=True)
+assert snapshot is not None
+trainer.restore_adapter(snapshot, slot=1)
+```
+
+In distributed training, all ranks call capture and only rank zero receives the snapshot. Supply the same complete snapshot on every rank when calling restore. Loom validates it before replacing the slot and clearing its pending gradients. A weights-only snapshot starts fresh Adam state.
 
 ## Benchmarking
 
@@ -169,20 +209,20 @@ Loom replays routed experts on Hopper and Blackwell, including multi-LoRA. Adapt
 
 We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 
-| GPUs | Tokens/GPU | MoE | Peak GiB/GPU | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
+| GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 26.8 | 21.58% | 28,130 | 13,811 |
-| 2× B300 | 8,192 | Graph | 30.7 | 28.37% | 36,983 | 27,188 |
-| 2× B300 | 16,384 | Graph | 38.3 | 33.09% | 43,123 | 40,680 |
-| 2× B300 | 32,768 | Eager | 76.4 | 37.07% | 48,316 | 48,093 |
-| 2× B300 | 65,536 | Eager | 129.0 | 38.90% | 50,698 | 50,650 |
-| 2× GB200 | 4,096 | Graph | 26.8 | 17.13% | 24,811 | 11,065 |
-| 2× GB200 | 8,192 | Graph | 30.7 | 25.45% | 36,860 | 21,642 |
-| 2× GB200 | 16,384 | Graph | 38.3 | 30.11% | 43,606 | 37,034 |
-| 2× GB200 | 32,768 | Eager | 76.4 | 33.34% | 48,279 | 48,575 |
-| 2× GB200 | 65,536 | Eager | 129.0 | 35.85% | 51,911 | 51,829 |
+| 2× B300 | 4,096 | Graph | 22.6 / 25.6 | 25.27% | 32,939 | 26,422 |
+| 2× B300 | 8,192 | Graph | 29.0 / 33.7 | 31.52% | 41,076 | 38,625 |
+| 2× B300 | 16,384 | Graph | 41.7 / 47.0 | 36.06% | 47,005 | 48,560 |
+| 2× B300 | 32,768 | Eager | 62.9 / 72.7 | 39.89% | 51,997 | 51,898 |
+| 2× B300 | 65,536 | Eager | 110.3 / 122.5 | 42.21% | 55,012 | 55,034 |
+| 2× GB200 | 4,096 | Graph | 22.6 / 25.5 | 17.09% | 24,755 | 13,825 |
+| 2× GB200 | 8,192 | Graph | 29.0 / 33.4 | 25.69% | 37,211 | 26,250 |
+| 2× GB200 | 16,384 | Graph | 41.7 / 46.6 | 32.27% | 46,739 | 36,502 |
+| 2× GB200 | 32,768 | Eager | 62.9 / 71.4 | 34.05% | 49,305 | 50,816 |
+| 2× GB200 | 65,536 | Eager | 110.3 / 122.5 | 38.19% | 55,300 | 54,638 |
 
-Each pair used the same host and training state with graphs resident.
+Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
 
 ## Configuration
 
@@ -207,7 +247,9 @@ For full fine-tuning, Loom automatically shards optimizer state across FSDP repl
 
 `layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
 
-Both `preact_*` policies keep attention state and any routing metadata. MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
+Both `preact_*` policies save routing decisions. MoE CUDA graphs share one layer's buffers. Each forward copies the activations needed for backward out of the graph pool. Backward restores them without repeating the expert forward.
+
+MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
 ### Optimizer state
 

@@ -25,7 +25,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 import loom.engine
 import loom.train
-from loom import LoRAConfig, LossReduction, Parallelism
+from loom import LoRAConfig, LossChunk, LossReduction, Parallelism
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments
@@ -42,6 +42,11 @@ def _pair(**adapters: object) -> tuple[nn.Module, nn.Module]:
             if p.requires_grad:
                 p.normal_(0, 0.03)
     return serial, deepcopy(serial)
+
+
+def _custom_ce(chunk: LossChunk) -> Tensor:
+    assert chunk.logprobs.shape == chunk.target_ids.shape
+    return -chunk.logprobs.masked_fill(~chunk.mask, 0).sum()
 
 
 def _compare(rank: int, mesh: Parallelism) -> None:
@@ -95,15 +100,9 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             adapter_slots=torch.tensor([0, 1]),
         )
 
-        def loss(scores: Tensor, local: dict) -> Tensor:
-            assert scores.shape == local["target_ids"].shape
-            if (mask := local["target_mask"]) is not None:
-                scores = scores.masked_fill(~mask, 0)
-            return -scores.sum()
-
         # Only replica zero sees B. CP ranks share the same mixed pack.
         trainer.forward_backward(
-            mixed if replica == 0 else Microbatch(a[replica]), loss_fn=loss
+            mixed if replica == 0 else Microbatch(a[replica]), chunk_loss_fn=_custom_ce
         )
         if replica and getattr(model, "loom_replicas", False):
             # An adapter this replica did not use waits for its own update.
@@ -162,19 +161,18 @@ def _compare(rank: int, mesh: Parallelism) -> None:
         result = sft_step(trainer, [Microbatch(row) for row in rows[replica]])
         assert result.target_tokens == sum(count(part) for part in rows)
 
-        if mesh.cp == 1:
-            # Grouping by adapter is not its own inverse here.
-            ids, lengths, slots = torch.arange(15)[None] + 5, (4, 6, 5), [1, 1, 0]
-            packed = PackedDocuments.from_lengths(lengths, "cpu")
-            scores = trainer.forward(
-                Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+        # Grouping by adapter is not its own inverse here.
+        ids, lengths, slots = torch.arange(15)[None] + 5, (4, 6, 5), [1, 1, 0]
+        packed = PackedDocuments.from_lengths(lengths, "cpu")
+        scores = trainer.forward(
+            Microbatch(ids, packed=packed, adapter_slots=torch.tensor(slots))
+        ).logprobs
+        for n, slot, start in zip(lengths, slots, (0, 4, 10), strict=True):
+            one = Microbatch(
+                ids[:, start : start + n], adapter_slots=torch.tensor([slot])
             )
-            for n, slot, start in zip(lengths, slots, (0, 4, 10), strict=True):
-                one = Microbatch(
-                    ids[:, start : start + n], adapter_slots=torch.tensor([slot])
-                )
-                expected = trainer.forward(one)
-                torch.testing.assert_close(scores[:, start : start + n - 1], expected)
+            expected = trainer.forward(one).logprobs
+            torch.testing.assert_close(scores[:, start : start + n - 1], expected)
 
 
 @reference_ep()
@@ -212,7 +210,9 @@ def _compare_single(rank: int, mesh: Parallelism, custom: bool) -> None:
             for row in rows[rank]:
                 trainer.forward_backward(
                     Microbatch(row),
-                    loss_fn=(lambda logits, _: loss(logits, row)) if custom else None,
+                    chunk_loss_fn=(lambda chunk: _custom_ce(chunk) * 2 / targets)
+                    if custom
+                    else None,
                 )
             with patch.object(
                 loom.engine,
@@ -244,10 +244,13 @@ def _replicas(rank: int) -> None:
     _compare_single(rank, Parallelism(num_gpus=2, fsdp=2), custom=False)
 
 
+@reference_ep()
 def _rejections(rank: int) -> None:
-    """A request that is bad on one replica is refused on both."""
+    """Reject bad inputs everywhere before FSDP or EP collectives."""
     row = torch.arange(9)[None] + 40
-    config = TrainingConfig(parallelism=Parallelism(num_gpus=2), microbatch_tokens=12)
+    config = TrainingConfig(
+        parallelism=Parallelism(num_gpus=2, fsdp=2), microbatch_tokens=12
+    )
 
     def refuse(trainer: Trainer, bad: dict[str, Microbatch]) -> None:
         for message, microbatch in bad.items():
@@ -268,6 +271,7 @@ def _rejections(rank: int) -> None:
         )
 
     # A single adapter skips grouping.
+    config = TrainingConfig(parallelism=Parallelism(num_gpus=2, ep=2))
     _, model = _pair(lora_rank=4)
     stray = Microbatch(row, adapter_slots=torch.tensor([1]))
     with Trainer(model, config) as trainer:
@@ -280,12 +284,120 @@ def _rejections(rank: int) -> None:
         assert {int(s["step"]) for s in trainer.optimizer.state.values()} == {1}
 
 
+def _uneven(rank: int) -> None:
+    world = dist.get_world_size()
+    layout = Parallelism(num_gpus=world, cp=world // 2)
+    replica = rank // layout.cp
+    serial, model = _pair(lora_adapters=[LoRAConfig(4), LoRAConfig(3)])
+    adam = torch.optim.AdamW(serial.parameters(), eps=1e-4)
+    config = TrainingConfig(
+        parallelism=layout, head_chunk_size=3, microbatch_tokens=None
+    )
+
+    with Trainer(model, config, loss_reduction=LossReduction.SUM) as trainer:
+        # Only one CP group enters validation. Its first rank has a bad ID.
+        if replica == 0:
+            bad = Microbatch(torch.tensor([[0, -1 if rank == 0 else 1]]))
+            with pytest.raises(ValueError, match="outside model vocabulary"):
+                trainer.forward(bad)
+
+        # Unequal work, one entirely idle replica, then no work anywhere.
+        rows = [torch.arange(5 + i)[None] + 20 * i for i in range(4)]
+        for steps in (([0, 1], [2]), ([], [3]), ([], [])):
+            for i in steps[replica]:
+                batch = Microbatch(
+                    rows[i], adapter_slots=torch.tensor([i % 2]), sr_seed=i
+                )
+                assert trainer.forward(batch).logprobs.isfinite().all()
+                trainer.forward_backward(batch, chunk_loss_fn=_custom_ce)
+
+            adam.zero_grad(set_to_none=True)
+            for i in steps[0] + steps[1]:
+                row = rows[i]
+                logits = serial(row, adapter_slots=torch.full_like(row, i % 2))
+                F.cross_entropy(logits[0, :-1], row[0, 1:], reduction="sum").backward()
+            norm = nn.utils.clip_grad_norm_(serial.parameters(), float("inf"))
+            adam.step()
+            metrics = trainer.optim_step(eps=1e-4)
+            expected = tuple(sorted({i % 2 for i in steps[0] + steps[1]}))
+            assert metrics.updated_slots == expected
+            assert metrics.skipped_slots == ()
+            assert metrics.grad_norm == pytest.approx(norm.item(), rel=3e-5)
+            for name, p in model.named_parameters():
+                if p.requires_grad:
+                    ref = serial.get_parameter(name)
+                    torch.testing.assert_close(p, ref, atol=2e-6, rtol=3e-5)
+                    torch.testing.assert_close(
+                        trainer.optimizer.state[p],
+                        adam.state[ref],
+                        atol=5e-8,
+                        rtol=6e-5,
+                    )
+
+    if layout.cp == 1:
+        with Trainer(build_test_gpt_oss(), config) as trainer:
+            if rank == 0:
+                trainer.forward_backward(Microbatch(rows[0]))
+            assert trainer.optim_step().grad_norm > 0
+    else:
+        _uneven_zero_replay(rank)
+
+
+def _uneven_zero_replay(rank: int) -> None:
+    from loom.optimizer.sharding import local
+
+    # Rank zero must round its shard of the three active replicas' gradients
+    # even though it has no new microbatch seed.
+    row = torch.arange(7)[None] + 20 * rank
+
+    def replay(
+        config: TrainingConfig, discarded_seed: int | None
+    ) -> tuple[float, dict, list]:
+        torch.manual_seed(41)
+        model = build_test_gpt_oss(dtype=torch.bfloat16)
+        with Trainer(model, config) as trainer:
+            if discarded_seed is not None:
+                trainer.forward_backward(Microbatch(row, sr_seed=discarded_seed))
+                trainer.zero_grad()
+            if rank != 0:
+                trainer.forward_backward(Microbatch(row, sr_seed=37 + rank))
+            elif discarded_seed is None:
+                # The reference contributes zero using rank one's seed.
+                mask = torch.zeros_like(row, dtype=torch.bool)
+                trainer.forward_backward(Microbatch(row, mask, sr_seed=38))
+                assert any(p.grad is not None for p in model.parameters())
+            # beta1=0 stores the normalized gradient in the first moment.
+            norm = trainer.optim_step(betas=(0.0, 0.999)).grad_norm
+            assert norm > 0
+            state = [
+                {k: local(v) for k, v in entry.items()}
+                for entry in trainer.optimizer.state.values()
+            ]
+            return norm, model.state_dict(), state
+
+    for transport in (None, "mxfp8_a2a"):
+        config = TrainingConfig(
+            parallelism=Parallelism(num_gpus=4), fsdp_reduce_scatter=transport
+        )
+        expected = replay(config, None)
+        for seed in (11, 29):
+            torch.testing.assert_close(replay(config, seed), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_uneven_dp_matches_serial(tmp_path: Path, world: int) -> None:
+    run_cpu_workers(_worker, tmp_path, _uneven, world, nprocs=world)
+
+
 @reference_attention()
-def _worker(rank: int, root: Path, scenario: Callable[[int], None]) -> None:
+def _worker(
+    rank: int, root: Path, scenario: Callable[[int], None], world_size: int = 2
+) -> None:
     dist.init_process_group(
         "gloo",
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         init_method=(root / "store").as_uri(),
         timeout=timedelta(seconds=30),
     )

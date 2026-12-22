@@ -23,7 +23,7 @@ from .qwen3_5.sparse import Qwen3_5Moe
 
 def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
     if case == "mistral5":
-        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="*E"))
+        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="ME*E"))
     if case == "qwen":
         from transformers import Qwen3_5MoeTextConfig
 
@@ -59,7 +59,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
         )
     )
     if case == "recurrent":
-        # Each invocation of the same frozen bank needs its own activations.
+        # The same bank runs twice with different activations.
         model.set_submodule("model.layers.1.mlp.experts", model.expert_banks()[0])
     return model
 
@@ -128,7 +128,7 @@ def _worker(rank: int, store: str, case: str) -> None:
         trainer.forward_backward(loom.Microbatch(warmup))
         trainer.zero_grad()
         mb = loom.Microbatch(torch.randint(128, (1, 260), device=device), sr_seed=42)
-        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb)["loss_sum"])
+        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb).loss)
         assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()
 

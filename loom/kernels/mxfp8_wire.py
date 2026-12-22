@@ -1,4 +1,4 @@
-"""Compact MXFP8 collective rows. Each row stores E4M3 bytes then E8M0 scales."""
+"""Stochastically rounded MXFP8 gradients for FSDP and ZeRO-1."""
 
 from __future__ import annotations
 
@@ -15,38 +15,32 @@ def wire_bytes(n: int) -> int:
     return n + (n + 31) // 32
 
 
-def _cpu_pack(x: Tensor, key: RoundingKey | None) -> Tensor:
+def _cpu_pack(x: Tensor, key: RoundingKey) -> Tensor:
     rows, n = x.shape
-    z = torch.nn.functional.pad(x.float(), (0, -n % 32)).view(rows, -1, 32)
+    z = torch.nn.functional.pad(x, (0, -n % 32)).view(rows, -1, 32)
     mantissa, exponent = torch.frexp(z.abs().masked_fill(~z.isfinite(), 0).amax(-1))
-    limit = 464 if key is None else 448
-    power = (exponent - 9 + (mantissa > limit / 512)).clamp(-127, 127)
+    power = (exponent - 9 + (mantissa > 448 / 512)).clamp(-127, 127)
     power = torch.where(mantissa == 0, -127, power)
     z = torch.ldexp(z, -power[..., None]).flatten(1)[:, :n]
-    if key is not None:
-        # Each row starts at a Philox block boundary.
-        draws = n + (-n % 4)
-        u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
-            (rows, draws)
-        )[:, :n]
-        _, e = torch.frexp(z.abs())
-        unit = torch.exp2((e - 4).clamp_min(-9).float())
-        v = z.abs() / unit
-        lo = v.floor()
-        z = torch.copysign((lo + (u < v - lo)) * unit, z)
+    # Each row starts at a Philox block boundary.
+    draws = n + (-n % 4)
+    u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
+        (rows, draws)
+    )[:, :n]
+    _, e = torch.frexp(z.abs())
+    unit = torch.exp2((e - 4).clamp_min(-9).float())
+    v = z.abs() / unit
+    lo = v.floor()
+    z = torch.copysign((lo + (u < v - lo)) * unit, z)
     codes = z.to(torch.float8_e4m3fn).view(torch.uint8).masked_fill_(~z.isfinite(), 127)
     return torch.cat((codes, (power + 127).byte()), dim=1)
 
 
-def pack_mxfp8(x: Tensor, *, key: RoundingKey | None = None) -> Tensor:
-    """Quantize each row independently. Supplying a rounding key enables SR."""
-    if (
-        x.ndim != 2
-        or x.stride(1) != 1
-        or x.dtype not in (torch.float32, torch.bfloat16)
-    ):
-        raise ValueError("expected row-major FP32 or BF16 matrix")
-    if key is not None and key.device != x.device:
+def pack_mxfp8(x: Tensor, *, key: RoundingKey) -> Tensor:
+    """Round each FP32 gradient row into E4M3 codes followed by E8M0 scales."""
+    if x.ndim != 2 or x.stride(1) != 1 or x.dtype != torch.float32:
+        raise ValueError("expected a row-major FP32 gradient matrix")
+    if key.device != x.device:
         raise ValueError("rounding key must be on the input device")
     rows, n = x.shape
     width = wire_bytes(n)
@@ -58,33 +52,21 @@ def pack_mxfp8(x: Tensor, *, key: RoundingKey | None = None) -> Tensor:
 
     from .mxfp8_wire_cuda import _pack_mxfp8_wire
 
-    state = None
     out = x.new_empty((rows, width), dtype=torch.uint8)
     with torch.cuda.device(x.device):
-        major, minor = torch.cuda.get_device_capability(x.device)
-        native_sr = key is not None and major == 10
-        if key is not None:
-            state = key.draws(
-                x.numel(), RoundingStream.GRAD_REDUCE_SCATTER
-            ).kernel_args(x.numel(), x.device)
+        native_sr = torch.cuda.get_device_capability(x.device)[0] == 10
+        state = key.draws(x.numel(), RoundingStream.GRAD_REDUCE_SCATTER).kernel_args(
+            x.numel(), x.device
+        )
         _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
-            x,
-            out,
-            state,
-            n,
-            x.stride(0),
-            width,
-            native_sr,
-            (major, minor) >= (8, 9),
-            1024,
+            x, out, state, n, x.stride(0), width, native_sr, 1024
         )
     return out
 
 
-def unpack_mxfp8(
-    packed: Tensor, n: int, *, dtype: torch.dtype = torch.float32, reduce: bool = False
-) -> Tensor:
-    """Decode rows or sum them in source-rank order before the final dtype cast."""
+def reduce_mxfp8(packed: Tensor, out: Tensor) -> None:
+    """Sum received rows in source-rank order into a single FP32 gradient shard."""
+    n = out.numel()
     if (
         packed.ndim != 2
         or packed.stride(1) != 1
@@ -92,30 +74,30 @@ def unpack_mxfp8(
         or packed.size(1) != wire_bytes(n)
     ):
         raise ValueError("invalid MXFP8 wire row")
-    if dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError("expected FP32 or BF16 output")
-    rows = packed.size(0)
-    shape = (n,) if reduce else (rows, n)
+    if (
+        out.ndim != 1
+        or not out.is_contiguous()
+        or out.dtype != torch.float32
+        or out.device != packed.device
+    ):
+        raise ValueError("expected a contiguous FP32 shard on the input device")
     if not packed.numel():
-        return packed.new_zeros(shape, dtype=dtype)
+        out.zero_()
+        return
     if not packed.is_cuda:
         values = packed[:, :n].view(torch.float8_e4m3fn).float()
         scales = packed[:, n:].view(torch.float8_e8m0fnu).float()
-        out = values * scales.repeat_interleave(32, dim=1)[:, :n]
-        if reduce:
-            acc = out[0].clone()
-            for src in out[1:]:
-                acc.add_(src)
-            out = acc
-        return out.to(dtype)
+        rows = values * scales.repeat_interleave(32, dim=1)[:, :n]
+        out.copy_(rows[0])
+        for src in rows[1:]:
+            out.add_(src)
+        return
     import triton
 
-    from .mxfp8_wire_cuda import _unpack_mxfp8_wire
+    from .mxfp8_wire_cuda import _reduce_mxfp8_wire
 
-    out = packed.new_empty(shape, dtype=dtype)
     with torch.cuda.device(packed.device):
         fp8 = torch.cuda.get_device_capability(packed.device) >= (8, 9)
-        _unpack_mxfp8_wire[(triton.cdiv(n, 1024), 1 if reduce else rows)](
-            packed, out, n, packed.stride(0), rows if reduce else 1, fp8, 1024
+        _reduce_mxfp8_wire[(triton.cdiv(n, 1024),)](
+            packed, out, n, packed.stride(0), packed.size(0), fp8, 1024
         )
-    return out

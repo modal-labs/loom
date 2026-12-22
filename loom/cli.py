@@ -55,12 +55,6 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
         help="dense weight shards per replica, with expert sharding across FSDP / EP ranks when FSDP exceeds EP",
     )
     parser.add_argument(
-        "--fsdp-all-gather",
-        choices=("native", "mxfp8"),
-        default="native",
-        help="FSDP and ZeRO-1 weight transport for FP32/BF16 matrices (default: native)",
-    )
-    parser.add_argument(
         "--fsdp-reduce-scatter",
         choices=("fp32", "mxfp8_a2a"),
         help="FSDP and ZeRO-1 gradient transport, with FP32 accumulation (default: fp32)",
@@ -74,8 +68,10 @@ def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallel
     require_peer_access(layout.ep)
     if layout.fsdp > 1 or (world_size > 1 and args.lora_rank == 0):
         args.fsdp_reduce_scatter = args.fsdp_reduce_scatter or "fp32"
-    elif args.fsdp_all_gather != "native" or args.fsdp_reduce_scatter is not None:
-        raise ValueError("FSDP communication requires --fsdp > 1")
+    elif args.fsdp_reduce_scatter is not None:
+        raise ValueError(
+            "--fsdp-reduce-scatter requires --fsdp > 1 or distributed full fine-tuning"
+        )
     return layout
 
 

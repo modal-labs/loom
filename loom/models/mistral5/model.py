@@ -113,7 +113,7 @@ class Mistral5(FP4Model):
         super().configure_training(config)
         for module in self.modules():
             if isinstance(module, GatedDeltaProduct):
-                module.recompute_gate = self._save_preactivation is not None
+                module.checkpoint_preactivations = self._save_preactivation is not None
             if isinstance(module, DenseMLP):
                 module.save_preactivation = self._save_preactivation
 

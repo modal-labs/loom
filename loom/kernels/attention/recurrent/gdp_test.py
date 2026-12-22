@@ -1,4 +1,4 @@
-"""Check context-parallel gated delta products against the serial FLA scan."""
+"""Check packed and context-parallel gated delta products against a serial scan."""
 
 from __future__ import annotations
 
@@ -13,25 +13,97 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
+from ..cp.exchange import HaloExchange
+from ..short_conv import QKVConv
 from .scan import delta_rule
 
 
 def _assert_bits(actual: Tensor, expected: Tensor) -> None:
-    assert actual.dtype == expected.dtype == torch.bfloat16
+    assert actual.dtype == expected.dtype in (torch.bfloat16, torch.float16)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("heads", [2, 24])
+@_deterministic_training()
+def test_gdp_conv_layout(heads: int) -> None:
+    torch.manual_seed(651)
+    updates, taps = 3, 4
+    widths = (heads * 128, heads * updates * 128, heads * updates * 64)
+    docs = (1, 22, 65)
+    x = torch.randn(1, sum(docs), sum(widths), device="cuda", dtype=torch.bfloat16)
+    x.requires_grad_()
+    weight = x.new_empty(sum(widths), taps).normal_()
+    positions = torch.cat([torch.arange(n, device="cuda") for n in docs]).int()
+    conv = partial(
+        QKVConv.apply, x, positions, weight, widths, HaloExchange(None, taps - 1), False
+    )
+    q, k, v = conv(0)
+
+    def transpose(t: Tensor) -> Tensor:
+        return t.unflatten(-1, (heads, updates, -1)).transpose(2, 3).flatten(2)
+
+    expected = q, transpose(k), transpose(v)
+    actual = conv(heads)
+    for got, want in zip(actual, expected, strict=True):
+        _assert_bits(got, want)
+    dy = tuple(torch.randn_like(y) for y in expected)
+    _assert_bits(
+        torch.autograd.grad(actual, x, dy)[0], torch.autograd.grad(expected, x, dy)[0]
+    )
+
+
+@pytest.mark.gpu(sm_min=90)
+@_deterministic_training()
+def test_gdp_packed_prefix() -> None:
+    torch.manual_seed(271)
+    heads, updates = 4, 3
+    docs = (7, 8257, 31)
+
+    def rows(*shape: int) -> Tensor:
+        return torch.randn(
+            1, sum(docs), *shape, dtype=torch.bfloat16, device="cuda"
+        ).requires_grad_()
+
+    inputs = (
+        rows(heads, 128),
+        rows(heads * updates, 128),
+        rows(heads * updates, 64),
+        rows(heads),
+        rows(heads * updates),
+    )
+    scan = partial(
+        delta_rule,
+        log_decay=torch.linspace(-8, -1, heads, device="cuda"),
+        dt_bias=torch.zeros(heads, device="cuda"),
+        num_householder=updates,
+    )
+    packed = scan(*inputs, widths=docs, recompute_gdp=True)
+    with torch.inference_mode():
+        # Token 22 straddles the first 64-update WY boundary. Long prefixes
+        # can trigger automatic sequence splitting in cuDNN.
+        for length in (1, 21, 22, 64, 65, 8192, 8193, docs[1]):
+            part = slice(docs[0], docs[0] + length)
+            _assert_bits(scan(*(x[:, part] for x in inputs)), packed[:, part])
 
 
 @_deterministic_training()
 def _compare(
-    groups: tuple[dist.ProcessGroup, ...], docs: tuple[int, ...], *, final_loss: bool
+    groups: tuple[dist.ProcessGroup, ...],
+    docs: tuple[int, ...],
+    *,
+    final_loss: bool,
+    shape: tuple[int, int, int] = (128, 64, 3),
+    dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     torch.manual_seed(542)
-    heads, updates = 4, 3
+    heads = 4
+    key, value, updates = shape
 
     def rows(*shape: int) -> Tensor:
-        return torch.randn(1, sum(docs), *shape, dtype=torch.bfloat16).cuda()
+        return torch.randn(1, sum(docs), *shape, dtype=dtype).cuda()
 
-    q, k, v = rows(heads, 128), rows(heads * updates, 128), rows(heads * updates, 64)
+    q, k, v = rows(heads, key), rows(heads * updates, key), rows(heads * updates, value)
     full = q, k, v, rows(heads), rows(heads * updates) - 2
     for x in full:
         x.requires_grad_()
@@ -39,10 +111,10 @@ def _compare(
     scan = partial(
         delta_rule,
         log_decay=torch.linspace(-8, -5, heads, device="cuda"),
-        dt_bias=torch.zeros(heads, dtype=torch.bfloat16, device="cuda"),
+        dt_bias=torch.zeros(heads, dtype=dtype, device="cuda"),
         num_householder=updates,
     )
-    dy = rows(heads, 64)
+    dy = rows(heads, value)
     if final_loss:
         # Earlier ranks must receive the entire signal through their final states.
         for doc in dy.split(docs, dim=1):
@@ -58,7 +130,7 @@ def _compare(
         run = partial(scan, *local, group=group, widths=widths)
         out = run()
         actual = torch.autograd.grad(out, local, dy[:, part])
-        replay = run()
+        replay = run(recompute_gdp=True)
         repeated = torch.autograd.grad(replay, local, dy[:, part])
         _assert_bits(out, expected[:, part])
         _assert_bits(replay, out)
@@ -82,6 +154,14 @@ def _worker(rank: int, rendezvous: str) -> None:
         _compare((pair, world), (256, 512), final_loss=True)
         # Moving cuts to 64-token boundaries leaves empty shards for the first doc.
         _compare((pair, world), (8, 264, 1024), final_loss=False)
+        # Exercise cuDNN's other backward kernel and the opposite state aspect ratio.
+        _compare(
+            (world,),
+            (8, 264),
+            final_loss=False,
+            shape=(64, 128, 2),
+            dtype=torch.float16,
+        )
     finally:
         dist.destroy_process_group()
 

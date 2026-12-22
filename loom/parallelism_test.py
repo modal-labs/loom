@@ -163,7 +163,10 @@ def test_peer_ep_needs_one_fabric_to_cross_hosts(
     [
         (["--dp", "1"], "unrecognized arguments: --dp"),
         (["--ep-backend", "torch"], "unrecognized arguments: --ep-backend"),
-        (["--fsdp-all-gather", "mxfp8"], "requires --fsdp > 1"),
+        (
+            ["--fsdp", "2", "--fsdp-all-gather", "mxfp8"],
+            "unrecognized arguments: --fsdp-all-gather",
+        ),
         (["--fsdp-reduce-scatter", "fp32"], "requires --fsdp > 1"),
         (["--fsdp", "2", "--fsdp-reduce-scatter", "bf16"], "invalid choice"),
         (["--fsdp", "2", "--fsdp-reduce-scatter", "mxfp8"], "invalid choice"),

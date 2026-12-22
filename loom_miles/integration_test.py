@@ -138,12 +138,15 @@ def _sft_step(rank: int, root: Path) -> None:
         rng = torch.get_rng_state()
         # Repeat the pack so two calls must accumulate before the optimizer step.
         with patch.object(
-            runner.trainer, "forward_backward", wraps=runner.trainer.forward_backward
+            runner.trainer, "_execution", wraps=runner.trainer._execution
         ) as backward:
             log, _ = runner.forward_backward_step(
                 iter([batch, batch]), partial(_step_loss, config, 2, 2 * count)
             )
         assert len({call.args[0].sr_seed for call in backward.call_args_list}) == 2
+        targets = runner.trainer._counts.clone()
+        dist.all_reduce(targets)
+        assert targets.tolist() == [2 * int(m.sum()) for m in masks]
         gradients: dict[str, torch.Tensor] = {}
 
         def capture(

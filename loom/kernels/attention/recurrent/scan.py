@@ -171,8 +171,10 @@ def delta_rule(
     state: KDAState | None = None,
     context: FLACPContext | None = None,
     num_householder: int | None = None,
+    recompute_gdp: bool = False,
+    kv_update_major: bool = False,
 ) -> Tensor:
-    """Keep the 64-token cuts and token permutation independent of the backend."""
+    """Align 64-token chunks. GDP takes preactivations, GDN and KDA take activated rows."""
     lengths = widths or (q.size(1),)
     # Only the scan moves its boundaries. Convolutions and LoRA keep their rows.
     align = group is not None and any(w % 64 for w in lengths)
@@ -217,27 +219,53 @@ def delta_rule(
             )
         return restore(out)
 
-    # FLA covers other head dimensions and GPUs.
     options: dict[str, Tensor | float | int]
     if num_householder is not None:
-        from fla.ops.gated_delta_product import chunk_gated_delta_product as run
-
         # Move whole tokens across ranks before unpacking the consecutive
         # updates. The checkpoint stores [heads, updates] within each row.
         def updates(x: Tensor) -> Tensor:
-            return x.unflatten(2, (-1, num_householder)).transpose(2, 3).flatten(1, 2)
+            rows = x.unflatten(2, (-1, num_householder)).transpose(2, 3)
+            # For one token, flatten alone leaves the heads strided.
+            return rows.flatten(1, 2).contiguous()
 
-        k, v = updates(k), updates(v)
+        if kv_update_major:
+            # The frozen convolution has already transposed the inner axes.
+            k, v = (
+                x.view(1, x.size(1) * num_householder, -1, x.size(-1)) for x in (k, v)
+            )
+        else:
+            k, v = updates(k), updates(v)
         beta = updates(beta).float().sigmoid()
         g = -log_decay.float().exp() * F.softplus(g.float() + dt_bias.float())
         if lower_bound is not None:
             g = g.clamp_min(lower_bound)
-        if group is not None and group.size() > 1 and context is None:
-            from .gdp import ParallelGDP
+        # GDP applies SiLU after alignment so the scan and SiLU backward
+        # share the same preactivations, including rows from other ranks.
+        pre = (q, k, v) if recompute_gdp and torch.is_grad_enabled() else None
+        q, k, v = F.silu(q), F.silu(k), F.silu(v)
+        peers = (
+            group
+            if group is not None and group.size() > 1 and context is None
+            else None
+        )
+        # Explicit, uneven CP shards use FLA's own context and state exchange.
+        if context is None and training_gpu_family(q.device) == "blackwell":
+            from .gdp_cudnn import CuDNNGDP, supported
+
+            if supported(q, k, v, num_householder):
+                return restore(
+                    CuDNNGDP.apply(q, k, v, g, beta, num_householder, cu, peers, pre)
+                )
+        if pre is not None or peers is not None:
+            from .gdp import GDP
 
             return restore(
-                ParallelGDP.apply(q, k, v, g, beta, num_householder, cu, cpu, group)
+                GDP.apply(
+                    q, k, v, g, beta, num_householder, cu, cpu, peers, context, pre
+                )
             )
+        from fla.ops.gated_delta_product import chunk_gated_delta_product as run
+
         options = dict(num_householder=num_householder)
     else:
         options = dict(

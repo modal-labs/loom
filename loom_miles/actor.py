@@ -27,6 +27,7 @@ from loom.engine import _deterministic_training
 from loom.train import Trainer
 
 from . import checkpoint, inkling2, qwen
+from .forward import miles_forward
 from .model import build_model, policy_tflops
 from .parallel import initialize_parallelism, parallelism
 from .runner import PolicyRunner, enable_loom_scoring
@@ -127,7 +128,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
                 reference, None, context_group=self.runner.trainer.context_group
             )
             self.ref_runner = ReferenceRunner(
-                lambda batch: scorer.forward(self.runner.microbatch(reference, batch))
+                partial(miles_forward, scorer, cp=self.runner.cp)
             )
         self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)

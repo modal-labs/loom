@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from . import IGNORE_INDEX
 from .engine import Microbatch, PackedDocuments
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .multimodal import ImageFeatures
@@ -71,25 +72,29 @@ class _Document:
         return self.stop - self.start
 
     def rows(self, value: Tensor) -> Tensor:
-        return value.reshape(-1)[self.start : self.stop]
+        return value.flatten(0, 1)[self.start : self.stop]
 
 
 def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
+    def join(rows: list[Tensor]) -> Tensor:
+        return torch.cat(rows).unsqueeze(0) if packed else torch.stack(rows)
+
     ids = [d.rows(d.source.input_ids) for d in docs]
+    input_ids = join(ids)
+    labels = [d.rows(t) for d in docs if (t := d.source.target_ids) is not None]
+    # Sorting can isolate a single-token document with no successor.
+    # Keep its backward call, explicitly ignoring the sole prediction.
+    if not labels and input_ids.numel() == 1:
+        labels = [torch.full_like(ids[0], IGNORE_INDEX)]
     masks = [d.source.loss_mask for d in docs]
-    join = torch.cat if packed else torch.stack
-    shape = (1, -1) if packed else (len(docs), -1)
-    input_ids = join(ids).view(shape)
-    mask = (
-        join(
+    mask = None
+    if any(m is not None for m in masks):
+        mask = join(
             [
                 d.rows(m) if m is not None else torch.ones_like(t, dtype=torch.bool)
                 for d, m, t in zip(docs, masks, ids, strict=True)
             ]
-        ).view(shape)
-        if any(m is not None for m in masks)
-        else None
-    )
+        )
     adapter_slots = None
     if any(d.source.adapter_slots is not None for d in docs):
         adapter_slots = input_ids.new_tensor([d.slot for d in docs])
@@ -118,6 +123,7 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
         layout,
         adapter_slots,
         images=images,
+        target_ids=join(labels) if labels else None,
         sr_seed=docs[0].source.sr_seed,
     )
 
@@ -188,13 +194,16 @@ def order_adapter_microbatches(
             if len(packs) < len(batches):
                 packs = _split_packs(packs, len(batches))
 
-    # A physical microbatch has one rounding seed. Keep distinct explicit
-    # seeds apart when sorting adapters across input microbatches.
-    if len({b.sr_seed for b in batches}) > 1:
+    # A physical microbatch has one rounding seed and one target layout.
+    def layout(batch: Microbatch) -> tuple[int | None, tuple[int, ...] | None]:
+        targets = batch.target_ids
+        return batch.sr_seed, None if targets is None else tuple(targets.shape[2:])
+
+    if len({layout(b) for b in batches}) > 1:
         packs = [
             tuple(run)
             for pack in packs
-            for _, run in groupby(pack, key=lambda i: documents[i].source.sr_seed)
+            for _, run in groupby(pack, key=lambda i: layout(documents[i].source))
         ]
     count = len(packs)
     if group is not None:
@@ -214,7 +223,7 @@ def order_adapter_microbatches(
     # slot; no target count, gradient contribution or new optimizer state.
     if count > len(result):
         last = documents[packs[-1][-1]]
-        ids = last.rows(last.source.input_ids)[:2].reshape(1, 2)
+        ids = last.rows(last.source.input_ids)[:1].expand(1, 2).contiguous()
         slots = (
             ids.new_tensor([last.slot])
             if last.source.adapter_slots is not None

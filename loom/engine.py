@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from . import IGNORE_INDEX
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
-from .kernels.rounding import bind_rounding_seed, validate_sr_seed
+from .kernels.rounding import RoundingKey, bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
 from .optimizer.adam import MasterAdamW
 from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
@@ -29,6 +29,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .layers.adapter_routing import AdapterRouting
+    from .layers.head import _HeadLoss
 
 
 def _training_group(model: nn.Module) -> dist.ProcessGroup | None:
@@ -71,17 +72,27 @@ def _synchronize_local_gradients(
     ep: ExpertParallel | None,
     group: dist.ProcessGroup,
     shards: dict[Tensor, OptimizerShard],
+    rounding: RoundingKey | None,
 ) -> None:
     """Agree on all used leaves in one host round trip before reducing any gradients."""
     local = [p for params in slots for p in params]
     if not local:
         return
-    active = torch.tensor(
-        [p.grad is not None for p in local], dtype=torch.int32, device=local[0].device
-    )
+    world_size = group.size()
+    flags: list[int] = [p.grad is not None for p in local]
+    if rounding is not None:
+        # MAX over negated ranks picks the lowest contributor. An idle
+        # owner still rounds its share of the gradients from other ranks.
+        idle = not any(flags)
+        source = world_size if idle else group.rank()
+        flags = [idle, -source, *flags]
+    active = torch.tensor(flags, dtype=torch.int32, device=local[0].device)
     dist.all_reduce(active, op=dist.ReduceOp.MAX, group=group)
     used = iter(active.tolist())
-    world_size = dist.get_world_size(group)
+    if rounding is not None:
+        any_idle, source = next(used), -next(used)
+        if any_idle and source < world_size:
+            rounding.seed_idle_ranks(group, source, idle=idle)
     for params in slots:
         # Keep a slot's bucket boundaries independent of its neighbors.
         replicated_grads, shard_grads, partitioned = [], [], []
@@ -108,6 +119,7 @@ class StepMetrics:
     grad_norm: float
     extra_metrics: dict[str, float] = field(default_factory=dict)
     skipped_slots: tuple[int, ...] = ()
+    updated_slots: tuple[int, ...] = ()
 
     @classmethod
     def from_slot_norms(cls, norms: dict[int, Tensor]) -> StepMetrics:
@@ -123,6 +135,9 @@ class StepMetrics:
         return cls(
             math.hypot(*(n for n in per_slot if math.isfinite(n))),
             skipped_slots=skipped,
+            updated_slots=tuple(
+                i for i, n in zip(norms, per_slot, strict=True) if math.isfinite(n)
+            ),
         )
 
 
@@ -220,7 +235,13 @@ def _reduce_and_clip(
             ]
             for i in scales
         ]
-        _synchronize_local_gradients(local, sharded, ep, replicas, shards)
+        rounding = None
+        if not fsdp and ep is None:
+            # All ZeRO-1 rounding sites on this rank share one seed.
+            rounding = next(
+                (s.rounding for s in shards.values() if s.rounding is not None), None
+            )
+        _synchronize_local_gradients(local, sharded, ep, replicas, shards, rounding)
 
     # Count one copy of every shard. EP groups and FSDP groups may
     # intersect, so use a world reduction when both are present.
@@ -309,18 +330,20 @@ class PackedDocuments:
             self, "cu_seqlens", offsets.to(self.position_ids.device, non_blocking=True)
         )
 
-    def target_mask(self) -> Tensor:
-        """Only predict real tokens with a predecessor in the same document."""
+    def target_mask(self, *, shifted: bool = True) -> Tensor:
+        """Shifted labels also require a predecessor in the same document."""
         if self.real_lengths == self.physical_lengths:
             mask = torch.ones_like(self.position_ids, dtype=torch.bool)
-            return mask.scatter_(1, self.cu_seqlens[None, :-1], False)
+            if shifted:
+                mask.scatter_(1, self.cu_seqlens[None, :-1], False)
+            return mask
         # RoPE positions may be clipped in padding, so use physical offsets.
         mask = torch.zeros(
             (1, sum(self.physical_lengths)), dtype=torch.bool, device="cpu"
         )
         start = 0
         for width, real in zip(self.physical_lengths, self.real_lengths, strict=True):
-            mask[:, start + 1 : start + real] = True
+            mask[:, start + int(shifted) : start + real] = True
             start += width
         return mask.to(self.position_ids.device)
 
@@ -345,9 +368,9 @@ class PackedDocuments:
         real_lengths: Sequence[int] | None = None,
     ) -> PackedDocuments:
         lengths = tuple(lengths)
-        if not lengths or min(lengths) < 2 or sum(lengths) >= 2**31:
+        if not lengths or min(lengths) < 1 or sum(lengths) >= 2**31:
             raise ValueError(
-                "packed documents require positive int32 offsets and at least two positions each"
+                "packed documents require positive int32 lengths and offsets"
             )
         positions = torch.cat([torch.arange(n, dtype=torch.long) for n in lengths])
         return cls(
@@ -361,6 +384,17 @@ class PackedDocuments:
 class Microbatch:
     """Independent rows or one packed row, with optional per-document adapters and images.
 
+    By default, each token predicts its successor in the same document.
+    Pass int64 `target_ids` of shape [B, S] or [B, S, K] to specify one or
+    K targets for every input position, including the last. Cross entropy
+    counts each valid target once, including duplicates.
+
+    Use `loom.IGNORE_INDEX` for a missing label. Its score is zero.
+    To keep the score but exclude it from the loss, set the corresponding
+    boolean `loss_mask` entry to False. The mask can match the inputs
+    (all candidates at a position) or the targets.
+    For next-token prediction, the mask applies to the token being predicted.
+
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
@@ -373,6 +407,7 @@ class Microbatch:
     packed: PackedDocuments | None = None
     adapter_slots: Tensor | None = None
     images: tuple[ImageFeatures | None, ...] | None = None
+    target_ids: Tensor | None = field(default=None, kw_only=True)
     sr_seed: int | None = field(default=None, kw_only=True)
     _images: ImageBatch | None = field(
         default=None, init=False, repr=False, compare=False
@@ -387,23 +422,38 @@ class Microbatch:
 
     def __post_init__(self) -> None:
         ids = self.input_ids
+        targets = self.target_ids
+        minimum = 2 if targets is None else 1
         if (
             ids.ndim != 2
             or ids.size(0) == 0
-            or ids.size(1) < 2
+            or ids.size(1) < minimum
             or ids.dtype != torch.long
         ):
             raise ValueError(
-                "input_ids must be int64 [batch, sequence] with B >= 1 and S >= 2"
+                f"input_ids must be int64 [batch, sequence] with B >= 1 and S >= {minimum}"
+            )
+        if targets is not None and (
+            targets.ndim not in (2, 3)
+            or targets.shape[:2] != ids.shape
+            or targets.size(-1) == 0
+            or targets.device != ids.device
+            or targets.dtype != torch.long
+        ):
+            raise ValueError(
+                "target_ids must be int64 [B,S] or [B,S,K] on the input device"
             )
         mask = self.loss_mask
         if mask is not None and (
-            mask.shape != ids.shape
+            (
+                mask.shape != ids.shape
+                and (targets is None or mask.shape != targets.shape)
+            )
             or mask.device != ids.device
             or mask.dtype != torch.bool
         ):
             raise ValueError(
-                "loss_mask must be boolean and match input_ids shape and device"
+                "loss_mask must be boolean and match input_ids or target_ids shape and device"
             )
         valid = None
         if self.packed is not None:
@@ -414,7 +464,7 @@ class Microbatch:
                 or positions.device != ids.device
             ):
                 raise ValueError("packed positions must match the single input row")
-            valid = self.packed.target_mask()
+            valid = self.packed.target_mask(shifted=targets is None)
         widths = self.packed.physical_lengths if self.packed else None
         count = len(widths or ids)
         validate_sr_seed(self.sr_seed)
@@ -424,12 +474,20 @@ class Microbatch:
             if any(doc is not None for doc in self.images):
                 images = ImageBatch.pack(self.images, ids, self.packed)
                 object.__setattr__(self, "_images", images)
-                if valid is None:
-                    valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
-                valid.view(-1).index_fill_(0, images.indices, False)
+                if targets is None:
+                    if valid is None:
+                        valid = torch.ones_like(ids, dtype=torch.bool)
+                    valid.view(-1).index_fill_(0, images.indices, False)
+        if targets is not None:
+            if targets.ndim == 3:
+                if valid is not None:
+                    valid = valid.unsqueeze(-1)
+                if mask is not None and mask.ndim == 2:
+                    mask = mask.unsqueeze(-1)
+            labels = targets != IGNORE_INDEX
+            valid = labels if valid is None else labels & valid
         if valid is not None:
-            # Suppress boundaries, padding and image placeholders even for
-            # callers scoring prompts excluded from the training loss.
+            # Keep scores for prompts excluded only from the training loss.
             object.__setattr__(self, "_score_mask", valid)
             object.__setattr__(
                 self, "loss_mask", valid if mask is None else valid & mask
@@ -460,16 +518,38 @@ class Microbatch:
             object.__setattr__(self, "_token_slots", slots)
 
 
+def _input_rows(batch: Microbatch, order: tuple[int, ...] | None) -> Tensor | None:
+    """Map the grouped inputs to flat source positions. None means identity."""
+    ids, packed = batch.input_ids, batch.packed
+    if order is None:
+        if packed is None or packed.real_lengths == packed.physical_lengths:
+            return None
+        rows = torch.arange(ids.numel(), device=ids.device)
+    else:
+        # Recover each document's original span from the actual packing order.
+        widths = packed.physical_lengths if packed else (ids.size(1),) * ids.size(0)
+        original = [0] * len(order)
+        for index, width in zip(order, widths, strict=True):
+            original[index] = width
+        offsets = list(accumulate(original, initial=0))
+        spans = tuple((offsets[i], offsets[i + 1]) for i in order)
+        rows = _span_columns(spans, ids.device)
+    rows = rows.view_as(ids)
+    if packed is not None and packed.real_lengths != packed.physical_lengths:
+        rows.masked_fill_(~packed.target_mask(shifted=False), -1)
+    return rows
+
+
 def _align_packed_batch(
-    batch: Microbatch, alignment: int, pad_token_id: int
-) -> Microbatch:
-    """Insert masked right padding within unaligned documents supplied directly to the trainer."""
+    batch: Microbatch, alignment: int, pad_token_id: int, rows: Tensor | None = None
+) -> tuple[Microbatch, Tensor | None]:
+    """Align each document and mark newly inserted padding with source index -1."""
     packed = batch.packed
     assert packed is not None and batch.loss_mask is not None
     lengths = packed.physical_lengths
     aligned = aligned_document_lengths(lengths, alignment)
     if aligned == lengths:
-        return batch
+        return batch, rows
     if sum(aligned) >= 2**31:
         raise ValueError("aligned packed documents require int32 attention offsets")
     device = batch.input_ids.device
@@ -486,9 +566,9 @@ def _align_packed_batch(
     last = source_sizes[per_column] - 1
     columns = source_offsets[per_column] + torch.minimum(positions, last)
     pad = positions > last
-    return Microbatch(
+    batch = Microbatch(
         batch.input_ids.index_select(1, columns).masked_fill_(pad, pad_token_id),
-        batch.loss_mask.index_select(1, columns).masked_fill_(pad, False),
+        batch.loss_mask.index_select(1, columns),
         PackedDocuments(
             aligned,
             packed.position_ids.index_select(1, columns),
@@ -496,8 +576,13 @@ def _align_packed_batch(
         ),
         torch.tensor(batch._slots, device="cpu") if batch._slots else None,
         images=batch.images,
+        target_ids=batch.target_ids.index_select(1, columns)
+        if batch.target_ids is not None
+        else None,
         sr_seed=batch.sr_seed,
     )
+    rows = columns[None] if rows is None else rows.index_select(1, columns)
+    return batch, rows.masked_fill_(pad, -1)
 
 
 def _span_columns(spans: tuple[tuple[int, int], ...], device: torch.device) -> Tensor:
@@ -520,16 +605,26 @@ def prepare_microbatch(
     context_group: dist.ProcessGroup | None,
     *,
     pad_token_id: int = 0,
+    order: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Align the next-token labels globally, then slice the columns owned by this rank."""
+    """Align labels globally, then slice the columns owned by this rank.
+
+    For a grouped batch, `order` gives each document's original index.
+    `row_indices` follows the input positions, before any next-token shift.
+    """
+    rows = _input_rows(batch, order)
+    shift = int(batch.target_ids is None)
     if context_group is None or dist.get_world_size(context_group) == 1:
         return {
             "input_ids": batch.input_ids,
-            "target_ids": batch.input_ids[:, 1:],
-            "score_mask": batch._score_mask[:, 1:]
+            "row_indices": rows,
+            "target_ids": batch.input_ids[:, 1:]
+            if batch.target_ids is None
+            else batch.target_ids,
+            "score_mask": batch._score_mask[:, shift:]
             if batch._score_mask is not None
             else None,
-            "target_mask": batch.loss_mask[:, 1:]
+            "target_mask": batch.loss_mask[:, shift:]
             if batch.loss_mask is not None
             else None,
             "packed": batch.packed,
@@ -539,7 +634,7 @@ def prepare_microbatch(
         }
     cp = dist.get_world_size(context_group)
     if batch.packed is not None:
-        batch = _align_packed_batch(batch, 2 * cp, pad_token_id)
+        batch, rows = _align_packed_batch(batch, 2 * cp, pad_token_id, rows)
     ids = batch.input_ids
     length = ids.size(1)
     rank = dist.get_rank(context_group)
@@ -552,25 +647,39 @@ def prepare_microbatch(
     total = sum(docs)
     columns = _span_columns(spans, ids.device)
     local_columns = columns.clamp_max(length - 1)
-    next_columns = (columns + 1).clamp_max(length - 1)
-    score_mask = (columns + 1 < length).expand(ids.size(0), -1)
+    targets = batch.target_ids if batch.target_ids is not None else ids
+    target_columns = (columns + shift).clamp_max(length - 1) if shift else local_columns
+    score_mask = (columns + shift < length).expand(ids.size(0), -1)
+    if targets.ndim == 3:
+        score_mask = score_mask.unsqueeze(-1)
     if batch._score_mask is not None:
-        score_mask = score_mask & batch._score_mask.index_select(1, next_columns)
+        score_mask = score_mask & batch._score_mask.index_select(1, target_columns)
     valid = score_mask
     if batch.loss_mask is not None and batch.loss_mask is not batch._score_mask:
-        valid = valid & batch.loss_mask.index_select(1, next_columns)
+        valid = valid & batch.loss_mask.index_select(1, target_columns)
+    local_targets = targets.index_select(1, target_columns)
+    if not shift:
+        local_targets.masked_fill_(~score_mask, IGNORE_INDEX)
     packed = batch.packed
     if packed is None:
         positions = local_columns.expand(ids.size(0), -1)
     else:
         positions = packed.position_ids.index_select(1, local_columns)
     local_ids = ids.index_select(1, local_columns)
+    if rows is not None:
+        rows = rows.index_select(1, local_columns)
+    elif ids.size(0) == 1:
+        rows = columns[None]
+    else:
+        rows = torch.arange(ids.size(0), device=ids.device)[:, None] * length + columns
     if total > length:
         local_ids.masked_fill_(columns >= length, pad_token_id)
+        rows = rows.masked_fill(columns >= length, -1)
     return {
         "input_ids": local_ids,
+        "row_indices": rows,
         "images": batch._images.shard(rank, columns) if batch._images else None,
-        "target_ids": ids.index_select(1, next_columns),
+        "target_ids": local_targets,
         "score_mask": score_mask,
         "target_mask": valid,
         "adapter_slots": batch._token_slots.index_select(1, local_columns)
@@ -622,29 +731,6 @@ def context_token_counts(
     return rows * width, real_tokens, documents
 
 
-def _loss_sum(output: Tensor, batch: dict, head_chunk_size: int) -> Tensor:
-    ids = batch["input_ids"]
-    targets = batch["target_ids"]
-    if head_chunk_size:
-        if output.shape != targets.shape:
-            raise ValueError(
-                "chunked model must return one next-token log probability per target"
-            )
-        losses = -output
-    else:
-        logits = output
-        if logits.ndim != 3 or logits.shape[:2] != ids.shape:
-            raise ValueError("model must return logits [B, S, vocab]")
-        predictions = logits[:, : targets.size(1)].reshape(-1, logits.size(-1)).float()
-        losses = F.cross_entropy(
-            predictions, targets.reshape(-1), reduction="none"
-        ).view_as(targets)
-    mask = batch["target_mask"]
-    if mask is not None:
-        losses = losses.masked_fill(~mask, 0)
-    return losses.sum()
-
-
 def _order_step_documents(
     model: nn.Module,
     microbatches: Sequence[Microbatch],
@@ -683,16 +769,34 @@ def _invalid_adapter_slots(
     )
 
 
+def _count_targets(batch: dict, slots: int) -> Tensor:
+    """Attribute each valid label to the adapter that produced its prediction."""
+    targets = batch["target_ids"]
+    mask = batch["target_mask"]
+    routes = batch["adapter_slots"]
+    counts = targets.new_zeros(slots)
+    if routes is None:
+        counts[0] = targets.numel() if mask is None else mask.sum()
+    else:
+        ids = routes[:, : targets.size(1)].reshape(-1).long()
+        if targets.ndim == 3:
+            assert mask is not None
+            mask = mask.sum(-1)
+        valid = torch.ones_like(ids) if mask is None else mask.reshape(-1).long()
+        counts.scatter_add_(0, ids, valid)
+    return counts
+
+
 def _validate_inputs(
     model: nn.Module,
     batches: Sequence[Microbatch],
     group: dist.ProcessGroup | None,
     *,
-    count: Tensor | int = 0,
+    prepared: Sequence[dict] = (),
     length: int = 0,
     cap: int | None = None,
-) -> int:
-    """Reject invalid requests on every rank before model collectives or GPU indexing."""
+) -> list[int]:
+    """Reject invalid inputs across the group before model collectives or GPU indexing."""
     adapters = getattr(model, "lora_adapters", ())
     invalid = (
         _invalid_adapter_slots(batches, adapters)
@@ -701,19 +805,26 @@ def _validate_inputs(
     )
     vocab = getattr(model, "vocab_size", None)
     # Piggyback on the standalone step's target-count reduction.
+    slots = max(1, len(adapters)) if prepared else 0
     status = batches[0].input_ids.new_tensor(
-        [0, invalid, cap is not None and length > cap, 0, 0]
+        [invalid, cap is not None and length > cap, 0, 0, *([0] * slots)]
     )
-    status[0] = count
+    if not invalid:
+        for local in prepared:
+            status[4:].add_(_count_targets(local, slots))
     for batch in batches:
         ids = batch.input_ids
         if vocab is not None:
-            status[3] += ((ids < 0) | (ids >= vocab)).any()
+            status[2] += ((ids < 0) | (ids >= vocab)).any()
+            if (targets := batch.target_ids) is not None:
+                status[2] += (
+                    (targets != IGNORE_INDEX) & ((targets < 0) | (targets >= vocab))
+                ).any()
         if batch._images is not None:
-            status[4] += batch._images.invalid_for(model, ids)
+            status[3] += batch._images.invalid_for(model, ids)
     if group is not None:
         dist.all_reduce(status, group=group)
-    total, invalid, over, bad_ids, bad_images = status.tolist()
+    invalid, over, bad_ids, bad_images, *counts = status.tolist()
     if invalid:
         raise ValueError(
             "A microbatch references an invalid or unloaded LoRA adapter slot"
@@ -726,7 +837,7 @@ def _validate_inputs(
         raise ValueError("Token ID outside model vocabulary")
     if bad_images:
         raise ValueError("Image features do not match model or image placeholders")
-    return total
+    return counts
 
 
 def _document_routing(
@@ -781,40 +892,18 @@ def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
     head_chunk_size: int,
-    *,
-    loss_scale: float | None = None,
+    head_loss: _HeadLoss | None = None,
 ) -> Tensor:
-    """Score local targets, optionally folding the SFT loss into each head chunk."""
-    kwargs: dict[str, Any] = (
-        {"head_chunk_size": head_chunk_size} if head_chunk_size else {}
-    )
-    if loss_scale is not None:
-        kwargs.update(loss_scale=loss_scale, target_mask=batch["target_mask"])
-    if batch["context_parallel"] is not None:
-        kwargs["context_parallel"] = batch["context_parallel"]
-        if head_chunk_size:
+    """Run a prepared model with raw logits, selected scores or a head objective."""
+    kwargs = {
+        k: batch[k]
+        for k in ("context_parallel", "packed", "adapter_slots", "images")
+        if batch.get(k) is not None
+    }
+    if head_chunk_size:
+        kwargs["head_chunk_size"] = head_chunk_size
+        if head_loss is not None:
+            kwargs["head_loss"] = head_loss
+        if batch["target_ids"].size(1) == batch["input_ids"].size(1):
             kwargs["target_ids"] = batch["target_ids"]
-    if batch["packed"] is not None:
-        kwargs["packed"] = batch["packed"]
-    if batch["adapter_slots"] is not None:
-        kwargs["adapter_slots"] = batch["adapter_slots"]
-    if batch.get("images") is not None:
-        kwargs["images"] = batch["images"]
-    output = model(batch["input_ids"], **kwargs)
-    if head_chunk_size and loss_scale is None and batch["score_mask"] is not None:
-        output = output.masked_fill(~batch["score_mask"], 0)
-    return output
-
-
-def _sft_objective(
-    model: nn.Module, batch: dict[str, Any], head_chunk_size: int, scale: float
-) -> tuple[Tensor, Tensor]:
-    chunked_sft = head_chunk_size > 0 and getattr(model, "supports_chunked_sft", False)
-
-    output = _forward_batch(
-        model, batch, head_chunk_size, loss_scale=scale if chunked_sft else None
-    )
-    if chunked_sft:
-        return output, output.detach() / scale
-    loss_sum = _loss_sum(output, batch, head_chunk_size)
-    return loss_sum * scale, loss_sum.detach()
+    return model(batch["input_ids"], **kwargs)

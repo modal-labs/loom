@@ -33,7 +33,7 @@ class _Decay(nn.Module):
 class GatedDeltaProduct(nn.Module):
     """Decay once, perform all Householder updates, then read the state."""
 
-    recompute_gate = False
+    checkpoint_preactivations = False
 
     def __init__(self, config: Mistral5Config) -> None:
         super().__init__()
@@ -93,8 +93,9 @@ class GatedDeltaProduct(nn.Module):
                 layout.shard,
                 num_householder=c.gdp_householders,
                 lower_bound=c.decay_lower_bound,
+                recompute_gdp=self.checkpoint_preactivations,
             )
-        if self.recompute_gate and torch.is_grad_enabled():
+        if self.checkpoint_preactivations and torch.is_grad_enabled():
             y = checkpoint(
                 self._output,
                 x,

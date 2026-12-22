@@ -12,7 +12,16 @@ import torch.distributed as dist
 from safetensors.torch import load_file
 from torch import Tensor
 
-from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import (
+    IGNORE_INDEX,
+    LoRAConfig,
+    LossChunk,
+    LossReduction,
+    Microbatch,
+    Parallelism,
+    Trainer,
+    TrainingConfig,
+)
 from loom._sft import sft_step
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import PackedDocuments
@@ -36,41 +45,71 @@ def _mixed(b: int = 5) -> Microbatch:
     )
 
 
-def _scores(t: Trainer, rank: int, cp: int) -> None:
+def _scores(t: Trainer) -> None:
     # A's last output used to score B's first token despite the SFT mask.
-    a, b = t.forward(_mixed()), t.forward(_mixed(80))
-    w = 4 // cp
-    if cp == 1 or rank == 0:
-        assert a[0, w - 1].item() == b[0, w - 1].item() == 0
+    a, b = t.forward(_mixed()).logprobs, t.forward(_mixed(80)).logprobs
+    assert a[0, 3].item() == b[0, 3].item() == 0
     # B changes the row counts of the CPU expert GEMMs. AVX2 rounds some
     # valid FP32 scores one ULP differently across those shapes.
-    torch.testing.assert_close(a[0, :w], b[0, :w], atol=1e-6, rtol=0)
-    torch.testing.assert_close(t.forward(_mixed()), a, atol=0, rtol=0)
+    torch.testing.assert_close(a[0, :4], b[0, :4], atol=1e-6, rtol=0)
+    torch.testing.assert_close(t.forward(_mixed()).logprobs, a, atol=0, rtol=0)
 
     # A prompt mask should preserve scores. Exercise the inverse permutation
     # and CP-inserted padding by comparing with independently scored rows.
     ids = torch.arange(1, 11).view(1, -1)
-    widths = (3, 4, 3)
-    slots = torch.tensor([1, 0, 1])
+    widths = (3, 3, 4)
+    slots = torch.tensor([1, 1, 0])
     packed = Microbatch(
         ids,
         loss_mask=torch.zeros_like(ids, dtype=torch.bool),
         packed=PackedDocuments.from_lengths(widths, "cpu"),
         adapter_slots=slots,
     )
+    # The first candidate is the next token, except at document boundaries.
+    labels = torch.stack((ids + 1, ids), -1)
     expected = []
-    for i, row in enumerate(ids.split(widths, dim=1)):
-        scores = t.forward(Microbatch(row, adapter_slots=slots[i : i + 1]))
-        if cp == 1 and i + 1 < len(widths):
-            scores = torch.nn.functional.pad(scores, (0, 1))
-        expected.append(scores)
-    torch.testing.assert_close(t.forward(packed), torch.cat(expected, dim=1))
+    for i, row in enumerate(ids.split(widths, 1)):
+        single = Microbatch(
+            row,
+            adapter_slots=slots[i : i + 1],
+            target_ids=torch.stack((row + 1, row), -1),
+        )
+        expected.append(t.forward(single).logprobs)
+    scores = torch.cat(expected, 1)
+
+    def objective(chunk: LossChunk) -> tuple[Tensor, dict[str, Tensor]]:
+        tokens = chunk.gather(ids)
+        assert not tokens[chunk.row_indices == -1].any()
+        return -chunk.logprobs[chunk.mask].sum(), {"tokens": tokens}
+
+    shifted = t.forward(packed, chunk_loss_fn=objective)
+    next_scores = scores[:, :-1, 0].clone()
+    next_scores[:, [2, 5]] = 0
+    torch.testing.assert_close(shifted.logprobs, next_scores)
+    assert shifted.metrics["tokens"].tolist() == [[1, 2, 0, 4, 5, 0, 7, 8, 9]]
+
+    batch = Microbatch(ids, ids != 2, packed.packed, slots, target_ids=labels)
+    result = t.forward_backward(batch, chunk_loss_fn=objective)
+    torch.testing.assert_close(result.logprobs, scores)
+    torch.testing.assert_close(result.metrics["tokens"], ids)
+    torch.testing.assert_close(result.loss, -scores[ids != 2].sum())
+    counts = t._counts.clone()
+    if t.context_group is not None:
+        dist.all_reduce(counts, group=t.context_group)
+    assert counts.tolist() == [8, 10]
+    t.zero_grad()
 
 
 def _updates(t: Trainer, rank: int) -> None:
-    with pytest.raises(ValueError, match="outside model vocabulary"):
-        t.forward_backward(_mixed(700 if rank else 6))
-    assert not t._counts.any()
+    if rank or t.context_group is not None:
+        with pytest.raises(ValueError, match="outside model vocabulary"):
+            t.forward_backward(_mixed(700 if rank else 6))
+        assert not t._counts.any()
+    else:
+        # The independent replica can finish before learning of its peer's error.
+        t.forward_backward(_mixed())
+        assert t._counts.all()
+    t.zero_grad()
 
     buf = torch.tensor([0])
     batch = Microbatch(torch.tensor([[1, 2, 3, 4]]), adapter_slots=buf)
@@ -93,6 +132,7 @@ def _updates(t: Trainer, rank: int) -> None:
         grad.fill_(float("nan"))
     metrics = t.optim_step(max_grad_norm=0.5)
     assert metrics.skipped_slots == (1,)
+    assert metrics.updated_slots == (0,)
     assert 0 < metrics.grad_norm < float("inf")
     assert any(
         not torch.equal(u, v) for u, v in zip(prev[0], _state(t, 0), strict=True)
@@ -164,7 +204,7 @@ def _faults(rank: int, root: Path) -> None:
                     t.add_adapter(LoRAConfig(3 - slot), slot=slot, seed=slot)
                 with pytest.raises(RuntimeError, match="Inconsistent"):
                     t.remove_adapter(slot=rank)
-                _scores(t, rank, layout.cp)
+                _scores(t)
                 _updates(t, rank)
                 _failed_load(t, rank, root / f"saved-{layout.cp}")
     finally:
@@ -190,3 +230,48 @@ def test_standalone_step_rejects_bad_gradients() -> None:
             sft_step(t, [batch])
         assert not t.optimizer.state and torch.equal(initial, p)
         assert sft_step(t, [batch]).grad_norm > 0
+
+
+@pytest.mark.parametrize("reduction", list(LossReduction))
+@reference_attention()
+def test_masked_update_preserves_momentum(reduction: LossReduction) -> None:
+    model = build_test_gpt_oss(lora_rank=4)
+    ids = torch.arange(6)[None]
+    valid = Microbatch(ids)
+    masked = Microbatch(ids, loss_mask=torch.zeros_like(ids, dtype=torch.bool))
+    with Trainer(model, loss_reduction=reduction) as trainer:
+        trainer.forward_backward(
+            valid, chunk_loss_fn=lambda chunk: chunk.logits.square().sum()
+        )
+        assert trainer.optim_step().updated_slots == (0,)
+        before = _state(trainer, 0)
+
+        def zero(chunk: LossChunk) -> Tensor:
+            return chunk.logits.sum() * 0
+
+        ignored = Microbatch(ids[:, :1], target_ids=torch.tensor([[IGNORE_INDEX]]))
+        trainer.forward_backward(ignored, chunk_loss_fn=zero)
+        trainer.forward_backward(masked, chunk_loss_fn=zero)
+        assert trainer.optim_step(weight_decay=0.1).updated_slots == ()
+        torch.testing.assert_close(_state(trainer, 0), before, atol=0, rtol=0)
+        trainer.forward_backward(valid, chunk_loss_fn=zero)
+        trainer.forward_backward(masked, chunk_loss_fn=zero)
+        metrics = trainer.optim_step()
+        assert metrics.grad_norm == 0 and metrics.updated_slots == (0,)
+        assert any(
+            not torch.equal(a, b)
+            for a, b in zip(before, _state(trainer, 0), strict=True)
+        )
+
+
+@reference_attention()
+def test_standalone_skips_only_the_masked_slot() -> None:
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(4), LoRAConfig(2)])
+    ids = torch.arange(12).view(2, 6)
+    slots = torch.tensor([0, 1])
+    with Trainer(model) as trainer:
+        sft_step(trainer, [Microbatch(ids, adapter_slots=slots)])
+        before = _state(trainer, 1)
+        batch = Microbatch(ids, loss_mask=ids < 6, adapter_slots=slots)
+        assert sft_step(trainer, [batch]).target_tokens == 5
+        torch.testing.assert_close(_state(trainer, 1), before, atol=0, rtol=0)

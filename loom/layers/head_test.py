@@ -6,12 +6,13 @@ from copy import copy, deepcopy
 import pytest
 import torch
 
+from loom import IGNORE_INDEX
 from loom._sft import train_step
 from loom._testing import build_test_gpt_oss
 from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.head import chunked_target_logprobs, finalize_logits
+from loom.layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 
 
 def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
@@ -51,10 +52,10 @@ def test_chunked_candidate_scores_and_gradients_match_full_projection() -> None:
     x = torch.randn(2, 5, 8, requires_grad=True)
     ids = torch.arange(10).view(2, 5)
     labels = torch.stack((ids, ids, ids + 1), dim=-1)
-    labels[1, 1, 2] = -100
+    labels[1, 1, 2] = IGNORE_INDEX
     values = chunked_target_logprobs(x, head, ids, 3, target_ids=labels)
     full = head(x).log_softmax(-1).gather(-1, labels.clamp_min(0))
-    expected = full.masked_fill(labels == -100, 0)
+    expected = full.masked_fill(labels == IGNORE_INDEX, 0)
     torch.testing.assert_close(values, expected)
     upstream = torch.randn_like(values)
     inputs = (x, *head.parameters())
@@ -177,7 +178,9 @@ def test_combined_head_mixed_adapters_and_updated_weights(
             logits = torch.tanh(logits / softcap) * softcap
         expected = (
             torch.nn.functional.cross_entropy(
-                logits.double(), ids.masked_fill(~mask, -100).flatten(), reduction="sum"
+                logits.double(),
+                ids.masked_fill(~mask, IGNORE_INDEX).flatten(),
+                reduction="sum",
             )
             * scale
         )
@@ -217,9 +220,8 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 head,
                 ids,
                 5,
-                target_ids=ids,
-                target_mask=mask,
-                loss_scale=scale,
+                target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
+                head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=scale),
                 vocab_size=vocab_size,
                 softcap=softcap,
                 logit_scale=logit_scale,
@@ -297,7 +299,9 @@ def test_aligned_head_adjoint_clears_invalid_columns() -> None:
     # would give 0 * inf in the softcap derivative without explicit zeroing.
     raw = torch.randn(3, 4104, device="cuda")
     raw[:, 4098:] = torch.nan
-    ids = torch.tensor([[4097, 4097], [0, 3], [-100, -100]], device="cuda")
+    ids = torch.tensor(
+        [[4097, 4097], [0, 3], [IGNORE_INDEX, IGNORE_INDEX]], device="cuda"
+    )
     for labels in (ids[:, :1].contiguous(), ids):
         logits = raw.clone()[:, :4098]
         out = logits.new_empty(labels.shape)
@@ -323,7 +327,14 @@ def test_head_preserves_tiny_confident_target_gradient(lora: bool) -> None:
     x = torch.zeros(1, 1, 32, device="cuda", dtype=torch.bfloat16)
     x[..., 0] = 1
     ids = torch.zeros(1, 1, device="cuda", dtype=torch.long)
-    loss = chunked_target_logprobs(x, head, ids, 1, target_ids=ids, loss_scale=1.0)
+    loss = chunked_target_logprobs(
+        x,
+        head,
+        ids,
+        1,
+        target_ids=ids,
+        head_loss=_HeadLoss(lambda scores, _: -scores.sum()),
+    )
     loss.backward()
     assert loss.item() == pytest.approx(math.log1p(math.exp(-18)), rel=1e-5)
     grad = head.lora_B.weight.grad if isinstance(head, LoRALinear) else head.weight.grad
@@ -349,7 +360,7 @@ def test_linear_head_matches_logprobs_and_nonuniform_adjoints(
     ).requires_grad_(trainable)
     vocab = 2301 if softcap is None else 2187
     ids = torch.randint(vocab, (2, 17), device="cuda")
-    ids[:, 5] = -100
+    ids[:, 5] = IGNORE_INDEX
     x = torch.randn(2, 17, 64, dtype=dtype, device="cuda").requires_grad_()
     other = x.detach().clone().requires_grad_()
     upstream = torch.linspace(-1.5, 2.5, 32, device="cuda").reshape(2, 16)
@@ -428,7 +439,7 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
     x = torch.randn(2, 9, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     ids = torch.randint(251, (2, 9), device="cuda", dtype=torch.int32)
     labels = torch.stack((ids, ids.roll(1, -1), ids), dim=-1)
-    labels[:, 2, 1:] = -100
+    labels[:, 2, 1:] = IGNORE_INDEX
     mask = ids % 3 != 1
     inputs = (x, *head.parameters())
     logits = torch.nn.functional.linear(
@@ -440,7 +451,7 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
     full_grads = torch.autograd.grad(full, inputs, dy)
     full_ref = torch.autograd.grad(logits[..., :251], inputs, dy, retain_graph=True)
     expected = logits[..., :251].log_softmax(-1).gather(-1, labels.clamp_min(0).long())
-    expected = expected.masked_fill(labels == -100, 0)
+    expected = expected.masked_fill(labels == IGNORE_INDEX, 0)
     scores = chunked_target_logprobs(x, head, ids, 5, target_ids=labels, vocab_size=251)
     torch.testing.assert_close(scores, expected, atol=2e-6, rtol=1e-6)
     upstream = torch.randn_like(scores)
@@ -451,9 +462,8 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
         head,
         ids,
         5,
-        target_ids=ids,
-        target_mask=mask,
-        loss_scale=0.125,
+        target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
+        head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=0.125),
         vocab_size=251,
     )
     expected_loss = -expected[..., 0][mask].sum() * 0.125
