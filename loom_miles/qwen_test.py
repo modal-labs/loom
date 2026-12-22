@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from loom.flops import FlopBatch
+from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
 from loom.models.qwen3_5.model import Qwen3_5
@@ -18,6 +20,9 @@ from loom.parallelism import Parallelism
 
 from . import qwen
 from .model import _initialize_lora, _load, _lora
+
+if TYPE_CHECKING:
+    from transformers import Qwen3_5MoeTextConfig
 
 
 @pytest.mark.parametrize(
@@ -122,16 +127,10 @@ def test_qwen4_explicit_targets_leave_recurrent_projections_frozen() -> None:
     assert model.flop_count(batch).backward_weight == 2 * batch.tokens * weights
 
 
-def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
-    miles = pytest.importorskip(
-        "miles.backends.training_utils.weight_update.hf_weight_iterator"
-    )
-    from miles.utils.lora.utils import AdapterSpec
+def _sparse_config() -> Qwen3_5MoeTextConfig:
     from transformers import Qwen3_5MoeTextConfig
 
-    from .weights import LoomWeightIterator
-
-    cfg = Qwen3_5MoeTextConfig(
+    return Qwen3_5MoeTextConfig(
         hidden_size=32,
         head_dim=16,
         num_hidden_layers=2,
@@ -154,21 +153,56 @@ def test_miles_shared_expert_init_and_packed_gdn_export() -> None:
         },
     )
 
-    def policy(interval: tuple[int, int] | None) -> Qwen3_5Moe:
+
+@pytest.mark.parametrize("method", ["normal", "xavier"])
+def test_initialize_lora_redraws_only_shared_expert_factors(method: str) -> None:
+    cfg = _sparse_config()
+
+    def policy(interval: tuple[int, int] | None, alpha: int) -> Qwen3_5Moe:
         model = Qwen3_5Moe.sparse(cfg, interval)
-        model.attach_adapters((LoRAConfig(4),) * 2)
         torch.manual_seed(38)
-        _initialize_lora(model, "xavier")
+        model.attach_adapters((LoRAConfig(4, alpha=alpha),) * 2)
+        _initialize_lora(model, method)
         return model
 
-    full, shard = policy(None), policy((2, 4))
-    for bank, local in zip(full.expert_banks(), shard.expert_banks(), strict=True):
-        assert bank.expert_lora is not None and local.expert_lora is not None
+    plain, full, shard = policy(None, 4), policy(None, 8), policy((2, 4), 8)
+    for bank, local, ref in zip(
+        full.expert_banks(), shard.expert_banks(), plain.expert_banks(), strict=True
+    ):
+        assert bank.expert_lora and local.expert_lora and ref.expert_lora
         for slot in range(2):
             expected = bank.expert_lora.adapter_for_slot(slot)
             actual = local.expert_lora.adapter_for_slot(slot)
-            torch.testing.assert_close(expected.down_A[2:], actual.down_A)
-            torch.testing.assert_close(expected.gate_A, actual.gate_A)
+            unscaled = ref.expert_lora.adapter_for_slot(slot)
+            for name in ExpertLoRA.ZERO_FACTORS:
+                assert (
+                    not getattr(expected, name).any()
+                    and not getattr(actual, name).any()
+                )
+            for name in ExpertLoRA.RANDOM_FACTORS:
+                weight = getattr(expected, name)
+                scale = 2 if name == "down_B" else 1
+                assert weight.count_nonzero()
+                torch.testing.assert_close(
+                    getattr(actual, name), weight, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    weight, scale * getattr(unscaled, name), atol=0, rtol=0
+                )
+
+
+def test_miles_packed_gdn_export() -> None:
+    miles = pytest.importorskip(
+        "miles.backends.training_utils.weight_update.hf_weight_iterator"
+    )
+    from miles.utils.lora.utils import AdapterSpec
+
+    from .weights import LoomWeightIterator
+
+    full = Qwen3_5Moe.sparse(_sparse_config(), None)
+    full.attach_adapters((LoRAConfig(4),) * 2)
+    torch.manual_seed(38)
+    _initialize_lora(full, "xavier")
     iterator = LoomWeightIterator.build(
         Namespace(update_weight_buffer_size=4096),
         full,

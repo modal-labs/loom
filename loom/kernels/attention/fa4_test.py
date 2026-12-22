@@ -256,7 +256,7 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     )
     with torch.no_grad():
         for name, p in model.named_parameters():
-            if "lora_B." in name or (".expert_lora." in name and name.endswith("_B")):
+            if "lora_B." in name or name.endswith((".gate_B", ".up_B", ".down_A")):
                 p.normal_(std=0.01)
     configure_gpt_oss_training(
         model, activation_checkpointing=ActivationCheckpointing.LAYER

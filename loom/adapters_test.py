@@ -86,19 +86,21 @@ def test_adamw_settings_last_for_one_adapters_update() -> None:
 def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
     torch.manual_seed(43)
     serial = build_test_gpt_oss(lora_adapters=[LoRAConfig(4)])
-    with torch.no_grad():
-        for p in serial.parameters():
-            if p.requires_grad:
-                p.normal_(0, 0.03)
-    model = deepcopy(serial)
-    model.lora_adapters = (LoRAConfig(4, alpha=16),)
+    torch.manual_seed(43)
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(4, alpha=16)])
     model.base_model_name_or_path = "fixtures/base"
     outputs = [
         n for n, p in serial.named_parameters() if n.endswith(("_B", "_B.weight"))
     ]
-    with torch.no_grad():
-        for name in outputs:
-            model.get_parameter(name).mul_(4)
+    # Live down_B is already random and scaled at initialization.
+    assert any(
+        n.endswith(".down_B") and serial.get_parameter(n).count_nonzero()
+        for n in outputs
+    )
+    for name in outputs:
+        torch.testing.assert_close(
+            model.get_parameter(name), 4 * serial.get_parameter(name), atol=0, rtol=0
+        )
     leaves = [p for p in serial.parameters() if p.requires_grad]
     adam = torch.optim.AdamW(leaves, lr=1e-3, eps=EPS, weight_decay=0.3)
     with Trainer(model) as trainer:
@@ -132,12 +134,14 @@ def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
         config = json.loads((tmp_path / "adapter/loom_adapter_config.json").read_text())
         assert (config["r"], config["lora_alpha"]) == (4, 16)
         saved = load_file(tmp_path / "adapter/loom_adapter.safetensors")
-        torch.testing.assert_close(
-            saved["lm_head.lora_B.weight"],
-            live["lm_head.lora_B.weight"] / 4,
-            atol=0,
-            rtol=0,
-        )
+        for key, param in (
+            ("lm_head.lora_B.weight", "lm_head.lora_B.weight"),
+            (
+                "model.layers.0.mlp.experts.down_proj.lora_B.weight",
+                "model.layers.0.mlp.experts.expert_lora.down_B",
+            ),
+        ):
+            torch.testing.assert_close(saved[key], live[param] / 4, atol=0, rtol=0)
         with torch.no_grad():
             for p in model.parameters():
                 if p.requires_grad:
@@ -160,6 +164,19 @@ def test_mixed_alphas_scale_each_expert_and_dense_factor_once() -> None:
     }
     assert set(expected.values()) == {0.5, 4.0}
     assert scaled_factors(model) == expected
+
+
+def test_add_adapter_scales_random_down_b() -> None:
+    model = build_test_gpt_oss(max_lora_rank=6, num_adapters=2)
+    with Trainer(model) as trainer:
+        trainer.add_adapter(LoRAConfig(4, alpha=4), slot=0, seed=7)
+        trainer.add_adapter(LoRAConfig(4, alpha=16), slot=1, seed=7)
+    bank = model.expert_banks()[0].expert_lora
+    assert bank is not None
+    plain, scaled = bank.adapter_for_slot(0), bank.adapter_for_slot(1)
+    assert not scaled.down_A.any() and not scaled.down_B[:, 4:].any()
+    assert plain.down_B[:, :4].count_nonzero()
+    torch.testing.assert_close(scaled.down_B, 4 * plain.down_B, atol=0, rtol=0)
 
 
 def test_reuse_preserves_other_adapter_and_rejects_bad_snapshot(tmp_path: Path) -> None:

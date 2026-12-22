@@ -211,8 +211,9 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     for full, shard in zip(loaded.expert_banks(), local.expert_banks(), strict=True):
         assert full.expert_lora is not None and shard.expert_lora is not None
         torch.testing.assert_close(
-            shard.expert_lora.down_A, full.expert_lora.down_A[start:end], atol=0, rtol=0
+            shard.expert_lora.down_B, full.expert_lora.down_B, atol=0, rtol=0
         )
+        assert not shard.expert_lora.down_A.any()
 
 
 @pytest.mark.gpu(sm=(100, 103))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import sqrt
 from typing import TYPE_CHECKING
 
 import pytest
@@ -7,6 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
+from loom.layers.expert_lora import ExpertLoRA
 from loom.models.gpt_oss.packed import PackedExperts
 
 if TYPE_CHECKING:
@@ -72,15 +74,19 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
     scores = torch.randn(indices.shape, dtype=dtype).requires_grad_()
     base = bank(x, indices, scores).detach()
     bank.attach_lora((3,))
-    torch.testing.assert_close(bank(x, indices, scores), base)
+    torch.testing.assert_close(bank(x, indices, scores), base, rtol=0, atol=0)
     ad = bank.expert_lora
     assert ad is not None
     assert sum(p.numel() for p in ad.parameters()) == 3 * 3 * (32 + 5 * 64)
     assert all(p.dtype == torch.float32 and p.requires_grad for p in ad.parameters())
     assert all(not p.requires_grad for p in bank.parameters(recurse=False))
+    bound = 1 / sqrt(config.hidden_size)
+    for factor in (ad.gate_A, ad.up_A, ad.down_B):
+        assert factor.count_nonzero() and factor.abs().max().item() <= bound
     with torch.no_grad():
-        for b in (ad.gate_B, ad.up_B, ad.down_B):
-            b.normal_(std=0.1)
+        for factor in (ad.gate_B, ad.up_B, ad.down_A):
+            assert not factor.any()
+            factor.normal_(std=0.1)
     wanted = reference_forward(bank, x, indices, scores)
     actual = bank(x, indices, scores)
     probe = torch.randn_like(x)
@@ -95,3 +101,43 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
         assert grad.abs().sum()
         if p.ndim == 3:
             assert torch.count_nonzero(grad[4]) == 0
+
+
+def test_training_one_expert_leaves_unrouted_expert_at_base() -> None:
+    transformers = pytest.importorskip("transformers")
+    from .experts import DenseExperts
+
+    torch.manual_seed(23)
+    config = transformers.GptOssConfig(
+        hidden_size=32, intermediate_size=48, num_local_experts=2
+    )
+    bank = DenseExperts(config, torch.float32).requires_grad_(False)
+    with torch.no_grad():
+        for p in bank.parameters():
+            p.normal_(std=0.05)
+
+    def route(expert: int) -> torch.Tensor:
+        return bank(x, torch.full((6, 1), expert), torch.ones(6, 1))
+
+    x, probe = torch.randn(2, 6, 32).unbind()
+    base = [route(expert).detach() for expert in range(2)]
+    bank.attach_lora((3,))
+    ad = bank.expert_lora
+    assert ad is not None
+    optimizer = torch.optim.AdamW(ad.parameters(), lr=0.01, weight_decay=0.1)
+    for step in range(3):
+        optimizer.zero_grad()
+        (route(0) * probe).sum().backward()
+        assert ad.down_B.grad is not None and bool(ad.down_B.grad.any()) == (step > 0)
+        optimizer.step()
+    assert not torch.equal(route(0), base[0])
+    torch.testing.assert_close(route(1), base[1], rtol=0, atol=0)
+
+    # Once routed, the previously idle expert receives gradients and updates.
+    optimizer.zero_grad()
+    (route(1) * probe).sum().backward()
+    for name in ExpertLoRA.ZERO_FACTORS:
+        grad = ad.get_parameter(name).grad
+        assert grad is not None and grad[1].any() and not grad[0].any(), name
+    optimizer.step()
+    assert not torch.equal(route(1), base[1])

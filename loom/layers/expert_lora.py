@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 from typing import cast
 
 import torch
@@ -13,8 +13,24 @@ from .adapter_routing import ExpertBatch, current_adapter_routing, expert_batch
 from .linear import active_factor, stack_factors
 
 
+def _positive(scale: float) -> bool:
+    return (
+        type(scale) in (int, float)
+        and isfinite(scale)
+        and 0 < scale <= torch.finfo(torch.float32).max
+    )
+
+
 class ExpertLoRA(nn.Module):
-    """One FP32 factor pair per projection. A maps in -> rank and B maps rank -> out."""
+    """One FP32 factor pair per projection. A maps in -> rank and B maps rank -> out.
+
+    Shared hidden-side factors start random and per-expert factors start at
+    zero. An expert's update stays zero until tokens are routed to it, yet its
+    first gradients are already nonzero.
+    """
+
+    ZERO_FACTORS = ("gate_B", "up_B", "down_A")
+    RANDOM_FACTORS = ("gate_A", "up_A", "down_B")
 
     def __init__(
         self,
@@ -27,6 +43,7 @@ class ExpertLoRA(nn.Module):
         gated: bool = True,
         num_adapters: int = 1,
         slot_ranks: tuple[int, ...] | None = None,
+        slot_scales: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
         if num_adapters < 1:
@@ -35,36 +52,70 @@ class ExpertLoRA(nn.Module):
         ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
         if len(ranks) != num_adapters or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
+        scales = (1.0,) * num_adapters if slot_scales is None else slot_scales
+        if len(scales) != num_adapters or not all(map(_positive, scales)):
+            raise ValueError("Expected one positive expert adapter scale per slot")
         rank = ranks[0]
         self.rank = rank
 
-        def factor(*shape: int, zero: bool = False) -> nn.Parameter:
-            allocate = torch.zeros if zero else torch.empty
-            return nn.Parameter(allocate(shape, device=device, dtype=torch.float32))
+        def factor(*shape: int) -> nn.Parameter:
+            return nn.Parameter(torch.empty(shape, device=device, dtype=torch.float32))
 
         self.gated = gated
         if gated:
             self.gate_A = factor(rank, hidden)
-            nn.init.uniform_(self.gate_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
         self.up_A = factor(rank, hidden)
         if gated:
-            self.gate_B = factor(experts, intermediate, rank, zero=True)
-        self.up_B = factor(experts, intermediate, rank, zero=True)
+            self.gate_B = factor(experts, intermediate, rank)
+        self.up_B = factor(experts, intermediate, rank)
         self.down_A = factor(experts, rank, intermediate)
-        self.down_B = factor(hidden, rank, zero=True)
-        nn.init.uniform_(self.up_A, -1 / sqrt(hidden), 1 / sqrt(hidden))
-        nn.init.uniform_(self.down_A, -1 / sqrt(intermediate), 1 / sqrt(intermediate))
+        self.down_B = factor(hidden, rank)
+        self.reset_factors(scale=scales[0])
 
         if not rank:
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
-            ExpertLoRA(hidden, intermediate, experts, r, device, gated=gated)
-            for r in ranks[1:]
+            ExpertLoRA(
+                hidden,
+                intermediate,
+                experts,
+                r,
+                device,
+                gated=gated,
+                slot_scales=(s,),
+            )
+            for r, s in zip(ranks[1:], scales[1:], strict=True)
         )
 
     @property
     def lora_alpha(self) -> int:
         return self.rank
+
+    @torch.no_grad()
+    def reset_factors(
+        self, *, scale: float, generator: torch.Generator | None = None
+    ) -> None:
+        """Zero this slot, then draw its shared factors within 1 / sqrt(hidden).
+
+        Like every B factor, down_B stores alpha / rank. Each factor stays zero
+        beyond the logical rank.
+        """
+        if not _positive(scale):
+            raise ValueError("Expected a positive expert adapter scale")
+        for weight in self.parameters(recurse=False):
+            weight.zero_()
+        if not self.rank:
+            return
+        bound = 1 / sqrt(self.up_A.size(-1))
+        for name in self.RANDOM_FACTORS:
+            if name == "gate_A" and not self.gated:
+                continue
+            axis = -2 if name.endswith("_A") else -1
+            active_factor(getattr(self, name), self.rank, axis).uniform_(
+                -bound, bound, generator=generator
+            )
+        if scale != 1:
+            active_factor(self.down_B, self.rank, -1).mul_(scale)
 
     def adapter_for_slot(self, slot: int) -> ExpertLoRA:
         if not 0 <= slot < self.num_adapters:
