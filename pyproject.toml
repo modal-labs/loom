@@ -12,7 +12,7 @@ requires-python = ">=3.13"
 dependencies = [
     "torch==2.15.0",
     "triton; sys_platform == 'linux'",
-    "transformers>=5.19,<6",
+    "transformers>=5.25.0,<6",
     "accelerate==1.12.0",
     "numpy>=1.26",
     "safetensors>=0.4.3",
