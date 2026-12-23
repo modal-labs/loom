@@ -2,6 +2,28 @@
 
 ## Latest
 
+### 0.3.1 (2026-12-23)
+
+- MoE CUDA graphs now use 1,024-token buckets for both LoRA and full
+  fine-tuning. Previously, full fine-tuning and some single-GPU LoRA would
+  repeatedly capture graphs on different microbatch lengths.
+  Multi-LoRA EP was already correct and is unaffected by this fix.
+- DeepSeek V4.1 Flash, Flash-1017 and Flash-1214 now use MXFP4 weights
+  and MXFP8 activations (W4A8) for routed experts, following the
+  recommended serving quantization. Input gradients still use MXFP8.
+- New expert LoRA adapters initialize all per-expert factors to zero.
+  Training one expert no longer changes the output of experts that have
+  never received a token.
+
+  | Matrix   | Ownership  | Before | After      |
+  | -------- | ---------- | ------ | ---------- |
+  | `gate_A` | Shared     | Random | Random     |
+  | `gate_B` | Per expert | Zero   | Zero       |
+  | `up_A`   | Shared     | Random | Random     |
+  | `up_B`   | Per expert | Zero   | Zero       |
+  | `down_A` | Per expert | Random | **Zero**   |
+  | `down_B` | Shared     | Zero   | **Random** |
+
 ### 0.3.0 (2026-12-21)
 
 **Trainer APIs and chunked loss functions**
@@ -67,6 +89,8 @@
 - Older Mistral 5 PEFT adapters with MLP weights lack the routed expert
   weights now required by `train_mlp=True`.
 
+## 0.2
+
 ### 0.2.0 (2026-12-18)
 
 - Train LoRA adapters for Mistral 5
@@ -79,6 +103,8 @@
 - MoE layers use less memory for saved activations during full fine-tuning
   and multi-LoRA training. With expert parallelism, experts on the same GPU
   can share reads of a token's input and output gradient.
+
+## 0.1
 
 ### 0.1.0 (2026-12-17)
 
