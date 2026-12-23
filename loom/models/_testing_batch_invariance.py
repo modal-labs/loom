@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig, Qwen3Config
 
 from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import small_mistral5_config, small_muse_glimmer_config
@@ -57,8 +58,6 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
 
 
 def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
-    from transformers import Qwen3Config
-
     from .qwen3.model import Qwen3
 
     torch.manual_seed(303)
@@ -135,16 +134,12 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
         },
     )
     if name == "qwen3.5":
-        from transformers import Qwen3_5TextConfig
-
         from .qwen3_5.model import Qwen3_5
 
         model = Qwen3_5.dense(Qwen3_5TextConfig(**common, intermediate_size=1024))
     elif name == "qwen4":
         model = _qwen4()
     else:
-        from transformers import Qwen3_5MoeTextConfig
-
         config = Qwen3_5MoeTextConfig(
             **common,
             num_experts=8,
