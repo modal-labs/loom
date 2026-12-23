@@ -77,6 +77,12 @@ class _ReferencePacked(Function):
 def _activation(
     gu: Tensor, delta_gate: Tensor | None, delta_up: Tensor | None, activation: str
 ) -> Tensor:
+    # Scoring must round LoRA residuals to BF16 before applying the same
+    # FP32 gate as the checkpointed training kernel.
+    if gu.is_cuda and gu.dtype == torch.bfloat16 and gu.numel():
+        from ..activation.gated import gated_activation
+
+        return gated_activation(gu, delta_gate, delta_up, activation=activation)
     g, u = gu[:, ::2], gu[:, 1::2]
     if delta_gate is not None:
         assert delta_up is not None
@@ -96,9 +102,6 @@ def _activation(
             (4 * torch.tanh(g / 4)) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
         ).to(gu.dtype)
     raise ValueError(f"unknown MoE activation {activation}")
-
-
-_activation_cuda = torch.compile(_activation, fullgraph=True)
 
 
 def _reference_projection(
@@ -158,8 +161,7 @@ def torch_mlp(
             gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=ends
         )
     else:
-        gate_fn = _activation_cuda if gu.is_cuda else _activation
-        act = gate_fn(gu, *(deltas or (None, None)), activation)
+        act = _activation(gu, *(deltas or (None, None)), activation)
     y = _reference_projection(act, down, ends)
     if down_bias is not None:
         y = y + _bias_rows(down_bias, ids).to(y.dtype)

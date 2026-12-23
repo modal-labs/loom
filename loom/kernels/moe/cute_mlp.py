@@ -75,8 +75,14 @@ def _project(
 ) -> Tensor:
     from quack.gemm_interface import gemm_tuned
 
+    if residual is not None:
+        from ..quack import bf16_residual
+
+        return bf16_residual(
+            x, weights, residual, cu_seqlens_m=cu, config=config, tuned=False
+        )["D"]
     out = x.new_empty((x.size(0), weights.size(-1)))
-    gemm_tuned.fn(x, weights, out, C=residual, cu_seqlens_m=cu, config=config)
+    gemm_tuned.fn(x, weights, out, cu_seqlens_m=cu, config=config)
     return out
 
 
@@ -108,13 +114,7 @@ class _ExpertProjection(Function):
             cu,
         )
         weights = _values(bank).mT
-        if residual is not None:
-            from ..quack import bf16_residual
-
-            return bf16_residual(
-                rows, weights, residual, cu_seqlens_m=cu, config=config, tuned=False
-            )["D"]
-        if waves:
+        if waves and residual is None:
             from .peer.gate import gate_mm
             from .peer.pipeline import project_waves
 
@@ -122,7 +122,7 @@ class _ExpertProjection(Function):
                 gate_mm(x, weights, local, out)
 
             return project_waves(rows, weights.size(-1), waves, project)
-        return _project(rows, weights, cu, config)
+        return _project(rows, weights, cu, config, residual)
 
     @staticmethod
     def backward(ctx: _ExpertProjectionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
