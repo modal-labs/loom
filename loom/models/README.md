@@ -83,7 +83,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 194.8 / 206.1 | 18.87% | 5,510 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.0 / 216.4 | 18.25% | 5,309 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 215.0 / 234.1 | 27.38% | 2,922 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.5 | 21.72% | 666 |
@@ -237,9 +237,10 @@ the text architecture but use different chat templates. All require Blackwell an
 Adapters cover `wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, shared and routed experts,
 and the output head. The compressor, indexer, router, mHC and Engram stay frozen.
 
-Loom decodes 32×32 FP8 dense weights to BF16 at load time. Routed experts
-use MXFP4 forward and MXFP8 input gradients. Each host shares **189 GiB
-of pinned memory** for the MXFP8 Engram tables.
+Loom decodes 32×32 FP8 dense weights to BF16 at load time. The routed
+gate, up and down projections use MXFP4 weights and MXFP8 activations
+(W4A8) with MXFP8 input gradients. Each host shares **189 GiB of pinned
+memory** for the MXFP8 Engram tables.
 
 ## Kimi K2.6 NVFP4 ([#18](https://github.com/modal-labs/loom/pull/18))
 

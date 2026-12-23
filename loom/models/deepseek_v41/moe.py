@@ -90,6 +90,7 @@ class MoE(nn.Module):
             c.n_routed_experts,
             expert_range,
             activation=MoEActivation.CLAMPED_SWIGLU,
+            activation_format=DType.MXFP8,
         )
 
     def forward(
