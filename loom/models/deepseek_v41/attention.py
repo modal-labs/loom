@@ -277,8 +277,6 @@ class Indexer(nn.Module):
 
 def _grouped_update(layer: LoRALinear, x: Tensor, base: Tensor) -> Tensor:
     """Add a block-diagonal projection's adapter: A is shared and B has one block per group."""
-    if layer._has_overrides():
-        raise ValueError("Grouped adapters compute in the activation dtype")
     groups = x.size(1)
     routing = current_adapter_routing()
     if routing is None or not x.numel():

@@ -90,9 +90,7 @@ def parse_args() -> argparse.Namespace:
     )
     add_parallelism_arguments(parser)
     add_training_arguments(parser)
-    parser.add_argument(
-        "--dtype", choices=["auto", "fp32", "fp16", "bf16"], default="auto"
-    )
+    parser.add_argument("--dtype", choices=["auto", "fp32", "bf16"], default="auto")
     parser.add_argument(
         "--peak-tflops",
         type=float,
@@ -475,7 +473,7 @@ def _benchmark(
     base_format = DType.BF16 if args.dtype == "auto" else DType(args.dtype)
     dtype = base_format.as_torch()
     if args.model in PRESETS and device.type == "cuda" and dtype == torch.float32:
-        raise ValueError("Loom attention requires BF16 or FP16 activations")
+        raise ValueError("Loom presets require BF16 activations on CUDA")
     torch.manual_seed(args.seed)
     model = build_model(
         args.model,

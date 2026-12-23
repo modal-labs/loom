@@ -80,15 +80,8 @@ def supports_head_projection(
             states.dtype == torch.bfloat16
             and head.bias is None
             and not head.weight.requires_grad
-            and all(
-                dtype == states.dtype
-                for i in range(head.num_adapters)
-                for dtype in head.adapter_for_slot(i).compute_dtypes.values()
-            )
         )
-    return states.dtype in (torch.bfloat16, torch.float16) and (
-        not isinstance(head, Linear) or not head.compute_dtypes
-    )
+    return states.dtype in (torch.bfloat16, torch.float16)
 
 
 def project_head(

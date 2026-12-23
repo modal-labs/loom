@@ -18,10 +18,8 @@ def test_replay_respects_down_projection_hooks_and_precision() -> None:
     assert trainable_bf16_weight(down) is down.weight
     with down.register_forward_hook(lambda module, args, out: out):
         assert trainable_bf16_weight(down) is None
-    down.compute_dtypes["weight"] = torch.float32
-    assert trainable_bf16_weight(down) is None
-    down.compute_dtypes.clear()
     assert trainable_bf16_weight(down.requires_grad_(False)) is None
+    assert trainable_bf16_weight(Linear(16, 8, bias=False, dtype=torch.float32)) is None
 
 
 def _projection(k: int, n: int, fp8: bool) -> nn.Linear:

@@ -118,6 +118,7 @@ def test_phase_trace_cli_passes_real_lengths(
 @pytest.mark.parametrize(
     ("options", "message"),
     [
+        (["--dtype", "fp16"], "invalid choice: 'fp16'"),
         (["--device", "cpu"], "unrecognized arguments: --device"),
         (["--trace-mode", "phases"], "--trace-dir"),
         (["--trace-dir", ".", "--trace-mode", "phases", "--trace-stacks"], "operators"),
