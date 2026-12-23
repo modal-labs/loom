@@ -6,8 +6,8 @@
 
 - MoE CUDA graphs now use 1,024-token buckets for both LoRA and full
   fine-tuning. Previously, full fine-tuning and some single-GPU LoRA would
-  repeatedly capture graphs on different microbatch lengths (multi-LoRA EP
-  is unaffected).
+  repeatedly capture graphs on different microbatch lengths.
+  Multi-LoRA EP was already correct and is unaffected by this fix.
 - DeepSeek V4.1 Flash, Flash-1017 and Flash-1214 now use MXFP4 weights
   and MXFP8 activations (W4A8) for routed experts. Input gradients still
   use MXFP8.
