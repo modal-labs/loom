@@ -75,6 +75,7 @@ def _project(
 ) -> Tensor:
     from quack.gemm_interface import gemm_tuned
 
+    # LoRA update path
     if residual is not None:
         from ..quack import bf16_residual
 
