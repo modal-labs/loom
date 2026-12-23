@@ -5,8 +5,8 @@ import torch
 
 from loom.kernels.attention.relative.attention_test import reference_attention
 
-from .attention import Attention, Sequence
-from .checkpoint import Inkling2Config
+from .attention import Attention, Sequence, normalize_projections
+from .checkpoint import PRESETS, Inkling2Config
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -56,6 +56,49 @@ def test_packed_attention_matches_independent_documents(local: bool) -> None:
             torch.autograd.grad(packed, variables, grad),
             torch.autograd.grad(expected, variables, grad),
         )
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("local", [True, False])
+def test_projection_normalization(local: bool) -> None:
+    config = PRESETS["inkling-2-small"].config
+    torch.manual_seed(4)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+
+    inputs = tuple(
+        (rand(1, 257, width) * 2).requires_grad_() for width in (6144, 1024, 1024, 768)
+    )
+    q_gain, r_gain = rand(48, 128), rand(48, 16)
+    positions = None if local else torch.arange(257, device="cuda")[None] + 10000
+    packed = normalize_projections(*inputs, q_gain, r_gain, positions, config)
+
+    # Inductor changed the 16-wide relative clip reduction for row 162
+    # when it was decoded alone. Exercise the actual singleton shape.
+    row = slice(162, 163)
+    with torch.no_grad():
+        single = normalize_projections(
+            *(x[:, row] for x in inputs),
+            q_gain,
+            r_gain,
+            None if positions is None else positions[:, row],
+            config,
+        )
+    for x, y in zip(packed, single, strict=True):
+        assert torch.equal(x[:, row].view(torch.int16), y.view(torch.int16))
+
+    # Trainable gains use the PyTorch reference.
+    ref = normalize_projections(
+        *inputs, q_gain.requires_grad_(), r_gain.requires_grad_(), positions, config
+    )
+    dy = tuple(torch.randn_like(x) for x in packed)
+    for x, y in zip(
+        (*packed, *torch.autograd.grad(packed, inputs, dy)),
+        (*ref, *torch.autograd.grad(ref, inputs, dy)),
+        strict=True,
+    ):
+        assert (x.float() - y.float()).norm() < 0.001 * y.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)
