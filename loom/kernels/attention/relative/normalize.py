@@ -159,6 +159,11 @@ class NormalizeProjections(Function):
         positions: Tensor | None,
         params: _Params,
     ) -> _Projections:
+        assert q.is_cuda
+        assert not q_gain.requires_grad and not r_gain.requires_grad
+        assert q.size(-1) == k.size(-1) == 128 and r.size(-1) == 16
+        assert q.shape[:-1] == r.shape[:-1] and k.shape == v.shape
+        assert q.shape[:2] == k.shape[:2]
         ctx.params = params
         ctx.save_for_backward(q, k, v, r, q_gain, r_gain, positions)
         return _run(q, k, v, r, q_gain, r_gain, positions, params)

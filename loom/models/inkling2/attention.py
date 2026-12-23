@@ -104,12 +104,6 @@ class _DynamicConv(nn.Module):
         return _convolve_shard(x, positions, self.static_w, dynamic, context_parallel)
 
 
-def _clip(x: Tensor, limit: float, gain: Tensor | None = None) -> Tensor:
-    values = x.float() if gain is None else x.float() * gain.float()
-    length = torch.linalg.vector_norm(values, dim=-1, keepdim=True)
-    return (values * (limit / (length + 1e-6)).clamp_max(1)).to(x.dtype)
-
-
 class _ClipScale(nn.Module):
     def __init__(self, heads: int, dim: int) -> None:
         super().__init__()
@@ -127,48 +121,24 @@ def normalize_projections(
     config: Inkling2Config,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     kv_shape = (config.num_key_value_heads, config.head_dim)
-    limit = config.qk_l2_clip_threshold
-    query = query.unflatten(-1, query_scale.shape)
-    key, value = key.unflatten(-1, kv_shape), value.unflatten(-1, kv_shape)
-    relative = relative.unflatten(-1, relative_scale.shape)
-    if (
-        query.is_cuda
-        and not query_scale.requires_grad
-        and not relative_scale.requires_grad
-        and config.head_dim == 128
-        and config.d_rel == 16
-    ):
-        if positions is not None:
-            positions = positions.expand(query.shape[:2]).contiguous()
-        return NormalizeProjections.apply(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            relative.contiguous(),
-            query_scale.contiguous(),
-            relative_scale.contiguous(),
-            positions,
-            (
-                limit,
-                config.rel_l2_clip_threshold,
-                config.rms_norm_eps,
-                config.log_scaling_n_floor,
-                config.log_scaling_alpha,
-            ),
-        )
-    key = _clip(key, limit)
-    value = F.rms_norm(value.float(), (config.head_dim,), eps=config.rms_norm_eps).to(
-        value.dtype
-    )
-    query = _clip(query, limit, query_scale)
-    relative = _clip(relative, config.rel_l2_clip_threshold, relative_scale)
     if positions is not None:
-        # Global layers round both projections to BF16 before applying tau.
-        ratio = (positions + 1).float() / config.log_scaling_n_floor
-        tau = (1 + config.log_scaling_alpha * ratio.clamp_min(1).log())[..., None, None]
-        query = (query.float() * tau).to(query.dtype)
-        relative = (relative.float() * tau).to(relative.dtype)
-    return query, key, value, relative
+        positions = positions.expand(query.shape[:2]).contiguous()
+    return NormalizeProjections.apply(
+        query.unflatten(-1, query_scale.shape).contiguous(),
+        key.unflatten(-1, kv_shape).contiguous(),
+        value.unflatten(-1, kv_shape).contiguous(),
+        relative.unflatten(-1, relative_scale.shape).contiguous(),
+        query_scale.contiguous(),
+        relative_scale.contiguous(),
+        positions,
+        (
+            config.qk_l2_clip_threshold,
+            config.rel_l2_clip_threshold,
+            config.rms_norm_eps,
+            config.log_scaling_n_floor,
+            config.log_scaling_alpha,
+        ),
+    )
 
 
 class _RelativeLogits(nn.Module):

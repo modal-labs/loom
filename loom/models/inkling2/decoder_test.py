@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,6 +15,7 @@ from torch.utils.checkpoint import checkpoint
 from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.attention_test import reference_attention
+from loom.kernels.attention.relative.normalize import NormalizeProjections
 from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
@@ -23,7 +26,20 @@ from .model import Inkling2
 from .moe import MoE, _Experts
 
 
-@reference_attention()
+@contextmanager
+def _decoder_attention() -> Generator[None]:
+    # These tiny CPU fixtures exercise decoder routing and context exchange.
+    # Leave the projections unchanged in place of the CUDA normalization.
+    with (
+        reference_attention(),
+        patch.object(
+            NormalizeProjections, "apply", lambda q, k, v, r, *_: (q, k, v, r)
+        ),
+    ):
+        yield
+
+
+@_decoder_attention()
 def _check_packed_decoder(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(12)
@@ -129,7 +145,7 @@ def _small_config() -> Inkling2Config:
     )
 
 
-@reference_attention()
+@_decoder_attention()
 @patch.object(
     _Experts,
     "operand",
@@ -173,7 +189,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
         decoder.middle_cycle_cross_pass_queries.requires_grad_(),
         decoder.middle_cycle_cross_pass_kv_queries.requires_grad_(),
     )
-    with reference_attention():
+    with _decoder_attention():
         expected = decoder(ids, positions)
         # Features replace normalized text rows unchanged, including their scale.
         features = torch.full((2, config.hidden_size), 0.25)
