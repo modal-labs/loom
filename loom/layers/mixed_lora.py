@@ -94,7 +94,6 @@ def mixed_mlp(
     """Wide projections use expert groups. LoRA uses (expert, adapter) subgroups."""
     from ..kernels.moe.torch_mlp import (
         _activation,
-        _activation_cuda,
         _reference_projection,
         empty_expert_output,
         is_native_weight,
@@ -155,8 +154,7 @@ def mixed_mlp(
             ends=adapter_ends,
         )
     else:
-        gate_fn = _activation_cuda if rows.is_cuda else _activation
-        act = gate_fn(pre, dg, du, activation)
+        act = _activation(pre, dg, du, activation)
         z = None
     if z is None:
         z = grouped_linear(act, down_a, adapter_ends, use_cute=True)

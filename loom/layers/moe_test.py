@@ -132,6 +132,11 @@ def test_frozen_moe_replay_saves_and_gradients(backend: str) -> None:
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
         actual = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    # All LoRA factors are nonzero, as after an update. A zero down-A
+    # hides the difference between adding to BF16 and FP32 projections.
+    with torch.no_grad():
+        scored = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    assert torch.equal(scored.view(torch.int16), actual.view(torch.int16))
     rows = ids.numel()
     assert (torch.float8_e4m3fn, (rows, 2 * i)) in saved
     assert (torch.uint8, (rows, 2 * i // 32)) in saved
