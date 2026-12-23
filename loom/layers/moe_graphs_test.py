@@ -287,6 +287,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             old = graphs.buckets[1024][0].forward
             state.load_state_dict(saved)
             assert graphs.buckets[1024][0].forward is not old
+            del old  # Release the captured NCCL communicator before teardown.
             trainer.forward_backward(batch(2048))
             trainer.optim_step()
             model.reserve_peer_workspace(1100)
