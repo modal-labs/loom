@@ -15,6 +15,15 @@
   Training one expert no longer changes the output of experts that have
   never received a token.
 
+  | Matrix   | Ownership  | Before | After      |
+  | -------- | ---------- | ------ | ---------- |
+  | `gate_A` | Shared     | Random | Random     |
+  | `gate_B` | Per expert | Zero   | Zero       |
+  | `up_A`   | Shared     | Random | Random     |
+  | `up_B`   | Per expert | Zero   | Zero       |
+  | `down_A` | Per expert | Random | **Zero**   |
+  | `down_B` | Shared     | Zero   | **Random** |
+
 ### 0.3.0 (2026-12-21)
 
 **Trainer APIs and chunked loss functions**
