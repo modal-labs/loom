@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -162,13 +162,6 @@ PRESETS = {
         intermediate_size=12288,
         num_hidden_layers=32,
     ),
-    "qwen3.5-9b-base": Qwen3_5Preset(
-        "Qwen/Qwen3.5-9B-Base",
-        "68c46c4b3498877f3ef123c856ecfde50c39f404",
-        hidden_size=4096,
-        intermediate_size=12288,
-        num_hidden_layers=32,
-    ),
     "qwen3.5-27b": Qwen3_5Preset(
         "Qwen/Qwen3.5-27B",
         "81a287ca484a5e71148f5beb7f367bb5286d70f9",
@@ -225,3 +218,16 @@ PRESETS = {
         num_experts_per_tok=10,
     ),
 }
+
+# Base checkpoints share the corresponding post-trained model's layout.
+for _name, _revision in {
+    "qwen3.5-0.8b": "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68",
+    "qwen3.5-2b": "b1485b2fa6dfa1287294f269f5fb618e03d52d7c",
+    "qwen3.5-4b": "1001bb4d826a52d1f399e183466143f4da7b741b",
+    "qwen3.5-9b": "68c46c4b3498877f3ef123c856ecfde50c39f404",
+    "qwen3.5-35b-a3b": "0f0813072d2358973511097385626f21fcb6d422",
+}.items():
+    _preset = PRESETS[_name]
+    PRESETS[f"{_name}-base"] = replace(
+        _preset, checkpoint=f"{_preset.checkpoint}-Base", revision=_revision
+    )
