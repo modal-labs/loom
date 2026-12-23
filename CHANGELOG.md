@@ -2,6 +2,17 @@
 
 ## Latest
 
+### 0.3.2 (2026-12-23)
+
+- Added `inkling-2-mini-base` and four Qwen3.5 Base presets
+  (`qwen3.5-0.8b-base`, `qwen3.5-2b-base`, `qwen3.5-4b-base` and
+  `qwen3.5-35b-a3b-base`).
+- GPT-OSS-20B and 120B now use MXFP4 weights and MXFP8 activations
+  (W4A8) for routed experts during LoRA training on Blackwell instead of
+  W4A4. This aligns their recipe with inference serving.
+- Remove `expert_weights` from `build_model()` and `expert_compute` from
+  `TrainingConfig()`. These were legacy options that only affected GPT-OSS.
+
 ### 0.3.1 (2026-12-23)
 
 - MoE CUDA graphs now use 1,024-token buckets for both LoRA and full
