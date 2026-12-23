@@ -51,7 +51,7 @@ class Inkling2(RoutedModel):
         super().__init__()
         self.image_feature_width = config.hidden_size
         self.vocab_size = config.unpadded_vocab_size
-        self.pad_token_id = 199999
+        self.pad_token_id = config.pad_token_id
         self.max_seq_len = config.model_max_length
         self.logit_softcap = config.final_logit_softcapping
         # Keep Spindle's native adapter paths, including model.llm.unembed.

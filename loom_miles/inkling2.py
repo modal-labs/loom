@@ -7,7 +7,6 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from loom.models.inkling2 import Inkling2
 
-PRESET_BY_TYPE = {"inkling2_loop": "inkling-2-mini", "inkling2": "inkling-2-small"}
 ATTENTION = tuple(
     f"model.llm.layers.*.attn.{name}" for name in Inkling2.lora_attention_targets
 )
@@ -33,6 +32,17 @@ def register_configs() -> None:
     for cls in (Inkling2Config, Inkling2LoopConfig):
         if cls.model_type not in CONFIG_MAPPING:
             AutoConfig.register(cls.model_type, cls)
+
+
+def local_preset(config: PreTrainedConfig) -> str | None:
+    depth = getattr(config.get_text_config(), "num_hidden_layers", None)
+    if config.model_type == "inkling2" and depth == 48:
+        return "inkling-2-small"
+    if config.model_type == "inkling2_loop" and depth == 24:
+        # Mini Base stops at <|endoftext|>, Mini at <|content_model_end_sampling|>.
+        base = getattr(config, "eos_token_id", None) == 199999
+        return "inkling-2-mini-base" if base else "inkling-2-mini"
+    return None
 
 
 def resolve_targets(

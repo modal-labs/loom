@@ -56,7 +56,7 @@ def _validate_lora(args: argparse.Namespace) -> None:
     if args.lora_train_only or args.check_weight_update_equal:
         raise ValueError("Loom LoRA requires adapter-only weight updates")
     config = load_hf_config(args.hf_checkpoint)
-    if config.model_type in inkling2.PRESET_BY_TYPE:
+    if inkling2.local_preset(config) is not None:
         from miles.utils.lora.hf_lora_targets import parse_lora_targets
 
         args.hf_lora_targets = inkling2.resolve_targets(

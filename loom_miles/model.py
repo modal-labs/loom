@@ -97,7 +97,7 @@ def _load(
             parallelism=layout,
             directory=Path(checkpoint),
         )
-    if name := inkling2.PRESET_BY_TYPE.get(config.model_type):
+    if name := inkling2.local_preset(config):
         return build_inkling2(
             name,
             device,
