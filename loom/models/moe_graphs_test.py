@@ -124,11 +124,10 @@ def _worker(rank: int, store: str, case: str) -> None:
         microbatch_tokens=2048,
     )
     with loom.Trainer(model.to(device), config) as trainer:
-        warmup = torch.randint(128, (1, 2048), device=device)
-        trainer.forward_backward(loom.Microbatch(warmup))
-        trainer.zero_grad()
         mb = loom.Microbatch(torch.randint(128, (1, 260), device=device), sr_seed=42)
-        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb).loss)
+        n = check_moe_replay(
+            trainer, lambda: trainer.forward_backward(mb).loss, replay_first=True
+        )
         assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()
 
@@ -140,3 +139,28 @@ def _worker(rank: int, store: str, case: str) -> None:
 def test_peer_graphs_match_eager(peer_store: str, case: str) -> None:
     pytest.importorskip("quack")
     torch.multiprocessing.spawn(_worker, args=(peer_store, case), nprocs=2)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize(
+    "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
+)
+def test_local_qwen_lora_replay(policy: ActivationCheckpointing) -> None:
+    """Bias-free experts fuse the down residual or the entire local MLP."""
+    torch.manual_seed(123)
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = _tiny_model("qwen").to(device=device, dtype=torch.bfloat16)
+    model.attach_adapters((loom.LoRAConfig(12),))
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.ndim >= 2:
+                p.normal_(std=0.02)
+
+    config = loom.TrainingConfig(
+        microbatch_tokens=1024, activation_checkpointing=policy
+    )
+    with loom.Trainer(model, config) as trainer:
+        batch = loom.Microbatch(torch.randint(128, (1, 131), device=device), sr_seed=42)
+        check_moe_replay(
+            trainer, lambda: trainer.forward_backward(batch).logprobs, replay_first=True
+        )

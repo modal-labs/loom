@@ -218,10 +218,50 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
             limit,
             variable=model.num_adapters > 1 or model.max_lora_rank is not None,
             recompute=bool(policy and policy.whole_layer),
-            exact=config.parallelism.ep == 1 or not model.lora_adapters,
             sharded=config.parallelism.efsdp > 1
             and bool(getattr(model, "expert_banks", None)),
         )
+
+
+def _warmup_moe_graphs(model: nn.Module) -> None:
+    """Discover the actual expert calls after sharding, before serving batches."""
+    from .adapters import set_adapter_layout
+    from .models.moe import RoutedModel
+
+    if not isinstance(model, RoutedModel) or not model.training:
+        return
+    graphs = model._moe_graphs
+    if graphs is None or graphs.buckets:
+        return
+    if model.expert_parallel is not None:
+        # Host runtimes can defer workspace allocation until the first forward.
+        model.reserve_peer_workspace(graphs.max_tokens)
+    device = next(model.parameters()).device
+    # Only the expert calls are captured. Run a short local document on each
+    # rank, through the normal FSDP hooks and any repeated decoder layers.
+    n = min(128, graphs.max_tokens, model.max_seq_len)
+    ids = torch.arange(n, device=device).remainder_(model.vocab_size)[None]
+    layout = model.lora_adapters
+    vacant = bool(layout) and layout[0] is None
+    grads = [(p, p.grad) for p in model.parameters() if p.grad is not None]
+    model.zero_grad(set_to_none=True)
+    try:
+        if vacant:
+            # Use the reserved shapes without initializing a real adapter.
+            set_adapter_layout(model, (model.max_lora_config, *layout[1:]))
+        with (
+            torch.random.fork_rng(devices=[device]),
+            torch.enable_grad(),
+            _deterministic_training(),
+            graphs.activate(),
+        ):
+            model(ids).sum().backward()
+    finally:
+        model.zero_grad(set_to_none=True)
+        for p, grad in grads:
+            p.grad = grad
+        if vacant:
+            set_adapter_layout(model, layout)
 
 
 class Trainer:
@@ -325,6 +365,7 @@ class Trainer:
                 offload_optimizer_state=config.offload_optimizer_state,
             )
             self._bind(optimizer)
+            _warmup_moe_graphs(self.model)
         except BaseException:
             self._close(failed=True)
             raise

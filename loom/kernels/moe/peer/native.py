@@ -20,8 +20,8 @@ from loom.numerics import DType
 from ...activation.gated import _GatedNVFP4, gated_activation
 from ...autograd import Function, FunctionCtx
 from ...grouped_linear import FactorProjection, shared_adapter_linear
-from ...lora import lora_linear
 from ...triton_utils import next_power_of_2
+from ..capture import project_down_lora
 from ..cute_mlp import _values
 from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
 from ..recompute import expert_activation
@@ -51,8 +51,6 @@ from .scatter_gemm import scatter_bf16
 from .slots import PeerSlots
 
 if TYPE_CHECKING:
-    from loom.layers.moe_graphs import MoECapture
-
     from .replicas import ExpertReload
 
 PeerBank = (
@@ -78,7 +76,6 @@ class NativePeerPlan:
     checkpoint_routes: bool = False
     reload: ExpertReload | None = None
     _owns_workspace: bool = True
-    capture: MoECapture | None = None
 
     @property
     def route(self) -> PeerPlan:
@@ -933,13 +930,10 @@ def native_peer_moe(
                 act.contiguous(), down_a.to(x.dtype), lora_cu
             )
         if adapter_slots is None:
-            residual = lora_linear(reduced, down_b)
+            residual = project_down_lora(reduced, down_b)
         else:
             residual = shared_adapter_linear(reduced, down_b, lora_cu)
             if plan.replay_down:
                 # A later layer may overwrite the FP32 graph staging buffer.
                 down_b = down_b.detach().to(x.dtype)
-        # Mixed LoRA uses grouped reductions with explicit span boundaries.
-        if plan.capture is not None and adapter_slots is None:
-            plan.capture.defer_shared_gradients(low, reduced, residual)
         return project_down(act, residual, packed, reduced, down_b, mixed)

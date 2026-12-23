@@ -304,9 +304,12 @@ class TrainingState:
         set_model_state_dict(self.model, model_state)
         self.step = state_dict["step"]
         # Restoring frozen expert weights invalidates the prepared operands
-        # referenced by captured kernels. Discover them again on the next step.
+        # referenced by captured kernels. Rebuild before the next request.
         if (graphs := getattr(model, "_moe_graphs", None)) is not None:
+            from .train import _warmup_moe_graphs
+
             graphs.close()
+            _warmup_moe_graphs(model)
 
     def _restore_adam(self, model: dict, saved: dict) -> None:
         # A step of -1 marks a parameter that has never had a gradient.

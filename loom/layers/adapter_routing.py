@@ -116,7 +116,6 @@ class ExpertBatch:
     adapters: tuple[int, ...]
     reserved_rank: int = 0
     replay: MoEGraphs | None = None
-    source_lengths: tuple[int, ...] = ()
 
     @classmethod
     def prepare(
@@ -127,13 +126,11 @@ class ExpertBatch:
         *,
         num_adapters: int = 1,
         same_pack: bool = False,
-        exact: bool = False,
     ) -> ExpertBatch:
         # CP shards of the same pack have equal physical lengths. For EP
         # spanning packs, negotiate the maximum once, before the first layer.
-        lengths = (tokens,) * group.size() if exact and same_pack else ()
         if same_pack and num_adapters <= 1:
-            return cls(group, tokens, (0,), source_lengths=lengths)
+            return cls(group, tokens, (0,))
         routing = current_adapter_routing()
         slots = {slot for slot, _, _ in routing.spans} if routing is not None else {0}
         mask = (
@@ -142,21 +139,10 @@ class ExpertBatch:
             else []
         )
         sizes = rows.new_tensor([tokens, *mask], dtype=torch.int32)
-        if exact and not same_pack:
-            # Exact-size graphs must agree on the whole tuple, even if only
-            # one rank changes length. Gather it together with the slot masks.
-            world = group.size()
-            gathered = sizes.new_empty(world, sizes.numel())
-            dist.all_gather_single(gathered.flatten(), sizes, group=group)
-            used_slots = gathered[:, 1:].amax(0)
-            values = torch.cat((gathered[:, 0], used_slots)).tolist()
-            lengths, mask = tuple(values[:world]), values[world:]
-            maximum = max(lengths)
-        else:
-            dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
-            maximum, *mask = sizes.tolist()
+        dist.all_reduce(sizes, op=dist.ReduceOp.MAX, group=group)
+        maximum, *mask = sizes.tolist()
         active = tuple(i for i, used in enumerate(mask) if used) or (0,)
-        return cls(group, maximum, active, source_lengths=lengths)
+        return cls(group, maximum, active)
 
 
 type _Layout = tuple[AdapterRouting | None, ExpertBatch | None]

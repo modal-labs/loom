@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from ..flops import FlopBatch, FlopCount
+from ..kernels.moe.capture import current_capture
 from ..kernels.moe.lora import source_weight
 from ..kernels.moe.routing.rows import CombineRows, DispatchRows
 from ..numerics import DType
@@ -81,7 +82,10 @@ def _project_source(
         weight = source_weight(lora)
         if adapter_slots is not None:
             return project_by_adapter(rows, weight, adapter_slots)
-        return project_lora_a(rows, weight.to(rows.dtype))
+        low = project_lora_a(rows, weight.to(rows.dtype))
+        if (capture := current_capture()) is not None:
+            low.register_hook(capture.save_gate)
+        return low
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -302,7 +306,7 @@ def run_moe(
     assert peer is not None and pool is not None
     view = peer.for_tokens(states.size(0))
     view.save_preactivation = save
-    capture = view.capture
+    capture = current_capture()
     max_routes = (
         batch.max_tokens * expert_ids.size(1)
         if batch is not None

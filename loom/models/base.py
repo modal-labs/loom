@@ -258,7 +258,6 @@ class Model(nn.Module, ABC):
                     input_ids.numel(),
                     num_adapters=self.num_adapters,
                     same_pack=same_pack,
-                    exact=graphs is not None and graphs.active and graphs.exact,
                 )
             elif variable or (graphs is not None and graphs.active):
                 active = (

@@ -24,7 +24,7 @@ from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.workers.rpc.common.wire_types import Pickled
 
 from loom.engine import _deterministic_training
-from loom.train import Trainer
+from loom.train import Trainer, _warmup_moe_graphs
 
 from . import checkpoint, inkling2, qwen
 from .forward import miles_forward
@@ -132,6 +132,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             )
         self.weight_updater = build_weight_updater(args, self.model, self.hf_config)
         checkpoint.load(self)
+        _warmup_moe_graphs(self.model)
         self._restore_published_weight_version(int(args.start_rollout_id))
         self.prof.on_init_end()
         return int(args.start_rollout_id)

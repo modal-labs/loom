@@ -24,6 +24,7 @@ from ..autograd import Function, FunctionCtx
 from ..grouped_linear import FactorProjection
 from ..lora import lora_linear, weight_gradient
 from ..triton_utils import next_power_of_2
+from .capture import MoECapture, current_capture, project_down_lora
 from .lora import (
     expert_factors,
     gate_deltas,
@@ -208,6 +209,7 @@ class _GatherGate(Function):
 
 
 class _RoutedMLPCtx(FunctionCtx[Tensor, Tensor, *tuple[Tensor | None, ...]]):
+    capture: MoECapture | None
     packed_gate_up: DecodableWeight | None
     packed_down: DecodableWeight | None
     activation: str | MoEActivation
@@ -244,6 +246,7 @@ class _RoutedMLP(Function):
             tuned=False,
         )
         act = activations["activated"]
+        ctx.capture = current_capture()
         reduced = residual = None
         if down_a is not None:
             assert down_b is not None
@@ -264,7 +267,7 @@ class _RoutedMLP(Function):
             down if isinstance(down, Tensor) else None,
             down_a,
             down_b,
-            reduced if ctx.needs_input_grad[6] else None,
+            reduced if ctx.needs_input_grad[6] or ctx.capture is not None else None,
         )
         return out
 
@@ -299,7 +302,10 @@ class _RoutedMLP(Function):
         if down_a is not None:
             assert down_b is not None
             if reduced is not None:
-                d_down_b = weight_gradient(grad, reduced)
+                if ctx.capture is not None:
+                    ctx.capture.save_down(reduced, grad)
+                else:
+                    d_down_b = weight_gradient(grad, reduced)
             if need[5] or need_preact:
                 d_reduced = grad @ down_b
                 if need[5]:
@@ -383,9 +389,10 @@ def _bias_grad(
 
 def expert_bias_grad(grad: Tensor, cu: Tensor) -> Tensor:
     """Reduce contiguous expert runs in FP32, including empty and skewed runs."""
-    rows, width = grad.shape
+    width = grad.size(1)
     experts = cu.numel() - 1
-    splits = min(32, max(1, triton.cdiv(rows, 512)))
+    # Keep the reduction tree independent of the graph's padded row count.
+    splits = min(32, triton.cdiv(1024, experts * triton.cdiv(width, 128)))
     partial = torch.empty(
         (splits, experts, width), device=grad.device, dtype=torch.float32
     )
@@ -471,7 +478,7 @@ def _pointwise_mlp(
         if low is not None and down_bias is None and isinstance(bank, Tensor):
             assert down_b is not None
             return _ExpertProjection.apply(
-                x, bank, cu, config, None, lora_linear(low, down_b)
+                x, bank, cu, config, None, project_down_lora(low, down_b)
             )
         out = _project_bank(x, bank, cu, config)
         if down_bias is not None:
@@ -480,7 +487,7 @@ def _pointwise_mlp(
         if down_a is not None:
             assert down_b is not None
             reduced = low if low is not None else FactorProjection.apply(x, down_a, cu)
-            out = out + lora_linear(reduced, down_b)
+            out = out + project_down_lora(reduced, down_b)
         return out
 
     return project_down(act, down, project_output, combine)

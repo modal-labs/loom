@@ -21,6 +21,7 @@ from ...autograd import Function, FunctionCtx
 from ...mxfp8_wire_cuda import _encode_sr
 from ...rounding import RoundingKey, RoundingStream
 from ...triton_utils import next_power_of_2
+from ..capture import live_moe_rows
 from .blockscaled import NativeMXFP8Weight, validate_projection_inputs
 
 if TYPE_CHECKING:
@@ -151,6 +152,7 @@ def _weight_parts(
 def _cast_activation(
     X: tl.tensor,
     Cu: tl.tensor,
+    LiveRows: tl.tensor,
     QH: tl.tensor,
     SH: tl.tensor,
     QV: tl.tensor,
@@ -179,7 +181,13 @@ def _cast_activation(
     row = start + (mb - first) * 32 + tl.arange(0, 32)
     col = kb * 32 + tl.arange(0, WIDTH)
     rows = row[:, None].to(tl.int64)
-    x = tl.load(X + rows * X0 + col[None, :] * X1, rows < end, 0).to(tl.float32)
+    # Expert bias can make unused graph rows nonzero. Keep them out of the
+    # last live tile's vertical scale, writing zero codes across the tail.
+    valid = rows < end
+    if LiveRows is not None:
+        live = tl.load(LiveRows).to(tl.int64)
+        valid = valid & (rows < live)
+    x = tl.load(X + rows * X0 + col[None, :] * X1, valid, 0).to(tl.float32)
     # Preserve one row-major Philox stream per 32x32 tile.
     tiles = tl.permute(x.reshape(32, TILES, 32), 1, 0, 2)
     block = (mb.to(tl.int64) * (K // 32) + kb) * (32 * 32 // 16)
@@ -196,8 +204,13 @@ def _cast_activation(
         idx = _scale_index(hrow[:, None], groups[None, :], tl.cdiv(K, 128))
         tl.store(SH + idx, (tl.trans(h) + 127).to(tl.uint8), row[:, None] < end)
     if VERTICAL:
-        if HORIZONTAL:
-            block += tl.num_programs(0).to(tl.int64) * (32 * WIDTH // 16)
+        if HORIZONTAL and state is not None:
+            # Vertical dY starts after the eager horizontal draw range,
+            # including the dummy block reserved for each expert.
+            if LiveRows is not None:
+                block += (live // 32 + E) * (32 * K // 16)
+            else:
+                block += tl.num_programs(0).to(tl.int64) * (32 * WIDTH // 16)
         v = _power(tl.max(tl.abs(tiles), 1), state is not None)
         q = _codes(tiles, v[:, None, :], state, block)
         padded = mb.to(tl.int64) * 32 + tl.arange(0, 32)
@@ -218,6 +231,7 @@ def _activation_parts(
     horizontal: bool,
     vertical: bool,
     key: RoundingKey | None = None,
+    live_rows: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     e = cu.numel() - 1
@@ -239,6 +253,7 @@ def _activation_parts(
     _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](
         x,
         cu,
+        live_rows,
         qh,
         sh,
         qv,
@@ -317,6 +332,7 @@ class _ProjectionCtx(
     weight_shape: tuple[int, ...]
     weight_dtype: torch.dtype
     grad_key: RoundingKey | None
+    live_rows: Tensor | None
 
 
 class _Projection(Function):
@@ -336,6 +352,7 @@ class _Projection(Function):
         ctx.weight_shape = tuple(master.shape)
         ctx.weight_dtype = master.dtype
         ctx.grad_key = bank.grad_key
+        ctx.live_rows = live_moe_rows()
         ctx.replicas = bank.replicas
         ctx.plan = peer if routed is not None else None
         dest = routed.dest if routed is not None else None
@@ -363,9 +380,13 @@ class _Projection(Function):
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
                 if save_vertical:
-                    _, _, vx, vs = _activation_parts(x, cu, False, True)
+                    _, _, vx, vs = _activation_parts(
+                        x, cu, False, True, live_rows=ctx.live_rows
+                    )
             else:
-                qx, sx, vx, vs = _activation_parts(x, cu, True, save_vertical)
+                qx, sx, vx, vs = _activation_parts(
+                    x, cu, True, save_vertical, live_rows=ctx.live_rows
+                )
                 assert qx is not None and sx is not None
                 y = gemm(
                     _operand(qx, sx, -1),
@@ -401,13 +422,17 @@ class _Projection(Function):
             )
             return dx, dw, None, None, None
         with torch.cuda.device(grad.device):
-            qy, sy, vy, ys = _activation_parts(grad, cu, need_dx, need_dw, ctx.grad_key)
+            qy, sy, vy, ys = _activation_parts(
+                grad, cu, need_dx, need_dw, ctx.grad_key, ctx.live_rows
+            )
             # Regather consumes the same peer buffer as the upcoming dX.
             # Finish its input cast before the GEMM publishes the return.
             if need_dw and ctx.regather is not None:
                 assert vx is not None and vs is not None
                 x = ctx.regather(vx, vs)
-                _, _, vx, vs = _activation_parts(x, cu, False, True)
+                _, _, vx, vs = _activation_parts(
+                    x, cu, False, True, live_rows=ctx.live_rows
+                )
                 del x
             dx = dw = None
             if need_dx:
