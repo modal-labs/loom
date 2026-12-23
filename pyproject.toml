@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "loom"
-version = "0.3.2"
+version = "0.3.3"
 description = "A PyTorch training engine for distributed mixture-of-experts models and multi-LoRA fine-tuning."
 license = "MIT"
 license-files = ["LICENSE", "NOTICE", "licenses/Apache-2.0.txt"]

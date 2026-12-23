@@ -2,6 +2,21 @@
 
 ## Latest
 
+### 0.3.3 (2026-12-23)
+
+- We fixed a batch invariance violation introduced in 0.3.2 when we added
+  MXFP8 activations for GPT-OSS. Repacking documents could change the
+  MXFP8 activation scales.
+- Loom now has expanded batch-invariance coverage, with bitwise tests for
+  single-token batches and full fine-tuning. These tests helped us find and
+  fix two batch-invariance bugs in GLM-5.3 Flash full fine-tuning.
+- With a [180-line patch to SGLang 1.0.0](https://gist.github.com/ekzhang/9db1eaca30e6c307996818fc63cbac69),
+  we verified KL0 for GPT-OSS-120B on a single NVIDIA B300 (Blackwell).
+  Across 128 requests and 16,384 generated tokens, Loom and SGLang produced
+  bitwise-identical logits and sampled-token logprobs.
+- `Trainer.forward()` now replays the MoE CUDA graphs previously used
+  only by `Trainer.forward_backward()`.
+
 ### 0.3.2 (2026-12-23)
 
 - Added `inkling-2-mini-base` and four Qwen3.5 Base presets
