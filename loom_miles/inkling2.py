@@ -6,7 +6,6 @@ from transformers import AutoConfig, PreTrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from loom.models.inkling2 import Inkling2
-from loom.models.inkling2.checkpoint import PRESETS
 
 ATTENTION = tuple(
     f"model.llm.layers.*.attn.{name}" for name in Inkling2.lora_attention_targets
@@ -36,19 +35,14 @@ def register_configs() -> None:
 
 
 def local_preset(config: PreTrainedConfig) -> str | None:
-    if config.model_type == "inkling2":
-        name = "inkling-2-small"
-    elif config.model_type == "inkling2_loop":
+    depth = getattr(config.get_text_config(), "num_hidden_layers", None)
+    if config.model_type == "inkling2" and depth == 48:
+        return "inkling-2-small"
+    if config.model_type == "inkling2_loop" and depth == 24:
         # Mini Base stops at <|endoftext|>, Mini at <|content_model_end_sampling|>.
         base = getattr(config, "eos_token_id", None) == 199999
-        name = "inkling-2-mini-base" if base else "inkling-2-mini"
-    else:
-        return None
-    depth = getattr(config.get_text_config(), "num_hidden_layers", None)
-    expected = PRESETS[name].config.num_hidden_layers
-    if depth != expected:
-        raise ValueError(f"{name} expects {expected} layers, got {depth}")
-    return name
+        return "inkling-2-mini-base" if base else "inkling-2-mini"
+    return None
 
 
 def resolve_targets(
