@@ -10,7 +10,6 @@ from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.linear import Linear, attach_configured_lora
-from loom.numerics import DType
 
 from ..base import Model, run_layer
 from ..decoder import Rotary, RotaryEmbedding
@@ -188,7 +187,7 @@ class MuseGlimmer(Model):
         attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.parallelism.ep != 1 or config.expert_compute != DType.BF16:
+        if config.parallelism.ep != 1:
             raise ValueError("Muse Glimmer has no experts and requires EP1")
         policy = self.checkpointing = config.activation_checkpointing
         for layer in self.decoder_layers():

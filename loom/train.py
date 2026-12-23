@@ -106,7 +106,6 @@ class TrainingConfig:
     parallelism: Parallelism = Parallelism()
     microbatch_tokens: int | None = DEFAULT_MICROBATCH_TOKENS
     training_precision: DType = DType.BF16
-    expert_compute: DType = DType.BF16
     expert_grad_rounding: str = "stochastic"
     moe_cuda_graph_max_tokens: int = DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS
     activation_checkpointing: ActivationCheckpointing | None = (
@@ -120,13 +119,11 @@ class TrainingConfig:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
         if self.training_precision not in (DType.BF16, DType.MXFP8):
             raise ValueError("training_precision must be bf16 or mxfp8")
-        if self.training_precision == DType.MXFP8 and (
-            self.expert_compute != DType.BF16
-            or self.expert_grad_rounding != "stochastic"
+        if (
+            self.training_precision == DType.MXFP8
+            and self.expert_grad_rounding != "stochastic"
         ):
-            raise ValueError(
-                "MXFP8 training uses stochastic rounding and excludes LoRA expert overrides"
-            )
+            raise ValueError("MXFP8 training uses stochastic rounding")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -170,7 +167,7 @@ def prepare_model(
     elif (
         config.activation_checkpointing is not None
         and config.activation_checkpointing.whole_layer
-    ) or config.expert_compute != DType.BF16:
+    ):
         raise ValueError(
             "model must implement configure_training() for these execution settings"
         )

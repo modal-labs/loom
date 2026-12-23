@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import full_logits
 from loom.engine import PackedDocuments
 from loom.train import ActivationCheckpointing
@@ -48,9 +48,6 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
         parallelism=layout,
         head_chunk_size=128,
         microbatch_tokens=4096,
-        expert_compute=DType.MXFP4
-        if name in ("gpt-oss-mxfp4", "gpt-oss-single")
-        else DType.BF16,
     )
     with Trainer(make_model(name, device), config) as trainer:
 
@@ -198,15 +195,11 @@ def test_distributed_packing(tmp_path: Path, name: str, layout: Parallelism) -> 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("rounding", ["stochastic", "nearest"])
-@pytest.mark.parametrize("compute", [DType.MXFP4, DType.NVFP4])
-def test_expert_rounding_seed_controls_only_gradients(
-    rounding: str, compute: DType
-) -> None:
+@pytest.mark.parametrize("name", ["gpt-oss-mxfp4", "kimi-k2"])
+def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    model = make_model("gpt-oss-mxfp4", device)
-    config = TrainingConfig(
-        expert_compute=compute, expert_grad_rounding=rounding, microbatch_tokens=256
-    )
+    model = make_model(name, device)
+    config = TrainingConfig(expert_grad_rounding=rounding, microbatch_tokens=256)
     ids = torch.arange(113, device=device)[None]
     with Trainer(model, config) as trainer:
         assert trainer.moe_cuda_graph_max_tokens == 256

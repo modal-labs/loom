@@ -15,7 +15,6 @@ from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
-from loom.numerics import DType
 
 from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
@@ -181,8 +180,6 @@ class Glm5(RoutedModel):
         return excluded
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.expert_compute != DType.BF16:
-            raise ValueError("GLM-5.3 uses BF16 experts")
         policy = config.activation_checkpointing
         self.checkpointing = policy
         self._save_preactivation = policy.preactivation if policy else None

@@ -87,7 +87,6 @@ def build_model(
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
     directory: str | Path | None = None,
-    expert_weights: str | None = None,
     numerics: dict[str, ParameterNumerics | dict] | None = None,
     parallelism: Parallelism | None = None,
 ) -> nn.Module:
@@ -170,14 +169,6 @@ def build_model(
         directory = Path(directory)
         if not directory.is_dir():
             raise ValueError(f"Expected a local checkpoint directory: {directory}")
-    if expert_weights is not None and (
-        name not in _gpt_oss
-        or weights != "pretrained"
-        or expert_weights not in {"mxfp4", "bf16"}
-    ):
-        raise ValueError("expert_weights selects mxfp4 or bf16 for pretrained GPT-OSS")
-    if expert_weights == "mxfp4" and not lora_rank:
-        raise ValueError("packed MXFP4 experts require LoRA with frozen expert weights")
     device = torch.device(device)
     preset = PRESETS.get(name)
     if (
@@ -232,7 +223,7 @@ def build_model(
             device,
             dtype,
             weights,
-            expert_weights=expert_weights,
+            train_base=not lora_rank,
             parallelism=parallelism,
             directory=directory,
         )

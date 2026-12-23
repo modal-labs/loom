@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..base import ModelPreset
@@ -28,7 +27,6 @@ class GptOssPreset(ModelPreset):
 
     supports_full_finetuning = True
     has_experts = True
-    lora_expert_weights = DType.MXFP4
 
     @property
     def tokenizer_source(self) -> tuple[str, str]:
@@ -118,7 +116,7 @@ def load_pretrained(
     device: str | torch.device,
     dtype: torch.dtype,
     *,
-    expert_weights: str | None = "bf16",
+    train_base: bool,
     parallelism: Parallelism | None = None,
     directory: str | Path | None = None,
 ) -> GptOss:
@@ -126,8 +124,6 @@ def load_pretrained(
         raise ValueError(
             "Pretrained GPT-OSS uses BF16 parameters. Select --dtype bf16."
         )
-    if expert_weights not in (None, "bf16", "mxfp4"):
-        raise ValueError("GPT-OSS expert weights must be mxfp4 or bf16")
     if directory is None:
         from huggingface_hub import snapshot_download
 
@@ -140,7 +136,7 @@ def load_pretrained(
                 "model-*.safetensors",
             ],
         )
-    if expert_weights == "mxfp4":
+    if not train_base:
         owned = owned_expert_range(preset.num_local_experts, parallelism)
         return load_packed_snapshot(directory, device, expert_range=owned)
     model = load_packed_snapshot(directory, device)

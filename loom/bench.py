@@ -26,7 +26,6 @@ from .cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
-    expert_formats,
     parallelism_from_args,
 )
 from .engine import (
@@ -38,6 +37,7 @@ from .hardware import host_fingerprint, resolve_peak
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .kernels.rounding import microstep_seed
 from .models import MODEL_NAMES, PRESETS, Model, build_model
+from .models.gpt_oss.checkpoint import GptOssPreset
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
@@ -179,17 +179,17 @@ def parse_args() -> argparse.Namespace:
     except ValueError as error:
         parser.error(str(error))
     preset = PRESETS.get(args.model)
-    fixed_experts = (
-        preset is not None and preset.has_experts and preset.lora_expert_weights is None
-    )
-    hybrid = isinstance(preset, HybridPreset)
     if (
         preset is not None
         and not preset.supports_full_finetuning
         and args.lora_rank == 0
     ):
         parser.error(f"{args.model} requires LoRA")
-    if fixed_experts or hybrid:
+    if isinstance(preset, HybridPreset) or (
+        preset is not None
+        and preset.has_experts
+        and not isinstance(preset, GptOssPreset)
+    ):
         if args.weights != "pretrained":
             parser.error(f"{args.model} requires --weights pretrained")
         if args.dtype not in ("auto", "bf16"):
@@ -476,14 +476,6 @@ def _benchmark(
     dtype = base_format.as_torch()
     if args.model in PRESETS and device.type == "cuda" and dtype == torch.float32:
         raise ValueError("Loom attention requires BF16 or FP16 activations")
-    expert_weights, expert_compute = expert_formats(
-        args.model,
-        device,
-        pretrained=args.weights == "pretrained",
-        lora_rank=args.lora_rank,
-    )
-    if dtype != torch.bfloat16 and expert_weights == DType.MXFP4:
-        raise ValueError("packed MXFP4 expert execution requires BF16 model math")
     torch.manual_seed(args.seed)
     model = build_model(
         args.model,
@@ -495,7 +487,6 @@ def _benchmark(
             else {"lora_rank": args.lora_rank, "num_adapters": args.num_adapters}
         ),
         weights=args.weights,
-        expert_weights=expert_weights,
         parallelism=args.parallelism,
     )
     cp_alignment = 2 * cp if cp > 1 else 1
@@ -507,7 +498,6 @@ def _benchmark(
         parallelism=args.parallelism,
         microbatch_tokens=capacity,
         training_precision=args.training_precision,
-        expert_compute=expert_compute,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
@@ -515,11 +505,7 @@ def _benchmark(
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
         head_chunk_size=args.head_chunk_size,
     )
-    trainer = stack.enter_context(
-        Trainer(
-            model, config, lr=args.lr, broadcast_buffers=expert_weights != DType.MXFP4
-        )
-    )
+    trainer = stack.enter_context(Trainer(model, config, lr=args.lr))
     runner, optimizer = trainer.model, trainer.optimizer
     context_group = trainer.context_group
     numerics = (

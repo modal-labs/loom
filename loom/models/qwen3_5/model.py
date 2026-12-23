@@ -15,7 +15,6 @@ from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.gated_mlp import mlp_flops
 from loom.layers.head import head_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
-from loom.numerics import DType
 
 from ..base import Model, run_layer
 from .attention import GatedAttention, RMSNorm, gated_attention_flops, rotary_tables
@@ -206,7 +205,7 @@ class Qwen3_5(Model):
         self._configure_mlp(config)
 
     def _configure_mlp(self, config: TrainingConfig) -> None:
-        if config.parallelism.ep != 1 or config.expert_compute != DType.BF16:
+        if config.parallelism.ep != 1:
             raise ValueError("Dense Qwen has no experts and requires EP1")
         policy = config.activation_checkpointing
         for layer in self.backbone.layers:

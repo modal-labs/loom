@@ -58,8 +58,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 105.6 / 117.6 | 40.41% | 42,671 |
-| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 185.6 / 199.3 | 37.33% | 27,233 |
+| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 114.5 / 130.8 | 40.20% | 42,447 |
+| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 199.2 / 219.0 | 37.67% | 27,481 |
 | [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 / 168.9 | 45.03% | 28,248 |
 | [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 / 165.5 | 44.55% | 27,946 |
 | [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 / 224.6 | 44.94% | 20,160 |
@@ -114,9 +114,10 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
 
 Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
 tokenizer and alternate sliding-window and full attention. For pretrained
-LoRA, the training and benchmark CLIs keep expert weights in MXFP4.
-Blackwell uses native MXFP4 with MXFP8 input gradients. Hopper decodes
-each projection to BF16. Full fine-tuning loads trainable BF16 experts.
+LoRA, Loom keeps the checkpoint's MXFP4 expert weights.
+Blackwell uses MXFP8 activations (W4A8) and MXFP8 input gradients.
+Hopper decodes each projection to BF16. Full fine-tuning loads trainable
+BF16 experts.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 

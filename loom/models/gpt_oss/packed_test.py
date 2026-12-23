@@ -9,9 +9,10 @@ import pytest
 import torch
 
 from loom import BlockScaledTensor, DType, LoRAConfig
-from loom._testing import build_test_gpt_oss, small_gpt_oss_config
+from loom._testing import small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.models import build_model
+from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.train import TrainingConfig
@@ -32,34 +33,35 @@ def make_packed(config: GptOssConfig) -> PackedExperts:
     return bank
 
 
-@pytest.mark.parametrize(
-    "requested", [DType.BF16, DType.MXFP4, DType.MXFP8, DType.NVFP4]
-)
-def test_hopper_routed_experts_use_transient_bf16(
-    requested: DType, monkeypatch: pytest.MonkeyPatch
+def _packed_model() -> GptOss:
+    config = small_gpt_oss_config()
+    # Both GPT-OSS projections end in a half-filled 128-wide K tile.
+    config.hidden_size, config.intermediate_size = 320, 192
+    model = GptOss(config, device="cpu", dtype=torch.bfloat16)
+    for layer in model.backbone.layers:
+        layer.mlp.experts = make_packed(config)
+    return model
+
+
+@pytest.mark.parametrize("family", ["hopper", None])
+def test_packed_experts_use_transient_bf16(
+    family: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from loom.kernels.moe.torch_mlp import ReloadableWeight
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.models.gpt_oss import experts
 
-    model = build_test_gpt_oss(dtype=torch.bfloat16)
-    for layer in model.backbone.layers:
-        layer.mlp.experts = make_packed(model.backbone.config)
+    model = _packed_model()
     bank = model.expert_banks()[0]
     assert isinstance(bank, PackedExperts)
     original = bank.gate_up_proj
     assert isinstance(original, BlockScaledTensor)
     expected = decode_weight(*original.parts)
-    if requested in (DType.MXFP8, DType.NVFP4):
-        expected = InklingPackedWeight.quantize(expected, requested).dequantize()
 
     # Exercise the storage policy and routed forward on CPU without launching CUDA.
-    monkeypatch.setattr(experts, "training_gpu_family", lambda device: "hopper")
-    model.configure_training(TrainingConfig(expert_compute=requested))
-    expected_storage = DType.MXFP4 if requested == DType.BF16 else requested
-    assert bank.storage_dtype == expected_storage
-    if expected_storage == DType.MXFP4:
-        assert bank.gate_up_proj is original
+    monkeypatch.setattr(experts, "training_gpu_family", lambda device: family)
+    model.configure_training(TrainingConfig())
+    assert bank.gate_up_proj is original
+    assert bank.storage_dtype == DType.MXFP4
     assert bank.forward_dtype == bank.backward_dtype == DType.BF16
     assert bank.grad_key is None
     gate, down = bank.operands()
@@ -71,14 +73,52 @@ def test_hopper_routed_experts_use_transient_bf16(
     out.sum().backward()
     assert states.grad is not None and states.grad.isfinite().all()
     precision = model.expert_precision(pretrained=True)
-    assert precision["resident_dtype"] == expected_storage
+    assert precision["resident_dtype"] == "mxfp4"
     assert (
         precision["forward_arithmetic"]
+        == precision["forward_activation_dtype"]
         == precision["input_gradient_arithmetic"]
         == "bf16"
     )
     assert precision["weight_decode"] == "temporary_bf16_projection"
-    assert precision["projection_backend"] == "hopper_transient_bf16"
+    assert precision["projection_backend"] == (
+        "hopper_transient_bf16" if family else "torch_transient_bf16"
+    )
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_blackwell_packed_experts_use_w4a8() -> None:
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+
+    model = _packed_model().to("cuda")
+    model.configure_training(TrainingConfig())
+    bank = model.expert_banks()[0]
+    assert isinstance(bank, PackedExperts)
+    assert bank.storage_dtype == bank.forward_dtype == DType.MXFP4
+    assert bank.backward_dtype == DType.MXFP8
+    original = bank.state_dict()
+    with torch.inference_mode():
+        gate_up, down = bank.operands()
+    assert bank.operands()[0] is gate_up
+    precision = model.expert_precision(pretrained=True)
+    assert precision["resident_dtype"] == precision["forward_arithmetic"] == "mxfp4"
+    assert (
+        precision["forward_activation_dtype"]
+        == precision["input_gradient_arithmetic"]
+        == "mxfp8"
+    )
+    assert precision["weight_decode"] == "native_blockscaled_mma"
+    assert precision["projection_backend"] == "cute_blockscaled_grouped_mm"
+    for projection, weight in ((gate_up, bank.gate_up_proj), (down, bank.down_proj)):
+        assert isinstance(projection, NativeMXFP4Weight)
+        assert isinstance(weight, BlockScaledTensor)
+        assert projection.activation_format == DType.MXFP8
+        assert projection.shape == weight.shape
+        assert projection.forward_operand.qdata.data_ptr() == weight.blocks.data_ptr()
+    torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)
+    bank.load_state_dict(original)
+    assert bank.operands()[0] is not gate_up
+    torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -179,6 +219,18 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         loaded = build_model(
             "gpt-oss-20b", device="cpu", weights="pretrained", directory=tmp_path
         )
+        reserved = build_model(
+            "gpt-oss-20b",
+            device="cpu",
+            weights="pretrained",
+            directory=tmp_path,
+            max_lora_rank=8,
+            num_adapters=2,
+        )
+    assert isinstance(reserved, GptOss)
+    for bank in reserved.expert_banks():
+        assert isinstance(bank, PackedExperts)
+        assert not bank.gate_up_proj.requires_grad and not bank.down_proj.requires_grad
     assert loaded.base_model_name_or_path == str(tmp_path)
     assert not hasattr(loaded, "base_model_revision")
     for layer, original_layer in zip(
@@ -217,7 +269,10 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
+@pytest.mark.parametrize("activation_format", [DType.MXFP4, DType.MXFP8])
+def test_native_projection_matches_quantized_forward_and_adjoint(
+    activation_format: DType,
+) -> None:
     from quack.blockscaled.quantize import to_mxfp4
 
     from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
@@ -231,8 +286,11 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     scales = torch.randint(
         119, 127, blocks.shape[:-1], device="cuda", dtype=torch.uint8
     )
-    bank = NativeMXFP4Weight.from_checkpoint(blocks, scales)
-    assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
+    bank = NativeMXFP4Weight.from_checkpoint(
+        blocks, scales, activation_format=activation_format
+    )
+    if activation_format == DType.MXFP4:
+        assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
     assert bank.cached_adjoint is None
     x = torch.randn(141, k, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     dy = torch.randn(141, n, dtype=torch.bfloat16, device="cuda")
@@ -240,14 +298,17 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     y = bank.project(x, cu)
     (dx,) = torch.autograd.grad(y, x, dy)
 
-    codes, sf = to_mxfp4(x.detach())
-    x4 = decode_weight(
-        codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
-    )[0]
+    if activation_format == DType.MXFP4:
+        codes, sf = to_mxfp4(x.detach())
+        quant_x = decode_weight(
+            codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
+        )[0]
+    else:
+        quant_x = InklingPackedWeight.quantize(x[None], "mxfp8").dequantize()[0]
     weight = decode_weight(blocks, scales)
     weight_t = InklingPackedWeight.quantize(weight.mT, "mxfp8").dequantize()
     dy8 = InklingPackedWeight.quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
-    for rows, experts, result in ((x4, weight, y), (dy8, weight_t, dx)):
+    for rows, experts, result in ((quant_x, weight, y), (dy8, weight_t, dx)):
         expected = torch.cat(
             [
                 rows[:17].float() @ experts[0].float().T,
@@ -257,7 +318,10 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
         assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
 
     bank = NativeMXFP4Weight.from_checkpoint(
-        blocks, scales, grad_key=RoundingKey(304, x.device)
+        blocks,
+        scales,
+        activation_format=activation_format,
+        grad_key=RoundingKey(304, x.device),
     )
     rounded = bank.project(x, cu)
     assert torch.equal(rounded, y)

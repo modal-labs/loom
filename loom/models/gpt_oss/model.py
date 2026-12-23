@@ -109,7 +109,6 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         configure_gpt_oss_training(
             self,
-            expert_compute=config.expert_compute,
             expert_grad_rounding=config.expert_grad_rounding,
             activation_checkpointing=config.activation_checkpointing,
         )
@@ -197,7 +196,6 @@ def configure_gpt_oss_training(
     *,
     activation_checkpointing: ActivationCheckpointing
     | None = ActivationCheckpointing.PREACT_MXFP8,
-    expert_compute: DType = DType.BF16,
     expert_grad_rounding: str = "stochastic",
 ) -> None:
     """Configure GPT-OSS expert execution and decoder recomputation."""
@@ -212,13 +210,9 @@ def configure_gpt_oss_training(
     save = activation_checkpointing.preactivation if activation_checkpointing else None
     for bank in model.expert_banks():
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
-    expert_compute = configure_experts(model.backbone, compute=expert_compute)
-    model._compute = expert_compute
+    model._compute = configure_experts(model.backbone)
     key = None
-    if (
-        expert_compute in (DType.MXFP4, DType.NVFP4, DType.MXFP8)
-        and expert_grad_rounding == "stochastic"
-    ):
+    if model._compute == DType.MXFP4 and expert_grad_rounding == "stochastic":
         from loom.kernels.rounding import model_rounding_key
 
         key = model_rounding_key(model)
@@ -233,7 +227,7 @@ def build_gpt_oss(
     dtype: torch.dtype,
     weights: str,
     *,
-    expert_weights: str | None = None,
+    train_base: bool = True,
     parallelism: Parallelism | None = None,
     directory: Path | None = None,
 ) -> GptOss:
@@ -249,7 +243,7 @@ def build_gpt_oss(
             preset,
             device,
             dtype,
-            expert_weights=expert_weights or "bf16",
+            train_base=train_base,
             parallelism=parallelism,
             directory=directory,
         )

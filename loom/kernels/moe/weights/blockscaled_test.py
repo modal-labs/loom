@@ -25,10 +25,10 @@ def test_fp4_activation_formats() -> None:
             MXFP4ExpertBank(128, 128, 2, None, activation_format=DType.NVFP4)
 
 
-def _bank() -> MXFP4ExpertBank:
+def _bank(hidden: int = 256, intermediate: int = 512) -> MXFP4ExpertBank:
     bank = MXFP4ExpertBank(
-        256,
-        512,
+        hidden,
+        intermediate,
         4,
         None,
         activation=MoEActivation.CLAMPED_RELU2,
@@ -71,14 +71,15 @@ def _ep_worker(rank: int, store: str) -> None:
     assert group is not None
     torch.manual_seed(513 + rank)
     with device:
-        bank = _bank()
-        x = torch.randn(149 - 12 * rank, 256, dtype=torch.bfloat16, requires_grad=True)
+        # Like GPT-OSS, both projections need a partial final W4A8 tile.
+        bank = _bank(320, 448)
+        x = torch.randn(149 - 12 * rank, 320, dtype=torch.bfloat16, requires_grad=True)
         rows = torch.arange(len(x))
         ids = torch.stack((rows % 4, 4 + rows % 2), -1)
         scores = torch.rand(ids.shape, requires_grad=True)
     local = build_moe_plan(device, activation=bank.activation)
     workspace = MoEWorkspace(
-        tokens_per_rank=149, topk=2, hidden=256, experts_per_rank=4, compute=DType.MXFP4
+        tokens_per_rank=149, topk=2, hidden=320, experts_per_rank=4, compute=DType.MXFP4
     )
     peer = build_moe_plan(
         device, group=group, activation=bank.activation, peer=workspace

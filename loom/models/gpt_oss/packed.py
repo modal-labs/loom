@@ -12,7 +12,6 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.hardware import TrainingGPU
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.numerics import DType
 
@@ -22,29 +21,13 @@ if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.kernels.moe.cute_mlp import ExpertBank
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP4Weight,
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-
-
-def packed_expert_formats(
-    requested: DType, family: TrainingGPU | None
-) -> tuple[DType, DType]:
-    """Resolve resident storage and GEMM arithmetic for an MXFP4 checkpoint."""
-    if family is None and requested != DType.BF16:
-        raise ValueError("block-scaled experts require CUDA with BF16 operands")
-    if requested == DType.FP8_BLOCK:
-        raise ValueError("GPT-OSS checkpoints do not provide 128x128 scales")
-    if family == "hopper" and requested.is_block_scaled:
-        return requested, DType.BF16
-    return DType.MXFP4, requested
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
 
 
 class PackedExperts(Experts):
-    """GPT-OSS checkpoint storage with transient or cached expert operands."""
+    """Use the original MXFP4 checkpoint for native W4A8 or transient BF16."""
 
+    storage_dtype = DType.MXFP4
     forward_dtype = DType.BF16
     _sharded = False
 
@@ -70,7 +53,7 @@ class PackedExperts(Experts):
             weight = BlockScaledTensor(
                 torch.empty((*shape, 16), dtype=torch.uint8, device=device),
                 torch.empty(shape, dtype=torch.uint8, device=device),
-                format=DType.MXFP4,
+                format=self.storage_dtype,
             )
             self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
             self.register_parameter(
@@ -96,6 +79,10 @@ class PackedExperts(Experts):
         self.__dict__.pop("_native_operands", None)
         self.__dict__.pop("_operand_stamp", None)
 
+    @property
+    def activation_format(self) -> DType:
+        return DType.MXFP8 if self.forward_dtype == DType.MXFP4 else self.forward_dtype
+
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         # Derived CUDA views and scales must not keep the old device's storage alive.
         self.clear_native_operands()
@@ -107,78 +94,33 @@ class PackedExperts(Experts):
         self.clear_native_operands()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _native_projection(
-        self, name: str
-    ) -> NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight:
-        from loom.kernels.moe.weights.blockscaled import (
-            NativeMXFP4Weight,
-            NativeMXFP8Weight,
-        )
-        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    def _native_projection(self, name: str) -> NativeMXFP4Weight:
+        from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
 
         key = self.grad_key.site(name) if self.grad_key else None
 
         # Resolve the parameter on each invocation. FSDP gathers it again before
         # backward and may replace its storage between the two calls.
-        def packed() -> InklingPackedWeight:
-            return InklingPackedWeight.quantize(self._decode(name), self.forward_dtype)
+        def prepare() -> NativeMXFP4Weight:
+            weight: BlockScaledTensor = getattr(self, name)
+            operand = NativeMXFP4Weight.from_checkpoint(
+                *weight.parts, grad_key=key, activation_format=self.activation_format
+            )
+            if operand.k_padding and not self._sharded:
+                # Keep the logical checkpoint view without retaining a
+                # second copy of all expert weights alongside the TMA rows.
+                codes = operand.forward_operand.qdata.mT.view(torch.uint8)
+                weight.blocks = codes.unflatten(-1, (-1, 16))[
+                    :, :, : weight.scales.size(-1)
+                ]
+            return operand
 
-        if self.forward_dtype == DType.MXFP8:
-            if self._sharded:
-                return NativeMXFP8Weight.prepare_sharded(packed, grad_key=key)
-            return NativeMXFP8Weight.prepare(packed(), grad_key=key)
-
-        def prepare_fp4() -> NativeMXFP4Weight | NativeNVFP4Weight:
-            if self.forward_dtype == DType.MXFP4:
-                weight: BlockScaledTensor = getattr(self, name)
-                return NativeMXFP4Weight.from_checkpoint(*weight.parts, grad_key=key)
-            if self.forward_dtype == DType.NVFP4:
-                from ..fp4 import nvfp4_operand
-
-                return nvfp4_operand(packed(), key)
-            raise ValueError("unsupported native expert format")
-
-        operand = prepare_fp4()
-        return replace(operand, reload=prepare_fp4) if self._sharded else operand
+        operand = prepare()
+        return replace(operand, reload=prepare) if self._sharded else operand
 
     def _decode(self, name: str) -> Tensor:
         weight: BlockScaledTensor = getattr(self, name)
-        if weight.format == DType.MXFP4:
-            return decode_weight(*weight.parts)
-        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-
-        return InklingPackedWeight(
-            weight.format, weight.blocks, weight.scales, weight.expert_scales
-        ).dequantize()
-
-    @property
-    def storage_dtype(self) -> DType:
-        weight = self.gate_up_proj
-        if isinstance(weight, DTensor):
-            weight = weight.to_local()
-        assert isinstance(weight, BlockScaledTensor)
-        return weight.format
-
-    def prepare_storage(self, storage: DType) -> None:
-        """Convert each frozen projection once before sharding, releasing its old bytes."""
-        if storage == self.storage_dtype:
-            return
-        if self._sharded or self.storage_dtype != DType.MXFP4:
-            raise ValueError(
-                "reload the MXFP4 checkpoint before changing expert storage"
-            )
-        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-
-        self.clear_native_operands()
-        for name in ("gate_up_proj", "down_proj"):
-            packed = InklingPackedWeight.quantize(self._decode(name), storage)
-            weight = BlockScaledTensor(
-                packed.values,
-                packed.block_scales,
-                packed.expert_scales,
-                format=storage,
-            )
-            setattr(self, name, nn.Parameter(weight, requires_grad=False))
+        return decode_weight(*weight.parts)
 
     def operands(self) -> tuple[ExpertBank, ExpertBank]:
         """Cache prepared operands only when the owner retains its weights."""
@@ -205,14 +147,19 @@ class PackedExperts(Experts):
 
         if self._sharded:
             return prepare()
-        stamp = (
-            self.forward_dtype,
-            id(self.grad_key),
-            *((id(t), t._version) for bank in banks.values() for t in bank.parts),
-        )
-        if getattr(self, "_operand_stamp", None) != stamp:
-            self._native_operands = prepare()
-            self._operand_stamp = stamp
+
+        def stamp() -> tuple:
+            return (
+                id(self.grad_key),
+                *((id(t), t._version) for bank in banks.values() for t in bank.parts),
+            )
+
+        if getattr(self, "_operand_stamp", None) != stamp():
+            # The first call can be scoring. Keep version counters on any
+            # padded storage that becomes part of the checkpoint.
+            with torch.inference_mode(False):
+                self._native_operands = prepare()
+            self._operand_stamp = stamp()
         return self._native_operands
 
     @property
@@ -231,19 +178,13 @@ class PackedExperts(Experts):
             tensors.extend(
                 (operand.forward_operand.qdata, operand.forward_operand.scale)
             )
-            if operand.cached_adjoint is not None:
-                tensors.extend(
-                    (operand.cached_adjoint.qdata, operand.cached_adjoint.scale)
-                )
-            if operand.expert_scales is not None:
-                tensors.append(operand.expert_scales)
         return sum(
             storage.nbytes() for storage in {t.untyped_storage() for t in tensors}
         )
 
     @property
     def backward_dtype(self) -> DType:
-        return DType.BF16 if self.forward_dtype == DType.BF16 else DType.MXFP8
+        return self.activation_format
 
     @property
     def precision_metadata(self) -> dict[str, Any]:
@@ -257,13 +198,10 @@ class PackedExperts(Experts):
         else:
             backend = "torch_transient_bf16"
         return {
-            "resident_format": {
-                DType.MXFP4: "mxfp4_e2m1_e8m0",
-                DType.MXFP8: "mxfp8_e4m3_e8m0",
-                DType.NVFP4: "nvfp4_e2m1_e4m3",
-            }[self.storage_dtype],
+            "resident_format": "mxfp4_e2m1_e8m0",
             "resident_dtype": self.storage_dtype.value,
             "forward_arithmetic": self.forward_dtype.value,
+            "forward_activation_dtype": self.activation_format.value,
             "input_gradient_arithmetic": self.backward_dtype.value,
             "projection_backend": backend,
         }

@@ -87,7 +87,6 @@ class ModelPreset:
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
-    lora_expert_weights: ClassVar[DType | None] = None
 
     @property
     def recurrent_chunk_size(self) -> int:

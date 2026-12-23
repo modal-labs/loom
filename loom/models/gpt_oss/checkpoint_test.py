@@ -41,7 +41,6 @@ def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> Non
             device="meta",
             lora_rank=2,
             weights="pretrained",
-            expert_weights="mxfp4",
         )
     assert (
         fetch.call_args.args

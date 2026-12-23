@@ -26,7 +26,6 @@ from loom.cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
-    expert_formats,
     parallelism_from_args,
 )
 from loom.engine import Microbatch
@@ -47,9 +46,6 @@ from .sft_data import sharegpt_batches
 
 def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -> None:
     torch.manual_seed(args.seed)
-    expert_weights, expert_compute = expert_formats(
-        args.model, device, pretrained=True, lora_rank=args.lora_rank
-    )
     adapter = None
     if args.lora_rank:
         adapter = LoRAConfig(
@@ -65,7 +61,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         lora_adapters=[adapter] if adapter else None,
         parallelism=layout,
         weights="pretrained",
-        expert_weights=expert_weights,
     )
     if not isinstance(model, Model):
         raise ValueError("This SFT example requires a loom.models.Model")
@@ -75,7 +70,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         parallelism=layout,
         microbatch_tokens=args.pack_tokens,
         training_precision=args.training_precision,
-        expert_compute=expert_compute,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
