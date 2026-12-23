@@ -103,7 +103,7 @@ class LoomTrainRayActor(TorchNativeTrainRayActor):
             self.token_space_processor = None
         else:
             self.load_hf_assets()
-        if self.hf_config.model_type in inkling2.PRESET_BY_TYPE:
+        if self.hf_config.model_type == "inkling2":
             # The Small tokenizer lacks aliases for these existing vocabulary entries.
             self.tokenizer.pad_token = "<|endoftext|>"
             self.tokenizer.eos_token = "<|content_model_end_sampling|>"

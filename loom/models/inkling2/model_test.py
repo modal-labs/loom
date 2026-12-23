@@ -14,6 +14,7 @@ from .model import Inkling2
     "name,layers,dense_parameters",
     [
         ("inkling-2-mini", 24, 26_068_992),
+        ("inkling-2-mini-base", 24, 26_068_992),
         ("inkling-2-small", 48, 81_684_480),
     ],
 )

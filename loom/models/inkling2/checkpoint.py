@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -34,6 +34,7 @@ class Inkling2Config:
     num_key_value_heads: int = 8
     head_dim: int = 128
     model_max_length: int = 1048576
+    pad_token_id: int = 199999
     vocab_size: int = 201024
     unpadded_vocab_size: int = 200058
     final_logit_softcapping: float = 30.0
@@ -103,20 +104,25 @@ class Inkling2Preset(ModelPreset):
         return ImageTower.from_features(IMAGE_TOKEN_ID, project)
 
 
+_MINI = Inkling2Config(
+    hidden_size=2304,
+    num_hidden_layers=24,
+    num_attention_heads=24,
+    intermediate_size=1152,
+    n_routed_experts=128,
+    loop_config=LoopConfig(core_start=6, core_end=18, num_passes=3, gate_rank=64),
+)
+
 PRESETS = {
     "inkling-2-mini": Inkling2Preset(
         "thinkingmachines/Inkling-2-Mini",
         "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
-        Inkling2Config(
-            hidden_size=2304,
-            num_hidden_layers=24,
-            num_attention_heads=24,
-            intermediate_size=1152,
-            n_routed_experts=128,
-            loop_config=LoopConfig(
-                core_start=6, core_end=18, num_passes=3, gate_rank=64
-            ),
-        ),
+        _MINI,
+    ),
+    "inkling-2-mini-base": Inkling2Preset(
+        "thinkingmachines/Inkling-2-Mini-Base",
+        "b733a3f3232b24bf3f8015d80ca16705d972d40a",
+        replace(_MINI, model_max_length=524288, pad_token_id=199998),
     ),
     "inkling-2-small": Inkling2Preset(
         "thinkingmachines/Inkling-2-Small",

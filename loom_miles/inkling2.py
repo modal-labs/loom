@@ -6,8 +6,8 @@ from transformers import AutoConfig, PreTrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from loom.models.inkling2 import Inkling2
+from loom.models.inkling2.checkpoint import PRESETS
 
-PRESET_BY_TYPE = {"inkling2_loop": "inkling-2-mini", "inkling2": "inkling-2-small"}
 ATTENTION = tuple(
     f"model.llm.layers.*.attn.{name}" for name in Inkling2.lora_attention_targets
 )
@@ -33,6 +33,18 @@ def register_configs() -> None:
     for cls in (Inkling2Config, Inkling2LoopConfig):
         if cls.model_type not in CONFIG_MAPPING:
             AutoConfig.register(cls.model_type, cls)
+
+
+def local_preset(config: PreTrainedConfig) -> str | None:
+    if config.model_type == "inkling2":
+        return "inkling-2-small"
+    if config.model_type == "inkling2_loop":
+        # Mini and Mini Base share a model type and differ in context length.
+        length = getattr(config.get_text_config(), "model_max_length", None)
+        if length == PRESETS["inkling-2-mini-base"].config.model_max_length:
+            return "inkling-2-mini-base"
+        return "inkling-2-mini"
+    return None
 
 
 def resolve_targets(
