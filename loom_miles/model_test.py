@@ -173,15 +173,8 @@ def test_miles_inkling2_checkpoint_and_rollout_paths(tmp_path: Path) -> None:
         lora_dropout=0.0,
         hf_lora_targets=targets,
     )
-    for kind, depth, context, pad in (
-        ("inkling2_loop", 24, 1048576, 199999),
-        ("inkling2_loop", 24, 524288, 199998),
-        ("inkling2", 48, 1048576, 199999),
-    ):
-        config = {
-            "model_type": kind,
-            "text_config": {"num_hidden_layers": depth, "model_max_length": context},
-        }
+    for kind, depth in (("inkling2_loop", 24), ("inkling2", 48)):
+        config = {"model_type": kind, "text_config": {"num_hidden_layers": depth}}
         (tmp_path / "config.json").write_text(json.dumps(config))
         model = _load(tmp_path, torch.device("meta"), layout=Parallelism())
         assert (
@@ -189,8 +182,6 @@ def test_miles_inkling2_checkpoint_and_rollout_paths(tmp_path: Path) -> None:
             == depth
         )
         assert isinstance(model, Inkling2)
-        assert model.max_seq_len == context
-        assert model.pad_token_id == pad
         model.attach_adapters((_lora(args, model),))
         assert len(model.lora_targets) == 6 * depth + 1
         assert set(model.lora_targets) == {

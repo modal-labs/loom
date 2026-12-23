@@ -37,14 +37,18 @@ def register_configs() -> None:
 
 def local_preset(config: PreTrainedConfig) -> str | None:
     if config.model_type == "inkling2":
-        return "inkling-2-small"
-    if config.model_type == "inkling2_loop":
-        # Mini and Mini Base share a model type and differ in context length.
-        length = getattr(config.get_text_config(), "model_max_length", None)
-        if length == PRESETS["inkling-2-mini-base"].config.model_max_length:
-            return "inkling-2-mini-base"
-        return "inkling-2-mini"
-    return None
+        name = "inkling-2-small"
+    elif config.model_type == "inkling2_loop":
+        # Mini Base stops at <|endoftext|>, Mini at <|content_model_end_sampling|>.
+        base = getattr(config, "eos_token_id", None) == 199999
+        name = "inkling-2-mini-base" if base else "inkling-2-mini"
+    else:
+        return None
+    depth = getattr(config.get_text_config(), "num_hidden_layers", None)
+    expected = PRESETS[name].config.num_hidden_layers
+    if depth != expected:
+        raise ValueError(f"{name} expects {expected} layers, got {depth}")
+    return name
 
 
 def resolve_targets(
