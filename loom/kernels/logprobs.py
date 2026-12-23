@@ -9,6 +9,8 @@ The dense logprob tensor is never materialized. Supports score centering.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -28,6 +30,7 @@ def _logprobs_extract_tile(
     peaks: tl.tensor,
     tails: tl.tensor,
     stride: tl.constexpr,
+    alignment: tl.constexpr,
     vocab: tl.constexpr,
     tiles: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -38,9 +41,8 @@ def _logprobs_extract_tile(
     row = tile // tiles
     j = tl.arange(0, BLOCK)
     col = tile % tiles * BLOCK + j
-    z = tl.load(
-        logits + row.to(tl.int64) * stride + col, col < vocab, other=-float("inf")
-    ).to(tl.float32)
+    ptr = tl.multiple_of(logits + row.to(tl.int64) * stride, alignment)
+    z = tl.load(ptr + col, col < vocab, other=-float("inf")).to(tl.float32)
     if LOGIT_SCALE != 1.0:
         z = z * LOGIT_SCALE
     if SOFTCAP is not None:
@@ -49,7 +51,7 @@ def _logprobs_extract_tile(
         z = tl.where(col < vocab, z, -float("inf"))
         # The head owns the logits. Reuse them for selected columns
         # and the derivative instead of retaining a second vocabulary tensor.
-        tl.store(logits + row.to(tl.int64) * stride + col, z, col < vocab)
+        tl.store(ptr + col, z, col < vocab)
     peak = tl.max(z, 0)
     # Omit exactly one maximum, including when there are ties. Never add
     # a small tail to 1 and then try to recover it by subtraction.
@@ -244,11 +246,16 @@ def _logprobs(
     tiles = triton.cdiv(vocab, _FORWARD_BLOCK)
     peaks, tails = out.new_empty((2, rows, tiles)).unbind()
     stats = out.new_empty((rows, 3))
+    # Triton picks the reduction order from the vector load width. Cap the
+    # row alignment in bytes at that of compact FP32 logits, even when the
+    # head pads rows for GEMM or a slice starts partway through an allocation.
+    alignment = math.gcd(16, logits.data_ptr(), 4 * logits.stride(0), 4 * vocab)
     _logprobs_extract_tile[(rows * tiles,)](
         logits,
         peaks,
         tails,
         logits.stride(0),
+        alignment,
         vocab,
         tiles,
         _FORWARD_BLOCK,
