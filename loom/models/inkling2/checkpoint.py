@@ -122,7 +122,7 @@ PRESETS = {
     "inkling-2-mini-base": Inkling2Preset(
         "thinkingmachines/Inkling-2-Mini-Base",
         "b733a3f3232b24bf3f8015d80ca16705d972d40a",
-        replace(_MINI, model_max_length=524288, pad_token_id=199998),
+        replace(_MINI, pad_token_id=199998),
     ),
     "inkling-2-small": Inkling2Preset(
         "thinkingmachines/Inkling-2-Small",
