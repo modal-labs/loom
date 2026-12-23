@@ -235,7 +235,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
     cfg.hidden_size = cfg.intermediate_size = 256
     cfg.head_dim = 64
     model = GptOss(cfg, device=device, dtype=torch.bfloat16)
-    if config.expert_compute == DType.MXFP4:
+    if case not in ("full", "mxfp8"):
         for block in model.decoder_layers():
             block.mlp.experts = make_packed(cfg).to(device)
         if case == "multi":
@@ -348,7 +348,6 @@ def test_moe_replay(peer_store: str, case: str, layout: Parallelism) -> None:
     pytest.importorskip("quack")
     config = TrainingConfig(
         parallelism=layout,
-        expert_compute=DType.BF16 if case in ("full", "mxfp8") else DType.MXFP4,
         training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
         # The nested forward needs one call per microbatch.
         head_chunk_size=0 if case == "multi" and layout.ep > 1 else None,

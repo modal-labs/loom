@@ -56,8 +56,8 @@ class Qwen3(Decoder[Qwen3Config, MLP]):
         attach_configured_lora(self, configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.parallelism.ep > 1 or config.expert_compute != DType.BF16:
-            raise ValueError("Dense Qwen3 requires EP1 and no expert kernels")
+        if config.parallelism.ep > 1:
+            raise ValueError("Dense Qwen3 requires EP1")
         policy = config.activation_checkpointing
         self.checkpointing = policy
         for layer in self.decoder_layers():

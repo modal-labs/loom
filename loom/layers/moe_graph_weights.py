@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.moe.torch_mlp import ReloadableWeight
-from ..kernels.moe.weights.blockscaled import NativeMXFP8Weight, _NativeWeight
+from ..kernels.moe.weights.blockscaled import _NativeWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
@@ -108,9 +108,6 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
     if isinstance(bank, ReloadableWeight):
         return _leaf(bank.dequantize())
     if isinstance(bank, _NativeWeight):
-        # Sharded MXFP8 only builds the adjoint on a backward gather.
-        if isinstance(bank, NativeMXFP8Weight) and bank.cached_adjoint is None:
-            bank = bank.for_backward()()
         adjoint, scales = bank.cached_adjoint, bank.expert_scales
         return replace(
             bank,

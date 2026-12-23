@@ -166,35 +166,27 @@ def prepare_expert_plan(
     return plan
 
 
-def configure_experts(
-    backbone: Backbone[GptOssConfig, MLP], *, compute: DType = DType.BF16
-) -> DType:
-    """Configure resident projections and return their actual GEMM arithmetic."""
-    from .packed import PackedExperts, packed_expert_formats
+def configure_experts(backbone: Backbone[GptOssConfig, MLP]) -> DType:
+    """Use W4A8 for packed Blackwell experts and BF16 everywhere else."""
+    from .packed import PackedExperts
 
-    compute = DType(compute)
     banks = [layer.mlp.experts for layer in backbone.layers]
-    plan = banks[0].moe_plan
+    first = banks[0]
+    plan = first.moe_plan
     if plan is not None and plan.uses_peer:
         raise ValueError("close the peer workspace before changing expert kernels")
-    first = banks[0]
     packed = isinstance(first, PackedExperts)
     if any(isinstance(bank, PackedExperts) != packed for bank in banks):
         raise ValueError("GPT-OSS requires uniform expert storage")
-    if compute not in (DType.BF16, DType.MXFP4, DType.NVFP4, DType.MXFP8):
-        raise ValueError(f"unsupported expert compute dtype {compute}")
-    if compute != DType.BF16 and not packed:
-        raise ValueError("block-scaled experts require packed checkpoint weights")
 
     family = training_gpu_family(first.down_proj_bias.device)
+    compute = DType.MXFP4 if packed and family == "blackwell" else DType.BF16
     if packed:
-        storage, compute = packed_expert_formats(compute, family)
         for bank in banks:
             assert isinstance(bank, PackedExperts)
-            bank.prepare_storage(storage)
             if bank.forward_dtype != compute:
                 bank.clear_native_operands()
-            bank.forward_dtype = compute
+                bank.forward_dtype = compute
     # CPU reference models may still change dtype after loading.
     if family is not None and first.num_experts == first.total_experts:
         prepare_expert_plan(backbone)

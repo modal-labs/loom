@@ -25,19 +25,17 @@ It's correctness-first and easy to configure. It also happens to be exceptionall
 
 ```python
 import torch
-from loom import DType, Microbatch, Trainer, TrainingConfig
+from loom import Microbatch, Trainer
 from loom.models import build_model
 
 model = build_model(
     "gpt-oss-20b",
     weights="pretrained",
-    expert_weights=DType.MXFP4,
     lora_rank=32,
 )
 
 ids = torch.randint(model.vocab_size, (4, 1024), device="cuda")
-# On Blackwell, GPT-OSS pairs MXFP4 weights with MXFP8 activations (W4A8).
-with Trainer(model, TrainingConfig(expert_compute=DType.MXFP4)) as trainer:
+with Trainer(model) as trainer:
     for _ in range(2):  # Accumulate two microbatches.
         trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(lr=1e-4, max_grad_norm=1.0)
@@ -66,17 +64,17 @@ Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter i
 
 ```python
 import torch
-from loom import DType, LoRAConfig, Microbatch, Trainer, TrainingConfig
+from loom import LoRAConfig, Microbatch, Trainer
 from loom.models import build_model
 
 model = build_model(
-    "gpt-oss-20b", weights="pretrained", expert_weights=DType.MXFP4,
+    "gpt-oss-20b", weights="pretrained",
     num_adapters=2, max_lora_rank=32,
 )
 
 ids = torch.randint(model.vocab_size, (2, 1024), device="cuda")
 batch = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device=ids.device))
-with Trainer(model, TrainingConfig(expert_compute=DType.MXFP4), lr=1e-4) as trainer:
+with Trainer(model, lr=1e-4) as trainer:
     trainer.add_adapter(slot=0, config=LoRAConfig(rank=16), seed=42)
     trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(slot=0)
@@ -286,7 +284,7 @@ Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient
 | BF16 | BF16 | BF16 |
 | MXFP8 | MXFP8 | Decode to BF16 |
 | NVFP4 | NVFP4 activations, MXFP8 input gradients | Decode to BF16 |
-| MXFP4 | MXFP8 activations, MXFP8 input gradients | Decode to BF16 |
+| MXFP4 | MXFP4 or MXFP8 activations, MXFP8 input gradients | Decode to BF16 |
 | FP8 with 128×128 blocks | MXFP8 if both banks convert exactly, otherwise BF16 | Decode to BF16 |
 
 ### Metrics and traces

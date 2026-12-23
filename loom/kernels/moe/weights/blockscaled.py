@@ -328,23 +328,6 @@ class NativeMXFP8Weight(_NativeWeight):
     weight_format = DType.MXFP8
     activation_format: DType = field(default=DType.MXFP8, kw_only=True)
 
-    @classmethod
-    def prepare_sharded(
-        cls,
-        load: Callable[[], InklingPackedWeight],
-        *,
-        grad_key: RoundingKey | None = None,
-    ) -> Self:
-        """Skip the cached transpose when FSDP discards the forward operand."""
-        bank = load()
-        cls._validate(bank)
-        return cls(
-            _weight_operand(bank),
-            None,
-            grad_key=grad_key,
-            reload=lambda: cls.prepare(load(), grad_key=grad_key),
-        )
-
 
 AdjointMode = Literal["dynamic-sr", "dynamic-rne", "cached"]
 

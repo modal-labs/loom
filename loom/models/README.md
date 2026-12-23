@@ -114,7 +114,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
 
 Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
 tokenizer and alternate sliding-window and full attention. For pretrained
-LoRA, the training and benchmark CLIs keep expert weights in MXFP4.
+LoRA, Loom keeps the checkpoint's MXFP4 expert weights.
 Blackwell uses MXFP8 activations (W4A8) and MXFP8 input gradients.
 Hopper decodes each projection to BF16. Full fine-tuning loads trainable
 BF16 experts.

@@ -29,7 +29,6 @@ from loom.models.qwen3.checkpoint import Qwen3Preset
 from loom.models.qwen3_5.checkpoint import HybridPreset
 from loom.models.qwen3_5.loader import build_hybrid
 from loom.models.qwen3_5.model import Qwen3_5
-from loom.numerics import DType
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
     DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
@@ -71,7 +70,7 @@ def _load(
             device,
             torch.bfloat16,
             "pretrained",
-            expert_weights="mxfp4",
+            train_base=False,
             parallelism=layout,
         )
     if not checkpoint or not Path(checkpoint).is_dir():
@@ -276,9 +275,6 @@ def build_model(
         and model.backbone.config.attention_dropout
     ):
         raise ValueError("Loom FA4 requires zero attention dropout")
-    packed = isinstance(model, GptOss) and isinstance(
-        model.expert_banks()[0], PackedExperts
-    )
     checkpointing = None
     if not reference:
         if args.backend.gradient_checkpointing:
@@ -298,9 +294,6 @@ def build_model(
                 "moe_cuda_graph_max_tokens",
                 DEFAULT_MOE_CUDA_GRAPH_MAX_TOKENS,
             ),
-            expert_compute=DType.MXFP4
-            if packed and family == "blackwell"
-            else DType.BF16,
             activation_checkpointing=checkpointing,
         ),
         expert_parallel=expert_parallel,

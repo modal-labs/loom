@@ -193,11 +193,6 @@ class FP4Model(RoutedModel):
     _compute = DType.MXFP4
 
     def configure_training(self, config: TrainingConfig) -> None:
-        if config.expert_compute not in (
-            DType.BF16,  # TrainingConfig default for checkpoint-selected arithmetic.
-            self._compute,
-        ):
-            raise ValueError(f"This decoder uses native {self._compute.name} experts")
         if config.expert_grad_rounding not in ("nearest", "stochastic"):
             raise ValueError("Expected nearest or stochastic expert gradient rounding")
         from loom.train import ActivationCheckpointing

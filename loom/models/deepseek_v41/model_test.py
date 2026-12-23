@@ -69,8 +69,6 @@ def test_flash_targets_and_logical_work(suffix: str) -> None:
     model = build_model(preset, device="meta", lora_adapters=[adapter])
     assert isinstance(model, DeepseekV41)
     assert model.base_model_name_or_path == f"deepseek-ai/DeepSeek-V4.1-Flash{suffix}"
-    with pytest.raises(ValueError, match="native MXFP4"):
-        model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
     with pytest.raises(ValueError, match="rounding"):
         model.configure_training(TrainingConfig(expert_grad_rounding="invalid"))
     assert len(model.decoder_layers()) == 40

@@ -187,38 +187,6 @@ def test_activation_checkpointing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
         parse_args()
 
 
-@pytest.mark.parametrize("model", ["gpt-oss-20b", "gpt-oss-120b"])
-@pytest.mark.parametrize(
-    ("sm", "compute"), [((9, 0), "bf16"), ((10, 0), "mxfp4"), ((10, 3), "mxfp4")]
-)
-def test_gpt_oss_cli_expert_formats(
-    model: str, sm: tuple[int, int], compute: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from loom.bench import parse_args
-    from loom.cli import expert_formats
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: sm)
-    base = ["loom.bench", "--model", model]
-    for flags, expected in (
-        (["--weights", "pretrained"], ("mxfp4", compute)),
-        (["--weights", "pretrained", "--lora-rank", "0"], (None, "bf16")),
-        (["--weights", "random"], (None, "bf16")),
-    ):
-        monkeypatch.setattr(sys, "argv", [*base, *flags])
-        args = parse_args()
-        assert (
-            expert_formats(
-                args.model,
-                torch.device("cuda"),
-                pretrained=args.weights == "pretrained",
-                lora_rank=args.lora_rank,
-            )
-            == expected
-        )
-        assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8
-
-
 @pytest.mark.parametrize(
     ("model", "expected"),
     [("gpt-oss-20b", 4096), ("qwen3-4b", 4096), ("custom:factory", 0)],

@@ -9,7 +9,6 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.kernels.moe.routing.router import softmax_topk
-from loom.numerics import DType
 
 from ..moe import ExpertBank, RoutedModel
 from .mlp import MLP, MLPConfig
@@ -142,8 +141,6 @@ class SparseMoESupport(RoutedModel):
         return tuple(m for m in self.modules() if isinstance(m, SparseMoE))
 
     def configure_moe(self, config: TrainingConfig) -> None:
-        if config.expert_compute != DType.BF16:
-            raise ValueError("Qwen supports BF16 experts")
         policy = config.activation_checkpointing
         blocks = self._moe_blocks()
         self._save_preactivation = policy.preactivation if policy else None

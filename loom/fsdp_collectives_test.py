@@ -108,7 +108,7 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     from loom._testing import small_gpt_oss_config
     from loom.hardware import training_gpu_family
     from loom.kernels.moe.torch_mlp import ReloadableWeight, _ReferencePacked
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
     from loom.models.gpt_oss.packed import PackedExperts
     from loom.models.gpt_oss.packed_test import make_packed
 
@@ -123,14 +123,14 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
             config.num_local_experts = 3
             self.bank = make_packed(config).to(device)
             if device.type == "cuda":
-                self.bank.forward_dtype = DType.MXFP8
+                self.bank.forward_dtype = DType.MXFP4
 
         def expert_banks(self) -> tuple[PackedExperts]:
             return (self.bank,)
 
         def forward(self, x: Tensor, cu: Tensor) -> Tensor:
             down = self.bank.operands()[1]
-            if isinstance(down, NativeMXFP8Weight):
+            if isinstance(down, NativeMXFP4Weight):
                 self.operand = weakref.ref(down.forward_operand.qdata)
                 return down.project(x, cu)
             if isinstance(down, ReloadableWeight):
@@ -138,8 +138,8 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
             assert isinstance(down, Tensor)
             return nn.functional.grouped_mm(x, down.mT, offs=cu[1:])
 
-    # Reuse the ragged native MXFP8 test's GEMM shapes. Three experts on two
-    # ranks also require interleaving the gathered rows within each expert.
+    # Three experts on two ranks require interleaving the gathered rows
+    # within each expert. Both widths also need partial W4A8 tiles.
     torch.manual_seed(35)
     model = Projection()
     x = torch.randn(299, 352, device=device, dtype=torch.bfloat16, requires_grad=True)

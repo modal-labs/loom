@@ -77,8 +77,6 @@ class Inkling2(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
             raise ValueError("Inkling 2 requires unsharded local expert banks")
-        if config.expert_compute != DType.BF16:
-            raise ValueError("Inkling 2 selects expert kernels by checkpoint layer")
         policy = config.activation_checkpointing
         cp = config.parallelism.cp
         tokens = config.microbatch_tokens
