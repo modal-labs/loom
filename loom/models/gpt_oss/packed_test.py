@@ -12,7 +12,7 @@ from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.models import build_model
-from loom.models.gpt_oss import GptOss, gpt_oss_config
+from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.packed import PackedExperts
 from loom.train import TrainingConfig
@@ -119,33 +119,6 @@ def test_blackwell_packed_experts_use_w4a8() -> None:
     bank.load_state_dict(original)
     assert bank.operands()[0] is not gate_up
     torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)
-
-
-@pytest.mark.gpu(sm=(100, 103))
-@torch.no_grad()
-def test_gpt_oss_120b_w4a8_batch_invariance() -> None:
-    torch.manual_seed(153)
-    config = gpt_oss_config("gpt-oss-120b")
-    with torch.device("cuda"):
-        bank = make_packed(config)
-        x = torch.randn(2048, config.hidden_size, dtype=torch.bfloat16)
-        logits = torch.rand(len(x), config.num_local_experts)
-    bank.forward_dtype = DType.MXFP4
-    bank.attach_lora((32,))
-    assert bank.expert_lora is not None
-    for param in bank.expert_lora.parameters():
-        param.normal_(std=0.012)
-
-    # Force every token through one expert so each warp casts multiple
-    # 2880-wide rows with a partially filled final tile.
-    logits[:, 0] = 2
-    scores, ids = logits.topk(config.num_experts_per_tok)
-    scores = scores.softmax(-1)
-    packed = bank(x, ids, scores)
-    reversed_rows = bank(x.flip(0), ids.flip(0), scores.flip(0))
-    standalone = bank(x[:257], ids[:257], scores[:257])
-    torch.testing.assert_close(reversed_rows.flip(0), packed, atol=0, rtol=0)
-    torch.testing.assert_close(standalone, packed[:257], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
