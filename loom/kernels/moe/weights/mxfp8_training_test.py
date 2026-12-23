@@ -114,6 +114,37 @@ def test_stochastic_gradient_casts_replay_independently() -> None:
         assert (a == 480).float().mean().item() == pytest.approx(0.25, abs=0.015)
 
 
+def test_bucket_padding_preserves_live_casts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.kernels.moe.weights import mxfp8_training
+    from loom.kernels.rounding import RoundingKey
+
+    pytest.importorskip("quack")
+    torch.manual_seed(142)
+    # The final expert shares its last vertical scale with spare rows. A
+    # nonzero bias there would otherwise change dW even with zero padding dY.
+    n, capacity = 78, 1024
+    x = torch.randn(capacity, 128, device="cuda", dtype=torch.bfloat16)
+    x[n:] = 4096
+    x.requires_grad_()
+    dy = torch.randn(capacity, 96, device=x.device, dtype=x.dtype)
+    dy[n:] = 0
+    w = torch.randn(3, 96, 128, device=x.device, requires_grad=True)
+    bank = mxfp8_training.MXFP8TrainingWeight(w, grad_key=RoundingKey(123, x.device))
+
+    def project(rows: int) -> tuple[torch.Tensor, ...]:
+        cu = torch.tensor([0, 33, 33, rows], device=x.device, dtype=torch.int32)
+        inputs = x[:rows]
+        y = bank.project(inputs, cu)
+        dx, dw = torch.autograd.grad(y, (inputs, w), dy[:rows])
+        return y[:n], dx[:n], dw
+
+    expected = project(n)
+    live = torch.tensor(n, device=x.device)
+    monkeypatch.setattr(mxfp8_training, "live_moe_rows", lambda: live)
+    for actual, ref in zip(project(capacity), expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_empty_master_gradient_and_updates(dtype: torch.dtype) -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight

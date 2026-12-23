@@ -7,7 +7,6 @@ pairs share one layer's buffers. Only one microbatch at a time may use the pool.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from copy import copy
@@ -18,7 +17,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.autograd import Function, FunctionCtx
-from ..kernels.lora import weight_gradient
+from ..kernels.moe.capture import MoECapture, use_capture
 from .adapter_routing import ExpertBatch, use_expert_batch
 from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
@@ -27,8 +26,6 @@ if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertBank
 
 _SPACING = 1024
-# Bound the exact-length cache to one ordinary sweep at the default limit.
-_MAX_EXACT_BUCKETS = 16
 
 
 def graph_capacity(tokens: int, limit: int) -> int:
@@ -43,57 +40,6 @@ def _stage(dest: Tensor, src: Tensor, capacity: int, fill: int = 0) -> None:
         dest[n:capacity].fill_(fill)
 
 
-class MoECapture:
-    """Scratch shared by all layers. Only one backward uses it at a time."""
-
-    def __init__(
-        self,
-        device: torch.device,
-        tokens: int,
-        hidden: int,
-        topk: int,
-        rank: int,
-        gated: bool,
-        recompute: bool,
-    ) -> None:
-        self.recompute = recompute
-        self.tape_owner: torch.cuda.CUDAGraph | None = None
-        self.live_tokens = torch.empty((), device=device, dtype=torch.long)
-        self.max_tokens = torch.empty_like(self.live_tokens)
-        self.dy = torch.empty(tokens, hidden, device=device, dtype=torch.bfloat16)
-        self.topk = topk
-        if rank:
-            rows = tokens * topk
-            self.projections = 2 if gated else 1
-            self.dlow = self.dy.new_empty(tokens, self.projections * rank)
-            self.reduced = self.dlow.new_empty(rows, rank)
-            self.dresidual = self.dlow.new_empty(rows, hidden)
-
-    def defer_shared_gradients(
-        self, low: Tensor, reduced: Tensor, residual: Tensor
-    ) -> None:
-        # Record the copies at the two shared linear edges during capture.
-        # This works whether the peer kernel saves or recomputes W2.
-        def save_gate(grad: Tensor) -> None:
-            self.dlow[: grad.size(0)].copy_(grad)
-
-        def save_down(grad: Tensor) -> None:
-            self.reduced[: grad.size(0)].copy_(reduced)
-            self.dresidual[: grad.size(0)].copy_(grad)
-
-        low.register_hook(save_gate)
-        residual.register_hook(save_down)
-
-    def lora_gradients(self, x: Tensor, rank: int, maximum: int) -> tuple[Tensor, ...]:
-        # Padding the reduction dimension can change cuBLAS's split-K order.
-        n = x.size(0)
-        low = self.dlow[:n].view(n, self.projections, -1)[:, :, :rank]
-        source = weight_gradient(low.reshape(n, -1), x).float().chunk(self.projections)
-        rows = maximum * self.topk
-        down = weight_gradient(self.dresidual[:rows], self.reduced[:rows])
-        return *source, down[:, :rank].float()
-
-
 class _Factors:
     """Single-adapter factors alias their leaves. Variable banks use staging.
 
@@ -105,12 +51,11 @@ class _Factors:
         self,
         lora: tuple[Tensor, ...],
         variable: bool,
-        exact: bool,
         gradients: tuple[Tensor, ...] | None = None,
     ) -> None:
         self.variable = variable
         self.mixed = bool(lora) and lora[0].ndim == 3
-        self.deferred = bool(lora) and not self.mixed and not exact
+        self.deferred = bool(lora) and not self.mixed
         self.values = tuple(
             # A BF16 .to() must not alias shared staging on the backward tape.
             torch.empty_like(
@@ -230,7 +175,9 @@ class _GraphPair:
         layer = self.layer
         n = self.capacity
         _stage(layer.x, x, n)
-        _stage(layer.ids, ids, n)
+        # Stable local sorting must leave every live route in its original
+        # position, including for stochastic rounding of expert gradients.
+        _stage(layer.ids, ids, n, layer.weights.gate_up.shape[0] - 1)
         _stage(layer.scores, scores, n)
         if slots is not None:
             _stage(layer.slots, slots, n, layer.factors.values[0].size(0) - 1)
@@ -343,12 +290,6 @@ class _Replay(Function):
         return None, None, dx, None, ds, None, None, *dw, *base
 
 
-@dataclass(frozen=True, slots=True)
-class _Bucket:
-    tokens: int
-    source_lengths: tuple[int, ...]
-
-
 class MoEGraphs:
     """One workspace and graph pool for serial training microbatches."""
 
@@ -358,11 +299,9 @@ class MoEGraphs:
         *,
         variable: bool = False,
         recompute: bool = False,
-        exact: bool = False,
         sharded: bool = False,
     ) -> None:
         self.max_tokens = max_tokens
-        self.exact = exact
         self.recompute = recompute
         self.variable = variable or sharded
         self.sharded = sharded
@@ -375,9 +314,8 @@ class MoEGraphs:
         self.replica_buffers: tuple[object, ...] = ()
         self.recomputing = False
         self.layers: list[_LayerBuffers] = []
-        self.buckets: OrderedDict[_Bucket, list[_GraphPair]] = OrderedDict()
+        self.buckets: dict[int, list[_GraphPair]] = {}
         self.capture: MoECapture | None = None
-        self.pool: torch.cuda._POOL_HANDLE
         self.pending: list[tuple[ExpertWeights, _Factors]] = []
 
     def bind(self, batch: ExpertBatch) -> ExpertBatch:
@@ -413,10 +351,8 @@ class MoEGraphs:
         # alias their leaves. All layers and lengths can reuse gradient scratch.
         if self.pending and self.variable:
             return self.pending[0][1]
-        if self.layers:
-            return self.layers[len(self.pending)].factors
         grads = self.pending[0][1].grads if self.pending else None
-        return _Factors(lora, self.variable, self.exact, grads)
+        return _Factors(lora, self.variable, grads)
 
     def run(
         self,
@@ -447,18 +383,12 @@ class MoEGraphs:
                 if plan._peer is not None
                 else self.max_tokens
             )
-            self.maximum = maximum
-            # All ranks make the same capture/eviction decision. Exact graphs
-            # need the whole EP shape, including lengths on other ranks.
-            self.key = _Bucket(
-                tokens if self.exact else graph_capacity(maximum, self.limit),
-                batch.source_lengths,
-            )
+            self.key = graph_capacity(maximum, self.limit)
             if self.key in self.buckets:
-                self.buckets.move_to_end(self.key)
                 assert self.capture is not None
                 self.capture.live_tokens.fill_(tokens)
                 self.capture.max_tokens.fill_(maximum)
+                self.capture.max_rows.fill_(maximum * self.topk)
         if self.plan is not plan and plan.group is not None:
             raise RuntimeError("MoE replay requires one peer workspace")
         self.index += 1
@@ -500,64 +430,46 @@ class MoEGraphs:
         self._check_storage(plan)
         self.staging = staging
         peer = plan._peer
-        if self.capture is None:
-            rank = peer.rank if peer is not None and self.pending[0][1].deferred else 0
-            self.capture = MoECapture(
-                self.device,
-                self.limit,
-                self.hidden,
-                self.topk,
-                rank,
-                plan.activation.gated,
-                self.recompute,
-            )
-            self.pool = torch.cuda.graph_pool_handle()
-            # The caching allocator reuses graph storage on the same stream.
-            # All exact lengths share the pool and run one at a time.
-            self.capture_stream = torch.cuda.Stream(device=self.device)
-        capture = self.capture
-        borrowed = plan
-        if not self.exact:
-            assert peer is not None
-            view = peer.for_tokens(self.limit)
-            view.capture = capture
-            borrowed = replace(plan, _peer=view)
-        stream = self.capture_stream
+        factors = self.pending[0][1]
+        rank = factors.values[0].size(0) if factors.deferred else 0
+        down_rank = rank
+        if rank and plan.backend == "cute":
+            down_rank = peer.rank if peer is not None else (rank + 7) // 8 * 8
+        capture = self.capture = MoECapture(
+            self.device,
+            self.limit,
+            self.hidden,
+            self.topk,
+            rank,
+            down_rank,
+            plan.activation.gated,
+            self.recompute,
+        )
+        pool = torch.cuda.graph_pool_handle()
+        stream = torch.cuda.Stream(device=self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            if not self.layers:
-                # One weight-gradient scratch per projection, copied out
-                # before a subsequent layer overwrites it.
-                base_grads = tuple(
-                    torch.empty_like(p) for p in self.pending[0][0].parameters()
-                )
-                for w, factors in self.pending:
-                    if self.layers:
-                        layer = copy(self.layers[0])
-                        layer.weights = w
-                        layer.factors = factors
-                    else:
-                        layer = _LayerBuffers(w, factors, capture, base_grads)
-                    self.layers.append(layer)
-            if self.exact:
-                sizes = [self.key.tokens]
-                if len(self.buckets) >= _MAX_EXACT_BUCKETS:
-                    self.done.synchronize()
-                    self.buckets.popitem(last=False)
-            else:
-                sizes = [*range(_SPACING, self.limit, _SPACING), self.limit]
+        with torch.cuda.stream(stream), use_capture(capture):
+            # One weight-gradient scratch per projection, copied out
+            # before a subsequent layer overwrites it.
+            base_grads = tuple(
+                torch.empty_like(p) for p in self.pending[0][0].parameters()
+            )
+            for w, factors in self.pending:
+                if self.layers:
+                    layer = copy(self.layers[0])
+                    layer.weights = w
+                    layer.factors = factors
+                else:
+                    layer = _LayerBuffers(w, factors, capture, base_grads)
+                self.layers.append(layer)
+            # Capture largest first so smaller sizes can reuse the same pool.
+            sizes = [*range(_SPACING, self.limit, _SPACING), self.limit]
             for n in reversed(sizes):
-                with use_expert_batch(
-                    ExpertBatch(
-                        plan.group,
-                        self.maximum if self.exact else n,
-                        (0,),
-                    )
-                ):
+                with use_expert_batch(ExpertBatch(plan.group, n, (0,))):
                     graphs = [_GraphPair(layer, n) for layer in self.layers]
                     for pair in graphs:
-                        pair.capture(borrowed, self.pool, stream)
-                    self.buckets[replace(self.key, tokens=n)] = graphs
+                        pair.capture(plan, pool, stream)
+                    self.buckets[n] = graphs
         stream.synchronize()
         if plan._replicas is not None:
             # A second, eager forward can grow the pool before the captured

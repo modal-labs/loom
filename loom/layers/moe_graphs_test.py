@@ -63,6 +63,63 @@ def test_graph_replay_across_direct_and_trainer_calls() -> None:
             trainer.zero_grad()
 
 
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(
+    "case",
+    ["full", "lora", pytest.param("mxfp8", marks=pytest.mark.gpu(sm=(100, 103)))],
+)
+def test_local_graph_buckets(case: str) -> None:
+    pytest.importorskip("quack")
+    from torch.cuda.graphs import (
+        register_graph_capture_start_hook,
+        register_graph_replay_start_hook,
+    )
+
+    from loom.models.gpt_oss.model import GptOss
+
+    torch.manual_seed(123)
+    device = torch.device("cuda", torch.cuda.current_device())
+    cfg = small_gpt_oss_config()
+    cfg.hidden_size = cfg.intermediate_size = 256
+    cfg.head_dim = 64
+    model = GptOss(cfg, device=device, dtype=torch.bfloat16)
+    if case == "lora":
+        model.attach_adapters((LoRAConfig(12),))
+
+    def batch(n: int) -> Microbatch:
+        return Microbatch(
+            torch.randint(cfg.vocab_size, (1, n), device=device), sr_seed=n
+        )
+
+    config = TrainingConfig(
+        microbatch_tokens=1040,
+        moe_cuda_graph_max_tokens=1032,
+        training_precision=DType.MXFP8 if case == "mxfp8" else DType.BF16,
+    )
+    with Trainer(model, config) as trainer:
+        graphs = model._moe_graphs
+        assert graphs is not None
+        trainer.forward_backward(batch(1040))
+        trainer.zero_grad()
+        assert not graphs.buckets
+        trainer.forward_backward(batch(512))
+        trainer.optim_step()
+        assert sorted(graphs.buckets) == [1024, 1032]
+
+        # Change live lengths in both buckets, including after a larger replay.
+        with register_graph_capture_start_hook(lambda _: pytest.fail("recaptured MoE")):
+            for n, size in ((1024, 1024), (1025, 1032), (1032, 1032), (251, 1024)):
+                inputs = batch(n)
+                submitted = []
+                with register_graph_replay_start_hook(submitted.append):
+                    replays = check_moe_replay(
+                        trainer, lambda: trainer.forward_backward(inputs).logprobs
+                    )
+                assert replays == 2 * cfg.num_hidden_layers
+                assert submitted[0] is graphs.buckets[size][0].forward
+                trainer.zero_grad()
+
+
 def _multi_lora(
     trainer: Trainer, device: torch.device, vocab: int, peer: bool, layers: int
 ) -> None:
@@ -72,15 +129,13 @@ def _multi_lora(
     trainer.add_adapter(LoRAConfig(12), slot=1, seed=17)
     trainer.add_adapter(LoRAConfig(4, train_mlp=False), slot=2, seed=19)
 
-    # Discover one slot. Exact graphs keep the same total as spans change.
+    # Warm up one slot, then vary both the token count and active adapters.
     initial = Microbatch(torch.randint(vocab, (1, 384), device=device), sr_seed=42)
     trainer.forward_backward(initial)
     trainer.optim_step()
 
     def check(*slots: int) -> None:
         lengths = (76, 212, 116)[: len(slots)]
-        if not peer:
-            lengths = (*lengths[:-1], 384 - sum(lengths[:-1]))
         mb = Microbatch(
             torch.randint(vocab, (1, sum(lengths)), device=device),
             packed=PackedDocuments.from_lengths(lengths, device),
@@ -209,7 +264,7 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             saved = state.state_dict()
             trainer.forward_backward(batch(2048))
             trainer.zero_grad()
-            assert sorted(b.tokens for b in graphs.buckets) == [1024, 1032]
+            assert sorted(graphs.buckets) == [1024, 1032]
             state.load_state_dict(saved)
             assert not graphs.buckets
             trainer.forward_backward(batch(2048))
@@ -226,16 +281,11 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
             # Two graph buckets and one eager microbatch.
             assert check_moe_replay(trainer, accumulate) == 4 * cfg.num_hidden_layers
         else:
-            # Exact EP replay needs the whole shape even if only one rank is shorter.
+            # Transition from uneven EP lengths to equal lengths in the same bucket.
             n = 252 if layout.ep > layout.cp and rank else 512
             trainer.forward_backward(batch(n))
             trainer.optim_step()
-            sizes = (496, 900) if case == "efsdp" else (n, n)
-            if case == "full" and layout.ep > 1:
-                # Capture a second exact shape, then revisit both in the shared pool.
-                trainer.forward_backward(batch(384))
-                trainer.zero_grad()
-                sizes = n, 384
+            sizes = (496, 900) if case == "efsdp" else (n, 384)
             for size in sizes:
                 inputs = batch(size)
                 check_moe_replay(trainer, lambda: trainer.forward_backward(inputs).loss)

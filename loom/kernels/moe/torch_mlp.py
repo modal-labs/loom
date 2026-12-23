@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
+from .capture import project_down_lora
 from .lora import expert_factors, grouped_deltas, source_weight
 
 
@@ -165,5 +166,5 @@ def torch_mlp(
     if da is not None:
         if z is None:
             z = grouped_linear(act, da, ends, use_cute=True)
-        y = y + F.linear(z, db.to(x.dtype))
+        y = y + project_down_lora(z, db.to(x.dtype))
     return y
