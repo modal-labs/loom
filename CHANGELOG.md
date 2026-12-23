@@ -89,6 +89,8 @@
 - Older Mistral 5 PEFT adapters with MLP weights lack the routed expert
   weights now required by `train_mlp=True`.
 
+## 0.2
+
 ### 0.2.0 (2026-12-18)
 
 - Train LoRA adapters for Mistral 5
@@ -101,6 +103,8 @@
 - MoE layers use less memory for saved activations during full fine-tuning
   and multi-LoRA training. With expert parallelism, experts on the same GPU
   can share reads of a token's input and output gradient.
+
+## 0.1
 
 ### 0.1.0 (2026-12-17)
 
