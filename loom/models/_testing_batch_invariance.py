@@ -55,7 +55,11 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
     config.num_hidden_layers = 2
     config.layer_types = ["sliding_attention", "full_attention"]
-    config.hidden_size, config.intermediate_size = 512, 256
+    if packed:
+        # Preserve the last MXFP8 cast tile of GPT-OSS's 2,880-wide projections.
+        config.hidden_size = config.intermediate_size = 832
+    else:
+        config.hidden_size, config.intermediate_size = 512, 256
     config.num_attention_heads, config.num_key_value_heads = 16, 2
     config.num_local_experts = 8
     model = GptOss(config, device=device, dtype=torch.bfloat16)

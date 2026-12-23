@@ -6,6 +6,23 @@ from torch.nn import functional as F
 from loom.layers import Linear, LoRALinear, attach_lora
 
 
+@pytest.mark.gpu(sm=(90, 100, 103))
+@pytest.mark.parametrize("outputs", [128, 512])
+@torch.no_grad()
+def test_single_token_biased_linear_matches_packed(outputs: int) -> None:
+    from loom.engine import _deterministic_training
+
+    # GPT-OSS-120B router and K/V dimensions. Only a few rows hit the
+    # rounding boundary, so check a range of inputs one token at a time.
+    torch.manual_seed(317)
+    layer = Linear(2880, outputs, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(1, 2048, 2880, device="cuda", dtype=torch.bfloat16)
+    with _deterministic_training():
+        packed = layer(x)[:, :128]
+        single = torch.cat([layer(row) for row in x[:, :128].split(1, dim=1)], dim=1)
+    assert torch.equal(single.view(torch.int16), packed.view(torch.int16))
+
+
 def test_weight_precision_matches_explicit_gemm_and_keeps_fp32_gradient() -> None:
     torch.manual_seed(17)
     layer = Linear(23, 13, bias=False)
