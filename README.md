@@ -205,7 +205,7 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 ### MoE CUDA graphs
 
-Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tuning. The first eligible training microbatch runs eagerly and captures graphs in 1,024-token increments. Each subsequent microbatch uses the smallest bucket that fits the largest token count in its expert-parallel group. This also works on a single GPU. Adapter swaps within the reserved slot and rank limits reuse the same graphs.
+Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tuning. At startup, the trainer runs a short dummy forward and backward pass and captures graphs in 1,024-token increments. Each microbatch uses the smallest bucket that fits the largest token count in its expert-parallel group. Adapter swaps within the reserved slot and rank limits reuse the same graphs.
 
 The last bucket ends at the configured limit or the available workspace, whichever is smaller. Larger microbatches run eagerly. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
 

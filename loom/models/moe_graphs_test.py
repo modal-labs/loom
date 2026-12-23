@@ -124,11 +124,10 @@ def _worker(rank: int, store: str, case: str) -> None:
         microbatch_tokens=2048,
     )
     with loom.Trainer(model.to(device), config) as trainer:
-        warmup = torch.randint(128, (1, 2048), device=device)
-        trainer.forward_backward(loom.Microbatch(warmup))
-        trainer.zero_grad()
         mb = loom.Microbatch(torch.randint(128, (1, 260), device=device), sr_seed=42)
-        n = check_moe_replay(trainer, lambda: trainer.forward_backward(mb).loss)
+        n = check_moe_replay(
+            trainer, lambda: trainer.forward_backward(mb).loss, replay_first=True
+        )
         assert n == (3 if case == "kimi-layer" else 2) * len(model.decoder_layers())
     dist.destroy_process_group()
 
@@ -161,9 +160,7 @@ def test_local_qwen_lora_replay(policy: ActivationCheckpointing) -> None:
         microbatch_tokens=1024, activation_checkpointing=policy
     )
     with loom.Trainer(model, config) as trainer:
-        trainer.forward_backward(
-            loom.Microbatch(torch.randint(128, (1, 512), device=device))
-        )
-        trainer.zero_grad()
         batch = loom.Microbatch(torch.randint(128, (1, 131), device=device), sr_seed=42)
-        check_moe_replay(trainer, lambda: trainer.forward_backward(batch).logprobs)
+        check_moe_replay(
+            trainer, lambda: trainer.forward_backward(batch).logprobs, replay_first=True
+        )

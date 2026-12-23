@@ -1,6 +1,6 @@
 """Replay the shared MoE with fresh routes from each model's router.
 
-The first eager training microbatch warms the experts and records their operands.
+An eager dummy pass at startup warms the experts and records their operands.
 Each call has a graph pair per size, even when weights are reused. All
 pairs share one layer's buffers. Only one microbatch at a time may use the pool.
 """
