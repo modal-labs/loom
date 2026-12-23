@@ -9,8 +9,8 @@
   repeatedly capture graphs on different microbatch lengths.
   Multi-LoRA EP was already correct and is unaffected by this fix.
 - DeepSeek V4.1 Flash, Flash-1017 and Flash-1214 now use MXFP4 weights
-  and MXFP8 activations (W4A8) for routed experts. Input gradients still
-  use MXFP8.
+  and MXFP8 activations (W4A8) for routed experts, following the
+  recommended serving quantization. Input gradients still use MXFP8.
 - New expert LoRA adapters initialize all per-expert factors to zero.
   Training one expert no longer changes the output of experts that have
   never received a token.
