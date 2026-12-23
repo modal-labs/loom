@@ -18,7 +18,6 @@ Hugging Face revision.
 | [Qwen3.5 MoE](qwen3_5/) | `qwen3.5-{35b-a3b,122b-a10b,397b-a17b}`<br>`qwen3.6-35b-a3b` | 262,144 | Text, Image | ✔️ |
 | [Qwen4 MoE](qwen4/) | `qwen4-35b-a3b` | 1,048,576 | Text, Image | ✔️ |
 | [Inkling 2](inkling2/) | `inkling-2-mini`, `inkling-2-small` | 1,048,576 | Text, Image |  |
-| [Inkling 2 Mini Base](inkling2/) | `inkling-2-mini-base` | 524,288 | Text, Image |  |
 | [DeepSeek V4.1 Flash](deepseek_v41/) | `deepseek-v4.1-flash{,-1017,-1214}` | 1,048,576 | Text, Image |  |
 | [Kimi K2.6 NVFP4](kimi_k2/) | `kimi-k2.6-nvfp4` | 262,144 | Text, Image |  |
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
@@ -200,9 +199,6 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 ```
 
 ## Inkling 2 ([#4](https://github.com/modal-labs/loom/pull/4))
-
-Use `inkling-2-mini-base` for the [pretrained Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini-Base).
-It accepts up to 524,288 tokens and ships without a chat template.
 
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
