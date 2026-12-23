@@ -139,19 +139,26 @@ def test_padded_head_candidate_gradients() -> None:
     assert not dx[:, 4099:].count_nonzero()
 
 
-@pytest.mark.parametrize("vocab", [4099, 4100, 200058])
-def test_padded_head_scores_match_compact(vocab: int) -> None:
+@pytest.mark.parametrize(
+    "vocab,softcap,scale",
+    [(4099, None, 1.0), (4100, None, 1.0), (200058, 30.0, 1.0), (200058, None, 0.238)],
+)
+def test_padded_head_scores_match_compact(
+    vocab: int, softcap: float | None, scale: float
+) -> None:
     from loom.kernels.logprobs import _logprobs, logprobs_extract
+    from loom.layers.head import finalize_logits
 
     # Inkling's 200,058 logits occupy 200,064 floats in the fused head.
     torch.manual_seed(557)
     padded = torch.randn(64, vocab + (-vocab % 8), device="cuda")[:, :vocab]
     padded.mul_(5)
     labels = padded.argmax(1)
-    compact = 30 * torch.tanh(padded.contiguous() / 30)
+    compact = finalize_logits(padded.contiguous(), vocab, softcap, scale)
     expected = logprobs_extract(compact, labels)
     scores = torch.empty_like(expected)
-    _logprobs(padded, labels[:, None], scores, softcap=30.0)
+    _logprobs(padded, labels[:, None], scores, softcap=softcap, logit_scale=scale)
+    assert torch.equal(padded, compact)
     assert torch.equal(scores.view(torch.int32), expected.view(torch.int32))
     # Slicing off one row can also change the base pointer's alignment.
     sliced = logprobs_extract(compact[1:], labels[1:])
