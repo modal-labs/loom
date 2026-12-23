@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -10,10 +9,9 @@ import torch
 import torch.distributed as dist
 
 import loom
-from loom._testing import check_moe_replay
+from loom._testing import check_moe_replay, small_mistral5_config
 from loom.train import ActivationCheckpointing
 
-from ._testing_batch_invariance import MISTRAL5_CONFIG
 from .fp4 import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
@@ -23,7 +21,7 @@ from .qwen3_5.sparse import Qwen3_5Moe
 
 def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
     if case == "mistral5":
-        return Mistral5(replace(MISTRAL5_CONFIG, hybrid_layer_pattern="ME*E"))
+        return Mistral5(small_mistral5_config(hybrid_layer_pattern="ME*E"))
     if case == "qwen":
         from transformers import Qwen3_5MoeTextConfig
 

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from loom import Microbatch, Trainer
     from loom.models.gpt_oss import GptOss
+    from loom.models.mistral5.checkpoint import Mistral5Config
     from loom.models.qwen3 import Qwen3
 
 
@@ -79,6 +80,22 @@ def small_gpt_oss_config() -> GptOssConfig:
         pad_token_id=None,
         eos_token_id=None,
         use_cache=False,
+    )
+
+
+def small_mistral5_config(hybrid_layer_pattern: str = "M-*E") -> Mistral5Config:
+    from loom.models.mistral5.checkpoint import Mistral5Config
+
+    return Mistral5Config(
+        hidden_size=512,
+        intermediate_size=512,
+        vocab_size=1024,
+        hybrid_layer_pattern=hybrid_layer_pattern,
+        gdp_heads=4,
+        num_experts=8,
+        num_experts_per_token=2,
+        expert_latent_dim=256,
+        expert_hidden_dim=512,
     )
 
 
@@ -204,7 +221,7 @@ def preload_cpu_workers() -> None:
             [
                 "torch.distributed.checkpoint",
                 "transformers.models.gpt_oss.modeling_gpt_oss",
-                "loom.models",
+                "loom.models.factory",
                 "pytest",
             ]
         )
@@ -266,11 +283,14 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
     return reference
 
 
-def full_logits(trainer: Trainer, batch: Microbatch) -> torch.Tensor:
+def full_logits(
+    trainer: Trainer, batch: Microbatch, *, backward: bool = False
+) -> torch.Tensor:
     """Keep all vocabulary columns and the final row for batch invariance tests."""
     from dataclasses import replace
 
-    result = trainer.forward(
+    run = trainer.forward_backward if backward else trainer.forward
+    result = run(
         replace(batch, target_ids=batch.input_ids),
         chunk_loss_fn=lambda chunk: (chunk.logprobs.sum(), {"logits": chunk.logits}),
     )

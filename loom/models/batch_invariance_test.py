@@ -1,4 +1,4 @@
-"""Packed LoRA scores must match standalone scores and causal prefixes exactly."""
+"""Packed scoring and training must match standalone documents and causal prefixes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from loom import Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import full_logits
 from loom.engine import PackedDocuments
 from loom.train import ActivationCheckpointing
@@ -18,23 +18,38 @@ from loom.train import ActivationCheckpointing
 from ._testing_batch_invariance import make_model
 
 
-def _worker(rank: int, url: str, layout: Parallelism, name: str, prefix: bool) -> None:
+def _worker(
+    rank: int,
+    url: str,
+    layout: Parallelism,
+    name: str,
+    prefix: bool,
+    precision: DType | None,
+) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl", rank=rank, world_size=layout.num_gpus, init_method=url
     )
     try:
-        _check_packing(name, layout, prefix=prefix)
+        if precision is None:
+            _check_packing(name, layout, prefix=prefix)
+        else:
+            _check_full_finetuning(name, layout, precision)
     finally:
         dist.destroy_process_group()
 
 
 def _distributed(
-    tmp_path: Path, layout: Parallelism, name: str, *, prefix: bool = False
+    tmp_path: Path,
+    layout: Parallelism,
+    name: str,
+    *,
+    prefix: bool = False,
+    precision: DType | None = None,
 ) -> None:
     mp.spawn(
         _worker,
-        args=((tmp_path / "nccl").as_uri(), layout, name, prefix),
+        args=((tmp_path / "nccl").as_uri(), layout, name, prefix, precision),
         nprocs=layout.num_gpus,
     )
 
@@ -51,7 +66,9 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
     )
     with Trainer(make_model(name, device), config) as trainer:
 
-        def scores(*docs: tuple[int, int]) -> tuple[Tensor, ...]:
+        def scores(
+            *docs: tuple[int, int], check_training: bool = False
+        ) -> tuple[Tensor, ...]:
             slots, lengths = zip(*docs, strict=True)
             tokens = torch.cat(
                 [
@@ -71,19 +88,27 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
                 if any(slots)
                 else None,
             )
+            result = trainer.forward(batch)
+            if check_training:
+                trained = trainer.forward_backward(batch)
+                torch.testing.assert_close(
+                    trained.logprobs, result.logprobs, rtol=0, atol=0
+                )
             # Score masks zero internal boundaries. The last one is omitted.
-            output = torch.nn.functional.pad(trainer.forward(batch).logprobs, (0, 1))
+            output = torch.nn.functional.pad(result.logprobs, (0, 1))
             return output.split(lengths, dim=1)
 
         a, b = (target, 113 + 12 * source), (target, 273)
         expected = (scores(a)[0], scores(b)[0])
         assert all(s.isfinite().all() and s.count_nonzero() for s in expected)
-        torch.testing.assert_close(scores(a, b), expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            scores(a, b, check_training=single), expected, rtol=0, atol=0
+        )
         if single:
             return
         # Each EP source changes lengths and moves its own microbatch boundary.
         other, frozen = (0, 41 + source * 132), (2, 207 - source * 100)
-        mixed = scores(other, a, frozen, b, (0, 75))
+        mixed = scores(other, a, frozen, b, (0, 75), check_training=True)
         torch.testing.assert_close((mixed[1], mixed[3]), expected, rtol=0, atol=0)
         first = scores(a, frozen)[0] if source else scores((0, 2049), a)[1]
         last = scores((0, 75), b)[1] if source else scores(b, other)[0]
@@ -107,6 +132,35 @@ def _check_prefix(trainer: Trainer, device: torch.device) -> None:
         torch.testing.assert_close(scores(n), expected[: n - 1], atol=0, rtol=0)
 
 
+def _check_full_finetuning(name: str, layout: Parallelism, precision: DType) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = make_model(name, device, full_finetuning=True)
+    # Score and train the individual documents with graphs and the pack eagerly.
+    lengths = (512, 513)
+    config = TrainingConfig(
+        parallelism=layout,
+        training_precision=precision,
+        head_chunk_size=128,
+        microbatch_tokens=sum(lengths),
+        moe_cuda_graph_max_tokens=1024,
+    )
+    ids = torch.randint(1024, (1, sum(lengths)), device=device)
+    batches = [Microbatch(doc) for doc in ids.split(lengths, dim=1)]
+    batches.append(
+        Microbatch(ids, packed=PackedDocuments.from_lengths(lengths, device))
+    )
+    with Trainer(model, config) as trainer:
+        assert model.mxfp8_training == (precision == DType.MXFP8)
+        scored = [full_logits(trainer, batch) for batch in batches]
+        trained = [full_logits(trainer, batch, backward=True) for batch in batches]
+
+    # Finish all EP collectives before reporting a mismatch on either rank.
+    separate = torch.cat(scored[:-1], dim=1)
+    assert separate.isfinite().all() and separate.count_nonzero()
+    torch.testing.assert_close(scored[-1], separate, atol=0, rtol=0)
+    torch.testing.assert_close(trained, scored, atol=0, rtol=0)
+
+
 _CP2 = Parallelism(num_gpus=2, cp=2, fsdp=2)
 _EP2 = Parallelism(num_gpus=2, ep=2, fsdp=2)
 _CP_EP = Parallelism(num_gpus=2, cp=2, ep=2, fsdp=2)
@@ -117,6 +171,36 @@ _FOUR = pytest.mark.gpu(count=4)
 
 def _layout_id(arg: str | Parallelism) -> str:
     return f"cp{arg.cp}-ep{arg.ep}" if isinstance(arg, Parallelism) else arg
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(
+    "precision", [DType.BF16, pytest.param(DType.MXFP8, marks=_BLACKWELL)]
+)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "gpt-oss",
+        "qwen3",
+        "qwen3.5",
+        "qwen3.5-moe",
+        "muse-glimmer-1.5",
+        "qwen4",
+    ],
+)
+def test_full_finetuning_packing(name: str, precision: DType) -> None:
+    # Different models and grad modes can exhaust Dynamo's per-function
+    # cache for the shared attention gate in a single pytest worker.
+    torch.compiler.reset()
+    _check_full_finetuning(name, Parallelism(), precision)
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+@pytest.mark.parametrize("precision", [DType.BF16, DType.MXFP8])
+def test_glm_flash_full_finetuning_packing(tmp_path: Path, precision: DType) -> None:
+    _distributed(
+        tmp_path, Parallelism(num_gpus=2, ep=2), "glm-5.3-flash", precision=precision
+    )
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm_min=90)

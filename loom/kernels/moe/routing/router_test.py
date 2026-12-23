@@ -9,14 +9,18 @@ from .router import gather_scores, router_projection, sigmoid_topk, softmax_topk
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize(
-    ("width", "experts"), [(512, 8), (513, 8), (5120, 384), (3584, 896)]
+    ("width", "experts"), [(512, 8), (513, 8), (5120, 384), (3584, 896), (4096, 288)]
 )
-def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
+@pytest.mark.parametrize("trainable", [False, True])
+def test_router_projection_across_pack_sizes(
+    width: int, experts: int, trainable: bool
+) -> None:
     torch.manual_seed(629)
     x = torch.randn(
         4299, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
     weight = torch.randn(experts, width, device="cuda", dtype=x.dtype) * width**-0.5
+    weight.requires_grad_(trainable)
     dy = torch.randn(len(x), experts, device="cuda")
     bias = torch.randn(experts, device="cuda")
     part = slice(4055, 4168)
@@ -28,9 +32,11 @@ def test_frozen_projection_across_pack_sizes(width: int, experts: int) -> None:
     torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)
     reference = x.float() @ weight.float().T
     torch.testing.assert_close(full[0], reference, atol=2e-5, rtol=2e-5)
-    (dx,) = torch.autograd.grad(full[0], x, dy)
-    (expected,) = torch.autograd.grad(reference, x, dy)
-    torch.testing.assert_close(dx, expected)
+    inputs = (x, weight) if trainable else (x,)
+    torch.testing.assert_close(
+        torch.autograd.grad(full[0], inputs, dy),
+        torch.autograd.grad(reference, inputs, dy),
+    )
 
 
 @pytest.mark.gpu(sm_min=90)

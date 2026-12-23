@@ -282,7 +282,7 @@ def run_moe(
             states, gate_up, down, lora, adapter_slots, gated=plan.activation.gated
         )
     params = gate_up, down, gate_up_bias, down_bias, lora
-    if grad and batch is not None and batch.replay is not None:
+    if batch is not None and batch.replay is not None:
         output = batch.replay.run(
             plan, states, expert_ids, scores, adapter_slots, batch, *params
         )
