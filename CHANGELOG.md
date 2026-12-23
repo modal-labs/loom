@@ -2,6 +2,19 @@
 
 ## Latest
 
+### 0.3.1 (2026-12-23)
+
+- MoE CUDA graphs now use 1,024-token buckets for both LoRA and full
+  fine-tuning. The trainer captures the buckets during a dummy step at
+  startup and rebuilds them after checkpoint restore. Varying microbatch
+  lengths no longer trigger repeated captures.
+- DeepSeek V4.1 Flash, Flash-1017 and Flash-1214 now use MXFP4 weights
+  and MXFP8 activations (W4A8) for routed experts. Input gradients still
+  use MXFP8.
+- New expert LoRA adapters initialize all per-expert factors to zero.
+  Training one expert no longer changes the output of experts that have
+  never received a token.
+
 ### 0.3.0 (2026-12-21)
 
 **Trainer APIs and chunked loss functions**
