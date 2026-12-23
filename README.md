@@ -207,7 +207,7 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tuning. At startup, the trainer runs a short dummy step and captures graphs in 1,024-token increments. Each microbatch uses the smallest bucket that fits all tokens in its EP group.
 
-The last bucket ends at the smaller of the configured limit and the workspace capacity, and larger microbatches run eagerly. The default limit is 16,384 tokens per GPU. Set `--moe-cuda-graph-max-tokens 0` to disable replay.
+The last bucket ends at the configured graph limit set by `--moe-cuda-graph-max-tokens` (16,384 tokens per GPU by default), and larger microbatches run eagerly. Set it to `0` to disable replay.
 
 We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
 
