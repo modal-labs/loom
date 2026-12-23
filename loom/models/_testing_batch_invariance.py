@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -34,7 +35,9 @@ from .qwen3.model import Qwen3
 from .qwen3_5.model import Qwen3_5
 from .qwen3_5.sparse import Qwen3_5Moe
 from .qwen4.checkpoint import PRESETS as QWEN4
-from .qwen4.model import Qwen4Moe
+
+if TYPE_CHECKING:
+    from .qwen4.model import Qwen4Moe
 
 MISTRAL5_CONFIG = Mistral5Config(
     hidden_size=512,
@@ -108,6 +111,8 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
 
 
 def _qwen4() -> Qwen4Moe:
+    from .qwen4.model import Qwen4Moe
+
     config = QWEN4["qwen4-35b-a3b"].config()
     config.vocab_size, config.eos_token_id, config.pad_token_id = 1024, 91, 0
     config.hidden_size = config.ple_embed_dim = 512
