@@ -375,11 +375,11 @@ def _qkv_conv(
                 value = samples[i - (TAPS - 1) + j]
                 if BACKWARD:
                     visible = positions[i - (TAPS - 1) + j] >= j
-                    term = value * weights[TAPS - 1 - j]
+                    acc += tl.where(visible, value * weights[TAPS - 1 - j], 0.0)
                 else:
                     visible = positions[i] >= TAPS - 1 - j
-                    term = value * weights[j]
-                acc += tl.where(visible, term, 0.0)
+                    # FLA and SGLang fuse each product, which matters for FP32 taps.
+                    acc = tl.fma(tl.where(visible, value, 0.0), weights[j], acc)
             if BACKWARD:
                 src = row - (TAPS - 1)
                 tl.store(
