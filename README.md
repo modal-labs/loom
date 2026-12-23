@@ -212,16 +212,16 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 expert weights and MXFP8 ac
 
 | GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 23.2 / 26.4 | 22.48% | 29,293 | 17,450 |
-| 2× B300 | 8,192 | Graph | 30.2 / 34.8 | 30.82% | 40,175 | 32,188 |
-| 2× B300 | 16,384 | Graph | 44.0 / 49.5 | 34.78% | 45,331 | 45,078 |
-| 2× B300 | 32,768 | Eager | 67.4 / 78.5 | 38.08% | 49,638 | 49,702 |
-| 2× B300 | 65,536 | Eager | 118.8 / 133.7 | 40.17% | 52,350 | 52,232 |
-| 2× GB200 | 4,096 | Graph | 23.2 / 26.4 | 16.12% | 23,338 | 12,943 |
-| 2× GB200 | 8,192 | Graph | 30.2 / 34.7 | 26.08% | 37,773 | 25,634 |
-| 2× GB200 | 16,384 | Graph | 44.0 / 49.7 | 31.14% | 45,102 | 35,152 |
-| 2× GB200 | 32,768 | Eager | 67.4 / 75.7 | 31.82% | 46,076 | 48,565 |
-| 2× GB200 | 65,536 | Eager | 118.8 / 133.3 | 36.66% | 53,096 | 52,981 |
+| 2× B300 | 4,096 | Graph | 23.2 / 26.4 | 24.88% | 32,424 | 26,094 |
+| 2× B300 | 8,192 | Graph | 30.2 / 35.0 | 30.27% | 39,449 | 36,857 |
+| 2× B300 | 16,384 | Graph | 44.0 / 50.1 | 34.62% | 45,119 | 46,741 |
+| 2× B300 | 32,768 | Eager | 67.4 / 78.7 | 38.35% | 49,986 | 49,930 |
+| 2× B300 | 65,536 | Eager | 118.8 / 133.7 | 40.39% | 52,639 | 52,507 |
+| 2× GB200 | 4,096 | Graph | 23.2 / 26.4 | 17.41% | 25,208 | 13,497 |
+| 2× GB200 | 8,192 | Graph | 30.2 / 34.7 | 26.32% | 38,120 | 26,208 |
+| 2× GB200 | 16,384 | Graph | 44.0 / 49.4 | 31.55% | 45,684 | 41,090 |
+| 2× GB200 | 32,768 | Eager | 67.4 / 76.5 | 34.78% | 50,371 | 49,975 |
+| 2× GB200 | 65,536 | Eager | 118.8 / 133.6 | 36.76% | 53,233 | 53,260 |
 
 Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
 
@@ -285,7 +285,7 @@ Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient
 | MXFP8 | MXFP8 | Decode to BF16 |
 | NVFP4 | NVFP4 activations, MXFP8 input gradients | Decode to BF16 |
 | MXFP4 | MXFP4 or MXFP8 activations, MXFP8 input gradients | Decode to BF16 |
-| FP8 with 128×128 blocks | MXFP8 if both banks convert exactly, otherwise BF16 | Decode to BF16 |
+| FP8 Block (128x128) | MXFP8 if both banks convert exactly, otherwise BF16 | Decode to BF16 |
 
 ### Metrics and traces
 
