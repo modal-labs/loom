@@ -2,57 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig, Qwen3Config
 
 from loom import BlockScaledTensor, DType, LoRAConfig
-from loom._testing import small_muse_glimmer_config
+from loom._testing import small_mistral5_config, small_muse_glimmer_config
 from loom.adapters import set_adapter_layout
-from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-from loom.layers.linear import FP8BlockLinear
-
-from .base import Model
-from .deepseek_v41.checkpoint import DeepseekV41Config
-from .deepseek_v41.model import DeepseekV41
-from .glm5.checkpoint import PRESETS as GLM
-from .glm5.model import Glm5
-from .gpt_oss.model import GptOss, gpt_oss_config
-from .gpt_oss.packed import PackedExperts
-from .inkling2.checkpoint import Inkling2Config, LoopConfig
-from .inkling2.model import Inkling2
-from .kimi_k2.checkpoint import KimiK2Config
-from .kimi_k2.model import KimiK2
-from .kimi_k3.checkpoint import KimiConfig
-from .kimi_k3.model import KimiK3
-from .mistral5.checkpoint import Mistral5Config
-from .mistral5.model import Mistral5
-from .muse_glimmer.model import MuseGlimmer
-from .qwen3.model import Qwen3
-from .qwen3_5.model import Qwen3_5
-from .qwen3_5.sparse import Qwen3_5Moe
-from .qwen4.checkpoint import PRESETS as QWEN4
 
 if TYPE_CHECKING:
+    from .base import Model
+    from .gpt_oss.model import GptOss
+    from .inkling2.model import Inkling2
+    from .moe import RoutedModel
+    from .qwen3.model import Qwen3
+    from .qwen3_5.model import Qwen3_5
     from .qwen4.model import Qwen4Moe
-
-MISTRAL5_CONFIG = Mistral5Config(
-    hidden_size=512,
-    intermediate_size=512,
-    vocab_size=1024,
-    hybrid_layer_pattern="M-*E",
-    gdp_heads=4,
-    num_experts=8,
-    num_experts_per_token=2,
-    expert_latent_dim=256,
-    expert_hidden_dim=512,
-)
 
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
+    from .gpt_oss.model import GptOss, gpt_oss_config
+
     torch.manual_seed(305)
     config = gpt_oss_config("gpt-oss-20b")
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
@@ -67,6 +41,8 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
     config.num_local_experts = 8
     model = GptOss(config, device=device, dtype=torch.bfloat16)
     if packed:
+        from .gpt_oss.packed import PackedExperts
+
         for layer in model.decoder_layers():
             weights = PackedExperts(config, device=device)
             for proj in (weights.gate_up_proj, weights.down_proj):
@@ -81,6 +57,10 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
 
 
 def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
+    from transformers import Qwen3Config
+
+    from .qwen3.model import Qwen3
+
     torch.manual_seed(303)
     config = Qwen3Config(
         vocab_size=1024,
@@ -95,6 +75,8 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
     )
     model = Qwen3(config, device=device, dtype=torch.bfloat16)
     if fp8:
+        from loom.layers.linear import FP8BlockLinear
+
         config.quantization_config = {"quant_method": "fp8"}
         for name, layer in tuple(model.named_modules()):
             if not name.endswith("_proj") or not isinstance(layer, torch.nn.Linear):
@@ -111,9 +93,10 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
 
 
 def _qwen4() -> Qwen4Moe:
+    from .qwen4.checkpoint import PRESETS
     from .qwen4.model import Qwen4Moe
 
-    config = QWEN4["qwen4-35b-a3b"].config()
+    config = PRESETS["qwen4-35b-a3b"].config()
     config.vocab_size, config.eos_token_id, config.pad_token_id = 1024, 91, 0
     config.hidden_size = config.ple_embed_dim = 512
     config.hc_lowrank = 64
@@ -131,6 +114,8 @@ def _qwen4() -> Qwen4Moe:
 
 
 def _hybrid(name: str, device: torch.device) -> Qwen3_5:
+    from .qwen3_5.sparse import Qwen3_5Moe
+
     torch.manual_seed(305)
     common: dict = dict(
         vocab_size=1024,
@@ -150,10 +135,16 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
         },
     )
     if name == "qwen3.5":
+        from transformers import Qwen3_5TextConfig
+
+        from .qwen3_5.model import Qwen3_5
+
         model = Qwen3_5.dense(Qwen3_5TextConfig(**common, intermediate_size=1024))
     elif name == "qwen4":
         model = _qwen4()
     else:
+        from transformers import Qwen3_5MoeTextConfig
+
         config = Qwen3_5MoeTextConfig(
             **common,
             num_experts=8,
@@ -171,7 +162,23 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
     return model.to(device=device, dtype=torch.bfloat16)
 
 
-def _inkling() -> Inkling2:
+@contextmanager
+def _bf16_init(device: torch.device) -> Generator[None]:
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        with torch.device(device):
+            yield
+    finally:
+        torch.set_default_dtype(previous)
+
+
+def _inkling(device: torch.device) -> Inkling2:
+    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+
+    from .inkling2.checkpoint import Inkling2Config, LoopConfig
+    from .inkling2.model import Inkling2
+
     torch.manual_seed(917)
     config = Inkling2Config(
         hidden_size=512,
@@ -191,15 +198,33 @@ def _inkling() -> Inkling2:
     rank = dist.get_rank() if dist.is_initialized() else 0
     size = dist.get_world_size() if dist.is_initialized() else 1
     local = config.n_routed_experts // size
-    return Inkling2(config, expert_range=(rank * local, (rank + 1) * local))
+    with _bf16_init(device):
+        model = Inkling2(config, expert_range=(rank * local, (rank + 1) * local))
+    model.pad_token_id = 0
+    rng = torch.Generator(device=device).manual_seed(175 + rank)
+    for layer in model.decoder_layers():
+        torch.nn.init.normal_(layer.mlp.gate.weight, std=0.02)
+        bank = layer.mlp.experts
+        for weight in (bank.w13_weight, bank.w2_weight):
+            dense = torch.randn(weight.shape, device=device, generator=rng)
+            packed = InklingPackedWeight.quantize(dense * 0.02, weight.format)
+            weight.blocks.copy_(packed.values)
+            weight.scales.copy_(packed.block_scales)
+            if packed.expert_scales is not None:
+                assert weight.expert_scales is not None
+                weight.expert_scales.copy_(packed.expert_scales)
+    return model
 
 
-def _mla(name: str) -> Glm5 | DeepseekV41 | KimiK2 | KimiK3:
+def _mla(name: str) -> RoutedModel:
     # Keep the native head dimensions. The smaller expert banks fit on two GPUs.
     common: dict = dict(
         vocab_size=1024, hidden_size=512, q_lora_rank=128, moe_intermediate_size=256
     )
     if name == "kimi-k3":
+        from .kimi_k3.checkpoint import KimiConfig
+        from .kimi_k3.model import KimiK3
+
         return KimiK3(
             KimiConfig(
                 **common,
@@ -216,6 +241,9 @@ def _mla(name: str) -> Glm5 | DeepseekV41 | KimiK2 | KimiK3:
         )
     common.update(num_hidden_layers=1, n_routed_experts=8, num_experts_per_tok=2)
     if name == "deepseek":
+        from .deepseek_v41.checkpoint import DeepseekV41Config
+        from .deepseek_v41.model import DeepseekV41
+
         return DeepseekV41(
             DeepseekV41Config(
                 **common,
@@ -228,44 +256,31 @@ def _mla(name: str) -> Glm5 | DeepseekV41 | KimiK2 | KimiK3:
         )
     common.update(pad_token_id=0, first_k_dense_replace=0)
     if name == "kimi-k2":
+        from .kimi_k2.checkpoint import KimiK2Config
+        from .kimi_k2.model import KimiK2
+
         return KimiK2(KimiK2Config(**common, num_attention_heads=8))
+
+    from .glm5.checkpoint import PRESETS
+    from .glm5.model import Glm5
+
     if name == "glm-5.3-flash":
         # Preserve the real router width and fan-out. A two-term sum hides
         # changes in the EP reduction tree when saving outputs for backward.
         common.update(hidden_size=4096, n_routed_experts=16, num_experts_per_tok=8)
-    return Glm5(replace(GLM[name].config(), **common))
+    return Glm5(replace(PRESETS[name].config(), **common))
 
 
-def _quantized(
-    name: str, device: torch.device
-) -> Inkling2 | Glm5 | DeepseekV41 | KimiK2 | KimiK3 | Mistral5:
+def _quantized(name: str, device: torch.device) -> RoutedModel:
     torch.manual_seed(842)
-    previous = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(torch.bfloat16)
-        with torch.device(device):
-            if name == "mistral5":
-                model = Mistral5(MISTRAL5_CONFIG)
-            else:
-                model = _inkling() if name == "inkling" else _mla(name)
-    finally:
-        torch.set_default_dtype(previous)
-    if isinstance(model, Inkling2):
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        model.pad_token_id = 0
-        rng = torch.Generator(device=device).manual_seed(175 + rank)
-        for layer in model.decoder_layers():
-            torch.nn.init.normal_(layer.mlp.gate.weight, std=0.02)
-            bank = layer.mlp.experts
-            for weight in (bank.w13_weight, bank.w2_weight):
-                dense = torch.randn(weight.shape, device=device, generator=rng)
-                packed = InklingPackedWeight.quantize(dense * 0.02, weight.format)
-                weight.blocks.copy_(packed.values)
-                weight.scales.copy_(packed.block_scales)
-                if packed.expert_scales is not None:
-                    assert weight.expert_scales is not None
-                    weight.expert_scales.copy_(packed.expert_scales)
-        return model
+    if name == "mistral5":
+        from .mistral5.model import Mistral5
+
+        with _bf16_init(device):
+            model = Mistral5(small_mistral5_config())
+    else:
+        with _bf16_init(device):
+            model = _mla(name)
     # Populate normally checkpoint-backed tensors, including finite native
     # FP4 blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)
@@ -289,7 +304,11 @@ def make_model(
         model = _gpt_oss(device, packed=name != "gpt-oss")
     elif name in ("qwen3", "qwen3-fp8"):
         model = _qwen3(device, fp8=name == "qwen3-fp8")
+    elif name == "inkling":
+        model = _inkling(device)
     elif name == "muse-glimmer-1.5":
+        from .muse_glimmer.model import MuseGlimmer
+
         torch.manual_seed(521)
         config = small_muse_glimmer_config()
         config.vocab_size = config.intermediate_size = 1024

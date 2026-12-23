@@ -9,10 +9,10 @@ from safetensors.torch import save_file
 from torch import Tensor
 
 from loom import BlockScaledTensor, LoRAConfig
+from loom._testing import small_mistral5_config
 from loom.checkpoint import save_adapter
 from loom.layers.linear import LoRALinear
 from loom.models import build_model
-from loom.models._testing_batch_invariance import MISTRAL5_CONFIG
 from loom.models.vision import VisionEncoder
 
 from .attention import Attention
@@ -53,7 +53,7 @@ def _snapshot(path: Path, tensors: dict[str, Tensor]) -> None:
 
 
 def test_consolidated_ep_shard(tmp_path: Path) -> None:
-    c = MISTRAL5_CONFIG
+    c = small_mistral5_config()
     with torch.device("meta"):
         model = Mistral5(c, (2, 4)).requires_grad_(False)
     tensors = {
