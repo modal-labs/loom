@@ -377,6 +377,9 @@ def _cast_mxfp8(
         for st in c.range_constexpr(stages):
             col = tile * (tx * v * stages) + (st * tx + lane) * v
             out_idx = Int64(row) * padded_width + col
+            # The padding branch can leave a warp divergent on the next row.
+            # Both lanes of each 32-value group must agree on its scale.
+            active = cute.arch.vote_ballot_sync(col < width)
             if col < width:
                 idx = Int64(row) * width + col
                 f = cute.make_rmem_tensor(v, c.BFloat16)
@@ -412,9 +415,7 @@ def _cast_mxfp8(
                 for j in c.range_constexpr((32 // v).bit_length() - 1):
                     mx = packed_max(
                         mx,
-                        cute.arch.shuffle_sync_bfly(
-                            mx, offset=1 << j, mask=cute.arch.activemask()
-                        ),
+                        cute.arch.shuffle_sync_bfly(mx, offset=1 << j, mask=active),
                     )
                 mag = max(mx & 0x7FFF, (mx >> 16) & 0x7FFF)
                 # SR needs both neighbors. Grow the scale above 448 rather than
