@@ -204,7 +204,7 @@ Set `train_attn`, `train_mlp` and `train_unembed` in `--lora-adapters` to select
 
 ### MoE CUDA graphs
 
-Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tuning. At startup, the trainer runs a short dummy step and captures graphs in 1,024-token increments. Each microbatch uses the smallest bucket that fits all tokens in its EP group. `Trainer.forward()` and `Trainer.forward_backward()` replay the same forward graphs.
+Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tuning. At startup, the trainer runs a short dummy step and captures graphs in 1,024-token increments. Each microbatch uses the smallest bucket that fits all tokens in its EP group.
 
 The last bucket ends at the configured graph limit set by `--moe-cuda-graph-max-tokens` (default 16,384), and larger microbatches run eagerly. Set it to `0` to disable replay.
 
@@ -248,7 +248,7 @@ For full fine-tuning, Loom automatically shards optimizer state across FSDP repl
 
 `layer_offload` trades host memory and two transfers per saved input for lower GPU memory use. Attention residual block boundaries stay on the GPU.
 
-Both `preact_*` policies save routing decisions. MoE CUDA graphs share one layer's buffers. `Trainer.forward_backward()` copies activations out of the graph pool and restores them for backward without repeating the expert forward. `Trainer.forward()` skips these copies.
+Both `preact_*` policies save routing decisions. MoE CUDA graphs share one layer's buffers. Each forward copies the activations needed for backward out of the graph pool. Backward restores them without repeating the expert forward.
 
 MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer LoRA kernels replay the down projection for router gradients. With MXFP8 saves, they retain its exact packed input.
 
