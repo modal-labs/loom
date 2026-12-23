@@ -56,9 +56,12 @@ def _logprobs_extract_tile(
     # Omit exactly one maximum, including when there are ties. Never add
     # a small tail to 1 and then try to recover it by subtraction.
     ties = tl.sum((z == peak).to(tl.int32), 0) - 1
-    # A fused multiply-subtract could center unrounded scaled logits.
-    # Reduce the same FP32 values that the standalone head would store.
-    centered = libdevice.sub_rn(z, peak)
+    if SOFTCAP is not None or LOGIT_SCALE != 1.0:
+        # A fused multiply-subtract could center unrounded scaled logits.
+        # Reduce the same FP32 values that the standalone head would store.
+        centered = libdevice.sub_rn(z, peak)
+    else:
+        centered = z - peak
     tail = tl.sum(tl.where(z == peak, 0.0, tl.exp(centered)), 0) + ties
     tl.store(peaks + tile, peak)
     tl.store(tails + tile, tail)
