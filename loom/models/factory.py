@@ -14,7 +14,7 @@ from torch import nn
 from ..flops import require_flop_count
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
-from ..numerics import DType, ParameterNumerics
+from ..numerics import DType
 from ..parallelism import Parallelism, SupportsContextParallel
 from .base import Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
@@ -87,7 +87,6 @@ def build_model(
     lora_adapters: Sequence[LoRAConfig | dict] | None = None,
     weights: str = "random",
     directory: str | Path | None = None,
-    numerics: dict[str, ParameterNumerics | dict] | None = None,
     parallelism: Parallelism | None = None,
 ) -> nn.Module:
     """Build a preset or 'module:factory'. A factory receives device and dtype keywords.
@@ -106,9 +105,9 @@ def build_model(
     producing [batch, sequence, vocab] logits. It must implement flop_count(batch)
     for MFU reporting. It can expose lora_targets to opt in
     to Loom's linear adapters. Only pretrained loads receive a weights keyword.
-    Numerics rules use canonical parameter names. Parallelism describes the
-    intended trainer layout. Custom CP models implement configure_context_parallel()
-    and accept a per-document zigzag context_parallel shard in forward.
+    Parallelism describes the intended trainer layout. Custom CP models implement
+    configure_context_parallel() and accept a per-document zigzag context_parallel
+    shard in forward.
     """
     if parallelism is not None:
         parallelism.validate_runtime()
@@ -288,8 +287,4 @@ def build_model(
             model.max_lora_config = max_lora_config
             model.max_lora_rank = max_lora_config.rank
             set_adapter_layout(model, (None,) * num_adapters)
-    if numerics is not None:
-        from ..parameter_policy import configure_parameter_numerics
-
-        configure_parameter_numerics(model, numerics, parallelism=parallelism)
     return model.train()
