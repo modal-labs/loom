@@ -62,27 +62,27 @@ def test_grouped_adapter_matches_merged_blocks(packed: bool) -> None:
         torch.testing.assert_close(out[rows], expected, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("release", ["1017", "1214"])
-def test_flash_targets_and_logical_work(release: str) -> None:
+@pytest.mark.parametrize("suffix", ["", "-1017", "-1214"])
+def test_flash_targets_and_logical_work(suffix: str) -> None:
     adapter = LoRAConfig(rank=17)
-    model = build_model(
-        f"deepseek-v4.1-flash-{release}", device="meta", lora_adapters=[adapter]
-    )
+    preset = f"deepseek-v4.1-flash{suffix}"
+    model = build_model(preset, device="meta", lora_adapters=[adapter])
     assert isinstance(model, DeepseekV41)
-    assert model.base_model_name_or_path == f"deepseek-ai/DeepSeek-V4.1-Flash-{release}"
+    assert model.base_model_name_or_path == f"deepseek-ai/DeepSeek-V4.1-Flash{suffix}"
     with pytest.raises(ValueError, match="native MXFP4"):
         model.configure_training(TrainingConfig(expert_compute=DType.NVFP4))
     with pytest.raises(ValueError, match="rounding"):
         model.configure_training(TrainingConfig(expert_grad_rounding="invalid"))
     assert len(model.decoder_layers()) == 40
+    experts = model.decoder_layers()[0].ffn.experts
+    assert experts.weight_format == DType.MXFP4
+    assert experts.activation_format == DType.MXFP8
     assert len(model.host_parameter_names) == 4
     trainable = {key for key, p in model.named_parameters() if p.requires_grad}
     assert any("ffn.experts.expert_lora" in name for name in trainable)
     assert any("attn.wo_a.lora_A" in name for name in trainable)
     tinker = LoRAConfig(rank=17, attn_targets=("wq_a", "wkv", "wo_b"))
-    narrow = build_model(
-        f"deepseek-v4.1-flash-{release}", device="meta", lora_adapters=[tinker]
-    )
+    narrow = build_model(preset, device="meta", lora_adapters=[tinker])
     adapted = {
         name.split(".")[-3]
         for name, p in narrow.named_parameters()
