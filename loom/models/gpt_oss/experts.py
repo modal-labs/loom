@@ -11,7 +11,7 @@ from torch import Tensor, nn
 
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import gather_scores
-from loom.layers.linear import biased_linear
+from loom.layers.linear import linear_batch_invariant
 from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -109,7 +109,7 @@ class Router(nn.Module):
         nn.init.normal_(self.bias, std=config.initializer_range)
 
     def forward(self, rows: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        logits = biased_linear(rows, self.weight, self.bias)
+        logits = linear_batch_invariant(rows, self.weight, self.bias)
         if logits.is_cuda and logits.requires_grad and logits.ndim == 2:
             # Preserve topk's tie order. Distinct IDs let backward scatter
             # gradients directly without sorting them first.

@@ -73,7 +73,7 @@ def project_lora_a(x: Tensor, weight: Tensor) -> Tensor:
     return lora_linear(x, weight, replay=_replay_input(x, weight))
 
 
-def biased_linear(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+def linear_batch_invariant(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
     # With BF16 bias, cuBLASLt can round a one-row projection differently
     # even with split-K disabled. Keep single tokens on the multi-row path.
     if x.is_cuda and x.dtype == torch.bfloat16 and x.numel() == x.size(-1) > 0:
@@ -96,7 +96,7 @@ def _project(
         return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
     if operand_dtype is None:
         if bias is not None:
-            return biased_linear(input, weight, bias)
+            return linear_batch_invariant(input, weight, bias)
         # Narrow gates (e.g. GDN decay and beta) have the same geometry as
         # LoRA A. Only their weight gradient may split the token reduction.
         if weight.requires_grad and weight.size(0) <= 64:

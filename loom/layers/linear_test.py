@@ -6,7 +6,7 @@ from torch.nn import functional as F
 from loom.layers import Linear, LoRALinear, attach_lora
 
 
-@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.gpu(sm=(90, 100, 103))
 @pytest.mark.parametrize("outputs", [128, 512])
 @torch.no_grad()
 def test_single_token_biased_linear_matches_packed(outputs: int) -> None:
