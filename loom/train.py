@@ -6,7 +6,7 @@ import atexit
 import math
 import os
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -495,11 +495,7 @@ class Trainer:
         """Share routing, rounding and gradient accounting with host runtimes."""
         with _deterministic_training(), torch.set_grad_enabled(backward):
             batch, routing = self._prepare_batch(microbatch)
-            with (
-                _moe_replay(self.model, microbatch.sr_seed)
-                if backward
-                else nullcontext()
-            ):
+            with _moe_replay(self.model, microbatch.sr_seed):
                 yield _lora_batch(batch, routing)
             if backward:
                 self._counts.add_(_count_targets(batch, len(self._params)))

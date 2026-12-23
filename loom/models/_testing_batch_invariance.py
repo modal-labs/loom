@@ -224,6 +224,10 @@ def _mla(name: str) -> Glm5 | DeepseekV41 | KimiK2 | KimiK3:
     common.update(pad_token_id=0, first_k_dense_replace=0)
     if name == "kimi-k2":
         return KimiK2(KimiK2Config(**common, num_attention_heads=8))
+    if name == "glm-5.3-flash":
+        # Preserve the real router width and fan-out. A two-term sum hides
+        # changes in the EP reduction tree when saving outputs for backward.
+        common.update(hidden_size=4096, n_routed_experts=16, num_experts_per_tok=8)
     return Glm5(replace(GLM[name].config(), **common))
 
 
@@ -273,7 +277,9 @@ def _quantized(
     return model
 
 
-def make_model(name: str, device: torch.device) -> Model:
+def make_model(
+    name: str, device: torch.device, *, full_finetuning: bool = False
+) -> Model:
     if name in ("gpt-oss", "gpt-oss-mxfp4", "gpt-oss-single"):
         model = _gpt_oss(device, packed=name != "gpt-oss")
     elif name in ("qwen3", "qwen3-fp8"):
@@ -291,6 +297,12 @@ def make_model(name: str, device: torch.device) -> Model:
         model = _hybrid(name, device)
     else:
         model = _quantized(name, device)
+
+    if full_finetuning:
+        excluded = model.full_finetuning_exclusions()
+        for param in model.parameters():
+            param.requires_grad_(param not in excluded)
+        return model
 
     reserved = name == "qwen3.5-reserved"
     ranks = (7,) if name == "gpt-oss-single" else (7, 13 if reserved else 16, 8)

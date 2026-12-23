@@ -13,16 +13,16 @@ from ...autograd import Function, FunctionCtx
 from ...triton_utils import next_power_of_2
 
 
-class _RouterCtx(FunctionCtx[Tensor]):
+class _RouterCtx(FunctionCtx[Tensor, Tensor | None]):
     dtype: torch.dtype
 
 
-class _FrozenProjection(Function):
+class _RouterProjection(Function):
     @staticmethod
     def forward(ctx: _RouterCtx, x: Tensor, weight: Tensor) -> Tensor:
         n, k = weight.shape
         rows = x.reshape(-1, k).contiguous()
-        ctx.save_for_backward(weight)
+        ctx.save_for_backward(weight, rows if ctx.needs_input_grad[1] else None)
         ctx.dtype = x.dtype
         # Fix the reduction order across packed lengths. Keep the scores in
         # FP32 through expert selection, including for BF16 tensor-core inputs.
@@ -51,15 +51,19 @@ class _FrozenProjection(Function):
         return out[: len(rows)].view(*x.shape[:-1], n)
 
     @staticmethod
-    def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor, None]:
-        (weight,) = ctx.saved_tensors
-        return (grad @ weight.float()).to(ctx.dtype), None
+    def backward(ctx: _RouterCtx, grad: Tensor) -> tuple[Tensor | None, Tensor | None]:
+        weight, rows = ctx.saved_tensors
+        dx = (grad @ weight.float()).to(ctx.dtype) if ctx.needs_input_grad[0] else None
+        dw = None
+        if rows is not None:
+            dw = (grad.reshape(-1, weight.size(0)).T @ rows.float()).to(weight.dtype)
+        return dx, dw
 
 
 def router_projection(x: Tensor, weight: Tensor) -> Tensor:
     """Keep FP32 dot products in the same order across pack sizes and replays."""
-    if x.is_cuda and x.numel() and not weight.requires_grad:
-        return _FrozenProjection.apply(x, weight)
+    if x.is_cuda and x.numel():
+        return _RouterProjection.apply(x, weight)
     return F.linear(x.float(), weight.float())
 
 

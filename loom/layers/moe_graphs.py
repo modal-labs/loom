@@ -182,6 +182,19 @@ class _GraphPair:
         if slots is not None:
             _stage(layer.slots, slots, n, layer.factors.values[0].size(0) - 1)
 
+    def replay_forward(
+        self,
+        x: Tensor,
+        ids: Tensor,
+        scores: Tensor,
+        slots: Tensor | None,
+        lora: tuple[Tensor, ...],
+    ) -> Tensor:
+        self.stage(x, ids, scores, slots)
+        self.layer.factors.stage(lora)
+        self.forward.replay()
+        return self.layer.y[: x.size(0)].clone()
+
     def capture(
         self, plan: MoEPlan, pool: torch.cuda._POOL_HANDLE, stream: torch.cuda.Stream
     ) -> None:
@@ -243,9 +256,7 @@ class _Replay(Function):
         ctx.maximum = maximum
         layer = graphs.layer
         lora = params[: len(layer.factors.values)]
-        graphs.stage(x, ids, scores, slots)
-        layer.factors.stage(lora)
-        graphs.forward.replay()
+        output = graphs.replay_forward(x, ids, scores, slots, lora)
         if layer.capture.recompute:
             layer.capture.tape_owner = graphs.forward
             saved = lora
@@ -254,7 +265,7 @@ class _Replay(Function):
             saved = tuple(torch.empty_like(t) for t in graphs.tape)
             torch._foreach_copy_(saved, graphs.tape)
         ctx.save_for_backward(x, ids, scores, slots, *saved)
-        return layer.y[: ctx.tokens].clone()
+        return output
 
     @staticmethod
     def backward(ctx: _ReplayCtx, dy: Tensor) -> tuple[Tensor | None, ...]:
@@ -291,7 +302,7 @@ class _Replay(Function):
 
 
 class MoEGraphs:
-    """One workspace and graph pool for serial training microbatches."""
+    """One workspace and graph pool for serial scoring and training microbatches."""
 
     def __init__(
         self,
@@ -319,7 +330,7 @@ class MoEGraphs:
         self.pending: list[tuple[ExpertWeights, _Factors]] = []
 
     def bind(self, batch: ExpertBatch) -> ExpertBatch:
-        # Only the first training forward can own this microbatch's tape.
+        # A nested forward must not overwrite the active graph pool.
         if self.active and self.index == 0 and batch.max_tokens <= self.max_tokens:
             return replace(batch, replay=self)
         return batch
@@ -373,6 +384,9 @@ class MoEGraphs:
         i = self.index
         if i == 0 and not self.recomputing:
             self._check_storage(plan)
+            if not self.buckets and not torch.is_grad_enabled():
+                # Resizing the peer workspace can invalidate warmed graphs.
+                return None
             self.device, self.hidden, self.topk = (
                 states.device,
                 states.size(-1),
@@ -410,6 +424,9 @@ class MoEGraphs:
                 "Expert weights or call order changed after MoE graph capture"
             )
         refresh = self.staging.stage(weights) if self.staging is not None else None
+        if not torch.is_grad_enabled():
+            # The next replay can overwrite the activations in the graph pool.
+            return graphs[i].replay_forward(states, ids, scores, slots, lora or ())
         return _Replay.apply(
             graphs[i],
             refresh,

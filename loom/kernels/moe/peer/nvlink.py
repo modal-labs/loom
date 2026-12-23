@@ -120,33 +120,37 @@ def _pull_sum(
     panel = tl.program_id(0)
     row = (panel // tl.cdiv(W, BLOCK)).to(tl.int64)
     col = (panel % tl.cdiv(W, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
+    if WEIGHT:
+        # Saving expert outputs for backward can change tl.sum's reduction
+        # tree. Match the slot order and rounding of the local gather.
+        total = tl.full((BLOCK,), 0, tl.float32)
+        for i in tl.static_range(K):
+            slot = row * K + i
+            addr = tl.load(Map + slot)
+            base = tl.load(Ptrs + (addr >> 32)).to(tl.pointer_type(tl.bfloat16))
+            x = tl.load(base + (addr & 0xFFFFFFFF) * W + col, col < W, 0)
+            if SAVE:
+                tl.store(Saved + slot * W + col, x, col < W)
+            term = x.to(tl.float32) * tl.load(Scores + slot)
+            if ORDERED:
+                term = term.to(tl.bfloat16).to(tl.float32)
+            total += term
+            if ORDERED:
+                total = total.to(tl.bfloat16).to(tl.float32)
+        tl.store(Out + row * W + col, total, col < W)
+        return
     slot = row * K + tl.arange(0, next_power_of_2(K))
     valid_route = slot < (row + 1) * K
     addr = tl.load(Map + slot, valid_route, 0)
     bases = tl.load(Ptrs + (addr >> 32))
     offsets = (addr & 0xFFFFFFFF) * W
     rows = bases.to(tl.pointer_type(tl.bfloat16))
-    if not WEIGHT and BLOCK == 2048:
+    if BLOCK == 2048:
         rows = tl.multiple_of(rows, 8)
     ptrs = rows[:, None] + offsets[:, None] + col[None, :]
     mask = valid_route[:, None] & (col[None, :] < W)
     x = tl.load(ptrs, mask, 0)
-    if SAVE:
-        tl.store(Saved + slot[:, None] * W + col[None, :], x, mask)
-    values = x.to(tl.float32)
-    if WEIGHT:
-        values *= tl.load(Scores + slot, valid_route, 0)[:, None]
-    if ORDERED:
-        total = tl.full((BLOCK,), 0, tl.float32)
-        for i in tl.static_range(K):
-            term = tl.sum(tl.where((slot == row * K + i)[:, None], values, 0.0), axis=0)
-            total = (
-                (total + term.to(tl.bfloat16).to(tl.float32))
-                .to(tl.bfloat16)
-                .to(tl.float32)
-            )
-    else:
-        total = tl.sum(values, axis=0)
+    total = tl.sum(x.to(tl.float32), axis=0)
     tl.store(Out + row * W + col, total, col < W)
 
 
@@ -563,7 +567,6 @@ class _Combine(Function):
             return y
         plan.stage(y)
         out = y.new_empty(scores.size(0), y.size(1))
-        # SAVE changes the generated reduction even when replay replaces the snapshot.
         keep = ctx.needs_input_grad[1]
         saved = y.new_empty(scores.numel(), y.size(1)) if keep else None
         if out.size(0):
@@ -579,7 +582,7 @@ class _Combine(Function):
                 keep,
                 512,
                 ordered,
-                enable_fp_fusion=not ordered,
+                enable_fp_fusion=False,
             )
         ctx.save_for_backward(source, scores, y if executor_scores else saved)
         return out

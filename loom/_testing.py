@@ -266,11 +266,14 @@ def hf_lora_reference(native: GptOss | Qwen3) -> PreTrainedModel:
     return reference
 
 
-def full_logits(trainer: Trainer, batch: Microbatch) -> torch.Tensor:
+def full_logits(
+    trainer: Trainer, batch: Microbatch, *, backward: bool = False
+) -> torch.Tensor:
     """Keep all vocabulary columns and the final row for batch invariance tests."""
     from dataclasses import replace
 
-    result = trainer.forward(
+    run = trainer.forward_backward if backward else trainer.forward
+    result = run(
         replace(batch, target_ids=batch.input_ids),
         chunk_loss_fn=lambda chunk: (chunk.logprobs.sum(), {"logits": chunk.logits}),
     )

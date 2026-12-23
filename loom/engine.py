@@ -882,9 +882,12 @@ def _lora_batch(batch: dict, routing: AdapterRouting | None) -> dict:
 def _moe_replay(
     model: nn.Module, sr_seed: int | None = None
 ) -> AbstractContextManager[None]:
-    """Stage the microbatch seed before entering any captured graphs."""
-    bind_rounding_seed(model, sr_seed)
+    """Scoring reuses captured forwards without changing the training seed."""
     graphs = getattr(model, "_moe_graphs", None)
+    if torch.is_grad_enabled():
+        bind_rounding_seed(model, sr_seed)
+    elif graphs is None or graphs.active or not graphs.buckets:
+        return nullcontext()
     return graphs.activate() if graphs is not None and model.training else nullcontext()
 
 

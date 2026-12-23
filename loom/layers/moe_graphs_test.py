@@ -121,9 +121,28 @@ def test_local_graph_buckets(case: str) -> None:
             with register_graph_replay_start_hook(
                 lambda _: pytest.fail("above-limit replay")
             ):
+                trainer.forward(batch(1040))
                 trainer.forward_backward(batch(1040))
             trainer.zero_grad()
-            trainer.forward_backward(batch(512))
+
+            # Scoring replays just the captured forwards, without copying
+            # activations out of the shared graph pool for a later backward.
+            inputs = batch(512)
+            submitted = []
+            with (
+                register_graph_replay_start_hook(submitted.append),
+                patch("torch._foreach_copy_", wraps=torch._foreach_copy_) as copy_tape,
+                patch("loom.engine.bind_rounding_seed") as reseed,
+            ):
+                scores = trainer.forward(inputs).logprobs
+            assert submitted == [pair.forward for pair in graphs.buckets[1024]]
+            copy_tape.assert_not_called()
+            reseed.assert_not_called()
+            assert not trainer._counts.any()
+            with patch.object(model, "_moe_graphs", None):
+                assert torch.equal(scores, trainer.forward(inputs).logprobs)
+            trained = trainer.forward_backward(inputs)
+            assert torch.equal(scores, trained.logprobs)
             trainer.optim_step()
             for n, size in ((1024, 1024), (1025, 1032), (1032, 1032), (251, 1024)):
                 inputs = batch(n)
@@ -304,7 +323,9 @@ def _worker(rank: int, store: str, case: str, config: TrainingConfig) -> None:
         else:
             # Transition from uneven EP lengths to equal lengths in the same bucket.
             n = 252 if layout.ep > layout.cp and rank else 512
-            trainer.forward_backward(batch(n))
+            inputs = batch(n)
+            scores = trainer.forward(inputs).logprobs
+            assert torch.equal(scores, trainer.forward_backward(inputs).logprobs)
             trainer.optim_step()
             sizes = (496, 900) if case == "efsdp" else (n, 384)
             for size in sizes:
