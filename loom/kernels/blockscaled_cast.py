@@ -349,6 +349,7 @@ def _cast_mxfp8(
     p: tuple,
     m: Int32,
     width: c.Constexpr,
+    padded_width: c.Constexpr,
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
@@ -375,6 +376,7 @@ def _cast_mxfp8(
         lane = tid % tx
         for st in c.range_constexpr(stages):
             col = tile * (tx * v * stages) + (st * tx + lane) * v
+            out_idx = Int64(row) * padded_width + col
             if col < width:
                 idx = Int64(row) * width + col
                 f = cute.make_rmem_tensor(v, c.BFloat16)
@@ -443,11 +445,15 @@ def _cast_mxfp8(
                     inv = inv | (inv << 16)
                     for j in c.range_constexpr(v // 4):
                         qp[j] = quant4(fp[2 * j], fp[2 * j + 1], inv)
-                cute.autovec_copy(q, view(qout, idx, v))
+                cute.autovec_copy(q, view(qout, out_idx, v))
                 if lane % (32 // v) == 0:
                     view(sout, sf_offset(pm, col // 32, width // 32), 1)[0] = c.Uint8(
                         power + 127
                     )
+            elif col < padded_width:
+                zeros = cute.make_rmem_tensor(v, c.Float8E4M3FN)
+                cute.recast_tensor(zeros, Int32).fill(Int32(0))
+                cute.autovec_copy(zeros, view(qout, out_idx, v))
 
 
 @cute.jit
@@ -472,6 +478,7 @@ def _launch_mxfp8(
     buffers: tuple,
     m: Int32,
     width: c.Constexpr,
+    padded_width: c.Constexpr,
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
@@ -486,6 +493,7 @@ def _launch_mxfp8(
         buffers,
         m,
         width,
+        padded_width,
         experts,
         topk,
         stochastic,
@@ -635,15 +643,21 @@ def cast_mxfp8_rows(
     x: Tensor,
     cu: Tensor,
     *,
+    padded_width: int | None = None,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
     rounding: RoundingDraws | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Encode BF16 rows, consuming one stochastic draw per element if supplied.
 
-    A peer gather writes its BF16 gradients into x during the cast.
+    A peer gather writes its BF16 gradients into x during the cast. For W4A8,
+    zero-pad only the output codes to the end of the last 128-column scale tile.
     """
     scales = _scale_buffer(x, cu, 32)
     m, width = x.shape
+    if padded_width is None:
+        padded_width = width
+    elif padded_width not in (width, (width + 127) // 128 * 128):
+        raise ValueError("MXFP8 padding must end at the next 128-column boundary")
     src = data = weights = None
     topk = 0
     if gather is not None:
@@ -661,7 +675,7 @@ def cast_mxfp8_rows(
             )
     if src is not None and (src.shape != (m,) or src.dtype != torch.int64):
         raise ValueError("Expected one int64 source slot per output row")
-    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    q = torch.empty((m, padded_width), device=x.device, dtype=torch.float8_e4m3fn)
     key, stream_id = (
         rounding.kernel_args(x.numel(), x.device) if rounding is not None else (None, 0)
     )
@@ -669,6 +683,6 @@ def cast_mxfp8_rows(
         _launch_mxfp8,
         x,
         (x, q, scales, cu, src, data, weights, key, stream_id),
-        (width, cu.numel() - 1, topk, rounding is not None),
+        (width, padded_width, cu.numel() - 1, topk, rounding is not None),
     )
     return q, scales.view(torch.float8_e8m0fnu)

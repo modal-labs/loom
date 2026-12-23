@@ -81,6 +81,32 @@ def test_hopper_routed_experts_use_transient_bf16(
     assert precision["projection_backend"] == "hopper_transient_bf16"
 
 
+@pytest.mark.gpu(sm=(100, 103))
+def test_blackwell_packed_experts_use_w4a8() -> None:
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+
+    config = small_gpt_oss_config()
+    # Both GPT-OSS projections end in a half-filled 128-wide K tile.
+    config.hidden_size, config.intermediate_size = 320, 192
+    bank = make_packed(config).to("cuda")
+    bank.forward_dtype = DType.MXFP4
+    original = bank.state_dict()
+    with torch.inference_mode():
+        gate_up, down = bank.operands()
+    assert bank.operands()[0] is gate_up
+    assert bank.precision_metadata["forward_activation_dtype"] == "mxfp8"
+    for projection, weight in ((gate_up, bank.gate_up_proj), (down, bank.down_proj)):
+        assert isinstance(projection, NativeMXFP4Weight)
+        assert isinstance(weight, BlockScaledTensor)
+        assert projection.activation_format == DType.MXFP8
+        assert projection.shape == weight.shape
+        assert projection.forward_operand.qdata.data_ptr() == weight.blocks.data_ptr()
+    torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)
+    bank.load_state_dict(original)
+    assert bank.operands()[0] is not gate_up
+    torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_nibble_order_and_power_of_two_scales(device: str) -> None:
     # Nibble IDs increase from zero to 15 twice in source coefficient order.
@@ -217,7 +243,10 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
+@pytest.mark.parametrize("activation_format", [DType.MXFP4, DType.MXFP8])
+def test_native_projection_matches_quantized_forward_and_adjoint(
+    activation_format: DType,
+) -> None:
     from quack.blockscaled.quantize import to_mxfp4
 
     from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
@@ -231,8 +260,11 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     scales = torch.randint(
         119, 127, blocks.shape[:-1], device="cuda", dtype=torch.uint8
     )
-    bank = NativeMXFP4Weight.from_checkpoint(blocks, scales)
-    assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
+    bank = NativeMXFP4Weight.from_checkpoint(
+        blocks, scales, activation_format=activation_format
+    )
+    if activation_format == DType.MXFP4:
+        assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
     assert bank.cached_adjoint is None
     x = torch.randn(141, k, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     dy = torch.randn(141, n, dtype=torch.bfloat16, device="cuda")
@@ -240,14 +272,17 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
     y = bank.project(x, cu)
     (dx,) = torch.autograd.grad(y, x, dy)
 
-    codes, sf = to_mxfp4(x.detach())
-    x4 = decode_weight(
-        codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
-    )[0]
+    if activation_format == DType.MXFP4:
+        codes, sf = to_mxfp4(x.detach())
+        quant_x = decode_weight(
+            codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
+        )[0]
+    else:
+        quant_x = InklingPackedWeight.quantize(x[None], "mxfp8").dequantize()[0]
     weight = decode_weight(blocks, scales)
     weight_t = InklingPackedWeight.quantize(weight.mT, "mxfp8").dequantize()
     dy8 = InklingPackedWeight.quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
-    for rows, experts, result in ((x4, weight, y), (dy8, weight_t, dx)):
+    for rows, experts, result in ((quant_x, weight, y), (dy8, weight_t, dx)):
         expected = torch.cat(
             [
                 rows[:17].float() @ experts[0].float().T,
@@ -257,7 +292,10 @@ def test_native_projection_matches_quantized_forward_and_adjoint() -> None:
         assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
 
     bank = NativeMXFP4Weight.from_checkpoint(
-        blocks, scales, grad_key=RoundingKey(304, x.device)
+        blocks,
+        scales,
+        activation_format=activation_format,
+        grad_key=RoundingKey(304, x.device),
     )
     rounded = bank.project(x, cu)
     assert torch.equal(rounded, y)

@@ -49,6 +49,7 @@ def _gather_packed(
     K: tl.constexpr,
     TOPK: tl.constexpr,
     CODE_BYTES: tl.constexpr,
+    OUT_BYTES: tl.constexpr,
     STRIDE: tl.constexpr,
     SF_VEC: tl.constexpr,
     E: tl.constexpr,
@@ -71,7 +72,7 @@ def _gather_packed(
         record = tl.multiple_of(record, 16)
     col = tl.arange(0, WIDTH)
     q = tl.load(record + col, (col < CODE_BYTES) & (slot >= 0), 0)
-    tl.store(Q + row.to(tl.int64) * CODE_BYTES + col, q, col < CODE_BYTES)
+    tl.store(Q + row.to(tl.int64) * OUT_BYTES + col, q, col < OUT_BYTES)
     ids = tl.arange(0, EW)
     ends = tl.load(CU + ids + 1, ids < E, 0x7FFFFFFF)
     expert = tl.sum((row >= ends).to(tl.int32), 0)
@@ -201,7 +202,13 @@ def _stage(
     m = source.numel()
     e, _, k = bank.shape
     codes, sf_vec, stride = record_layout(k, bank.activation_format)
-    q = torch.empty((m, codes), device=source.device, dtype=torch.uint8)
+    # Keep source records compact and zero-pad W4A8 codes during the gather.
+    out_bytes = (
+        bank.forward_operand.shape[1]
+        if bank.activation_format == DType.MXFP8
+        else codes
+    )
+    q = torch.empty((m, out_bytes), device=source.device, dtype=torch.uint8)
     scales = torch.empty(
         (1, triton.cdiv(m, 128) + e - 1, triton.cdiv(k // sf_vec, 4), 32, 4, 4),
         device=source.device,
@@ -224,11 +231,12 @@ def _stage(
         k,
         topk,
         codes,
+        out_bytes,
         stride,
         sf_vec,
         e,
         next_power_of_2(e),
-        next_power_of_2(codes),
+        next_power_of_2(out_bytes),
         max(4, next_power_of_2(k // sf_vec)),
         local_low,
         lora_width,

@@ -25,18 +25,19 @@ It's correctness-first and easy to configure. It also happens to be exceptionall
 
 ```python
 import torch
-from loom import Microbatch, Trainer
+from loom import DType, Microbatch, Trainer, TrainingConfig
 from loom.models import build_model
 
 model = build_model(
     "gpt-oss-20b",
     weights="pretrained",
-    expert_weights="mxfp4",
+    expert_weights=DType.MXFP4,
     lora_rank=32,
 )
 
 ids = torch.randint(model.vocab_size, (4, 1024), device="cuda")
-with Trainer(model) as trainer:
+# On Blackwell, GPT-OSS pairs MXFP4 weights with MXFP8 activations (W4A8).
+with Trainer(model, TrainingConfig(expert_compute=DType.MXFP4)) as trainer:
     for _ in range(2):  # Accumulate two microbatches.
         trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(lr=1e-4, max_grad_norm=1.0)
@@ -65,17 +66,17 @@ Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter i
 
 ```python
 import torch
-from loom import LoRAConfig, Microbatch, Trainer
+from loom import DType, LoRAConfig, Microbatch, Trainer, TrainingConfig
 from loom.models import build_model
 
 model = build_model(
-    "gpt-oss-20b", weights="pretrained", expert_weights="mxfp4",
+    "gpt-oss-20b", weights="pretrained", expert_weights=DType.MXFP4,
     num_adapters=2, max_lora_rank=32,
 )
 
 ids = torch.randint(model.vocab_size, (2, 1024), device="cuda")
 batch = Microbatch(ids, adapter_slots=torch.tensor([0, 1], device=ids.device))
-with Trainer(model, lr=1e-4) as trainer:
+with Trainer(model, TrainingConfig(expert_compute=DType.MXFP4), lr=1e-4) as trainer:
     trainer.add_adapter(slot=0, config=LoRAConfig(rank=16), seed=42)
     trainer.forward_backward(Microbatch(ids))
     trainer.optim_step(slot=0)
@@ -209,20 +210,20 @@ Loom replays routed experts on Hopper and Blackwell for LoRA and full fine-tunin
 
 The last bucket ends at the configured graph limit set by `--moe-cuda-graph-max-tokens` (default 16,384), and larger microbatches run eagerly. Set it to `0` to disable replay.
 
-We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 experts, rank-32 LoRA and sixteen 8,192-token documents per step.
+We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 expert weights and MXFP8 activations (W4A8), rank-32 LoRA and sixteen 8,192-token documents per step.
 
 | GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 22.6 / 25.6 | 25.27% | 32,939 | 26,422 |
-| 2× B300 | 8,192 | Graph | 29.0 / 33.7 | 31.52% | 41,076 | 38,625 |
-| 2× B300 | 16,384 | Graph | 41.7 / 47.0 | 36.06% | 47,005 | 48,560 |
-| 2× B300 | 32,768 | Eager | 62.9 / 72.7 | 39.89% | 51,997 | 51,898 |
-| 2× B300 | 65,536 | Eager | 110.3 / 122.5 | 42.21% | 55,012 | 55,034 |
-| 2× GB200 | 4,096 | Graph | 22.6 / 25.5 | 17.09% | 24,755 | 13,825 |
-| 2× GB200 | 8,192 | Graph | 29.0 / 33.4 | 25.69% | 37,211 | 26,250 |
-| 2× GB200 | 16,384 | Graph | 41.7 / 46.6 | 32.27% | 46,739 | 36,502 |
-| 2× GB200 | 32,768 | Eager | 62.9 / 71.4 | 34.05% | 49,305 | 50,816 |
-| 2× GB200 | 65,536 | Eager | 110.3 / 122.5 | 38.19% | 55,300 | 54,638 |
+| 2× B300 | 4,096 | Graph | 23.2 / 26.4 | 22.48% | 29,293 | 17,450 |
+| 2× B300 | 8,192 | Graph | 30.2 / 34.8 | 30.82% | 40,175 | 32,188 |
+| 2× B300 | 16,384 | Graph | 44.0 / 49.5 | 34.78% | 45,331 | 45,078 |
+| 2× B300 | 32,768 | Eager | 67.4 / 78.5 | 38.08% | 49,638 | 49,702 |
+| 2× B300 | 65,536 | Eager | 118.8 / 133.7 | 40.17% | 52,350 | 52,232 |
+| 2× GB200 | 4,096 | Graph | 23.2 / 26.4 | 16.12% | 23,338 | 12,943 |
+| 2× GB200 | 8,192 | Graph | 30.2 / 34.7 | 26.08% | 37,773 | 25,634 |
+| 2× GB200 | 16,384 | Graph | 44.0 / 49.7 | 31.14% | 45,102 | 35,152 |
+| 2× GB200 | 32,768 | Eager | 67.4 / 75.7 | 31.82% | 46,076 | 48,565 |
+| 2× GB200 | 65,536 | Eager | 118.8 / 133.3 | 36.66% | 53,096 | 52,981 |
 
 Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
 
@@ -284,7 +285,8 @@ Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient
 | --- | --- | --- |
 | BF16 | BF16 | BF16 |
 | MXFP8 | MXFP8 | Decode to BF16 |
-| NVFP4 or MXFP4 | FP4 forward, MXFP8 input gradients | Decode to BF16 |
+| NVFP4 | NVFP4 activations, MXFP8 input gradients | Decode to BF16 |
+| MXFP4 | MXFP8 activations, MXFP8 input gradients | Decode to BF16 |
 | FP8 with 128×128 blocks | MXFP8 if both banks convert exactly, otherwise BF16 | Decode to BF16 |
 
 ### Metrics and traces

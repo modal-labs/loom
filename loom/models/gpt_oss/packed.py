@@ -96,6 +96,10 @@ class PackedExperts(Experts):
         self.__dict__.pop("_native_operands", None)
         self.__dict__.pop("_operand_stamp", None)
 
+    @property
+    def activation_format(self) -> DType:
+        return DType.MXFP8 if self.forward_dtype == DType.MXFP4 else self.forward_dtype
+
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         # Derived CUDA views and scales must not keep the old device's storage alive.
         self.clear_native_operands()
@@ -131,7 +135,19 @@ class PackedExperts(Experts):
         def prepare_fp4() -> NativeMXFP4Weight | NativeNVFP4Weight:
             if self.forward_dtype == DType.MXFP4:
                 weight: BlockScaledTensor = getattr(self, name)
-                return NativeMXFP4Weight.from_checkpoint(*weight.parts, grad_key=key)
+                operand = NativeMXFP4Weight.from_checkpoint(
+                    *weight.parts,
+                    grad_key=key,
+                    activation_format=self.activation_format,
+                )
+                if operand.k_padding and not self._sharded:
+                    # Keep the logical checkpoint view without retaining a
+                    # second copy of all expert weights alongside the TMA rows.
+                    codes = operand.forward_operand.qdata.mT.view(torch.uint8)
+                    weight.blocks = codes.unflatten(-1, (-1, 16))[
+                        :, :, : weight.scales.size(-1)
+                    ]
+                return operand
             if self.forward_dtype == DType.NVFP4:
                 from ..fp4 import nvfp4_operand
 
@@ -205,14 +221,20 @@ class PackedExperts(Experts):
 
         if self._sharded:
             return prepare()
-        stamp = (
-            self.forward_dtype,
-            id(self.grad_key),
-            *((id(t), t._version) for bank in banks.values() for t in bank.parts),
-        )
-        if getattr(self, "_operand_stamp", None) != stamp:
-            self._native_operands = prepare()
-            self._operand_stamp = stamp
+
+        def stamp() -> tuple:
+            return (
+                self.forward_dtype,
+                id(self.grad_key),
+                *((id(t), t._version) for bank in banks.values() for t in bank.parts),
+            )
+
+        if getattr(self, "_operand_stamp", None) != stamp():
+            # The first call can be scoring. Keep version counters on any
+            # padded storage that becomes part of the checkpoint.
+            with torch.inference_mode(False):
+                self._native_operands = prepare()
+            self._operand_stamp = stamp()
         return self._native_operands
 
     @property
@@ -264,6 +286,7 @@ class PackedExperts(Experts):
             }[self.storage_dtype],
             "resident_dtype": self.storage_dtype.value,
             "forward_arithmetic": self.forward_dtype.value,
+            "forward_activation_dtype": self.activation_format.value,
             "input_gradient_arithmetic": self.backward_dtype.value,
             "projection_backend": backend,
         }

@@ -110,7 +110,9 @@ def _project(
 
         a = cast_mxfp4_rows(x.contiguous(), cu)
     else:
-        values, scales = cast_mxfp8_rows(x.contiguous(), cu, rounding=rounding)
+        values, scales = cast_mxfp8_rows(
+            x.contiguous(), cu, rounding=rounding, padded_width=w.shape[1]
+        )
         a = BlockScaledOperand.from_parts(values, scales, "mxfp8_e4m3")
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
 
@@ -259,6 +261,12 @@ class NativeMXFP4Weight(_NativeWeight):
 
     weight_format = DType.MXFP4
     activation_format: DType = field(default=DType.MXFP4, kw_only=True)
+    k_padding: int = field(default=0, kw_only=True)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        e, k, n = self.forward_operand.shape
+        return e, n, k - self.k_padding
 
     @classmethod
     def from_checkpoint(
@@ -269,7 +277,7 @@ class NativeMXFP4Weight(_NativeWeight):
         grad_key: RoundingKey | None = None,
         activation_format: DType = DType.MXFP4,
     ) -> Self:
-        """Wrap HF E2M1 bytes [E,N,K/32,16], repacking only their E8M0 scales."""
+        """Wrap HF E2M1 bytes [E,N,K/32,16] and repack their E8M0 scales."""
         from quack.blockscaled.operand import BlockScaledOperand
         from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
 
@@ -279,34 +287,38 @@ class NativeMXFP4Weight(_NativeWeight):
             or blocks.size(-1) != 16
             or min(blocks.shape) == 0
             or blocks.size(1) % 32
-            or (activation_format == DType.MXFP8 and blocks.size(2) % 4)
             or scales.shape != blocks.shape[:-1]
             or blocks.dtype != torch.uint8
             or scales.dtype != torch.uint8
             or scales.device != blocks.device
-            or not blocks.is_contiguous()
         ):
             raise ValueError(
-                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32 and K divisible by 128 for W4A8"
+                "expected packed uint8 [E,N,K/32,16] blocks and corresponding scales, with N divisible by 32"
             )
         if (
             not blocks.is_cuda
             or torch.cuda.get_device_capability(blocks.device)[0] != 10
         ):
             raise ValueError("native MXFP4 GEMMs require a Blackwell SM100/SM103 GPU")
-        values = blocks.flatten(2).view(torch.float4_e2m1fn_x2)
+        # Mixed FP8/FP4 MMA unpacks FP4 via TMA, which needs whole 128-wide
+        # tiles. Scale packing already zero-fills the final partial tile.
+        pad = -blocks.size(2) % 4 if activation_format == DType.MXFP8 else 0
+        if pad:
+            blocks = torch.nn.functional.pad(blocks, (0, 0, 0, pad))
+        values = blocks.contiguous().flatten(2).view(torch.float4_e2m1fn_x2)
         sf = pack_scale_2d_to_blocked_contig(scales)
         return cls(
             BlockScaledOperand.from_parts(values.mT, sf, "mxfp4", quant_dim=-2),
             None,
             grad_key=grad_key,
             activation_format=activation_format,
+            k_padding=pad * 32,
         )
 
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         from .mxfp4_cast import requantize_mxfp4_adjoint
 
-        return requantize_mxfp4_adjoint(self.forward_operand, cu=cu)
+        return requantize_mxfp4_adjoint(self.forward_operand, k=self.shape[2], cu=cu)
 
 
 @dataclass(frozen=True)

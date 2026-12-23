@@ -122,6 +122,7 @@ def _requantize_mxfp4_adjoint(
     Cu: tl.tensor,
     N: tl.constexpr,
     K: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
     BK: tl.constexpr,
 ) -> None:
     kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
@@ -133,7 +134,7 @@ def _requantize_mxfp4_adjoint(
     n = nb * 32 + tl.arange(0, 32)
     pair = kb * (BK // 2) + tl.arange(0, BK // 2)
     raw = tl.load(
-        Q + (expert * N + n[:, None]) * (K // 2) + pair[None, :],
+        Q + (expert * N + n[:, None]) * ROW_BYTES + pair[None, :],
         pair[None, :] < K // 2,
         0,
     )
@@ -174,10 +175,10 @@ def _requantize_mxfp4_adjoint(
 
 
 def requantize_mxfp4_adjoint(
-    weight: BlockScaledOperand, *, cu: Tensor | None = None
+    weight: BlockScaledOperand, *, k: int, cu: Tensor | None = None
 ) -> BlockScaledOperand:
     """Decode and transpose to rowwise MXFP8, leaving empty groups unwritten."""
-    e, k, n = weight.shape
+    e, padded_k, n = weight.shape
     if cu is not None and (
         cu.shape != (e + 1,)
         or cu.dtype != torch.int32
@@ -198,6 +199,7 @@ def requantize_mxfp4_adjoint(
             cu,
             n,
             k,
+            padded_k // 2,
             128,
             num_warps=4,
         )
