@@ -11,16 +11,19 @@ from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import router_projection
+from loom.kernels.rounding import model_rounding_key
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
+from loom.numerics import DType
 
 from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
+from .packed import MXFP8ExpertBank
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -41,12 +44,27 @@ class _LoopGate(Linear):
 class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
         h, mid = c.hidden_size, c.moe_intermediate_size
-        bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
-        start, stop = bank.expert_range
-        bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
-        bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
+        bank: ExpertBank
+        if c.loop_layers:
+            bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
+        else:
+            bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
+            start, stop = bank.expert_range
+            bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
+            bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
         bank.activation = c.activation
         super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
+
+    def forward(
+        self, x: Tensor, routing: LayerRouting, *, repeat: bool = False
+    ) -> Tensor:
+        if not repeat:
+            return super().forward(x, routing)
+        assert isinstance(self.experts, MXFP8ExpertBank)
+        rows = x.flatten(0, 1)
+        scores, ids = self.gate(rows, routing)
+        shared = self.shared_experts(rows)
+        return (shared + self.experts(rows, ids, scores, repeat=True)).view_as(x)
 
 
 class Layer(nn.Module):
@@ -132,7 +150,9 @@ class Layer(nn.Module):
         hidden, hc = self._read(x, "ffn")
         hidden = self.post_attention_layernorm(hidden)
         update = (
-            self.mlp(hidden, routing) if isinstance(self.mlp, MoE) else self.mlp(hidden)
+            self.mlp(hidden, routing, repeat=prefix_kv is not None)
+            if isinstance(self.mlp, MoE)
+            else self.mlp(hidden)
         )
         return (hc_post(update, *hc) if hc else x + update), kv
 
@@ -179,6 +199,7 @@ class Glm5(RoutedModel):
         else:
             self.model = decoder
         if c.loop_layers:
+            self._compute = DType.MXFP8
             if (
                 c.loop_prelude_layers + c.loop_layers + c.loop_coda_layers
                 != c.num_hidden_layers
@@ -218,8 +239,31 @@ class Glm5(RoutedModel):
                 module.save_preactivation = self._save_preactivation
             elif isinstance(module, KDA):
                 module.recompute_gate = self._save_preactivation is not None
+        if self._compute == DType.MXFP8:
+            if config.expert_grad_rounding not in ("nearest", "stochastic"):
+                raise ValueError(
+                    "Expected nearest or stochastic expert gradient rounding"
+                )
+            key = (
+                model_rounding_key(self)
+                if config.expert_grad_rounding == "stochastic"
+                else None
+            )
+            for i, bank in enumerate(self.expert_banks()):
+                bank.grad_key = key.site(f"experts.{i}") if key else None
         if config.parallelism.ep == 1:
             self._prepare_experts()
+
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
+        precision = super().expert_precision(pretrained)
+        if self._compute == DType.MXFP8:
+            precision.update(
+                resident_dtype=DType.MXFP8,
+                forward_arithmetic=DType.MXFP8,
+                forward_activation_dtype=DType.MXFP8,
+                input_gradient_arithmetic=DType.MXFP8,
+            )
+        return precision
 
     def _regions(self) -> Iterator[tuple[range, int | None]]:
         """Physical layer IDs and optional loop cycle, in execution order."""

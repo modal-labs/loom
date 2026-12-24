@@ -1,4 +1,4 @@
-"""Stream only the local text parameters and decode FP8 directly into BF16."""
+"""Stream local text parameters, keeping GLM-5.4 routed experts in MXFP8."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
@@ -28,10 +29,17 @@ def _destinations(model: Glm5) -> dict[str, Tensor]:
     for path, module in model.named_modules():
         if isinstance(module, ExpertBank):
             for local, expert in enumerate(range(*module.expert_range)):
-                prefix = f"{path}.{expert}."
-                weights[prefix + "gate_proj.weight"] = module.gate_up_proj[local, ::2]
-                weights[prefix + "up_proj.weight"] = module.gate_up_proj[local, 1::2]
-                weights[prefix + "down_proj.weight"] = module.down_proj[local]
+                for name, weight, rows in (
+                    ("gate_proj", module.gate_up_proj, slice(0, None, 2)),
+                    ("up_proj", module.gate_up_proj, slice(1, None, 2)),
+                    ("down_proj", module.down_proj, slice(None)),
+                ):
+                    key = f"{path}.{expert}.{name}.weight"
+                    if isinstance(weight, BlockScaledTensor):
+                        weights[key] = weight.blocks[local, rows]
+                        weights[key + "_scale_inv"] = weight.scales[local, rows]
+                    else:
+                        weights[key] = weight[local, rows]
         else:
             for name, param in module.named_parameters(recurse=False):
                 weights[f"{path}.{name}"] = param
@@ -76,11 +84,11 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
                 src = reader.get_tensor(name)
                 if src.shape != dest.shape:
                     raise ValueError(f"Invalid GLM tensor shape for {name}")
-                if src.dtype == torch.float8_e4m3fn:
+                if src.dtype == dest.dtype:
+                    dest.copy_(src)
+                elif src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
                     scale = reader.get_tensor(name + "_scale_inv")
                     _decode_fp8(src.to(device), scale.to(device), dest)
-                elif src.dtype == dest.dtype:
-                    dest.copy_(src)
                 else:
                     raise ValueError(
                         f"Invalid GLM tensor dtype for {name}: {src.dtype}"

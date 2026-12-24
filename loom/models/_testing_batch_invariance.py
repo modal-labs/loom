@@ -284,10 +284,14 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
         with _bf16_init(device):
             model = _mla(name)
     # Populate normally checkpoint-backed tensors, including finite native
-    # FP4 blocks with nonzero scales and explicit FP32 expert logits.
+    # blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)
     for key, p in model.named_parameters():
         if isinstance(p, BlockScaledTensor):
+            if p.format == DType.MXFP8:
+                p.blocks.copy_(torch.randn(p.shape, device=device))
+                p.scales.fill_(121)  # 2**-6
+                continue
             p.blocks.random_(0, 256)
             if p.expert_scales is not None:
                 p.scales.fill_(0.5)

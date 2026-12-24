@@ -266,6 +266,7 @@ def test_packed_adapter_scores(name: str) -> None:
         pytest.param("qwen4", _EP2, marks=_SM100),
         pytest.param("inkling", Parallelism(num_gpus=2, ep=2), marks=_SM100),
         pytest.param("kimi-k2", _EP2, marks=_BLACKWELL),
+        pytest.param("glm-5.4", _CP2, marks=_BLACKWELL),
         pytest.param("mistral5", _CP_EP, marks=_BLACKWELL),
         *[
             pytest.param(model, _CP_EP, marks=_BLACKWELL)
@@ -280,7 +281,7 @@ def test_distributed_packing(tmp_path: Path, name: str, layout: Parallelism) -> 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("rounding", ["stochastic", "nearest"])
-@pytest.mark.parametrize("name", ["gpt-oss-mxfp4", "kimi-k2"])
+@pytest.mark.parametrize("name", ["gpt-oss-mxfp4", "kimi-k2", "glm-5.4"])
 def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     model = make_model(name, device)

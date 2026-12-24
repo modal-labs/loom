@@ -9,6 +9,7 @@ from safetensors.torch import save_file
 from torch import Tensor
 from torch.nn import functional as F
 
+from loom import BlockScaledTensor, DType
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
@@ -238,8 +239,17 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path, loop: bool) -> 
         assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
-    assert bank.gate_up_proj[:, :4, 0].tolist() == [[2, 4, 2, 4], [3, 6, 3, 6]]
-    assert bank.down_proj[:, 0, 0].tolist() == [8, 12]
+    gu, down = bank.gate_up_proj, bank.down_proj
+    if loop:
+        assert isinstance(gu, BlockScaledTensor) and isinstance(down, BlockScaledTensor)
+        assert gu.format == down.format == DType.MXFP8
+        assert gu.blocks[:, :4, 0].float().tolist() == [[2] * 4, [3] * 4]
+        assert gu.scales[:, :4, 0].tolist() == [[127, 128] * 2] * 2
+        assert down.blocks[:, 0, 0].float().tolist() == [2, 3]
+        assert down.scales.eq(129).all()
+    else:
+        assert gu[:, :4, 0].tolist() == [[2, 4, 2, 4], [3, 6, 3, 6]]
+        assert down[:, 0, 0].tolist() == [8, 12]
     gate = layer.mlp.gate
     gate.weight[:, 0].copy_(torch.tensor([-2.0, -1.0, 0.0, 1.0]))
     gate.weight.requires_grad_(True)
