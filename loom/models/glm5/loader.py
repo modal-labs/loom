@@ -1,4 +1,4 @@
-"""Stream only the local text parameters and decode FP8 directly into BF16."""
+"""Stream local text parameters, keeping GLM-5.4 routed experts in MXFP8."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
@@ -28,14 +29,39 @@ def _destinations(model: Glm5) -> dict[str, Tensor]:
     for path, module in model.named_modules():
         if isinstance(module, ExpertBank):
             for local, expert in enumerate(range(*module.expert_range)):
-                prefix = f"{path}.{expert}."
-                weights[prefix + "gate_proj.weight"] = module.gate_up_proj[local, ::2]
-                weights[prefix + "up_proj.weight"] = module.gate_up_proj[local, 1::2]
-                weights[prefix + "down_proj.weight"] = module.down_proj[local]
+                for name, weight, rows in (
+                    ("gate_proj", module.gate_up_proj, slice(0, None, 2)),
+                    ("up_proj", module.gate_up_proj, slice(1, None, 2)),
+                    ("down_proj", module.down_proj, slice(None)),
+                ):
+                    key = f"{path}.{expert}.{name}.weight"
+                    if isinstance(weight, BlockScaledTensor):
+                        weights[key] = weight.blocks[local, rows]
+                        weights[key + "_scale_inv"] = weight.scales[local, rows]
+                    else:
+                        weights[key] = weight[local, rows]
         else:
             for name, param in module.named_parameters(recurse=False):
                 weights[f"{path}.{name}"] = param
     return weights
+
+
+def _decode_fp8(src: Tensor, scale: Tensor, dest: Tensor) -> None:
+    if dest.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 destination for GLM FP8 weights")
+    if scale.dtype == torch.uint8:
+        # GLM-5.4 stores raw UE8M0 exponents for groups of 32 input channels.
+        rows, cols = src.shape
+        if cols % 32 or scale.shape != (rows, cols // 32):
+            raise ValueError("Expected one MXFP8 weight_scale_inv per 1x32 block")
+        values = src.view(rows, -1, 32).float()
+        scales = scale.view(torch.float8_e8m0fnu).float()
+        torch.mul(values, scales.unsqueeze(-1), out=dest.view_as(values))
+    else:
+        from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
+
+        packed = FP8BlockWeight(src.unsqueeze(0), scale.unsqueeze(0))
+        packed._decode_into(dest.unsqueeze(0))
 
 
 @torch.no_grad()
@@ -58,18 +84,11 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
                 src = reader.get_tensor(name)
                 if src.shape != dest.shape:
                     raise ValueError(f"Invalid GLM tensor shape for {name}")
-                if src.dtype == torch.float8_e4m3fn:
-                    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
-
-                    scale = reader.get_tensor(name + "_scale_inv")
-                    if dest.dtype != torch.bfloat16:
-                        raise ValueError(f"Expected BF16 destination for {name}")
-                    packed = FP8BlockWeight(
-                        src.to(device).unsqueeze(0), scale.to(device).unsqueeze(0)
-                    )
-                    packed._decode_into(dest.unsqueeze(0))
-                elif src.dtype == dest.dtype:
+                if src.dtype == dest.dtype:
                     dest.copy_(src)
+                elif src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
+                    scale = reader.get_tensor(name + "_scale_inv")
+                    _decode_fp8(src.to(device), scale.to(device), dest)
                 else:
                     raise ValueError(
                         f"Invalid GLM tensor dtype for {name}: {src.dtype}"
@@ -87,12 +106,12 @@ def build_glm5(
     from .model import Glm5
 
     if dtype != torch.bfloat16:
-        raise ValueError("GLM-5.3 requires BF16 activations")
+        raise ValueError("GLM-5 requires BF16 activations")
     if device.type != "meta":
         if weights != "pretrained":
-            raise ValueError("GLM-5.3 requires pretrained weights")
+            raise ValueError("GLM-5 requires pretrained weights")
         if require_training_gpu(device) != "blackwell":
-            raise ValueError("GLM-5.3 requires Blackwell for sparse attention indexing")
+            raise ValueError("GLM-5 requires Blackwell for sparse attention indexing")
     c = preset.config()
     previous = torch.get_default_dtype()
     try:

@@ -15,7 +15,7 @@ from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.causal import Attention, context_parallel_attention
 from ..kernels.attention.cp.gather import gather_kv, query_regions
 from ..kernels.attention.mla_pack import pack_mla_kv
-from ..kernels.attention.sparse.indexer import select_indices
+from ..kernels.attention.sparse.indexer import rotate_hadamard, select_indices
 from ..kernels.attention.sparse.latent_rope import latent_rope
 from ..kernels.attention.sparse.mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout, context_documents
@@ -79,11 +79,13 @@ def _frequencies(
     return (1.0 / (factor * base)) * (1 - keep) + (1.0 / base) * keep
 
 
-def _index_rope(t: Tensor, table: Tensor | None) -> Tensor:
+def _index_rope(t: Tensor, table: Tensor | None, hadamard: bool) -> Tensor:
     # Index queries and keys put rotary channels first. Permute both the
     # same way to let the latent kernel rotate their trailing channels.
     if table is None:
         return t
+    if hadamard:
+        return rotate_hadamard(t, table)
     return latent_rope(t.roll(-table.size(1), -1), table)
 
 
@@ -99,6 +101,42 @@ def _expand_pools(ids: Tensor, pool: int, visible: Tensor, capacity: Tensor) -> 
     )
 
 
+def _key_ranges(
+    x: Tensor, lengths: tuple[tuple[int, int], ...], zigzag: bool
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Map queries to their run, visible count and gathered document prefix."""
+    qlen, klen = (
+        torch.tensor(lengths, device="cpu", dtype=torch.int32)
+        .to(x.device, non_blocking=True)
+        .T
+    )
+    ends = qlen.cumsum(0, dtype=torch.int32)
+    row = torch.arange(x.size(0) * x.size(1), dtype=torch.int32, device=x.device)
+    run = torch.bucketize(row, ends, right=True)
+    visible = row + 1 + (klen - ends)[run]
+    # Both zigzag runs read the same prefix of a document.
+    prefixes = klen[1::2] if zigzag else klen
+    starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
+    if zigzag:
+        starts = starts.repeat_interleave(2)
+    return klen, starts, run, visible
+
+
+def _window_indices(
+    x: Tensor,
+    lengths: tuple[tuple[int, int], ...],
+    zigzag: bool,
+    window: int,
+    offset: int,
+) -> Tensor:
+    """Indices into the current pass's gathered KV, clipped by document."""
+    _, starts, run, visible = _key_ranges(x, lengths, zigzag)
+    col = visible[:, None] + torch.arange(
+        -window, 0, dtype=torch.int32, device=x.device
+    )
+    return torch.where(col >= 0, col + (starts[run, None] + offset), -1)
+
+
 class _Indexer(nn.Module):
     def __init__(self, config: MLAConfig) -> None:
         super().__init__()
@@ -106,12 +144,15 @@ class _Indexer(nn.Module):
         self.width = config.index_head_dim
         self.topk = config.index_topk
         self.pool = getattr(config, "index_kpool", 1)
+        self.hadamard = getattr(config, "index_hadamard", False)
         self.wq_b = Linear(config.q_lora_rank, self.heads * self.width, bias=False)
         self.wk = Linear(config.hidden_size, self.width, bias=False)
         self.k_norm = nn.LayerNorm(
             self.width, eps=getattr(config, "index_norm_eps", 1e-6)
         )
-        self.weights_proj = Linear(config.hidden_size, self.heads, bias=False)
+        self.weights_proj = Linear(
+            config.hidden_size, self.heads, bias=False, fp32_output=self.hadamard
+        )
         if self.pool > 1:
             self.index_kpool_compress_ape = nn.Parameter(
                 torch.zeros(self.pool, self.width)
@@ -122,7 +163,7 @@ class _Indexer(nn.Module):
 
     @torch.no_grad()
     def keys(self, x: Tensor, rotary: Tensor | None) -> Tensor:
-        keys = _index_rope(self.k_norm(self.wk(x)), rotary)
+        keys = _index_rope(self.k_norm(self.wk(x)), rotary, self.hadamard)
         if self.pool > 1:
             return torch.cat((keys, F.linear(x, self.index_kpool_compress_gate)), -1)
         return keys
@@ -144,23 +185,9 @@ class _Indexer(nn.Module):
         *,
         zigzag: bool = False,
     ) -> Tensor:
-        rows = x.size(0) * x.size(1)
         pool = self.pool
         sizes = tuple(n // pool for _, n in lengths)
-        qlen, klen = (
-            torch.tensor(lengths, device="cpu", dtype=torch.int32)
-            .to(x.device, non_blocking=True)
-            .T
-        )
-        ends = qlen.cumsum(0, dtype=torch.int32)
-        row = torch.arange(rows, dtype=torch.int32, device=x.device)
-        run = torch.bucketize(row, ends, right=True)
-        visible = row + 1 + (klen - ends)[run]
-        # Both zigzag runs read the same prefix of a document.
-        prefixes = klen[1::2] if zigzag else klen
-        starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
-        if zigzag:
-            starts = starts.repeat_interleave(2)
+        klen, starts, run, visible = _key_ranges(x, lengths, zigzag)
         if keys.size(-1) == 0:
             col = torch.arange(max(sizes), dtype=torch.int32, device=x.device)
             selected = torch.where(col < (visible // pool)[:, None], col, -1)
@@ -176,7 +203,9 @@ class _Indexer(nn.Module):
                     total, device=x.device
                 ) + shifts.repeat_interleave(widths, output_size=total)
                 keys = keys.index_select(0, columns)
-            q = _index_rope(self.wq_b(qr).reshape(-1, self.heads, self.width), rotary)
+            q = _index_rope(
+                self.wq_b(qr).reshape(-1, self.heads, self.width), rotary, self.hadamard
+            )
             weights = (
                 self.weights_proj(x.flatten(0, 1)).float()
                 * (self.heads * self.width) ** -0.5
@@ -317,11 +346,38 @@ class MLA(nn.Module):
         packed: PackedDocuments | None = None,
         cp: ContextShard | None = None,
         indices: Tensor | None = None,
+        *,
+        rotary: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
+        out, indices, _ = self.forward_with_kv(x, packed, cp, indices, rotary=rotary)
+        return out, indices
+
+    def forward_with_kv(
+        self,
+        x: Tensor,
+        packed: PackedDocuments | None = None,
+        cp: ContextShard | None = None,
+        indices: Tensor | None = None,
+        *,
+        prefix_kv: Tensor | None = None,
+        window: int = 0,
+        rotary: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        """Return local rotated latents for reuse by another sparse attention pass.
+
+        With prefix_kv, attend jointly to the earlier pass's selected keys and
+        a causal window of the current pass. Only the local latents need to
+        survive between passes, including when the layer is checkpointed.
+        """
+        if prefix_kv is not None and (
+            indices is None or window <= 0 or not self.sparse
+        ):
+            raise ValueError(
+                "A KV prefix requires sparse indices and a positive window"
+            )
         batch, local, _ = x.shape
         packed = context_documents(x, packed, cp)
-        rotary = None
-        if self.rope is not None:
+        if self.rope is not None and rotary is None:
             if cp is not None:
                 pos = cp.position_ids
             elif packed is not None:
@@ -348,7 +404,7 @@ class MLA(nn.Module):
                 scaling=self.scale,
                 latent_attention=self._dense_attention,
             )
-            return self._output(x, out.flatten(2)), None
+            return self._output(x, out.flatten(2)), None, None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
             (self.nope, self.value), 1
         )
@@ -357,8 +413,10 @@ class MLA(nn.Module):
         if rotary is not None:
             kv = latent_rope(kv, rotary)
 
+        local_kv = kv
         docs = packed.physical_lengths if packed is not None else None
-        keys = kv[..., :0].detach()
+        # Reuse the indexer's side of the CP exchange for the earlier pass.
+        keys = prefix_kv if prefix_kv is not None else kv[..., :0].detach()
         if indices is None:
             if self.indexer is None:
                 raise ValueError("A shared-index layer requires the previous selection")
@@ -402,18 +460,20 @@ class MLA(nn.Module):
         if indices is None:
             assert self.indexer is not None
             indices = self.indexer(x, qr, keys, rotary, pairs * batch, zigzag=zigzag)
+        selected = indices
+        kv = kv.flatten(0, 1)
+        if prefix_kv is not None:
+            # Keep the fixed-width window first so packing a longer document
+            # cannot shift the selected keys within a softmax tile.
+            current = _window_indices(x, pairs * batch, zigzag, window, kv.size(0))
+            selected = torch.cat((current, indices), dim=1)
+            kv = torch.cat((keys.flatten(0, 1), kv))
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
-        out = sparse_mla(
-            q,
-            kv.flatten(0, 1).contiguous(),
-            indices,
-            sinks,
-            self.scale,
-        )
+        out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale)
         projected = project_heads(out, wv.mT).view(batch, local, -1)
-        return self._output(x, projected), indices
+        return self._output(x, projected), indices, local_kv
 
     def _output(self, x: Tensor, projected: Tensor) -> Tensor:
         if self.g_proj is not None:
@@ -427,6 +487,8 @@ def mla_flops(
     layer_idx: int,
     input_grad: bool,
     rank: int,
+    *,
+    window: int = 0,
 ) -> FlopCount:
     """Count logical unabsorbed attention and discrete, forward-only indexing."""
     c = config
@@ -448,6 +510,10 @@ def mla_flops(
     pool = getattr(c, "index_kpool", 1)
     visible = scored = 0
     for n in batch.lengths:
+        if window:
+            # Current and earlier-pass keys at the same position count twice.
+            width = min(n, window)
+            visible += n * width - width * (width - 1) // 2
         if not c.index_topk:
             visible += n * (n + 1) // 2
             continue
@@ -463,7 +529,7 @@ def mla_flops(
         forward=work,
         backward_activation=2 * work if grad and not batch.forward_only else 0,
     )
-    if c.index_topk and not _shared(c, layer_idx):
+    if c.index_topk and not window and not _shared(c, layer_idx):
         projection = c.q_lora_rank * c.index_head_dim * c.index_n_heads + h * (
             c.index_head_dim + c.index_n_heads
         )

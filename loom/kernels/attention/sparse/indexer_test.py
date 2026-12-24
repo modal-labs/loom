@@ -6,7 +6,27 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
-from .indexer import _block_scores, _compact, select_indices
+from .indexer import _block_scores, _compact, rotate_hadamard, select_indices
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_rotary_hadamard_matches_fp32_butterflies() -> None:
+    torch.manual_seed(109)
+    x = torch.randn(71, 32, 128, device="cuda", dtype=torch.bfloat16)
+    phase = torch.randn(71, 32, device="cuda")
+    c, s = phase.cos(), phase.sin()
+    table = torch.stack((c, s), -1).flatten(1)
+    for rows in (x, x[:, :1]):
+        pairs = rows[..., :64].float().unflatten(-1, (32, 2))
+        a, b = pairs.unbind(-1)
+        real = a * c[:, None] - b * s[:, None]
+        imag = a * s[:, None] + b * c[:, None]
+        z = torch.cat((real, imag, rows[..., 64:]), -1).bfloat16().float()
+        for stage in range(7):
+            u, v = z.unflatten(-1, (-1, 2, 2**stage)).unbind(-2)
+            z = torch.stack((u + v, u - v), -2).reshape_as(z)
+        expected = (z * 128**-0.5).bfloat16()
+        assert torch.equal(rotate_hadamard(rows, table), expected)
 
 
 def test_candidate_blocks_and_short_cp_prefix() -> None:

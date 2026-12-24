@@ -13,7 +13,13 @@ from torch.nn import functional as F
 
 from loom.multimodal import ImageFeatures
 
-from ..vision import ExpandPlaceholder, ImageTower, VisionCheckpoint, merged_patches
+from ..vision import (
+    ExpandPlaceholder,
+    ImageTower,
+    VisionCheckpoint,
+    image_positions,
+    merged_patches,
+)
 from .checkpoint import IMAGE_TOKEN_ID, HybridPreset
 
 if TYPE_CHECKING:
@@ -93,7 +99,7 @@ class QwenVision:
 
         # Validate the full document before running the tower or splitting for CP.
         grid = image_grid_thw.to(device="cpu", dtype=torch.long)
-        indices, positions = _image_positions(
+        indices, positions = image_positions(
             input_ids.cpu() == self.image_token_id, grid, self.tower.spatial_merge_size
         )
         config = self.tower.config
@@ -118,35 +124,6 @@ class QwenVision:
             indices=indices.to(device),
             position_ids=positions.to(device),
         )
-
-
-def _image_positions(mask: Tensor, grid: Tensor, merge: int) -> tuple[Tensor, Tensor]:
-    """Construct interleaved M-RoPE coordinates in original document order."""
-    spans = F.pad(mask, (1, 1)).diff().nonzero().view(-1, 2).tolist()
-    if len(spans) != len(grid):
-        raise ValueError("Expected one image token span per image grid")
-    positions = torch.arange(mask.numel(), device=mask.device).repeat(3, 1)
-    cursor = delta = 0
-    for (start, end), (t, h, w) in zip(spans, grid.tolist(), strict=True):
-        if t != 1 or min(h, w) < 1 or h % merge or w % merge:
-            raise ValueError(
-                "Expected a still image grid divisible by the spatial merge size"
-            )
-        rows, cols = h // merge, w // merge
-        if end - start != rows * cols:
-            raise ValueError("Image token count does not match the merged grid")
-        positions[:, cursor:start] -= delta
-        patch = torch.arange(end - start, device=mask.device)
-        positions[:, start:end] = (
-            start
-            - delta
-            + torch.stack((torch.zeros_like(patch), patch // cols, patch % cols))
-        )
-        # Text resumes one position beyond the largest coordinate of this image.
-        delta += end - start - max(rows, cols)
-        cursor = end
-    positions[:, cursor:] -= delta
-    return mask.nonzero().flatten(), positions
 
 
 def image_patches(rgb: Tensor, config: dict) -> tuple[Tensor, Tensor]:

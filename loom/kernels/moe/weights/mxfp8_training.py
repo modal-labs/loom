@@ -307,7 +307,7 @@ class _RoutedInput(NamedTuple):
         return gather_gate_up(
             self.source,
             cu,
-            NativeMXFP8Weight(weights, None),
+            NativeMXFP8Weight(weights),
             peer,
             self.dest.size(1),
             gather_stream=peer.gather_stream,
@@ -318,8 +318,6 @@ class _RoutedInput(NamedTuple):
 class _ProjectionCtx(
     FunctionCtx[
         Tensor,
-        Tensor | None,
-        Tensor | None,
         Tensor | None,
         Tensor | None,
         Tensor | None,
@@ -361,11 +359,10 @@ class _Projection(Function):
         # vertically cast input. Both casts use the original expert boundaries.
         save_vertical = need_dw and routed is None
         if not x.size(0):
-            ctx.save_for_backward(cu, None, None, None, None, None, None)
+            ctx.save_for_backward(cu, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
-            cache_adjoint = need_dx and not need_dw and bank.replicas is None
-            qw, sw, qt, st = _weight_parts(master, cache_adjoint, bank.replicas)
+            qw, sw, _, _ = _weight_parts(master, False, bank.replicas)
             weights = _operand(qw.mT, sw, -2)
             vx = vs = None
             if dest is not None:
@@ -375,7 +372,7 @@ class _Projection(Function):
                 from ..peer.gate import project_mxfp8_waves
 
                 y = project_mxfp8_waves(
-                    x, NativeMXFP8Weight(weights, None), waves, _cast_wave
+                    x, NativeMXFP8Weight(weights), waves, _cast_wave
                 )
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
@@ -397,12 +394,10 @@ class _Projection(Function):
                     cu_seqlens_m=cu,
                     tuned=False,
                 )
-        # FSDP restores the trainable master before backward. Recasting a
-        # 32x32 tile in transposed order gives the same codes and scale.
-        home = master if need_dx and qt is None else None
         if routed is not None and need_dw:
             vx, vs = routed.tokens, routed.source
-        ctx.save_for_backward(cu, qt, st, vx, vs, home, dest)
+        # FSDP restores the master before backward, including frozen banks.
+        ctx.save_for_backward(cu, master if need_dx else None, vx, vs, dest)
         return y
 
     @staticmethod
@@ -411,7 +406,7 @@ class _Projection(Function):
     ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
         from ...quack import gemm
 
-        cu, qt, st, vx, vs, home, dest = ctx.saved_tensors
+        cu, master, vx, vs, dest = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
         if not grad.size(0):
             dx = grad.new_empty((0, ctx.weight_shape[2])) if need_dx else None
@@ -436,10 +431,9 @@ class _Projection(Function):
                 del x
             dx = dw = None
             if need_dx:
-                if home is not None:
-                    qt, st, _, _ = _weight_parts(home.mT, False, ctx.replicas)
-                assert qy is not None and sy is not None
-                assert qt is not None and st is not None
+                assert master is not None and qy is not None and sy is not None
+                # Recasting a transposed 32x32 tile preserves its codes and scale.
+                qt, st, _, _ = _weight_parts(master.mT, False, ctx.replicas)
                 dx = gemm(
                     _operand(qy, sy, -1),
                     _operand(qt.mT, st, -2),
@@ -481,7 +475,7 @@ class MXFP8TrainingWeight:
     Pass two such banks to loom.layers.run_moe. The same master can be
     shared across calls, and the returned gradient accumulates on that tensor.
     No quantized state can outlive an optimizer update. Frozen masters skip
-    saved vertical X and dW. A forward with dX disabled skips the W transpose.
+    saved vertical X and dW. Only dX materializes the weight transpose.
     With grad_key, both dY orientations use independent stochastic rounding.
     """
 

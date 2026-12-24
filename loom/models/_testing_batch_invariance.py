@@ -263,6 +263,13 @@ def _mla(name: str) -> RoutedModel:
         # Preserve the real router width and fan-out. A two-term sum hides
         # changes in the EP reduction tree when saving outputs for backward.
         common.update(hidden_size=4096, n_routed_experts=16, num_experts_per_tok=8)
+    elif name == "glm-5.4":
+        common.update(
+            index_topk=128,  # Exercise sparse selection and short causal prefixes.
+            loop_prelude_layers=0,
+            loop_layers=1,
+            loop_coda_layers=0,
+        )
     return Glm5(replace(PRESETS[name].config(), **common))
 
 
@@ -277,10 +284,14 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
         with _bf16_init(device):
             model = _mla(name)
     # Populate normally checkpoint-backed tensors, including finite native
-    # FP4 blocks with nonzero scales and explicit FP32 expert logits.
+    # blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)
     for key, p in model.named_parameters():
         if isinstance(p, BlockScaledTensor):
+            if p.format == DType.MXFP8:
+                p.blocks.copy_(torch.randn(p.shape, device=device))
+                p.scales.fill_(121)  # 2**-6
+                continue
             p.blocks.random_(0, 256)
             if p.expert_scales is not None:
                 p.scales.fill_(0.5)

@@ -30,7 +30,7 @@ from loom.numerics import DType
 
 from ...quack import round_bf16
 from ...triton_utils import next_power_of_2
-from ..weights.blockscaled import NativeMXFP8Weight, NativePeerWeight
+from ..weights.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight, NativePeerWeight
 from ..weights.mxfp8_training import _scale_index
 from .nvlink import PeerPlan
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
@@ -224,7 +224,7 @@ def _stage(
         pointers,
         source,
         cu,
-        bank.expert_scales,
+        bank.expert_scales if isinstance(bank, NativeNVFP4Weight) else None,
         q,
         scales,
         outer,
@@ -390,7 +390,7 @@ def gather_gate_up(
     """
     e, n, k = bank.shape
     if (
-        (bank.expert_scales is not None) != (bank.weight_format == DType.NVFP4)
+        (isinstance(bank, NativeNVFP4Weight) and bank.expert_scales is None)
         or not source.is_cuda
         or source.ndim != 1
         or source.dtype != torch.int64

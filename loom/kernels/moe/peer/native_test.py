@@ -283,7 +283,7 @@ def _check_peer(
         prepared.close()
 
 
-def _check_owner_rounding(dev: torch.device) -> None:
+def _check_owner_rounding(dev: torch.device, *, cached: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
     from ..weights.blockscaled import NativeNVFP4Weight
@@ -299,7 +299,9 @@ def _check_owner_rounding(dev: torch.device) -> None:
     def weight() -> NativeNVFP4Weight:
         x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
         return NativeNVFP4Weight.prepare(
-            InklingPackedWeight.quantize(x, "nvfp4"), grad_key=key
+            InklingPackedWeight.quantize(x, "nvfp4"),
+            adjoint_mode="cached" if cached else "dynamic-sr",
+            grad_key=key,
         )
 
     fresh = weight()
@@ -313,7 +315,7 @@ def _check_owner_rounding(dev: torch.device) -> None:
             assert isinstance(bank, NativeNVFP4Weight)
             restored = bank.for_backward()()
             assert restored.shape == (6, 256, 128)
-            assert restored.cached_adjoint is None
+            assert (restored.cached_adjoint is not None) == cached
             actual = restored.materialize_adjoint()
             for source, result in (
                 (ref.qdata.mT, actual.qdata.mT),
@@ -326,7 +328,8 @@ def _check_owner_rounding(dev: torch.device) -> None:
                 home = source[1].view(torch.uint8).clone()
                 dist.broadcast(home, src=0)
                 assert torch.equal(result[1 + 3 * group.rank()].view(torch.uint8), home)
-        assert pool.generation == 0
+        if not cached:
+            assert pool.generation == 0
     finally:
         pool.close()
 
@@ -339,7 +342,8 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
-        _check_owner_rounding(dev)
+        _check_owner_rounding(dev, cached=False)
+        _check_owner_rounding(dev, cached=True)
         _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")

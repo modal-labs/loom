@@ -149,7 +149,7 @@ def _small_config() -> Inkling2Config:
 @patch.object(
     _Experts,
     "operand",
-    lambda self, w, key: NativeMXFP8Weight(Mock(qdata=w), None, grad_key=key),
+    lambda self, w, key: NativeMXFP8Weight(Mock(qdata=w), grad_key=key),
 )
 @patch.object(_Experts, "run", side_effect=lambda plan, x, *args: x)
 def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:

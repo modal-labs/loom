@@ -1,10 +1,10 @@
-"""Offline text layouts for the published GLM-5.3 checkpoints."""
+"""Offline text layouts for the published GLM-5 checkpoints."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import cached_property
+from typing import Literal
 
 import torch
 
@@ -40,15 +40,21 @@ class Glm5Config:
     index_n_heads: int = 32
     index_topk: int = 2048
     index_kpool: int = 1
+    index_hadamard: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
     linear_attn_config: dict = field(default_factory=dict)
+    loop_prelude_layers: int = 0
+    loop_layers: int = 0
+    loop_cycles: int = 1
+    loop_coda_layers: int = 0
+    loop_swa_window: int = 0
 
     @cached_property
     def indexer_types(self) -> tuple[str, ...]:
-        # In GLM-5.3 the first two layers select independently, then one
+        # In GLM-5.3 and GLM-5.4 the first two layers select independently, then one
         # selection is shared across each four-layer group starting at layer 2.
         return tuple(
             "full" if self.linear_attn_config or i < 2 or i % 4 == 2 else "shared"
@@ -59,34 +65,40 @@ class Glm5Config:
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
     has_experts = True
-    flash: bool = False
+    variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4"]
 
     @property
     def recurrent_chunk_size(self) -> int:
-        return 64 if self.flash else 1
+        return 64 if self.variant == "glm-5.3-flash" else 1
 
     @property
     def supports_full_finetuning(self) -> bool:
-        return self.flash
+        return self.variant == "glm-5.3-flash"
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower | None:
-        if not self.flash:
+        if self.variant == "glm-5.3":
             return None
-        from .vision import encode_image
+        from .vision import load_vision
 
-        config = json.loads(checkpoint.path("processor_config.json").read_text())[
-            "image_processor"
-        ]
-        project = partial(
-            encode_image, checkpoint.visual(device), config, device=device
-        )
-        return ImageTower.from_features(checkpoint.config["image_token_id"], project)
+        return load_vision(checkpoint, device)
 
     def config(self) -> Glm5Config:
-        if not self.flash:
+        if self.variant == "glm-5.3":
             return Glm5Config()
+        if self.variant == "glm-5.4":
+            return Glm5Config(
+                mla_norm_eps=1e-5,
+                index_hadamard=True,
+                rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},
+                loop_prelude_layers=26,
+                loop_layers=28,
+                loop_cycles=2,
+                loop_coda_layers=24,
+                loop_swa_window=128,
+            )
+        assert self.variant == "glm-5.3-flash"
         return Glm5Config(
             hidden_size=4096,
             mla_norm_eps=1e-5,
@@ -111,9 +123,18 @@ class Glm5Preset(ModelPreset):
 
 PRESETS = {
     "glm-5.3": Glm5Preset(
-        "zai-org/GLM-5.3", "ba32f8c19c8738e2c57c71798c601d477a7bf844"
+        "zai-org/GLM-5.3",
+        "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+        variant="glm-5.3",
     ),
     "glm-5.3-flash": Glm5Preset(
-        "zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c", flash=True
+        "zai-org/GLM-5.3-Flash",
+        "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+        variant="glm-5.3-flash",
+    ),
+    "glm-5.4": Glm5Preset(
+        "zai-org/GLM-5.4",
+        "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
+        variant="glm-5.4",
     ),
 }

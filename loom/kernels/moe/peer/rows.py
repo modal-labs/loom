@@ -116,7 +116,7 @@ def pack_source_rows(
     if not m:
         return records
     if fmt == DType.MXFP4:
-        from ..weights.mxfp4_cast import encode_mxfp4_rows
+        from ..weights.mx_cast import encode_mxfp4_rows
 
         encode_mxfp4_rows(x, records, record_stride=stride)
     elif fmt == DType.MXFP8:

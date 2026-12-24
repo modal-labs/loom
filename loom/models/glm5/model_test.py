@@ -6,34 +6,57 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import save_file
+from torch import Tensor
+from torch.nn import functional as F
 
-from loom.flops import FlopBatch
+from loom import BlockScaledTensor, DType
+from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear, MXFP8Linear
 from loom.layers.lora_config import LoRAConfig
-from loom.layers.mla import MLA
+from loom.layers.mla import MLA, mla_flops
 from loom.models import build_model
 from loom.models.moe import LayerRouting
 from loom.models.mxfp8 import configure_mxfp8_training
+from loom.train import ActivationCheckpointing
 
 from .checkpoint import Glm5Config
 from .loader import load_weights
 from .model import Glm5, MoE
 
 
-@pytest.mark.parametrize("flash", [False, True])
-def test_text_layout_and_adapter_coverage(flash: bool) -> None:
+@pytest.mark.parametrize(
+    ("name", "parameters"),
+    [
+        ("glm-5.3", 743_377_019_904),
+        ("glm-5.3-flash", 313_326_811_966),
+        ("glm-5.4", 743_377_032_194),
+    ],
+)
+def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
+    flash = name == "glm-5.3-flash"
     adapter = LoRAConfig(rank=17)
-    model = build_model(
-        "glm-5.3-flash" if flash else "glm-5.3", device="meta", lora_adapters=[adapter]
-    )
+    model = build_model(name, device="meta", lora_adapters=[adapter])
     assert isinstance(model, Glm5)
     layers = model.decoder_layers()
     assert len(layers) == (45 if flash else 78)
-    assert sum(p.numel() for p in model.parameters() if not p.requires_grad) == (
-        313_326_811_966 if flash else 743_377_019_904
+    assert (
+        sum(p.numel() for p in model.parameters() if not p.requires_grad) == parameters
     )
+    if name == "glm-5.4":
+        assert [i for region, _ in model._regions() for i in region] == [
+            *range(54),
+            *range(26, 78),
+        ]
+        # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
+        batch = FlopBatch(lengths=(4,))
+        repeat = mla_flops(batch, model.config, 26, True, 0, window=3)
+        shared = mla_flops(batch, model.config, 27, True, 0)
+        extra = 2 * 9 * 64 * (256 + 256)
+        assert repeat == shared + FlopCount(
+            forward=extra, backward_activation=2 * extra
+        )
     assert sum(isinstance(layer.self_attn, KDA) for layer in layers) == (
         34 if flash else 0
     )
@@ -45,7 +68,7 @@ def test_text_layout_and_adapter_coverage(flash: bool) -> None:
     assert sources == (list(range(3, 45, 4)) if flash else [0, 1, *range(2, 78, 4)])
     dense = {k for k, m in model.named_modules() if isinstance(m, LoRALinear)}
     experts = {k for k, m in model.named_modules() if isinstance(m, ExpertLoRA)}
-    prefix = "model.language_model" if flash else "model"
+    prefix = "model" if name == "glm-5.3" else "model.language_model"
     shared = f"{prefix}.layers.3.mlp.shared_experts.up_proj"
     assert shared in dense and f"{prefix}.layers.0.mlp.down_proj" in dense
     assert len(experts) == len(layers) - 3
@@ -60,6 +83,84 @@ def test_text_layout_and_adapter_coverage(flash: bool) -> None:
         model.flop_count(FlopBatch(lengths=(n,), lora=adapter)) for n in (2003, 3073)
     )
     assert together == a + b and together.backward_weight > 0
+
+
+def test_checkpointed_loop_matches_expanded_attention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keep the full loop and checkpoint path on CPU, replacing only cuDNN's
+    # sparse attention kernel. All tokens fit inside the indexer's top-k.
+    def sparse(
+        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float
+    ) -> Tensor:
+        selected = kv[ids.long()]
+        logits = torch.einsum("thd,tkd->thk", q, selected) * scale
+        prob = logits.masked_fill(ids[:, None] < 0, -torch.inf).softmax(-1)
+        return torch.einsum("thk,tkd->thd", prob, selected)
+
+    monkeypatch.setattr("loom.layers.mla.sparse_mla", sparse)
+    torch.manual_seed(538)
+    config = Glm5Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=12,
+        num_hidden_layers=4,
+        first_k_dense_replace=4,
+        num_attention_heads=2,
+        q_lora_rank=4,
+        kv_lora_rank=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=0,
+        v_head_dim=4,
+        loop_prelude_layers=1,
+        loop_layers=2,
+        loop_cycles=2,
+        loop_coda_layers=1,
+        loop_swa_window=2,
+    )
+    model = Glm5(config).requires_grad_(False)
+    model.checkpointing = ActivationCheckpointing.LAYER
+    layers = model.decoder_layers()
+    weight = (
+        layers[1].get_parameter("self_attn.kv_a_proj_with_mqa.weight").requires_grad_()
+    )
+    ids = torch.arange(6)[None]
+    actual = model.forward_hidden(ids)
+    dy = torch.randn_like(actual)
+    (grad,) = torch.autograd.grad(actual, weight, dy)
+
+    def step(i: int, x: Tensor, prefix: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        layer = layers[i]
+        attn = layer.self_attn
+        assert isinstance(attn, MLA)
+        hidden = layer.input_layernorm(x)
+        q = attn.q_b_proj(attn.q_a_layernorm(attn.q_a_proj(hidden))).view(1, 6, 2, 4)
+        kv = attn.kv_b_proj(attn.kv_a_layernorm(attn.kv_a_proj_with_mqa(hidden)))
+        bank = kv if prefix is None else torch.cat((prefix, kv), 1)
+        k, v = bank.view(1, -1, 2, 8).chunk(2, -1)
+        mask = torch.ones(6, 6, dtype=torch.bool).tril()
+        if prefix is not None:
+            mask = torch.cat((mask, mask.triu(-1)), -1)
+        y = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask
+        )
+        x = x + attn.o_proj(y.transpose(1, 2).flatten(2))
+        return x + layer.mlp(layer.post_attention_layernorm(x)), kv
+
+    x, _ = step(0, model.backbone.embed_tokens(ids))
+    for cycle in range(2):
+        gate = getattr(model, f"loop_region_gate_1_{cycle}")
+        beta = F.linear(F.rms_norm(x, (8,)), gate.weight, gate.bias).sigmoid()
+        if cycle == 0:
+            y, first = step(1, x)
+            y, second = step(2, y)
+        else:
+            y, _ = step(1, x, first)
+            y, _ = step(2, y, second)
+        x = x + beta * (y - x)
+    expected = model.backbone.norm(step(3, x)[0])
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(grad, torch.autograd.grad(expected, weight, dy)[0])
 
 
 def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -80,7 +181,8 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
         build_model("glm-5.3", device="cpu")
 
 
-def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
+@pytest.mark.parametrize("loop", [False, True])
+def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path, loop: bool) -> None:
     c = Glm5Config(
         hidden_size=128,
         vocab_size=64,
@@ -93,6 +195,9 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
         kv_lora_rank=128,
         num_attention_heads=2,
         index_n_heads=2,
+        loop_layers=1 if loop else 0,
+        loop_cycles=2 if loop else 1,
+        loop_swa_window=128 if loop else 0,
     )
     with torch.device("meta"):
         model = Glm5(c, (2, 4)).bfloat16().requires_grad_(False)
@@ -101,15 +206,25 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
         for name, param in model.named_parameters()
         if ".experts." not in name
     }
-    # The rotary tail occupies a partial 128-row scale block.
-    key = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    prefix = "model.language_model.layers.0" if loop else "model.layers.0"
+    key = f"{prefix}.self_attn.kv_a_proj_with_mqa.weight"
     tensors[key] = torch.ones(192, 128).to(torch.float8_e4m3fn)
-    tensors[key + "_scale_inv"] = torch.tensor([[0.5], [2.0]])
+    if loop:
+        scales = torch.tensor([126, 127, 128, 129], dtype=torch.uint8).repeat(192, 1)
+        scales[128:, 0] = 128
+        tensors[key + "_scale_inv"] = scales
+    else:
+        # The rotary tail occupies a partial 128-row scale block.
+        tensors[key + "_scale_inv"] = torch.tensor([[0.5], [2.0]])
     for e in (2, 3):
         for i, projection in enumerate(("gate", "up", "down")):
-            key = f"model.layers.0.mlp.experts.{e}.{projection}_proj.weight"
+            key = f"{prefix}.mlp.experts.{e}.{projection}_proj.weight"
             tensors[key] = torch.full((128, 128), e).to(torch.float8_e4m3fn)
-            tensors[key + "_scale_inv"] = torch.tensor([[2.0**i]])
+            tensors[key + "_scale_inv"] = (
+                torch.full((128, 4), 127 + i, dtype=torch.uint8)
+                if loop
+                else torch.tensor([[2.0**i]])
+            )
     file = "model.safetensors"
     save_file(tensors, tmp_path / file)
     (tmp_path / "model.safetensors.index.json").write_text(
@@ -118,11 +233,23 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path) -> None:
     load_weights(model, tmp_path, torch.device("cpu"))
     (layer,) = model.decoder_layers()
     assert isinstance(layer.self_attn, MLA)
-    assert layer.self_attn.kv_a_proj_with_mqa.weight[::128, 0].tolist() == [0.5, 2.0]
+    weight = layer.self_attn.kv_a_proj_with_mqa.weight
+    assert weight[::128, 0].tolist() == [0.5, 2.0]
+    if loop:
+        assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
-    assert bank.gate_up_proj[:, :4, 0].tolist() == [[2, 4, 2, 4], [3, 6, 3, 6]]
-    assert bank.down_proj[:, 0, 0].tolist() == [8, 12]
+    gu, down = bank.gate_up_proj, bank.down_proj
+    if loop:
+        assert isinstance(gu, BlockScaledTensor) and isinstance(down, BlockScaledTensor)
+        assert gu.format == down.format == DType.MXFP8
+        assert gu.blocks[:, :4, 0].float().tolist() == [[2] * 4, [3] * 4]
+        assert gu.scales[:, :4, 0].tolist() == [[127, 128] * 2] * 2
+        assert down.blocks[:, 0, 0].float().tolist() == [2, 3]
+        assert down.scales.eq(129).all()
+    else:
+        assert gu[:, :4, 0].tolist() == [[2, 4, 2, 4], [3, 6, 3, 6]]
+        assert down[:, 0, 0].tolist() == [8, 12]
     gate = layer.mlp.gate
     gate.weight[:, 0].copy_(torch.tensor([-2.0, -1.0, 0.0, 1.0]))
     gate.weight.requires_grad_(True)
