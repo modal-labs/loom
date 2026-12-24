@@ -70,7 +70,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 224.0 / 229.7 | 19.34% | 17,407 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 200.4 / 208.3 | 25.52% | 6,948 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 248.4 | 26.92% | 7,331 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.5 / 229.7 | 16.43% | 14,311 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.9 / 219.0 | 22.29% | 5,212 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
@@ -210,7 +210,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
 
 LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --model inkling-2-small --cp 8 --ep 8 \
-    --context-length 32768 --microbatch-tokens 98304 --steps 2
+    --context-length 32768 --microbatch-tokens 131072 --steps 2
 ```
 
 Mini and Small use BF16 activations. LoRA adapts six attention projections,
