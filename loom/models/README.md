@@ -126,9 +126,8 @@ and `--activation-checkpointing layer_offload`. Each step trains on the same
 
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 192K / 32K | 182.7 / 192.4 | 36.46% | 29,116 |
-| GPT-OSS-120B | 8× B300 | CP1 EP8 | 136K / 32K | 255.0 / 262.2 | 31.72% | 17,585 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 160K / 32K | 241.2 / 251.2 | 31.09% | 17,233 |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 175.1 / 181.6 | 35.15% | 28,068 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 235.7 / 245.3 | 29.86% | 16,552 |
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
