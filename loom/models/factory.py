@@ -170,13 +170,11 @@ def build_model(
             raise ValueError(f"Expected a local checkpoint directory: {directory}")
     device = torch.device(device)
     preset = PRESETS.get(name)
-    if (
-        preset is not None
-        and not preset.supports_full_finetuning
-        and not lora_rank
-        and device.type != "meta"
-    ):
-        raise ValueError(f"{name} uses a frozen base and requires LoRA")
+    full_finetuning = False
+    if preset is not None and not lora_rank:
+        full_finetuning = preset.supports_full_finetuning
+        if not full_finetuning and device.type != "meta":
+            raise ValueError(f"{name} uses a frozen base and requires LoRA")
     if (
         preset is not None
         and not preset.has_experts
@@ -214,7 +212,7 @@ def build_model(
             weights,
             parallelism,
             directory,
-            full_finetuning=not lora_rank and _glm5[name].supports_full_finetuning,
+            full_finetuning=full_finetuning,
         )
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
@@ -260,7 +258,7 @@ def build_model(
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
-    if not lora_rank and preset is not None and preset.supports_full_finetuning:
+    if full_finetuning:
         assert isinstance(model, Model)
         excluded = model.full_finetuning_exclusions()
         for param in model.parameters():

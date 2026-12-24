@@ -266,7 +266,6 @@ def test_packed_adapter_scores(name: str) -> None:
         pytest.param("qwen4", _EP2, marks=_SM100),
         pytest.param("inkling", Parallelism(num_gpus=2, ep=2), marks=_SM100),
         pytest.param("kimi-k2", _EP2, marks=_BLACKWELL),
-        pytest.param("glm-5.3", _CP2, marks=_BLACKWELL),
         pytest.param(
             "glm-5.3",
             Parallelism(num_gpus=4, cp=2, ep=2, fsdp=4),

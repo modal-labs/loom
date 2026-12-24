@@ -294,9 +294,7 @@ LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
 ```
 
 For LoRA, both models keep routed experts in 128×128 FP8 blocks and decode
-one projection at a time to BF16 for forward and backward. Dense and shared
-weights decode at load time, as do all experts for Flash full fine-tuning.
-The table above reports the earlier runs with BF16 experts.
+one projection at a time to BF16 for forward and backward.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
