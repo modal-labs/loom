@@ -47,6 +47,9 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     if loop:
         visits = [i for region, _ in model._regions() for i in region]
         assert visits == [*range(54), *range(26, 78)]
+        assert model.config.index_hadamard
+        assert model.config.loop_swa_window == 128
+        assert model.config.mla_norm_eps == 1e-5
         # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
         batch = FlopBatch(lengths=(4,))
         repeat = mla_flops(batch, model.config, 26, True, 0, window=3)
@@ -154,6 +157,63 @@ def test_checkpointed_loop_matches_expanded_attention(
     expected = model.backbone.norm(step(3, x)[0])
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(grad, torch.autograd.grad(expected, weight, dy)[0])
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_attention_hooks_and_sparse_selection_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    loop: bool,
+) -> None:
+    visits: list[Tensor] = []
+
+    def select(q: Tensor, *_: object, topk: int, **__: object) -> tuple[Tensor, None]:
+        ids = torch.rand(len(q), len(q)).tril().topk(topk).indices.int()
+        return ids.masked_fill(ids > torch.arange(len(q))[:, None], -1), None
+
+    def sparse(
+        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float
+    ) -> Tensor:
+        visits.append(ids)
+        return q.new_zeros(*q.shape[:2], kv.size(1))
+
+    monkeypatch.setattr("loom.layers.mla.select_indices", select)
+    monkeypatch.setattr("loom.layers.mla.sparse_mla", sparse)
+    torch.manual_seed(538)
+    config = Glm5Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=12,
+        num_hidden_layers=11,
+        first_k_dense_replace=11,
+        num_attention_heads=2,
+        q_lora_rank=4,
+        kv_lora_rank=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=0,
+        v_head_dim=4,
+        index_topk=3,
+        loop_prelude_layers=2 if loop else 0,
+        loop_layers=8 if loop else 0,
+        loop_cycles=2,
+        loop_coda_layers=1 if loop else 0,
+        loop_swa_window=2 if loop else 0,
+    )
+    model = Glm5(config)
+    hooks: list[int] = []
+
+    def record(module: torch.nn.Module, inputs: tuple, output: tuple) -> None:
+        hooks.append(len(output))
+
+    model.decoder_layers()[2].self_attn.register_forward_hook(record)
+    model.forward_hidden(torch.arange(9)[None])
+    if not loop:
+        assert hooks == [2]
+        return
+    assert hooks == [3, 3]
+    first, second = visits[2:10], visits[10:18]
+    assert not torch.equal(first[0], first[4])
+    for before, after in zip(first, second, strict=True):
+        assert torch.equal(after[:, 2:], before)
 
 
 def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:

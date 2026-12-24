@@ -345,10 +345,15 @@ class MLA(nn.Module):
         layout: TokenLayout,
         indices: Tensor | None = None,
         *,
+        prefix_kv: Tensor | None = None,
+        window: int = 0,
         rotary: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        out, indices, _ = self.forward_with_kv(x, layout, indices, rotary=rotary)
-        return out, indices
+        return_kv: bool = False,
+    ) -> tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]:
+        result = self.forward_with_kv(
+            x, layout, indices, prefix_kv=prefix_kv, window=window, rotary=rotary
+        )
+        return result if return_kv else result[:2]
 
     def forward_with_kv(
         self,
