@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -71,7 +72,7 @@ def _decode_fp8(src: Tensor, scale: Tensor, dest: Tensor) -> None:
         packed._decode_into(dest.unsqueeze(0))
 
 
-def _pack_linears(model: Glm5, index: dict[str, str]) -> None:
+def _pack_linears(model: torch.nn.Module, index: Collection[str]) -> None:
     for path, layer in tuple(model.named_modules()):
         if not isinstance(layer, Linear) or f"{path}.weight_scale_inv" not in index:
             continue
@@ -81,8 +82,8 @@ def _pack_linears(model: Glm5, index: dict[str, str]) -> None:
         if layer.bias is not None or n % 32 or k % 32:
             raise ValueError(f"Unsupported MXFP8 projection {path}")
         packed = BlockScaledTensor(
-            torch.empty((n, k), device="meta", dtype=torch.float8_e4m3fn),
-            torch.empty((n, k // 32), device="meta", dtype=torch.uint8),
+            torch.empty((n, k), device=layer.weight.device, dtype=torch.float8_e4m3fn),
+            torch.empty((n, k // 32), device=layer.weight.device, dtype=torch.uint8),
             format=DType.MXFP8,
         )
         model.set_submodule(path, FP8BlockLinear(packed))

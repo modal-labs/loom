@@ -45,6 +45,10 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
 def parallelism_from_args(args: argparse.Namespace, world_size: int) -> Parallelism:
     from .hardware import require_peer_access
 
+    if args.sampler_tp_size and (args.model != "glm-5.4-mxfp8" or args.ep != 8):
+        raise ValueError(
+            "--sampler-tp-size 8 requires --model glm-5.4-mxfp8 and --ep 8"
+        )
     layout = Parallelism(num_gpus=world_size, cp=args.cp, ep=args.ep, fsdp=args.fsdp)
     require_peer_access(layout.ep)
     if layout.fsdp > 1 or (world_size > 1 and args.lora_rank == 0):
@@ -109,6 +113,13 @@ def add_training_arguments(parser: argparse.ArgumentParser) -> None:
             f"target rows per head chunk per GPU (default {DEFAULT_HEAD_CHUNK_SIZE} "
             "for Loom models, 0 for full logits)"
         ),
+    )
+    parser.add_argument(
+        "--sampler-tp-size",
+        type=int,
+        choices=(0, 8),
+        default=TrainingConfig.sampler_tp_size,
+        help="use the GLM-5.4 sampler's tensor-parallel arithmetic (8 requires --ep 8)",
     )
     parser.add_argument(
         "--training-precision",

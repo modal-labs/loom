@@ -259,11 +259,19 @@ def _mla(name: str) -> RoutedModel:
     from .glm5.checkpoint import PRESETS
     from .glm5.model import Glm5
 
+    if name == "glm-5.4-mxfp8":
+        common.update(
+            hidden_size=6144,
+            q_lora_rank=2048,
+            n_routed_experts=16,
+            num_experts_per_tok=8,
+            moe_intermediate_size=1024,
+        )
     if name == "glm-5.3-flash":
         # Preserve the real router width and fan-out. A two-term sum hides
         # changes in the EP reduction tree when saving outputs for backward.
         common.update(hidden_size=4096, n_routed_experts=16, num_experts_per_tok=8)
-    elif name == "glm-5.4":
+    elif name in ("glm-5.4", "glm-5.4-mxfp8"):
         common.update(
             index_topk=128,  # Exercise sparse selection and short causal prefixes.
             loop_prelude_layers=0,
@@ -283,6 +291,27 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
     else:
         with _bf16_init(device):
             model = _mla(name)
+    if name == "glm-5.4-mxfp8":
+        from .glm5.loader import _pack_linears
+
+        projections = {
+            "q_a_proj",
+            "q_b_proj",
+            "kv_a_proj_with_mqa",
+            "o_proj",
+            "wq_b",
+            "up_proj",
+            "gate_proj",
+            "down_proj",
+        }
+        _pack_linears(
+            model,
+            {
+                f"{path}.weight_scale_inv"
+                for path, _ in model.named_modules()
+                if path.rsplit(".", 1)[-1] in projections
+            },
+        )
     # Populate normally checkpoint-backed tensors, including finite native
     # blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)

@@ -121,6 +121,7 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--dtype", "fp16"], "invalid choice: 'fp16'"),
         (["--device", "cpu"], "unrecognized arguments: --device"),
         (["--trace-mode", "phases"], "--trace-dir"),
+        (["--sampler-tp-size", "8"], "requires --model glm-5.4-mxfp8"),
         (["--trace-dir", ".", "--trace-mode", "phases", "--trace-stacks"], "operators"),
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
         (["--global-batch-tokens", "1024"], "--token-file"),
@@ -142,6 +143,34 @@ def test_cli_rejects_incompatible_options(
     with pytest.raises(SystemExit):
         parse_args()
     assert message in capsys.readouterr().err
+
+
+def test_glm54_sampler_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.bench import parse_args
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "loom.bench",
+            "--model",
+            "glm-5.4-mxfp8",
+            "--weights",
+            "pretrained",
+            "--sampler-tp-size",
+            "8",
+            "--ep",
+            "8",
+            "--fsdp",
+            "8",
+            "--cp",
+            "8",
+        ],
+    )
+    with patch("loom.hardware.require_peer_access"):
+        args = parse_args()
+    assert args.parallelism.ep == args.sampler_tp_size == 8
 
 
 @pytest.mark.parametrize("flag", ["--microbatch-tokens", "--pack-tokens"])

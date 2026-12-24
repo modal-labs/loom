@@ -54,3 +54,26 @@ def test_latent_rope_storage_and_gradient() -> None:
                 rounded = scaled.sign() * codes[nearest]
             expected = (rounded * scale).view_as(x).to(x)
         assert torch.equal(out, expected)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_bf16_rotary_table_rounding() -> None:
+    torch.manual_seed(25)
+    x = torch.randn(27, 8, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    dy = torch.randn_like(x)
+    phase = torch.randn(27, 32, device=x.device)
+    table = torch.stack((phase.cos(), phase.sin()), -1).bfloat16().flatten(1)
+
+    def rotate(z: Tensor, inverse: bool) -> Tensor:
+        a, b = z[..., ::2], z[..., 1::2]
+        c, s = table[:, None, ::2], table[:, None, 1::2]
+        if inverse:
+            s = -s
+        even = a.float() * c.float() - (b * s).float()
+        odd = a.float() * s.float() + (b * c).float()
+        return torch.stack((even, odd), -1).flatten(-2).bfloat16()
+
+    y = latent_rope(x, table)
+    (dx,) = torch.autograd.grad(y, x, dy)
+    assert torch.equal(y, rotate(x, False))
+    assert torch.equal(dx, rotate(dy, True))

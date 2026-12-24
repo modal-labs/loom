@@ -71,6 +71,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         microbatch_tokens=args.pack_tokens,
         training_precision=args.training_precision,
         expert_grad_rounding=args.expert_grad_rounding,
+        sampler_tp_size=args.sampler_tp_size,
         activation_checkpointing=args.activation_checkpointing,
         offload_optimizer_state=args.offload_optimizer_state,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,

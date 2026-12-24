@@ -25,6 +25,7 @@ from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
 from .packed import MXFP8ExpertBank
+from .projections import configure_sampler_projections
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -33,11 +34,61 @@ if TYPE_CHECKING:
     from loom.train import TrainingConfig
 
 
+class SamplerRMSNorm(nn.Module):
+    def __init__(self, norm: nn.RMSNorm) -> None:
+        super().__init__()
+        self.weight = norm.weight
+        self.eps = norm.eps
+
+    def forward(
+        self, x: Tensor, residual: Tensor | None = None
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        from loom.kernels.sampler_rmsnorm import SamplerNorm
+
+        if (
+            x.size(-1) not in (512, 2048, 6144)
+            or x.dtype != torch.bfloat16
+            or self.weight.dtype != x.dtype
+            or self.weight.shape != (x.size(-1),)
+            or self.eps is None
+            or (
+                residual is not None
+                and (residual.shape != x.shape or residual.dtype != x.dtype)
+            )
+        ):
+            raise ValueError("Expected matching BF16 GLM-5.4 inputs and norm weight")
+        return SamplerNorm.apply(x, self.weight, self.eps, residual)
+
+
 class _LoopGate(Linear):
+    sampler_order = False
+
     def forward(self, input: Tensor) -> Tensor:
+        if self.sampler_order:
+            return self._sampler_score(input)
+        input = F.rms_norm(input, (input.size(-1),))
         # A single-output BF16 GEMM can change reduction order with pack size.
         assert self.bias is not None
         return (router_projection(input, self.weight) + self.bias.float()).to(
+            input.dtype
+        )
+
+    def _sampler_score(self, input: Tensor) -> Tensor:
+        assert self.bias is not None
+        if input.is_cuda and input.dtype == torch.bfloat16:
+            # PyTorch changes the row reduction order for small decode batches.
+            rows = input.reshape(-1, input.size(-1))
+            x = F.pad(rows, (0, 0, 0, 16 - len(rows))) if len(rows) < 16 else rows
+            z = x.float()
+            inv = torch.rsqrt(
+                z.square().mean(-1, keepdim=True) + torch.finfo(z.dtype).eps
+            )
+            norm = (z * inv).to(x.dtype)
+            scores = (norm.float() * self.weight.float()).sum(-1, keepdim=True)
+            result = (scores + self.bias.float()).to(x.dtype)
+            return result[: len(rows)].view(*input.shape[:-1], 1)
+        norm = F.rms_norm(input, (input.size(-1),))
+        return (F.linear(norm.float(), self.weight.float()) + self.bias.float()).to(
             input.dtype
         )
 
@@ -151,9 +202,12 @@ class Layer(nn.Module):
                 rotary=rotary,
             )
             update = layout.to_contiguous(update)
-        x = hc_post(update, *hc) if hc else x + update
-        hidden, hc = self._read(x, "ffn")
-        hidden = self.post_attention_layernorm(hidden)
+        if isinstance(self.post_attention_layernorm, SamplerRMSNorm):
+            hidden, x = self.post_attention_layernorm(update, x)
+        else:
+            x = hc_post(update, *hc) if hc else x + update
+            hidden, hc = self._read(x, "ffn")
+            hidden = self.post_attention_layernorm(hidden)
         update = (
             self.mlp(hidden, routing, repeat=prefix_kv is not None)
             if isinstance(self.mlp, MoE)
@@ -256,6 +310,20 @@ class Glm5(RoutedModel):
             )
             for i, bank in enumerate(self.expert_banks()):
                 bank.grad_key = key.site(f"experts.{i}") if key else None
+        if config.sampler_tp_size:
+            configure_sampler_projections(self, config.sampler_tp_size)
+            for path, norm in tuple(self.backbone.named_modules()):
+                if isinstance(norm, nn.RMSNorm):
+                    self.backbone.set_submodule(path, SamplerRMSNorm(norm))
+            for layer in self.decoder_layers():
+                if isinstance(layer.mlp, MoE):
+                    layer.mlp.gate.sampler_order = True
+                if isinstance(layer.self_attn, MLA):
+                    layer.self_attn.sampler_order = True
+            for cycle in range(self.config.loop_cycles):
+                getattr(self, f"loop_region_gate_1_{cycle}").sampler_order = True
+        elif isinstance(self.backbone.norm, SamplerRMSNorm):
+            raise ValueError("Use a fresh model to turn off sampler arithmetic")
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
@@ -341,10 +409,7 @@ class Glm5(RoutedModel):
                     first[i] = indices, kv
             if cycle_input is not None:
                 gate = getattr(self, f"loop_region_gate_1_{cycle}")
-                # The gate uses parameter-free RMSNorm with the dtype default epsilon.
-                beta = gate(
-                    F.rms_norm(cycle_input, (self.config.hidden_size,))
-                ).sigmoid()
+                beta = gate(cycle_input).sigmoid()
                 x = cycle_input + beta * (x - cycle_input)
         out = self.backbone.norm(x.mean(dim=2) if streams > 1 else x)
         return layout.restore(out)

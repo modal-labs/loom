@@ -63,6 +63,7 @@ def _check_packing(name: str, layout: Parallelism, *, prefix: bool = False) -> N
         parallelism=layout,
         head_chunk_size=128,
         microbatch_tokens=4096,
+        sampler_tp_size=8 if name == "glm-5.4-mxfp8" else 0,
     )
     with Trainer(make_model(name, device), config) as trainer:
 
@@ -215,6 +216,11 @@ def test_glm_flash_full_finetuning_packing(tmp_path: Path, precision: DType) -> 
         ("gpt-oss", _CP_EP),
         pytest.param("qwen4", _CP_EP, marks=_SM100),
         pytest.param("glm-5.4", _CP_EP, marks=_BLACKWELL),
+        pytest.param(
+            "glm-5.4-mxfp8",
+            Parallelism(num_gpus=8, cp=8, ep=8, fsdp=8),
+            marks=[pytest.mark.gpu(count=8), _BLACKWELL],
+        ),
         pytest.param("inkling", Parallelism(num_gpus=2, cp=2, ep=2), marks=_SM100),
     ],
     ids=_layout_id,

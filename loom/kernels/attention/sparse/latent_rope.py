@@ -48,7 +48,7 @@ def _latent_rope(
 ) -> None:
     base = tl.program_id(0).to(tl.int64) * TILE
     col = base + tl.arange(0, TILE)
-    vals = tl.load(X + col, col < size, 0.0).to(tl.float32)
+    vals = tl.load(X + col, col < size, 0.0).to(Table.dtype.element_ty)
     a, b = tl.split(vals.reshape(TILE // 2, 2))
     pairs = base // 2 + tl.arange(0, TILE // 2)
     pos = pairs % (WIDTH // 2) - (WIDTH - ROTARY) // 2
@@ -58,8 +58,12 @@ def _latent_rope(
     sin = tl.load(Table + row * ROTARY + pos * 2 + 1, mask, 0.0)
     if INVERSE:
         sin = -sin
-    x = (a * cos - b * sin).to(tl.bfloat16).to(tl.float32)
-    y = (b * cos + a * sin).to(tl.bfloat16).to(tl.float32)
+    if Table.dtype.element_ty == tl.bfloat16:
+        x = tl.fma(a, cos, -(b * sin)).to(tl.float32)
+        y = tl.fma(a, sin, b * cos).to(tl.float32)
+    else:
+        x = (a * cos - b * sin).to(tl.bfloat16).to(tl.float32)
+        y = (b * cos + a * sin).to(tl.bfloat16).to(tl.float32)
     if FORMAT != "bf16":
         PAIRS: tl.constexpr = 8 if FORMAT == "nvfp4" else 16
         peak = tl.max(
@@ -103,9 +107,9 @@ def _apply(x: Tensor, table: Tensor, inverse: bool, fmt: DType) -> Tensor:
         or table.size(-1) % 2
         or table.size(-1) > x.size(-1)
         or x.dtype != torch.bfloat16
-        or table.dtype != torch.float32
+        or table.dtype not in (torch.float32, torch.bfloat16)
     ):
-        raise ValueError("Expected BF16 latent heads and an FP32 rotary table")
+        raise ValueError("Expected BF16 latent heads and an FP32 or BF16 rotary table")
     if not x.numel():
         return x
     if not table.size(0) or x.numel() % (x.size(-1) * table.size(0)):

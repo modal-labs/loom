@@ -245,6 +245,7 @@ class MLA(nn.Module):
     the expansion into Q and the output and can reuse the index selection.
     """
 
+    sampler_order = False
     save_values = False
     checkpoint_heads = False
 
@@ -422,10 +423,13 @@ class MLA(nn.Module):
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
             (self.nope, self.value), 1
         )
-        q = project_heads(q, wk, rotary)
+        table = (
+            rotary.bfloat16() if self.sampler_order and rotary is not None else rotary
+        )
+        q = project_heads(q, wk, table)
         kv = torch.cat((k, k_extra), -1)
-        if rotary is not None:
-            kv = latent_rope(kv, rotary)
+        if table is not None:
+            kv = latent_rope(kv, table)
 
         local_kv = kv
         docs = packed.physical_lengths if packed is not None else None
@@ -477,10 +481,16 @@ class MLA(nn.Module):
         selected = indices
         kv = kv.flatten(0, 1)
         if prefix_kv is not None:
-            # Keep the fixed-width window first so packing a longer document
-            # cannot shift the selected keys within a softmax tile.
             current = _window_indices(x, pairs * batch, zigzag, window, kv.size(0))
-            selected = torch.cat((current, indices), dim=1)
+            if self.sampler_order:
+                # The sampler starts the window on a separate softmax tile.
+                if pad := -indices.size(-1) % 128:
+                    selected = F.pad(indices, (0, pad), value=-1)
+                selected = torch.cat((selected, current), dim=1)
+            else:
+                # Keep the fixed-width window first so packing a longer document
+                # cannot shift the selected keys within a softmax tile.
+                selected = torch.cat((current, indices), dim=1)
             kv = torch.cat((keys.flatten(0, 1), kv))
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device

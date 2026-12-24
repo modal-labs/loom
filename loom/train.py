@@ -114,6 +114,7 @@ class TrainingConfig:
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
+    sampler_tp_size: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
@@ -139,6 +140,10 @@ class TrainingConfig:
             )
         if self.moe_cuda_graph_max_tokens < 0:
             raise ValueError("moe_cuda_graph_max_tokens must be nonnegative")
+        if self.sampler_tp_size and (
+            self.sampler_tp_size != 8 or self.parallelism.ep != 8
+        ):
+            raise ValueError("Sampler arithmetic requires TP8 and EP8")
         if self.head_chunk_size is not None and self.head_chunk_size < 0:
             raise ValueError("head_chunk_size must be nonnegative")
 
@@ -156,6 +161,11 @@ def prepare_model(
     """
     layout = config.parallelism
     layout.validate_runtime(dist.get_world_size() if dist.is_initialized() else 1)
+    if config.sampler_tp_size:
+        from .models.glm5.model import Glm5
+
+        if not isinstance(model, Glm5) or not model.config.native_mxfp8:
+            raise ValueError("Sampler arithmetic requires glm-5.4-mxfp8")
     mxfp8 = config.training_precision == DType.MXFP8
     if mxfp8 or getattr(model, "mxfp8_training", False):
         from .models.mxfp8 import configure_mxfp8_training
@@ -199,6 +209,7 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
     limit = config.moe_cuda_graph_max_tokens
     if (
         not limit
+        or config.sampler_tp_size
         or not isinstance(model, Model)
         or training_gpu_family(next(model.parameters()).device) is None
     ):

@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from torch import Tensor
 from torch.nn import functional as F
 
-from loom import BlockScaledTensor, DType
+from loom import BlockScaledTensor, DType, Parallelism, TrainingConfig
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
@@ -269,3 +269,9 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path, loop: bool) -> 
     dx, dw = torch.autograd.grad(replay[0, 0], (x, gate.weight))
     assert dx[0, 0] != 0
     assert dw[:, 0].nonzero().flatten().tolist() == [0, 3]
+
+
+@pytest.mark.parametrize(("tp", "ep"), [(2, 2), (4, 4), (8, 4), (4, 8)])
+def test_reject_incomplete_sampler_layout(tp: int, ep: int) -> None:
+    with pytest.raises(ValueError, match="requires TP8 and EP8"):
+        TrainingConfig(parallelism=Parallelism(num_gpus=8, ep=ep), sampler_tp_size=tp)

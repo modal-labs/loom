@@ -333,6 +333,13 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
 ```
 
+Use `--model glm-5.4-mxfp8` to keep the dense and shared projections in
+the released 1×32 format and score sparse keys in FP8. The absorbed KV
+projection and the indexer's key projection stay in BF16. On eight Blackwell
+GPUs with peer access, add `--sampler-tp-size 8 --ep 8` to match the sampler's
+projection and expert reductions. Loom computes its own sparse keys and
+expert routes. Repacking can change gradient rounding even when scores match.
+
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
 
 ```bash
