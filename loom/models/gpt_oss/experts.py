@@ -85,9 +85,15 @@ class Experts(ExpertBank):
 class DenseExperts(Experts):
     """Contiguous [expert, out, in] weights with interleaved gate and up rows."""
 
-    def __init__(self, config: GptOssConfig, dtype: torch.dtype) -> None:
-        super().__init__(config)
-        e, h, i = self.total_experts, self.hidden_size, self.intermediate_size
+    def __init__(
+        self,
+        config: GptOssConfig,
+        dtype: torch.dtype,
+        expert_range: tuple[int, int] | None = None,
+    ) -> None:
+        super().__init__(config, expert_range)
+        start, stop = self.expert_range
+        e, h, i = stop - start, self.hidden_size, self.intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(e, 2 * i, h, dtype=dtype))
         self.gate_up_proj_bias = nn.Parameter(torch.zeros(e, 2 * i, dtype=dtype))
         self.down_proj = nn.Parameter(torch.empty(e, h, i, dtype=dtype))

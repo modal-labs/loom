@@ -74,6 +74,7 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
     with temporary_update(runner, opt) as scratch:
         torch.testing.assert_close(scratch.state_dict(), before, rtol=0, atol=0)
         scratch.step()
+        assert not scratch.state
     torch.testing.assert_close(opt.state_dict(), before, rtol=0, atol=0)
     for p, q in zip(model, reference, strict=True):
         torch.testing.assert_close(p, q.to(p.dtype), rtol=0, atol=0)

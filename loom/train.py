@@ -1048,7 +1048,7 @@ def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
 def temporary_update(
     model: nn.Module, optimizer: torch.optim.AdamW
 ) -> Generator[torch.optim.AdamW]:
-    """Isolate a warmup or trace replay from the adapter, AdamW and RNG state."""
+    """Run one warmup or trace step without changing weights, AdamW state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
         for group in optimizer.param_groups
@@ -1059,6 +1059,8 @@ def temporary_update(
     from .optimizer.adam import fresh_optimizer
 
     scratch = fresh_optimizer(optimizer)
+    if isinstance(scratch, MasterAdamW):
+        scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device
