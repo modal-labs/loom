@@ -4,8 +4,8 @@
 
 ### 0.3.4 (2026-12-24)
 
-- This release adds support for GLM-5.4 LoRA training on Blackwell. It runs at
-  256K context on 8x B300, with CP8 EP8 FSDP8 at 18.2% MFU.
+- Loom supports GLM-5.4 LoRA training. It runs at 256K context on 8x B300, with
+  CP8 EP8 FSDP8 at 18.2% MFU.
 - GLM-5.3 and GLM-5.3-Flash LoRA training no longer dequantize routed experts to
   BF16 at load time, saving 646 GiB and 268 GiB of HBM respectively.
 - We also included a couple numerics fixes: round Kimi K3 FP32 convolution taps
