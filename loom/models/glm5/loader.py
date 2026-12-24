@@ -38,6 +38,24 @@ def _destinations(model: Glm5) -> dict[str, Tensor]:
     return weights
 
 
+def _decode_fp8(src: Tensor, scale: Tensor, dest: Tensor) -> None:
+    if dest.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 destination for GLM FP8 weights")
+    if scale.dtype == torch.uint8:
+        # GLM-5.4 stores raw UE8M0 exponents for groups of 32 input channels.
+        rows, cols = src.shape
+        if cols % 32 or scale.shape != (rows, cols // 32):
+            raise ValueError("Expected one MXFP8 weight_scale_inv per 1x32 block")
+        values = src.view(rows, -1, 32).float()
+        scales = scale.view(torch.float8_e8m0fnu).float()
+        torch.mul(values, scales.unsqueeze(-1), out=dest.view_as(values))
+    else:
+        from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
+
+        packed = FP8BlockWeight(src.unsqueeze(0), scale.unsqueeze(0))
+        packed._decode_into(dest.unsqueeze(0))
+
+
 @torch.no_grad()
 def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
     from safetensors import safe_open
@@ -59,15 +77,8 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
                 if src.shape != dest.shape:
                     raise ValueError(f"Invalid GLM tensor shape for {name}")
                 if src.dtype == torch.float8_e4m3fn:
-                    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
-
                     scale = reader.get_tensor(name + "_scale_inv")
-                    if dest.dtype != torch.bfloat16:
-                        raise ValueError(f"Expected BF16 destination for {name}")
-                    packed = FP8BlockWeight(
-                        src.to(device).unsqueeze(0), scale.to(device).unsqueeze(0)
-                    )
-                    packed._decode_into(dest.unsqueeze(0))
+                    _decode_fp8(src.to(device), scale.to(device), dest)
                 elif src.dtype == dest.dtype:
                     dest.copy_(src)
                 else:
@@ -87,12 +98,12 @@ def build_glm5(
     from .model import Glm5
 
     if dtype != torch.bfloat16:
-        raise ValueError("GLM-5.3 requires BF16 activations")
+        raise ValueError("GLM-5 requires BF16 activations")
     if device.type != "meta":
         if weights != "pretrained":
-            raise ValueError("GLM-5.3 requires pretrained weights")
+            raise ValueError("GLM-5 requires pretrained weights")
         if require_training_gpu(device) != "blackwell":
-            raise ValueError("GLM-5.3 requires Blackwell for sparse attention indexing")
+            raise ValueError("GLM-5 requires Blackwell for sparse attention indexing")
     c = preset.config()
     previous = torch.get_default_dtype()
     try:

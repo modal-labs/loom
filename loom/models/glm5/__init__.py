@@ -1,1 +1,1 @@
-"""GLM-5.3 and GLM-5.3-Flash text training."""
+"""GLM-5.3, GLM-5.3-Flash and GLM-5.4 training."""

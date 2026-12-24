@@ -1,4 +1,4 @@
-"""GLM-5.3 and DeepSeek V4.1 Flash checkpoints and LoRA targets under Miles."""
+"""GLM-5 and DeepSeek V4.1 Flash checkpoints and LoRA targets under Miles."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ type RoutedPreset = Glm5Preset | DeepseekV41Preset
 
 # The DeepSeek releases share one text decoder.
 PRESET_BY_TYPE = {
+    "glm_loop": "glm-5.4",
     "glm_moe_dsa": "glm-5.3",
     "glm5_next": "glm-5.3-flash",
     "deepseek_v41": "deepseek-v4.1-flash",

@@ -23,6 +23,7 @@ Hugging Face revision.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
+| [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 
@@ -90,6 +91,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
+| [GLM-5.4](glm5/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 218.0 / 232.2 | 16.92% | 1,362 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -315,6 +317,25 @@ With EP32 and FSDP32, `--offload-optimizer-state` moves about 109 GiB of
 FP32 master weights and AdamW moments per GPU to pinned host memory.
 
 At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 host.
+
+## GLM-5.4
+
+Loom loads [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) MXFP8 weights
+into BF16 for LoRA training on Blackwell. The decoder runs 28 middle layers
+twice, sharing weights and adapters. The second pass attends to selected
+keys from the first pass and its own 128-token window.
+
+At [Tinker's GLM-5.3 256K training price](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
+of $11.30 per million tokens, this throughput would yield $55.39 per GPU-hour
+before costs. This estimate uses GLM-5.3 as a proxy because Tinker has no
+listed GLM-5.4 training price.
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model glm-5.4 --weights pretrained --token-file glm.npz \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
+    --activation-checkpointing layer_offload --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
+```
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
 

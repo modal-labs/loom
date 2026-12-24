@@ -214,6 +214,7 @@ def test_glm_flash_full_finetuning_packing(tmp_path: Path, precision: DType) -> 
         ("qwen3.5-moe", _CP_EP),
         ("gpt-oss", _CP_EP),
         pytest.param("qwen4", _CP_EP, marks=_SM100),
+        pytest.param("glm-5.4", _CP_EP, marks=_BLACKWELL),
         pytest.param("inkling", Parallelism(num_gpus=2, cp=2, ep=2), marks=_SM100),
     ],
     ids=_layout_id,
@@ -323,7 +324,7 @@ def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) 
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5"])
+@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4"])
 @pytest.mark.parametrize(
     "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
 )

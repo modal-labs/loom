@@ -1,4 +1,4 @@
-"""GLM-5.3-Flash and DeepSeek V4.1 Flash checkpoint selection and adapter paths."""
+"""GLM-5 and DeepSeek V4.1 Flash checkpoint selection and adapter paths."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from loom.parallelism import Parallelism
 from . import routed
 from .model import _load, _load_policy
 
-NAMES = ["glm-5.3-flash", "deepseek-v4.1-flash"]
+NAMES = ["glm-5.3-flash", "glm-5.4", "deepseek-v4.1-flash"]
 
 
 def _snapshot(name: str, directory: Path, **changes: object) -> None:

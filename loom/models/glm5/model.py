@@ -1,14 +1,16 @@
-"""Shared GLM text decoder with either residual additions or hyper-connections."""
+"""GLM decoders with shared sparse attention, hyper-connections and looped layers."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
+from loom.kernels.moe.routing.router import router_projection
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
@@ -25,6 +27,15 @@ if TYPE_CHECKING:
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
+
+
+class _LoopGate(Linear):
+    def forward(self, input: Tensor) -> Tensor:
+        # A single-output BF16 GEMM can change reduction order with pack size.
+        assert self.bias is not None
+        return (router_projection(input, self.weight) + self.bias.float()).to(
+            input.dtype
+        )
 
 
 class MoE(SharedExpertMoE):
@@ -92,7 +103,10 @@ class Layer(nn.Module):
         packed: PackedDocuments | None,
         layout: DecoderContext,
         routing: LayerRouting,
-    ) -> Tensor:
+        prefix_kv: Tensor | None = None,
+        rotary: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        kv = None
         hidden, hc = self._read(x, "attn")
         hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
@@ -104,8 +118,14 @@ class Layer(nn.Module):
             )
         else:
             rows, cp = layout.attention_input(hidden)
-            update, routing.attention = self.self_attn(
-                rows, packed, cp, routing.attention
+            update, routing.attention, kv = self.self_attn.forward_with_kv(
+                rows,
+                packed,
+                cp,
+                routing.attention,
+                prefix_kv=prefix_kv,
+                window=self.config.loop_swa_window if prefix_kv is not None else 0,
+                rotary=rotary,
             )
             update = layout.to_contiguous(update)
         x = hc_post(update, *hc) if hc else x + update
@@ -114,7 +134,7 @@ class Layer(nn.Module):
         update = (
             self.mlp(hidden, routing) if isinstance(self.mlp, MoE) else self.mlp(hidden)
         )
-        return hc_post(update, *hc) if hc else x + update
+        return (hc_post(update, *hc) if hc else x + update), kv
 
 
 class Decoder(nn.Module):
@@ -149,15 +169,25 @@ class Glm5(RoutedModel):
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
-        # Preserve the text namespace of Flash's multimodal checkpoint.
+        # Preserve the text namespace of multimodal checkpoints.
         decoder = Decoder(c, expert_range)
-        if c.linear_attn_config:
+        if c.linear_attn_config or c.loop_layers:
             self.model = nn.Module()
             self.model.language_model = decoder
             self.image_token_id = 154854
             self.image_feature_width = c.hidden_size
         else:
             self.model = decoder
+        if c.loop_layers:
+            if (
+                c.loop_prelude_layers + c.loop_layers + c.loop_coda_layers
+                != c.num_hidden_layers
+            ):
+                raise ValueError("GLM loop regions must cover all physical layers")
+            for cycle in range(c.loop_cycles):
+                self.add_module(
+                    f"loop_region_gate_1_{cycle}", _LoopGate(c.hidden_size, 1)
+                )
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
 
     @property
@@ -191,6 +221,17 @@ class Glm5(RoutedModel):
         if config.parallelism.ep == 1:
             self._prepare_experts()
 
+    def _regions(self) -> Iterator[tuple[range, int | None]]:
+        """Physical layer IDs and optional loop cycle, in execution order."""
+        c = self.config
+        start = c.loop_prelude_layers
+        end = start + c.loop_layers
+        if c.loop_layers:
+            yield range(start), None
+            for cycle in range(c.loop_cycles):
+                yield range(start, end), cycle
+        yield range(end, c.num_hidden_layers), None
+
     def forward_hidden(
         self,
         input_ids: Tensor,
@@ -199,33 +240,65 @@ class Glm5(RoutedModel):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        if not self.config.linear_attn_config:
-            if images is not None:
-                raise ValueError("Only GLM-5.3-Flash has a vision tower")
-            return self._decode(input_ids, packed, DecoderContext(context_parallel))
-        layout = contiguous_context(context_parallel)
-        out = self._decode(input_ids, packed, layout, images)
-        return layout.restore(out)
-
-    def _decode(
-        self,
-        input_ids: Tensor,
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
-        images: ImageBatch | None = None,
-    ) -> Tensor:
-        x = layout.inject(
-            self.backbone.embed_tokens(layout.to_contiguous(input_ids)), images
+        layout = (
+            contiguous_context(context_parallel)
+            if self.config.linear_attn_config
+            else DecoderContext(context_parallel)
         )
+        x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
+        rotary = None
+        if images is not None:
+            if self.config.loop_layers:
+                from .vision import image_rotary
+
+                x = images.inject(x, zigzag=True)
+                rotary = image_rotary(self.config, images.rotary_positions())
+            elif self.config.linear_attn_config:
+                x = layout.inject(x, images)
+            else:
+                raise ValueError("GLM-5.3 has no vision tower")
         streams = self.config.hc_mult
         if streams > 1:
             x = x.unsqueeze(2).expand(-1, -1, streams, -1).contiguous()
+        layers = self.decoder_layers()
         indices = None
-        for layer in self.decoder_layers():
-            routing = LayerRouting(indices if layer.share_indices else None)
-            x = run_layer(self.checkpointing, layer, x, packed, layout, routing)
-            indices = routing.attention
-        return self.backbone.norm(x.mean(dim=2) if streams > 1 else x)
+        first: dict[int, tuple[Tensor, Tensor]] = {}
+        for region, cycle in self._regions():
+            cycle_input = x if cycle is not None else None
+            for i in region:
+                layer = layers[i]
+                if cycle:
+                    selection, prefix_kv = first[i]
+                else:
+                    selection = indices if layer.share_indices else None
+                    prefix_kv = None
+                routing = LayerRouting(selection)
+                x, kv = run_layer(
+                    self.checkpointing,
+                    layer,
+                    x,
+                    packed,
+                    layout,
+                    routing,
+                    prefix_kv,
+                    rotary,
+                )
+                if not cycle:
+                    indices = routing.attention
+                if cycle == 0:
+                    # Return the local KV through checkpoint so both cycles
+                    # contribute gradients to the same projection and adapters.
+                    assert indices is not None and kv is not None
+                    first[i] = indices, kv
+            if cycle_input is not None:
+                gate = getattr(self, f"loop_region_gate_1_{cycle}")
+                # The gate uses parameter-free RMSNorm with the dtype default epsilon.
+                beta = gate(
+                    F.rms_norm(cycle_input, (self.config.hidden_size,))
+                ).sigmoid()
+                x = cycle_input + beta * (x - cycle_input)
+        out = self.backbone.norm(x.mean(dim=2) if streams > 1 else x)
+        return layout.restore(out)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         c, lora = self.config, batch.lora
@@ -248,15 +321,29 @@ class Glm5(RoutedModel):
                 batch.tokens * h, n, n, input_grad=input_grad, weight_grad=False
             )
 
-        for i, layer in enumerate(self.decoder_layers()):
-            total += hc(grad)
-            if isinstance(layer.self_attn, KDA):
-                total += kda_flops(batch, c, grad, attn)
-            else:
-                total += mla_flops(batch, c, i, grad, attn)
-            grad = grad or bool(attn)
-            total += hc(grad)
-            mlp = layer.mlp.flop_count(batch, grad)
-            total += mlp
-            grad = bool(mlp.backward)
+        layers = self.decoder_layers()
+        for region, cycle in self._regions():
+            if cycle is not None:
+                total += batch.gemm(
+                    batch.tokens, h, 1, input_grad=grad, weight_grad=batch.train_base
+                )
+            for i in region:
+                layer = layers[i]
+                total += hc(grad)
+                if isinstance(layer.self_attn, KDA):
+                    total += kda_flops(batch, c, grad, attn)
+                else:
+                    total += mla_flops(
+                        batch,
+                        c,
+                        i,
+                        grad,
+                        attn,
+                        window=c.loop_swa_window if cycle else 0,
+                    )
+                grad = grad or bool(attn)
+                total += hc(grad)
+                mlp = layer.mlp.flop_count(batch, grad)
+                total += mlp
+                grad = bool(mlp.backward)
         return total + head_flops(batch, h, c.vocab_size, grad)

@@ -263,6 +263,13 @@ def _mla(name: str) -> RoutedModel:
         # Preserve the real router width and fan-out. A two-term sum hides
         # changes in the EP reduction tree when saving outputs for backward.
         common.update(hidden_size=4096, n_routed_experts=16, num_experts_per_tok=8)
+    elif name == "glm-5.4":
+        common.update(
+            index_topk=128,  # Exercise sparse selection and short causal prefixes.
+            loop_prelude_layers=0,
+            loop_layers=1,
+            loop_coda_layers=0,
+        )
     return Glm5(replace(PRESETS[name].config(), **common))
 
 

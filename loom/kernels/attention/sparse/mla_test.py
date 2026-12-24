@@ -31,6 +31,7 @@ def test_project_heads_preserves_tail_and_token_order() -> None:
     "h,d,context,topk",
     [
         pytest.param(64, 512, 4096, 637, marks=pytest.mark.gpu(sm_min=90)),
+        pytest.param(64, 576, 4096, 2176, marks=pytest.mark.gpu(sm=(100, 103))),
         pytest.param(96, 576, 32768, 2048, marks=pytest.mark.gpu(sm=(100, 103))),
     ],
 )
