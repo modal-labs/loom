@@ -3,9 +3,12 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from quack.gemm_interface import gemm_add
 from torch import Tensor
 from torch.nn import functional as F
+from triton.tools.tensor_descriptor import TensorDescriptor
 
+from ..hardware import training_gpu_family
 from .autograd import Function, FunctionCtx
 from .grouped_linear import grouped_mm, grouped_weight_gradient
 from .lora import weight_gradient
@@ -17,20 +20,21 @@ from .triton_utils import next_power_of_2
 @triton.jit
 def _adapter_rows(
     Ends: tl.tensor, m: tl.tensor, BANKS: tl.constexpr, BM: tl.constexpr
-) -> tuple[tl.tensor, tl.tensor, tl.tensor]:
+) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
     tile = tl.program_id(0)
     bank = tl.full((), 0, tl.int32)
     for i in tl.static_range(BANKS - 1):
         last_tile = tl.load(Ends + i) // BM + i
         bank += (tile > last_tile).to(tl.int32)
-    row = (tile - bank) * BM + tl.arange(0, BM)
+    row0 = (tile - bank) * BM
+    row = row0 + tl.arange(0, BM)
     if BANKS == 1:
         valid = row < m
     else:
         start = tl.load(Ends + bank - 1, bank > 0, 0)
         stop = tl.load(Ends + bank)
         valid = (row >= start) & (row < stop)
-    return bank, row, valid
+    return bank, row0, row, valid
 
 
 @triton.jit
@@ -48,7 +52,7 @@ def _shrink(
     BM: tl.constexpr,
     BK: tl.constexpr,
 ) -> None:
-    bank, row, valid = _adapter_rows(Ends, m, BANKS, BM)
+    bank, _, row, valid = _adapter_rows(Ends, m, BANKS, BM)
     shard = tl.program_id(1)
     rank = tl.arange(0, LANES)
     if R > LANES:
@@ -81,9 +85,11 @@ def _finish(
     BANKS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    TMA: tl.constexpr,
 ) -> None:
-    bank, row, live = _adapter_rows(Ends, m, BANKS, BM)
-    col = tl.program_id(1) * BN + tl.arange(0, BN)
+    bank, row0, row, live = _adapter_rows(Ends, m, BANKS, BM)
+    col0 = tl.program_id(1) * BN
+    col = col0 + tl.arange(0, BN)
     valid = live[:, None] & (col[None, :] < N)
     at = row[:, None].to(tl.int64) * N + col[None, :]
     if Low is not None:
@@ -95,10 +101,13 @@ def _finish(
         )
     # Adding -0.0 preserves the sign of either zero in the first shard.
     total = tl.full((BM, BN), -0.0, tl.float32)
-    stages: tl.constexpr = 4 if LANES <= 128 else 1
+    stages: tl.constexpr = 3 if TMA else (4 if LANES <= 128 else 1)
     for shard in tl.range(SHARDS, num_stages=stages):
-        ptr = Parts + shard * tl.cast(m, tl.int64) * N + at
-        part = tl.load(ptr, valid, 0)
+        if TMA:
+            part = Parts.load([shard, row0, col0]).reshape(BM, BN)
+        else:
+            ptr = Parts + shard * tl.cast(m, tl.int64) * N + at
+            part = tl.load(ptr, valid, 0)
         if Low is not None:
             low = tl.load(
                 Low + (row[:, None] * SHARDS + shard) * R + rank[None, :],
@@ -111,8 +120,26 @@ def _finish(
             tl.store(ptr, part, valid)
         else:
             total += part.to(tl.float32)
-    if Out is not None:
+    if TMA and BANKS == 1:
+        Out.store([row0, col0], total.to(tl.bfloat16))
+    elif Out is not None:
         tl.store(Out + at, total, valid)
+
+
+def _add_lora(parts: Tensor, low: Tensor, b: Tensor, ends: Tensor | None) -> Tensor:
+    shards, m, n = parts.shape
+    cu = None
+    if ends is not None and len(b) > 1:
+        if shards > 1:
+            offsets = torch.arange(shards, device=ends.device, dtype=ends.dtype) * m
+            ends = (offsets[:, None] + ends).flatten()
+            b = b.repeat(shards, 1, 1)
+        cu = F.pad(ends, (1, 0))
+    rows = low.transpose(0, 1).reshape(shards * m, -1)
+    bank = b.mT if cu is not None else b[0].T
+    return gemm_add(rows, bank, parts.flatten(0, 1), cu_seqlens_m=cu, tuned=False).view(
+        shards, m, n
+    )
 
 
 class _SamplerCtx(
@@ -165,9 +192,49 @@ class SamplerLinear(Function):
                         x, a, low, ends, m, k, rank, tile, shards, banks, 64, 128
                     )
                 out = x.new_empty((m, n)) if reduce and shards > 1 else None
-                _finish[(blocks, triton.cdiv(n, 64))](
-                    parts, low, b, ends, out, m, n, rank, lanes, shards, banks, 64, 64
+                aligned = (
+                    training_gpu_family(x.device) == "blackwell"
+                    and n % 8 == 0
+                    and parts.is_contiguous()
+                    and parts.data_ptr() % 16 == 0
                 )
+                if (
+                    aligned
+                    and out is None
+                    and low is not None
+                    and b is not None
+                    and m > 1
+                    and rank % 8 == 0
+                    and b.dtype == torch.bfloat16
+                    and b.is_contiguous()
+                    and b.data_ptr() % 16 == 0
+                    and (banks == 1 or ends is not None and ends.dtype == torch.int32)
+                ):
+                    parts = _add_lora(parts, low, b, ends)
+                else:
+                    tma = aligned and out is not None and lanes <= 64
+                    bn = 128 if tma and n >= 128 else 64
+                    _finish[(blocks, triton.cdiv(n, bn))](
+                        TensorDescriptor.from_tensor(parts, [1, 64, bn])
+                        if tma
+                        else parts,
+                        low,
+                        b,
+                        ends,
+                        TensorDescriptor.from_tensor(out, [64, bn])
+                        if tma and banks == 1
+                        else out,
+                        m,
+                        n,
+                        rank,
+                        lanes,
+                        shards,
+                        banks,
+                        64,
+                        bn,
+                        tma,
+                        num_warps=bn // 16,
+                    )
         else:
             out = None
         ctx.save_for_backward(
