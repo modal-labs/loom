@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 
@@ -13,6 +13,7 @@ from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.moe import build_moe_plan
 from loom.layers.moe_graph_weights import ExpertWeights
 from loom.models.inkling2.checkpoint import Inkling2Config
+from loom.models.inkling2.loader import load_weights
 from loom.models.inkling2.moe import MoE, _RouterProjection
 from loom.numerics import DType
 
@@ -50,6 +51,9 @@ def test_split_checkpoint_and_routed_input_gradient(
     rng = torch.Generator().manual_seed(53)
     mlp.gate.weight.normal_(std=0.05, generator=rng)
     mlp.gate.bias.normal_(std=0.15, generator=rng)
+    gate = {f"gate.{key}": value for key, value in mlp.gate.state_dict().items()}
+    save_file(gate, tmp_path / "gate")
+    mapping = dict.fromkeys(gate, "gate")
     dense = []
     for name, cols in (("w13_weight", 64), ("w2_weight", 32)):
         packed = InklingPackedWeight.quantize(
@@ -63,9 +67,13 @@ def test_split_checkpoint_and_routed_input_gradient(
             parts[f"{key}_amax"] = packed.expert_scales * 2048
             parts[f"{key}_outer_scale_denominator"] = torch.tensor([2048.0])
         save_file(parts, tmp_path / name)
-        with safe_open(tmp_path / name, framework="pt") as reader:
-            mlp.load_experts(reader, "experts")
-            owner.load_experts(reader, "experts")
+        mapping.update(dict.fromkeys(parts, name))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": mapping})
+    )
+    load_weights(mlp, tmp_path, torch.device("cpu"))
+    load_weights(owner, tmp_path, torch.device("cpu"))
+    torch.testing.assert_close(owner.gate.weight, mlp.gate.weight)
     mlp.experts.forward_dtype = DType.BF16
     mlp.experts.moe_plan = build_moe_plan("cpu", activation=mlp.experts.activation)
     # Graph replay binds the packed storage, even with fresh projection wrappers.

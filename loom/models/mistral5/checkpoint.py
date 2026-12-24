@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import Mistral5
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -63,6 +67,21 @@ class Mistral5Preset(ModelPreset):
     weight_index = "consolidated.safetensors.index.json"
     recurrent_chunk_size = 64
     config: Mistral5Config
+
+    def build(self, options: BuildOptions) -> Mistral5:
+        from .loader import load_weights
+        from .model import Mistral5
+
+        return build_pretrained(
+            self,
+            options,
+            lambda: Mistral5(
+                self.config, options.expert_range(self.config.num_experts)
+            ),
+            load_weights,
+            require_blackwell=True,
+            extra_files=("consolidated*.safetensors", self.weight_index),
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

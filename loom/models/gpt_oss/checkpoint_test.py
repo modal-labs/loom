@@ -11,13 +11,13 @@ from loom.models import build_model
 
 
 def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> None:
-    from loom.models.gpt_oss import GptOss, checkpoint
+    from loom.models.gpt_oss import GptOss, loader
 
     base = GptOss(small_gpt_oss_config(), device="meta", dtype=torch.bfloat16)
     with (
         patch("huggingface_hub.snapshot_download", return_value="snapshot") as load,
-        patch.object(checkpoint, "load_packed_snapshot", return_value=base),
-        patch.object(checkpoint, "_dequantize_experts") as dequantize,
+        patch.object(loader, "load_packed_snapshot", return_value=base),
+        patch.object(loader, "_dequantize_experts") as dequantize,
     ):
         model = build_model("gpt-oss-20b", device="meta", weights="pretrained")
     assert (
@@ -34,7 +34,7 @@ def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed() -> Non
 
     with (
         patch("huggingface_hub.snapshot_download", return_value="snapshot") as fetch,
-        patch.object(checkpoint, "load_packed_snapshot", return_value=base) as packed,
+        patch.object(loader, "load_packed_snapshot", return_value=base) as packed,
     ):
         model = build_model(
             "gpt-oss-120b",

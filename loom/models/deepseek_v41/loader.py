@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-import json
-from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from torch import Tensor, nn
+from torch import Tensor
 
-from loom.block_scaled_tensor import BlockScaledTensor
-from loom.hardware import require_training_gpu
 from loom.host_memory import host_writer
-from loom.parallelism import owned_expert_range
 
+from .. import snapshot
 from ..blockscaled import mxfp4_checkpoint_parts
-from ..snapshot import prepare_snapshot
-from .checkpoint import DeepseekV41Config, DeepseekV41Preset
 from .engram import Engram
 
 if TYPE_CHECKING:
-    from loom.parallelism import Parallelism
+    from safetensors import safe_open
 
     from .model import DeepseekV41
 
@@ -42,11 +36,7 @@ def _dense(weight: Tensor, scale: Tensor) -> Tensor:
 
 @torch.no_grad()
 def load_weights(model: DeepseekV41, directory: Path, device: torch.device) -> None:
-    from safetensors import safe_open
-
-    index = json.loads((directory / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
+    index = snapshot.WeightIndex(directory)
     parts = {}
     for i, block in enumerate(model.decoder_layers()):
         bank = block.ffn.experts
@@ -57,93 +47,27 @@ def load_weights(model: DeepseekV41, directory: Path, device: torch.device) -> N
         if isinstance(block.engram, Engram):
             block.engram.prepare_host(directory, device)
 
-    by_file: dict[str, list[str]] = defaultdict(list)
-    for name, param in model.named_parameters():
-        if isinstance(param, BlockScaledTensor):
-            continue
+    dense = {}
+    for name, param in snapshot.dense_parameters(model).items():
         if name in model.host_parameter_names:
-            if not host_writer(param):
-                continue
-            parts[name] = param
+            if host_writer(param):
+                parts[name] = param
         else:
-            by_file[index["head.weight" if name == "lm_head.weight" else name]].append(
-                name
-            )
-    for key in parts:
-        by_file[index[key]].append(key)
+            key = "head.weight" if name == "lm_head.weight" else name
+            dense[key] = snapshot.ParameterTarget(model, name, device)
 
-    for filename, keys in by_file.items():
-        if not filename or Path(filename).name != filename:
-            raise ValueError(f"Invalid DeepSeek checkpoint shard {filename!r}")
-        with safe_open(directory / filename, framework="pt", device="cpu") as shard:
-            for name in keys:
-                key = "head.weight" if name == "lm_head.weight" else name
-                tensor = shard.get_tensor(key)
-                if name in parts:
-                    dst = parts[name]
-                    if dst.dtype == torch.uint8:
-                        expected = (
-                            torch.int8
-                            if name.endswith(".weight")
-                            else torch.float8_e8m0fnu
-                        )
-                        if tensor.dtype != expected:
-                            raise ValueError(f"Expected {expected} for {key}")
-                        tensor = tensor.view(torch.uint8)
-                    if dst.shape != tensor.shape or dst.dtype != tensor.dtype:
-                        raise ValueError(f"Invalid packed tensor {key}")
-                    dst.copy_(tensor)
-                    continue
-                target = model.get_parameter(name)
-                if tensor.shape != target.shape:
-                    raise ValueError(f"Invalid tensor shape for {key}")
-                value = tensor.to(device)
-                if tensor.dtype == torch.float8_e4m3fn:
-                    scale = shard.get_tensor(key.removesuffix(".weight") + ".scale")
-                    value = _dense(value, scale.to(device))
-                if value.dtype != target.dtype:
-                    raise ValueError(
-                        f"Expected {target.dtype} for {key}, got {value.dtype}"
-                    )
-                parent, _, leaf = name.rpartition(".")
-                setattr(
-                    model.get_submodule(parent),
-                    leaf,
-                    nn.Parameter(value, requires_grad=False),
-                )
+    def read(reader: safe_open, key: str, dest: Tensor) -> Tensor:
+        value = reader.get_tensor(key)
+        if dest.dtype == torch.uint8:
+            expected = torch.int8 if key.endswith(".weight") else torch.float8_e8m0fnu
+            if value.dtype != expected:
+                raise ValueError(f"Expected {expected} for {key}")
+            return value.view(torch.uint8)
+        if key in dense and value.dtype == torch.float8_e4m3fn:
+            scale = reader.get_tensor(key.removesuffix(".weight") + ".scale")
+            return _dense(value.to(device), scale.to(device))
+        return value
+
+    index.load(dense | parts, read=read)
     if dist.is_initialized():
         dist.barrier()
-
-
-def build_deepseek(
-    preset: DeepseekV41Preset,
-    device: torch.device,
-    dtype: torch.dtype,
-    weights: str,
-    parallelism: Parallelism | None,
-    directory: Path | None = None,
-) -> DeepseekV41:
-    from .model import DeepseekV41
-
-    if dtype != torch.bfloat16:
-        raise ValueError("DeepSeek V4.1 requires BF16 activations")
-    if device.type != "meta":
-        if weights != "pretrained":
-            raise ValueError("DeepSeek V4.1 requires pretrained weights")
-        if require_training_gpu(device) != "blackwell":
-            raise ValueError(
-                "DeepSeek V4.1 requires Blackwell for native MXFP4 experts"
-            )
-    c = DeepseekV41Config()
-    previous = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(dtype)
-        with torch.device("meta"):
-            model = DeepseekV41(c, owned_expert_range(c.n_routed_experts, parallelism))
-    finally:
-        torch.set_default_dtype(previous)
-    if snapshot := prepare_snapshot(
-        model, preset, device, directory, extra_files=("tokenizer.json",)
-    ):
-        load_weights(model, snapshot, device)
-    return model.requires_grad_(False)

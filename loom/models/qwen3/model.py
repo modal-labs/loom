@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -11,7 +10,6 @@ from torch import Tensor, nn
 from transformers import Qwen3Config
 
 from loom.flops import FlopBatch, FlopCount
-from loom.hardware import require_training_gpu
 from loom.layers.gated_mlp import mlp_flops
 from loom.layers.gqa import RotaryEmbedding
 from loom.layers.head import head_flops
@@ -19,13 +17,8 @@ from loom.layers.linear import Linear, attach_configured_lora
 from loom.layers.transformer import PreNormLayer, attention_flops
 from loom.numerics import DType
 
-from ..base import Model, run_layer
-from ..snapshot import (
-    initialize_decoder,
-    load_decoder_weights,
-    tie_decoder_weights,
-)
-from .checkpoint import PRESETS, fp8_model
+from ..base import Model, initialize_decoder, run_layer, tie_decoder_weights
+from ..snapshot import load_decoder_weights
 from .dense import MLP, Qwen3Attention, RMSNorm
 
 if TYPE_CHECKING:
@@ -104,6 +97,12 @@ class Qwen3(Model):
     tie_weights = tie_decoder_weights
     load_safetensors = load_decoder_weights
 
+    def convert_hf_weight(self, name: str, value: Tensor) -> Tensor:
+        # Some Qwen3 releases use BF16 scales. Loom stores these in FP32.
+        if name.endswith(".weight_scale_inv") and value.dtype == torch.bfloat16:
+            return value.float()
+        return value
+
     def forward_hidden(
         self,
         input_ids: Tensor,
@@ -160,64 +159,3 @@ class Qwen3(Model):
             count += attn + mlp
             input_grad = bool(mlp.backward)
         return count + head_flops(batch, width, config.vocab_size, input_grad)
-
-
-def load_pretrained(
-    checkpoint: str | Path,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    *,
-    revision: str | None = None,
-) -> Qwen3:
-    """Load a local safetensors checkpoint or a pinned Hub revision."""
-    from transformers import AutoConfig
-
-    config = AutoConfig.from_pretrained(
-        str(checkpoint),
-        revision=revision,
-        local_files_only=revision is None,
-        use_cache=False,
-    )
-    if not isinstance(config, Qwen3Config):
-        raise ValueError("Expected a dense Qwen3 checkpoint")
-    if quant := getattr(config, "quantization_config", None):
-        if not isinstance(quant, dict) or quant.get("quant_method") != "fp8":
-            raise ValueError("Qwen3 only supports FP8 checkpoint quantization")
-        if dtype != torch.bfloat16:
-            raise ValueError("Qwen3 FP8 requires BF16 activations")
-        model = fp8_model(config, torch.device(device), checkpoint, revision)
-    else:
-        model = Qwen3(config, device="meta", dtype=dtype)
-        model.load_safetensors(checkpoint, torch.device(device), revision=revision)
-    model.base_model_name_or_path = str(checkpoint)
-    if revision is not None:
-        model.base_model_revision = revision
-    return model.train()
-
-
-def build_qwen3(
-    name: str,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    directory: Path | None = None,
-) -> Qwen3:
-    device = torch.device(device)
-    preset = PRESETS[name]
-    if preset.fp8:
-        if dtype != torch.bfloat16:
-            raise ValueError("Qwen3 FP8 requires BF16 activations")
-        if device.type == "meta" and directory is None:
-            return fp8_model(preset.config(), device, preset.checkpoint)
-        if weights != "pretrained":
-            raise ValueError("Qwen3 FP8 requires pretrained weights")
-    if device.type != "meta":
-        require_training_gpu(device)
-    if weights == "pretrained":
-        if directory is not None:
-            return load_pretrained(directory, device, dtype)
-        return load_pretrained(
-            preset.checkpoint, device, dtype, revision=preset.revision
-        )
-    return Qwen3(preset.config(), device=device, dtype=dtype)

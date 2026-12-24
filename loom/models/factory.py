@@ -16,7 +16,7 @@ from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType
 from ..parallelism import Parallelism, SupportsContextParallel
-from .base import Model, ModelPreset
+from .base import BuildOptions, Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
 from .glm5.checkpoint import PRESETS as _glm5
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
@@ -111,6 +111,7 @@ def build_model(
     """
     if parallelism is not None:
         parallelism.validate_runtime()
+    preset = PRESETS.get(name)
     configs = ()
     if max_lora_rank is not None:
         if type(max_lora_rank) is not int or max_lora_rank < 1:
@@ -136,7 +137,6 @@ def build_model(
             raise ValueError(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
-        preset = PRESETS.get(name)
         defaults: dict[str, Any] = (
             {"train_mlp": preset.supports_mlp_lora} if preset else {}
         )
@@ -169,100 +169,32 @@ def build_model(
         if not directory.is_dir():
             raise ValueError(f"Expected a local checkpoint directory: {directory}")
     device = torch.device(device)
-    preset = PRESETS.get(name)
-    full_finetuning = False
-    if preset is not None and not lora_rank:
-        full_finetuning = preset.supports_full_finetuning
-        if not full_finetuning and device.type != "meta":
-            raise ValueError(f"{name} uses a frozen base and requires LoRA")
-    if (
-        preset is not None
-        and not preset.has_experts
-        and parallelism is not None
-        and parallelism.ep > 1
-    ):
-        raise ValueError(f"{name} has no experts and requires EP1")
     if ":" in name:
         model = _custom_model(name, device, dtype, weights)
-    elif name in _kimi_k2:
-        from .kimi_k2.loader import build_kimi_k2
-
-        model = build_kimi_k2(
-            _kimi_k2[name], device, dtype, weights, parallelism, directory
+    elif preset is not None:
+        if not preset.has_experts and parallelism is not None and parallelism.ep > 1:
+            raise ValueError(f"{name} has no experts and requires EP1")
+        full_finetuning = not lora_rank and preset.supports_full_finetuning
+        if not lora_rank and not full_finetuning and device.type != "meta":
+            raise ValueError(f"{name} uses a frozen base and requires LoRA")
+        model = preset.build(
+            BuildOptions(
+                device=device,
+                dtype=dtype,
+                weights=weights,
+                parallelism=parallelism,
+                directory=directory,
+                full_finetuning=full_finetuning,
+            )
         )
-    elif name in _kimi_k3:
-        from .kimi_k3.loader import build_kimi
-
-        model = build_kimi(
-            _kimi_k3[name], device, dtype, weights, parallelism, directory
-        )
-    elif name in _mistral5:
-        from .mistral5.loader import build_mistral5
-
-        model = build_mistral5(
-            _mistral5[name], device, dtype, weights, parallelism, directory
-        )
-    elif name in _glm5:
-        from .glm5.loader import build_glm5
-
-        model = build_glm5(
-            _glm5[name],
-            device,
-            dtype,
-            weights,
-            parallelism,
-            directory,
-            full_finetuning=full_finetuning,
-        )
-    elif name in _deepseek_v41:
-        from .deepseek_v41.loader import build_deepseek
-
-        model = build_deepseek(
-            _deepseek_v41[name], device, dtype, weights, parallelism, directory
-        )
-    elif name in _gpt_oss:
-        from .gpt_oss import build_gpt_oss
-
-        model = build_gpt_oss(
-            name,
-            device,
-            dtype,
-            weights,
-            train_base=not lora_rank,
-            parallelism=parallelism,
-            directory=directory,
-        )
-    elif name in _inkling2:
-        from .inkling2 import build_inkling2
-
-        model = build_inkling2(
-            name, device, dtype, weights, parallelism=parallelism, directory=directory
-        )
-    elif hybrid := _qwen3_5.get(name) or _qwen4.get(name):
-        from .qwen3_5.loader import build_hybrid
-
-        model = build_hybrid(
-            hybrid, device, dtype, weights, parallelism=parallelism, directory=directory
-        )
-    elif name in _muse_glimmer:
-        from .muse_glimmer.loader import build_muse_glimmer
-
-        model = build_muse_glimmer(
-            _muse_glimmer[name], device, dtype, weights, directory
-        )
-    elif name in _qwen3:
-        from .qwen3 import build_qwen3
-
-        model = build_qwen3(name, device, dtype, weights, directory=directory)
+        if full_finetuning:
+            excluded = model.full_finetuning_exclusions()
+            for param in model.parameters():
+                param.requires_grad_(param not in excluded)
     else:
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
-    if full_finetuning:
-        assert isinstance(model, Model)
-        excluded = model.full_finetuning_exclusions()
-        for param in model.parameters():
-            param.requires_grad_(param not in excluded)
     if num_adapters > 1 and not isinstance(model, Model):
         if "adapter_slots" not in signature(model.forward).parameters:
             raise ValueError(

@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .base import Model, ModelPreset
+from .base import BuildOptions, Model, ModelPreset
 
 if TYPE_CHECKING:
     from .factory import MODEL_NAMES, PRESETS, build_model
 
-__all__ = ["MODEL_NAMES", "PRESETS", "Model", "ModelPreset", "build_model"]
+__all__ = [
+    "MODEL_NAMES",
+    "PRESETS",
+    "BuildOptions",
+    "Model",
+    "ModelPreset",
+    "build_model",
+]
 
 
 def __getattr__(name: str) -> object:

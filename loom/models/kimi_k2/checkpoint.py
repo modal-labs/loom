@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import KimiK2
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -50,6 +54,19 @@ class KimiK2Config:
 class KimiK2Preset(ModelPreset):
     has_experts = True
     custom_tokenizer = True
+
+    def build(self, options: BuildOptions) -> KimiK2:
+        from .loader import load_weights
+        from .model import KimiK2
+
+        config = KimiK2Config()
+        return build_pretrained(
+            self,
+            options,
+            lambda: KimiK2(config, options.expert_range(config.n_routed_experts)),
+            load_weights,
+            require_blackwell=True,
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

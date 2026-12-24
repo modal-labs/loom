@@ -10,18 +10,14 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-import torch
 from torch import nn
 
 from loom.layers.lora_config import LoRAConfig
 from loom.models import PRESETS
 from loom.models.deepseek_v41.checkpoint import DeepseekV41Config, DeepseekV41Preset
-from loom.models.deepseek_v41.loader import build_deepseek
 from loom.models.deepseek_v41.model import DeepseekV41
 from loom.models.glm5.checkpoint import Glm5Preset
-from loom.models.glm5.loader import build_glm5
 from loom.models.glm5.model import Glm5
-from loom.parallelism import Parallelism
 
 type Routed = Glm5 | DeepseekV41
 type RoutedPreset = Glm5Preset | DeepseekV41Preset
@@ -65,21 +61,6 @@ def local_preset(directory: Path) -> RoutedPreset | None:
                 f"Local {name} config differs from the Loom preset in {field.name}"
             )
     return preset
-
-
-def build(
-    preset: RoutedPreset,
-    device: torch.device,
-    layout: Parallelism,
-    directory: Path | None = None,
-) -> Routed:
-    if isinstance(preset, Glm5Preset):
-        return build_glm5(
-            preset, device, torch.bfloat16, "pretrained", layout, directory
-        )
-    return build_deepseek(
-        preset, device, torch.bfloat16, "pretrained", layout, directory
-    )
 
 
 def trainable(model: Routed) -> dict[str, set[str]]:

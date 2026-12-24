@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import Glm5
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -68,6 +72,19 @@ class Glm5Config:
 class Glm5Preset(ModelPreset):
     has_experts = True
     variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+
+    def build(self, options: BuildOptions) -> Glm5:
+        from .loader import load_weights
+        from .model import Glm5
+
+        config = self.config(full_finetuning=options.full_finetuning)
+        return build_pretrained(
+            self,
+            options,
+            lambda: Glm5(config, options.expert_range(config.n_routed_experts)),
+            load_weights,
+            require_blackwell=True,
+        )
 
     @property
     def recurrent_chunk_size(self) -> int:
