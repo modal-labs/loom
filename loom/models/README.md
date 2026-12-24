@@ -91,7 +91,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
-| [GLM-5.4](glm5/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 218.0 / 232.2 | 16.92% | 1,362 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 206.5 / 230.3 | 18.41% | 1,482 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -318,18 +318,19 @@ FP32 master weights and AdamW moments per GPU to pinned host memory.
 
 At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 host.
 
-## GLM-5.4
+## GLM-5.4 ([#137](https://github.com/modal-labs/loom/pull/137))
 
-Loom loads [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) MXFP8 weights
-into BF16 for LoRA training on Blackwell. The decoder runs 28 middle layers
-twice, sharing weights and adapters. The second pass attends to selected
-keys from the first pass and its own 128-token window.
+On Blackwell, [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) LoRA training
+keeps routed experts in MXFP8 and quantizes their transposes on demand during
+backward. The decoder runs 28 middle layers twice, sharing weights and adapters.
+The second pass attends to selected keys from the first pass and its own
+128-token window.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.4 --weights pretrained --token-file glm.npz \
-    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 262144 \
+    --activation-checkpointing layer --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
 ```
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
