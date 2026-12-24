@@ -111,7 +111,7 @@ uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model gpt-oss-20b --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
 Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
@@ -125,11 +125,11 @@ BF16 experts.
 
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
-    --model qwen3-4b --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --model qwen3-4b --context-length 32768 --microbatch-tokens 65536
 
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3-8b --cp 2 --fsdp 2 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
 FP8 presets require pretrained weights, BF16 activations and LoRA. Loom
@@ -142,11 +142,11 @@ to 128 rows. Blackwell decodes each projection to BF16. Hopper uses PyTorch
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --cp 2 --fsdp 2 \
-    --context-length 65536 --microbatch-tokens 65536 --steps 2
+    --context-length 65536 --microbatch-tokens 65536
 
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
-    --context-length 65536 --microbatch-tokens 65536 --steps 2
+    --context-length 65536 --microbatch-tokens 65536
 ```
 
 The Qwen3.5, 3.6 and 3.8 presets share a hybrid decoder. Gated DeltaNet
@@ -163,7 +163,7 @@ stays local and routers stay frozen.
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen4-35b-a3b --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --context-length 32768 --microbatch-tokens 65536
 ```
 
 Qwen4 uses masked FA4 for the forward pass. On Blackwell it skips unselected
@@ -172,12 +172,7 @@ keys in the backward pass for long prefixes. Its frozen n-gram table takes
 
 ### Qwen4 full fine-tuning
 
-Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
-indexer selects key groups with a hard top-k, which gives it no gradient.
-
-For local BF16 experts, Loom saves one input row per token and rebuilds
-the rows for each selected expert during backward. It also replays the down
-projection from its BF16 input to compute router gradients.
+Full fine-tuning keeps the n-gram table and the attention indexer frozen.
 
 These runs use BF16 training with pretrained weights on eight B300s,
 FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
@@ -192,8 +187,7 @@ synthetic tokens in two microbatches per GPU. MFU includes AdamW.
 
 CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
 of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
-order. To reproduce the CP2 run, set `LOOM_HF_VOLUME` to the volume
-containing the pretrained cache.
+order.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
@@ -206,11 +200,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model inkling-2-mini --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --context-length 32768 --microbatch-tokens 65536
 
 LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --model inkling-2-small --cp 8 --ep 8 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
 Mini and Small use BF16 activations. LoRA adapts six attention projections,
