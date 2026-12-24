@@ -125,7 +125,8 @@ class NativeOperands:
                 *(
                     (id(t), t._version)
                     for weight in (bank.gate_up_proj, bank.down_proj)
-                    for t in _packed(weight).parts
+                    # A copy can bump only the wrapper's version.
+                    for t in (weight, *_packed(weight).parts)
                 ),
             )
 

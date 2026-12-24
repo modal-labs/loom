@@ -319,3 +319,39 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     assert draws and draws.stream_id == b.stream_id
     bank.grad_key = None
     assert operand(1).activation_rounding(1) is None
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("reload", ["state_dict", "copy"])
+def test_reloaded_expert_scales_reach_both_passes(reload: str) -> None:
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.rounding import RoundingKey
+
+    def bank(scale: int) -> ExpertBank:
+        experts = ExpertBank(128, 128, 2, weight_format=DType.MXFP8, device="cuda")
+        experts.grad_key = RoundingKey(3, experts.down_proj.device)
+        for weight in experts.parameters():
+            assert isinstance(weight, BlockScaledTensor)
+            weight.blocks.fill_(1)
+            weight.scales.fill_(scale)
+        return experts
+
+    experts = bank(127)
+    x = torch.ones(32, 128, device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0, 12, 32], device=x.device, dtype=torch.int32)
+
+    def project(pass_index: int) -> Tensor:
+        down = experts.operands(pass_index)[1]
+        assert isinstance(down, NativeMXFP8Weight)
+        return down.project(x, cu)
+
+    before = project(0)
+    assert torch.all(before == 128)
+    assert torch.equal(project(1), before)
+    updated = bank(130)
+    if reload == "state_dict":
+        experts.load_state_dict(updated.state_dict())
+    else:
+        experts.down_proj.copy_(updated.down_proj)
+    for visit in (0, 1):
+        assert torch.equal(project(visit), before * 8)
