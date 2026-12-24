@@ -73,9 +73,7 @@ def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
     grad = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
     cu = torch.tensor([0, 0, 59, 199, rows], device=device, dtype=torch.int32)
     base = torch.randn(experts, width, hidden, device=device, dtype=grad.dtype)
-    bank = NativeNVFP4Weight.prepare(
-        InklingPackedWeight.quantize(base, "nvfp4"), adjoint_mode="dynamic-rne"
-    )
+    bank = NativeNVFP4Weight.prepare(InklingPackedWeight.quantize(base, "nvfp4"))
     capacity = 3 * rows + 7
     slots = torch.randperm(capacity, device=device, dtype=torch.int32)[
         :rows

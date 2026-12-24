@@ -109,8 +109,8 @@ def _check_peer(
             down = NativeMXFP8Weight.prepare(packed_weight(h, i))
         else:
             packed_gu, packed_down = packed_weight(2 * i, h), packed_weight(h, i)
-            gu = NativeNVFP4Weight.prepare(packed_gu, adjoint_mode="dynamic-rne")
-            down = NativeNVFP4Weight.prepare(packed_down, adjoint_mode="dynamic-rne")
+            gu = NativeNVFP4Weight.prepare(packed_gu)
+            down = NativeNVFP4Weight.prepare(packed_down)
         options: _ActivationOptions = {}
         if biased:
             t -= 21 * rank
@@ -283,7 +283,7 @@ def _check_peer(
         prepared.close()
 
 
-def _check_owner_rounding(dev: torch.device, *, cached: bool) -> None:
+def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
     from ..weights.blockscaled import NativeNVFP4Weight
@@ -292,16 +292,18 @@ def _check_owner_rounding(dev: torch.device, *, cached: bool) -> None:
 
     group = dist.group.WORLD
     assert group is not None and group.size() == 2
-    key = RoundingKey(0xFEDCBA9876543210 + group.rank(), dev, rank=group.rank())
+    key = (
+        RoundingKey(0xFEDCBA9876543210 + group.rank(), dev, rank=group.rank())
+        if stochastic
+        else None
+    )
     # Slot 4 on rank 1 needs rank 0's key and expert index 1.
     ids = torch.tensor([[-1, -1, -1], [-1, 1, -1]], device=dev)
 
     def weight() -> NativeNVFP4Weight:
         x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
         return NativeNVFP4Weight.prepare(
-            InklingPackedWeight.quantize(x, "nvfp4"),
-            adjoint_mode="cached" if cached else "dynamic-sr",
-            grad_key=key,
+            InklingPackedWeight.quantize(x, "nvfp4"), grad_key=key
         )
 
     fresh = weight()
@@ -315,7 +317,6 @@ def _check_owner_rounding(dev: torch.device, *, cached: bool) -> None:
             assert isinstance(bank, NativeNVFP4Weight)
             restored = bank.for_backward()()
             assert restored.shape == (6, 256, 128)
-            assert (restored.cached_adjoint is not None) == cached
             actual = restored.materialize_adjoint()
             for source, result in (
                 (ref.qdata.mT, actual.qdata.mT),
@@ -328,8 +329,7 @@ def _check_owner_rounding(dev: torch.device, *, cached: bool) -> None:
                 home = source[1].view(torch.uint8).clone()
                 dist.broadcast(home, src=0)
                 assert torch.equal(result[1 + 3 * group.rank()].view(torch.uint8), home)
-        if not cached:
-            assert pool.generation == 0
+        assert pool.generation == 0
     finally:
         pool.close()
 
@@ -342,8 +342,8 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         # Reuse the same ranks and compiled kernels, with fresh buffers per case.
-        _check_owner_rounding(dev, cached=False)
-        _check_owner_rounding(dev, cached=True)
+        _check_owner_rounding(dev, stochastic=False)
+        _check_owner_rounding(dev, stochastic=True)
         _check_peer(dev)
         _check_peer(dev, biased="mxfp8")
         _check_peer(dev, biased="mxfp4")

@@ -302,8 +302,7 @@ def requantize_nvfp4_adjoint(
     Supply E*K*N draws from RoundingStream.ADJOINT_WEIGHT to stochastically
     round the decoded weights. Each Philox counter covers 16 weights.
     Replicated banks instead supply the owner's Philox key per slot.
-    Omitting the key uses the cached weight path's BF16 decoding and
-    nearest-even rounding.
+    Omitting the key uses BF16 decoding and nearest-even rounding.
     """
     values = forward_operand.qdata.mT
     scales = forward_operand.scale

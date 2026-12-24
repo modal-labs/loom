@@ -108,12 +108,7 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
     if isinstance(bank, ReloadableWeight):
         return _leaf(bank.dequantize())
     if isinstance(bank, NativeNVFP4Weight):
-        adjoint, scales = bank.cached_adjoint, bank.expert_scales
-        bank = replace(
-            bank,
-            cached_adjoint=_operand(adjoint) if adjoint is not None else None,
-            expert_scales=scales.clone() if scales is not None else None,
-        )
+        bank = replace(bank, expert_scales=bank.expert_scales.clone())
     if isinstance(bank, _NativeWeight):
         return replace(
             bank, forward_operand=_operand(bank.forward_operand), reload=None
@@ -137,13 +132,7 @@ def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
         if isinstance(src, NativeNVFP4Weight):
             assert isinstance(dst, NativeNVFP4Weight)
-            if src.expert_scales is not None:
-                assert dst.expert_scales is not None
-                dst.expert_scales.copy_(src.expert_scales)
-            if src.cached_adjoint is not None:
-                assert dst.cached_adjoint is not None
-                dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
-                dst.cached_adjoint.scale.copy_(src.cached_adjoint.scale)
+            dst.expert_scales.copy_(src.expert_scales)
     else:
         raise RuntimeError(
             "E-FSDP graph requires matching expert formats across layers"
@@ -182,11 +171,7 @@ class ExpertStaging:
                 assert isinstance(bank, _NativeWeight)
                 if isinstance(bank, NativeNVFP4Weight):
                     assert isinstance(buf, NativeNVFP4Weight)
-                    bank = replace(
-                        bank,
-                        cached_adjoint=buf.cached_adjoint,
-                        expert_scales=buf.expert_scales,
-                    )
+                    bank = replace(bank, expert_scales=buf.expert_scales)
                 return replace(bank, forward_operand=buf.forward_operand, reload=None)
             return buf
 

@@ -10,7 +10,7 @@ pytestmark = pytest.mark.gpu(sm=(100, 103))
 
 
 @pytest.mark.parametrize("n,k", [(32, 32), (160, 224), (256, 384)])
-def test_requantized_nvfp4_adjoint_matches_cached_bytes(n: int, k: int) -> None:
+def test_requantized_nvfp4_adjoint_matches_reference_bytes(n: int, k: int) -> None:
     from loom.kernels.moe.weights.blockscaled import _weight_operand
     from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.moe.weights.nvfp4_weight_cast import requantize_nvfp4_adjoint
@@ -25,14 +25,14 @@ def test_requantized_nvfp4_adjoint_matches_cached_bytes(n: int, k: int) -> None:
     ).view(torch.float8_e4m3fn)
     outer = torch.tensor([0.0, 0.000341, 2.75], device="cuda")
     bank = InklingPackedWeight(DType.NVFP4, values, scales, outer)
-    cached = _weight_operand(
+    ref = _weight_operand(
         InklingPackedWeight.quantize(bank.dequantize().mT, DType.MXFP8)
     )
     actual = requantize_nvfp4_adjoint(_weight_operand(bank), outer)
-    assert actual.shape == cached.shape
-    assert actual.qdata.stride() == cached.qdata.stride()
-    assert torch.equal(actual.qdata.view(torch.uint8), cached.qdata.view(torch.uint8))
-    assert torch.equal(actual.scale.view(torch.uint8), cached.scale.view(torch.uint8))
+    assert actual.shape == ref.shape
+    assert actual.qdata.stride() == ref.qdata.stride()
+    assert torch.equal(actual.qdata.view(torch.uint8), ref.qdata.view(torch.uint8))
+    assert torch.equal(actual.scale.view(torch.uint8), ref.scale.view(torch.uint8))
     # Both nibbles must preserve E2M1 negative zero through the E4M3 conversion.
     codes = torch.stack((values & 15, values >> 4), dim=-1).flatten(-2)
     assert (actual.qdata.view(torch.uint8)[codes == 8] == 0x80).all()

@@ -377,7 +377,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
         combined, outer[:, 0] * weight.expert_scales[experts], rtol=0, atol=0
     )
 
-    bank = NativeNVFP4Weight.prepare(weight, adjoint_mode="dynamic-rne")
+    bank = NativeNVFP4Weight.prepare(weight)
     y = bank.project(x, cu)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # E2M1 * E4M3 products fit exactly in BF16 up to the omitted outer scale.
@@ -420,10 +420,6 @@ def test_dynamic_weight_backward_storage_and_cuda_graph_replay(fmt: str) -> None
     assert bank.forward_operand.qdata.data_ptr() == packed.values.data_ptr()
     # This geometry has no scale-tile padding.
     assert bank.storage_bytes == packed.storage_bytes
-    if isinstance(bank, NativeNVFP4Weight):
-        cached = NativeNVFP4Weight.prepare(packed, adjoint_mode="cached")
-        assert bank.cached_adjoint is None
-        assert cached.storage_bytes - bank.storage_bytes == w.numel() * 33 // 32
 
     x = torch.randn(128, 256, dtype=w.dtype, device=device, requires_grad=True)
     dy = torch.randn(128, 128, dtype=w.dtype, device=device)
@@ -549,7 +545,7 @@ def test_native_shared_lora_precomputed_input(fmt: str) -> None:
     def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
         packed = InklingPackedWeight.quantize(noise((e, n, k)) / k**0.5, fmt)
         if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, adjoint_mode="dynamic-rne")
+            return NativeNVFP4Weight.prepare(packed)
         return NativeMXFP8Weight.prepare(packed)
 
     gate, down = bank(2 * i, h), bank(h, i)

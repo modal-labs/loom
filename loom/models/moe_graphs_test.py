@@ -70,18 +70,17 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
     bank = model.expert_banks()[0]
     assert isinstance(bank, NVFP4ExpertBank)
     bank.prepare_for_fsdp()
-    for config, mode in (
-        (loom.TrainingConfig(), "dynamic-sr"),
-        (loom.TrainingConfig(expert_grad_rounding="nearest"), "dynamic-rne"),
+    for config, stochastic in (
+        (loom.TrainingConfig(), True),
+        (loom.TrainingConfig(expert_grad_rounding="nearest"), False),
     ):
         model.configure_training(config)
-        assert (bank.grad_key is not None) == (mode == "dynamic-sr")
+        assert (bank.grad_key is not None) == stochastic
         # Preparing and reloading the packed views works on CPU without a GEMM.
         with patch.object(NativeNVFP4Weight, "_validate"):
             for operand in bank.operands():
                 for weight in (operand, operand.for_backward()()):
                     assert isinstance(weight, NativeNVFP4Weight)
-                    assert weight.adjoint_mode == mode
                     assert (weight.grad_key is None) == (bank.grad_key is None)
 
 

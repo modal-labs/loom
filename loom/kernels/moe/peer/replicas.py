@@ -319,10 +319,10 @@ class _Replicas:
     ) -> _NativeWeight:
         operand = bank.forward_operand
         parts = [operand.qdata.mT, operand.scale]
-        if isinstance(bank, NativeNVFP4Weight) and bank.expert_scales is not None:
+        if isinstance(bank, NativeNVFP4Weight):
             parts.append(bank.expert_scales)
         min_bytes = 0
-        sr = isinstance(bank, NativeNVFP4Weight) and bank.adjoint_mode == "dynamic-sr"
+        sr = isinstance(bank, NativeNVFP4Weight) and bank.grad_key is not None
         if sr:
             experts = bank.shape[0]
             if backward:
@@ -334,33 +334,16 @@ class _Replicas:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
                 min_bytes += _replica_bytes(8 * experts)
-        adjoint = (
-            bank.cached_adjoint
-            if backward and isinstance(bank, NativeNVFP4Weight)
-            else None
-        )
-        if adjoint is not None:
-            # Only the peer down projection may replay its forward GEMM
-            # to recover router gradients. For dX alone, transfer just the
-            # MXFP8 transpose and use its zero-copy view for shape metadata.
-            if key == "gate":
-                q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
-                adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeNVFP4Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
-            parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
         staged = self.stage(key, parts, defer=not backward, min_bytes=min_bytes)
         # Capture the owner's loader, never its transient gathered weights.
         reload = bank.for_backward()
         if isinstance(bank, NativeNVFP4Weight):
-            if adjoint is not None:
-                adjoint = replace(adjoint, qdata=staged[-2].mT, scale=staged[-1])
             bank = replace(
                 bank,
-                expert_scales=staged[2] if bank.expert_scales is not None else None,
-                cached_adjoint=adjoint,
-                _replica_rounding=staged[-1] if backward and sr else None,
+                expert_scales=staged[2],
+                _replica_rounding=staged[3] if backward and sr else None,
             )
         return replace(
             bank,
