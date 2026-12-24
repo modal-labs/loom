@@ -296,6 +296,12 @@ class PeerPlan:
         # stream, including writes to the separate score and route buffers.
         self.buffers[0][1].barrier()
 
+    def publish_returns(self, lora_rows: Tensor | None) -> None:
+        if lora_rows is None:
+            self.synchronize()
+        else:
+            self.stage(lora_rows)
+
     def return_rows(self, rows: int, width: int) -> Tensor:
         # The next GEMM writes the outgoing rows in place. Wait for peers
         # still reading this buffer from dispatch or the dW regather.

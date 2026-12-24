@@ -13,7 +13,8 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
-from loom.layers.moe import _project_source
+from loom.layers.mixed_lora import adapter_ends
+from loom.layers.moe import PartialMix, _project_source
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
@@ -415,13 +416,14 @@ def _replay_down_grad(
     cu: Tensor,
     bank: NativePeerWeight | Tensor,
     replay: tuple[Tensor | None, ...],
+    extra: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Replay W2 on its expert owner. Only a scalar per route travels back."""
     reduced, down_b, lora_cu, bias, operand, scales, outer = replay
     assert operand is not None
     plan = ctx.plan
     route = plan.route
-    route.stage(grad, scores)
+    route.stage(grad, scores, extra)
     residual = None
     if down_b is not None:
         assert reduced is not None
@@ -759,6 +761,7 @@ def native_peer_moe(
     down_bias: Tensor | None = None,
     ordered_bf16_sum: bool = False,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
+    mix: PartialMix | None = None,
 ) -> Tensor:
     """Run one routed layer. All ranks participate in each forward and backward."""
     activation = MoEActivation(activation)
@@ -773,6 +776,21 @@ def native_peer_moe(
         or not (x.device == ids.device == scores.device == gate_up.device)
     ):
         raise ValueError("peer inputs must match the prepared EP geometry")
+    if mix is not None:
+        experts = plan.experts_per_rank * plan.route.group.size()
+        if (
+            not isinstance(down, NativePeerWeight)
+            or not activation.gated
+            or gate_up_bias is not None
+            or down_bias is not None
+            or mix.shared.shape[1:] != x.shape
+            or mix.shared.dtype != x.dtype
+            or experts % mix.shared.size(0)
+        ):
+            raise ValueError(
+                "sampler mixing requires frozen block-scaled gated experts and "
+                "one BF16 shared output per sampler GPU"
+            )
 
     native = isinstance(gate_up, NativePeerWeight)
     gate_op = _PeerGateUp if native else BF16GateUp
@@ -817,6 +835,40 @@ def native_peer_moe(
     _return_slots[(triton.cdiv(source.numel(), 256),)](
         source, slots, source.numel(), plan.slots.stride, 256
     )
+
+    def mix_down(
+        act: Tensor,
+        reduced: Tensor | None = None,
+        down_b: Tensor | None = None,
+    ) -> Tensor:
+        from .partials import PartialDown
+
+        assert mix is not None
+        spans = None
+        if down_b is not None and adapter_slots is None:
+            down_b = down_b.unsqueeze(0)
+            spans = cu.new_full((1,), plan.tokens)
+        elif down_b is not None:
+            assert adapter_slots is not None
+            spans = adapter_ends(adapter_slots, down_b.size(0))
+        return PartialDown.apply(
+            act,
+            reduced,
+            down_b.to(x.dtype).contiguous() if down_b is not None else None,
+            scores.contiguous(),
+            mix.shared.contiguous(),
+            ids.contiguous(),
+            source,
+            dest,
+            slots,
+            cu,
+            adapter_slots,
+            spans,
+            down,
+            plan,
+            mix.scale,
+            activation.value,
+        )
 
     def project_down(
         act: Tensor,
@@ -863,7 +915,7 @@ def native_peer_moe(
         else:
             pre, _ = gate_op.apply(*gate_args)
             act, _ = expert_activation(pre, activation.value, plan.save_preactivation)
-        return project_down(act)
+        return project_down(act) if mix is None else mix_down(act)
 
     gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
     if adapter_slots is not None:
@@ -901,6 +953,7 @@ def native_peer_moe(
             activation.value,
             gate_up_bias,
             down_a.to(x.dtype),
+            mix is not None,
         )
     else:
         with torch.profiler.record_function("Gate/up projection"):
@@ -931,6 +984,8 @@ def native_peer_moe(
             reduced = FactorProjection.apply(
                 act.contiguous(), down_a.to(x.dtype), lora_cu
             )
+        if mix is not None:
+            return mix_down(act, reduced, down_b)
         if adapter_slots is None:
             residual = project_down_lora(reduced, down_b)
         else:

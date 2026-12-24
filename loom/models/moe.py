@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack
 from fnmatch import fnmatchcase
+from functools import reduce
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,6 +20,7 @@ from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.moe import (
     MoEPlan,
     MoEWorkspace,
+    PartialMix,
     build_moe_plan,
     gated_moe_flops,
     run_moe,
@@ -85,6 +87,8 @@ class GatedMLP(nn.Module):
 class SigmoidRouter(nn.Module):
     """Select experts with a correction bias, then normalize the unbiased scores."""
 
+    sampler_order = False
+
     def __init__(
         self, hidden: int, experts: int, top_k: int, scale: float = 1.0
     ) -> None:
@@ -101,11 +105,21 @@ class SigmoidRouter(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         cached = routes.experts if routes is not None else None
         chosen, ids = sigmoid_topk(
-            rows, self.weight, self.e_score_correction_bias, self.top_k, cached
+            rows,
+            self.weight,
+            self.e_score_correction_bias,
+            self.top_k,
+            cached,
+            sampler_order=self.sampler_order,
         )
         if routes is not None and cached is None:
             # Cache only the top-k probabilities and IDs, never full scores.
             routes.experts = (chosen.detach(), ids)
+        if self.sampler_order:
+            total = reduce(torch.add, chosen.unbind(-1))
+            total = torch.where(total > 0, total, 1.0)
+            unscaled = chosen * total.reciprocal().unsqueeze(-1)
+            return unscaled, ids
         return chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * self.scale, ids
 
 
@@ -226,13 +240,15 @@ class ExpertBank(BlockScaledModule):
         scores: Tensor,
         gate_up: cute_mlp.ExpertBank,
         down: cute_mlp.ExpertBank,
+        *,
+        mix: PartialMix | None = None,
     ) -> Tensor:
         factors, slots = (
             self.expert_lora.routed_factors(indices, plan.group)
             if self.expert_lora is not None
             else (None, None)
         )
-        if plan.ordered_bf16_sum:
+        if plan.ordered_bf16_sum and mix is None:
             # HF accumulates contributions in ascending expert order.
             indices, order = indices.sort(dim=1)
             scores = gather_scores(scores, order)
@@ -245,6 +261,7 @@ class ExpertBank(BlockScaledModule):
             down,
             lora=factors,
             adapter_slots=slots,
+            mix=mix,
         )
 
 

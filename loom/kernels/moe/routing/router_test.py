@@ -97,3 +97,54 @@ def test_frozen_sigmoid_router_replay(width: int, experts: int, k: int) -> None:
     (dx,) = torch.autograd.grad(scores, x, upstream)
     torch.testing.assert_close(dx, expected, rtol=0, atol=0)
     assert routes.experts is not None and not routes.experts[0].requires_grad
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu(sm=(100, 103)))]
+)
+def test_sampler_order_breaks_ties_and_normalizes_by_rank(device: str) -> None:
+    from loom.models.moe import LayerRouting, SigmoidRouter
+
+    torch.manual_seed(77)
+    width, experts, k = 512, 256, 8
+    router = SigmoidRouter(width, experts, k, 2.5).to(device).requires_grad_(False)
+    weight = torch.randn(experts // 2, width).repeat_interleave(2, 0) * width**-0.5
+    router.weight = torch.nn.Parameter(
+        weight.to(device, torch.bfloat16), requires_grad=False
+    )
+    router.e_score_correction_bias.fill_(-1.5)
+    router.sampler_order = True
+    x = torch.randn(257, width, device=device).bfloat16()
+    x[0], x[1] = torch.nan, 0
+    x.requires_grad_()
+    routes = LayerRouting()
+    scores, ids = router(x, routes)
+    assert routes.experts is not None
+    chosen = routes.experts[0]
+
+    assert ids[0].tolist() == ids[1].tolist() == list(range(k))
+    assert torch.equal(ids[:, 1::2], ids[:, ::2] + 1)
+    assert (chosen[1:].diff(dim=1) <= 0).all()
+    p = (x.detach()[1:].double() @ router.weight.double().T).sigmoid()
+    top = p.topk(k).values
+    torch.testing.assert_close(chosen[1:].double(), top, rtol=1e-5, atol=1e-7)
+
+    total = chosen[:, 0]
+    for i in range(1, k):
+        total = total + chosen[:, i]
+    assert torch.equal(scores[1:], (chosen * (1 / total)[:, None])[1:])
+    default = chosen / (chosen.sum(1, keepdim=True) + 1e-20)
+    assert not torch.equal(scores[1:], default[1:])
+
+    replayed, again = router(x, routes)
+    assert torch.equal(again, ids) and torch.equal(replayed[1:], scores[1:])
+    if device == "cuda":
+        alone, _ = router(x[5:6])
+        assert torch.equal(alone, scores[5:6])
+
+    y = x.detach()[1:].double().requires_grad_()
+    ref = (y @ router.weight.double().T).sigmoid().gather(1, ids[1:])
+    dy = torch.randn_like(scores[1:])
+    (expected,) = torch.autograd.grad(ref / ref.sum(1, keepdim=True), y, dy.double())
+    (dx,) = torch.autograd.grad(replayed[1:], x, dy)
+    assert (dx[1:] - expected).norm() < 0.01 * expected.norm()

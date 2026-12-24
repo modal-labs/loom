@@ -54,12 +54,16 @@ class PeerGateActivation(Function):
         activation: str,
         bias: Tensor | None,
         down_a: Tensor,
+        fp32_lora_delta: bool,
     ) -> tuple[Tensor, Tensor, Tensor]:
         with torch.profiler.record_function("Gate/up projection"):
             pre, shared = _dispatch_gate_up(x, low, source, cu, bank, plan, bias)
             gate_r, up_r = (t.contiguous() for t in shared.chunk(2, dim=-1))
-            gate = gemm(gate_r, gate_b.mT, cu_seqlens_m=lora_cu, tuned=False)
-            up = gemm(up_r, up_b.mT, cu_seqlens_m=lora_cu, tuned=False)
+            dtype = torch.float32 if fp32_lora_delta else None
+            gate, up = (
+                gemm(rows, b.mT, out_dtype=dtype, cu_seqlens_m=lora_cu, tuned=False)
+                for rows, b in ((gate_r, gate_b), (up_r, up_b))
+            )
         ctx.load_bank, ctx.plan, ctx.activation = bank.for_backward(), plan, activation
         with torch.profiler.record_function("Expert activation"):
             assert plan.save_preactivation is not None
@@ -108,7 +112,7 @@ class PeerGateActivation(Function):
                 rounding=rounding,
                 reuse_grad_lora=dr is not None,
             )
-            if dlow is not None and ctx.needs_input_grad[-1]:
+            if dlow is not None and ctx.needs_input_grad[-2]:
                 dda = gemm(dlow.T, act, cu_seqlens_k=lora_cu, tuned=False)
             del dr, act
         with torch.profiler.record_function("Gate/up projection backward"):
@@ -140,4 +144,4 @@ class PeerGateActivation(Function):
                 bank,
                 ctx.plan,
             )
-        return (dx, dlow, dgb, dub) + (None,) * 9 + (dda,)
+        return (dx, dlow, dgb, dub) + (None,) * 9 + (dda, None)

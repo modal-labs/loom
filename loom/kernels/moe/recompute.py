@@ -86,7 +86,6 @@ def _swiglu_save_preact(
     # Interleaved gate/up can exceed 2**31 elements even when size fits int32.
     valid = pair < 2 * size.to(tl.int64)
     g, u = tl.split(tl.load(Pre + pair, valid, 0).reshape(TILE, 2))
-    # Add LoRA in the projection dtype before evaluating SwiGLU in FP32.
     if Gate is not None:
         g = g + tl.load(Gate + idx, idx < size, 0)
         u = u + tl.load(Up + idx, idx < size, 0)

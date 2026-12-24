@@ -15,6 +15,7 @@ from ..moe import ExpertBank
 
 if TYPE_CHECKING:
     from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.layers.moe import PartialMix
 
 
 class MXFP8ExpertBank(ExpertBank):
@@ -95,9 +96,20 @@ class MXFP8ExpertBank(ExpertBank):
         return gate[repeat], down[repeat]
 
     def forward(
-        self, x: Tensor, indices: Tensor, scores: Tensor, *, repeat: bool = False
+        self,
+        x: Tensor,
+        indices: Tensor,
+        scores: Tensor,
+        *,
+        repeat: bool = False,
+        mix: PartialMix | None = None,
     ) -> Tensor:
-        if not repeat or self.grad_key is None:
+        if mix is None and (not repeat or self.grad_key is None):
             return super().forward(x, indices, scores)
-        assert self.moe_plan is not None
-        return self.run(self.moe_plan, x, indices, scores, *self.operands(repeat=True))
+        if self.moe_plan is None:
+            raise RuntimeError(
+                "Repeated or sampler-ordered expert execution requires a peer workspace"
+            )
+        return self.run(
+            self.moe_plan, x, indices, scores, *self.operands(repeat=repeat), mix=mix
+        )

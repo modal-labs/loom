@@ -18,6 +18,7 @@ from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
+from loom.layers.moe import PartialMix
 from loom.numerics import DType
 
 from ..base import run_layer
@@ -59,12 +60,15 @@ class MoE(SharedExpertMoE):
     def forward(
         self, x: Tensor, routing: LayerRouting, *, repeat: bool = False
     ) -> Tensor:
-        if not repeat:
+        if not repeat and not self.gate.sampler_order:
             return super().forward(x, routing)
         assert isinstance(self.experts, MXFP8ExpertBank)
         rows = x.flatten(0, 1)
         scores, ids = self.gate(rows, routing)
         shared = self.shared_experts(rows)
+        if self.gate.sampler_order:
+            mix = PartialMix(shared, self.gate.scale)
+            return self.experts(rows, ids, scores, repeat=repeat, mix=mix).view_as(x)
         return (shared + self.experts(rows, ids, scores, repeat=True)).view_as(x)
 
 

@@ -174,6 +174,21 @@ class MoEPlan:
         self._local_mlp = None
 
 
+@dataclass(frozen=True, slots=True)
+class PartialMix:
+    """Mix experts as a tensor-parallel sampler does, one GPU's experts at a time.
+
+    shared holds the BF16 shared-expert output of each sampler GPU, [gpus, tokens,
+    hidden]. Every GPU owns an equal range of consecutive experts. It sums their
+    weighted outputs in FP32 in route order, adds LoRA, applies scale and rounds
+    to BF16. Then it adds its shared output and rounds again. The all-reduce adds
+    the GPUs in rank order in FP32 and rounds once.
+    """
+
+    shared: Tensor
+    scale: float
+
+
 def build_moe_plan(
     device: torch.device | str,
     *,
@@ -242,6 +257,7 @@ def run_moe(
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
+    mix: PartialMix | None = None,
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
@@ -251,6 +267,7 @@ def run_moe(
     across experts. Pass A/B pairs for gate, up and down in that order,
     omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
     leading adapter axis and pass a nondecreasing slot ID per source token.
+    mix adds the shared expert too and requires EP with frozen packed experts.
     """
     if plan._local_mlp is None:
         raise RuntimeError("MoE plan is closed")
@@ -269,6 +286,8 @@ def run_moe(
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
     group = plan.group
+    if mix is not None and group is None:
+        raise ValueError("sampler mixing requires expert parallelism")
     grad = torch.is_grad_enabled()
     if group is not None and grad and not states.requires_grad:
         # A frozen source may still serve a remote owner. Every participant
@@ -282,7 +301,7 @@ def run_moe(
             states, gate_up, down, lora, adapter_slots, gated=plan.activation.gated
         )
     params = gate_up, down, gate_up_bias, down_bias, lora
-    if batch is not None and batch.replay is not None:
+    if batch is not None and batch.replay is not None and mix is None:
         output = batch.replay.run(
             plan, states, expert_ids, scores, adapter_slots, batch, *params
         )
@@ -306,6 +325,8 @@ def run_moe(
     assert peer is not None and pool is not None
     view = peer.for_tokens(states.size(0))
     view.save_preactivation = save
+    if mix is not None and save is None:
+        view.save_preactivation, view.replay_down = DType.BF16, False
     capture = current_capture()
     max_routes = (
         batch.max_tokens * expert_ids.size(1)
@@ -328,7 +349,9 @@ def run_moe(
         placement.replicas, pool, *params, reload=view.reload
     )
     if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
-        kernel = partial(native_peer_moe, gate_up=gate_up, down=down)
+        kernel = partial(native_peer_moe, gate_up=gate_up, down=down, mix=mix)
+    elif mix is not None:
+        raise ValueError("sampler mixing requires frozen experts")
     elif isinstance(gate_up, MXFP8TrainingWeight) and isinstance(
         down, MXFP8TrainingWeight
     ):

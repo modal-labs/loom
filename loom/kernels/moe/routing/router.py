@@ -112,6 +112,103 @@ def _router_topk(
 
 
 @triton.jit
+def _sampler_logits(
+    X: tl.tensor,
+    Weight: tl.tensor,
+    Out: tl.tensor,
+    rows: int,
+    stride: int,
+    EXPERTS: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+) -> None:
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    expert = tl.program_id(1) * BN + tl.arange(0, BN)
+    acc = tl.zeros([BM, BN], tl.float32)
+    for start in range(0, HIDDEN, BK):
+        k = start + tl.arange(0, BK)
+        x = tl.load(
+            X + row[:, None].to(tl.int64) * stride + k[None, :],
+            (row[:, None] < rows) & (k[None, :] < HIDDEN),
+            0.0,
+        )
+        w = tl.load(
+            Weight + expert[None, :] * HIDDEN + k[:, None],
+            (expert[None, :] < EXPERTS) & (k[:, None] < HIDDEN),
+            0.0,
+        )
+        acc = tl.dot(x, w, acc)
+    tl.store(
+        Out + row[:, None].to(tl.int64) * EXPERTS + expert[None, :],
+        acc,
+        (row[:, None] < rows) & (expert[None, :] < EXPERTS),
+    )
+
+
+@triton.jit
+def _sampler_topk(
+    Logits: tl.tensor,
+    Bias: tl.tensor,
+    Probs: tl.tensor,
+    Ids: tl.tensor,
+    EXPERTS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    K: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    expert = tl.arange(0, WIDTH)
+    left = expert < EXPERTS
+    x = tl.load(Logits + row * EXPERTS + expert, left, 0.0)
+    p = libdevice.rcp_rn(1.0 + tl.math.exp2(x * -1.4426950408889634))
+    key = tl.where(left, p + tl.load(Bias + expert, left, 0.0), -float("inf"))
+    key = tl.where(key == key, key, -1e30)
+    for i in tl.static_range(K):
+        best = tl.max(key, 0)
+        pick = tl.min(tl.where(left & (key == best), expert, EXPERTS), 0)
+        tl.store(Ids + row * K + i, pick)
+        tl.store(Probs + row * K + i, tl.sum(tl.where(expert == pick, p, 0.0), 0))
+        left = left & (expert != pick)
+        key = tl.where(left, key, -float("inf"))
+
+
+def _sampler_routes(
+    x: Tensor, weight: Tensor, bias: Tensor, k: int
+) -> tuple[Tensor, Tensor]:
+    (rows, hidden), experts = x.shape, weight.size(0)
+    logits = x.new_empty((rows, experts), dtype=torch.float32)
+    # The K tile and warp count select the sampler's tensor core instructions.
+    _sampler_logits[(triton.cdiv(rows, 128), triton.cdiv(experts, 128))](
+        x,
+        weight,
+        logits,
+        rows,
+        x.stride(0),
+        experts,
+        hidden,
+        128,
+        128,
+        64,
+        num_warps=8,
+        num_stages=3,
+    )
+    probs = logits.new_empty((rows, k))
+    ids = logits.new_empty((rows, k), dtype=torch.int64)
+    _sampler_topk[(rows,)](
+        logits,
+        bias,
+        probs,
+        ids,
+        experts,
+        next_power_of_2(experts),
+        k,
+        num_warps=1 if experts <= 256 else 4,
+    )
+    return probs, ids
+
+
+@triton.jit
 def _scatter_scores(
     grad: tl.tensor,
     indices: tl.tensor,
@@ -208,8 +305,11 @@ class _SigmoidTopK(Function):
         k: int,
         cached: tuple[Tensor, Tensor] | None,
         bias_on_logits: bool,
+        sampler_order: bool,
     ) -> tuple[Tensor, Tensor]:
-        if cached is None:
+        if cached is None and sampler_order:
+            probs, ids = _sampler_routes(x, weight, bias, k)
+        elif cached is None:
             # Match the uncached router on the first forward and reuse its
             # discrete choices for checkpoint recomputation.
             logits = router_projection(x, weight)
@@ -239,7 +339,7 @@ class _SigmoidTopK(Function):
     @staticmethod
     def backward(
         ctx: FunctionCtx, grad: Tensor, _ids: Tensor | None
-    ) -> tuple[Tensor, None, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None, None, None]:
         weight, probs, ids = ctx.saved_tensors
         # Sum only the nonzero contributions, in the dense GEMM's expert order.
         ids, order = ids.sort(1)
@@ -257,7 +357,7 @@ class _SigmoidTopK(Function):
             512,
             num_warps=2,
         )
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None, None, None
 
 
 def sigmoid_topk(
@@ -268,8 +368,13 @@ def sigmoid_topk(
     cached: tuple[Tensor, Tensor] | None = None,
     *,
     bias_on_logits: bool = False,
+    sampler_order: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
+    """Return selected sigmoid probabilities and IDs for a bias-corrected router.
+
+    With sampler_order, compute logits and probabilities with SGLang's rounding
+    and return the routes by descending score, with the lowest ID first on ties.
+    """
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
         raise ValueError("Expected router input [T,H], weights [E,H] and bias [E]")
     if (
@@ -283,10 +388,24 @@ def sigmoid_topk(
         and 1 <= k <= 16
         and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+        return _SigmoidTopK.apply(
+            x.contiguous() if sampler_order else x,
+            weight,
+            bias,
+            k,
+            cached,
+            bias_on_logits,
+            sampler_order,
+        )
+    if sampler_order and x.is_cuda and x.numel():
+        raise ValueError("The sampler's route order requires a frozen BF16 router")
     logits = router_projection(x, weight)
     scores = logits.sigmoid()
-    if cached is None:
+    if cached is None and sampler_order:
+        keys = (scores + bias).detach()
+        keys = keys.masked_fill(keys.isnan(), -1e30)
+        ids = keys.sort(descending=True, stable=True).indices[:, :k]
+    elif cached is None:
         keys = logits if bias_on_logits else scores
         ids = (keys.detach() + bias.detach()).topk(k, sorted=False).indices
     else:
