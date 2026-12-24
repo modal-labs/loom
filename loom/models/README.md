@@ -96,8 +96,11 @@ each layer for the backward pass. This reduces long-context memory usage.
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
-The whole-layer examples below use `modal_bench` on Blackwell. Set
-`LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
+The whole-layer examples below use `modal_bench` on Blackwell. By default,
+it runs one warmup step and times two steps. LoRA benchmarks use a learning
+rate of `1e-4`.
+
+Set `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
 root. Supply a [token file](../token_file.py) for each preset. For a shorter
 ShareGPT sample, run the following with the same model and CP degree.
 
@@ -229,8 +232,7 @@ use FA4 for older keys and merge the two ranges using their log normalizers.
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model deepseek-v4.1-flash --weights pretrained --token-file deepseek.npz \
-    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer
 ```
 
 Use the same preset for data preparation and training. The original Flash,
@@ -250,8 +252,7 @@ memory** for the MXFP8 Engram tables.
 ```bash
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model kimi-k2.6-nvfp4 --weights pretrained --token-file kimi-32k.npz \
-    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 131072 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
+    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 131072 --activation-checkpointing layer
 ```
 
 For 128K context, use a 128K token file.
@@ -267,7 +268,7 @@ computes input gradients in MXFP8.
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
     --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
     --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload
 ```
 
 K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
@@ -285,12 +286,12 @@ and offloads the other 85 (18.6 GiB per GPU in BF16).
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.3 --weights pretrained --token-file glm.npz \
     --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
-    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer
 
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
     --cp 4 --ep 4 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload
 ```
 
 For LoRA, both models keep routed experts in 128×128 FP8 blocks and decode
@@ -331,7 +332,7 @@ The second pass attends to selected keys from the first pass and its own
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.4 --weights pretrained --token-file glm.npz \
     --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
-    --activation-checkpointing layer --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer
 ```
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
@@ -340,11 +341,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 2 --ep 2 --microbatch-tokens 65536
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
-    --cp 8 --ep 8 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 98304
 ```
 
 [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
@@ -373,7 +374,7 @@ Glimmer benchmarks use one synthetic sequence per microbatch. The 16K and
 
 ```bash
 LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
-    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --model muse-glimmer-1.5 --weights pretrained \
     --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
     --activation-checkpointing layer
 ```

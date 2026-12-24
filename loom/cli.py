@@ -96,11 +96,13 @@ def _offload_fraction(value: str) -> float:
         ) from error
 
 
-def add_training_arguments(parser: argparse.ArgumentParser) -> None:
+def add_training_arguments(
+    parser: argparse.ArgumentParser, *, default_lora_lr: float = 1e-3
+) -> None:
     parser.add_argument(
         "--lr",
         type=float,
-        help="learning rate (default 1e-3 for LoRA, 1e-5 for full fine-tuning)",
+        help=f"learning rate (default {default_lora_lr:g} for LoRA, 1e-5 for full fine-tuning)",
     )
     parser.add_argument(
         "--head-chunk-size",

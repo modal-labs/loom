@@ -194,8 +194,7 @@ uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
 
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
-    --cp 2 --ep 2 --microbatch-tokens 131072 \
-    --warmup 1 --steps 2 --output result.json
+    --cp 2 --ep 2 --microbatch-tokens 131072 --output result.json
 ```
 
 Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. For offline runs, set `LOOM_HF_VOLUME` to a Modal Volume containing a Hugging Face Hub cache at its root. Loom mounts it read-only and requests 320 GiB of host RAM per full GB200 or B300 node.
