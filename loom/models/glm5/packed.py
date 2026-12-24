@@ -76,7 +76,7 @@ class MXFP8ExpertBank(ExpertBank):
                 (id(t), t._version)
                 for p in self.parameters(recurse=False)
                 if isinstance(p, BlockScaledTensor)
-                for t in p.parts
+                for t in (p, *p.parts)
             ),
         )
         if getattr(self, "_stamp", None) != stamp or not hasattr(self, "_prepared"):
