@@ -16,6 +16,7 @@ from loom.kernels.attention.recurrent.scan import document_offsets
 from loom.parallelism import ContextShard, ContiguousShard
 
 from .adapter_routing import AdapterRouting, use_adapter_routing
+from .context import TokenLayout
 from .gated_delta import GatedDeltaNet, _convolve, gated_norm
 from .linear import LoRALinear
 
@@ -71,23 +72,22 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         start = sum(widths[:rank])
         owned = slice(start, start + widths[rank])
         shard = ContiguousShard(
-            group, packed.position_ids[:, owned], packed, start, sum(widths), widths
+            group, packed.position_ids[:, owned], start, sum(widths), widths
         )
-        packed = None
+    layout = TokenLayout(packed, shard)
     local = x[:, owned].detach().to(device, torch.bfloat16).requires_grad_()
     with _deterministic_training():
         with torch.inference_mode():
-            prediction = layer(local, packed=packed, context_parallel=shard)
-        actual = layer(local, packed=packed, context_parallel=shard)
+            prediction = layer(local, layout)
+        actual = layer(local, layout)
         actual.backward(dy[:, owned].to(device))
         torch.testing.assert_close(actual.detach(), prediction, rtol=0, atol=0)
         # LoRA freezes the convolution. Check the saved SiLU preactivation
         # path against FLA, including the halo adjoint across the CP split.
         layer.conv1d.requires_grad_(False)
         # Nonzero RoPE offsets must not expose the preceding document's taps.
-        if packed is not None:
-            packed.position_ids.add_(11)
-        frozen = layer(local, packed=packed, context_parallel=shard)
+        packed.position_ids.add_(11)
+        frozen = layer(local, layout)
         (dx,) = torch.autograd.grad(frozen, local, dy[:, owned].to(device))
         layer.conv1d.requires_grad_(True)
         torch.testing.assert_close(frozen, actual, rtol=0, atol=0)
@@ -126,10 +126,10 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
     with _deterministic_training(), use_adapter_routing(routing):
         layer.recompute_gate = False
         with layer.in_proj_qkv.register_forward_hook(lambda *_: None):
-            ordinary = layer(local, packed=packed, context_parallel=shard)
+            ordinary = layer(local, layout)
             grads = torch.autograd.grad(ordinary, inputs, dy[:, owned].to(device))
         layer.recompute_gate = True
-        fast = layer(local, packed=packed, context_parallel=shard)
+        fast = layer(local, layout)
         actual_grads = torch.autograd.grad(fast, inputs, dy[:, owned].to(device))
     for got, want in zip((fast, *actual_grads), (ordinary, *grads), strict=True):
         assert (got.float() - want.float()).norm() < 0.015 * want.float().norm()
@@ -156,8 +156,9 @@ def _compare_packing(
         spans = document_zigzag_spans(lengths, group.size(), group.rank())
         owned = torch.cat([torch.arange(i, j, device=x.device) for i, j in spans])
         shard = ContextShard(
-            group, packed.position_ids[:, owned], packed, spans[0][0], sum(lengths)
+            group, packed.position_ids[:, owned], spans[0][0], sum(lengths)
         )
+        layout = TokenLayout(packed, shard)
         ids = (owned >= sum(lengths) - target).long()
         widths = tuple(n // group.size() for n in lengths)
         routing = AdapterRouting.from_documents(
@@ -167,9 +168,9 @@ def _compare_packing(
         docs = x.split(sizes, dim=1)
         rows = torch.cat([docs[i] for i in order], dim=1)[:, owned].requires_grad_()
         with use_adapter_routing(routing):
-            out = layer(rows, context_parallel=shard)
+            out = layer(rows, layout)
             with torch.no_grad():
-                scored = layer(rows, context_parallel=shard)
+                scored = layer(rows, layout)
             torch.testing.assert_close(out, scored, rtol=0, atol=0)
         return out[:, -widths[-1] :].detach()
 
@@ -181,7 +182,7 @@ def _compare_packing(
     ids = torch.ones(target, device=x.device, dtype=torch.long)
     packed = PackedDocuments.from_lengths((target,), x.device)
     with torch.no_grad(), use_adapter_routing(AdapterRouting.from_tokens(ids, ids, 2)):
-        full = layer(x[:, -target:], packed=packed)
+        full = layer(x[:, -target:], TokenLayout(packed))
     spans = document_zigzag_spans((target,), group.size(), group.rank())
     expected = torch.cat([full[:, i:j] for i, j in spans], dim=1)
     # CP and unsharded scans round their block boundaries differently.

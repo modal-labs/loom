@@ -17,9 +17,11 @@ from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.attention_test import reference_attention
 from loom.kernels.attention.relative.normalize import NormalizeProjections
 from loom.kernels.rounding import RoundingKey, RoundingStream
+from loom.layers.context import TokenLayout
 from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 
+from .._testing import process_group
 from .checkpoint import Inkling2Config, LoopConfig
 from .decoder import _Controller, _Norm
 from .model import Inkling2
@@ -43,8 +45,7 @@ def _decoder_attention() -> Generator[None]:
 def _check_packed_decoder(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(12)
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
-    try:
+    with process_group(rank, rendezvous) as group:
         config = replace(
             _small_config(), loop_config=None, sliding_window_size=4, rel_extent=4
         )
@@ -56,20 +57,19 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
             torch.randn(3, 32), torch.tensor([5, 7, 13]), torch.arange(16).expand(3, -1)
         )
         batch = Microbatch(ids, packed=packed, images=(None, image))
-        local = prepare_microbatch(batch, dist.group.WORLD)
+        layout = TokenLayout(documents=packed)
+        local = prepare_microbatch(batch, group)
         columns = local["images"].columns
         projection = model.decoder_layers()[0].attn.wq_du.weight.requires_grad_()
         with patch.object(MoE, "forward", lambda self, x, pass_index=0: x):
-            expected = model.forward_hidden(ids, packed=packed, images=batch._images)
+            expected = model.forward_hidden(ids, layout=layout, images=batch._images)
             # Offset positions cannot grant access to the preceding document.
             changed = ids.clone()
             changed[:, :4] += 1
-            other = model.forward_hidden(changed, packed=packed, images=batch._images)
+            other = model.forward_hidden(changed, layout=layout, images=batch._images)
             torch.testing.assert_close(expected[:, 4:], other[:, 4:], atol=0, rtol=0)
             actual = model.forward_hidden(
-                local["input_ids"],
-                context_parallel=local["context_parallel"],
-                images=local["images"],
+                local["input_ids"], layout=local["layout"], images=local["images"]
             )
             torch.testing.assert_close(actual, expected[:, columns])
             dy = torch.randn_like(expected)
@@ -77,8 +77,6 @@ def _check_packed_decoder(rank: int, rendezvous: str) -> None:
             (grad,) = torch.autograd.grad(actual, projection, dy[:, columns])
             dist.all_reduce(grad)
             torch.testing.assert_close(grad, reference)
-    finally:
-        dist.destroy_process_group()
 
 
 def test_segmented_cp_preserves_packed_attention_convolution_and_images(
@@ -169,7 +167,7 @@ def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
         model.configure_training(TrainingConfig(expert_grad_rounding="stochastic"))
         ids = torch.arange(7)[None]
         run.reset_mock()
-        model.backbone(ids, ids)
+        model.backbone(ids, TokenLayout.from_rows(ids))
         return [
             bank.activation_rounding(1).stream_id
             for call in run.call_args_list
@@ -199,20 +197,21 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
     # Keep the MLP message active without requiring packed expert weights.
     monkeypatch.setattr(MoE, "forward", lambda self, x, pass_index=0: x)
     ids = torch.randint(config.vocab_size, (1, 7))
-    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]])
+    packed = PackedDocuments.from_lengths((3, 4), "cpu")
+    layout = TokenLayout(documents=packed)
     queries = (
         decoder.middle_cycle_cross_pass_queries.requires_grad_(),
         decoder.middle_cycle_cross_pass_kv_queries.requires_grad_(),
     )
     with _decoder_attention():
-        expected = decoder(ids, positions)
+        expected = decoder(ids, layout)
         # Features replace normalized text rows unchanged, including their scale.
         features = torch.full((2, config.hidden_size), 0.25)
         indices = torch.tensor([1, 4])
-        images = ImageBatch(features, indices, positions.expand(3, -1, -1))
+        images = ImageBatch(features, indices, packed.position_ids.expand(3, -1, -1))
         first_layer = Mock(return_value=None)
         with decoder.layers[0].register_forward_pre_hook(first_layer):
-            decoder(ids, positions, images=images)
+            decoder(ids, layout, images=images)
         inputs = decoder.embed_norm(decoder.embed(ids))
         inputs[0, indices] = features
         torch.testing.assert_close(first_layer.call_args.args[1][0], inputs)
@@ -225,7 +224,7 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
             model.configure_training(TrainingConfig(activation_checkpointing=policy))
             calls = Mock(return_value=None)
             with projection.register_forward_pre_hook(calls):
-                actual = decoder(ids, positions)
+                actual = decoder(ids, layout)
                 torch.testing.assert_close(actual, expected)
                 torch.testing.assert_close(
                     torch.autograd.grad(actual, queries, dy), gradients
@@ -241,6 +240,6 @@ def test_loop_restarts_from_prefix_and_preserves_message_gradients(
             for name, param in decoder.named_parameters():
                 if name.endswith("down_weight"):
                     param.zero_()
-            repeated = decoder(ids, positions)
+            repeated = decoder(ids, layout)
             decoder.config = replace(config, loop_config=None)
-            torch.testing.assert_close(repeated, decoder(ids, positions))
+            torch.testing.assert_close(repeated, decoder(ids, layout))

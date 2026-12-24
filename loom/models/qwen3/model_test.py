@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
+from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from loom.adapters import AdapterSlot
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.context import TokenLayout
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
+from loom.models._testing import write_snapshot
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing, TrainingConfig
 
@@ -24,7 +26,6 @@ def _write_fp8_checkpoint(
     directory: Path, *, tied: bool = True
 ) -> dict[str, torch.Tensor]:
     from safetensors.torch import save_file
-    from transformers import Qwen3Config, Qwen3ForCausalLM
 
     config = Qwen3Config(
         hidden_size=256,
@@ -55,7 +56,14 @@ def _write_fp8_checkpoint(
             )
     if tied:
         del state["lm_head.weight"]
-    save_file(state, directory / "model.safetensors")
+        save_file(state, directory / "model.safetensors")
+    else:
+        # Place scales in a different shard from their weights.
+        write_snapshot(
+            directory,
+            scales={k: v for k, v in state.items() if k.endswith("_scale_inv")},
+            weights={k: v for k, v in state.items() if not k.endswith("_scale_inv")},
+        )
     return state
 
 
@@ -63,25 +71,7 @@ def _write_fp8_checkpoint(
 def test_fp8_checkpoints_preserve_components_with_lora(
     tmp_path: Path, tied: bool
 ) -> None:
-    from safetensors.torch import save_file
-
     state = _write_fp8_checkpoint(tmp_path, tied=tied)
-    if not tied:
-        # Place scales in a different shard from their weights.
-        index = {
-            k: "scales.safetensors"
-            if k.endswith("_scale_inv")
-            else "weights.safetensors"
-            for k in state
-        }
-        (tmp_path / "model.safetensors").unlink()
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": index})
-        )
-        for shard in set(index.values()):
-            save_file(
-                {k: v for k, v in state.items() if index[k] == shard}, tmp_path / shard
-            )
     model = load_pretrained(tmp_path, "cpu", torch.bfloat16)
     assert model.fp8 and not any(p.requires_grad for p in model.parameters())
     model.attach_adapters((LoRAConfig(4),))
@@ -126,7 +116,6 @@ def test_qwen3_presets(name: str, parameters: int, tied: bool) -> None:
 
 @reference_attention()
 def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
-    from transformers import Qwen3Config, Qwen3ForCausalLM
 
     torch.manual_seed(17)
     config = Qwen3Config(
@@ -194,7 +183,7 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     actual = model(
         ids,
         adapter_slots=torch.tensor([[0, 0, 0, 1, 1, 1, 1]]),
-        packed=PackedDocuments.from_lengths((3, 4), "cpu"),
+        layout=TokenLayout(documents=PackedDocuments.from_lengths((3, 4), "cpu")),
     )
     actual.square().sum().backward()
     torch.testing.assert_close(actual, expected)
@@ -205,8 +194,6 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
 @pytest.mark.gpu(sm_min=90)
 @_deterministic_training()
 def test_fused_attention_matches_qwen3() -> None:
-    from transformers import Qwen3Config
-
     from loom._testing import hf_lora_reference
 
     torch.manual_seed(43)
@@ -250,7 +237,13 @@ def test_fused_attention_matches_qwen3() -> None:
         position_embeddings=stock_tables,
         attention_mask=mask,
     )
-    fused = layer.self_attn(layer.input_layernorm(x), tables, None, None)
+    layout = TokenLayout.from_rows(x)
+    rows = x.flatten(0, 1)[None]
+    fused = layer.self_attn(
+        layer.input_layernorm(rows),
+        model.backbone.rotary_emb(rows, layout.position_ids),
+        layout,
+    ).view_as(x)
 
     def gradients(
         output: torch.Tensor, layer: torch.nn.Module
@@ -270,8 +263,6 @@ def test_fused_attention_matches_qwen3() -> None:
 
 
 def test_bf16_qwen3_matches_stock_forward_and_gradients() -> None:
-    from transformers import Qwen3Config
-
     from loom._testing import random_hf_model
 
     torch.manual_seed(305)

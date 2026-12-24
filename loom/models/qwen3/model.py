@@ -22,10 +22,9 @@ from ..snapshot import load_decoder_weights
 from .dense import MLP, Qwen3Attention, RMSNorm
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing, TrainingConfig
 
 
@@ -50,25 +49,18 @@ class Qwen3Backbone(nn.Module):
             ),
         )
         self.norm = norm()
-        self.rotary_emb = RotaryEmbedding(config, device)
+        self.rotary_emb = RotaryEmbedding(config, device, full_width=True)
 
     def forward(
         self,
         ids: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         checkpointing: ActivationCheckpointing | None,
     ) -> Tensor:
-        if cp is not None:
-            positions = cp.position_ids
-        elif packed is not None:
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(ids.size(-1), device=ids.device)[None, :]
         x = self.embed_tokens(ids)
-        tables = self.rotary_emb(x, positions)
+        tables = self.rotary_emb(x, layout.position_ids)
         for layer in self.layers:
-            x = run_layer(checkpointing, layer, x, tables, packed, cp)
+            x = run_layer(checkpointing, layer, x, tables, layout)
         return self.norm(x)
 
 
@@ -103,17 +95,15 @@ class Qwen3(Model):
             return value.float()
         return value
 
-    def forward_hidden(
+    def _forward_hidden(
         self,
         input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+        layout: TokenLayout,
+        images: ImageBatch | None,
     ) -> Tensor:
         if images is not None:
             raise ValueError(f"{type(self).__name__} does not support image features")
-        return self.model(input_ids, packed, context_parallel, self.checkpointing)
+        return self.model(input_ids, layout, self.checkpointing)
 
     @property
     def fp8(self) -> bool:

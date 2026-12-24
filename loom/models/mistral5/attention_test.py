@@ -4,15 +4,14 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.kernels.attention.sparse.mqa import sparse_mqa
-from loom.parallelism import ContextShard
+from loom.layers.context import TokenLayout
 
+from .._testing import process_group, zigzag_shard
 from .attention import Attention, Indexer
 from .checkpoint import Mistral5Config
 
@@ -42,7 +41,7 @@ def test_sparse_mqa_packing() -> None:
     x = torch.randn(39, 32)
     lengths = (2, 31, 6)
     expected = torch.cat([_dense(layer, doc) for doc in x.split(lengths)])
-    y = layer(x[None], PackedDocuments.from_lengths(lengths, "cpu"))
+    y = layer(x[None], TokenLayout(PackedDocuments.from_lengths(lengths, "cpu")))
     torch.testing.assert_close(y[0], expected)
 
 
@@ -91,33 +90,24 @@ def test_indexer_ties_and_document_offsets(heads: int) -> None:
 def _cp_worker(rank: int, url: str) -> None:
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=url, rank=rank, world_size=2)
-    try:
+    with process_group(rank, url, "nccl") as group:
         torch.manual_seed(135)
-        group = dist.group.WORLD
-        assert group is not None
         # Only the outer rank needs pruning. Both must exchange index keys.
         lengths = (36, 2600, 128)
         packed = PackedDocuments.from_lengths(lengths, "cuda")
-        spans = document_zigzag_spans(lengths, 2, rank)
-        owned = torch.cat([torch.arange(i, j, device="cuda") for i, j in spans])
-        cp = ContextShard(
-            group, packed.position_ids[:, owned], packed, spans[0][0], sum(lengths)
-        )
+        owned, layout = zigzag_shard(packed, group)
         with _deterministic_training():
             layer = Attention(Mistral5Config(hidden_size=256)).bfloat16().cuda()
             x = torch.randn(1, sum(lengths), 256).bfloat16().cuda().requires_grad_()
             dy = torch.randn_like(x)
-            full = layer(x, packed)
+            full = layer(x, TokenLayout(packed))
             (dx,) = torch.autograd.grad(full, x, dy)
             local = x[:, owned].detach().requires_grad_()
-            part = layer(local, cp=cp)
+            part = layer(local, layout)
             (grad,) = torch.autograd.grad(part, local, dy[:, owned])
             torch.testing.assert_close(part, full[:, owned], rtol=0, atol=0)
             ref = dx[:, owned].float()
             assert (grad.float() - ref).norm() < 0.02 * ref.norm()
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))

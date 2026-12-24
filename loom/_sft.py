@@ -205,6 +205,7 @@ def train_step(
             batch,
             context_group,
             pad_token_id=getattr(model, "pad_token_id", 0),
+            model=model,
         )
         for batch in microbatches
     ]

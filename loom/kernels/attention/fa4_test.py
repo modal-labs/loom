@@ -10,6 +10,7 @@ from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.fa4 import _window_size, fa4_attention
 from loom.kernels.attention.relative.attention import relative_attention
+from loom.layers.context import TokenLayout
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.token_file import RaggedRows, file_microbatches
@@ -272,15 +273,17 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     baseline = file_microbatches(
         rows, [(n,) for n in lengths], 0, 512, "cuda", widths=physical
     )
+    assert pack.packed is not None
+    layout = TokenLayout(pack.packed)
     with torch.no_grad():
-        logits = model(pack.input_ids, packed=pack.packed)
+        logits = model(pack.input_ids, layout=layout)
         expected = torch.cat([separate(b.input_ids) for b in baseline], dim=1)
         assert (
             logits.float() - expected.float()
         ).norm() / expected.float().norm() < 0.03
         altered = pack.input_ids.clone()
         altered[:, : physical[0]] = 41
-        new = model(altered, packed=pack.packed)
+        new = model(altered, layout=layout)
         torch.testing.assert_close(
             logits[:, physical[0] :], new[:, physical[0] :], atol=0, rtol=0
         )

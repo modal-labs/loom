@@ -19,7 +19,7 @@ from loom.kernels.attention.sparse.mla import sparse_mla
 from loom.kernels.grouped_linear import grouped_linear
 from loom.kernels.moe.routing.router import router_projection
 from loom.layers.adapter_routing import current_adapter_routing
-from loom.layers.context import SegmentedShard, history_positions
+from loom.layers.context import SegmentedShard, TokenLayout
 from loom.layers.linear import LoRALinear, project_lora_a
 from loom.numerics import DType
 from loom.tracing import adapter_range
@@ -27,7 +27,6 @@ from loom.tracing import adapter_range
 from .checkpoint import DeepseekV41Config
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
 
     from .model import LayerRouting
@@ -69,48 +68,37 @@ class Sequence:
     def prepare(
         cls,
         ids: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         c: DeepseekV41Config,
         *,
         has_images: bool = False,
     ) -> Sequence:
+        layout.validate(ids)
         batch, length = ids.shape
-        if cp is not None:
-            if cp.contiguous_lengths[cp.group.rank()] != length:
-                raise ValueError("DeepSeek requires contiguous context shards")
-            packed = cp.packed
-            if cp.group.size() == 1:
-                cp = None
-        full = length if cp is None else cp.global_length
-        start = 0 if cp is None else cp.start
-        if packed is not None:
-            if batch != 1 or sum(packed.physical_lengths) != full:
-                raise ValueError("Packed documents must cover one complete row")
-            pos = packed.position_ids
-            documents = packed.physical_lengths
-            if isinstance(cp, SegmentedShard):
-                rank = cp.group.rank()
-                query_ranges = tuple(
-                    (rank * n, (rank + 1) * n) for n in cp.document_widths
-                )
-            else:
-                ranges = []
-                for size in documents:
-                    # Each packed document has its own causal coordinate system.
-                    ranges.append(
-                        (min(size, max(0, start)), max(0, min(size, start + length)))
-                    )
-                    start -= size
-                query_ranges = tuple(ranges)
+        if (
+            layout.cp is not None
+            and layout.cp.contiguous_lengths[layout.cp.group.rank()] != length
+        ):
+            raise ValueError("DeepSeek requires contiguous context shards")
+        start = 0 if layout.cp is None else layout.cp.start
+        documents = layout.documents.physical_lengths
+        if isinstance(layout.cp, SegmentedShard):
+            rank = layout.cp.group.rank()
+            query_ranges = tuple(
+                (rank * n, (rank + 1) * n) for n in layout.cp.document_widths
+            )
         else:
-            pos = torch.arange(full, device=ids.device).expand(batch, -1)
-            documents = (full,) * batch
-            query_ranges = ((start, start + length),) * batch
-        local = pos if cp is None else cp.position_ids
-        history_pos = history_positions(local, packed, cp)
-        halo = c.sliding_window - 1 if cp is not None else 0
-        history = HaloExchange(cp, halo)
+            ranges = []
+            for size in documents:
+                # Each packed document has its own causal coordinate system.
+                ranges.append(
+                    (min(size, max(0, start)), max(0, min(size, start + length)))
+                )
+                start -= size
+            query_ranges = tuple(ranges)
+        history_pos = layout.history_positions()
+        halo = c.sliding_window - 1 if layout.cp is not None else 0
+        history = HaloExchange(layout.cp, halo)
         indices = history.indices(ids.device)
         if indices is not None:
             last = indices.int().view_as(ids)
@@ -127,14 +115,14 @@ class Sequence:
         return cls(
             ids,
             history_pos,
-            cp,
+            layout.cp,
             documents,
             query_ranges,
             window,
             history,
-            _table(local, c, compressed=False),
-            _table(local, c, compressed=True),
-            pos,
+            _table(layout.position_ids, c, compressed=False),
+            _table(layout.position_ids, c, compressed=True),
+            layout.documents.position_ids,
             ids == c.image_token_id if has_images else None,
         )
 
@@ -185,7 +173,6 @@ class Compressor(nn.Module):
         self.norm = nn.RMSNorm(c.head_dim, eps=c.rms_norm_eps)
 
     def forward(self, x: Tensor, seq: Sequence) -> tuple[Tensor, Tensor]:
-        cp = seq.cp
         # Gather projections before pooling. A CP cut can bisect a pair,
         # and an odd document's final token must never pair with the next one.
         if self.wgate is not None:
@@ -193,19 +180,19 @@ class Compressor(nn.Module):
             gate = router_projection(x, self.wgate.weight)
         else:
             value, gate = self.wkv(x).chunk(2, dim=-1)
-        if cp is not None:
+        if seq.cp is not None:
             value, gate = gather_kv(
                 value.unsqueeze(-2),
                 gate.unsqueeze(-2),
-                cp.contiguous_lengths,
-                cp.sequence_layout,
-                ((0, cp.global_length),),
-                cp.group,
+                seq.cp.contiguous_lengths,
+                seq.cp.sequence_layout,
+                ((0, seq.cp.global_length),),
+                seq.cp.group,
             )
             value, gate = value.squeeze(-2), gate.squeeze(-2)
         value, gate = value.flatten(0, 1), gate.flatten(0, 1)
         pos = seq.global_positions.flatten()
-        world = cp.group.size() if isinstance(cp, SegmentedShard) else 1
+        world = seq.cp.group.size() if isinstance(seq.cp, SegmentedShard) else 1
         order = _compression_order(seq.documents, world, self.ratio, x.device)
         if order is not None:
             value = value.index_select(0, order)

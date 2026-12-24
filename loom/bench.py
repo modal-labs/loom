@@ -745,11 +745,10 @@ def _benchmark(
                     batch["adapter_slots"], batch["input_ids"], args.num_adapters
                 )
             )
-            options = {"packed": batch["packed"]} if batch["packed"] is not None else {}
-            if context_group is not None:
-                options["context_parallel"] = batch["context_parallel"]
             with torch.no_grad(), use_adapter_routing(routing):
-                counts.append(count_expert_rows(batch["input_ids"], **options))
+                counts.append(
+                    count_expert_rows(batch["input_ids"], layout=batch["layout"])
+                )
         local["expert_rows_by_layer"] = torch.stack(counts).sum(0).tolist()
     if args.trace_dir:
         from .tracing import capture_trace

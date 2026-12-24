@@ -195,9 +195,7 @@ def _multi_lora(
             ids = inputs["input_ids"]
             slots = torch.zeros_like(ids)
             slots[:, ids.size(1) // 2 :] = 1
-            second = trainer.model(
-                ids, adapter_slots=slots, context_parallel=inputs["context_parallel"]
-            )
+            second = trainer.model(ids, adapter_slots=slots, layout=inputs["layout"])
             return chunk.logprobs.sum() + second.float().square().sum()
 
         def backward() -> torch.Tensor:

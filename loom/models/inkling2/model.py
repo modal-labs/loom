@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
@@ -21,11 +20,10 @@ from .checkpoint import IMAGE_TOKEN_ID, Inkling2Config
 from .decoder import Decoder, _Layer
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.layers.linear import LoRALinear
     from loom.layers.moe import MoEWorkspace
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -101,27 +99,15 @@ class Inkling2(RoutedModel):
             "expert_projection_weight_gradients": False,
         }
 
-    def forward_hidden(
+    def _forward_hidden(
         self,
         input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+        layout: TokenLayout,
+        images: ImageBatch | None,
     ) -> Tensor:
         if self.expert_parallel is not None and not self.peer_tokens_per_rank:
             raise RuntimeError("reserve the peer workspace before the first forward")
-        if context_parallel is not None:
-            positions = context_parallel.position_ids
-        elif packed is not None:
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(
-                input_ids.size(1), device=input_ids.device
-            ).expand_as(input_ids)
-        return self.backbone(
-            input_ids, positions, context_parallel, packed, images=images
-        )
+        return self.backbone(input_ids, layout, images=images)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         c = self.backbone.config

@@ -11,15 +11,12 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.recurrent.kda import KDAState
-from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context
-from .context import contiguous_context
 from .gated_delta import delta_scan, gated_norm
 from .linear import Linear, linear_flops, project_attention_qkv
 
 if TYPE_CHECKING:
-    from ..engine import PackedDocuments
-    from ..parallelism import ContextShard
+    from .context import TokenLayout
 
 
 class KDAConfig(Protocol):
@@ -73,23 +70,13 @@ class KDA(nn.Module):
     def forward(
         self,
         x: Tensor,
+        layout: TokenLayout,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
         states: list[KDAState] | None = None,
     ) -> Tensor:
-        layout = contiguous_context(context_parallel)
-        out = self._contiguous(layout.to_contiguous(x), packed, layout.shard, states)
-        return layout.restore(out)
-
-    def _contiguous(
-        self,
-        x: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-        states: list[KDAState] | None,
-    ) -> Tensor:
-        packed = context_documents(x, packed, cp)
+        layout = layout.contiguous()
+        x = layout.to_contiguous(x)
+        layout.validate(x)
         qkv = torch.cat(
             project_attention_qkv(x, (self.q_proj, self.k_proj, self.v_proj)), -1
         )
@@ -110,13 +97,12 @@ class KDA(nn.Module):
             self.dt_bias,
             self.dim,
             self.dim,
-            packed,
-            cp,
+            layout,
             lower_bound=self.lower_bound,
             state=states[0] if states else None,
         )
         if self.recompute_gate and torch.is_grad_enabled():
-            return checkpoint(
+            y = checkpoint(
                 self._output,
                 x,
                 out,
@@ -124,7 +110,9 @@ class KDA(nn.Module):
                 preserve_rng_state=False,
                 context_fn=checkpoint_adapter_context,
             )
-        return self._output(x, out)
+        else:
+            y = self._output(x, out)
+        return layout.restore(y)
 
     def _output(self, x: Tensor, out: Tensor) -> Tensor:
         if hasattr(self, "g_proj"):

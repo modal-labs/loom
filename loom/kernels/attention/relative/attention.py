@@ -257,7 +257,6 @@ def relative_attention(
         cp = context_parallel
         lengths = cp.contiguous_lengths
         rank = cp.group.rank()
-        documents = cp.packed.physical_lengths if cp.packed is not None else None
         ((span, pairs),) = query_regions(
             lengths, rank, cp.sequence_layout, documents, window, kv_alignment=128
         )

@@ -9,9 +9,11 @@ import torch.distributed as dist
 from torch import Tensor
 
 from loom._testing import build_test_gpt_oss
+from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import linear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
+from loom.layers.context import TokenLayout
 from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.parallelism import ContextShard
 
@@ -46,11 +48,15 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
     )
     try:
         assert dist.group.WORLD is not None
-        shard = ContextShard(dist.group.WORLD, pos, None, 0, 32)
+        shard = ContextShard(dist.group.WORLD, pos, 0, 32)
 
         def run() -> tuple[Tensor, ...]:
             with use_adapter_routing(routing):
-                y = attention(x, model.backbone.rotary_emb(x, pos), None, shard)
+                y = attention(
+                    x,
+                    model.backbone.rotary_emb(x, pos),
+                    TokenLayout(PackedDocuments((32,), pos), shard),
+                )
             return (y.detach(), *torch.autograd.grad(y, (x, *params), probe))
 
         with patch.object(linear, "adapter_range", wraps=linear.adapter_range) as spans:

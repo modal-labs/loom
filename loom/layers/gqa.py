@@ -12,8 +12,7 @@ from loom.layers.linear import Linear
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
 
 type Rotary = tuple[Tensor, Tensor]
@@ -22,7 +21,9 @@ type Rotary = tuple[Tensor, Tensor]
 class RotaryEmbedding(nn.Module):
     """Split-half tables shared by all layers in a microbatch."""
 
-    def __init__(self, config: PretrainedConfig, device: torch.device) -> None:
+    def __init__(
+        self, config: PretrainedConfig, device: torch.device, *, full_width: bool
+    ) -> None:
         super().__init__()
         params = config.rope_parameters
         # Match checkpoint initialization on CPU and random initialization
@@ -40,8 +41,8 @@ class RotaryEmbedding(nn.Module):
             else:
                 raise ValueError(f"Unsupported rotary embedding {params['rope_type']}")
         # Fused RMSNorm + RoPE uses the table width as its rotary prefix.
-        # GPT-OSS's joint Q/K kernel consumes one value per pair instead.
-        if config.model_type in ("qwen3", "muse_glimmer_text"):
+        # Joint Q/K rotation consumes one value per pair.
+        if full_width:
             freq = freq.repeat(2)
         self.inv_freq = nn.Buffer(freq, persistent=False)
 
@@ -83,26 +84,18 @@ class Attention(nn.Module):
     def project(self, x: Tensor, tables: Rotary) -> tuple[Tensor, Tensor, Tensor]:
         raise NotImplementedError
 
-    def forward(
-        self,
-        x: Tensor,
-        tables: Rotary,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-    ) -> Tensor:
+    def forward(self, x: Tensor, tables: Rotary, layout: TokenLayout) -> Tensor:
         q, k, v = self.project(x, tables)
-        return self.o_proj(self.attend(q, k, v, packed, cp).flatten(-2))
+        return self.o_proj(self.attend(q, k, v, layout).flatten(-2))
 
-    def attend(
-        self,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-    ) -> Tensor:
-        if q.device.type == "cpu" and cp is None and packed is None:
-            return self._eager(q, k, v)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, layout: TokenLayout) -> Tensor:
+        if q.device.type == "cpu" and layout.cp is None:
+            lengths = layout.documents.physical_lengths
+            if q.size(0) == 1 and len(set(lengths)) == 1:
+                # Restore independent rows for the rectangular CPU reference.
+                shape = (len(lengths), lengths[0])
+                rows = (t.reshape(*shape, *t.shape[2:]) for t in (q, k, v))
+                return self._eager(*rows).reshape_as(q)
 
         from loom.kernels.attention.cp.causal import context_parallel_attention
 
@@ -110,8 +103,8 @@ class Attention(nn.Module):
             q,
             k,
             v,
-            group=cp.group if cp else None,
-            packed=cp.packed if cp else packed,
+            group=layout.cp.group if layout.cp else None,
+            packed=layout.documents,
             sliding_window=self.sliding_window,
             sinks=self.sinks,
         )

@@ -154,6 +154,9 @@ def miles_logits(
             rows = batch["row_indices"].flatten()
             order = rows.masked_fill(rows < 0, len(rows)).argsort(stable=True)
             logits = logits.flatten(0, 1).index_select(0, order).view_as(logits)
+        if inputs.packed is None:
+            # BSHD callers expect their original independent rows back.
+            logits = logits.reshape(*inputs.input_ids.shape, -1)
         yield logits
 
 

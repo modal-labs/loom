@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
@@ -13,6 +12,7 @@ from loom.engine import PackedDocuments
 from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.parallelism import ContiguousShard
 
+from .._testing import process_group
 from .attention import ShortConv, _convolve, _DynamicConv
 
 
@@ -20,16 +20,9 @@ def _check_halo(rank: int, init: str, world: int) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(42)
     torch.use_deterministic_algorithms(True)
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=world,
-        init_method=init,
-        timeout=timedelta(seconds=20),
-    )
-    try:
-        group = dist.group.WORLD
-        assert group is not None
+    with process_group(
+        rank, init, world_size=world, timeout=timedelta(seconds=20)
+    ) as group:
         # Ragged shards, then a halo spanning several ranks and a document reset.
         for docs in ((7, 14, 26), (3, 6)):
             packed = PackedDocuments.from_lengths(docs, "cpu")
@@ -39,7 +32,7 @@ def _check_halo(rank: int, init: str, world: int) -> None:
             start = sum(widths[:rank])
             cols = slice(start, start + widths[rank])
             pos = packed.position_ids[:, cols]
-            cp = ContiguousShard(group, pos, packed, start, sum(docs), widths)
+            cp = ContiguousShard(group, pos, start, sum(docs), widths)
             # The fused backward adds only the trailing rows, even when
             # several neighbors contribute to one short shard.
             rows = torch.randn(2, widths[rank], 2, 4, requires_grad=True)
@@ -76,8 +69,6 @@ def _check_halo(rank: int, init: str, world: int) -> None:
                 grads = torch.autograd.grad(actual, local, dy[:, cols])
                 for grad, expected in zip(grads, ref, strict=True):
                     torch.testing.assert_close(grad, expected[:, cols])
-    finally:
-        dist.destroy_process_group()
 
 
 def test_packed_conv_context_parallel(tmp_path: Path) -> None:

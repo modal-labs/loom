@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import TypedDict
+from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
 import pytest
@@ -15,74 +15,112 @@ from loom.numerics import DType
 from loom.parallelism import ExpertParallel
 from loom.train import ActivationCheckpointing
 
+if TYPE_CHECKING:
+    from transformers import GptOssConfig
 
-def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
+    from loom.models.moe import ExpertBank
+
+
+def _assert_relative(
+    actual: torch.Tensor, expected: torch.Tensor, tol: float, label: str
+) -> None:
     actual, expected = actual.detach().float(), expected.detach().float()
-    return {
-        "relative_l2": ((actual - expected).norm() / expected.norm()).item(),
-        "max_abs": (actual - expected).abs().max().item(),
-    }
+    error = (actual - expected).norm() / expected.norm()
+    assert error.item() < tol, (label, error.item())
 
 
-class _ExpertErrors(TypedDict):
-    expert_rows: list[int]
-    output: dict[str, float]
-    hidden_gradient: dict[str, float]
-    routing_score_gradient: dict[str, float]
+def _packed_experts(reference: torch.nn.Module, config: GptOssConfig) -> ExpertBank:
+    from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+
+    packed = make_experts(
+        config, packed=True, device=reference.get_parameter("gate_up_proj").device
+    )
+    for proj in ("gate_up_proj", "down_proj"):
+        blocks = getattr(packed, proj + "_blocks").random_(256)
+        scales = getattr(packed, proj + "_scales").random_(118, 124)
+        bias = getattr(packed, proj + "_bias").normal_(std=0.025)
+        if proj == "gate_up_proj":
+            bias[:, :8] = bias.new_tensor(
+                [7, -7, 6.96875, 7.03125, 7.03125, -6.96875, -7.03125, 7]
+            )
+        # HF's independent LUT / ldexp implementation, in original [E, in, out] order.
+        getattr(reference, proj).copy_(
+            convert_moe_packed_tensors(blocks, scales, rows_per_chunk=32768)
+        )
+        getattr(reference, proj + "_bias").copy_(bias)
+    return packed
 
 
-class _AdapterErrors(TypedDict):
-    logprobs: dict[str, float]
-    adapter_gradients: dict[str, dict[str, float]]
-
-
-def compare_expert_bank(
-    device: torch.device | str, dtype: torch.dtype, width: int
-) -> _ExpertErrors:
+@pytest.mark.parametrize(
+    "device,width,packed",
+    [
+        pytest.param("cpu", 64, False, id="fp32"),
+        pytest.param("cuda", 2880, False, marks=pytest.mark.gpu(sm_min=90), id="bf16"),
+        pytest.param("cuda", 96, True, marks=pytest.mark.gpu(sm_min=90), id="mxfp4"),
+    ],
+)
+def test_routed_dispatch_matches_eager_with_empty_and_uneven_experts(
+    device: str, width: int, packed: bool
+) -> None:
+    if packed:
+        pytest.importorskip("triton")
+    elif device == "cuda" and not hasattr(torch.nn.functional, "grouped_mm"):
+        pytest.skip("requires torch.nn.functional.grouped_mm")
+    pytest.importorskip("transformers")
     from transformers import GptOssConfig
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 
-    torch.manual_seed(19)
+    torch.manual_seed(31 if packed else 19)
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
     config = GptOssConfig(
         hidden_size=width, intermediate_size=width, num_local_experts=6
     )
     with torch.device(device):
-        experts = GptOssExperts(config).to(dtype=dtype)
-    experts.requires_grad_(False)
-    for weight in experts.parameters():
-        weight.normal_(std=width**-0.5)
-    experts.gate_up_proj_bias[:, :4] = torch.tensor(
-        [8, -9, -8, 9], device=device, dtype=dtype
-    )
+        experts = GptOssExperts(config).to(dtype=dtype).requires_grad_(False)
+    if packed:
+        bank = _packed_experts(experts, config)
+    else:
+        for weight in experts.parameters():
+            weight.normal_(std=width**-0.5)
+        experts.gate_up_proj_bias[:, :4] = torch.tensor(
+            [8, -9, -8, 9], device=device, dtype=dtype
+        )
     patterns = torch.tensor([[3, 1, 0, 2], [4, 0, 2, 1], [2, 4, 1, 3]], device=device)
     routes = patterns[torch.arange(37, device=device).clamp(max=20) % 3]
-    x = torch.randn(37, width, device=device, dtype=dtype, requires_grad=True)
+    assert not (routes == 5).any()
+    x = torch.randn(37, width, device=device, dtype=dtype)
+    if packed:
+        x[0] = 0  # Exercise the clamp thresholds exactly.
+    x.requires_grad_()
     scores = torch.randn(routes.shape, device=device, dtype=dtype, requires_grad=True)
     grad = torch.randn_like(x)
-    expected = experts(x, routes, scores)
-    wanted = torch.autograd.grad(expected, (x, scores), grad)
-    with torch.device(device):
-        bank = make_experts(config, dtype).requires_grad_(False)
-    state = experts.state_dict()
-    for name in ("gate_up_proj", "down_proj"):
-        state[name] = state[name].mT
-    bank.load_state_dict(state)
+    if not packed:
+        bank = make_experts(config, dtype, device=device).requires_grad_(False)
+        state = experts.state_dict()
+        for name in ("gate_up_proj", "down_proj"):
+            state[name] = state[name].mT
+        bank.load_state_dict(state)
     bank.moe_plan = build_moe_plan(
-        device,
-        activation="clipped_swiglu",
-        save_preactivation=None,
+        device, activation="clipped_swiglu", save_preactivation=None
     )
-    actual = bank(x, routes, scores)
-    observed = torch.autograd.grad(actual, (x, scores), grad)
-    return {
-        "expert_rows": torch.bincount(routes.flatten(), minlength=6).tolist(),
-        "output": relative_error(actual, expected),
-        "hidden_gradient": relative_error(observed[0], wanted[0]),
-        "routing_score_gradient": relative_error(observed[1], wanted[1]),
-    }
+
+    def run(model: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+        out = model(x, routes, scores)
+        return out, *torch.autograd.grad(out, (x, scores), grad)
+
+    expected = run(experts)
+    for label, actual, ref in zip(
+        ("output", "hidden", "scores"), run(bank), expected, strict=True
+    ):
+        _assert_relative(actual, ref, 1e-5 if device == "cpu" else 0.02, label)
 
 
-def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("rank", (0, 8), ids=["full", "lora"])
+def test_gpt_oss_model_forward_backward(rank: int) -> None:
+    pytest.importorskip("quack")
+    pytest.importorskip("transformers")
+    # Full training checks both base matrices and biases. LoRA covers all six factors.
     torch.manual_seed(29)
     base = build_test_gpt_oss(device="cuda", dtype=torch.bfloat16, lora_rank=rank)
     with torch.no_grad():
@@ -111,57 +149,17 @@ def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
     assert routed.state_dict().keys() == base.state_dict().keys()
     ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
 
-    def evaluate(
-        model: torch.nn.Module,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        vals = model(ids, head_chunk_size=43)
-        vals.float().mean().backward()
-        gradients = {}
-        for name, p in model.named_parameters():
-            if p.requires_grad:
-                assert p.grad is not None, name
-                gradients[name] = p.grad
-        return vals, gradients
-
-    expected, wanted = evaluate(base)
-    actual, observed = evaluate(routed)
-    assert observed.keys() == wanted.keys()
-    return {
-        "logprobs": relative_error(actual, expected),
-        "adapter_gradients": {
-            k: relative_error(observed[k], wanted[k]) for k in wanted
-        },
-    }
-
-
-def test_routed_dispatch_matches_eager_with_empty_and_uneven_experts() -> None:
-    errors = compare_expert_bank("cpu", torch.float32, 64)
-    assert errors["expert_rows"][-1] == 0
-    for k in ("output", "hidden_gradient", "routing_score_gradient"):
-        assert errors[k]["relative_l2"] < 1e-5
-
-
-@pytest.mark.gpu(sm_min=90)
-def test_routed_bf16_cuda() -> None:
-    if not hasattr(torch.nn.functional, "grouped_mm"):
-        pytest.skip("requires torch.nn.functional.grouped_mm")
-    pytest.importorskip("transformers")
-    bank = compare_expert_bank("cuda", torch.bfloat16, 2880)
-    for k in ("output", "hidden_gradient", "routing_score_gradient"):
-        assert bank[k]["relative_l2"] < 0.02
-
-
-@pytest.mark.gpu(sm_min=90)
-def test_gpt_oss_model_forward_backward() -> None:
-    pytest.importorskip("quack")
-    pytest.importorskip("transformers")
-    # Full training checks both base matrices and the two
-    # trainable expert biases. Rank 8 additionally checks all six LoRA factors.
-    for rank in (0, 8):
-        model = compare_adapter_model(rank=rank)
-        assert model["logprobs"]["relative_l2"] < 0.005
-        for name, diff in model["adapter_gradients"].items():
-            assert diff["relative_l2"] < 0.06, (name, diff)
+    expected = base(ids, head_chunk_size=43)
+    expected.float().mean().backward()
+    actual = routed(ids, head_chunk_size=43)
+    actual.float().mean().backward()
+    _assert_relative(actual, expected, 0.005, "logprobs")
+    for name, parameter in base.named_parameters():
+        other = routed.get_parameter(name)
+        assert other.requires_grad == parameter.requires_grad, name
+        if parameter.requires_grad:
+            assert parameter.grad is not None and other.grad is not None, name
+            _assert_relative(other.grad, parameter.grad, 0.06, name)
 
 
 @pytest.mark.parametrize("field", ["swiglu_alpha", "swiglu_limit"])
@@ -206,8 +204,6 @@ def test_lazy_peer_workspace_preserves_activation_replay_on_growth() -> None:
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_router_matches_stock_at_bf16_topk_boundary(device: str) -> None:
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssTopKRouter
-
-    from loom._testing import small_gpt_oss_config
 
     from .experts import Router
 

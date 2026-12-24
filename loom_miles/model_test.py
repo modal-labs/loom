@@ -18,24 +18,20 @@ from loom.layers.lora_config import LoRAConfig
 from loom_miles.model import build_model, policy_tflops
 
 
-def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None:
-    device = torch.device("cpu")
-    config = small_gpt_oss_config()
-    policy = random_hf_model(config, device, torch.bfloat16)
-    policy.save_pretrained(tmp_path / "policy")
-    ref = random_hf_model(config, device, torch.bfloat16)
-    ref.save_pretrained(tmp_path / "reference")
-    args = Namespace(
-        hf_checkpoint=tmp_path / "policy",
-        ref_load=tmp_path / "reference",
+def _policy_args(
+    path: Path, targets: list[str], *, rank: int, reference: Path | None = None
+) -> Namespace:
+    return Namespace(
+        hf_checkpoint=path,
+        ref_load=reference or path,
         lora_adapter_path=None,
         multi_lora=False,
-        lora_rank=0,
-        lora_alpha=4,
+        lora_rank=rank,
+        lora_alpha=rank or 4,
         lora_dropout=0.0,
         lora_type="canonical_lora",
         lora_A_init_method="kaiming",
-        hf_lora_targets=["q_proj", "v_proj"],
+        hf_lora_targets=targets,
         experts_shared_outer_loras=False,
         backend=Namespace(
             gradient_checkpointing=True,
@@ -44,6 +40,21 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
             expert_model_parallel_size=1,
             dp_replicate_size=1,
         ),
+    )
+
+
+def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None:
+    device = torch.device("cpu")
+    config = small_gpt_oss_config()
+    policy = random_hf_model(config, device, torch.bfloat16)
+    policy.save_pretrained(tmp_path / "policy")
+    ref = random_hf_model(config, device, torch.bfloat16)
+    ref.save_pretrained(tmp_path / "reference")
+    args = _policy_args(
+        tmp_path / "policy",
+        ["q_proj", "v_proj"],
+        rank=0,
+        reference=tmp_path / "reference",
     )
     ids = torch.tensor([[1, 2, 3, 4]])
     with pytest.raises(ValueError, match="Hopper"):
@@ -119,25 +130,7 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
         *(f"model.layers.*.self_attn.{name}_proj" for name in "qkvo"),
         *(f"model.layers.*.mlp.{name}_proj" for name in ("gate", "up", "down")),
     ]
-    args = Namespace(
-        hf_checkpoint=tmp_path,
-        ref_load=tmp_path,
-        multi_lora=False,
-        lora_adapter_path=None,
-        lora_rank=4,
-        lora_alpha=4,
-        lora_dropout=0.0,
-        lora_type="canonical_lora",
-        lora_A_init_method="kaiming",
-        hf_lora_targets=targets,
-        experts_shared_outer_loras=False,
-        backend=Namespace(
-            world_size=1,
-            context_parallel_size=1,
-            expert_model_parallel_size=1,
-            dp_replicate_size=1,
-        ),
-    )
+    args = _policy_args(tmp_path, targets, rank=4)
     device = torch.device("cpu")
     model = _load_policy(args, device, reference=False)
     assert isinstance(model, Qwen3)
@@ -171,13 +164,7 @@ def test_miles_inkling2_checkpoint_and_rollout_paths(tmp_path: Path) -> None:
     from loom_miles.model import _load, _lora
 
     targets = resolve_targets(["attn", "unembed"], None)
-    args = Namespace(
-        lora_alpha=32,
-        lora_rank=32,
-        lora_type="canonical_lora",
-        lora_dropout=0.0,
-        hf_lora_targets=targets,
-    )
+    args = _policy_args(tmp_path, targets, rank=32)
     for kind, depth in (("inkling2_loop", 24), ("inkling2", 48)):
         config = {"model_type": kind, "text_config": {"num_hidden_layers": depth}}
         (tmp_path / "config.json").write_text(json.dumps(config))

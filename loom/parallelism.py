@@ -12,8 +12,6 @@ if TYPE_CHECKING:
     import torch.distributed as dist
     from torch import Tensor, nn
 
-    from .engine import PackedDocuments
-
 
 def expert_shards(model: nn.Module) -> set[nn.Parameter]:
     """Collect the model-provided parameters owned by this expert rank."""
@@ -63,11 +61,10 @@ class SupportsContextParallel(Protocol):
 
 @dataclass(frozen=True)
 class ContextShard:
-    """Local positions and global document boundaries. Start is the first owned column."""
+    """Local positions and ownership. Start is the first owned column."""
 
     group: dist.ProcessGroup
     position_ids: Tensor
-    packed: PackedDocuments | None
     start: int
     global_length: int
     sequence_lengths: tuple[int, ...] | None = None
@@ -94,28 +91,6 @@ class ContiguousShard(ContextShard):
     """An internal sequence-ordered view for convolutions and recurrent scans."""
 
     sequence_layout: ClassVar[ContextLayout] = ContextLayout.CONTIGUOUS
-
-
-def context_documents(
-    hidden_states: Tensor, packed: PackedDocuments | None, cp: ContextShard | None
-) -> PackedDocuments | None:
-    """Validate packed documents against the complete context."""
-    batch, local, _ = hidden_states.shape
-    if cp is not None:
-        if packed is not None:
-            raise ValueError(
-                "Pass global document boundaries in context_parallel.packed"
-            )
-        packed = cp.packed
-        if cp.widths[cp.group.rank()] != local:
-            raise ValueError("Local token count does not match the context shard")
-    if packed is not None and (
-        batch != 1
-        or sum(packed.physical_lengths) != (cp.global_length if cp else local)
-        or packed.cu_seqlens.device != hidden_states.device
-    ):
-        raise ValueError("Packed offsets must describe the complete sequence")
-    return packed
 
 
 @dataclass(frozen=True)

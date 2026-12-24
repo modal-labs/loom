@@ -3,15 +3,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-from loom.flops import FlopBatch
+from loom import DType, LoRAConfig, Parallelism, TrainingConfig
 from loom.layers.linear import LoRALinear
-from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA
 from loom.models import build_model
-from loom.numerics import DType
-from loom.parallelism import Parallelism
+from loom.models._testing import check_packed_flops, frozen_numel
 from loom.parameter_policy import configure_parameter_numerics
-from loom.train import ActivationCheckpointing, TrainingConfig
+from loom.train import ActivationCheckpointing
 
 from ..moe import GatedMLP
 from .checkpoint import KimiK2Config
@@ -34,10 +32,7 @@ def test_kimi_k26_decoder_and_expert_policy() -> None:
     assert isinstance(dense.self_attn.q_b_proj, LoRALinear)
     assert isinstance(model.lm_head, LoRALinear)
     assert not moe.gate.weight.requires_grad
-    assert (
-        sum(p.numel() for p in model.parameters() if not p.requires_grad)
-        == 1_026_408_232_448
-    )
+    assert frozen_numel(model) == 1_026_408_232_448
     assert all(p.dtype == torch.float32 for p in model.parameters() if p.requires_grad)
 
     layout = Parallelism(num_gpus=8, cp=8, ep=8, fsdp=8)
@@ -48,21 +43,15 @@ def test_kimi_k26_decoder_and_expert_policy() -> None:
             expert_grad_rounding="nearest",
         )
     )
-    assert (
-        dense.mlp.save_preactivation
-        == moe.shared_experts.save_preactivation
-        == DType.MXFP8
-    )
+    assert dense.mlp.save_preactivation == DType.MXFP8
+    assert moe.shared_experts.save_preactivation == DType.MXFP8
     assert dense.self_attn.save_values
     policies = configure_parameter_numerics(model, parallelism=layout)
     expert = policies["model.layers.1.mlp.experts.gate_up_proj"]
     assert expert.storage == expert.forward == DType.NVFP4
     assert expert.backward == DType.MXFP8 and expert.gradient is None
 
-    def work(*lengths: int) -> int:
-        return model.flop_count(FlopBatch(lengths=lengths, lora=adapter)).total
-
-    assert work(8192, 24576) == work(8192) + work(24576) < work(32768)
+    check_packed_flops(model, adapter, 8192, 24576)
 
 
 def test_yarn_mla_matches_deepseek_rotary_and_score_scale() -> None:
