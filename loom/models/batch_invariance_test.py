@@ -30,13 +30,11 @@ def _worker(
     dist.init_process_group(
         "nccl", rank=rank, world_size=layout.num_gpus, init_method=url
     )
-    try:
-        if precision is None:
-            _check_packing(name, layout, prefix=prefix)
-        else:
-            _check_full_finetuning(name, layout, precision)
-    finally:
-        dist.destroy_process_group()
+    if precision is None:
+        _check_packing(name, layout, prefix=prefix)
+    else:
+        _check_full_finetuning(name, layout, precision)
+    dist.destroy_process_group()
 
 
 def _distributed(
@@ -268,7 +266,14 @@ def test_packed_adapter_scores(name: str) -> None:
         pytest.param("mistral5", _CP_EP, marks=_BLACKWELL),
         *[
             pytest.param(model, _CP_EP, marks=_BLACKWELL)
-            for model in ("kimi-k2", "kimi-k3", "glm-5.3", "glm-5.3-flash", "deepseek")
+            for model in (
+                "kimi-k2",
+                "kimi-k3",
+                "glm-5.3",
+                "glm-5.3-flash",
+                "glm-5.4",
+                "deepseek",
+            )
         ],
     ],
     ids=_layout_id,
@@ -323,7 +328,7 @@ def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) 
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5"])
+@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4"])
 @pytest.mark.parametrize(
     "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
 )

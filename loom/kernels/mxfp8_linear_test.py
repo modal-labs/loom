@@ -70,3 +70,41 @@ def test_stochastic_gradients_replay() -> None:
 
     for a, b, r in zip(run(42), run(43), run(42), strict=True):
         assert torch.equal(a, r) and not torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 1, 128, 128), (2, 65, 576, 160), (3, 0, 64, 128)]
+)
+def test_frozen_mxfp8(shape: tuple[int, int, int, int]) -> None:
+    from ..block_scaled_tensor import BlockScaledTensor
+    from ..layers.linear import FP8BlockLinear
+    from ..numerics import DType
+
+    b, m, n, k = shape
+    torch.manual_seed(54)
+    with torch.device("cuda"):
+        x = torch.randn(b, m, k, dtype=torch.bfloat16)
+        values = (torch.randn(n, k) * 8).to(torch.float8_e4m3fn)
+        scales = torch.randint(116, 122, (n, k // 32), dtype=torch.uint8)
+        dy = torch.randn(b, m, n * 2, dtype=torch.bfloat16)[..., ::2]
+    if m:
+        x[0, 0, ::32] = 456
+        x[0, 0, 1::32] = 2**-9
+        x[0, 0, 2::32] = 448
+        values[0] = 0
+        values[0, 1] = 1
+        scales[0, 0] = 127
+    layer = FP8BlockLinear(BlockScaledTensor(values, scales, format=DType.MXFP8))
+    y = layer(x.requires_grad_())
+    (dx,) = torch.autograd.grad(y, x, dy)
+    blocks = x.detach().float().unflatten(-1, (-1, 32))
+    scale = (blocks.abs().amax(-1, keepdim=True) / 448).log2().ceil().exp2()
+    rounded = ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
+    w = (
+        values.float().unflatten(-1, (-1, 32))
+        * torch.exp2(scales.float() - 127)[..., None]
+    ).flatten(-2)
+    torch.testing.assert_close(y, (rounded @ w.T).bfloat16(), rtol=0, atol=0)
+    assert torch.equal(dx, dy @ w.bfloat16())
+    if m:
+        assert y[0, 0, 0] == 0

@@ -114,7 +114,7 @@ def cast_mxfp4_rows(x: Tensor, cu: Tensor) -> BlockScaledOperand:
 
 
 @triton.jit
-def _requantize_mxfp4_adjoint(
+def _requantize_mx_adjoint(
     Q: tl.tensor,
     SF: tl.tensor,
     Out: tl.tensor,
@@ -132,27 +132,35 @@ def _requantize_mxfp4_adjoint(
         if tl.load(Cu + expert) == tl.load(Cu + expert + 1):
             return
     n = nb * 32 + tl.arange(0, 32)
-    pair = kb * (BK // 2) + tl.arange(0, BK // 2)
-    raw = tl.load(
-        Q + (expert * N + n[:, None]) * ROW_BYTES + pair[None, :],
-        pair[None, :] < K // 2,
-        0,
-    )
-    # Expand both E2M1 nibbles with one hardware instruction, then transpose
-    # before the scale reduction so the output FP8 stores are contiguous.
-    half_pair = tl.inline_asm_elementwise(
-        "{ .reg .b8 b; cvt.u8.u32 b,$1; cvt.rn.f16x2.e2m1x2 $0,b; }",
-        constraints="=r,r",
-        args=[raw.to(tl.uint32)],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-    lo = half_pair.to(tl.uint16).to(tl.float16, bitcast=True)
-    hi = (half_pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
-    value = tl.trans(tl.join(lo, hi).reshape(32, BK)).to(tl.float32)
-    value = tl.where(value == 0, 0.0, value)
     k = kb * BK + tl.arange(0, BK)
+    if Q.dtype.element_ty == tl.float8e4nv:
+        raw = tl.load(
+            Q + (expert * N + n[:, None]) * ROW_BYTES + k[None, :],
+            k[None, :] < K,
+            0.0,
+        )
+        value = tl.trans(raw).to(tl.float32)
+    else:
+        pair = kb * (BK // 2) + tl.arange(0, BK // 2)
+        raw = tl.load(
+            Q + (expert * N + n[:, None]) * ROW_BYTES + pair[None, :],
+            pair[None, :] < K // 2,
+            0,
+        )
+        # Expand both E2M1 nibbles with one hardware instruction, then transpose
+        # before the scale reduction so the output FP8 stores are contiguous.
+        half_pair = tl.inline_asm_elementwise(
+            "{ .reg .b8 b; cvt.u8.u32 b,$1; cvt.rn.f16x2.e2m1x2 $0,b; }",
+            constraints="=r,r",
+            args=[raw.to(tl.uint32)],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        lo = half_pair.to(tl.uint16).to(tl.float16, bitcast=True)
+        hi = (half_pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        value = tl.trans(tl.join(lo, hi).reshape(32, BK)).to(tl.float32)
+        value = tl.where(value == 0, 0.0, value)
     sn, sk = tl.cdiv(N, 128), tl.cdiv(K, 128)
     sf_base = expert * sn * sk * 512
     byte = tl.trans(
@@ -174,11 +182,14 @@ def _requantize_mxfp4_adjoint(
     tl.store(OutSF + sf_base + _scale_index(k, nb, sn), sf8.to(tl.uint8), k < K)
 
 
-def requantize_mxfp4_adjoint(
+def requantize_mx_adjoint(
     weight: BlockScaledOperand, *, k: int, cu: Tensor | None = None
 ) -> BlockScaledOperand:
     """Decode and transpose to rowwise MXFP8, leaving empty groups unwritten."""
-    e, padded_k, n = weight.shape
+    e, _, n = weight.shape
+    q = weight.qdata
+    if q.dtype == torch.float4_e2m1fn_x2:
+        q = q.view(torch.uint8)
     if cu is not None and (
         cu.shape != (e + 1,)
         or cu.dtype != torch.int32
@@ -191,15 +202,15 @@ def requantize_mxfp4_adjoint(
     )
     scales = _scales((e, triton.cdiv(k, 128), triton.cdiv(n, 128)), values.device)
     with torch.cuda.device(values.device):
-        _requantize_mxfp4_adjoint[(triton.cdiv(k, 128), n // 32, e)](
-            weight.qdata.view(torch.uint8),
+        _requantize_mx_adjoint[(triton.cdiv(k, 128), n // 32, e)](
+            q,
             weight.scale.view(torch.uint8),
             values,
             scales,
             cu,
             n,
             k,
-            padded_k // 2,
+            q.stride(-1),
             128,
             num_warps=4,
         )

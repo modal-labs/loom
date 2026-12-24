@@ -1,14 +1,15 @@
 """Native Blackwell block-scaled forward and MXFP8 input gradients for frozen expert weights.
 
 Forward consumes the checkpoint weight codes. Backward consumes an MXFP8
-transpose quantized along its contraction axis. MXFP4 banks generate it inside
-each backward. NVFP4 banks also support caching the transpose at preparation.
+transpose quantized along its contraction axis. Frozen MXFP8 and NVFP4 banks
+can cache the transpose or generate it during backward.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from math import prod
 from secrets import randbits
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
@@ -76,6 +77,7 @@ def _project(
     expert_scales: Tensor | None = None,
     *,
     activation_format: DType | None = None,
+    ceil_scale: bool = False,
     rounding: RoundingDraws | None = None,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
@@ -111,7 +113,11 @@ def _project(
         a = cast_mxfp4_rows(x.contiguous(), cu)
     else:
         values, scales = cast_mxfp8_rows(
-            x.contiguous(), cu, rounding=rounding, padded_width=w.shape[1]
+            x.contiguous(),
+            cu,
+            rounding=rounding,
+            padded_width=w.shape[1],
+            ceil_scale=ceil_scale,
         )
         a = BlockScaledOperand.from_parts(values, scales, "mxfp8_e4m3")
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
@@ -140,13 +146,15 @@ class _NativeProjection(Function):
             from ...blockscaled_cast import cast_mxfp8_rows
             from ..peer.gate import project_mxfp8_waves
 
-            return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
+            cast = partial(cast_mxfp8_rows, ceil_scale=bank.ceil_mxfp8_scale)
+            return project_mxfp8_waves(x, bank, waves, cast)
         return _project(
             x,
             cu,
             bank.forward_operand,
             bank.expert_scales,
             activation_format=bank.activation_format,
+            ceil_scale=bank.ceil_mxfp8_scale,
         )
 
     @staticmethod
@@ -167,6 +175,7 @@ class _NativeWeight:
     """GPU-ready block-scaled operands for one frozen [expert, output, input] projection."""
 
     weight_format: ClassVar[DType]
+    ceil_mxfp8_scale: ClassVar[bool] = False
     activation_format: DType = field(kw_only=True)
     forward_operand: BlockScaledOperand
     cached_adjoint: BlockScaledOperand | None
@@ -202,7 +211,7 @@ class _NativeWeight:
             or torch.cuda.get_device_capability(bank.device)[0] != 10
         ):
             raise ValueError(
-                "native Inkling block-scaled GEMMs require a Blackwell SM100/SM103 GPU"
+                "native block-scaled GEMMs require a Blackwell SM100/SM103 GPU"
             )
         if any(size % 32 for size in bank.shape[-2:]):
             raise ValueError(
@@ -226,8 +235,11 @@ class _NativeWeight:
 
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         """Build a dX operand, optionally restricted to groups with rows in cu."""
-        assert self.cached_adjoint is not None
-        return self.cached_adjoint
+        if self.cached_adjoint is not None:
+            return self.cached_adjoint
+        from .mxfp4_cast import requantize_mx_adjoint
+
+        return requantize_mx_adjoint(self.forward_operand, k=self.shape[2], cu=cu)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -315,11 +327,6 @@ class NativeMXFP4Weight(_NativeWeight):
             k_padding=pad * 32,
         )
 
-    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        from .mxfp4_cast import requantize_mxfp4_adjoint
-
-        return requantize_mxfp4_adjoint(self.forward_operand, k=self.shape[2], cu=cu)
-
 
 @dataclass(frozen=True)
 class NativeMXFP8Weight(_NativeWeight):
@@ -327,6 +334,14 @@ class NativeMXFP8Weight(_NativeWeight):
 
     weight_format = DType.MXFP8
     activation_format: DType = field(default=DType.MXFP8, kw_only=True)
+
+    @classmethod
+    def from_checkpoint(
+        cls, values: Tensor, scales: Tensor, *, grad_key: RoundingKey | None = None
+    ) -> Self:
+        bank = InklingPackedWeight(cls.weight_format, values, scales)
+        cls._validate(bank)
+        return cls(_weight_operand(bank), None, grad_key=grad_key)
 
 
 AdjointMode = Literal["dynamic-sr", "dynamic-rne", "cached"]

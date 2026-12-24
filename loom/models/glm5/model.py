@@ -7,18 +7,22 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
+from loom.kernels.rounding import model_rounding_key
 from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
+from loom.numerics import DType
 
 from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
+from .experts import MXFP8ExpertBank
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -30,10 +34,13 @@ if TYPE_CHECKING:
 class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
         h, mid = c.hidden_size, c.moe_intermediate_size
-        bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
-        start, stop = bank.expert_range
-        bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
-        bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
+        if c.loop:
+            bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
+        else:
+            bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
+            start, stop = bank.expert_range
+            bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
+            bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
         bank.activation = c.activation
         super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
@@ -92,7 +99,9 @@ class Layer(nn.Module):
         packed: PackedDocuments | None,
         layout: DecoderContext,
         routing: LayerRouting,
-    ) -> Tensor:
+        prefix: tuple[Tensor, int] | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        kv = None
         hidden, hc = self._read(x, "attn")
         hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
@@ -104,9 +113,14 @@ class Layer(nn.Module):
             )
         else:
             rows, cp = layout.attention_input(hidden)
-            update, routing.attention = self.self_attn(
-                rows, packed, cp, routing.attention
-            )
+            if self.config.loop:
+                update, routing.attention, kv = self.self_attn(
+                    rows, packed, cp, routing.attention, prefix=prefix, return_kv=True
+                )
+            else:
+                update, routing.attention = self.self_attn(
+                    rows, packed, cp, routing.attention
+                )
             update = layout.to_contiguous(update)
         x = hc_post(update, *hc) if hc else x + update
         hidden, hc = self._read(x, "ffn")
@@ -114,7 +128,28 @@ class Layer(nn.Module):
         update = (
             self.mlp(hidden, routing) if isinstance(self.mlp, MoE) else self.mlp(hidden)
         )
-        return hc_post(update, *hc) if hc else x + update
+        return (hc_post(update, *hc) if hc else x + update), kv
+
+
+class DampGate(nn.Linear):
+    def forward(self, input: Tensor) -> Tensor:
+        assert self.bias is not None
+        if input.is_cuda and input.dtype == torch.bfloat16:
+            # PyTorch changes the row reduction order for small decode batches.
+            rows = input.reshape(-1, input.size(-1))
+            x = F.pad(rows, (0, 0, 0, 16 - len(rows))) if len(rows) < 16 else rows
+            z = x.float()
+            inv = torch.rsqrt(
+                z.square().mean(-1, keepdim=True) + torch.finfo(z.dtype).eps
+            )
+            norm = (z * inv).to(x.dtype)
+            scores = (norm.float() * self.weight.float()).sum(-1, keepdim=True)
+            result = (scores + self.bias.float()).to(x.dtype)
+            return result[: len(rows)].view(*input.shape[:-1], 1)
+        norm = F.rms_norm(input, (input.size(-1),))
+        return (F.linear(norm.float(), self.weight.float()) + self.bias.float()).to(
+            input.dtype
+        )
 
 
 class Decoder(nn.Module):
@@ -124,6 +159,10 @@ class Decoder(nn.Module):
         self.layers = nn.ModuleList(
             Layer(c, i, expert_range) for i in range(c.num_hidden_layers)
         )
+        if c.loop:
+            self.loop_damp_gates = nn.ModuleList(
+                DampGate(c.hidden_size, 1) for _ in range(2)
+            )
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
 
 
@@ -149,15 +188,18 @@ class Glm5(RoutedModel):
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
-        # Preserve the text namespace of Flash's multimodal checkpoint.
+        if c.loop:
+            self._compute = DType.MXFP8
+        # Preserve the text namespace of multimodal checkpoints.
         decoder = Decoder(c, expert_range)
-        if c.linear_attn_config:
+        if c.linear_attn_config or c.loop:
             self.model = nn.Module()
             self.model.language_model = decoder
-            self.image_token_id = 154854
-            self.image_feature_width = c.hidden_size
         else:
             self.model = decoder
+        if c.linear_attn_config:
+            self.image_token_id = 154854
+            self.image_feature_width = c.hidden_size
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
 
     @property
@@ -188,8 +230,30 @@ class Glm5(RoutedModel):
                 module.save_preactivation = self._save_preactivation
             elif isinstance(module, KDA):
                 module.recompute_gate = self._save_preactivation is not None
+        if self.config.loop:
+            if config.expert_grad_rounding not in ("nearest", "stochastic"):
+                raise ValueError(
+                    "Expected nearest or stochastic expert gradient rounding"
+                )
+            key = (
+                model_rounding_key(self)
+                if config.expert_grad_rounding == "stochastic"
+                else None
+            )
+            for i, bank in enumerate(self.expert_banks()):
+                bank.grad_key = key.site(f"experts.{i}") if key else None
         if config.parallelism.ep == 1:
             self._prepare_experts()
+
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
+        info = super().expert_precision(pretrained)
+        if self.config.loop:
+            info.update(
+                resident_dtype=DType.MXFP8,
+                forward_arithmetic=DType.MXFP8,
+                input_gradient_arithmetic=DType.MXFP8,
+            )
+        return info
 
     def forward_hidden(
         self,
@@ -221,10 +285,32 @@ class Glm5(RoutedModel):
         if streams > 1:
             x = x.unsqueeze(2).expand(-1, -1, streams, -1).contiguous()
         indices = None
-        for layer in self.decoder_layers():
-            routing = LayerRouting(indices if layer.share_indices else None)
-            x = run_layer(self.checkpointing, layer, x, packed, layout, routing)
-            indices = routing.attention
+        layers = self.decoder_layers()
+        first_pass: dict[int, tuple[Tensor, Tensor]] = {}
+        for group, cycle in self.config.layer_groups:
+            residual = x
+            for i in group:
+                layer = layers[i]
+                prefix = None
+                if cycle == 1:
+                    assert self.config.loop is not None
+                    kv, selected = first_pass.pop(i)
+                    prefix = (kv, self.config.loop.window)
+                else:
+                    selected = indices if layer.share_indices else None
+                routing = LayerRouting(selected)
+                x, local_kv = run_layer(
+                    self.checkpointing, layer, x, packed, layout, routing, prefix
+                )
+                if cycle != 1:
+                    indices = routing.attention
+                if cycle == 0:
+                    assert local_kv is not None and indices is not None
+                    first_pass[i] = local_kv, indices
+            if cycle is not None:
+                gate = self.backbone.loop_damp_gates[cycle]
+                beta = gate(residual).sigmoid()
+                x = residual + beta * (x - residual)
         return self.backbone.norm(x.mean(dim=2) if streams > 1 else x)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
@@ -248,15 +334,23 @@ class Glm5(RoutedModel):
                 batch.tokens * h, n, n, input_grad=input_grad, weight_grad=False
             )
 
-        for i, layer in enumerate(self.decoder_layers()):
-            total += hc(grad)
-            if isinstance(layer.self_attn, KDA):
-                total += kda_flops(batch, c, grad, attn)
-            else:
-                total += mla_flops(batch, c, i, grad, attn)
-            grad = grad or bool(attn)
-            total += hc(grad)
-            mlp = layer.mlp.flop_count(batch, grad)
-            total += mlp
-            grad = bool(mlp.backward)
+        layers = self.decoder_layers()
+        for group, cycle in c.layer_groups:
+            if cycle is not None:
+                total += batch.gemm(
+                    batch.tokens, h, 1, input_grad=grad, weight_grad=batch.train_base
+                )
+            for i in group:
+                layer = layers[i]
+                total += hc(grad)
+                if isinstance(layer.self_attn, KDA):
+                    total += kda_flops(batch, c, grad, attn)
+                else:
+                    window = c.loop.window if c.loop and cycle == 1 else 0
+                    total += mla_flops(batch, c, i, grad, attn, extra_window=window)
+                grad = grad or bool(attn)
+                total += hc(grad)
+                mlp = layer.mlp.flop_count(batch, grad)
+                total += mlp
+                grad = bool(mlp.backward)
         return total + head_flops(batch, h, c.vocab_size, grad)

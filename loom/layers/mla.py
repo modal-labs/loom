@@ -99,6 +99,41 @@ def _expand_pools(ids: Tensor, pool: int, visible: Tensor, capacity: Tensor) -> 
     )
 
 
+def _query_rows(
+    lengths: tuple[tuple[int, int], ...], zigzag: bool, device: torch.device
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    rows = sum(m for m, _ in lengths)
+    qlen, klen = (
+        torch.tensor(lengths, device="cpu", dtype=torch.int32)
+        .to(device, non_blocking=True)
+        .T
+    )
+    ends = qlen.cumsum(0, dtype=torch.int32)
+    row = torch.arange(rows, dtype=torch.int32, device=device)
+    run = torch.bucketize(row, ends, right=True)
+    visible = row + 1 + (klen - ends)[run]
+    # Both zigzag runs read the same prefix of a document.
+    prefixes = klen[1::2] if zigzag else klen
+    starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
+    if zigzag:
+        starts = starts.repeat_interleave(2)
+    return klen, starts, run, visible
+
+
+def _second_bank_indices(
+    lengths: tuple[tuple[int, int], ...],
+    zigzag: bool,
+    window: int,
+    device: torch.device,
+) -> Tensor:
+    _, starts, run, visible = _query_rows(lengths, zigzag, device)
+    offset = sum(n for _, n in (lengths[1::2] if zigzag else lengths))
+    relative = visible[:, None] + torch.arange(
+        -window, 0, device=device, dtype=torch.int32
+    )
+    return torch.where(relative >= 0, relative + starts[run, None] + offset, -1)
+
+
 class _Indexer(nn.Module):
     def __init__(self, config: MLAConfig) -> None:
         super().__init__()
@@ -144,23 +179,9 @@ class _Indexer(nn.Module):
         *,
         zigzag: bool = False,
     ) -> Tensor:
-        rows = x.size(0) * x.size(1)
         pool = self.pool
         sizes = tuple(n // pool for _, n in lengths)
-        qlen, klen = (
-            torch.tensor(lengths, device="cpu", dtype=torch.int32)
-            .to(x.device, non_blocking=True)
-            .T
-        )
-        ends = qlen.cumsum(0, dtype=torch.int32)
-        row = torch.arange(rows, dtype=torch.int32, device=x.device)
-        run = torch.bucketize(row, ends, right=True)
-        visible = row + 1 + (klen - ends)[run]
-        # Both zigzag runs read the same prefix of a document.
-        prefixes = klen[1::2] if zigzag else klen
-        starts = prefixes.cumsum(0, dtype=torch.int32) - prefixes
-        if zigzag:
-            starts = starts.repeat_interleave(2)
+        klen, starts, run, visible = _query_rows(lengths, zigzag, x.device)
         if keys.size(-1) == 0:
             col = torch.arange(max(sizes), dtype=torch.int32, device=x.device)
             selected = torch.where(col < (visible // pool)[:, None], col, -1)
@@ -317,7 +338,21 @@ class MLA(nn.Module):
         packed: PackedDocuments | None = None,
         cp: ContextShard | None = None,
         indices: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
+        *,
+        prefix: tuple[Tensor, int] | None = None,
+        return_kv: bool = False,
+    ) -> tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]:
+        result = self.forward_with_kv(x, packed, cp, indices, prefix)
+        return result if return_kv else result[:2]
+
+    def forward_with_kv(
+        self,
+        x: Tensor,
+        packed: PackedDocuments | None,
+        cp: ContextShard | None,
+        indices: Tensor | None,
+        prefix: tuple[Tensor, int] | None = None,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         batch, local, _ = x.shape
         packed = context_documents(x, packed, cp)
         rotary = None
@@ -348,7 +383,7 @@ class MLA(nn.Module):
                 scaling=self.scale,
                 latent_attention=self._dense_attention,
             )
-            return self._output(x, out.flatten(2)), None
+            return self._output(x, out.flatten(2)), None, None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
             (self.nope, self.value), 1
         )
@@ -358,8 +393,13 @@ class MLA(nn.Module):
             kv = latent_rope(kv, rotary)
 
         docs = packed.physical_lengths if packed is not None else None
+        local_kv = kv
         keys = kv[..., :0].detach()
-        if indices is None:
+        if prefix is not None:
+            keys, window = prefix
+            if indices is None:
+                raise ValueError("A second pass requires the first pass's indices")
+        elif indices is None:
             if self.indexer is None:
                 raise ValueError("A shared-index layer requires the previous selection")
             # Every rank must make the same decision about the wire width.
@@ -402,18 +442,29 @@ class MLA(nn.Module):
         if indices is None:
             assert self.indexer is not None
             indices = self.indexer(x, qr, keys, rotary, pairs * batch, zigzag=zigzag)
+        selected = indices
+        if prefix is not None:
+            # One softmax over both banks, even when a token occurs in both.
+            recent = _second_bank_indices(pairs * batch, zigzag, window, x.device)
+            softmax_tile = 128
+            if pad := -selected.size(-1) % softmax_tile:
+                selected = F.pad(selected, (0, pad), value=-1)
+            selected = torch.cat((selected, recent), -1)
+            kv = torch.cat((keys.flatten(0, 1), kv.flatten(0, 1)), 0)
+        else:
+            kv = kv.flatten(0, 1)
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
         out = sparse_mla(
             q,
-            kv.flatten(0, 1).contiguous(),
-            indices,
+            kv.contiguous(),
+            selected,
             sinks,
             self.scale,
         )
         projected = project_heads(out, wv.mT).view(batch, local, -1)
-        return self._output(x, projected), indices
+        return self._output(x, projected), indices, local_kv
 
     def _output(self, x: Tensor, projected: Tensor) -> Tensor:
         if self.g_proj is not None:
@@ -427,6 +478,8 @@ def mla_flops(
     layer_idx: int,
     input_grad: bool,
     rank: int,
+    *,
+    extra_window: int = 0,
 ) -> FlopCount:
     """Count logical unabsorbed attention and discrete, forward-only indexing."""
     c = config
@@ -458,12 +511,14 @@ def mla_flops(
         excess = max(0, groups - c.index_topk // pool)
         dropped = pool * excess * (excess - 1) // 2 + excess * (n % pool + 1)
         visible += n * (n + 1) // 2 - pool * dropped
+        recent = min(n, extra_window)
+        visible += recent * (2 * n + 1 - recent) // 2
     work = 2 * visible * heads * (qk + value)
     total += FlopCount(
         forward=work,
         backward_activation=2 * work if grad and not batch.forward_only else 0,
     )
-    if c.index_topk and not _shared(c, layer_idx):
+    if c.index_topk and not extra_window and not _shared(c, layer_idx):
         projection = c.q_lora_rank * c.index_head_dim * c.index_n_heads + h * (
             c.index_head_dim + c.index_n_heads
         )

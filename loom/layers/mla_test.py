@@ -64,6 +64,7 @@ def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2)
     try:
+        _compare(rank, sparse=True, loop=True)
         _compare(rank, sparse=True)
         _compare(rank, sparse=True, flash=True)
         _compare(rank, sparse=False)
@@ -71,7 +72,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-def _expanded(layer: MLA, x: Tensor) -> Tensor:
+def _expanded(layer: MLA, x: Tensor, prior: Tensor | None = None) -> Tensor:
     # Independent unabsorbed MLA. For a short document every key is selected.
     def rotate(y: Tensor) -> Tensor:
         if layer.rope is None:
@@ -85,13 +86,18 @@ def _expanded(layer: MLA, x: Tensor) -> Tensor:
 
     query = layer.q_b_proj(layer.q_a_layernorm(layer.q_a_proj(x)))
     q, qp = query.unflatten(-1, (layer.heads, -1)).split((layer.nope, layer.extra), -1)
-    latent, kp = layer.kv_a_proj_with_mqa(x).split((512, layer.extra), -1)
+    source = torch.cat((prior, x), dim=1) if prior is not None else x
+    latent, kp = layer.kv_a_proj_with_mqa(source).split((512, layer.extra), -1)
     kv = layer.kv_b_proj(layer.kv_a_layernorm(latent))
     k, v = kv.unflatten(-1, (layer.heads, -1)).split((layer.nope, layer.value), -1)
     q = torch.cat((q, rotate(qp)), -1)
-    k = torch.cat((k, rotate(kp.unsqueeze(2)).expand_as(qp)), -1)
+    rotations = [rotate(y.unsqueeze(2)).expand_as(qp) for y in kp.split(x.size(1), 1)]
+    k = torch.cat((k, torch.cat(rotations, dim=1)), -1)
     scores = torch.einsum("bthd,bshd->bhts", q, k) / q.size(-1) ** 0.5
-    causal = torch.full_like(scores, -torch.inf).triu_(1)
+    causal = torch.full_like(scores[..., : x.size(1)], -torch.inf).triu_(1)
+    if prior is not None:
+        window = torch.full_like(causal, -torch.inf).tril_(-128)
+        causal = torch.cat((causal, causal + window), dim=-1)
     out = torch.einsum("bhts,bshd->bthd", (scores + causal).softmax(-1), v)
     projected = out.flatten(-2)
     if layer.g_proj is not None:
@@ -99,7 +105,9 @@ def _expanded(layer: MLA, x: Tensor) -> Tensor:
     return layer.o_proj(projected)
 
 
-def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
+def _compare(
+    rank: int, *, sparse: bool, flash: bool = False, loop: bool = False
+) -> None:
     torch.manual_seed(193)
     config = SimpleNamespace(
         num_attention_heads=64 if sparse else 96,
@@ -122,16 +130,18 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
     layers = [
         MLA(config, i).requires_grad_(False).to(device, torch.bfloat16) for i in (0, 1)
     ]
-    if flash:
-        # GLM-5.3-Flash trains the absorbed key and value projections jointly.
+    if loop:
+        layers[1] = layers[0]
+    if flash or loop:
         # The hard index selection has no gradient from the token loss.
         first = layers[0].requires_grad_(True)
         assert first.indexer is not None
         first.indexer.requires_grad_(False)
-    refs = [deepcopy(layer).float() for layer in layers]
+    refs = [layer.float() for layer in deepcopy(layers)]
     params = [p for p in layers[0].parameters() if p.requires_grad]
     ref_params = [p for p in refs[0].parameters() if p.requires_grad]
-    docs, widths = (20, 64, 24), (54, 54)
+    docs = (20, 144 if loop else 64, 24)
+    widths = (sum(docs) // 2,) * 2
     part = torch.cat(
         [
             doc.chunk(4)[slot]
@@ -147,7 +157,11 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
     )
     dy = torch.randn_like(x).bfloat16()
     expected = torch.cat(
-        [_expanded(refs[1], _expanded(refs[0], row)) for row in x.split(docs, 1)], 1
+        [
+            _expanded(refs[1], _expanded(refs[0], row), row if loop else None)
+            for row in x.split(docs, 1)
+        ],
+        1,
     )
     reference, *ref_grads = torch.autograd.grad(expected, (x, *ref_params), dy.float())
 
@@ -160,20 +174,26 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False) -> None:
     local = x[:, part].detach().bfloat16().requires_grad_()
     cached = None
 
-    def forward(t: Tensor) -> Tensor:
+    def forward(t: Tensor) -> tuple[Tensor, Tensor | None]:
         nonlocal cached
-        out, cached = layers[0](t, None, shard, cached)
-        return out
+        out, cached, prior = layers[0].forward_with_kv(t, None, shard, cached)
+        return out, prior
 
     with _deterministic_training():
         if not sparse:
             with torch.no_grad():
-                full_heads = forward(local)
+                full_heads, _ = forward(local)
             layers[0].checkpoint_heads = True
-        y = checkpoint(forward, local, use_reentrant=False)
+        y, prior = checkpoint(forward, local, use_reentrant=False)
         if not sparse:
             torch.testing.assert_close(y, full_heads, rtol=0, atol=0)
-        out, shared = layers[1](y, None, shard, cached)
+        if loop:
+            assert prior is not None
+            out, shared, _ = layers[1].forward_with_kv(
+                y, None, shard, cached, (prior, 128)
+            )
+        else:
+            out, shared = layers[1](y, None, shard, cached)
         assert (cached is not None) == sparse
         assert shared is cached
         dx, *grads = torch.autograd.grad(out, (local, *params), dy[:, part])

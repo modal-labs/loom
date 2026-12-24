@@ -33,9 +33,9 @@ if TYPE_CHECKING:
 
 
 @triton.jit
-def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
+def _power(maximum: tl.tensor, ROUND_UP: tl.constexpr = False) -> tl.tensor:
     # RNE maps 464 to 448. Stochastic rounding needs both neighbors finite.
-    limit: tl.constexpr = 0x600000 if STOCHASTIC else 0x680000
+    limit: tl.constexpr = 0x600000 if ROUND_UP else 0x680000
     # Adding the complement carries into the exponent precisely when the
     # mantissa exceeds the limit. Even a carry from exponent 255 gives 121.
     magnitude = maximum.to(tl.uint32, bitcast=True) & 0x7FFFFFFF

@@ -256,9 +256,11 @@ def _mla(name: str) -> RoutedModel:
 
         return KimiK2(KimiK2Config(**common, num_attention_heads=8))
 
-    from .glm5.checkpoint import PRESETS
+    from .glm5.checkpoint import PRESETS, Loop
     from .glm5.model import Glm5
 
+    if name == "glm-5.4":
+        common.update(loop=Loop(0, 1))
     if name == "glm-5.3-flash":
         # Preserve the real router width and fan-out. A two-term sum hides
         # changes in the EP reduction tree when saving outputs for backward.
@@ -281,6 +283,10 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
     model.requires_grad_(False)
     for key, p in model.named_parameters():
         if isinstance(p, BlockScaledTensor):
+            if p.format == DType.MXFP8:
+                p.blocks.copy_(torch.randn(p.shape, device=device) * 16)
+                p.scales.fill_(117)
+                continue
             p.blocks.random_(0, 256)
             if p.expert_scales is not None:
                 p.scales.fill_(0.5)

@@ -56,6 +56,7 @@ def _pack_mxfp8_rows(
     STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     TRAINING: tl.constexpr,
+    CEIL_SCALE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     start = tl.program_id(1) * TILE
@@ -72,8 +73,9 @@ def _pack_mxfp8_rows(
         tl.store(record + K + group, (power + 127).to(tl.uint8), group < K // 32)
         return
     even, odd = tl.split(x.reshape(TILE // 2, 2))
-    # Saved preactivations use the same RNE E4M3 pairs and one scale per 32.
-    _save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
+    _save_preact_mxfp8(
+        record, record + K, even, odd, start // 2, K // 2, TILE // 2, CEIL_SCALE
+    )
 
 
 def record_layout(k: int, fmt: DType) -> tuple[int, int, int]:
@@ -91,6 +93,7 @@ def pack_source_rows(
     route: PeerPlan | None = None,
     *,
     mxfp8_training: bool = False,
+    ceil_scale: bool = False,
 ) -> torch.Tensor:
     """Write local records or publish into the peer buffer's hidden-state region."""
     m, k = x.shape
@@ -123,7 +126,7 @@ def pack_source_rows(
         tile = min(2048, next_power_of_2(k))
         with torch.cuda.device(x.device):
             _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
-                x, records, k, stride, tile, mxfp8_training, num_warps=2
+                x, records, k, stride, tile, mxfp8_training, ceil_scale, num_warps=2
             )
     elif fmt == DType.NVFP4:
         _pack_nvfp4_rows[(m,)](

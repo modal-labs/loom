@@ -208,7 +208,10 @@ def scatter_down(
             packed = a.qdata, a.scale, None
         elif bank.activation_format == DType.MXFP8:
             q, scales = cast_mxfp8_rows(
-                act, cu, padded_width=bank.forward_operand.shape[1]
+                act,
+                cu,
+                padded_width=bank.forward_operand.shape[1],
+                ceil_scale=bank.ceil_mxfp8_scale,
             )
             packed = q, scales, None
         else:

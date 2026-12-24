@@ -1,4 +1,4 @@
-"""Offline text layouts for the published GLM-5.3 checkpoints."""
+"""Offline text layouts for the published GLM-5 checkpoints."""
 
 from __future__ import annotations
 
@@ -12,6 +12,13 @@ from loom.layers.moe_config import MoEActivation
 
 from ..base import ModelPreset
 from ..vision import ImageTower, VisionCheckpoint
+
+
+@dataclass(frozen=True)
+class Loop:
+    start: int = 26
+    stop: int = 54
+    window: int = 128
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -46,6 +53,21 @@ class Glm5Config:
     hc_eps: float = 1e-6
     linear_attn_config: dict = field(default_factory=dict)
 
+    loop: Loop | None = None
+
+    @property
+    def layer_groups(self) -> tuple[tuple[range, int | None], ...]:
+        """Physical layer IDs in execution order and the gate applied after each group."""
+        if self.loop is None:
+            return ((range(self.num_hidden_layers), None),)
+        first, stop = self.loop.start, self.loop.stop
+        return (
+            (range(first), None),
+            (range(first, stop), 0),
+            (range(first, stop), 1),
+            (range(stop, self.num_hidden_layers), None),
+        )
+
     @cached_property
     def indexer_types(self) -> tuple[str, ...]:
         # In GLM-5.3 the first two layers select independently, then one
@@ -60,6 +82,7 @@ class Glm5Config:
 class Glm5Preset(ModelPreset):
     has_experts = True
     flash: bool = False
+    loop: bool = False
 
     @property
     def recurrent_chunk_size(self) -> int:
@@ -85,6 +108,8 @@ class Glm5Preset(ModelPreset):
         return ImageTower.from_features(checkpoint.config["image_token_id"], project)
 
     def config(self) -> Glm5Config:
+        if self.loop:
+            return Glm5Config(mla_norm_eps=1e-5, loop=Loop())
         if not self.flash:
             return Glm5Config()
         return Glm5Config(
@@ -112,6 +137,9 @@ class Glm5Preset(ModelPreset):
 PRESETS = {
     "glm-5.3": Glm5Preset(
         "zai-org/GLM-5.3", "ba32f8c19c8738e2c57c71798c601d477a7bf844"
+    ),
+    "glm-5.4": Glm5Preset(
+        "zai-org/GLM-5.4", "e123c583d8cea643b7fec941d9b4b925a4ca4c2b", loop=True
     ),
     "glm-5.3-flash": Glm5Preset(
         "zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c", flash=True

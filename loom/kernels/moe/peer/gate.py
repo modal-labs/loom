@@ -262,7 +262,9 @@ def local_gate_up(
     topk: int,
 ) -> torch.Tensor:
     """Encode once per token and gather compressed rows in expert order."""
-    records = pack_source_rows(x, bank.activation_format)
+    records = pack_source_rows(
+        x, bank.activation_format, ceil_scale=bank.ceil_mxfp8_scale
+    )
     operands = _stage(order, cu, bank, records, topk, local=True)
     out = x.new_empty((order.numel(), bank.shape[1]))
     _gate_up(operands, cu, bank, out)

@@ -214,7 +214,9 @@ def _dispatch_gate_up(
 
     route = plan.route
     route.synchronize()
-    pack_source_rows(x.contiguous(), bank.activation_format, route)
+    pack_source_rows(
+        x.contiguous(), bank.activation_format, route, ceil_scale=bank.ceil_mxfp8_scale
+    )
     if low.size(1):
         main = torch.cuda.current_stream(x.device)
         main.wait_stream(plan.projection_stream)

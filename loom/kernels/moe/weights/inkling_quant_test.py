@@ -225,7 +225,8 @@ def test_checkpoint_rejects_incorrect_layout_and_missing_sidecars() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
+@pytest.mark.parametrize("cached", [True, False])
+def test_native_mxfp8_ragged_forward_and_input_adjoint(cached: bool) -> None:
     pytest.importorskip("quack")
     from torch.nn import functional as F
 
@@ -239,7 +240,12 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
         return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
 
     w = InklingPackedWeight.quantize(noise((3, 224, 352)), "mxfp8")
-    bank = NativeMXFP8Weight.prepare(w)
+    if cached:
+        bank = NativeMXFP8Weight.prepare(w)
+    else:
+        bank = NativeMXFP8Weight.from_checkpoint(w.values, w.block_scales)
+        assert bank.forward_operand.qdata.data_ptr() == w.values.data_ptr()
+        assert bank.storage_bytes < 2 * w.storage_bytes
     x = noise((299, 352)).requires_grad_()
     dy = noise((299, 224))
     cu = torch.tensor([0, 117, 117, 299], device=device, dtype=torch.int32)
