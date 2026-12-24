@@ -9,7 +9,8 @@ from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
 from ...triton_utils import next_power_of_2
-from .mxfp8_training import _codes, _power, _scale_index, _scales
+from .mx_adjoint import encode_mx_adjoint
+from .mxfp8_training import _scale_index, _scales
 
 
 @triton.jit
@@ -113,76 +114,6 @@ def cast_mxfp4_rows(x: Tensor, cu: Tensor) -> BlockScaledOperand:
     )
 
 
-@triton.jit
-def _requantize_mx_adjoint(
-    Q: tl.tensor,
-    SF: tl.tensor,
-    Out: tl.tensor,
-    OutSF: tl.tensor,
-    Cu: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    ROW_BYTES: tl.constexpr,
-    FP4: tl.constexpr,
-    BK: tl.constexpr,
-) -> None:
-    kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
-    if Cu is not None:
-        # Most guest slots on an EP rank are empty. The grouped dX GEMM
-        # consumes these same offsets, including any final padded rows.
-        if tl.load(Cu + expert) == tl.load(Cu + expert + 1):
-            return
-    n = nb * 32 + tl.arange(0, 32)
-    k = kb * BK + tl.arange(0, BK)
-    row = Q + (expert * N + n[:, None]) * ROW_BYTES
-    if FP4:
-        pair = kb * (BK // 2) + tl.arange(0, BK // 2)
-        raw = tl.load(
-            row + pair[None, :],
-            pair[None, :] < K // 2,
-            0,
-        )
-        # Expand both E2M1 nibbles with one hardware instruction, then transpose
-        # before the scale reduction so the output FP8 stores are contiguous.
-        half_pair = tl.inline_asm_elementwise(
-            "{ .reg .b8 b; cvt.u8.u32 b,$1; cvt.rn.f16x2.e2m1x2 $0,b; }",
-            constraints="=r,r",
-            args=[raw.to(tl.uint32)],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
-        lo = half_pair.to(tl.uint16).to(tl.float16, bitcast=True)
-        hi = (half_pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
-        value = tl.trans(tl.join(lo, hi).reshape(32, BK)).to(tl.float32)
-        value = tl.where(value == 0, 0.0, value)
-    else:
-        raw = tl.load(row + k[None, :], k[None, :] < K, 0)
-        value = tl.trans(raw.to(tl.float8e4nv, bitcast=True)).to(tl.float32)
-    sn, sk = tl.cdiv(N, 128), tl.cdiv(K, 128)
-    sf_base = expert * sn * sk * 512
-    byte = tl.trans(
-        tl.load(
-            SF + sf_base + _scale_index(n[:, None], k[None, :] // 32, sk),
-            k[None, :] < K,
-            127,
-        )
-    ).to(tl.int32)
-    scale = tl.where(byte == 0, 0x00400000, byte << 23).to(tl.float32, bitcast=True)
-    weight = tl.where(byte == 255, float("nan"), value * scale)
-    if not FP4:
-        # Match the checkpoint decoder's BF16 rounding before reblocking.
-        weight = weight.to(tl.bfloat16).to(tl.float32)
-    power = _power(tl.max(tl.abs(weight), 1))
-    tl.store(
-        Out + (expert * K + k[:, None]) * N + n[None, :],
-        _codes(weight, power[:, None]),
-        k[:, None] < K,
-    )
-    sf8 = tl.where(tl.max((weight != weight).to(tl.int32), 1) != 0, 255, power + 127)
-    tl.store(OutSF + sf_base + _scale_index(k, nb, sn), sf8.to(tl.uint8), k < K)
-
-
 def requantize_mx_adjoint(
     weight: BlockScaledOperand, *, k: int, cu: Tensor | None = None
 ) -> BlockScaledOperand:
@@ -199,18 +130,12 @@ def requantize_mx_adjoint(
         (e, k, n), device=weight.qdata.device, dtype=torch.float8_e4m3fn
     )
     scales = _scales((e, triton.cdiv(k, 128), triton.cdiv(n, 128)), values.device)
-    with torch.cuda.device(values.device):
-        _requantize_mx_adjoint[(triton.cdiv(k, 128), n // 32, e)](
-            weight.qdata.view(torch.uint8),
-            weight.scale.view(torch.uint8),
-            values,
-            scales,
-            cu,
-            n,
-            k,
-            weight.qdata.size(1),
-            weight.format.elem_bits == 4,
-            128,
-            num_warps=4,
-        )
+    encode_mx_adjoint(
+        weight.qdata.mT.view(torch.uint8),
+        weight.scale.view(torch.uint8),
+        values,
+        scales,
+        cu,
+        fp4=weight.format.elem_bits == 4,
+    )
     return BlockScaledOperand.from_parts(values.mT, scales, "mxfp8_e4m3", quant_dim=-2)

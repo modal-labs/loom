@@ -270,6 +270,34 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
         assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.005
 
 
+@pytest.mark.gpu(sm=(100, 103))
+def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
+    pytest.importorskip("quack")
+    from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
+
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+
+    # Five 32-column blocks leave a half-warp tail. 2 * 2**127 overflows.
+    with torch.device("cuda"):
+        q = torch.full((3, 160, 160), 0x40, dtype=torch.uint8)  # E4M3 2.0
+        sf = torch.tensor([0, 127, 128, 254, 255], dtype=torch.uint8).repeat(3, 160, 1)
+        q[2, 159, 95] = 0x7F  # One NaN poisons only its transposed block scale.
+        cu = torch.tensor([0, 1, 1, 2], dtype=torch.int32)
+        codes = torch.tensor([0x40, 0x78, 0x78, 0x7F, 0x7F], dtype=torch.uint8)
+        scales = torch.tensor([0, 120, 121, 247, 255], dtype=torch.uint8)
+
+    w = InklingPackedWeight(DType.MXFP8, q.view(torch.float8_e4m3fn), sf)
+    actual = NativeMXFP8Weight.prepare(w).materialize_adjoint(cu=cu)
+    expected = codes.repeat_interleave(32).repeat(2, 160, 1)
+    expected[1, 159, 95] = 0x7F
+    blocks = scales.repeat_interleave(32)[:, None].repeat(2, 1, 5)
+    blocks[1, 95, 4] = 255
+    assert torch.equal(actual.qdata.view(torch.uint8)[::2], expected)
+    assert torch.equal(
+        actual.scale.view(torch.uint8)[::2], pack_scale_2d_to_blocked_contig(blocks)
+    )
+
+
 def nvfp4_activation_reference(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
