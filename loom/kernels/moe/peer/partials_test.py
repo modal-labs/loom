@@ -125,9 +125,8 @@ def check_merge(
 def test_merge_rounds_like_the_sampler(lora: bool, adapters: bool) -> None:
     check_merge("cuda", lora, adapters)
     if adapters:
-        check_merge("cuda", lora, adapters, rank=264)
-        for rank in (16, 32):
-            check_merge("cuda", lora, adapters, rank=rank, hidden=6144)
+        for rank, hidden in ((16, 768), (32, 6144), (40, 1024), (264, 512)):
+            check_merge("cuda", lora, adapters, rank=rank, hidden=hidden)
 
 
 def _check_peer(dev: torch.device, *, mixed: bool, save: DType | None) -> None:

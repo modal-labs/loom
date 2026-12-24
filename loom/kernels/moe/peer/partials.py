@@ -171,13 +171,13 @@ def merge_partials(
     tokens, topk = ids.shape
     hidden = base.size(1)
     out = base.new_empty((tokens, hidden))
-    tile = min(256, hidden & -hidden)
     rank = 0 if low is None else low.size(2)
-    if hidden == 6144 and topk == 8 and mix.shared.size(0) == 8 and rank in (16, 32):
-        tile = 512
-        if saved is not None:
-            saved.copy_(base)
-            saved = None
+    rank_tile = min(64, max(16, next_power_of_2(rank)))
+    # Keep each BF16 B tile within 32 KiB.
+    tile = min(512, hidden & -hidden, 16_384 // rank_tile)
+    if low is not None and saved is not None:
+        saved.copy_(base)
+        saved = None
     _merge[(tokens, hidden // tile)](
         base,
         low,
@@ -197,7 +197,7 @@ def merge_partials(
         hidden,
         rank,
         max(16, next_power_of_2(mix.shared.size(0))),
-        min(128, max(16, next_power_of_2(rank))),
+        rank_tile,
         tile,
         num_warps=4,
     )
