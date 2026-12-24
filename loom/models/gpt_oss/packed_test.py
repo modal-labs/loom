@@ -256,6 +256,26 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
         )
         torch.testing.assert_close(value, expected, atol=0, rtol=0, msg=name)
 
+    # Full fine-tuning decodes only those same experts, including their biases.
+    with (
+        patch("loom.models.gpt_oss.model.require_training_gpu"),
+        patch(
+            "loom.models.gpt_oss.checkpoint.owned_expert_range",
+            return_value=(start, end),
+        ),
+    ):
+        trainable = build_model(
+            "gpt-oss-20b", device="cpu", weights="pretrained", directory=tmp_path
+        )
+    assert isinstance(trainable, GptOss)
+    for full, shard in zip(
+        loaded.expert_banks(), trainable.expert_banks(), strict=True
+    ):
+        assert shard.expert_range == (start, end)
+        for name, parameter in shard.named_parameters():
+            assert parameter.requires_grad
+            assert torch.equal(parameter, full.get_parameter(name)[start:end])
+
     # Loading only the local experts must preserve the EP1 adapter initialization.
     for target in (loaded, local):
         torch.manual_seed(42)

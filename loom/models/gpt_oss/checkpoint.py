@@ -136,11 +136,10 @@ def load_pretrained(
                 "model-*.safetensors",
             ],
         )
-    if not train_base:
-        owned = owned_expert_range(preset.num_local_experts, parallelism)
-        return load_packed_snapshot(directory, device, expert_range=owned)
-    model = load_packed_snapshot(directory, device)
-    _dequantize_experts(model)
+    owned = owned_expert_range(preset.num_local_experts, parallelism)
+    model = load_packed_snapshot(directory, device, expert_range=owned)
+    if train_base:
+        _dequantize_experts(model)
     return model
 
 
@@ -155,7 +154,9 @@ def _dequantize_experts(model: GptOss) -> None:
         packed = layer.mlp.experts
         assert isinstance(packed, PackedExperts)
         with torch.device("meta"):
-            dense = DenseExperts(model.backbone.config, torch.bfloat16)
+            dense = DenseExperts(
+                model.backbone.config, torch.bfloat16, packed.expert_range
+            )
         for name in ("gate_up_proj", "down_proj"):
             value = decode_weight(*getattr(packed, name).parts)
             setattr(dense, name, nn.Parameter(value))
