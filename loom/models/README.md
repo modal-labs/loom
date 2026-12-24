@@ -69,8 +69,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 225.4 / 228.3 | 19.43% | 17,488 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 212.4 / 220.2 | 25.82% | 7,032 |
+| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 224.0 / 229.7 | 19.34% | 17,407 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 96K / 32K | 200.4 / 208.3 | 25.52% | 6,948 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.5 / 229.7 | 16.43% | 14,311 |
 | [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.9 / 219.0 | 22.29% | 5,212 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
@@ -91,7 +91,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 206.5 / 230.3 | 18.41% | 1,482 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 206.5 / 231.1 | 18.63% | 1,499 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
