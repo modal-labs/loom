@@ -115,20 +115,14 @@ class Layer(nn.Module):
             update = self.self_attn(hidden, layout, states=routing.recurrent)
         else:
             rows, attention_layout = layout.attention_input(hidden)
-            if self.config.loop_layers:
-                update, routing.attention, kv = self.self_attn(
-                    rows,
-                    attention_layout,
-                    routing.attention,
-                    prefix_kv=prefix_kv,
-                    window=self.config.loop_swa_window if prefix_kv is not None else 0,
-                    rotary=rotary,
-                    return_kv=True,
-                )
-            else:
-                update, routing.attention = self.self_attn(
-                    rows, attention_layout, routing.attention
-                )
+            update, routing.attention, kv = self.self_attn(
+                rows,
+                attention_layout,
+                routing.attention,
+                prefix_kv=prefix_kv,
+                window=self.config.loop_swa_window if prefix_kv is not None else 0,
+                rotary=rotary,
+            )
             update = layout.to_contiguous(update)
         x = hc_post(update, *hc) if hc else x + update
         hidden, hc = self._read(x, "ffn")

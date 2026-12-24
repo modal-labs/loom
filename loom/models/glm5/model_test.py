@@ -207,7 +207,7 @@ def test_attention_hooks_and_sparse_selection_reuse(
     model.decoder_layers()[2].self_attn.register_forward_hook(record)
     model.forward_hidden(torch.arange(9)[None])
     if not loop:
-        assert hooks == [2]
+        assert hooks == [3]
         return
     assert hooks == [3, 3]
     first, second = visits[2:10], visits[10:18]
