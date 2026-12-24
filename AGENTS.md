@@ -10,6 +10,13 @@
 - Prefer `from __future__ import annotations` instead of quoted type annotations.
 - Try to keep code in `loom.kernels` and `loom.layers` as clean as possible so
   many models can use it, and future optimizations may generalize.
+- Do not use overly specific conditional optimizations, like specializing a
+  kernel code path for one exact model's shape on your GPU:
+  ```python
+  if hidden == 6144 and topk == 8 and mix.shared.size(0) == 8 and rank in (16, 32):
+  ```
+  These hacks hurt long-term maintainability. Instead, aim for general tuning
+  heuristics that apply across a range of shapes.
 
 ## Onboarding models
 
