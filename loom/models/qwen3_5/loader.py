@@ -12,13 +12,37 @@ from torch import nn
 
 from loom.hardware import require_training_gpu
 
+from ..moe import ExpertBank
 from ..snapshot import prepare_snapshot
 from .checkpoint import HybridPreset
 from .model import Qwen3_5
-from .moe import Experts
 
 if TYPE_CHECKING:
+    from safetensors import safe_open
+
     from loom.parallelism import Parallelism
+
+
+def _load_projection(
+    bank: ExpertBank, reader: safe_open, key: str, device: torch.device
+) -> None:
+    """Read only the EP shard and interleave HF gate and up rows once on load."""
+    name = key.rsplit(".", 1)[-1]
+    if name not in {"gate_up_proj", "down_proj"}:
+        raise ValueError(f"unknown expert projection {name!r}")
+    target = bank.get_parameter(name)
+    stored = reader.get_slice(key)
+    if tuple(stored.get_shape()) != (bank.total_experts, *target.shape[1:]):
+        raise ValueError(f"wrong checkpoint shape for expert projection {key}")
+    shard = stored[slice(*bank.expert_range)]
+    if shard.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"unsupported checkpoint dtype for {key}: {shard.dtype}")
+    data = shard.to(device=device, dtype=target.dtype)
+    if name == "gate_up_proj":
+        data = (
+            data.unflatten(1, (2, bank.intermediate_size)).transpose(1, 2).flatten(1, 2)
+        )
+    setattr(bank, name, nn.Parameter(data, requires_grad=False))
 
 
 @torch.no_grad()
@@ -49,8 +73,8 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
             for key in keys:
                 prefix, name = key.rsplit(".", 1)
                 owner = model.get_submodule(prefix) if key in tensors else None
-                if isinstance(owner, Experts):
-                    owner.load_projection(name, reader.get_slice(key), device=device)
+                if isinstance(owner, ExpertBank):
+                    _load_projection(owner, reader, key, device)
                     continue
                 tensor = reader.get_tensor(key)
                 expected = tensors[key] if key in tensors else shards[key]

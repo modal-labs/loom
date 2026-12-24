@@ -70,12 +70,15 @@ class InklingPackedWeight:
         return self.values.device
 
     @property
+    def parts(self) -> list[Tensor]:
+        parts = [self.values, self.block_scales]
+        if self.expert_scales is not None:
+            parts.append(self.expert_scales)
+        return parts
+
+    @property
     def storage_bytes(self) -> int:
-        return sum(
-            t.numel() * t.element_size()
-            for t in (self.values, self.block_scales, self.expert_scales)
-            if t is not None
-        )
+        return sum(t.numel() * t.element_size() for t in self.parts)
 
     @classmethod
     def from_checkpoint(

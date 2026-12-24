@@ -14,6 +14,7 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
+from ..blockscaled import mxfp4_checkpoint_parts
 from ..snapshot import prepare_snapshot
 from .checkpoint import Mistral5Preset
 
@@ -62,10 +63,10 @@ def load_weights(model: Mistral5, directory: Path, device: torch.device) -> None
     for (offset, _), layer in zip(blocks, model.decoder_layers(), strict=True):
         if isinstance(layer.mlp, ShortcutMoE):
             bank = layer.mlp.experts
-            bank.allocate(device)
+            bank.to_empty(device=device)
             parts.update(
-                bank.checkpoint_parts(
-                    f"layers.{offset}.experts", "weight", "weight_scale"
+                mxfp4_checkpoint_parts(
+                    bank, f"layers.{offset}.experts", "weight", "weight_scale"
                 )
             )
 

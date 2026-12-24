@@ -10,9 +10,12 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..base import ModelPreset
+from .experts import make_experts
 
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
@@ -62,15 +65,14 @@ def load_packed_snapshot(
     from transformers import GptOssConfig
 
     from .model import GptOss
-    from .packed import PackedExperts
 
     directory = Path(directory)
     config = GptOssConfig.from_pretrained(directory, local_files_only=True)
     config.use_cache = False
     model = GptOss(config, device="meta", dtype=torch.bfloat16)
     for layer in model.model.layers:
-        layer.mlp.experts = PackedExperts(
-            config, device="meta", expert_range=expert_range
+        layer.mlp.experts = make_experts(
+            config, packed=True, device="meta", expert_range=expert_range
         )
     schema = model.state_dict()
     index = json.loads((directory / "model.safetensors.index.json").read_text())[
@@ -147,20 +149,19 @@ def _dequantize_experts(model: GptOss) -> None:
     """Decode one bank at a time, keeping the released [expert, out, in] order."""
     from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
-    from .experts import DenseExperts
-    from .packed import PackedExperts
-
     for layer in model.decoder_layers():
         packed = layer.mlp.experts
-        assert isinstance(packed, PackedExperts)
-        with torch.device("meta"):
-            dense = DenseExperts(
-                model.backbone.config, torch.bfloat16, packed.expert_range
-            )
-        for name in ("gate_up_proj", "down_proj"):
-            value = decode_weight(*getattr(packed, name).parts)
-            setattr(dense, name, nn.Parameter(value))
-            setattr(
-                dense, name + "_bias", nn.Parameter(getattr(packed, name + "_bias"))
-            )
+        assert packed.weight_format == DType.MXFP4
+        dense = make_experts(
+            model.backbone.config, expert_range=packed.expert_range, device="meta"
+        )
+        assert isinstance(packed.gate_up_proj, BlockScaledTensor)
+        assert isinstance(packed.down_proj, BlockScaledTensor)
+        assert (
+            packed.gate_up_proj_bias is not None and packed.down_proj_bias is not None
+        )
+        dense.gate_up_proj = nn.Parameter(decode_weight(*packed.gate_up_proj.parts))
+        dense.down_proj = nn.Parameter(decode_weight(*packed.down_proj.parts))
+        dense.gate_up_proj_bias = nn.Parameter(packed.gate_up_proj_bias)
+        dense.down_proj_bias = nn.Parameter(packed.down_proj_bias)
         layer.mlp.experts = dense

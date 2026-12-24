@@ -109,8 +109,8 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     from loom.hardware import training_gpu_family
     from loom.kernels.moe.torch_mlp import ReloadableWeight, _ReferencePacked
     from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
-    from loom.models.gpt_oss.packed import PackedExperts
     from loom.models.gpt_oss.packed_test import make_packed
+    from loom.models.moe import ExpertBank
 
     if device.type == "cuda" and training_gpu_family(device) != "blackwell":
         return
@@ -125,7 +125,7 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
             if device.type == "cuda":
                 self.bank.forward_dtype = DType.MXFP4
 
-        def expert_banks(self) -> tuple[PackedExperts]:
+        def expert_banks(self) -> tuple[ExpertBank]:
             return (self.bank,)
 
         def forward(self, x: Tensor, cu: Tensor) -> Tensor:

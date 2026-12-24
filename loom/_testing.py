@@ -141,14 +141,21 @@ def reference_ep() -> Generator[None]:
     from dataclasses import replace
 
     from loom.kernels.moe._testing import reference_moe
-    from loom.layers.moe import MoEPlan, run_moe
-    from loom.models.gpt_oss import GptOss, experts
+    from loom.layers.moe import MoEPlan, build_moe_plan, run_moe
+    from loom.models.gpt_oss import GptOss
 
     def reserve(model: GptOss, tokens_per_rank: int) -> None:
         assert model.expert_parallel is not None and tokens_per_rank > 0
         assert next(model.parameters()).device.type == "cpu"
-        plan = experts.prepare_expert_plan(model.backbone)
+        banks = model.expert_banks()
+        plan = build_moe_plan(
+            banks[0].down_proj.device,
+            activation=banks[0].activation,
+            save_preactivation=None,
+        )
         plan.group = model.expert_parallel.group
+        for bank in banks:
+            bank.moe_plan = plan
         model.peer_tokens_per_rank = tokens_per_rank
 
     def run(plan: MoEPlan, *args: Any, **kwargs: Any) -> torch.Tensor:

@@ -12,12 +12,12 @@ from torch import Tensor
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
+from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..moe import ExpertBank
 from ..snapshot import prepare_snapshot
 from .checkpoint import Glm5Preset
-from .packed import FP8BlockExpertBank
 
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
@@ -28,29 +28,30 @@ if TYPE_CHECKING:
 def _destinations(model: Glm5) -> dict[str, Tensor]:
     weights: dict[str, Tensor] = {}
     for path, module in model.named_modules():
-        if isinstance(module, FP8BlockExpertBank):
-            for name, weight in module.named_parameters(recurse=False):
-                assert isinstance(weight, BlockScaledTensor)
-                for local, expert in enumerate(range(*module.expert_range)):
-                    key = f"{path}.{expert}.{name}.weight"
-                    weights[key] = weight.blocks[local]
-                    weights[key + "_scale_inv"] = weight.scales[local]
-        elif isinstance(module, ExpertBank):
-            for local, expert in enumerate(range(*module.expert_range)):
-                for name, weight, rows in (
-                    ("gate_proj", module.gate_up_proj, slice(0, None, 2)),
-                    ("up_proj", module.gate_up_proj, slice(1, None, 2)),
-                    ("down_proj", module.down_proj, slice(None)),
-                ):
-                    key = f"{path}.{expert}.{name}.weight"
-                    if isinstance(weight, BlockScaledTensor):
-                        weights[key] = weight.blocks[local, rows]
-                        weights[key + "_scale_inv"] = weight.scales[local, rows]
-                    else:
-                        weights[key] = weight[local, rows]
-        else:
+        if not isinstance(module, ExpertBank):
             for name, param in module.named_parameters(recurse=False):
                 weights[f"{path}.{name}"] = param
+            continue
+        # Block FP8 stores independent scale grids for gate and up.
+        if module.weight_format == DType.FP8_BLOCK:
+            projections = tuple(
+                (name, weight, slice(None))
+                for name, weight in module.named_parameters(recurse=False)
+            )
+        else:
+            projections = (
+                ("gate_proj", module.gate_up_proj, slice(0, None, 2)),
+                ("up_proj", module.gate_up_proj, slice(1, None, 2)),
+                ("down_proj", module.down_proj, slice(None)),
+            )
+        for local, expert in enumerate(range(*module.expert_range)):
+            for name, weight, rows in projections:
+                key = f"{path}.{expert}.{name}.weight"
+                if isinstance(weight, BlockScaledTensor):
+                    weights[key] = weight.blocks[local, rows]
+                    weights[key + "_scale_inv"] = weight.scales[local, rows]
+                else:
+                    weights[key] = weight[local, rows]
     return weights
 
 

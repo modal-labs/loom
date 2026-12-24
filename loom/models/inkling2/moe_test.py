@@ -11,8 +11,10 @@ from torch.utils.checkpoint import checkpoint
 from loom.engine import _deterministic_training
 from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.moe import build_moe_plan
+from loom.layers.moe_graph_weights import ExpertWeights
 from loom.models.inkling2.checkpoint import Inkling2Config
 from loom.models.inkling2.moe import MoE, _RouterProjection
+from loom.numerics import DType
 
 
 @pytest.mark.gpu(sm_min=100)
@@ -64,12 +66,11 @@ def test_split_checkpoint_and_routed_input_gradient(
         with safe_open(tmp_path / name, framework="pt") as reader:
             mlp.load_experts(reader, "experts")
             owner.load_experts(reader, "experts")
-    for key, part in mlp.experts.state_dict().items():
-        local = owner.experts.state_dict()[key]
-        assert torch.equal(local.view(torch.uint8), part[2:].view(torch.uint8))
-
-    mlp.experts.prepare_operands(None)
+    mlp.experts.forward_dtype = DType.BF16
     mlp.experts.moe_plan = build_moe_plan("cpu", activation=mlp.experts.activation)
+    # Graph replay binds the packed storage, even with fresh projection wrappers.
+    captured = ExpertWeights(*mlp.experts.operands(), None, None)
+    assert captured.matches(ExpertWeights(*mlp.experts.operands(), None, None))
     x = torch.randn(2, 5, 64, generator=rng, requires_grad=True)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         routed = mlp.gate(x)
@@ -92,3 +93,11 @@ def test_split_checkpoint_and_routed_input_gradient(
     replay = checkpoint(mlp, x, use_reentrant=False)
     torch.testing.assert_close(replay, actual, atol=0, rtol=0)
     torch.testing.assert_close(torch.autograd.grad(replay, x, dy), grad, atol=0, rtol=0)
+
+    # Loading just this rank's experts and sharding after load must agree.
+    full = mlp.experts.state_dict()
+    mlp.experts.shard(2, 4)
+    assert not captured.matches(ExpertWeights(*mlp.experts.operands(), None, None))
+    for local in (owner.experts, mlp.experts):
+        for key, part in local.state_dict().items():
+            assert torch.equal(part.view(torch.uint8), full[key][2:].view(torch.uint8))

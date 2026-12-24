@@ -14,6 +14,7 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
 from loom.parallelism import owned_expert_range
 
+from ..blockscaled import mxfp4_checkpoint_parts
 from ..snapshot import prepare_snapshot
 from .checkpoint import KimiPreset
 
@@ -44,9 +45,10 @@ def load_weights(
     for i, block in enumerate(model.decoder_layers()):
         if block.block_sparse_moe is not None:
             bank = block.block_sparse_moe.experts
-            bank.allocate(device)
+            bank.to_empty(device=device)
             parts.update(
-                bank.checkpoint_parts(
+                mxfp4_checkpoint_parts(
+                    bank,
                     f"{root}layers.{i}.block_sparse_moe.experts",
                     "weight_packed",
                     "weight_scale",

@@ -5,16 +5,13 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.activation.relu2 import clamped_relu2
 from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.layers.linear import Linear, bf16_adapters
-from loom.layers.moe import build_moe_plan
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..blockscaled import MXFP4ExpertBank
-from ..moe import LayerRouting
+from ..moe import ExpertBank, LayerRouting
 from .checkpoint import Mistral5Config
 
 
@@ -66,26 +63,6 @@ class Router(nn.Module):
         return scores / scores.sum(-1, keepdim=True) * self.scale, ids
 
 
-class Experts(MXFP4ExpertBank):
-    """A single packed W1, followed by clamped squared ReLU and packed W2."""
-
-    def forward(
-        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
-    ) -> Tensor:
-        if x.is_cuda:
-            return super().forward(x, indices, scores, pass_index=pass_index)
-        from loom.kernels.moe.weights.mxfp4_decode import decode_weight
-
-        def decode(weight: Tensor) -> Tensor:
-            assert isinstance(weight, BlockScaledTensor)
-            return decode_weight(weight.blocks, weight.scales).to(x.dtype)
-
-        plan = build_moe_plan(x.device, activation=self.activation)
-        return self.run(
-            plan, x, indices, scores, decode(self.gate_up_proj), decode(self.down_proj)
-        )
-
-
 class ShortcutMoE(nn.Module):
     def __init__(
         self, c: Mistral5Config, expert_range: tuple[int, int] | None = None
@@ -97,12 +74,13 @@ class ShortcutMoE(nn.Module):
             torch.zeros(c.num_experts, dtype=torch.float32)
         )
         self.routed_expert_down_proj = Linear(h, d, bias=False)
-        self.experts = Experts(
+        self.experts = ExpertBank(
             d,
             c.expert_hidden_dim,
             c.num_experts,
             expert_range,
             activation=MoEActivation.CLAMPED_RELU2,
+            weight_format=DType.MXFP4,
             activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)

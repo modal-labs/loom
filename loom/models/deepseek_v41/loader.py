@@ -16,6 +16,7 @@ from loom.hardware import require_training_gpu
 from loom.host_memory import host_writer
 from loom.parallelism import owned_expert_range
 
+from ..blockscaled import mxfp4_checkpoint_parts
 from ..snapshot import prepare_snapshot
 from .checkpoint import DeepseekV41Config, DeepseekV41Preset
 from .engram import Engram
@@ -49,9 +50,9 @@ def load_weights(model: DeepseekV41, directory: Path, device: torch.device) -> N
     parts = {}
     for i, block in enumerate(model.decoder_layers()):
         bank = block.ffn.experts
-        bank.allocate(device)
+        bank.to_empty(device=device)
         parts.update(
-            bank.checkpoint_parts(f"layers.{i}.ffn.experts", "weight", "scale")
+            mxfp4_checkpoint_parts(bank, f"layers.{i}.ffn.experts", "weight", "scale")
         )
         if isinstance(block.engram, Engram):
             block.engram.prepare_host(directory, device)

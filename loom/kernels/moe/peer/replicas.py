@@ -29,7 +29,7 @@ from ..weights.mxfp8_training import MXFP8TrainingWeight
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
 
-    from ..cute_mlp import ExpertBank
+    from ..cute_mlp import ExpertWeight
 
 
 @triton.jit
@@ -191,7 +191,7 @@ class ExpertReload:
 
     @classmethod
     def for_trainable(
-        cls, pool: ReplicaPool, ids: Tensor, gate_up: ExpertBank, down: ExpertBank
+        cls, pool: ReplicaPool, ids: Tensor, gate_up: ExpertWeight, down: ExpertWeight
     ) -> ExpertReload | None:
         # Frozen and packed banks already own their backward loaders.
         if (
@@ -363,15 +363,12 @@ class _Replicas:
         if isinstance(bank, FP8BlockWeight):
             return FP8BlockWeight.from_parts(self.stage(key, bank.parts)).dequantize()
         if isinstance(bank, InklingPackedWeight):
-            parts = [bank.values, bank.block_scales]
-            if bank.expert_scales is not None:
-                parts.append(bank.expert_scales)
             return InklingPackedWeight(
-                bank.format, *self.stage(key, parts)
+                bank.format, *self.stage(key, bank.parts)
             ).dequantize()
         return self.stage(key, [bank])[0]
 
-    def weight(self, key: str, bank: ExpertBank) -> ExpertBank:
+    def weight(self, key: str, bank: ExpertWeight) -> ExpertWeight:
         if isinstance(bank, _NativeWeight):
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
@@ -414,15 +411,15 @@ def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, 
 def replicate_experts(
     replica_ids: Tensor,
     pool: ReplicaPool,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
     *,
     reload: ExpertReload | None = None,
 ) -> tuple[
-    ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
+    ExpertWeight, ExpertWeight, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
 ]:
     """Add a temporary guest bank according to the same placement on every rank."""
     if replica_ids.dtype != torch.int64 or replica_ids.shape != (

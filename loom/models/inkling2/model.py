@@ -14,7 +14,6 @@ from torch import Tensor, nn
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
-from loom.kernels.rounding import model_rounding_key
 from loom.layers.head import head_flops
 from loom.layers.linear import linear_flops
 from loom.layers.moe import gated_moe_flops
@@ -36,14 +35,11 @@ if TYPE_CHECKING:
     from loom.parallelism import ContextShard, Parallelism
     from loom.train import TrainingConfig
 
-    from .moe import _Experts
-
 
 class Inkling2(RoutedModel):
     image_token_id = IMAGE_TOKEN_ID
     lora_attention_targets = ("wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv", "wo_ud")
     lora_unembed_target = "model.llm.unembed"
-    _stochastic_rounding = False
 
     def __init__(
         self, config: Inkling2Config, *, expert_range: tuple[int, int] | None = None
@@ -77,44 +73,34 @@ class Inkling2(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         if config.parallelism.efsdp > 1:
             raise ValueError("Inkling 2 requires unsharded local expert banks")
-        policy = config.activation_checkpointing
         cp = config.parallelism.cp
         tokens = config.microbatch_tokens
+        self.backbone.checkpointing = config.activation_checkpointing
         for layer in self.decoder_layers():
+            bank = layer.mlp.experts
+            if config.parallelism.ep == 1 and bank.num_experts != bank.total_experts:
+                raise ValueError(
+                    "checkpoint expert interval does not match the EP group"
+                )
             layer.attn.max_local_tokens = (tokens + cp - 1) // cp if tokens else None
-        self.checkpointing = self.backbone.checkpointing = policy
-        self._save_preactivation = policy.preactivation if policy else None
-        if config.expert_grad_rounding not in ("nearest", "stochastic"):
-            raise ValueError("Expected nearest or stochastic expert gradient rounding")
-        device = self.lm_head.weight.device
-        self._stochastic_rounding = (
-            config.expert_grad_rounding == "stochastic"
-            and device.type == "cuda"
-            and require_training_gpu(device) == "blackwell"
+        self._configure_experts(
+            config,
+            allow_decode=True,
+            logical_layers=self.backbone.config.logical_layers,
         )
-        if config.parallelism.ep == 1:
-            self._prepare_experts()
 
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
         # The same workspace serves both NVFP4 and MXFP8 layers.
         if peer is not None:
             peer = replace(peer, compute=None)
-        key = model_rounding_key(self) if self._stochastic_rounding else None
         for bank in self.expert_banks():
-            if self.expert_parallel is None and bank.num_experts != bank.total_experts:
-                raise ValueError(
-                    "checkpoint expert interval does not match the EP group"
-                )
-            bank.prepare_operands(key)
+            bank.operands()
         super()._prepare_experts(peer)
-
-    def expert_banks(self) -> tuple[_Experts, ...]:
-        return tuple(layer.mlp.experts for layer in self.decoder_layers())
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
         banks = self.expert_banks()
         return {
-            "resident_dtype": tuple(dict.fromkeys(b.w13_weight.format for b in banks)),
+            "resident_dtype": tuple(dict.fromkeys(b.weight_format for b in banks)),
             "forward_arithmetic": tuple(dict.fromkeys(b.forward_dtype for b in banks)),
             "input_gradient_arithmetic": banks[0].backward_dtype,
             "experts_per_rank": banks[0].num_experts,
@@ -216,8 +202,14 @@ def load_weights(model: Inkling2, directory: Path) -> None:
         for key, p in model.named_parameters()
         if not isinstance(p, BlockScaledTensor)
     }
+    projections = [
+        f"{prefix}.experts.{name}"
+        for prefix, module in model.named_modules()
+        if isinstance(module, MoE)
+        for name in module.checkpoint_projections()
+    ]
     by_shard: dict[str, list[str]] = {}
-    for key, _ in model.named_parameters():
+    for key in (*dense, *projections):
         if key not in index:
             raise ValueError(f"Missing Inkling 2 checkpoint parameter {key}")
         by_shard.setdefault(index[key], []).append(key)

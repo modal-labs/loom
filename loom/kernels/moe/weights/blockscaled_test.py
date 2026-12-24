@@ -8,7 +8,7 @@ import torch.distributed as dist
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.layers import MoEActivation, MoEWorkspace, build_moe_plan, run_moe
-from loom.models.blockscaled import MXFP4ExpertBank, NVFP4ExpertBank
+from loom.models.moe import ExpertBank
 from loom.numerics import DType
 
 from .._testing import reference_moe
@@ -17,20 +17,30 @@ from .mxfp4_decode import decode_weight
 
 def test_fp4_activation_formats() -> None:
     with torch.device("meta"):
-        assert MXFP4ExpertBank(128, 128, 2, None).activation_format == DType.MXFP4
-        assert NVFP4ExpertBank(128, 128, 2, None).activation_format == DType.NVFP4
+        assert (
+            ExpertBank(128, 128, 2, weight_format=DType.MXFP4).activation_format
+            == DType.MXFP4
+        )
+        assert (
+            ExpertBank(128, 128, 2, weight_format=DType.NVFP4).activation_format
+            == DType.NVFP4
+        )
         with pytest.raises(ValueError, match="do not support mxfp8"):
-            NVFP4ExpertBank(128, 128, 2, None, activation_format=DType.MXFP8)
+            ExpertBank(
+                128, 128, 2, weight_format=DType.NVFP4, activation_format=DType.MXFP8
+            )
         with pytest.raises(ValueError, match="do not support nvfp4"):
-            MXFP4ExpertBank(128, 128, 2, None, activation_format=DType.NVFP4)
+            ExpertBank(
+                128, 128, 2, weight_format=DType.MXFP4, activation_format=DType.NVFP4
+            )
 
 
-def _bank(hidden: int = 256, intermediate: int = 512) -> MXFP4ExpertBank:
-    bank = MXFP4ExpertBank(
+def _bank(hidden: int = 256, intermediate: int = 512) -> ExpertBank:
+    bank = ExpertBank(
         hidden,
         intermediate,
         4,
-        None,
+        weight_format=DType.MXFP4,
         activation=MoEActivation.CLAMPED_RELU2,
         activation_format=DType.MXFP8,
     )

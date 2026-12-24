@@ -18,13 +18,13 @@ from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..autograd import Function, FunctionCtx
 
 if TYPE_CHECKING:
-    from .cute_mlp import ExpertBank
+    from .cute_mlp import ExpertWeight
 
 
 def project_down(
     act: Tensor,
-    down: ExpertBank,
-    project: Callable[[Tensor, ExpertBank], Tensor],
+    down: ExpertWeight,
+    project: Callable[[Tensor, ExpertWeight], Tensor],
     combine: Callable[[Tensor], Tensor] | None,
 ) -> Tensor:
     """Checkpoint through the router mix so it never pins a wide expert output."""

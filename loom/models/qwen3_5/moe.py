@@ -21,11 +21,6 @@ class MoEConfig(MLPConfig, Protocol):
     shared_expert_intermediate_size: int
 
 
-class _ProjectionSlice(Protocol):
-    def get_shape(self) -> list[int]: ...
-    def __getitem__(self, index: slice) -> Tensor: ...
-
-
 class _Router(nn.Module):
     def __init__(self, config: MoEConfig) -> None:
         super().__init__()
@@ -41,47 +36,6 @@ class _Router(nn.Module):
         if self.normalize:
             scores = scores / scores.sum(dim=-1, keepdim=True)
         return logits, scores.to(logits.dtype), indices
-
-
-class Experts(ExpertBank):
-    def __init__(
-        self, config: MoEConfig, *, expert_range: tuple[int, int] | None = None
-    ) -> None:
-        super().__init__(
-            config.hidden_size,
-            config.moe_intermediate_size,
-            config.num_experts,
-            expert_range,
-        )
-        h, i = self.hidden_size, self.intermediate_size
-        start, stop = self.expert_range
-        self.gate_up_proj = nn.Parameter(
-            torch.empty(stop - start, 2 * i, h), requires_grad=False
-        )
-        self.down_proj = nn.Parameter(
-            torch.empty(stop - start, h, i), requires_grad=False
-        )
-
-    def load_projection(
-        self, name: str, stored: _ProjectionSlice, *, device: torch.device
-    ) -> None:
-        """Read only the EP shard and interleave HF's [gate; up] once on load."""
-        if name not in {"gate_up_proj", "down_proj"}:
-            raise ValueError(f"unknown expert projection {name!r}")
-        target = getattr(self, name)
-        if tuple(stored.get_shape()) != (self.total_experts, *target.shape[1:]):
-            raise ValueError(f"wrong checkpoint shape for expert projection {name}")
-        shard = stored[slice(*self.expert_range)]
-        if shard.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            raise ValueError(f"unsupported checkpoint dtype for {name}: {shard.dtype}")
-        data = shard.to(device=device, dtype=target.dtype)
-        if name == "gate_up_proj":
-            data = (
-                data.unflatten(1, (2, self.intermediate_size))
-                .transpose(1, 2)
-                .flatten(1, 2)
-            )
-        setattr(self, name, nn.Parameter(data, requires_grad=False))
 
 
 @torch.compile(fullgraph=True, dynamic=True)
@@ -117,7 +71,12 @@ class SparseMoE(nn.Module):
     ) -> None:
         super().__init__()
         self.gate = _Router(config)
-        self.experts = Experts(config, expert_range=expert_range)
+        self.experts = ExpertBank(
+            config.hidden_size,
+            config.moe_intermediate_size,
+            config.num_experts,
+            expert_range,
+        )
         self.shared_expert = MLP(config, config.shared_expert_intermediate_size)
         self.shared_expert_gate = _SharedGate(config.hidden_size, 1, bias=False)
 

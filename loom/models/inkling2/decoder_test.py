@@ -16,14 +16,14 @@ from loom._testing import run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention.relative.attention_test import reference_attention
 from loom.kernels.attention.relative.normalize import NormalizeProjections
-from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.multimodal import ImageBatch, ImageFeatures
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .checkpoint import Inkling2Config, LoopConfig
 from .decoder import _Controller, _Norm
 from .model import Inkling2
-from .moe import MoE, _Experts
+from .moe import MoE
 
 
 @contextmanager
@@ -145,18 +145,28 @@ def _small_config() -> Inkling2Config:
     )
 
 
+def test_configure_training_prepares_decoded_experts() -> None:
+    config = _small_config()
+    model = Inkling2(config)
+    model.configure_training(TrainingConfig())
+    x = torch.randn(1, 2, config.hidden_size)
+    assert model.decoder_layers()[0].mlp(x).shape == x.shape
+
+
 @_decoder_attention()
-@patch.object(
-    _Experts,
-    "operand",
-    lambda self, w, key: NativeMXFP8Weight(Mock(qdata=w), grad_key=key),
+@patch("loom.models.moe.training_gpu_family", lambda device: "blackwell")
+@patch(
+    "loom.kernels.moe.weights.blockscaled._NativeWeight._validate", lambda bank: None
 )
-@patch.object(_Experts, "run", side_effect=lambda plan, x, *args: x)
+@patch(
+    "loom.kernels.moe.weights.blockscaled._weight_operand",
+    lambda bank: Mock(qdata=bank.values),
+)
+@patch("loom.models.moe.run_moe", side_effect=lambda plan, x, *args, **kwargs: x)
 def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
     def streams(config: Inkling2Config) -> list[int]:
         model = Inkling2(config)
-        model._stochastic_rounding = True
-        model._prepare_experts()
+        model.configure_training(TrainingConfig(expert_grad_rounding="stochastic"))
         ids = torch.arange(7)[None]
         run.reset_mock()
         model.backbone(ids, ids)
@@ -169,7 +179,12 @@ def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
     config = _small_config()
     actual = streams(config)
     layers = 2 + 3 * 4 + 2  # Prefix, three passes over the core, suffix.
-    assert len(actual) == len(set(actual)) == 2 * layers
+    key = RoundingKey(0)
+    assert actual == [
+        key.site(f"experts.{i}").site(name).draws(1, RoundingStream.EXPERT_DY).stream_id
+        for i in range(layers)
+        for name in ("gate_up_proj", "down_proj")
+    ]
     unrolled = replace(config, loop_config=None, num_hidden_layers=layers)
     assert actual == streams(unrolled)
 

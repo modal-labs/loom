@@ -14,7 +14,7 @@ from loom.layers.moe import MoEPlan, run_moe
 from .routing.rows import CombineRows, DispatchRows
 
 if TYPE_CHECKING:
-    from .cute_mlp import ExpertBank
+    from .cute_mlp import ExpertWeight
 
 
 def reference_moe(
@@ -22,8 +22,8 @@ def reference_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     group: dist.ProcessGroup,
     gate_up_bias: Tensor | None = None,

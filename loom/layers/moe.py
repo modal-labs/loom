@@ -23,13 +23,17 @@ from .mixed_lora import mixed_mlp, project_by_adapter, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank
+    from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
 
     # The two projections, their biases and any LoRA factors travel together.
     type _ExpertParams = tuple[
-        ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
+        ExpertWeight,
+        ExpertWeight,
+        Tensor | None,
+        Tensor | None,
+        tuple[Tensor, ...] | None,
     ]
 
 
@@ -181,6 +185,7 @@ def build_moe_plan(
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
+    checkpointed_fp4: bool = False,
 ) -> MoEPlan:
     """Choose expert kernels and communication once, before forwarding any rows.
 
@@ -189,7 +194,9 @@ def build_moe_plan(
     concurrent forwards require separate workspaces. Local execution infers
     expert shapes from the current tensors.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
-    BF16 for uncompressed replay or None for ordinary autograd.
+    BF16 for uncompressed replay or None for ordinary autograd. Set
+    checkpointed_fp4 for FP4 models that checkpoint the whole layer and
+    retain the down projection during MXFP4 LoRA peer replay.
     """
     device = torch.device(device)
     activation = MoEActivation(activation)
@@ -201,11 +208,18 @@ def build_moe_plan(
         raise ValueError("backend must be auto, torch or cute")
     if group is not None and peer is None:
         raise ValueError("expert parallelism requires a peer workspace")
+    if device.type != "cuda":
+        save_preactivation = None
     peer_plan = replicas = None
     if peer is not None:
         if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
         peer_plan, replicas = peer._prepare(device, group)
+        if checkpointed_fp4 and peer.compute == DType.MXFP4 and peer.lora_rank:
+            # A layer replay can save the post-LoRA preactivation in BF16
+            # instead of both wide LoRA deltas and the activation output.
+            save_preactivation = DType.BF16
+            peer_plan.replay_down = False
         backend = "cute"
     elif backend == "auto":
         sm100 = (
@@ -219,7 +233,7 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
-        save_preactivation=save_preactivation if device.type == "cuda" else None,
+        save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
         _peer=peer_plan,
@@ -232,8 +246,8 @@ def run_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,

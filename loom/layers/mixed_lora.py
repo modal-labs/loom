@@ -14,14 +14,14 @@ from ..kernels.moe.lora import expert_factors, grouped_deltas, validate_factors
 from ..numerics import DType
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank
+    from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.peer.pipeline import GateWaves
 
 
 def validate_mixed_lora(
     states: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     lora: tuple[Tensor, ...] | None,
     adapter_slots: Tensor,
     *,
@@ -73,8 +73,8 @@ def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
 def mixed_mlp(
     rows: Tensor,
     ends: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     lora: tuple[Tensor, ...],
     adapter_ends: Tensor,
@@ -110,7 +110,9 @@ def mixed_mlp(
 
         config = _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
 
-    def project(x: Tensor, bank: ExpertBank, waves: GateWaves | None = None) -> Tensor:
+    def project(
+        x: Tensor, bank: ExpertWeight, waves: GateWaves | None = None
+    ) -> Tensor:
         if backend == "cute":
             return _project_bank(x, bank, cu, config, waves)
         if is_native_weight(bank):
@@ -164,7 +166,7 @@ def mixed_mlp(
         down_b = down_b.clone()
     adapter_cu = F.pad(adapter_ends, (1, 0))
 
-    def project_output(x: Tensor, bank: ExpertBank) -> Tensor:
+    def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
         y = project(x, bank)
         if down_bias is not None:
             y = y + down_bias.index_select(0, experts).to(y.dtype)
