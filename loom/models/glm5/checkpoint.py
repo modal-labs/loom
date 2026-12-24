@@ -41,6 +41,7 @@ class Glm5Config:
     index_topk: int = 2048
     index_kpool: int = 1
     index_hadamard: bool = False
+    index_fp8: bool = False
     native_mxfp8: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
@@ -92,6 +93,7 @@ class Glm5Preset(ModelPreset):
             return Glm5Config(
                 mla_norm_eps=1e-5,
                 index_hadamard=True,
+                index_fp8=self.variant == "glm-5.4-mxfp8",
                 native_mxfp8=self.variant == "glm-5.4-mxfp8",
                 rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},
                 loop_prelude_layers=26,

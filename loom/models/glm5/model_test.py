@@ -47,6 +47,7 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     )
     if name in {"glm-5.4", "glm-5.4-mxfp8"}:
         assert model.config.native_mxfp8 == (name == "glm-5.4-mxfp8")
+        assert model.config.index_fp8 == (name == "glm-5.4-mxfp8")
         assert [i for region, _ in model._regions() for i in region] == [
             *range(54),
             *range(26, 78),
