@@ -49,8 +49,8 @@ The Peak HBM column reports the highest `torch.cuda.max_memory_allocated()`
 and `torch.cuda.max_memory_reserved()` across GPUs, in that order.
 Reserved memory includes CUDA graph pools.
 
-“Batch” means microbatch size, which bounds the maximum context length
-supported by the trainer.
+“Batch” is the microbatch token limit per CP group. Divide by the CP degree
+for the per-GPU limit. “Context” is the longest document in the batch.
 
 ### Saved preactivations
 
@@ -114,12 +114,21 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 131072
 ```
 
-Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
-tokenizer and alternate sliding-window and full attention. For pretrained
-LoRA, Loom keeps the checkpoint's MXFP4 expert weights.
-Blackwell uses MXFP8 activations (W4A8) and MXFP8 input gradients.
-Hopper decodes each projection to BF16. Full fine-tuning loads trainable
-BF16 experts.
+Use `--model gpt-oss-120b` for the larger model. Loom keeps the MXFP4 base
+weights when training LoRA, with MXFP8 activations (W4A8) and MXFP8 input
+gradients on Blackwell. Hopper decodes each projection to BF16.
+
+### GPT-OSS full fine-tuning
+
+These runs use pretrained weights, `--lora-rank 0`, `--training-precision mxfp8`
+and `--activation-checkpointing layer_offload`. Each step trains on the same
+1,047,068 ShareGPT tokens.
+
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 192K / 32K | 182.7 / 192.4 | 36.46% | 29,116 |
+| GPT-OSS-120B | 8× B300 | CP1 EP8 | 136K / 32K | 255.0 / 262.2 | 31.72% | 17,585 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 160K / 32K | 241.2 / 251.2 | 31.09% | 17,233 |
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -174,16 +183,15 @@ keys in the backward pass for long prefixes. Its frozen n-gram table takes
 
 Full fine-tuning keeps the n-gram table and the attention indexer frozen.
 
-These runs use BF16 training with pretrained weights on eight B300s,
-FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
-synthetic tokens in two microbatches per GPU. MFU includes AdamW.
+These runs use BF16 training with pretrained weights, EP1, `--lora-rank 0`
+and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens.
 
-| CP | Batch / context | Peak HBM (GiB) | Step ms | MFU | Tokens/s/GPU |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 32,768 / 32,768 | 235.4 / 241.7 | 3,531 | 17.44% | 18,558 |
-| 2 | 65,536 / 65,536 | 236.8 / 242.9 | 3,706 | 16.66% | 17,683 |
-| 4 | 139,264 / 64,512 | 248.1 / 254.7 | 3,774 | 16.35% | 17,363 |
-| 8 | 262,144 / 64,512 | 241.3 / 247.8 | 3,873 | 15.93% | 16,919 |
+| GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 235.4 / 241.7 | 17.44% | 18,558 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 236.8 / 242.9 | 16.66% | 17,683 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 248.1 / 254.7 | 16.35% | 17,363 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 241.3 / 247.8 | 15.93% | 16,919 |
 
 CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
 of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
