@@ -84,10 +84,14 @@ def ordinary_mixture(case: _Case, *, lora: bool) -> Tensor:
     return case.shared.float().sum(0).bfloat16() + mixed
 
 
-def check_merge(device: str, lora: bool, adapters: bool, rank: int = 32) -> None:
+def check_merge(
+    device: str, lora: bool, adapters: bool, rank: int = 32, hidden: int = 512
+) -> None:
     from loom.kernels.moe.peer.partials import merge_partials, rank_sums
 
-    case = _case(tokens=37, hidden=512, experts=256, topk=8, rank=rank if lora else 8)
+    case = _case(
+        tokens=37, hidden=hidden, experts=256, topk=8, rank=rank if lora else 8
+    )
     if not adapters:
         case.adapters.zero_()
     expected = sampler_reference(case, lora=lora)
@@ -122,6 +126,8 @@ def test_merge_rounds_like_the_sampler(lora: bool, adapters: bool) -> None:
     check_merge("cuda", lora, adapters)
     if adapters:
         check_merge("cuda", lora, adapters, rank=264)
+        for rank in (16, 32):
+            check_merge("cuda", lora, adapters, rank=rank, hidden=6144)
 
 
 def _check_peer(dev: torch.device, *, mixed: bool, save: DType | None) -> None:

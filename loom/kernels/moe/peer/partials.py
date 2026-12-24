@@ -173,6 +173,11 @@ def merge_partials(
     out = base.new_empty((tokens, hidden))
     tile = min(256, hidden & -hidden)
     rank = 0 if low is None else low.size(2)
+    if hidden == 6144 and topk == 8 and mix.shared.size(0) == 8 and rank in (16, 32):
+        tile = 512
+        if saved is not None:
+            saved.copy_(base)
+            saved = None
     _merge[(tokens, hidden // tile)](
         base,
         low,
