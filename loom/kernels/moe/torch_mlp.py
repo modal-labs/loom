@@ -22,7 +22,11 @@ class ReloadableWeight:
 
     shape: torch.Size
     device: torch.device
-    dequantize: Callable[[], Tensor]
+    load: Callable[[], Tensor | FP8BlockWeight]
+
+    def dequantize(self) -> Tensor:
+        weight = self.load()
+        return weight if isinstance(weight, Tensor) else weight.dequantize()
 
 
 if TYPE_CHECKING:
@@ -49,6 +53,14 @@ def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWe
     return getattr(bank, "native_blockscaled", False)
 
 
+def _packed_mm(rows: Tensor, matrices: Tensor, ends: Tensor) -> Tensor:
+    from ..grouped_linear import split_mm
+
+    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+        return F.grouped_mm(rows, matrices, offs=ends)
+    return split_mm(rows, matrices.to(rows.dtype), offs=ends)
+
+
 class _ReferencePackedCtx(FunctionCtx):
     weight: DecodableWeight
 
@@ -62,13 +74,13 @@ class _ReferencePacked(Function):
     ) -> Tensor:
         ctx.weight = weight
         ctx.save_for_backward(ends)
-        return F.grouped_mm(x, weight.dequantize().mT, offs=ends)
+        return _packed_mm(x, weight.dequantize().mT, ends)
 
     @staticmethod
     def backward(ctx: _ReferencePackedCtx, dy: Tensor) -> tuple[Tensor, None, None]:
         (ends,) = ctx.saved_tensors
         return (
-            F.grouped_mm(dy.contiguous(), ctx.weight.dequantize(), offs=ends),
+            _packed_mm(dy.contiguous(), ctx.weight.dequantize(), ends),
             None,
             None,
         )
@@ -111,9 +123,7 @@ def _reference_projection(
 
     if isinstance(weight, torch.Tensor):
         return grouped_linear(rows, weight, ends)
-    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
-        return _ReferencePacked.apply(rows, weight, ends)
-    return grouped_linear(rows, weight.dequantize(), ends)
+    return _ReferencePacked.apply(rows, weight, ends)
 
 
 def _bias_rows(bias: Tensor, ids: Tensor) -> Tensor:

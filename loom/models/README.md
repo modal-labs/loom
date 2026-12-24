@@ -89,9 +89,9 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.5 | 21.72% | 666 |
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
-| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 206.5 / 231.1 | 18.63% | 1,499 |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 160.1 / 178.4 | 17.16% | 1,839 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 150.8 / 169.9 | 18.03% | 5,408 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 178.4 / 206.0 | 18.19% | 1,463 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -293,7 +293,8 @@ LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
 ```
 
-Both models decode 128×128 FP8 blocks to BF16 at load time.
+For LoRA, both models keep routed experts in 128×128 FP8 blocks and decode
+one projection at a time to BF16 for forward and backward.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
@@ -329,7 +330,7 @@ The second pass attends to selected keys from the first pass and its own
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.4 --weights pretrained --token-file glm.npz \
-    --cp 8 --ep 8 --microbatch-tokens 262144 \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
     --activation-checkpointing layer --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
 ```
 

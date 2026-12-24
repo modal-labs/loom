@@ -1,7 +1,7 @@
 """Native Blackwell block-scaled forward and MXFP8 input gradients for frozen expert weights.
 
-MXFP4 and MXFP8 banks build an MXFP8 transpose during backward. NVFP4
-banks also support caching the transpose at preparation.
+Only the forward operand stays resident. Backward builds an MXFP8 transpose
+from the checkpoint codes and scales for each input gradient.
 """
 
 from __future__ import annotations
@@ -9,8 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
-from secrets import randbits
-from typing import TYPE_CHECKING, ClassVar, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
 from torch import Tensor
@@ -314,71 +313,42 @@ class NativeMXFP8Weight(_NativeWeight):
     activation_format: DType = field(default=DType.MXFP8, kw_only=True)
 
 
-AdjointMode = Literal["dynamic-sr", "dynamic-rne", "cached"]
-
-
 @dataclass(frozen=True)
 class NativeNVFP4Weight(_NativeWeight):
-    """Native W4A4 forward and MXFP8 dX, with a transient or cached transpose."""
+    """Native W4A4 forward. A key enables independent stochastic casts of dY and Wᵀ."""
 
     weight_format = DType.NVFP4
     activation_format: DType = field(default=DType.NVFP4, kw_only=True)
-    cached_adjoint: BlockScaledOperand | None
-    expert_scales: Tensor | None = None
-    adjoint_mode: AdjointMode = "cached"
+    expert_scales: Tensor
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
     @classmethod
     @torch.no_grad()
     def prepare(
-        cls,
-        bank: InklingPackedWeight,
-        *,
-        adjoint_mode: AdjointMode = "dynamic-sr",
-        grad_key: RoundingKey | None = None,
+        cls, bank: InklingPackedWeight, *, grad_key: RoundingKey | None = None
     ) -> Self:
-        """Prepare the forward operand. Dynamic modes requantize once per backward."""
-        if adjoint_mode not in ("dynamic-sr", "dynamic-rne", "cached"):
-            raise ValueError("adjoint_mode must be dynamic-sr, dynamic-rne or cached")
         cls._validate(bank)
-        adjoint = None
-        if adjoint_mode == "cached":
-            transposed = InklingPackedWeight.quantize(bank.dequantize().mT, DType.MXFP8)
-            adjoint = _weight_operand(transposed)
-        return cls(
-            _weight_operand(bank),
-            adjoint,
-            bank.expert_scales,
-            adjoint_mode,
-            grad_key=grad_key,
-        )
+        assert bank.expert_scales is not None
+        return cls(_weight_operand(bank), bank.expert_scales, grad_key=grad_key)
 
     @property
     def storage_bytes(self) -> int:
-        size = super().storage_bytes
-        if self.expert_scales is not None:
-            size += self.expert_scales.nbytes
-        if self.cached_adjoint is not None:
-            size += self.cached_adjoint.qdata.nbytes + self.cached_adjoint.scale.nbytes
-        return size
+        return super().storage_bytes + self.expert_scales.nbytes
 
     def adjoint_rounding(self) -> RoundingDraws:
-        key = self.grad_key or RoundingKey(randbits(64), self.device)
-        return key.draws(prod(self.shape), RoundingStream.ADJOINT_WEIGHT)
+        assert self.grad_key is not None
+        return self.grad_key.draws(prod(self.shape), RoundingStream.ADJOINT_WEIGHT)
 
     @torch.no_grad()
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        if self.cached_adjoint is not None:
-            return self.cached_adjoint
         from .nvfp4_weight_cast import requantize_nvfp4_adjoint
 
         with torch.profiler.record_function(
             "Requantize NVFP4 weight transpose to MXFP8"
         ):
             reservation = None
-            if self.adjoint_mode == "dynamic-sr" and self._replica_rounding is None:
+            if self.grad_key is not None and self._replica_rounding is None:
                 reservation = self.adjoint_rounding()
-            assert self.expert_scales is not None
             return requantize_nvfp4_adjoint(
                 self.forward_operand,
                 self.expert_scales,

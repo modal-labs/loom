@@ -149,9 +149,9 @@ class _Experts(ExpertBank):
             return packed
 
         if weight.format == DType.NVFP4:
-            from ..fp4 import nvfp4_operand
+            from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
-            return nvfp4_operand(packed, grad_key)
+            return NativeNVFP4Weight.prepare(packed, grad_key=grad_key)
         from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
 
         return NativeMXFP8Weight.prepare(packed, grad_key=grad_key)

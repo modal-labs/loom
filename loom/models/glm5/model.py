@@ -23,7 +23,7 @@ from loom.numerics import DType
 from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
-from .packed import MXFP8ExpertBank
+from .packed import FP8BlockExpertBank, MXFP8ExpertBank
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -45,7 +45,9 @@ class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
         h, mid = c.hidden_size, c.moe_intermediate_size
         bank: ExpertBank
-        if c.loop_layers:
+        if c.expert_dtype == DType.FP8_BLOCK:
+            bank = FP8BlockExpertBank(h, mid, c.n_routed_experts, expert_range)
+        elif c.expert_dtype == DType.MXFP8:
             bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
         else:
             bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
@@ -58,9 +60,8 @@ class MoE(SharedExpertMoE):
     def forward(
         self, x: Tensor, routing: LayerRouting, *, repeat: bool = False
     ) -> Tensor:
-        if not repeat:
+        if not repeat or not isinstance(self.experts, MXFP8ExpertBank):
             return super().forward(x, routing)
-        assert isinstance(self.experts, MXFP8ExpertBank)
         rows = x.flatten(0, 1)
         scores, ids = self.gate(rows, routing)
         shared = self.shared_experts(rows)
@@ -198,8 +199,9 @@ class Glm5(RoutedModel):
             self.image_feature_width = c.hidden_size
         else:
             self.model = decoder
-        if c.loop_layers:
+        if c.expert_dtype == DType.MXFP8:
             self._compute = DType.MXFP8
+        if c.loop_layers:
             if (
                 c.loop_prelude_layers + c.loop_layers + c.loop_coda_layers
                 != c.num_hidden_layers
@@ -256,9 +258,9 @@ class Glm5(RoutedModel):
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
         precision = super().expert_precision(pretrained)
+        precision["resident_dtype"] = self.config.expert_dtype
         if self._compute == DType.MXFP8:
             precision.update(
-                resident_dtype=DType.MXFP8,
                 forward_arithmetic=DType.MXFP8,
                 forward_activation_dtype=DType.MXFP8,
                 input_gradient_arithmetic=DType.MXFP8,

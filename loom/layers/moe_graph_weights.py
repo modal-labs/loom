@@ -12,6 +12,7 @@ from torch import Tensor
 
 from ..kernels.moe.torch_mlp import ReloadableWeight
 from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
+from ..kernels.moe.weights.fp8_block import FP8BlockWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
@@ -35,9 +36,14 @@ def _same_operand(a: ExpertBank, b: ExpertBank) -> bool:
             and a_tensor.dtype == b_tensor.dtype
             and a_tensor.is_set_to(b_tensor)
         )
+    if isinstance(a, FP8BlockWeight) and isinstance(b, FP8BlockWeight):
+        lhs, rhs = a.parts, b.parts
+        return len(lhs) == len(rhs) and all(
+            x.is_set_to(y) for x, y in zip(lhs, rhs, strict=True)
+        )
     if isinstance(a, ReloadableWeight) and isinstance(b, ReloadableWeight):
         # A decoder can also bind a fresh loader to the same frozen bank.
-        left, right = a.dequantize, b.dequantize
+        left, right = a.load, b.load
         return (
             isinstance(left, partial)
             and isinstance(right, partial)
@@ -101,19 +107,16 @@ def _operand(op: BlockScaledOperand) -> BlockScaledOperand:
 
 
 def _buffer(bank: ExpertBank) -> ExpertBank:
+    if isinstance(bank, ReloadableWeight):
+        bank = bank.load()
+    if isinstance(bank, FP8BlockWeight):
+        return FP8BlockWeight.from_parts([_leaf(t) for t in bank.parts])
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
         return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
-    if isinstance(bank, ReloadableWeight):
-        return _leaf(bank.dequantize())
     if isinstance(bank, NativeNVFP4Weight):
-        adjoint, scales = bank.cached_adjoint, bank.expert_scales
-        bank = replace(
-            bank,
-            cached_adjoint=_operand(adjoint) if adjoint is not None else None,
-            expert_scales=scales.clone() if scales is not None else None,
-        )
+        bank = replace(bank, expert_scales=bank.expert_scales.clone())
     if isinstance(bank, _NativeWeight):
         return replace(
             bank, forward_operand=_operand(bank.forward_operand), reload=None
@@ -123,9 +126,12 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
 
 def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
     if isinstance(src, ReloadableWeight):
-        src = src.dequantize()
+        src = src.load()
     if isinstance(dst, Tensor) and isinstance(src, Tensor):
         dst.copy_(src)
+    elif isinstance(dst, FP8BlockWeight) and isinstance(src, FP8BlockWeight):
+        for target, source in zip(dst.parts, src.parts, strict=True):
+            target.copy_(source)
     elif isinstance(dst, MXFP8TrainingWeight) and isinstance(src, MXFP8TrainingWeight):
         dst.master.copy_(src.master)
     elif (
@@ -137,13 +143,7 @@ def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
         if isinstance(src, NativeNVFP4Weight):
             assert isinstance(dst, NativeNVFP4Weight)
-            if src.expert_scales is not None:
-                assert dst.expert_scales is not None
-                dst.expert_scales.copy_(src.expert_scales)
-            if src.cached_adjoint is not None:
-                assert dst.cached_adjoint is not None
-                dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
-                dst.cached_adjoint.scale.copy_(src.cached_adjoint.scale)
+            dst.expert_scales.copy_(src.expert_scales)
     else:
         raise RuntimeError(
             "E-FSDP graph requires matching expert formats across layers"
@@ -182,11 +182,7 @@ class ExpertStaging:
                 assert isinstance(bank, _NativeWeight)
                 if isinstance(bank, NativeNVFP4Weight):
                     assert isinstance(buf, NativeNVFP4Weight)
-                    bank = replace(
-                        bank,
-                        cached_adjoint=buf.cached_adjoint,
-                        expert_scales=buf.expert_scales,
-                    )
+                    bank = replace(bank, expert_scales=buf.expert_scales)
                 return replace(bank, forward_operand=buf.forward_operand, reload=None)
             return buf
 

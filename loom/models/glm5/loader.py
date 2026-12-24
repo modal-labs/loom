@@ -1,4 +1,4 @@
-"""Stream local text parameters, keeping GLM-5.4 routed experts in MXFP8."""
+"""Stream local text parameters, keeping frozen routed experts in checkpoint precision."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from loom.parallelism import owned_expert_range
 from ..moe import ExpertBank
 from ..snapshot import prepare_snapshot
 from .checkpoint import Glm5Preset
+from .packed import FP8BlockExpertBank
 
 if TYPE_CHECKING:
     from loom.parallelism import Parallelism
@@ -27,7 +28,14 @@ if TYPE_CHECKING:
 def _destinations(model: Glm5) -> dict[str, Tensor]:
     weights: dict[str, Tensor] = {}
     for path, module in model.named_modules():
-        if isinstance(module, ExpertBank):
+        if isinstance(module, FP8BlockExpertBank):
+            for name, weight in module.named_parameters(recurse=False):
+                assert isinstance(weight, BlockScaledTensor)
+                for local, expert in enumerate(range(*module.expert_range)):
+                    key = f"{path}.{expert}.{name}.weight"
+                    weights[key] = weight.blocks[local]
+                    weights[key + "_scale_inv"] = weight.scales[local]
+        elif isinstance(module, ExpertBank):
             for local, expert in enumerate(range(*module.expert_range)):
                 for name, weight, rows in (
                     ("gate_proj", module.gate_up_proj, slice(0, None, 2)),
@@ -102,6 +110,8 @@ def build_glm5(
     weights: str,
     parallelism: Parallelism | None,
     directory: Path | None = None,
+    *,
+    full_finetuning: bool = False,
 ) -> Glm5:
     from .model import Glm5
 
@@ -112,7 +122,7 @@ def build_glm5(
             raise ValueError("GLM-5 requires pretrained weights")
         if require_training_gpu(device) != "blackwell":
             raise ValueError("GLM-5 requires Blackwell for sparse attention indexing")
-    c = preset.config()
+    c = preset.config(full_finetuning=full_finetuning)
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)

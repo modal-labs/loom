@@ -338,7 +338,7 @@ def test_native_quantized_gating_and_lora_with_biases(
         weight = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) * 0.125
         packed = InklingPackedWeight.quantize(weight, fmt)
         if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, adjoint_mode="dynamic-rne")
+            return NativeNVFP4Weight.prepare(packed)
         return NativeMXFP8Weight.prepare(packed)
 
     w, v = bank(2 * i, h), bank(h, i)

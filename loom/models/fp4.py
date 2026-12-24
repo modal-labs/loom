@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.kernels.rounding import RoundingKey, model_rounding_key
+from loom.kernels.rounding import model_rounding_key
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
@@ -21,23 +21,9 @@ if TYPE_CHECKING:
         NativeMXFP4Weight,
         NativeNVFP4Weight,
     )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.train import TrainingConfig
 
     FP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
-
-
-def nvfp4_operand(
-    packed: InklingPackedWeight, grad_key: RoundingKey | None
-) -> NativeNVFP4Weight:
-    """Round the activation gradient and weight transpose independently."""
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
-
-    return NativeNVFP4Weight.prepare(
-        packed,
-        adjoint_mode="dynamic-sr" if grad_key is not None else "dynamic-rne",
-        grad_key=grad_key,
-    )
 
 
 class FP4ExpertBank(ExpertBank):
@@ -84,7 +70,10 @@ class FP4ExpertBank(ExpertBank):
         self.__dict__.pop("_prepared", None)
 
     def _operand(self, name: str) -> FP4Weight:
-        from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+        from loom.kernels.moe.weights.blockscaled import (
+            NativeMXFP4Weight,
+            NativeNVFP4Weight,
+        )
         from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
         key = self.grad_key.site(name) if self.grad_key else None
@@ -92,8 +81,8 @@ class FP4ExpertBank(ExpertBank):
         def load() -> FP4Weight:
             weight: BlockScaledTensor = getattr(self, name)
             if weight.format == DType.NVFP4:
-                return nvfp4_operand(
-                    InklingPackedWeight(weight.format, *weight.parts), key
+                return NativeNVFP4Weight.prepare(
+                    InklingPackedWeight(weight.format, *weight.parts), grad_key=key
                 )
             return NativeMXFP4Weight.from_checkpoint(
                 *weight.parts,
