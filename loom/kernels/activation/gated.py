@@ -65,7 +65,19 @@ def _gate_terms(
             dg = tl.where(g < 7.0, sigmoid + 1.702 * gate * (1.0 - sigmoid), 0.0)
             du = tl.where(tl.abs(u) < 7.0, 1.0, 0.0)
     else:
-        sigmoid = tl.sigmoid(g)
+        if ACTIVATION == "sampler_swiglu":
+            sigmoid = tl.inline_asm_elementwise(
+                """ex2.approx.ftz.f32 $0, $1;
+                   add.rn.f32 $0, $0, 0f3f800000;
+                   rcp.approx.ftz.f32 $0, $0;""",
+                constraints="=f,f",
+                args=[g * -1.4426950408889634],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        else:
+            sigmoid = tl.sigmoid(g)
         gate = g * sigmoid
         up = u
         if BACKWARD:

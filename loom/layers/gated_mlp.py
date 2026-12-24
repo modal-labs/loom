@@ -91,7 +91,10 @@ def gated_mlp(
         g,
         u,
         save_preactivation or DType.BF16,
-        activation.value,
+        "sampler_swiglu"
+        if activation == MoEActivation.SWIGLU
+        and getattr(down, "sampler", None) is not None
+        else activation.value,
         factors.ends if factors else None,
         weight,
         factors.a if factors else None,

@@ -126,8 +126,52 @@ def linear_flops(
     return base + a + b
 
 
+@dataclass(frozen=True, slots=True)
+class SamplerProjection:
+    shards: int = 1
+    reduce: bool = True
+
+    def __call__(self, layer: Linear | LoRALinear, x: Tensor) -> Tensor:
+        # Triton is only installed on Linux.
+        from ..kernels.sampler_linear import SamplerLinear
+
+        weight = layer.weight
+        if (
+            not isinstance(weight, BlockScaledTensor)
+            or weight.format != DType.MXFP8
+            or layer.bias is not None
+            or weight.requires_grad
+            or self.shards < 1
+        ):
+            raise ValueError(
+                "Sampler projections require positive shards and frozen MXFP8 weights"
+            )
+        rows = x.reshape(-1, x.size(-1)).contiguous()
+        a = b = ends = None
+        if isinstance(layer, LoRALinear) and rows.size(0):
+            routing = current_adapter_routing()
+            if routing is not None:
+                if routing.slots.numel() != rows.size(0):
+                    raise ValueError(
+                        "dense LoRA requires one adapter slot per input row"
+                    )
+                a, b = layer.packed_weights(routing)
+                ends = routing.ends
+            elif layer.rank:
+                left, right = layer.active_weights(padded_rank=layer.padded_rank)
+                a, b = left[None], right[None]
+            if a is not None and b is not None:
+                a, b = a.bfloat16(), b.bfloat16()
+        y = SamplerLinear.apply(
+            rows, weight.blocks, weight.scales, a, b, ends, self.shards, self.reduce
+        )
+        return y.view(*y.shape[:-2], *x.shape[:-1], layer.out_features)
+
+
 class Linear(nn.Linear):
     """An nn.Linear with optional FP32 output."""
+
+    sampler: SamplerProjection | None = None
 
     def __init__(
         self,
@@ -157,6 +201,8 @@ class Linear(nn.Linear):
     def forward(self, input: Tensor) -> Tensor:
         if self.fp32_output:
             return _fp32_linear(self, input)
+        if self.sampler is not None:
+            return self.sampler(self, input)
         return _project(input, self.weight, self.bias)
 
 
@@ -295,6 +341,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         self.register_parameter("bias", base.bias)
         self.projection = projection
         self.fp32_output = isinstance(base, Linear) and base.fp32_output
+        self.sampler = base.sampler if isinstance(base, Linear) else None
         self.num_adapters = num_adapters
         self.padded_rank = (max(ranks) + 7) // 8 * 8
         self.extra_adapters = nn.ModuleList(_LinearFactors(base, r) for r in ranks[1:])
@@ -342,6 +389,8 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     def forward(self, x: Tensor) -> Tensor:
         if self.fp32_output:
             return _fp32_linear(self, x)
+        if self.sampler is not None:
+            return self.sampler(self, x)
         routing = current_adapter_routing()
         if routing is not None and x.numel():
             return _packed_projections(x, (self,), routing)[0]

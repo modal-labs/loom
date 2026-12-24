@@ -36,6 +36,7 @@ def _cast_dense_mxfp8(
     SX1: tl.constexpr,
     C: tl.constexpr,
     CEIL_SCALE: tl.constexpr,
+    FLUSH_ZERO_SCALE: tl.constexpr,
 ) -> None:
     # One load feeds 1×32 blocks for forward/dX and 32×1 blocks for dW.
     # Both code matrices stay row-major. QuACK accepts strided reduction axes.
@@ -51,7 +52,10 @@ def _cast_dense_mxfp8(
         xh = tl.reshape(x, (32, C // 32, 32))
         peak = tl.max(tl.abs(xh), 2)
         ph = _power(peak, CEIL_SCALE or State is not None)
-        if CEIL_SCALE:
+        if FLUSH_ZERO_SCALE:
+            # The sampler's swizzled quantizer uses a zero multiplier for E8M0 byte 0.
+            xh = tl.where(ph[:, :, None] == -127, xh * 0.0, xh)
+        elif CEIL_SCALE:
             ph = tl.where(peak == 0, -127, tl.maximum(ph, -126))
         qh = _codes(xh, ph[:, :, None], State, first)
         tl.store(H + out, tl.reshape(qh, (32, C)))
@@ -74,6 +78,7 @@ def _cast(
     key: RoundingKey | None = None,
     *,
     ceil_scale: bool = False,
+    flush_zero_scale: bool = False,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     m, k = x.shape
     padded = triton.cdiv(m, 32) * 32
@@ -108,44 +113,67 @@ def _cast(
         *x.stride(),
         tile,
         ceil_scale,
+        flush_zero_scale,
         num_warps=2 if tile == 128 else 1,
     )
     return h, sh, v, sv
 
 
-class FrozenMXFP8Matmul(Function):
-    """Project with released 1×32 codes and use the decoded BF16 weight for dX."""
+def frozen_mxfp8_mm(
+    x: Tensor, values: Tensor, scales: Tensor, shards: int = 0
+) -> Tensor:
+    from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
 
+    from .quack import gemm
+
+    n, k = values.shape
+    if x.dtype != torch.bfloat16 or x.size(-1) != k or x.device != values.device:
+        raise ValueError("MXFP8 linear requires matching BF16 input")
+    if shards and (x.ndim != 2 or k % (128 * shards)):
+        raise ValueError("Sampler shards need 2-D inputs and whole 128-column tiles")
+    if not x.numel():
+        return x.new_empty(
+            (shards, *x.shape[:-1], n) if shards > 1 else (*x.shape[:-1], n)
+        )
+    with torch.cuda.device(x.device):
+        qx, sx, _, _ = _cast(
+            x.reshape(-1, k), True, False, ceil_scale=True, flush_zero_scale=shards > 0
+        )
+        assert qx is not None and sx is not None
+        sw = pack_scale_2d_to_blocked_contig(scales)
+        if shards > 1:
+
+            def split(t: Tensor) -> Tensor:
+                return t.unflatten(1, (shards, -1)).transpose(0, 1)
+
+            lhs = _operand(split(qx[: x.size(0)]), split(sx), -1)
+            rhs = _operand(split(values).mT, split(sw[0]), -2)
+            return gemm(lhs, rhs, tuned=False)
+        y = gemm(_operand(qx, sx, -1), _operand(values.T, sw, -2), tuned=False)
+    return y.resize_((*x.shape[:-1], n))
+
+
+def frozen_mxfp8_dx(dy: Tensor, values: Tensor, scales: Tensor) -> Tensor:
+    packed = InklingPackedWeight(DType.MXFP8, values[None], scales[None])
+    weight = dy.new_empty(values.shape)
+    decode_into(packed, weight[None])
+    return dy @ weight
+
+
+class FrozenMXFP8Matmul(Function):
     @staticmethod
     def forward(
         ctx: FunctionCtx[Tensor, Tensor], x: Tensor, values: Tensor, scales: Tensor
     ) -> Tensor:
-        from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
-
-        from .quack import gemm
-
-        n, k = values.shape
-        if x.dtype != torch.bfloat16 or x.size(-1) != k or x.device != values.device:
-            raise ValueError("MXFP8 linear requires matching BF16 input")
         ctx.save_for_backward(values, scales)
-        if not x.numel():
-            return x.new_empty((*x.shape[:-1], n))
-        with torch.cuda.device(x.device):
-            qx, sx, _, _ = _cast(x.reshape(-1, k), True, False, ceil_scale=True)
-            assert qx is not None and sx is not None
-            sw = pack_scale_2d_to_blocked_contig(scales)
-            y = gemm(_operand(qx, sx, -1), _operand(values.T, sw, -2), tuned=False)
-        return y.resize_((*x.shape[:-1], n))
+        return frozen_mxfp8_mm(x, values, scales)
 
     @staticmethod
     def backward(
         ctx: FunctionCtx[Tensor, Tensor], dy: Tensor
     ) -> tuple[Tensor, None, None]:
         values, scales = ctx.saved_tensors
-        packed = InklingPackedWeight(DType.MXFP8, values[None], scales[None])
-        weight = dy.new_empty(values.shape)
-        decode_into(packed, weight[None])
-        return dy @ weight, None, None
+        return frozen_mxfp8_dx(dy, values, scales), None, None
 
 
 class _LinearCtx(

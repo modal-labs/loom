@@ -59,14 +59,17 @@ def validate_mixed_lora(
         raise ValueError(message)
 
 
+def adapter_ends(slots: Tensor, adapters: int) -> Tensor:
+    """Return the end of each adapter's span of sorted source tokens."""
+    bounds = torch.arange(1, adapters + 1, device=slots.device, dtype=slots.dtype)
+    return torch.searchsorted(slots, bounds).int()
+
+
 def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
     """Project contiguous source spans directly with their adapter's weight."""
     if not rows.size(0):
         return F.linear(rows, weights[0].to(rows.dtype))
-    ends = torch.searchsorted(
-        slots,
-        torch.arange(1, weights.size(0) + 1, device=slots.device, dtype=slots.dtype),
-    ).int()
+    ends = adapter_ends(slots, weights.size(0))
     return grouped_linear(rows, weights, ends, use_cute=True)
 
 
