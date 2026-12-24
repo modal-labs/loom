@@ -161,7 +161,7 @@ def reference_ep() -> Generator[None]:
     with (
         patch("loom.hardware.require_peer_access"),
         patch.object(GptOss, "reserve_peer_workspace", reserve),
-        patch.object(experts, "run_moe", run),
+        patch("loom.models.moe.run_moe", run),
     ):
         yield
 

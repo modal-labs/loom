@@ -88,7 +88,7 @@ def test_shared_and_routed_adapters_round_trip(tmp_path: Path) -> None:
             "partial_rotary_factor": 0.25,
         },
     )
-    model = Qwen3_5Moe.sparse(config, expert_range=None)
+    model = Qwen3_5Moe(config)
     model.base_model_name_or_path = "Qwen/Qwen3.5-35B-A3B"
     model.attach_adapters(
         (

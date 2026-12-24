@@ -56,7 +56,7 @@ class Qwen3_5Preset(HybridPreset):
 
         if parallelism and parallelism.ep != 1:
             raise ValueError("Dense Qwen requires EP1")
-        return Qwen3_5.dense(self.config())
+        return Qwen3_5(self.config())
 
     def config(self) -> Qwen3_5TextConfig:
         from transformers import Qwen3_5TextConfig
@@ -96,9 +96,7 @@ class Qwen3_5MoePreset(HybridPreset):
         from .sparse import Qwen3_5Moe
 
         config = self.config()
-        return Qwen3_5Moe.sparse(
-            config, owned_expert_range(config.num_experts, parallelism)
-        )
+        return Qwen3_5Moe(config, owned_expert_range(config.num_experts, parallelism))
 
     def config(self) -> Qwen3_5MoeTextConfig:
         from transformers import Qwen3_5MoeTextConfig

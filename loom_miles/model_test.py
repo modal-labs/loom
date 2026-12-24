@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 import torch
 
-from loom._testing import build_miles_test_model, random_hf_model, small_gpt_oss_config
+from loom._testing import (
+    build_miles_test_model,
+    hf_state_dict,
+    random_hf_model,
+    small_gpt_oss_config,
+)
 from loom.flops import FlopBatch
 from loom.layers.lora_config import LoRAConfig
 from loom_miles.model import build_model, policy_tflops
@@ -45,13 +50,13 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
         build_model(args, device)
     full = build_miles_test_model(args, device)
     assert all(p.requires_grad and p.dtype == torch.bfloat16 for p in full.parameters())
-    torch.testing.assert_close(full(ids), policy(ids).logits, rtol=0, atol=0)
+    torch.testing.assert_close(hf_state_dict(full), policy.state_dict(), rtol=0, atol=0)
 
     args.lora_rank = 4
     frozen = build_miles_test_model(args, device, reference=True)
     assert full.checkpointing is not None and frozen.checkpointing is None
     assert not frozen.training and not any(p.requires_grad for p in frozen.parameters())
-    torch.testing.assert_close(frozen(ids), ref(ids).logits, rtol=0, atol=0)
+    torch.testing.assert_close(hf_state_dict(frozen), ref.state_dict(), rtol=0, atol=0)
     with pytest.raises(ValueError, match="all Q/K/V/O"):
         build_miles_test_model(args, device)
     args.hf_lora_targets = [f"{proj}_proj" for proj in "qkvo"]

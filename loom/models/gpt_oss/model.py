@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import torch
 from torch import Tensor, nn
@@ -12,15 +12,20 @@ from transformers import GptOssConfig
 
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import require_training_gpu
+from loom.layers.gqa import RotaryEmbedding
 from loom.layers.head import head_flops
-from loom.layers.linear import replay_lora_inputs
+from loom.layers.linear import Linear, replay_lora_inputs
 from loom.layers.moe import gated_moe_flops
-from loom.layers.transformer import attention_flops
-from loom.numerics import DType
+from loom.layers.transformer import PreNormLayer, attention_flops
 from loom.train import ActivationCheckpointing
 
-from ..decoder import Decoder
+from ..base import run_layer
 from ..moe import RoutedModel
+from ..snapshot import (
+    initialize_decoder,
+    load_decoder_weights,
+    tie_decoder_weights,
+)
 from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
@@ -60,7 +65,55 @@ def gpt_oss_config(name: str) -> GptOssConfig:
     )
 
 
-class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
+class GptOssBackbone(nn.Module):
+    def __init__(
+        self, config: GptOssConfig, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(
+            config.vocab_size, config.hidden_size, config.pad_token_id, dtype=dtype
+        )
+
+        def norm() -> RMSNorm:
+            return RMSNorm(config, dtype)
+
+        self.layers = cast(
+            Sequence[PreNormLayer[MLP]],
+            nn.ModuleList(
+                PreNormLayer(
+                    GptOssAttention(config, i, dtype), MLP(config, dtype), norm
+                )
+                for i in range(config.num_hidden_layers)
+            ),
+        )
+        self.norm = norm()
+        self.rotary_emb = RotaryEmbedding(config, device)
+
+    def forward(
+        self,
+        ids: Tensor,
+        packed: PackedDocuments | None,
+        cp: ContextShard | None,
+        checkpointing: ActivationCheckpointing | None,
+    ) -> Tensor:
+        if cp is not None:
+            positions = cp.position_ids
+        elif packed is not None:
+            positions = packed.position_ids
+        else:
+            positions = torch.arange(ids.size(-1), device=ids.device)[None, :]
+        x = self.embed_tokens(ids)
+        tables = self.rotary_emb(x, positions)
+        for layer in self.layers:
+            x = run_layer(checkpointing, layer, x, tables, packed, cp)
+        return self.norm(x)
+
+
+class GptOss(RoutedModel):
+    lm_head: Linear
+    checkpointing: ActivationCheckpointing | None = None
+
     expert_adapter_format = "loom.gpt_oss_lora.v1"
     lora_attention_targets: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
     # GPT-OSS stores all expert weights in two stacked parameters. Its adapter
@@ -70,15 +123,21 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
     def __init__(
         self, config: GptOssConfig, *, device: torch.device | str, dtype: torch.dtype
     ) -> None:
-        super().__init__(
-            config,
-            lambda i: GptOssAttention(config, i, dtype),
-            lambda: MLP(config, dtype),
-            lambda: RMSNorm(config, dtype),
-            device=device,
-            dtype=dtype,
-        )
+        super().__init__()
+        with torch.device(device):
+            self.model = GptOssBackbone(config, torch.device(device), dtype)
+            initialize_decoder(self, dtype)
         self._top_k = config.num_experts_per_tok
+
+    @property
+    def backbone(self) -> GptOssBackbone:
+        return self.model
+
+    def decoder_layers(self) -> Sequence[PreNormLayer[MLP]]:
+        return self.model.layers
+
+    tie_weights = tie_decoder_weights
+    load_safetensors = load_decoder_weights
 
     def convert_hf_weight(self, name: str, value: Tensor) -> Tensor:
         # Transformers stores dense experts as [expert, in, out], even for square down_proj.
@@ -148,12 +207,11 @@ class GptOss(Decoder[GptOssConfig, MLP], RoutedModel):
             and not (self.checkpointing and self.checkpointing.whole_layer)
         )
         with replay_lora_inputs() if replay else nullcontext():
-            return super().forward_hidden(
-                input_ids,
-                packed=packed,
-                context_parallel=context_parallel,
-                images=images,
-            )
+            if images is not None:
+                raise ValueError(
+                    f"{type(self).__name__} does not support image features"
+                )
+            return self.model(input_ids, packed, context_parallel, self.checkpointing)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         """Compose logical layer costs without reading parameters or adapter slots."""
@@ -210,14 +268,8 @@ def configure_gpt_oss_training(
     save = activation_checkpointing.preactivation if activation_checkpointing else None
     for bank in model.expert_banks():
         bank.save_preactivation = save if bank.down_proj_bias.is_cuda else None
-    model._compute = configure_experts(model.backbone)
-    key = None
-    if model._compute == DType.MXFP4 and expert_grad_rounding == "stochastic":
-        from loom.kernels.rounding import model_rounding_key
-
-        key = model_rounding_key(model)
-    for i, layer in enumerate(model.backbone.layers):
-        layer.mlp.experts.grad_key = key.site(f"experts.{i}") if key else None
+    configure_experts(model.backbone)
+    model.configure_expert_rounding(expert_grad_rounding)
     model.checkpointing = activation_checkpointing
 
 

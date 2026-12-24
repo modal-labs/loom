@@ -109,7 +109,7 @@ def _qwen4() -> Qwen4Moe:
     # Only the longest target crosses the indexer budget. PLE stays in
     # layer two, so its halo also participates in the backward pass.
     config.indexer_budget = 128
-    return Qwen4Moe.from_config(config)
+    return Qwen4Moe(config)
 
 
 def _hybrid(name: str, device: torch.device) -> Qwen3_5:
@@ -136,7 +136,7 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
     if name == "qwen3.5":
         from .qwen3_5.model import Qwen3_5
 
-        model = Qwen3_5.dense(Qwen3_5TextConfig(**common, intermediate_size=1024))
+        model = Qwen3_5(Qwen3_5TextConfig(**common, intermediate_size=1024))
     elif name == "qwen4":
         model = _qwen4()
     else:
@@ -147,7 +147,7 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
             moe_intermediate_size=256,
             shared_expert_intermediate_size=512,
         )
-        model = Qwen3_5Moe.sparse(config, expert_range=None)
+        model = Qwen3_5Moe(config)
     if isinstance(model, Qwen3_5Moe):
         # Checkpoint loading normally populates the empty router and expert weights.
         for block in model._moe_blocks():

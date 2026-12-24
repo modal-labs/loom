@@ -9,10 +9,10 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.gqa import Rotary, RotaryEmbedding
 from loom.layers.linear import Linear, attach_configured_lora
 
 from ..base import Model, run_layer
-from ..decoder import Rotary, RotaryEmbedding
 from ..moe import GatedMLP
 from .attention import Attention, fixed_rms_norm
 from .checkpoint import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID

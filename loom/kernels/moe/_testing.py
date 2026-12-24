@@ -86,8 +86,4 @@ def reference_moe(
     if adapter_slots is not None:
         y = y[by_slot.argsort()]
     returned = exchange(y, recv, send)
-    if plan.ordered_bf16_sum:
-        from .routing.expert_mix import ordered_sum
-
-        return ordered_sum(returned, scores, order, inverse)
     return CombineRows.apply(returned, order, inverse, scores)

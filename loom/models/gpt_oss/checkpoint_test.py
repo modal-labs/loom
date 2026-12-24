@@ -59,6 +59,7 @@ def test_bf16_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     transformers = pytest.importorskip("transformers")
     from .model import GptOss
 
+    torch.manual_seed(42)
     config = small_gpt_oss_config()
     config.sliding_window = 3
     loom = GptOss(config, device="meta", dtype=torch.bfloat16)
@@ -67,7 +68,7 @@ def test_bf16_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     )
     stock.save_pretrained(tmp_path)
     loom.load_safetensors(tmp_path, torch.device("cpu"))
-    assert set(loom.state_dict()) == set(stock.state_dict())
+    torch.testing.assert_close(hf_state_dict(loom), stock.state_dict(), rtol=0, atol=0)
     ids = torch.tensor([[12, 4, 3, 8]])
     positions = torch.tensor([[0, 4095, 4096, 131071]])
     x = loom.backbone.embed_tokens(ids)
@@ -79,7 +80,14 @@ def test_bf16_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
     )
     actual = loom(ids)
     expected = stock(ids, use_cache=False).logits
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # Stock combines weighted experts in BF16. Loom accumulates them in FP32.
+    def check_close(a: torch.Tensor, b: torch.Tensor, name: str) -> None:
+        delta = (a.detach().float() - b.detach().float()).norm()
+        scale = b.detach().float().norm()
+        assert delta <= 0.02 * scale, (name, delta, scale)
+
+    check_close(actual, expected, "logits")
     actual.float().mean().backward()
     expected.float().mean().backward()
     for name, param in stock.named_parameters():
@@ -88,8 +96,10 @@ def test_bf16_checkpoint_roundtrip_with_stock_gpt_oss(tmp_path: Path) -> None:
             assert loom.get_parameter(name).is_contiguous()
             assert grad is not None and grad.is_contiguous()
             grad = grad.mT
-        torch.testing.assert_close(grad, param.grad, rtol=0, atol=0)
+        assert grad is not None and param.grad is not None
+        check_close(grad, param.grad, name)
 
     torch.optim.SGD(loom.parameters(), lr=0.5).step()
     stock.load_state_dict(hf_state_dict(loom), strict=True)
-    torch.testing.assert_close(loom(ids), stock(ids).logits, rtol=0, atol=0)
+    torch.testing.assert_close(hf_state_dict(loom), stock.state_dict(), rtol=0, atol=0)
+    check_close(loom(ids), stock(ids).logits, "updated logits")

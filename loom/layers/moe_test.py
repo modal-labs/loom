@@ -10,18 +10,18 @@ from loom import DType
 from loom.layers import MoEActivation, build_moe_plan, run_moe
 
 
-def test_grouped_routes_restore_bf16_slot_order() -> None:
-    plan = build_moe_plan("cpu", ordered_bf16_sum=True)
-    states = torch.zeros(2, 1, dtype=torch.bfloat16)
+def test_grouped_routes_accumulate_in_fp32_in_slot_order() -> None:
+    plan = build_moe_plan("cpu")
+    states = torch.zeros(2, 2, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 2, 1], [0, 1, 2]])
     scores = torch.ones_like(ids, dtype=torch.float32)
-    gate = states.new_zeros(3, 2, 1)
-    down = states.new_zeros(3, 1, 1)
-    bias = states.new_tensor([[256], [-256], [1]])
-    # BF16 rounds 256 + 1 to 256. Sorting by expert during dispatch must
-    # preserve the original addition order when combining the three slots.
+    gate = states.new_zeros(3, 2, 2)
+    down = states.new_zeros(3, 2, 1)
+    bias = states.new_tensor([[256, 2**24], [-256, -(2**24)], [1, 1]])
+    # Adding one to 256 survives FP32 accumulation but is lost in BF16.
+    # At 2**24 even FP32 loses it unless the two large terms cancel first.
     out = run_moe(plan, states, ids, scores, gate, down, down_bias=bias)
-    torch.testing.assert_close(out, states.new_tensor([[0], [1]]), atol=0, rtol=0)
+    torch.testing.assert_close(out, states.new_tensor([[1, 0], [1, 1]]), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("activation", list(MoEActivation))

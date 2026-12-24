@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
@@ -15,21 +14,19 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.numerics import DType
 
+from ..blockscaled import NativeOperands
 from .experts import Experts
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
     from loom.kernels.moe.cute_mlp import ExpertBank
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
 
 
 class PackedExperts(Experts):
     """Use the original MXFP4 checkpoint for native W4A8 or transient BF16."""
 
     storage_dtype = DType.MXFP4
-    forward_dtype = DType.BF16
-    _sharded = False
 
     def __init__(
         self,
@@ -39,31 +36,20 @@ class PackedExperts(Experts):
         expert_range: tuple[int, int] | None = None,
     ) -> None:
         super().__init__(config, expert_range)
+        self.native = NativeOperands()
         start, stop = self.expert_range
         resident_experts = stop - start
         for name, k, n in (
             ("gate_up_proj", self.hidden_size, 2 * self.intermediate_size),
             ("down_proj", self.intermediate_size, self.hidden_size),
         ):
-            if k % 32:
-                raise ValueError(
-                    "A packed expert's input width must be divisible by 32"
-                )
-            shape = (resident_experts, n, k // 32)
-            weight = BlockScaledTensor(
-                torch.empty((*shape, 16), dtype=torch.uint8, device=device),
-                torch.empty(shape, dtype=torch.uint8, device=device),
-                format=self.storage_dtype,
+            weight = BlockScaledTensor.expert_weight(
+                self.storage_dtype, resident_experts, n, k, device=device
             )
-            self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
+            bias = torch.empty(resident_experts, n, dtype=torch.bfloat16, device=device)
+            self.register_parameter(name, weight)
             self.register_parameter(
-                name + "_bias",
-                nn.Parameter(
-                    torch.empty(
-                        (resident_experts, n), dtype=torch.bfloat16, device=device
-                    ),
-                    requires_grad=False,
-                ),
+                name + "_bias", nn.Parameter(bias, requires_grad=False)
             )
 
     def shard(self, start: int, stop: int) -> None:
@@ -72,12 +58,10 @@ class PackedExperts(Experts):
 
     def prepare_for_fsdp(self) -> None:
         """Release prepared operands so FSDP can reshard after every forward."""
-        self.clear_native_operands()
-        self._sharded = True
+        self.native = NativeOperands(reload=True)
 
     def clear_native_operands(self) -> None:
-        self.__dict__.pop("_native_operands", None)
-        self.__dict__.pop("_operand_stamp", None)
+        self.native = NativeOperands(reload=self.native.reload)
 
     @property
     def activation_format(self) -> DType:
@@ -94,73 +78,25 @@ class PackedExperts(Experts):
         self.clear_native_operands()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _native_projection(self, name: str) -> NativeMXFP4Weight:
-        from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
-
-        key = self.grad_key.site(name) if self.grad_key else None
-
-        # Resolve the parameter on each invocation. FSDP gathers it again before
-        # backward and may replace its storage between the two calls.
-        def prepare() -> NativeMXFP4Weight:
-            weight: BlockScaledTensor = getattr(self, name)
-            operand = NativeMXFP4Weight.from_checkpoint(
-                *weight.parts, grad_key=key, activation_format=self.activation_format
-            )
-            if operand.k_padding and not self._sharded:
-                # Keep the logical checkpoint view without retaining a
-                # second copy of all expert weights alongside the TMA rows.
-                codes = operand.forward_operand.qdata.mT.view(torch.uint8)
-                weight.blocks = codes.unflatten(-1, (-1, 16))[
-                    :, :, : weight.scales.size(-1)
-                ]
-            return operand
-
-        operand = prepare()
-        return replace(operand, reload=prepare) if self._sharded else operand
-
     def _decode(self, name: str) -> Tensor:
         weight: BlockScaledTensor = getattr(self, name)
         return decode_weight(*weight.parts)
 
-    def operands(self) -> tuple[ExpertBank, ExpertBank]:
-        """Cache prepared operands only when the owner retains its weights."""
-        banks: dict[str, BlockScaledTensor] = {
-            name: getattr(self, name) for name in ("gate_up_proj", "down_proj")
-        }
+    def operands(self, pass_index: int = 0) -> tuple[ExpertBank, ExpertBank]:
         if self.forward_dtype == DType.BF16:
             # Decode a single projection on demand. Saving both decoded banks
             # for dX would retain BF16 copies for every layer until backward.
             from loom.kernels.moe.torch_mlp import ReloadableWeight
 
             def load(name: str) -> ReloadableWeight:
-                weight = banks[name]
+                weight: BlockScaledTensor = getattr(self, name)
                 return ReloadableWeight(
                     weight.shape, weight.device, partial(self._decode, name)
                 )
 
             return load("gate_up_proj"), load("down_proj")
 
-        def prepare() -> tuple[ExpertBank, ExpertBank]:
-            return self._native_projection("gate_up_proj"), self._native_projection(
-                "down_proj"
-            )
-
-        if self._sharded:
-            return prepare()
-
-        def stamp() -> tuple:
-            return (
-                id(self.grad_key),
-                *((id(t), t._version) for bank in banks.values() for t in bank.parts),
-            )
-
-        if getattr(self, "_operand_stamp", None) != stamp():
-            # The first call can be scoring. Keep version counters on any
-            # padded storage that becomes part of the checkpoint.
-            with torch.inference_mode(False):
-                self._native_operands = prepare()
-            self._operand_stamp = stamp()
-        return self._native_operands
+        return self.native.get(self, self.activation_format)
 
     @property
     def logical_weight_elements(self) -> int:
@@ -174,7 +110,7 @@ class PackedExperts(Experts):
             local = weight.to_local() if isinstance(weight, DTensor) else weight
             assert isinstance(local, BlockScaledTensor)
             tensors.extend(local.parts)
-        for operand in getattr(self, "_native_operands", ()):
+        for operand in self.native.first or ():
             tensors.extend(
                 (operand.forward_operand.qdata, operand.forward_operand.scale)
             )

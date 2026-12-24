@@ -50,7 +50,7 @@ def test_ngram_checkpoint_stays_on_host() -> None:
     config.num_hidden_layers = 2
     config.ngram_vocab_size_base = 32
     with torch.device("meta"):
-        model = Qwen4Moe.from_config(config).bfloat16()
+        model = Qwen4Moe(config).bfloat16()
     (key,) = model.host_parameter_names
     shards = model.checkpoint_parts(torch.device("cuda"))[key]
     for i, part in enumerate(shards.values()):

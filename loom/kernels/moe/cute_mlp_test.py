@@ -182,8 +182,7 @@ def test_expert_bias_skewed_segments() -> None:
 @pytest.mark.parametrize("rank, mxfp8", [(0, False), (32, False), (0, True)])
 def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
-    from loom.kernels.moe.routing.expert_mix import ordered_sum
-    from loom.kernels.moe.routing.rows import DispatchRows
+    from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import _project_source, build_moe_plan, run_moe
@@ -210,9 +209,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     else:
         lora = None
         trainable = (gate.requires_grad_(), down.requires_grad_())
-    plan = build_moe_plan(
-        x.device, ordered_bf16_sum=True, save_preactivation=DType.MXFP8
-    )
+    plan = build_moe_plan(x.device, save_preactivation=DType.MXFP8)
 
     if mxfp8:
         key = RoundingKey(33, x.device)
@@ -236,7 +233,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
         save_preactivation=plan.save_preactivation,
     )
-    reference = ordered_sum(rows, scores, order, inverse)
+    reference = CombineRows.apply(rows, order, inverse, scores)
     leaves = (x, scores, *trainable)
     expected = torch.autograd.grad(reference, leaves, dy)
 

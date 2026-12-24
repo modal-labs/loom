@@ -119,7 +119,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
     torch.testing.assert_close(image.position_ids, reference.position_ids)
 
     assert isinstance(config.text_config, Qwen3_5TextConfig)
-    model = Qwen3_5.dense(config.text_config)
+    model = Qwen3_5(config.text_config)
     model.image_token_id = config.image_token_id
     model.load_state_dict({k: v for k, v in hf.state_dict().items() if k not in visual})
     model.attach_adapters((LoRAConfig(rank=4),))

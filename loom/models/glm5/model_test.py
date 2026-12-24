@@ -300,3 +300,37 @@ def test_fp8_checkpoint_local_experts_and_router(
     dx, dw = torch.autograd.grad(replay[0, 0], (x, gate.weight))
     assert dx[0, 0] != 0
     assert dw[:, 0].nonzero().flatten().tolist() == [0, 3]
+
+
+def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The repeated visit reuses packed data but has its own reproducible dY cast."""
+    from unittest.mock import Mock
+
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.rounding import RoundingKey
+    from loom.models.blockscaled import MXFP8ExpertBank
+
+    # Only packing requires a Blackwell device. Keep the real operand and keys.
+    monkeypatch.setattr(NativeMXFP8Weight, "_validate", lambda bank: None)
+    monkeypatch.setattr(
+        "loom.kernels.moe.weights.blockscaled._weight_operand",
+        lambda bank: Mock(qdata=bank.values),
+    )
+    bank = MXFP8ExpertBank(128, 128, 2, None)
+    bank.grad_key = RoundingKey(3)
+    first, second = bank.operands()[0], bank.operands(1)[0]
+    assert first.forward_operand is second.forward_operand
+    assert bank.operands(1)[0] is second
+    a, b = first.activation_rounding(1), second.activation_rounding(1)
+    assert a and b and a.stream_id != b.stream_id
+
+    weight = bank.gate_up_proj
+    assert isinstance(weight, BlockScaledTensor)
+    weight.scales.zero_()
+    assert bank.operands(1)[0].forward_operand is not first.forward_operand
+    bank.prepare_for_fsdp()
+    reloaded = bank.operands(1)[0].for_backward()()
+    draws = reloaded.activation_rounding(1)
+    assert draws and draws.stream_id == b.stream_id
+    bank.grad_key = None
+    assert bank.operands(1)[0].activation_rounding(1) is None

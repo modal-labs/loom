@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 import torch
 from torch import Tensor, nn
@@ -10,11 +10,8 @@ from torch.nn import functional as F
 
 from loom.kernels.moe.routing.router import softmax_topk
 
-from ..moe import ExpertBank, RoutedModel
+from ..moe import ExpertBank
 from .mlp import MLP, MLPConfig
-
-if TYPE_CHECKING:
-    from loom.train import TrainingConfig
 
 
 class MoEConfig(MLPConfig, Protocol):
@@ -134,19 +131,3 @@ class SparseMoE(nn.Module):
         routed = self.experts(rows, indices, scores)
         add_shared = _compiled_add_shared if x.is_cuda else _add_shared
         return add_shared(routed, shared, gate).reshape_as(x)
-
-
-class SparseMoESupport(RoutedModel):
-    def _moe_blocks(self) -> tuple[SparseMoE, ...]:
-        return tuple(m for m in self.modules() if isinstance(m, SparseMoE))
-
-    def configure_moe(self, config: TrainingConfig) -> None:
-        policy = config.activation_checkpointing
-        blocks = self._moe_blocks()
-        self._save_preactivation = policy.preactivation if policy else None
-        for block in blocks:
-            block.shared_expert.save_preactivation = self._save_preactivation
-        self._top_k = blocks[0].gate.top_k
-        self._ordered_sum = blocks[0].experts.down_proj.dtype == torch.bfloat16
-        if config.parallelism.ep == 1:
-            self._prepare_experts()

@@ -8,9 +8,8 @@ import torch
 from torch import Tensor, nn
 
 from loom.layers.gated_mlp import gated_mlp
+from loom.layers.gqa import Attention, Rotary, rotate
 from loom.layers.linear import Linear, project_lora_qkv
-
-from ..decoder import Attention, Rotary, rotate
 
 if TYPE_CHECKING:
     from transformers import Qwen3Config

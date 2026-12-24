@@ -141,7 +141,7 @@ def _check_packed_resume(mesh: Parallelism, root: Path) -> None:
             *training_optimizer(net, torch.device("cpu"), 0.001, parallelism=layout)
         )
         for bank in net.expert_banks():
-            assert bank._sharded == (layout.efsdp > 1)
+            assert bank.native.reload == (layout.efsdp > 1)
         return job
 
     torch.manual_seed(17)

@@ -8,10 +8,9 @@ import torch
 from torch import Tensor
 
 from loom.kernels.attention.gated import sigmoid_gate
+from loom.layers.gqa import Attention as GroupedQueryAttention
+from loom.layers.gqa import Rotary, rotate
 from loom.layers.linear import Linear, project_lora_qkv
-
-from ..decoder import Attention as DecoderAttention
-from ..decoder import Rotary, rotate
 
 if TYPE_CHECKING:
     from transformers import MuseGlimmerTextConfig
@@ -35,7 +34,7 @@ def fixed_rms_norm(
     return rotate(y, tables) if tables is not None else y
 
 
-class Attention(DecoderAttention):
+class Attention(GroupedQueryAttention):
     def __init__(
         self, config: MuseGlimmerTextConfig, index: int, dtype: torch.dtype
     ) -> None:

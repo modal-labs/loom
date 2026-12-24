@@ -13,7 +13,7 @@ from loom.layers.moe import build_moe_plan
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..fp4 import MXFP4ExpertBank
+from ..blockscaled import MXFP4ExpertBank
 from ..moe import LayerRouting
 from .checkpoint import Mistral5Config
 
@@ -69,9 +69,11 @@ class Router(nn.Module):
 class Experts(MXFP4ExpertBank):
     """A single packed W1, followed by clamped squared ReLU and packed W2."""
 
-    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+    def forward(
+        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
+    ) -> Tensor:
         if x.is_cuda:
-            return super().forward(x, indices, scores)
+            return super().forward(x, indices, scores, pass_index=pass_index)
         from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 
         def decode(weight: Tensor) -> Tensor:

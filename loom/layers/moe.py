@@ -147,7 +147,6 @@ class MoEPlan:
 
     group: dist.ProcessGroup | None
     activation: MoEActivation
-    ordered_bf16_sum: bool
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
@@ -179,7 +178,6 @@ def build_moe_plan(
     *,
     group: dist.ProcessGroup | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
-    ordered_bf16_sum: bool = False,
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
@@ -221,7 +219,6 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
-        ordered_bf16_sum=ordered_bf16_sum,
         save_preactivation=save_preactivation if device.type == "cuda" else None,
         _local_mlp=local_mlp,
         _backend=backend,
@@ -245,6 +242,9 @@ def run_moe(
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
+    Each token combines its routes in the supplied top-k order, weighting and
+    accumulating in FP32 before casting once to the expert output dtype.
+
     Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
     squared ReLU) and down [E,H,I]. EP balances execution across peers and
     reduces guest gradients to the owners. Gate/up A and down B are shared
@@ -264,8 +264,6 @@ def run_moe(
         raise ValueError(
             "expected expert IDs and route scores of shape [source tokens, top_k]"
         )
-    if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
-        raise ValueError("ordered BF16 accumulation requires BF16 states")
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
     group = plan.group
@@ -342,7 +340,6 @@ def run_moe(
         plan=view,
         placement=placement,
         activation=plan.activation,
-        ordered_bf16_sum=plan.ordered_bf16_sum,
         lora=lora,
         adapter_slots=adapter_slots,
         gate_up_bias=gate_up_bias,
@@ -380,10 +377,6 @@ def _grouped_routes(
         ends = ends[adapters - 1 :: adapters].contiguous()
 
     def combine(returned: Tensor) -> Tensor:
-        if plan.ordered_bf16_sum:
-            from ..kernels.moe.routing.expert_mix import ordered_sum
-
-            return ordered_sum(returned, scores, order, slot_inverse)
         return CombineRows.apply(returned, order, slot_inverse, scores)
 
     reduced = _project_source(states, lora, adapter_slots) if lora is not None else None
