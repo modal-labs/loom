@@ -2,50 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, Self
+from dataclasses import dataclass, field
+from typing import ClassVar, Self
 
 import torch
 from torch import Tensor
 
-from loom.hardware import training_gpu_family
 from loom.numerics import DType
 
 from ...fp8_block import decode_fp8_block
-from .blockscaled import NativeMXFP8Weight
-
-if TYPE_CHECKING:
-    from quack.blockscaled.operand import BlockScaledOperand
-
-    from ...rounding import RoundingKey
-
-
-class _NativeFP8BlockWeight(NativeMXFP8Weight):
-    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        # Every 128x128 tile shares one exponent, so transpose whole scale
-        # tiles and preserve the original E4M3 codes without requantizing.
-        op = self.forward_operand
-        return replace(
-            op,
-            qdata=op.qdata.contiguous().mT,
-            scale=op.scale.transpose(1, 2).contiguous(),
-        )
-
-
-def _operand(values: Tensor, scales: Tensor) -> BlockScaledOperand:
-    from quack.blockscaled.operand import BlockScaledOperand
-
-    # One 128x128 block is exactly one CUTLASS scale tile. All 128 rows
-    # and their four 32-column scale groups share the checkpoint exponent.
-    packed = scales.view(torch.uint8)[..., None, None, None].expand(
-        -1, -1, -1, 32, 4, 4
-    )
-    return BlockScaledOperand.from_parts(
-        values.contiguous().mT,
-        packed.contiguous().view(torch.float8_e8m0fnu),
-        "mxfp8_e4m3",
-        quant_dim=-2,
-    )
 
 
 @dataclass(frozen=True)
@@ -97,6 +62,20 @@ class FP8BlockWeight:
         return cls(gate.values, gate.weight_scale_inv, _up=up)
 
     @property
+    def parts(self) -> list[Tensor]:
+        parts = [self.values, self.weight_scale_inv]
+        if self._up is not None:
+            parts.extend((self._up.values, self._up.weight_scale_inv))
+        return parts
+
+    @classmethod
+    def from_parts(cls, parts: list[Tensor]) -> Self:
+        if len(parts) == 2:
+            return cls(*parts)
+        gate, scales, up, up_scales = parts
+        return cls(gate, scales, _up=cls(up, up_scales))
+
+    @property
     def shape(self) -> tuple[int, int, int]:
         e, n, k = self.values.shape
         return e, n if self._up is None else 2 * n, k
@@ -107,8 +86,7 @@ class FP8BlockWeight:
 
     @property
     def storage_bytes(self) -> int:
-        size = self.values.nbytes + self.weight_scale_inv.nbytes
-        return size if self._up is None else size + self._up.storage_bytes
+        return sum(t.nbytes for t in self.parts)
 
     def dequantize(self) -> Tensor:
         """Multiply in FP32 using the checkpoint scales and round once to BF16."""
@@ -134,23 +112,3 @@ class FP8BlockWeight:
                     out[expert, start : start + 128] = (
                         tile.float() * scales.repeat_interleave(128)[:k]
                     )
-
-    def as_native(
-        self, *, grad_key: RoundingKey | None = None
-    ) -> NativeMXFP8Weight | None:
-        """Use native Blackwell GEMMs if all scales are exact E8M0."""
-        _, n, k = self.shape
-        # Each group of 32 columns in the transposed gate/up would mix two scales.
-        if (
-            self._up is not None
-            or n % 32
-            or k % 32
-            or training_gpu_family(self.device) != "blackwell"
-        ):
-            return None
-        scales = self.weight_scale_inv
-        if scales.dtype == torch.float32:
-            scales = scales.to(torch.float8_e8m0fnu)
-            if not torch.equal(scales.float(), self.weight_scale_inv):
-                return None
-        return _NativeFP8BlockWeight(_operand(self.values, scales), grad_key=grad_key)

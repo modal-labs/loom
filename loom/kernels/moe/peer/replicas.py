@@ -358,15 +358,10 @@ class _Replicas:
         key: str,
         bank: Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight,
     ) -> Tensor:
+        if isinstance(bank, ReloadableWeight):
+            bank = bank.load()
         if isinstance(bank, FP8BlockWeight):
-            parts = [bank.values, bank.weight_scale_inv]
-            up = bank._up
-            if up is not None:
-                parts.extend((up.values, up.weight_scale_inv))
-            staged = self.stage(key, parts)
-            if up is not None:
-                up = FP8BlockWeight(*staged[2:])
-            return FP8BlockWeight(*staged[:2], _up=up).dequantize()
+            return FP8BlockWeight.from_parts(self.stage(key, bank.parts)).dequantize()
         if isinstance(bank, InklingPackedWeight):
             parts = [bank.values, bank.block_scales]
             if bank.expert_scales is not None:
@@ -374,8 +369,7 @@ class _Replicas:
             return InklingPackedWeight(
                 bank.format, *self.stage(key, parts)
             ).dequantize()
-        x = bank if isinstance(bank, Tensor) else bank.dequantize()
-        return self.stage(key, [x])[0]
+        return self.stage(key, [bank])[0]
 
     def weight(self, key: str, bank: ExpertBank) -> ExpertBank:
         if isinstance(bank, _NativeWeight):

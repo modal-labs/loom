@@ -12,6 +12,7 @@ from torch import Tensor
 
 from ..kernels.moe.torch_mlp import ReloadableWeight
 from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
+from ..kernels.moe.weights.fp8_block import FP8BlockWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
@@ -35,9 +36,14 @@ def _same_operand(a: ExpertBank, b: ExpertBank) -> bool:
             and a_tensor.dtype == b_tensor.dtype
             and a_tensor.is_set_to(b_tensor)
         )
+    if isinstance(a, FP8BlockWeight) and isinstance(b, FP8BlockWeight):
+        lhs, rhs = a.parts, b.parts
+        return len(lhs) == len(rhs) and all(
+            x.is_set_to(y) for x, y in zip(lhs, rhs, strict=True)
+        )
     if isinstance(a, ReloadableWeight) and isinstance(b, ReloadableWeight):
         # A decoder can also bind a fresh loader to the same frozen bank.
-        left, right = a.dequantize, b.dequantize
+        left, right = a.load, b.load
         return (
             isinstance(left, partial)
             and isinstance(right, partial)
@@ -101,12 +107,14 @@ def _operand(op: BlockScaledOperand) -> BlockScaledOperand:
 
 
 def _buffer(bank: ExpertBank) -> ExpertBank:
+    if isinstance(bank, ReloadableWeight):
+        bank = bank.load()
+    if isinstance(bank, FP8BlockWeight):
+        return FP8BlockWeight.from_parts([_leaf(t) for t in bank.parts])
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
         return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
-    if isinstance(bank, ReloadableWeight):
-        return _leaf(bank.dequantize())
     if isinstance(bank, NativeNVFP4Weight):
         bank = replace(bank, expert_scales=bank.expert_scales.clone())
     if isinstance(bank, _NativeWeight):
@@ -118,9 +126,12 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
 
 def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
     if isinstance(src, ReloadableWeight):
-        src = src.dequantize()
+        src = src.load()
     if isinstance(dst, Tensor) and isinstance(src, Tensor):
         dst.copy_(src)
+    elif isinstance(dst, FP8BlockWeight) and isinstance(src, FP8BlockWeight):
+        for target, source in zip(dst.parts, src.parts, strict=True):
+            target.copy_(source)
     elif isinstance(dst, MXFP8TrainingWeight) and isinstance(src, MXFP8TrainingWeight):
         dst.master.copy_(src.master)
     elif (

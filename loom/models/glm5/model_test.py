@@ -24,6 +24,7 @@ from loom.train import ActivationCheckpointing
 from .checkpoint import Glm5Config
 from .loader import load_weights
 from .model import Glm5, MoE
+from .packed import FP8BlockExpertBank
 
 
 @pytest.mark.parametrize(
@@ -39,6 +40,13 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     adapter = LoRAConfig(rank=17)
     model = build_model(name, device="meta", lora_adapters=[adapter])
     assert isinstance(model, Glm5)
+    precision = model.expert_precision(pretrained=True)
+    assert precision["resident_dtype"] == (
+        DType.MXFP8 if name == "glm-5.4" else DType.FP8_BLOCK
+    )
+    assert precision["forward_arithmetic"] == (
+        DType.MXFP8 if name == "glm-5.4" else DType.BF16
+    )
     layers = model.decoder_layers()
     assert len(layers) == (45 if flash else 78)
     assert (
@@ -166,6 +174,7 @@ def test_checkpointed_loop_matches_expanded_attention(
 def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
     model = build_model("glm-5.3-flash", device="meta", weights="pretrained")
     assert isinstance(model, Glm5)
+    assert model.expert_precision(pretrained=True)["resident_dtype"] == DType.BF16
     for name, param in model.named_parameters():
         selector = ".indexer." in name or name.endswith(".e_score_correction_bias")
         assert param.requires_grad != selector, name
@@ -181,9 +190,13 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
         build_model("glm-5.3", device="cpu")
 
 
-@pytest.mark.parametrize("loop", [False, True])
-def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path, loop: bool) -> None:
+@pytest.mark.parametrize("storage", [DType.BF16, DType.FP8_BLOCK, DType.MXFP8])
+def test_fp8_checkpoint_local_experts_and_router(
+    tmp_path: Path, storage: DType
+) -> None:
+    loop = storage == DType.MXFP8
     c = Glm5Config(
+        expert_dtype=storage,
         hidden_size=128,
         vocab_size=64,
         num_hidden_layers=1,
@@ -239,7 +252,28 @@ def test_fp8_checkpoint_local_experts_and_router(tmp_path: Path, loop: bool) -> 
         assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
-    gu, down = bank.gate_up_proj, bank.down_proj
+    if isinstance(bank, FP8BlockExpertBank):
+        from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
+        from loom.layers.moe_graph_weights import ExpertStaging, ExpertWeights
+
+        def weights() -> ExpertWeights:
+            return ExpertWeights(*bank.operands(), None, None)
+
+        assert weights().matches(weights())
+        gate_up, proj = bank.operands()
+        gu, down = gate_up.dequantize(), proj.dequantize()
+        bank.prepare_for_fsdp()
+        stage = ExpertStaging(weights())
+        reload = stage.stage(weights())
+        staged = stage.weights.gate_up
+        assert isinstance(staged, FP8BlockWeight)
+        assert torch.equal(staged.dequantize(), gu)
+        # Backward must read the new all-gather, including the separate up scales.
+        bank.register_parameter("up_proj", bank.get_parameter("gate_proj"))
+        reload()
+        assert torch.equal(staged.dequantize()[:, 1::2], gu[:, ::2])
+    else:
+        gu, down = bank.gate_up_proj, bank.down_proj
     if loop:
         assert isinstance(gu, BlockScaledTensor) and isinstance(down, BlockScaledTensor)
         assert gu.format == down.format == DType.MXFP8

@@ -207,7 +207,15 @@ def build_model(
     elif name in _glm5:
         from .glm5.loader import build_glm5
 
-        model = build_glm5(_glm5[name], device, dtype, weights, parallelism, directory)
+        model = build_glm5(
+            _glm5[name],
+            device,
+            dtype,
+            weights,
+            parallelism,
+            directory,
+            full_finetuning=not lora_rank and _glm5[name].supports_full_finetuning,
+        )
     elif name in _deepseek_v41:
         from .deepseek_v41.loader import build_deepseek
 

@@ -211,7 +211,7 @@ def _inkling(device: torch.device) -> Inkling2:
     return model
 
 
-def _mla(name: str) -> RoutedModel:
+def _mla(name: str, full_finetuning: bool) -> RoutedModel:
     # Keep the native head dimensions. The smaller expert banks fit on two GPUs.
     common: dict = dict(
         vocab_size=1024, hidden_size=512, q_lora_rank=128, moe_intermediate_size=256
@@ -270,10 +270,11 @@ def _mla(name: str) -> RoutedModel:
             loop_layers=1,
             loop_coda_layers=0,
         )
-    return Glm5(replace(PRESETS[name].config(), **common))
+    config = PRESETS[name].config(full_finetuning=full_finetuning)
+    return Glm5(replace(config, **common))
 
 
-def _quantized(name: str, device: torch.device) -> RoutedModel:
+def _quantized(name: str, device: torch.device, full_finetuning: bool) -> RoutedModel:
     torch.manual_seed(842)
     if name == "mistral5":
         from .mistral5.model import Mistral5
@@ -282,15 +283,15 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
             model = Mistral5(small_mistral5_config())
     else:
         with _bf16_init(device):
-            model = _mla(name)
+            model = _mla(name, full_finetuning)
     # Populate normally checkpoint-backed tensors, including finite native
     # blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)
     for key, p in model.named_parameters():
         if isinstance(p, BlockScaledTensor):
-            if p.format == DType.MXFP8:
+            if p.format in (DType.MXFP8, DType.FP8_BLOCK):
                 p.blocks.copy_(torch.randn(p.shape, device=device))
-                p.scales.fill_(121)  # 2**-6
+                p.scales.fill_(121 if p.format == DType.MXFP8 else 2**-6)
                 continue
             p.blocks.random_(0, 256)
             if p.expert_scales is not None:
@@ -326,7 +327,7 @@ def make_model(
     elif name in ("qwen3.5", "qwen3.5-moe", "qwen3.5-reserved", "qwen4"):
         model = _hybrid(name, device)
     else:
-        model = _quantized(name, device)
+        model = _quantized(name, device, full_finetuning)
 
     if full_finetuning:
         excluded = model.full_finetuning_exclusions()

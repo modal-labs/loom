@@ -19,7 +19,6 @@ def _check_decode(device: str) -> None:
         bank = FP8BlockWeight(values, sidecar)
         assert bank.format is DType.FP8_BLOCK
         assert bank.storage_bytes == values.nbytes + sidecar.nbytes
-        assert bank.as_native() is None
         expanded = sidecar.float().repeat_interleave(128, 1).repeat_interleave(128, 2)
         expected = (values.float() * expanded[:, :n, :k]).bfloat16()
         torch.testing.assert_close(
@@ -43,11 +42,36 @@ def _check_gate_up(device: str) -> None:
     pair = FP8BlockWeight.from_gate_up(gate, up)
     assert pair.shape == (e, 2 * n, k)
     assert pair.storage_bytes == gate.storage_bytes + up.storage_bytes
-    assert pair.as_native() is None
     actual = pair.dequantize()
     assert actual.is_contiguous()
     assert torch.equal(actual[:, ::2], gate.dequantize())
     assert torch.equal(actual[:, 1::2], up.dequantize())
+
+    x = torch.randn(73, k, device=device, dtype=torch.bfloat16, requires_grad=True)
+    cu = torch.tensor([0, 19, 73], device=device, dtype=torch.int32)
+
+    def project(weight: FP8BlockWeight | torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] >= 10:
+            from loom.kernels.moe.cute_mlp import _project_bank
+
+            return _project_bank(x, weight, cu)
+        from loom.kernels.moe.torch_mlp import _reference_projection
+
+        return _reference_projection(x, weight, cu[1:])
+
+    def save(t: torch.Tensor) -> torch.Tensor:
+        # Only the offsets survive forward. Decode the bank again for dX.
+        assert t.dtype == torch.int32
+        return t.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda t: t):
+        y = project(pair)
+    ref = project(actual)
+    dy = torch.randn_like(y)
+    assert torch.equal(y, ref)
+    assert torch.equal(
+        torch.autograd.grad(y, x, dy)[0], torch.autograd.grad(ref, x, dy)[0]
+    )
 
 
 def test_checkpoint_layout_and_partial_blocks() -> None:
@@ -70,40 +94,6 @@ def test_checkpoint_layout_and_partial_blocks() -> None:
 
 
 @pytest.mark.gpu(sm=(90, 100, 103))
-def test_fused_decode_preserves_checkpoint_scales() -> None:
+def test_bf16_decode_preserves_checkpoint_scales() -> None:
     _check_decode("cuda")
     _check_gate_up("cuda")
-
-
-@pytest.mark.gpu(sm=(100, 103))
-def test_native_reblocks_exact_scales_and_reuses_codes_in_both_directions() -> None:
-    from torch.nn import functional as F
-
-    torch.manual_seed(746)
-    e, n, k = 3, 160, 352
-    values = (
-        torch.randint(-31, 32, (e, n, k), device="cuda").float().to(torch.float8_e4m3fn)
-    )
-    scales = torch.exp2(torch.randint(-3, 2, (e, 2, 3), device="cuda").float())
-
-    # Integers keep both activation casts and the matrix accumulations exact.
-    x = torch.randint(-7, 8, (233, k), device="cuda").bfloat16().requires_grad_()
-    dy = torch.randint(-7, 8, (233, n), device="cuda").bfloat16()
-    cu = torch.tensor([0, 71, 71, 233], device="cuda", dtype=torch.int32)
-    for sidecar in (scales, scales.to(torch.float8_e8m0fnu)):
-        bank = FP8BlockWeight(values, sidecar)
-        native = bank.as_native()
-        assert native is not None
-        assert native.forward_operand.qdata.data_ptr() == values.data_ptr()
-        assert torch.equal(
-            native.materialize_adjoint().qdata.view(torch.uint8),
-            values.view(torch.uint8),
-        )
-        y = native.project(x, cu)
-        (dx,) = torch.autograd.grad(y, x, dy)
-        expected = bank.dequantize()
-        assert torch.equal(y, F.grouped_mm(x.detach(), expected.mT, offs=cu[1:]))
-        assert torch.equal(dx, F.grouped_mm(dy, expected, offs=cu[1:]))
-
-    scales[1, 0, 1] = 1.00001
-    assert FP8BlockWeight(values, scales).as_native() is None

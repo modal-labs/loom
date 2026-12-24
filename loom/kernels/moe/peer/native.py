@@ -688,12 +688,7 @@ def _validate_peer_banks(
             if isinstance(gate_up, NativePeerWeight)
             else DType.BF16
         )
-        if plan.compute == DType.FP8_BLOCK:
-            if arithmetic not in (DType.BF16, DType.MXFP8):
-                raise ValueError(
-                    "128x128 FP8 requires BF16 decode or exact MXFP8 operands"
-                )
-        elif arithmetic != plan.compute:
+        if arithmetic != plan.compute:
             raise ValueError(
                 f"peer plan expects {plan.compute} arithmetic, received {arithmetic} operands"
             )

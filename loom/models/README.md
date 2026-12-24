@@ -293,7 +293,10 @@ LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
 ```
 
-Both models decode 128×128 FP8 blocks to BF16 at load time.
+For LoRA, both models keep routed experts in 128×128 FP8 blocks and decode
+one projection at a time to BF16 for forward and backward. Dense and shared
+weights decode at load time, as do all experts for Flash full fine-tuning.
+The table above reports the earlier runs with BF16 experts.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 

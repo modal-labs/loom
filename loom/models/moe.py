@@ -423,16 +423,15 @@ class RoutedModel(Model):
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
         bank = self.expert_banks()[0]
+        trainable = bank.down_weight.requires_grad
         compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
         return {
             "resident_dtype": DType.BF16,
             "forward_arithmetic": compute,
             "input_gradient_arithmetic": compute,
-            "weight_gradient_arithmetic": compute
-            if bank.gate_up_proj.requires_grad
-            else None,
+            "weight_gradient_arithmetic": compute if trainable else None,
             "experts_per_rank": bank.num_experts,
-            "expert_projection_weight_gradients": bank.gate_up_proj.requires_grad,
+            "expert_projection_weight_gradients": trainable,
         }
 
 
