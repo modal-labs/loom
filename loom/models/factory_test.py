@@ -39,6 +39,7 @@ def test_missing_snapshot_never_falls_back_to_the_hub(tmp_path: Path) -> None:
         "inkling-2-mini",
         "glm-5.3",
         "glm-5.4",
+        "glm-5.4-mxfp8",
         "deepseek-v4.1-flash",
         "kimi-k2.6-nvfp4",
         "kimi-k3",

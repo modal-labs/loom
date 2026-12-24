@@ -32,6 +32,7 @@ from .model import Glm5, MoE
         ("glm-5.3", 743_377_019_904),
         ("glm-5.3-flash", 313_326_811_966),
         ("glm-5.4", 743_377_032_194),
+        ("glm-5.4-mxfp8", 743_377_032_194),
     ],
 )
 def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
@@ -44,7 +45,8 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     assert (
         sum(p.numel() for p in model.parameters() if not p.requires_grad) == parameters
     )
-    if name == "glm-5.4":
+    if name in {"glm-5.4", "glm-5.4-mxfp8"}:
+        assert model.config.native_mxfp8 == (name == "glm-5.4-mxfp8")
         assert [i for region, _ in model._regions() for i in region] == [
             *range(54),
             *range(26, 78),

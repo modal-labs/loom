@@ -16,10 +16,10 @@ from .gated import _decode_blocks, _gate_terms
 
 
 @triton.jit
-def _block_power(maximum: tl.tensor, STOCHASTIC: tl.constexpr) -> tl.tensor:
+def _block_power(maximum: tl.tensor, ROUND_UP: tl.constexpr) -> tl.tensor:
     # RNE allows the half-ulp at the top code. SR needs an upper neighbor
     # for every non-representable magnitude, so round the block scale up.
-    limit: tl.constexpr = 96 if STOCHASTIC else 104
+    limit: tl.constexpr = 96 if ROUND_UP else 104
     return tl.maximum(
         -127,
         tl.minimum(127, (maximum >> 7) - 135 + ((maximum & 127) > limit).to(tl.int32)),
@@ -47,13 +47,16 @@ def _save_preact_mxfp8(
     base: tl.tensor,
     size: tl.tensor,
     TILE: tl.constexpr,
+    CEIL_SCALE: tl.constexpr = False,
 ) -> None:
     # Operate on 16 pairs per block. Unlike GEMM scales, saved activations
     # stay in plain row order with no padding at expert boundaries.
     a = g.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     b = u.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     maximum = tl.max(tl.maximum(a & 0x7FFF, b & 0x7FFF), 1).to(tl.int32)
-    power = _block_power(maximum, False)
+    power = _block_power(maximum, CEIL_SCALE)
+    if CEIL_SCALE:
+        power = tl.where(maximum == 0, 0, tl.maximum(power, -126))
     if cuda_capability_geq(10):
         inv = ((127 - power) << 7).to(tl.uint16)
         codes = _encode_pairs(a, b, inv[:, None])

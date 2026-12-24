@@ -21,6 +21,7 @@ class MXFP8ExpertBank(ExpertBank):
     weight_format = DType.MXFP8
     backward_dtype = DType.MXFP8
     _reload_operands = False
+    ceil_mxfp8_scale = False
 
     def __init__(
         self,
@@ -57,7 +58,8 @@ class MXFP8ExpertBank(ExpertBank):
         def load() -> NativeMXFP8Weight:
             weight: BlockScaledTensor = getattr(self, name)
             packed = InklingPackedWeight(weight.format, *weight.parts)
-            return NativeMXFP8Weight.prepare(packed, grad_key=key)
+            operand = NativeMXFP8Weight.prepare(packed, grad_key=key)
+            return replace(operand, ceil_mxfp8_scale=self.ceil_mxfp8_scale)
 
         value = load()
         return replace(value, reload=load) if self._reload_operands else value

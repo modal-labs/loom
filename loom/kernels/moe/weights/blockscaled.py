@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from math import prod
 from secrets import randbits
 from typing import TYPE_CHECKING, ClassVar, Literal, Self
@@ -75,6 +76,7 @@ def _project(
     expert_scales: Tensor | None = None,
     *,
     activation_format: DType | None = None,
+    ceil_scale: bool = False,
     rounding: RoundingDraws | None = None,
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
@@ -110,7 +112,11 @@ def _project(
         a = cast_mxfp4_rows(x.contiguous(), cu)
     else:
         values, scales = cast_mxfp8_rows(
-            x.contiguous(), cu, rounding=rounding, padded_width=w.shape[1]
+            x.contiguous(),
+            cu,
+            rounding=rounding,
+            padded_width=w.shape[1],
+            ceil_scale=ceil_scale,
         )
         a = BlockScaledOperand.from_parts(values, scales, "mxfp8_e4m3")
     return gemm(a, w, cu_seqlens_m=cu, tuned=False)
@@ -139,13 +145,15 @@ class _NativeProjection(Function):
             from ...blockscaled_cast import cast_mxfp8_rows
             from ..peer.gate import project_mxfp8_waves
 
-            return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
+            cast = partial(cast_mxfp8_rows, ceil_scale=bank.ceil_mxfp8_scale)
+            return project_mxfp8_waves(x, bank, waves, cast)
         return _project(
             x,
             cu,
             bank.forward_operand,
             bank.expert_scales if isinstance(bank, NativeNVFP4Weight) else None,
             activation_format=bank.activation_format,
+            ceil_scale=bank.ceil_mxfp8_scale,
         )
 
     @staticmethod
@@ -166,6 +174,7 @@ class _NativeWeight:
     """GPU-ready block-scaled operands for one frozen [expert, output, input] projection."""
 
     weight_format: ClassVar[DType]
+    ceil_mxfp8_scale: bool = field(default=False, kw_only=True)
     activation_format: DType = field(kw_only=True)
     forward_operand: BlockScaledOperand
     grad_key: RoundingKey | None = field(default=None, kw_only=True, repr=False)

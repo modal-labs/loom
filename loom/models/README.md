@@ -23,7 +23,7 @@ Hugging Face revision.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
-| [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
+| [GLM-5.4](glm5/) | `glm-5.4`, `glm-5.4-mxfp8` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 

@@ -47,6 +47,7 @@ class MoE(SharedExpertMoE):
         bank: ExpertBank
         if c.loop_layers:
             bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
+            bank.ceil_mxfp8_scale = c.native_mxfp8
         else:
             bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
             start, stop = bank.expert_range

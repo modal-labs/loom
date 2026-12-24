@@ -353,6 +353,7 @@ def _cast_mxfp8(
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
+    ceil_scale: c.Constexpr,
     v: c.Constexpr,
     tx: c.Constexpr,
     rows: c.Constexpr,
@@ -418,12 +419,17 @@ def _cast_mxfp8(
                         cute.arch.shuffle_sync_bfly(mx, offset=1 << j, mask=active),
                     )
                 mag = max(mx & 0x7FFF, (mx >> 16) & 0x7FFF)
-                # SR needs both neighbors. Grow the scale above 448 rather than
-                # the nearest-even overflow midpoint of 464.
-                threshold = 96 if c.const_expr(stochastic) else 104
+                e4m3_max_mantissa, overflow_mantissa = 96, 104
+                threshold = (
+                    e4m3_max_mantissa
+                    if c.const_expr(stochastic or ceil_scale)
+                    else overflow_mantissa
+                )
                 power = min(
                     127, max(-127, (mag >> 7) - 135 + Int32((mag & 127) > threshold))
                 )
+                if c.const_expr(ceil_scale):
+                    power = max(-126, power) if mag != 0 else Int32(0)
                 q = cute.make_rmem_tensor(v, c.Float8E4M3FN)
                 qp = cute.recast_tensor(q, Int32)
                 if c.const_expr(stochastic):
@@ -483,6 +489,7 @@ def _launch_mxfp8(
     experts: c.Constexpr,
     topk: c.Constexpr,
     stochastic: c.Constexpr,
+    ceil_scale: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     # Each warp covers 512 columns, with two lanes per MXFP8 block.
@@ -498,6 +505,7 @@ def _launch_mxfp8(
         experts,
         topk,
         stochastic,
+        ceil_scale,
         values,
         lanes,
         rows,
@@ -647,6 +655,7 @@ def cast_mxfp8_rows(
     padded_width: int | None = None,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
     rounding: RoundingDraws | None = None,
+    ceil_scale: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Encode BF16 rows, consuming one stochastic draw per element if supplied.
 
@@ -684,6 +693,6 @@ def cast_mxfp8_rows(
         _launch_mxfp8,
         x,
         (x, q, scales, cu, src, data, weights, key, stream_id),
-        (width, padded_width, cu.numel() - 1, topk, rounding is not None),
+        (width, padded_width, cu.numel() - 1, topk, rounding is not None, ceil_scale),
     )
     return q, scales.view(torch.float8_e8m0fnu)

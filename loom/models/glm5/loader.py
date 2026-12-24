@@ -12,6 +12,8 @@ from torch import Tensor
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import require_training_gpu
+from loom.layers.linear import FP8BlockLinear, Linear
+from loom.numerics import DType
 from loom.parallelism import owned_expert_range
 
 from ..moe import ExpertBank
@@ -42,7 +44,12 @@ def _destinations(model: Glm5) -> dict[str, Tensor]:
                         weights[key] = weight[local, rows]
         else:
             for name, param in module.named_parameters(recurse=False):
-                weights[f"{path}.{name}"] = param
+                key = f"{path}.{name}"
+                if isinstance(param, BlockScaledTensor):
+                    weights[key] = param.blocks
+                    weights[key + "_scale_inv"] = param.scales
+                else:
+                    weights[key] = param
     return weights
 
 
@@ -64,6 +71,23 @@ def _decode_fp8(src: Tensor, scale: Tensor, dest: Tensor) -> None:
         packed._decode_into(dest.unsqueeze(0))
 
 
+def _pack_linears(model: Glm5, index: dict[str, str]) -> None:
+    for path, layer in tuple(model.named_modules()):
+        if not isinstance(layer, Linear) or f"{path}.weight_scale_inv" not in index:
+            continue
+        if path.endswith((".self_attn.kv_b_proj", ".indexer.wk")):
+            continue
+        n, k = layer.weight.shape
+        if layer.bias is not None or n % 32 or k % 32:
+            raise ValueError(f"Unsupported MXFP8 projection {path}")
+        packed = BlockScaledTensor(
+            torch.empty((n, k), device="meta", dtype=torch.float8_e4m3fn),
+            torch.empty((n, k // 32), device="meta", dtype=torch.uint8),
+            format=DType.MXFP8,
+        )
+        model.set_submodule(path, FP8BlockLinear(packed))
+
+
 @torch.no_grad()
 def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
     from safetensors import safe_open
@@ -71,9 +95,13 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
     index = json.loads((directory / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
+    if model.config.native_mxfp8:
+        _pack_linears(model, index)
     model.to_empty(device=device)
     shards: dict[str, dict[str, Tensor]] = defaultdict(dict)
     for name, dest in _destinations(model).items():
+        if name not in index:
+            raise ValueError(f"Missing GLM tensor {name}")
         shard = index[name]
         if not shard or Path(shard).name != shard:
             raise ValueError(f"Invalid GLM checkpoint shard {shard!r}")
@@ -85,9 +113,24 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
                 if src.shape != dest.shape:
                     raise ValueError(f"Invalid GLM tensor shape for {name}")
                 if src.dtype == dest.dtype:
+                    if model.config.native_mxfp8:
+                        if name.endswith("_scale_inv") and src.amax() == 255:
+                            raise ValueError(f"Nonfinite MXFP8 scale {name}")
+                        if src.dtype == torch.bfloat16 and name + "_scale_inv" in index:
+                            raise ValueError(f"Expected MXFP8 weights for {name}")
                     dest.copy_(src)
                 elif src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
-                    scale = reader.get_tensor(name + "_scale_inv")
+                    scale_name = name + "_scale_inv"
+                    if model.config.native_mxfp8 and index.get(scale_name) != shard:
+                        raise ValueError(f"Expected {scale_name} in {shard}")
+                    scale = reader.get_tensor(scale_name)
+                    if model.config.native_mxfp8 and (
+                        scale.dtype != torch.uint8
+                        or not scale.numel()
+                        or scale.amax() == 255
+                        or scale.shape != (src.size(0), src.size(1) // 32)
+                    ):
+                        raise ValueError(f"Invalid MXFP8 scale {scale_name}")
                     _decode_fp8(src.to(device), scale.to(device), dest)
                 else:
                     raise ValueError(

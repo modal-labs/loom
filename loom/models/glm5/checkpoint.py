@@ -41,6 +41,7 @@ class Glm5Config:
     index_topk: int = 2048
     index_kpool: int = 1
     index_hadamard: bool = False
+    native_mxfp8: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
@@ -65,7 +66,7 @@ class Glm5Config:
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
     has_experts = True
-    variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+    variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4", "glm-5.4-mxfp8"]
 
     @property
     def recurrent_chunk_size(self) -> int:
@@ -87,10 +88,11 @@ class Glm5Preset(ModelPreset):
     def config(self) -> Glm5Config:
         if self.variant == "glm-5.3":
             return Glm5Config()
-        if self.variant == "glm-5.4":
+        if self.variant in {"glm-5.4", "glm-5.4-mxfp8"}:
             return Glm5Config(
                 mla_norm_eps=1e-5,
                 index_hadamard=True,
+                native_mxfp8=self.variant == "glm-5.4-mxfp8",
                 rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},
                 loop_prelude_layers=26,
                 loop_layers=28,
@@ -136,5 +138,10 @@ PRESETS = {
         "zai-org/GLM-5.4",
         "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
         variant="glm-5.4",
+    ),
+    "glm-5.4-mxfp8": Glm5Preset(
+        "zai-org/GLM-5.4",
+        "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
+        variant="glm-5.4-mxfp8",
     ),
 }

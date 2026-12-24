@@ -84,8 +84,14 @@ def linear_batch_invariant(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
 
 def _project(input: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
     if isinstance(weight, BlockScaledTensor):
-        if weight.format is not DType.FP8_BLOCK or bias is not None:
+        if bias is not None:
             raise ValueError("Packed linear requires a bias-free FP8 block weight")
+        if weight.format == DType.MXFP8:
+            from ..kernels.mxfp8_linear import FrozenMXFP8Matmul
+
+            return FrozenMXFP8Matmul.apply(input, weight.blocks, weight.scales)
+        if weight.format is not DType.FP8_BLOCK:
+            raise ValueError("Unsupported packed linear format")
         from ..kernels.fp8_block import FP8BlockMatmul
 
         return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
@@ -176,12 +182,12 @@ class MXFP8Linear(Linear):
 
 
 class FP8BlockLinear(BlockScaledModule, Linear):
-    """Bias-free linear backed by a frozen 128×128 block-scaled checkpoint."""
+    """Bias-free linear backed by a frozen block-scaled FP8 checkpoint."""
 
     backward_dtype = DType.BF16
 
     def __init__(self, weight: BlockScaledTensor) -> None:
-        if weight.format is not DType.FP8_BLOCK or weight.ndim != 2:
+        if weight.format not in (DType.FP8_BLOCK, DType.MXFP8) or weight.ndim != 2:
             raise ValueError("Expected an FP8 block weight matrix")
         n, k = weight.shape
         super().__init__(k, n, bias=False, device="meta")
