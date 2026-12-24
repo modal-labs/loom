@@ -2,6 +2,15 @@
 
 ## Latest
 
+### 0.3.4 (2026-12-24)
+
+This release adds support for GLM-5.4 LoRA training on Blackwell. It runs
+at 256K context on 8x B300, with CP8 EP8 FSDP8 at 18.2% MFU.
+
+We also included a couple numerics fixes: round Kimi K3 FP32 convolution
+taps like SGLang/FLA, and fix numerics edge cases for Inkling 2 discovered
+in a trainer-sampler KL0 prototype.
+
 ### 0.3.3 (2026-12-23)
 
 - We fixed a batch invariance violation introduced in 0.3.2 when we added
