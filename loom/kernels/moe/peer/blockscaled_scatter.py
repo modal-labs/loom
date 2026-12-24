@@ -28,8 +28,8 @@ from loom.numerics import DType
 
 from ...blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
 from ...quack import round_bf16
-from ..weights.blockscaled import NativePeerWeight
-from ..weights.mxfp4_cast import cast_mxfp4_rows
+from ..weights.blockscaled import NativeNVFP4Weight, NativePeerWeight
+from ..weights.mx_cast import cast_mxfp4_rows
 from .scatter_gemm import _ScatterTile
 
 PackedDown = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
@@ -212,6 +212,7 @@ def scatter_down(
             )
             packed = q, scales, None
         else:
+            assert isinstance(bank, NativeNVFP4Weight)
             packed = cast_nvfp4_rows(act, cu, bank.expert_scales)
     scatter_packed_down(packed, cu, bank, slots, peer_tensor, residual, bias)
     return packed

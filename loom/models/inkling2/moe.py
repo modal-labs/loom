@@ -174,7 +174,7 @@ class _Experts(ExpertBank):
         def site(i: int) -> RoundingKey:
             return key.site(f"experts.{i}").site(name)
 
-        # Share the packed weights and cached transpose across passes.
+        # Share forward weights across passes, each with its own rounding key.
         first = self.operand(weight, site(layers[0]))
         assert not isinstance(first, InklingPackedWeight)
         return (first, *(replace(first, grad_key=site(i)) for i in layers[1:]))

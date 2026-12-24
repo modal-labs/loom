@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
@@ -12,12 +12,24 @@ from loom.hardware import training_gpu_family
 from loom.numerics import DType
 
 from ...fp8_block import decode_fp8_block
+from .blockscaled import NativeMXFP8Weight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ...rounding import RoundingKey
-    from .blockscaled import NativeMXFP8Weight
+
+
+class _NativeFP8BlockWeight(NativeMXFP8Weight):
+    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
+        # Every 128x128 tile shares one exponent, so transpose whole scale
+        # tiles and preserve the original E4M3 codes without requantizing.
+        op = self.forward_operand
+        return replace(
+            op,
+            qdata=op.qdata.contiguous().mT,
+            scale=op.scale.transpose(1, 2).contiguous(),
+        )
 
 
 def _operand(values: Tensor, scales: Tensor) -> BlockScaledOperand:
@@ -126,7 +138,7 @@ class FP8BlockWeight:
     def as_native(
         self, *, grad_key: RoundingKey | None = None
     ) -> NativeMXFP8Weight | None:
-        """Prepare both Blackwell operands at load time if all scales are exact E8M0."""
+        """Use native Blackwell GEMMs if all scales are exact E8M0."""
         _, n, k = self.shape
         # Each group of 32 columns in the transposed gate/up would mix two scales.
         if (
@@ -141,10 +153,4 @@ class FP8BlockWeight:
             scales = scales.to(torch.float8_e8m0fnu)
             if not torch.equal(scales.float(), self.weight_scale_inv):
                 return None
-        from .blockscaled import NativeMXFP8Weight
-
-        return NativeMXFP8Weight(
-            _operand(self.values, scales),
-            _operand(self.values.mT, scales.mT),
-            grad_key=grad_key,
-        )
+        return _NativeFP8BlockWeight(_operand(self.values, scales), grad_key=grad_key)

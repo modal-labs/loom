@@ -199,6 +199,9 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     q, s, qt, st = _weight_parts(w, True)
     assert qt is not None and st is not None
     assert torch.equal(q.view(torch.uint8).mT, qt.view(torch.uint8))
+    recast, scales, _, _ = _weight_parts(w.mT, False)
+    assert torch.equal(recast.view(torch.uint8), qt.view(torch.uint8))
+    assert torch.equal(scales, st)
     n, k = w.shape[1:]
 
     for e in range(2):
@@ -212,7 +215,7 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
         assert torch.equal(t, f[::32].T.repeat_interleave(32, dim=0))
 
 
-def test_frozen_master_saves_only_weight_transpose_and_offsets() -> None:
+def test_frozen_projection_saves_only_master_and_offsets() -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
     pytest.importorskip("quack")
@@ -228,8 +231,8 @@ def test_frozen_master_saves_only_weight_transpose_and_offsets() -> None:
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
         MXFP8TrainingWeight(w).project(x, cu).sum().backward()
     assert x.grad is not None and w.grad is None
-    assert [t.dtype for t in saved] == [torch.int32, torch.float8_e4m3fn, torch.uint8]
-    assert saved[1].shape == (2, 128, 96)
+    assert len(saved) == 2
+    assert saved[0].is_set_to(cu) and saved[1].is_set_to(w)
 
 
 def test_public_routed_layer_master_and_lora_grads() -> None:

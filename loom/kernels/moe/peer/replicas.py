@@ -21,7 +21,7 @@ from torch import Tensor
 from ...autograd import Function, FunctionCtx
 from ...triton_utils import next_power_of_2
 from ..torch_mlp import ReloadableWeight
-from ..weights.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight, _NativeWeight
+from ..weights.blockscaled import NativeNVFP4Weight, _NativeWeight
 from ..weights.fp8_block import FP8BlockWeight
 from ..weights.inkling_quant import InklingPackedWeight
 from ..weights.mxfp8_training import MXFP8TrainingWeight
@@ -319,7 +319,7 @@ class _Replicas:
     ) -> _NativeWeight:
         operand = bank.forward_operand
         parts = [operand.qdata.mT, operand.scale]
-        if bank.expert_scales is not None:
+        if isinstance(bank, NativeNVFP4Weight) and bank.expert_scales is not None:
             parts.append(bank.expert_scales)
         min_bytes = 0
         sr = isinstance(bank, NativeNVFP4Weight) and bank.adjoint_mode == "dynamic-sr"
@@ -334,7 +334,11 @@ class _Replicas:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
                 min_bytes += _replica_bytes(8 * experts)
-        adjoint = bank.cached_adjoint if backward else None
+        adjoint = (
+            bank.cached_adjoint
+            if backward and isinstance(bank, NativeNVFP4Weight)
+            else None
+        )
         if adjoint is not None:
             # Only the peer down projection may replay its forward GEMM
             # to recover router gradients. For dX alone, transfer just the
@@ -342,22 +346,25 @@ class _Replicas:
             if key == "gate":
                 q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
                 adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeMXFP8Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
+                return NativeNVFP4Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
             parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
         staged = self.stage(key, parts, defer=not backward, min_bytes=min_bytes)
-        if backward and sr:
-            bank = replace(bank, _replica_rounding=staged.pop())
-        if adjoint is not None:
-            adjoint = replace(adjoint, qdata=staged[-2].mT, scale=staged[-1])
         # Capture the owner's loader, never its transient gathered weights.
         reload = bank.for_backward()
+        if isinstance(bank, NativeNVFP4Weight):
+            if adjoint is not None:
+                adjoint = replace(adjoint, qdata=staged[-2].mT, scale=staged[-1])
+            bank = replace(
+                bank,
+                expert_scales=staged[2] if bank.expert_scales is not None else None,
+                cached_adjoint=adjoint,
+                _replica_rounding=staged[-1] if backward and sr else None,
+            )
         return replace(
             bank,
             forward_operand=replace(operand, qdata=staged[0].mT, scale=staged[1]),
-            expert_scales=staged[2] if bank.expert_scales is not None else None,
-            cached_adjoint=adjoint,
             reload=None
             if backward
             else lambda: self.native(key, reload(), backward=True),

@@ -291,7 +291,6 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
     )
     if activation_format == DType.MXFP4:
         assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
-    assert bank.cached_adjoint is None
     x = torch.randn(141, k, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     dy = torch.randn(141, n, dtype=torch.bfloat16, device="cuda")
     cu = torch.tensor([0, 17, 17, 141], device="cuda", dtype=torch.int32)

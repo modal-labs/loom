@@ -1,8 +1,7 @@
 """Native Blackwell block-scaled forward and MXFP8 input gradients for frozen expert weights.
 
-Forward consumes the checkpoint weight codes. Backward consumes an MXFP8
-transpose quantized along its contraction axis. MXFP4 banks generate it inside
-each backward. NVFP4 banks also support caching the transpose at preparation.
+MXFP4 and MXFP8 banks build an MXFP8 transpose during backward. NVFP4
+banks also support caching the transpose at preparation.
 """
 
 from __future__ import annotations
@@ -106,7 +105,7 @@ def _project(
         )
         return out
     if activation_format == DType.MXFP4:
-        from .mxfp4_cast import cast_mxfp4_rows
+        from .mx_cast import cast_mxfp4_rows
 
         a = cast_mxfp4_rows(x.contiguous(), cu)
     else:
@@ -145,7 +144,7 @@ class _NativeProjection(Function):
             x,
             cu,
             bank.forward_operand,
-            bank.expert_scales,
+            bank.expert_scales if isinstance(bank, NativeNVFP4Weight) else None,
             activation_format=bank.activation_format,
         )
 
@@ -158,7 +157,7 @@ class _NativeProjection(Function):
             return grad.new_empty((0, ctx.input_width)), None, None, None
         bank = ctx.load_bank()
         rounding = bank.activation_rounding(grad.numel())
-        dx = _project(grad, cu, bank.materialize_adjoint(), rounding=rounding)
+        dx = _project(grad, cu, bank.materialize_adjoint(cu=cu), rounding=rounding)
         return dx, None, None, None
 
 
@@ -169,8 +168,6 @@ class _NativeWeight:
     weight_format: ClassVar[DType]
     activation_format: DType = field(kw_only=True)
     forward_operand: BlockScaledOperand
-    cached_adjoint: BlockScaledOperand | None
-    expert_scales: torch.Tensor | None = None
     grad_key: RoundingKey | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
@@ -215,19 +212,17 @@ class _NativeWeight:
         cls, bank: InklingPackedWeight, *, grad_key: RoundingKey | None = None
     ) -> Self:
         cls._validate(bank)
-        transposed = InklingPackedWeight.quantize(bank.dequantize().mT, DType.MXFP8)
         return cls(
             _weight_operand(bank),
-            _weight_operand(transposed),
-            bank.expert_scales,
             activation_format=cls.weight_format,
             grad_key=grad_key,
         )
 
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         """Build a dX operand, optionally restricted to groups with rows in cu."""
-        assert self.cached_adjoint is not None
-        return self.cached_adjoint
+        from .mx_cast import requantize_mx_adjoint
+
+        return requantize_mx_adjoint(self.forward_operand, k=self.shape[2], cu=cu)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -240,12 +235,8 @@ class _NativeWeight:
 
     @property
     def storage_bytes(self) -> int:
-        return sum(
-            t.nbytes
-            for op in (self.forward_operand, self.cached_adjoint)
-            if op is not None
-            for t in (op.qdata, op.scale)
-        ) + (0 if self.expert_scales is None else self.expert_scales.nbytes)
+        op = self.forward_operand
+        return op.qdata.nbytes + op.scale.nbytes
 
     def project(
         self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
@@ -309,16 +300,10 @@ class NativeMXFP4Weight(_NativeWeight):
         sf = pack_scale_2d_to_blocked_contig(scales)
         return cls(
             BlockScaledOperand.from_parts(values.mT, sf, "mxfp4", quant_dim=-2),
-            None,
             grad_key=grad_key,
             activation_format=activation_format,
             k_padding=pad * 32,
         )
-
-    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        from .mxfp4_cast import requantize_mxfp4_adjoint
-
-        return requantize_mxfp4_adjoint(self.forward_operand, k=self.shape[2], cu=cu)
 
 
 @dataclass(frozen=True)
@@ -338,6 +323,8 @@ class NativeNVFP4Weight(_NativeWeight):
 
     weight_format = DType.NVFP4
     activation_format: DType = field(default=DType.NVFP4, kw_only=True)
+    cached_adjoint: BlockScaledOperand | None
+    expert_scales: Tensor | None = None
     adjoint_mode: AdjointMode = "cached"
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
 
@@ -351,18 +338,29 @@ class NativeNVFP4Weight(_NativeWeight):
         grad_key: RoundingKey | None = None,
     ) -> Self:
         """Prepare the forward operand. Dynamic modes requantize once per backward."""
-        if adjoint_mode == "cached":
-            return super().prepare(bank, grad_key=grad_key)
-        if adjoint_mode not in ("dynamic-sr", "dynamic-rne"):
+        if adjoint_mode not in ("dynamic-sr", "dynamic-rne", "cached"):
             raise ValueError("adjoint_mode must be dynamic-sr, dynamic-rne or cached")
         cls._validate(bank)
+        adjoint = None
+        if adjoint_mode == "cached":
+            transposed = InklingPackedWeight.quantize(bank.dequantize().mT, DType.MXFP8)
+            adjoint = _weight_operand(transposed)
         return cls(
             _weight_operand(bank),
-            None,
+            adjoint,
             bank.expert_scales,
             adjoint_mode,
             grad_key=grad_key,
         )
+
+    @property
+    def storage_bytes(self) -> int:
+        size = super().storage_bytes
+        if self.expert_scales is not None:
+            size += self.expert_scales.nbytes
+        if self.cached_adjoint is not None:
+            size += self.cached_adjoint.qdata.nbytes + self.cached_adjoint.scale.nbytes
+        return size
 
     def adjoint_rounding(self) -> RoundingDraws:
         key = self.grad_key or RoundingKey(randbits(64), self.device)
@@ -438,5 +436,5 @@ class LocalGateActivation(Function):
             pre, scales, grad, cu, ctx.activation, rounding
         )
         a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
-        dx = gemm(a, bank.materialize_adjoint(), cu_seqlens_m=cu, tuned=False)
+        dx = gemm(a, bank.materialize_adjoint(cu=cu), cu_seqlens_m=cu, tuned=False)
         return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

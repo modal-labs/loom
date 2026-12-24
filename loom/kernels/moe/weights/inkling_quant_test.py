@@ -230,7 +230,7 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     from torch.nn import functional as F
 
     from loom.kernels.moe.peer.pipeline import stage_waves
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight, _weight_operand
 
     device = "cuda"
     rng = torch.Generator(device=device).manual_seed(35)
@@ -252,7 +252,16 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     quant_x = InklingPackedWeight.quantize(x.detach()[None], "mxfp8").dequantize()[0]
     quant_dy = InklingPackedWeight.quantize(dy[None], "mxfp8").dequantize()[0]
     weight = w.dequantize()
-    adjoint = InklingPackedWeight.quantize(weight.mT, "mxfp8").dequantize()
+    reference = InklingPackedWeight.quantize(weight.mT, "mxfp8")
+    actual = bank.materialize_adjoint()
+    assert torch.equal(
+        actual.qdata.mT.view(torch.uint8), reference.values.view(torch.uint8)
+    )
+    assert torch.equal(
+        actual.scale.view(torch.uint8),
+        _weight_operand(reference).scale.view(torch.uint8),
+    )
+    adjoint = reference.dequantize()
     expected = (
         F.grouped_mm(quant_x, weight.mT, offs=cu[1:]),
         F.grouped_mm(quant_dy, adjoint.mT, offs=cu[1:]),
@@ -366,21 +375,27 @@ def test_native_nvfp4_ragged_both_directions() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_dynamic_weight_backward_storage_and_cuda_graph_replay() -> None:
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_dynamic_weight_backward_storage_and_cuda_graph_replay(fmt: str) -> None:
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import (
+        NativeMXFP8Weight,
+        NativeNVFP4Weight,
+    )
 
     torch.manual_seed(1703)
     device = torch.device("cuda", torch.cuda.current_device())
     w = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
-    packed = InklingPackedWeight.quantize(w, "nvfp4")
-    bank = NativeNVFP4Weight.prepare(packed, grad_key=RoundingKey(137, device))
-    cached = NativeNVFP4Weight.prepare(packed, adjoint_mode="cached")
-    assert bank.cached_adjoint is None
+    packed = InklingPackedWeight.quantize(w, fmt)
+    cls = NativeNVFP4Weight if fmt == "nvfp4" else NativeMXFP8Weight
+    bank = cls.prepare(packed, grad_key=RoundingKey(137, device))
     assert bank.forward_operand.qdata.data_ptr() == packed.values.data_ptr()
     # This geometry has no scale-tile padding.
     assert bank.storage_bytes == packed.storage_bytes
-    assert cached.storage_bytes - bank.storage_bytes == w.numel() * 33 // 32
+    if isinstance(bank, NativeNVFP4Weight):
+        cached = NativeNVFP4Weight.prepare(packed, adjoint_mode="cached")
+        assert bank.cached_adjoint is None
+        assert cached.storage_bytes - bank.storage_bytes == w.numel() * 33 // 32
 
     x = torch.randn(128, 256, dtype=w.dtype, device=device, requires_grad=True)
     dy = torch.randn(128, 128, dtype=w.dtype, device=device)

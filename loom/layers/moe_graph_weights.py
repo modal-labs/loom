@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 
 from ..kernels.moe.torch_mlp import ReloadableWeight
-from ..kernels.moe.weights.blockscaled import _NativeWeight
+from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
@@ -107,14 +107,16 @@ def _buffer(bank: ExpertBank) -> ExpertBank:
         return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
     if isinstance(bank, ReloadableWeight):
         return _leaf(bank.dequantize())
-    if isinstance(bank, _NativeWeight):
+    if isinstance(bank, NativeNVFP4Weight):
         adjoint, scales = bank.cached_adjoint, bank.expert_scales
-        return replace(
+        bank = replace(
             bank,
-            forward_operand=_operand(bank.forward_operand),
             cached_adjoint=_operand(adjoint) if adjoint is not None else None,
             expert_scales=scales.clone() if scales is not None else None,
-            reload=None,
+        )
+    if isinstance(bank, _NativeWeight):
+        return replace(
+            bank, forward_operand=_operand(bank.forward_operand), reload=None
         )
     raise TypeError(f"Unsupported E-FSDP graph bank {type(bank).__name__}")
 
@@ -133,13 +135,15 @@ def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
     ):
         dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
-        if src.expert_scales is not None:
-            assert dst.expert_scales is not None
-            dst.expert_scales.copy_(src.expert_scales)
-        if src.cached_adjoint is not None:
-            assert dst.cached_adjoint is not None
-            dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
-            dst.cached_adjoint.scale.copy_(src.cached_adjoint.scale)
+        if isinstance(src, NativeNVFP4Weight):
+            assert isinstance(dst, NativeNVFP4Weight)
+            if src.expert_scales is not None:
+                assert dst.expert_scales is not None
+                dst.expert_scales.copy_(src.expert_scales)
+            if src.cached_adjoint is not None:
+                assert dst.cached_adjoint is not None
+                dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
+                dst.cached_adjoint.scale.copy_(src.cached_adjoint.scale)
     else:
         raise RuntimeError(
             "E-FSDP graph requires matching expert formats across layers"
@@ -176,13 +180,14 @@ class ExpertStaging:
                 return MXFP8TrainingWeight(buf.master, grad_key=bank.grad_key)
             if isinstance(buf, _NativeWeight):
                 assert isinstance(bank, _NativeWeight)
-                return replace(
-                    bank,
-                    forward_operand=buf.forward_operand,
-                    cached_adjoint=buf.cached_adjoint,
-                    expert_scales=buf.expert_scales,
-                    reload=None,
-                )
+                if isinstance(bank, NativeNVFP4Weight):
+                    assert isinstance(buf, NativeNVFP4Weight)
+                    bank = replace(
+                        bank,
+                        cached_adjoint=buf.cached_adjoint,
+                        expert_scales=buf.expert_scales,
+                    )
+                return replace(bank, forward_operand=buf.forward_operand, reload=None)
             return buf
 
         return replace(
