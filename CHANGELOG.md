@@ -7,6 +7,10 @@
 This release adds support for GLM-5.4 LoRA training on Blackwell. It runs
 at 256K context on 8x B300, with CP8 EP8 FSDP8 at 18.2% MFU.
 
+LoRA training no longer dequantizes routed experts to BF16 at load time,
+saving about 646 GiB of HBM across eight B300s for GLM-5.3 and 268 GiB
+across four B300s for GLM-5.3-Flash.
+
 We also included a couple numerics fixes: round Kimi K3 FP32 convolution
 taps like SGLang/FLA, and fix numerics edge cases for Inkling 2 discovered
 in a trainer-sampler KL0 prototype.
