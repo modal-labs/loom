@@ -121,23 +121,20 @@ class Glm5Preset(ModelPreset):
         )
 
 
-PRESETS: dict[str, Glm5Preset] = {
-    preset.variant: preset
-    for preset in (
-        Glm5Preset(
-            "zai-org/GLM-5.3",
-            "ba32f8c19c8738e2c57c71798c601d477a7bf844",
-            variant="glm-5.3",
-        ),
-        Glm5Preset(
-            "zai-org/GLM-5.3-Flash",
-            "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
-            variant="glm-5.3-flash",
-        ),
-        Glm5Preset(
-            "zai-org/GLM-5.4",
-            "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
-            variant="glm-5.4",
-        ),
-    )
+PRESETS = {
+    "glm-5.3": Glm5Preset(
+        "zai-org/GLM-5.3",
+        "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+        variant="glm-5.3",
+    ),
+    "glm-5.3-flash": Glm5Preset(
+        "zai-org/GLM-5.3-Flash",
+        "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+        variant="glm-5.3-flash",
+    ),
+    "glm-5.4": Glm5Preset(
+        "zai-org/GLM-5.4",
+        "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
+        variant="glm-5.4",
+    ),
 }
