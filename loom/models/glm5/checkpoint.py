@@ -47,6 +47,8 @@ class Glm5Config:
     index_n_heads: int = 32
     index_topk: int = 2048
     index_kpool: int = 1
+    # Rank keys on the E4M3 values that SGLang keeps in its index cache.
+    index_fp8: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
@@ -109,7 +111,7 @@ class Glm5Preset(ModelPreset):
 
     def config(self) -> Glm5Config:
         if self.loop:
-            return Glm5Config(mla_norm_eps=1e-5, loop=Loop())
+            return Glm5Config(mla_norm_eps=1e-5, index_fp8=True, loop=Loop())
         if not self.flash:
             return Glm5Config()
         return Glm5Config(

@@ -8,6 +8,9 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from .index_fp8 import fp8_scorer
+from .index_quant import unpack_index_keys
+
 
 def _blocks(scores: Tensor, size: int) -> Tensor:
     if pad := -scores.size(1) % size:
@@ -65,7 +68,8 @@ def select_indices(
     """Rank compressed keys for packed document-local CP ranges [start, end).
 
     Queries [T,H,D] and head weights [T,H] follow the ranges in order. Keys
-    [S,D] contain one compressed prefix per range. IDs are document-relative
+    [S,D] contain one compressed prefix per range. E4M3 queries take keys
+    from pack_index_keys and FP32 weights. IDs are document-relative
     with -1 for padding, including the optional candidate block IDs.
     """
     rows = q.size(0)
@@ -101,6 +105,14 @@ def select_indices(
 
     from cudnn.deepseek_sparse_attention import indexer_forward_wrapper
 
+    score = indexer_forward_wrapper
+    if q.dtype == torch.float8_e4m3fn:
+        k, scale = unpack_index_keys(k)
+        if torch.cuda.get_device_capability(q.device)[0] > 9:
+            score = fp8_scorer(scale, cu_k)
+        else:
+            # Hopper has no block-scaled MMA. Both products are exact in BF16.
+            q, k = q.bfloat16(), k.bfloat16() * scale[:, None]
     selected = lengths.new_empty((rows, topk))
     candidates = lengths.new_empty((rows, topk_blocks)) if prune else None
     # Bound the score workspace to 256 MiB. Clip every document's Q range
@@ -110,7 +122,7 @@ def select_indices(
     for lo in range(0, rows, step):
         chunk = slice(lo, lo + step)
         size = min(rows - lo, step)
-        scores = indexer_forward_wrapper(
+        scores = score(
             q[chunk],
             k[:, None],
             weights[chunk],

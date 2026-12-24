@@ -3,9 +3,11 @@ from __future__ import annotations
 import pytest
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
 from loom.engine import _deterministic_training
 
+from .index_quant import pack_index_keys
 from .indexer import _block_scores, _compact, select_indices
 
 
@@ -101,3 +103,60 @@ def test_two_level_index_selection() -> None:
     future = torch.arange(519, device="cuda") >= valid
     expected = top(scores[:, :519].masked_fill(future, -torch.inf), 512)
     assert torch.equal(mixed, torch.where(expected < valid, expected, -1))
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_fp8_scores_add_32_channels_at_once() -> None:
+    q, k = torch.zeros(1, 32, 128), torch.zeros(2, 128)
+    # Next to 2**16, FP32 drops each 2**-8 alone but keeps the sum of both.
+    q[0, 0, [0, 1, 17]] = k[1, [0, 1, 17]] = torch.tensor([256, 2**-4, 2**-4])
+    k[0, 0] = 128
+    weights = torch.zeros(1, 32)
+    weights[0, 0] = 1
+    best, _ = select_indices(
+        q.to(torch.float8_e4m3fn).cuda(),
+        pack_index_keys(k.to(torch.float8_e4m3fn), torch.tensor([2.0, 1.0])).cuda(),
+        weights.cuda(),
+        ratio=1,
+        ranges=((1, 2),),
+        topk=1,
+    )
+    assert best.tolist() == [[1]]
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_packed_fp8_selection_breaks_ties_by_position() -> None:
+    torch.manual_seed(23)
+    lengths, ranges = (130, 3, 257), ((0, 130), (1, 3), (200, 257))
+    rows = sum(hi - lo for lo, hi in ranges)
+
+    def draw(*shape: int) -> Tensor:
+        return torch.randint(-3, 4, shape, device="cuda").float()
+
+    q, k, weights = draw(rows, 32, 128), draw(sum(lengths), 128), draw(rows, 32)
+    scale = draw(sum(lengths)).exp2()
+    picked, _ = select_indices(
+        q.to(torch.float8_e4m3fn),
+        pack_index_keys(k.to(torch.float8_e4m3fn), scale),
+        weights,
+        ratio=1,
+        ranges=ranges,
+        key_lengths=lengths,
+        topk=64,
+    )
+    queries = [hi - lo for lo, hi in ranges]
+    for (lo, hi), n, ids, query, keys, w in zip(
+        ranges,
+        lengths,
+        picked.split(queries),
+        q.split(queries),
+        (k * scale[:, None]).split(lengths),
+        weights.split(queries),
+        strict=True,
+    ):
+        scores = torch.einsum("th,ths->ts", w, (query @ keys.T).relu())
+        visible = torch.arange(lo + 1, hi + 1, device="cuda")[:, None]
+        future = torch.arange(max(n, 64), device="cuda") >= visible
+        scores = F.pad(scores, (0, future.size(1) - n)).masked_fill(future, -torch.inf)
+        best = scores.argsort(descending=True, stable=True)[:, :64].sort().values
+        assert torch.equal(ids, torch.where(best < visible, best, -1).int())

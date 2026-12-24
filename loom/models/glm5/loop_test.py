@@ -10,6 +10,7 @@ from loom.layers.mla import MLA, _second_bank_indices
 from loom.models import build_model
 from loom.multimodal import ImageFeatures
 
+from .checkpoint import PRESETS
 from .model import DampGate, Glm5
 
 
@@ -38,6 +39,8 @@ def test_loop_checkpoint_and_execution() -> None:
         if isinstance(layer.self_attn, MLA) and layer.self_attn.indexer is not None
     ]
     assert sources == [0, 1, *range(2, 78, 4)]
+    assert PRESETS["glm-5.4"].config().index_fp8
+    assert not PRESETS["glm-5.3"].config().index_fp8
     adapter = LoRAConfig(rank=32)
     short, long = 127, 2051
     both = model.flop_count(FlopBatch(lengths=(short, long), lora=adapter))
