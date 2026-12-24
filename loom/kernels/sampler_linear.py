@@ -3,12 +3,11 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from quack.gemm_interface import gemm_add
+from quack.epilogue.library import linear_d_mod
 from torch import Tensor
 from torch.nn import functional as F
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from ..hardware import training_gpu_family
 from .autograd import Function, FunctionCtx
 from .grouped_linear import grouped_mm, grouped_weight_gradient
 from .lora import weight_gradient
@@ -85,13 +84,10 @@ def _finish(
     BANKS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    TMA: tl.constexpr,
 ) -> None:
     bank, row0, row, live = _adapter_rows(Ends, m, BANKS, BM)
     col0 = tl.program_id(1) * BN
     col = col0 + tl.arange(0, BN)
-    valid = live[:, None] & (col[None, :] < N)
-    at = row[:, None].to(tl.int64) * N + col[None, :]
     if Low is not None:
         rank = tl.arange(0, LANES)
         b = tl.load(
@@ -101,13 +97,9 @@ def _finish(
         )
     # Adding -0.0 preserves the sign of either zero in the first shard.
     total = tl.full((BM, BN), -0.0, tl.float32)
-    stages: tl.constexpr = 3 if TMA else (4 if LANES <= 128 else 1)
+    stages: tl.constexpr = 3 if LANES <= 128 else 1
     for shard in tl.range(SHARDS, num_stages=stages):
-        if TMA:
-            part = Parts.load([shard, row0, col0]).reshape(BM, BN)
-        else:
-            ptr = Parts + shard * tl.cast(m, tl.int64) * N + at
-            part = tl.load(ptr, valid, 0)
+        part = Parts.load([shard, row0, col0]).reshape(BM, BN)
         if Low is not None:
             low = tl.load(
                 Low + (row[:, None] * SHARDS + shard) * R + rank[None, :],
@@ -116,18 +108,17 @@ def _finish(
             )
             delta = tl.dot(low, b, out_dtype=tl.float32)
             part = tl.fma(delta, 1.0, part.to(tl.float32)).to(tl.bfloat16)
-        if Out is None:
-            tl.store(ptr, part, valid)
-        else:
-            total += part.to(tl.float32)
-    if TMA and BANKS == 1:
+        total += part.to(tl.float32)
+    if BANKS == 1:
         Out.store([row0, col0], total.to(tl.bfloat16))
-    elif Out is not None:
+    else:
+        valid = live[:, None] & (col[None, :] < N)
+        at = row[:, None].to(tl.int64) * N + col[None, :]
         tl.store(Out + at, total, valid)
 
 
-def _add_lora(parts: Tensor, low: Tensor, b: Tensor, ends: Tensor | None) -> Tensor:
-    shards, m, n = parts.shape
+def _add_lora(parts: Tensor, low: Tensor, b: Tensor, ends: Tensor | None) -> None:
+    shards, m, _ = parts.shape
     cu = None
     if ends is not None and len(b) > 1:
         if shards > 1:
@@ -137,9 +128,9 @@ def _add_lora(parts: Tensor, low: Tensor, b: Tensor, ends: Tensor | None) -> Ten
         cu = F.pad(ends, (1, 0))
     rows = low.transpose(0, 1).reshape(shards * m, -1)
     bank = b.mT if cu is not None else b[0].T
-    return gemm_add(rows, bank, parts.flatten(0, 1), cu_seqlens_m=cu, tuned=False).view(
-        shards, m, n
-    )
+    base = parts.flatten(0, 1)
+    # QuACK's in-place gemm_add rounds the product before adding the base.
+    linear_d_mod()(rows, bank, base, out={"D": base}, cu_seqlens_m=cu, tuned=False)
 
 
 class _SamplerCtx(
@@ -159,6 +150,7 @@ class _SamplerCtx(
 class SamplerLinear(Function):
     """Compute BF16 local products with a sharded A and replicated B.
 
+    Factors use contiguous BF16 storage with rank padded to a multiple of eight.
     A consumer of unreduced [shards, rows, outputs] must broadcast its sum's
     gradient along the first dimension.
     """
@@ -192,37 +184,18 @@ class SamplerLinear(Function):
                         x, a, low, ends, m, k, rank, tile, shards, banks, 64, 128
                     )
                 out = x.new_empty((m, n)) if reduce and shards > 1 else None
-                aligned = (
-                    training_gpu_family(x.device) == "blackwell"
-                    and n % 8 == 0
-                    and parts.is_contiguous()
-                    and parts.data_ptr() % 16 == 0
-                )
-                if (
-                    aligned
-                    and out is None
-                    and low is not None
-                    and b is not None
-                    and m > 1
-                    and rank % 8 == 0
-                    and b.dtype == torch.bfloat16
-                    and b.is_contiguous()
-                    and b.data_ptr() % 16 == 0
-                    and (banks == 1 or ends is not None and ends.dtype == torch.int32)
-                ):
-                    parts = _add_lora(parts, low, b, ends)
+                if out is None:
+                    assert low is not None and b is not None
+                    _add_lora(parts, low, b, ends)
                 else:
-                    tma = aligned and out is not None and lanes <= 64
-                    bn = 128 if tma and n >= 128 else 64
+                    bn = 128
                     _finish[(blocks, triton.cdiv(n, bn))](
-                        TensorDescriptor.from_tensor(parts, [1, 64, bn])
-                        if tma
-                        else parts,
+                        TensorDescriptor.from_tensor(parts, [1, 64, bn]),
                         low,
                         b,
                         ends,
                         TensorDescriptor.from_tensor(out, [64, bn])
-                        if tma and banks == 1
+                        if banks == 1
                         else out,
                         m,
                         n,
@@ -232,8 +205,7 @@ class SamplerLinear(Function):
                         banks,
                         64,
                         bn,
-                        tma,
-                        num_warps=bn // 16,
+                        num_warps=8,
                     )
         else:
             out = None
