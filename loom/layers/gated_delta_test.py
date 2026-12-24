@@ -10,11 +10,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from loom.engine import PackedDocuments, _deterministic_training
+from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.kernels.attention.cp.layout import document_zigzag_spans
+from loom.kernels.attention.recurrent.scan import document_offsets
 from loom.parallelism import ContextShard, ContiguousShard
 
 from .adapter_routing import AdapterRouting, use_adapter_routing
-from .gated_delta import GatedDeltaNet, gated_norm
+from .gated_delta import GatedDeltaNet, _convolve, gated_norm
 from .linear import LoRALinear
 
 
@@ -190,6 +192,28 @@ def _compare_packing(
 @pytest.mark.gpu(sm_min=90)
 def test_packed_gated_delta() -> None:
     _compare(0, None)
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("trainable", [False, True])
+def test_fp32_taps_are_fused(trainable: bool) -> None:
+    # 3 * tap needs 25 bits. Subtracting its FP32 value leaves the rounding
+    # error of -2**-23, or zero if the product was rounded before the sum.
+    tap, rounded = 1 + 2**-23, 3 + 2**-21
+    x = torch.tensor([1, 3], dtype=torch.bfloat16, device="cuda")
+    weight = torch.tensor([0, 0, -rounded, tap], device="cuda").repeat(384, 1, 1)
+    qkv, _ = _convolve(
+        x.view(1, 2, 1).repeat(1, 1, 384),
+        weight.requires_grad_(trainable),
+        (128, 128, 128),
+        HaloExchange(None, 3),
+        None,
+        *document_offsets((2,), x.device),
+        silu=False,
+        gdp_heads=0,
+    )
+    last = torch.cat(qkv, -1)[0, -1]
+    assert last.unique().tolist() == [-(2**-23)]
 
 
 @pytest.mark.gpu(sm_min=80)
