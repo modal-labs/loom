@@ -96,11 +96,8 @@ each layer for the backward pass. This reduces long-context memory usage.
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
-The whole-layer examples below use `modal_bench` on Blackwell. By default,
-it runs one warmup step and times two steps. LoRA benchmarks use a learning
-rate of `1e-4`.
-
-Set `LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
+The whole-layer examples below use `modal_bench` on Blackwell. Set
+`LOOM_HF_VOLUME` to a Modal Volume with the Hugging Face Hub cache at its
 root. Supply a [token file](../token_file.py) for each preset. For a shorter
 ShareGPT sample, run the following with the same model and CP degree.
 
