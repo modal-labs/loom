@@ -325,11 +325,6 @@ into BF16 for LoRA training on Blackwell. The decoder runs 28 middle layers
 twice, sharing weights and adapters. The second pass attends to selected
 keys from the first pass and its own 128-token window.
 
-At [Tinker's GLM-5.3 256K training price](https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/)
-of $11.30 per million tokens, this throughput would yield $55.39 per GPU-hour
-before costs. This estimate uses GLM-5.3 as a proxy because Tinker has no
-listed GLM-5.4 training price.
-
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.4 --weights pretrained --token-file glm.npz \
