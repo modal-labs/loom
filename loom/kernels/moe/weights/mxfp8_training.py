@@ -81,7 +81,6 @@ def _scales(shape: tuple[int, ...], device: torch.device) -> Tensor:
 def _cast_weight(
     W: tl.tensor,
     Q: tl.tensor,
-    QT: tl.tensor,
     S: tl.tensor,
     ST: tl.tensor,
     N: tl.constexpr,
@@ -108,7 +107,6 @@ def _cast_weight(
     scale = tl.broadcast_to(p[:, None], (ROWS, 32)).reshape(ROWS * 32)
     tl.store(S + sf_base + _scale_index(n, kb, sk), (scale + 127).to(tl.uint8))
     if ADJOINT:
-        tl.store(QT + expert * K * N + k[None, :] * N + n[:, None], q)
         groups = nb * ROWS + tl.arange(0, ROWS)
         tl.store(
             ST + sf_base + _scale_index(k[:, None], groups[None, :], sn),
@@ -118,11 +116,11 @@ def _cast_weight(
 
 def _weight_parts(
     master: Tensor, adjoint: bool, replicas: _Replicas | None = None
-) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Both orientations share the same codes. Only the scale layout changes."""
     e, n, k = master.shape
     sn, sk = triton.cdiv(n, 128), triton.cdiv(k, 128)
     dtype = torch.float8_e4m3fn
-    qt = torch.empty((e, k, n), dtype=dtype, device=master.device) if adjoint else None
     st = _scales((e, sk, sn), master.device) if adjoint else None
 
     def cast(parts: list[Tensor]) -> None:
@@ -131,7 +129,7 @@ def _weight_parts(
             sf.zero_()
         grid = (k // 32, n // (64 if n % 64 == 0 else 32), e)
         _cast_weight[grid](
-            master, q, qt, sf, st, n, k, *master.stride(), adjoint, num_warps=1
+            master, q, sf, st, n, k, *master.stride(), adjoint, num_warps=1
         )
 
     layout = [((e, n, k), dtype), ((e, sn, sk, 32, 4, 4), torch.uint8)]
@@ -145,7 +143,7 @@ def _weight_parts(
         parts = replicas.stage(
             "parameters", cast, layout=layout, min_bytes=master.nbytes
         )
-    return parts[0], parts[1], qt, st
+    return parts[0], parts[1], st
 
 
 @triton.jit
@@ -362,7 +360,7 @@ class _Projection(Function):
             ctx.save_for_backward(cu, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
-            qw, sw, _, _ = _weight_parts(master, False, bank.replicas)
+            qw, sw, _ = _weight_parts(master, False, bank.replicas)
             weights = _operand(qw.mT, sw, -2)
             vx = vs = None
             if dest is not None:
@@ -433,7 +431,7 @@ class _Projection(Function):
             if need_dx:
                 assert master is not None and qy is not None and sy is not None
                 # Recasting a transposed 32x32 tile preserves its codes and scale.
-                qt, st, _, _ = _weight_parts(master.mT, False, ctx.replicas)
+                qt, st, _ = _weight_parts(master.mT, False, ctx.replicas)
                 dx = gemm(
                     _operand(qy, sy, -1),
                     _operand(qt.mT, st, -2),

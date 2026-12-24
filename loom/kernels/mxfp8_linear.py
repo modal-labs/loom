@@ -116,13 +116,13 @@ class _Linear(Function):
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         with torch.cuda.device(x.device):
-            qw, sw, wt, st = _weight_parts(weight[None], need_dx)
+            qw, sw, st = _weight_parts(weight[None], need_dx)
             qx, sx, vx, sv = _cast(x, True, need_dw)
             assert qx is not None and sx is not None
             y = gemm(_operand(qx, sx, -1), _operand(qw[0].T, sw, -2), tuned=False)
         ctx.weight_dtype = weight.dtype
         ctx.grad_key = grad_key
-        ctx.save_for_backward(wt, st, vx, sv)
+        ctx.save_for_backward(qw if need_dx else None, st, vx, sv)
         # Trim the padded rows without returning a view from a custom Function.
         return y.resize_(x.size(0), weight.size(0))
 
@@ -132,15 +132,15 @@ class _Linear(Function):
     ) -> tuple[Tensor | None, Tensor | None, None]:
         from .quack import gemm
 
-        wt, st, vx, sv = ctx.saved_tensors
+        qw, st, vx, sv = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
         dx = dw = None
         with torch.cuda.device(dy.device):
             qy, sy, vy, ys = _cast(dy, need_dx, need_dw, ctx.grad_key)
             if need_dx:
                 assert qy is not None and sy is not None
-                assert wt is not None and st is not None
-                dx = gemm(_operand(qy, sy, -1), _operand(wt[0].T, st, -2), tuned=False)[
+                assert qw is not None and st is not None
+                dx = gemm(_operand(qy, sy, -1), _operand(qw[0], st, -2), tuned=False)[
                     : dy.size(0)
                 ]
             if need_dw:
