@@ -102,6 +102,7 @@ class MasterAdamW(torch.optim.AdamW):
         # Adapter optimizers keep their existing moment-only offload policy.
         self.shards = shards
         self.offloaded = self._offload_plan()
+        self.discard_after_step = False
         self.gradient_multiplier: float | Tensor | None = None
         self._writeback: torch.cuda.Stream | None = None
 
@@ -173,6 +174,10 @@ class MasterAdamW(torch.optim.AdamW):
                 # Bound staging to a bucket or one large leaf.
                 for replicas, params in buckets(active, self.shards):
                     copies = self._update(group, params)
+                    if self.discard_after_step:
+                        # A one-step warmup only needs one bucket of moments.
+                        for p in params:
+                            del self.state[p]
                     if replicas is not None:
                         assert self.shards is not None
                         gather_weights(params, self.shards, replicas)
