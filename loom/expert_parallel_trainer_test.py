@@ -13,7 +13,7 @@ from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
 from loom.engine import Microbatch, PackedDocuments
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from transformers import AutoConfig, PreTrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-from loom.models.inkling2 import Inkling2
+from loom.models.inkling2.model import Inkling2
 
 ATTENTION = tuple(
     f"model.llm.layers.*.attn.{name}" for name in Inkling2.lora_attention_targets

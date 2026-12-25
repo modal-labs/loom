@@ -34,7 +34,7 @@ from loom.layers.adapter_routing import (
 )
 from loom.layers.context import CausalHistory, SegmentedShard
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
 from loom.train import Trainer, step_utilization

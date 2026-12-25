@@ -24,9 +24,9 @@ if TYPE_CHECKING:
 
     from loom import Microbatch, Trainer
     from loom.models.base import BuildOptions
-    from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.model import GptOss
     from loom.models.mistral5.checkpoint import Mistral5Config
-    from loom.models.qwen3 import Qwen3
+    from loom.models.qwen3.model import Qwen3
 
 
 @contextmanager
@@ -124,8 +124,8 @@ def small_muse_glimmer_config() -> MuseGlimmerTextConfig:
 @contextmanager
 def use_small_gpt_oss() -> Generator[None]:
     from loom.kernels.attention._testing import reference_attention
-    from loom.models.gpt_oss import GptOss
     from loom.models.gpt_oss.checkpoint import GptOssPreset
+    from loom.models.gpt_oss.model import GptOss
 
     def build(preset: GptOssPreset, options: BuildOptions) -> GptOss:
         assert preset.checkpoint == "openai/gpt-oss-20b" and options.weights == "random"
@@ -144,7 +144,7 @@ def reference_ep() -> Generator[None]:
 
     from loom.kernels.moe._testing import reference_moe
     from loom.layers.moe import MoEPlan, build_moe_plan, run_moe
-    from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.model import GptOss
 
     def reserve(model: GptOss, tokens_per_rank: int) -> None:
         assert model.expert_parallel is not None and tokens_per_rank > 0
@@ -179,7 +179,7 @@ def build_test_gpt_oss(**kwargs: Any) -> GptOss:
     import torch
 
     from loom.models import build_model
-    from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.model import GptOss
 
     device = torch.device(kwargs.setdefault("device", "cpu"))
     kwargs.setdefault(
@@ -198,7 +198,7 @@ def build_miles_test_model(
     reference: bool = False,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
-    from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.model import GptOss
     from loom.train import ActivationCheckpointing, TrainingConfig
     from loom_miles.model import _load_policy
 

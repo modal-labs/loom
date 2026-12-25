@@ -19,7 +19,8 @@ from loom.models._testing import write_snapshot
 from loom.numerics import DType
 from loom.train import ActivationCheckpointing, TrainingConfig
 
-from . import Qwen3, load_pretrained
+from .loader import load_pretrained
+from .model import Qwen3
 
 
 def _write_fp8_checkpoint(

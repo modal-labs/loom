@@ -19,13 +19,14 @@ from loom.models.deepseek_v41.checkpoint import DeepseekV41Preset
 from loom.models.deepseek_v41.model import DeepseekV41
 from loom.models.glm5.checkpoint import Glm5Preset
 from loom.models.glm5.model import Glm5
-from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.checkpoint import GptOssPreset
 from loom.models.gpt_oss.loader import load_packed_snapshot
-from loom.models.inkling2 import Inkling2
+from loom.models.gpt_oss.model import GptOss
 from loom.models.inkling2.checkpoint import Inkling2Preset
-from loom.models.qwen3 import Qwen3, load_pretrained
+from loom.models.inkling2.model import Inkling2
 from loom.models.qwen3.checkpoint import Qwen3Preset
+from loom.models.qwen3.loader import load_pretrained
+from loom.models.qwen3.model import Qwen3
 from loom.models.qwen3_5.checkpoint import HybridPreset
 from loom.models.qwen3_5.model import Qwen3_5
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range

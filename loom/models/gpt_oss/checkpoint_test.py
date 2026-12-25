@@ -20,7 +20,8 @@ from loom.models import build_model
 def test_pretrained_python_api_uses_pinned_releases_for_bf16_and_packed(
     name: str, rank: int, revision: str
 ) -> None:
-    from loom.models.gpt_oss import GptOss, loader
+    from . import loader
+    from .model import GptOss
 
     base = GptOss(small_gpt_oss_config(), device="meta", dtype=torch.bfloat16)
     with (

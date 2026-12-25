@@ -10,7 +10,7 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.train import Trainer, TrainingConfig, batch_flop_count
 
 

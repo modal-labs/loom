@@ -20,7 +20,7 @@ from loom.engine import Microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.models.gpt_oss.packed_test import make_packed
 from loom.parallelism import ExpertParallel, Parallelism, expert_shards
 from loom.parameter_policy import configure_parameter_numerics
@@ -275,7 +275,7 @@ def test_fsdp_cp_ep_matches_serial_adamw(tmp_path: Path) -> None:
 def _head_only_peer(rank: int, root: Path) -> None:
     from transformers import Qwen3Config
 
-    from loom.models.qwen3 import Qwen3
+    from loom.models.qwen3.model import Qwen3
     from loom.train import Trainer, TrainingConfig
 
     torch.set_num_threads(1)
