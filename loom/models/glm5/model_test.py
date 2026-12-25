@@ -17,14 +17,13 @@ from loom.layers.linear import LoRALinear, MXFP8Linear
 from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA, mla_flops
 from loom.models import build_model
-from loom.models.moe import LayerRouting
+from loom.models.moe import ExpertBank, LayerRouting
 from loom.models.mxfp8 import configure_mxfp8_training
 from loom.train import ActivationCheckpointing
 
 from .checkpoint import Glm5Config
 from .loader import load_weights
 from .model import Glm5, MoE
-from .packed import FP8BlockExpertBank
 
 
 @pytest.mark.parametrize(
@@ -252,7 +251,8 @@ def test_fp8_checkpoint_local_experts_and_router(
         assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
-    if isinstance(bank, FP8BlockExpertBank):
+    assert bank.weight_format == storage
+    if storage == DType.FP8_BLOCK:
         from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
         from loom.layers.moe_graph_weights import ExpertStaging, ExpertWeights
 
@@ -261,8 +261,10 @@ def test_fp8_checkpoint_local_experts_and_router(
 
         assert weights().matches(weights())
         gate_up, proj = bank.operands()
+        assert isinstance(gate_up, FP8BlockWeight) and isinstance(proj, FP8BlockWeight)
         gu, down = gate_up.dequantize(), proj.dequantize()
         bank.prepare_for_fsdp()
+        assert weights().matches(weights())
         stage = ExpertStaging(weights())
         reload = stage.stage(weights())
         staged = stage.weights.gate_up
@@ -308,7 +310,6 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
 
     from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
     from loom.kernels.rounding import RoundingKey
-    from loom.models.blockscaled import MXFP8ExpertBank
 
     # Only packing requires a Blackwell device. Keep the real operand and keys.
     monkeypatch.setattr(NativeMXFP8Weight, "_validate", lambda bank: None)
@@ -316,21 +317,27 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
         "loom.kernels.moe.weights.blockscaled._weight_operand",
         lambda bank: Mock(qdata=bank.values),
     )
-    bank = MXFP8ExpertBank(128, 128, 2, None)
+    bank = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
     bank.grad_key = RoundingKey(3)
-    first, second = bank.operands()[0], bank.operands(1)[0]
+
+    def operand(pass_index: int) -> NativeMXFP8Weight:
+        value = bank.operands(pass_index)[0]
+        assert isinstance(value, NativeMXFP8Weight)
+        return value
+
+    first, second = operand(0), operand(1)
     assert first.forward_operand is second.forward_operand
-    assert bank.operands(1)[0] is second
+    assert operand(1) is second
     a, b = first.activation_rounding(1), second.activation_rounding(1)
     assert a and b and a.stream_id != b.stream_id
 
     weight = bank.gate_up_proj
     assert isinstance(weight, BlockScaledTensor)
     weight.scales.zero_()
-    assert bank.operands(1)[0].forward_operand is not first.forward_operand
+    assert operand(1).forward_operand is not first.forward_operand
     bank.prepare_for_fsdp()
-    reloaded = bank.operands(1)[0].for_backward()()
+    reloaded = operand(1).for_backward()()
     draws = reloaded.activation_rounding(1)
     assert draws and draws.stream_id == b.stream_id
     bank.grad_key = None
-    assert bank.operands(1)[0].activation_rounding(1) is None
+    assert operand(1).activation_rounding(1) is None

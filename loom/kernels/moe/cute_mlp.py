@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from .weights.blockscaled import _NativeWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
-    ExpertBank = Tensor | DecodableWeight | _NativeWeight | MXFP8TrainingWeight
+    ExpertWeight = Tensor | DecodableWeight | _NativeWeight | MXFP8TrainingWeight
 
 
 @lru_cache(maxsize=32)
@@ -149,7 +149,7 @@ class _ExpertProjection(Function):
 
 def _project_bank(
     x: Tensor,
-    bank: ExpertBank,
+    bank: ExpertWeight,
     cu: Tensor,
     config: GemmConfig | None = None,
     waves: GateWaves | None = None,
@@ -441,8 +441,8 @@ def _add_expert_bias(x: Tensor, bias: Tensor, ids: Tensor, cu: Tensor) -> Tensor
 def _pointwise_mlp(
     rows: Tensor,
     cu: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     deltas: tuple[Tensor | None, Tensor] | None,
     down_a: Tensor | None,
     down_b: Tensor | None,
@@ -475,7 +475,7 @@ def _pointwise_mlp(
         ends=cu[1:],
     )
 
-    def project_output(x: Tensor, bank: ExpertBank) -> Tensor:
+    def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
         if low is not None and down_bias is None and isinstance(bank, Tensor):
             assert down_b is not None
             return _ExpertProjection.apply(
@@ -497,8 +497,8 @@ def _pointwise_mlp(
 def routed_mlp(
     rows: Tensor,
     ends: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     local_routes: tuple[Tensor, Tensor, int] | None = None,
     combine: Callable[[Tensor], Tensor] | None = None,

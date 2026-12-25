@@ -42,16 +42,17 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
     config.num_local_experts = 8
     model = GptOss(config, device=device, dtype=torch.bfloat16)
     if packed:
-        from .gpt_oss.packed import PackedExperts
+        from .gpt_oss.experts import make_experts
 
         for layer in model.decoder_layers():
-            weights = PackedExperts(config, device=device)
+            weights = make_experts(config, packed=True, device=device)
             for proj in (weights.gate_up_proj, weights.down_proj):
                 assert isinstance(proj, BlockScaledTensor)
                 proj.blocks.random_(0, 256)
                 proj.scales.random_(118, 122)
             layer.mlp.experts = weights
     for bank in model.expert_banks():
+        assert bank.gate_up_proj_bias is not None and bank.down_proj_bias is not None
         torch.nn.init.normal_(bank.gate_up_proj_bias, std=0.02)
         torch.nn.init.normal_(bank.down_proj_bias, std=0.02)
     return model
@@ -200,7 +201,8 @@ def _inkling(device: torch.device) -> Inkling2:
     for layer in model.decoder_layers():
         torch.nn.init.normal_(layer.mlp.gate.weight, std=0.02)
         bank = layer.mlp.experts
-        for weight in (bank.w13_weight, bank.w2_weight):
+        for weight in (bank.gate_up_proj, bank.down_proj):
+            assert isinstance(weight, BlockScaledTensor)
             dense = torch.randn(weight.shape, device=device, generator=rng)
             packed = InklingPackedWeight.quantize(dense * 0.02, weight.format)
             weight.blocks.copy_(packed.values)

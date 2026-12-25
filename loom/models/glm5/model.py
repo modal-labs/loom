@@ -20,10 +20,8 @@ from loom.layers.mla import MLA, mla_flops
 from loom.numerics import DType
 
 from ..base import run_layer
-from ..blockscaled import MXFP8ExpertBank
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
-from .packed import FP8BlockExpertBank
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
@@ -43,18 +41,16 @@ class _LoopGate(Linear):
 
 class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
-        h, mid = c.hidden_size, c.moe_intermediate_size
-        bank: ExpertBank
-        if c.expert_dtype == DType.FP8_BLOCK:
-            bank = FP8BlockExpertBank(h, mid, c.n_routed_experts, expert_range)
-        elif c.expert_dtype == DType.MXFP8:
-            bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
-        else:
-            bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
-            start, stop = bank.expert_range
-            bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
-            bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
-        bank.activation = c.activation
+        bank = ExpertBank(
+            c.hidden_size,
+            c.moe_intermediate_size,
+            c.n_routed_experts,
+            expert_range,
+            weight_format=c.expert_dtype,
+            activation=c.activation,
+        )
+        if c.expert_dtype == DType.BF16:
+            bank.requires_grad_(True)
         super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
 
@@ -221,18 +217,7 @@ class Glm5(RoutedModel):
         return excluded
 
     def configure_training(self, config: TrainingConfig) -> None:
-        policy = config.activation_checkpointing
-        self.checkpointing = policy
-        self._save_preactivation = policy.preactivation if policy else None
-        for module in self.modules():
-            if isinstance(module, GatedMLP):
-                module.save_preactivation = self._save_preactivation
-            elif isinstance(module, KDA):
-                module.recompute_gate = self._save_preactivation is not None
-        if self.config.expert_dtype == DType.MXFP8:
-            self.configure_expert_rounding(config.expert_grad_rounding)
-        if config.parallelism.ep == 1:
-            self._prepare_experts()
+        self._configure_experts(config)
 
     def _regions(self) -> Iterator[tuple[range, int | None]]:
         """Physical layer IDs and optional loop cycle, in execution order."""

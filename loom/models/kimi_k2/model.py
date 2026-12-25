@@ -11,10 +11,11 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers.head import head_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mla import MLA, mla_flops
+from loom.numerics import DType
 
 from ..base import run_layer
-from ..blockscaled import NVFP4ExpertBank, configure_fp4_training
-from ..moe import GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
+from ..blockscaled import configure_fp4_training
+from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import KimiK2Config
 
 if TYPE_CHECKING:
@@ -27,7 +28,9 @@ if TYPE_CHECKING:
 class MoE(SharedExpertMoE):
     def __init__(self, c: KimiK2Config, expert_range: tuple[int, int] | None) -> None:
         h, mid = c.hidden_size, c.moe_intermediate_size
-        bank = NVFP4ExpertBank(h, mid, c.n_routed_experts, expert_range)
+        bank = ExpertBank(
+            h, mid, c.n_routed_experts, expert_range, weight_format=DType.NVFP4
+        )
         super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
 

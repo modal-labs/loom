@@ -23,7 +23,7 @@ from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank
+    from ..kernels.moe.cute_mlp import ExpertWeight
 
 _SPACING = 1024
 
@@ -373,8 +373,8 @@ class MoEGraphs:
         scores: Tensor,
         slots: Tensor | None,
         batch: ExpertBatch,
-        gate_up: ExpertBank,
-        down: ExpertBank,
+        gate_up: ExpertWeight,
+        down: ExpertWeight,
         gate_up_bias: Tensor | None,
         down_bias: Tensor | None,
         lora: tuple[Tensor, ...] | None,

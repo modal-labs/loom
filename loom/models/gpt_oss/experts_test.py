@@ -7,10 +7,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.layers import build_moe_plan
 from loom.models.gpt_oss import configure_gpt_oss_training
-from loom.models.gpt_oss.experts import DenseExperts
+from loom.models.gpt_oss.experts import make_experts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel
 from loom.train import ActivationCheckpointing
@@ -62,7 +62,7 @@ def compare_expert_bank(
     expected = experts(x, routes, scores)
     wanted = torch.autograd.grad(expected, (x, scores), grad)
     with torch.device(device):
-        bank = DenseExperts(config, dtype).requires_grad_(False)
+        bank = make_experts(config, dtype).requires_grad_(False)
     state = experts.state_dict()
     for name in ("gate_up_proj", "down_proj"):
         state[name] = state[name].mT
@@ -103,7 +103,10 @@ def compare_adapter_model(rank: int = 8) -> _AdapterErrors:
         routed.expert_precision(pretrained=False)["projection_backend"]
         == expected_backend
     )
-    assert all(bank.save_preactivation == DType.MXFP8 for bank in routed.expert_banks())
+    assert all(
+        bank.moe_plan is not None and bank.moe_plan.save_preactivation == DType.MXFP8
+        for bank in routed.expert_banks()
+    )
     base.checkpointing = ActivationCheckpointing.LAYER
     assert routed.state_dict().keys() == base.state_dict().keys()
     ids = torch.randint(base.vocab_size, (2, 73), device="cuda")
@@ -161,16 +164,24 @@ def test_gpt_oss_model_forward_backward() -> None:
             assert diff["relative_l2"] < 0.06, (name, diff)
 
 
+@pytest.mark.parametrize("field", ["swiglu_alpha", "swiglu_limit"])
+def test_reject_unsupported_clipped_swiglu(field: str) -> None:
+    config = small_gpt_oss_config()
+    setattr(config, field, 2.0)
+    with pytest.raises(ValueError, match="alpha=1.702 and limit=7"):
+        make_experts(config)
+
+
 def test_lazy_peer_workspace_preserves_activation_replay_on_growth() -> None:
     model = build_test_gpt_oss(lora_rank=5)
     bank = model.backbone.layers[0].mlp.experts
-    bank.save_preactivation = DType.MXFP8
+    model._save_preactivation = DType.MXFP8
     group = Mock()
     group.size.return_value = 2
     group.rank.return_value = 0
     first, second = Mock(), Mock()
     with patch(
-        "loom.models.gpt_oss.experts.build_moe_plan", side_effect=[first, second]
+        "loom.models.moe.build_moe_plan", side_effect=[first, second]
     ) as build_plan:
         model.configure_expert_parallel(ExpertParallel(group, None))
         build_plan.assert_not_called()

@@ -21,7 +21,6 @@ from loom.models.glm5.checkpoint import Glm5Preset
 from loom.models.glm5.model import Glm5
 from loom.models.gpt_oss import GptOss, build_gpt_oss
 from loom.models.gpt_oss.checkpoint import load_packed_snapshot
-from loom.models.gpt_oss.packed import PackedExperts
 from loom.models.inkling2 import Inkling2, build_inkling2
 from loom.models.inkling2.checkpoint import Inkling2Preset
 from loom.models.qwen3 import Qwen3, load_pretrained
@@ -233,7 +232,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
         or (isinstance(model, Qwen3) and model.fp8)
         or (
             isinstance(model, GptOss)
-            and isinstance(model.expert_banks()[0], PackedExperts)
+            and model.expert_banks()[0].weight_format.is_block_scaled
         )
     )
     if quantized and not (reference or adapter):

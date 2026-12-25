@@ -30,7 +30,7 @@ class ReloadableWeight:
 
 
 if TYPE_CHECKING:
-    from .cute_mlp import ExpertBank
+    from .cute_mlp import ExpertWeight
     from .weights.blockscaled import _NativeWeight
     from .weights.fp8_block import FP8BlockWeight
     from .weights.inkling_quant import InklingPackedWeight
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
 
 
-def empty_expert_output(rows: Tensor, *operands: ExpertBank | None) -> Tensor:
+def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
     """Keep every gradient edge on an idle expert owner without running a GEMM."""
     out = rows
     for operand in operands:
@@ -49,7 +49,7 @@ def empty_expert_output(rows: Tensor, *operands: ExpertBank | None) -> Tensor:
     return out
 
 
-def is_native_weight(bank: ExpertBank) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+def is_native_weight(bank: ExpertWeight) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
     return getattr(bank, "native_blockscaled", False)
 
 

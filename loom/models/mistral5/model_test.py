@@ -14,6 +14,7 @@ from loom.checkpoint import save_adapter
 from loom.layers.linear import LoRALinear
 from loom.models import build_model
 from loom.models.vision import VisionEncoder
+from loom.train import TrainingConfig
 
 from .attention import Attention
 from .loader import INDEX, _checkpoint_key, load_weights
@@ -43,6 +44,24 @@ def test_presets(name: str, parameters: int, bias_on_logits: bool) -> None:
     assert isinstance(layer.mlp.shared_experts.w1, LoRALinear)
     adapter = layer.mlp.experts.expert_lora
     assert adapter is not None and not adapter.gated
+
+
+def test_cpu_experts_after_training_setup() -> None:
+    model = Mistral5(small_mistral5_config())
+    bank = model.expert_banks()[0]
+    for weight in (bank.gate_up_proj, bank.down_proj):
+        assert isinstance(weight, BlockScaledTensor)
+        weight.blocks.fill_(17)
+        weight.scales.fill_(120)
+    x = torch.ones(2, bank.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.tensor([[0, 1], [1, 0]])
+    scores = torch.full_like(ids, 0.5, dtype=x.dtype)
+    expected = bank(x, ids, scores)
+    model.configure_training(TrainingConfig())
+    actual = bank(x, ids, scores)
+    assert torch.equal(expected, actual)
+    actual.sum().backward()
+    assert x.grad is not None and x.grad.isfinite().all()
 
 
 def _snapshot(path: Path, tensors: dict[str, Tensor]) -> None:

@@ -10,9 +10,9 @@ import torch.distributed as dist
 
 import loom
 from loom._testing import check_moe_replay, small_mistral5_config
+from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
-from .blockscaled import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
 from .mistral5.model import Mistral5
@@ -68,7 +68,7 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
 
     model = _tiny_model("kimi")
     bank = model.expert_banks()[0]
-    assert isinstance(bank, NVFP4ExpertBank)
+    assert bank.weight_format == DType.NVFP4
     bank.prepare_for_fsdp()
     for config, stochastic in (
         (loom.TrainingConfig(), True),
@@ -79,6 +79,7 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
         # Preparing and reloading the packed views works on CPU without a GEMM.
         with patch.object(NativeNVFP4Weight, "_validate"):
             for operand in bank.operands():
+                assert isinstance(operand, NativeNVFP4Weight)
                 for weight in (operand, operand.for_backward()()):
                     assert isinstance(weight, NativeNVFP4Weight)
                     assert (weight.grad_key is None) == (bank.grad_key is None)

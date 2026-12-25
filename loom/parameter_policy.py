@@ -73,7 +73,7 @@ def _parameter_policies(
                     projection, letter = factor.split("_")
                     name = f"{prefix}{group}{projection}_proj.lora_{letter}.weight"
                     key = f"{prefix}expert_lora.{group}{factor}"
-                    factors[key] = (name, module.down_weight.dtype)
+                    factors[key] = (name, module.down_proj.dtype)
         if isinstance(module, (BlockScaledModule, MXFP8Embedding)):
             for param in module.parameters(recurse=False):
                 packed_owners[param] = module

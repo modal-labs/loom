@@ -16,8 +16,8 @@ from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
 from ..base import run_layer
-from ..blockscaled import MXFP4ExpertBank, configure_fp4_training
-from ..moe import GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
+from ..blockscaled import configure_fp4_training
+from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
 from .checkpoint import KimiConfig
 
 if TYPE_CHECKING:
@@ -40,12 +40,13 @@ class LatentMoE(nn.Module):
             MoEActivation.SOFTCAPPED_SWIGLU,
         )
         self.routed_expert_down_proj = Linear(h, d, bias=False)
-        self.experts = MXFP4ExpertBank(
+        self.experts = ExpertBank(
             d,
             c.moe_intermediate_size,
             c.num_experts,
             expert_range,
             activation=MoEActivation.SOFTCAPPED_SWIGLU,
+            weight_format=DType.MXFP4,
             activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
@@ -195,9 +196,6 @@ class KimiK3(RoutedModel):
 
     def configure_training(self, config: TrainingConfig) -> None:
         configure_fp4_training(self, config)
-        for layer in self.decoder_layers():
-            if isinstance(layer.self_attn, KDA):
-                layer.self_attn.recompute_gate = self._save_preactivation is not None
 
     def forward_hidden(
         self,

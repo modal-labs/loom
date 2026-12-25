@@ -8,18 +8,16 @@ import torch
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
-    from loom.models.gpt_oss.packed import PackedExperts
+    from loom.models.moe import ExpertBank
 
 
-def _initialize_experts(
-    reference: torch.nn.Module, config: GptOssConfig
-) -> PackedExperts:
+def _initialize_experts(reference: torch.nn.Module, config: GptOssConfig) -> ExpertBank:
     from transformers.integrations.mxfp4 import convert_moe_packed_tensors
 
-    from loom.models.gpt_oss.packed import PackedExperts
+    from loom.models.gpt_oss.experts import make_experts
 
-    packed = PackedExperts(
-        config, device=reference.get_parameter("gate_up_proj").device
+    packed = make_experts(
+        config, packed=True, device=reference.get_parameter("gate_up_proj").device
     )
     for proj in ("gate_up_proj", "down_proj"):
         blocks = getattr(packed, proj + "_blocks").random_(256)

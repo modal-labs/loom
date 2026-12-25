@@ -10,7 +10,7 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
 from loom.train import Trainer, batch_flop_count
 
 
@@ -77,7 +77,7 @@ def test_estimates_depend_on_the_workload_not_resident_adapters() -> None:
 
 
 def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> None:
-    from loom.models.gpt_oss.packed import PackedExperts
+    from loom.models.gpt_oss.experts import make_experts
 
     model = build_model(
         "gpt-oss-20b",
@@ -90,7 +90,9 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
     dense = model.expert_precision(pretrained=True)
     parameters = sum(p.numel() for p in model.parameters())
     for layer in model.backbone.layers:
-        layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
+        layer.mlp.experts = make_experts(
+            model.backbone.config, packed=True, device="meta"
+        )
     packed = model.expert_precision(pretrained=True)
     assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
@@ -108,17 +110,17 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
 
 
 def test_packed_reference_metadata() -> None:
-    from loom.models.gpt_oss.experts import configure_experts
-    from loom.models.gpt_oss.packed import PackedExperts
+    from loom.models.gpt_oss.experts import make_experts
+    from loom.models.moe import ExpertBank
 
     model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
     assert isinstance(model, GptOss)
     for layer in model.backbone.layers:
-        layer.mlp.experts = PackedExperts(model.backbone.config, device="meta")
-    configure_experts(model.backbone)
-    assert (
-        model.backbone.layers[0].mlp.experts.forward.__func__ is PackedExperts.forward
-    )
+        layer.mlp.experts = make_experts(
+            model.backbone.config, packed=True, device="meta"
+        )
+    configure_gpt_oss_training(model)
+    assert model.backbone.layers[0].mlp.experts.forward.__func__ is ExpertBank.forward
     assert (
         model.expert_precision(pretrained=True)["weight_decode"]
         == "temporary_bf16_projection"
