@@ -243,20 +243,15 @@ def delta_rule(
         # share the same preactivations, including rows from other ranks.
         pre = (q, k, v) if recompute_gdp and torch.is_grad_enabled() else None
         q, k, v = F.silu(q), F.silu(k), F.silu(v)
-        peers = (
-            group
-            if group is not None and group.size() > 1 and context is None
-            else None
-        )
         # Explicit, uneven CP shards use FLA's own context and state exchange.
         if context is None and training_gpu_family(q.device) == "blackwell":
             from .gdp_cudnn import CuDNNGDP, supported
 
             if supported(q, k, v, num_householder):
                 return restore(
-                    CuDNNGDP.apply(q, k, v, g, beta, num_householder, cu, peers, pre)
+                    CuDNNGDP.apply(q, k, v, g, beta, num_householder, cu, group, pre)
                 )
-        if pre is not None and peers is None:
+        if pre is not None and group is None:
             from .gdp import GDP
 
             return restore(

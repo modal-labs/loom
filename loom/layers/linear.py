@@ -431,7 +431,6 @@ def bf16_adapters(
         not routing.spans
         or routing.slots.numel() != rows
         or not layer.weight.is_cuda
-        or torch.cuda.get_device_capability(layer.weight.device)[0] < 9
         or layer.in_features % 8
         or layer.out_features % 8
     ):

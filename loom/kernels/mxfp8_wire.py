@@ -100,7 +100,6 @@ def reduce_mxfp8(packed: Tensor, out: Tensor) -> None:
     from .mxfp8_wire_cuda import reduce_mxfp8_wire
 
     with torch.cuda.device(packed.device):
-        fp8 = torch.cuda.get_device_capability(packed.device) >= (8, 9)
         reduce_mxfp8_wire[(triton.cdiv(n, 1024),)](
-            packed, out, n, packed.stride(0), packed.size(0), fp8, 1024
+            packed, out, n, packed.stride(0), packed.size(0), 1024
         )

@@ -209,14 +209,13 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
     if config.microbatch_tokens is not None:
         cp = config.parallelism.cp
         limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
-    if limit:
-        policy = config.activation_checkpointing
-        model._moe_graphs = MoEGraphs(
-            limit,
-            variable=model.num_adapters > 1 or model.max_lora_rank is not None,
-            recompute=bool(policy and policy.whole_layer),
-            sharded=config.parallelism.efsdp > 1,
-        )
+    policy = config.activation_checkpointing
+    model._moe_graphs = MoEGraphs(
+        limit,
+        variable=model.num_adapters > 1 or model.max_lora_rank is not None,
+        recompute=bool(policy and policy.whole_layer),
+        sharded=config.parallelism.efsdp > 1,
+    )
 
 
 def _warmup_moe_graphs(model: nn.Module) -> None:

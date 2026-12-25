@@ -145,16 +145,11 @@ def pack_kv_grads(
 ) -> Tensor:
     """Sum local query contributions in token-owner order for reduce-scatter."""
     world, max_len = len(lengths), max(lengths)
-    if (
-        layout == ContextLayout.CONTIGUOUS
-        and len(spans) == 1
-        and _use_cuda_layout(grads[0], fused)
-    ):
+    if layout == ContextLayout.CONTIGUOUS and _use_cuda_layout(grads[0], fused):
         from .gather_layout import pack
 
-        return pack(
-            grads[0], grads[1], world * max_len, start=spans[0][0], lengths=lengths
-        )
+        ((start, _),) = spans
+        return pack(grads[0], grads[1], world * max_len, start=start, lengths=lengths)
     batch, _, heads, key_dim = grads[0].shape
     value_dim = grads[1].size(-1)
     wire = grads[0].new_zeros((world, max_len, batch, heads, key_dim + value_dim))
@@ -225,8 +220,8 @@ def gather_kv(
     *,
     fused: bool = False,
     documents: tuple[int, ...] | None = None,
-) -> tuple[Tensor, ...]:
-    """Gather K/V together and return views of just the needed key regions."""
+) -> tuple[Tensor, Tensor]:
+    """Gather one K/V pair for a contiguous span or packed zigzag prefixes."""
     if not v.requires_grad:
         k = ensure_grad_participation(k)
     return _GatherKV.apply(k, v, lengths, layout, spans, group, fused, documents)
@@ -244,7 +239,7 @@ class _GatherKV(Function):
         group: dist.ProcessGroup,
         fused: bool,
         documents: tuple[int, ...] | None,
-    ) -> tuple[Tensor, ...]:
+    ) -> tuple[Tensor, Tensor]:
         wire = pack_kv(k, v, lengths, fused)
         op = torch.ops._c10d_functional
         received = wait_tensor(
@@ -253,25 +248,22 @@ class _GatherKV(Function):
         ctx.lengths, ctx.layout, ctx.spans, ctx.group = lengths, layout, spans, group
         ctx.local, ctx.fused = k.size(1), fused
         ctx.documents = documents
-        if documents is not None:
-            if _use_cuda_layout(k, fused):
-                from .gather_layout import gather_document_prefixes
+        if documents is None:
+            ((start, end),) = spans
+            packed = arrange_kv(received, lengths, layout)[start:end]
+        elif _use_cuda_layout(k, fused):
+            from .gather_layout import gather_document_prefixes
 
-                index, adjoint = _document_indices(
-                    documents, spans, len(lengths), torch.cuda.current_stream(k.device)
-                )
-                ctx.save_for_backward(adjoint)
-                packed = gather_document_prefixes(received, index)
-            else:
-                ordered = arrange_kv(received, lengths, layout, documents)
-                packed = torch.cat([ordered[lo:hi] for lo, hi in spans])
-            return packed.transpose(0, 1).split((k.size(-1), v.size(-1)), dim=-1)
-        output = arrange_kv(received, lengths, layout).transpose(0, 1)
-        return tuple(
-            part
-            for start, end in spans
-            for part in output[:, start:end].split((k.size(-1), v.size(-1)), dim=-1)
-        )
+            index, adjoint = _document_indices(
+                documents, spans, len(lengths), torch.cuda.current_stream(k.device)
+            )
+            ctx.save_for_backward(adjoint)
+            packed = gather_document_prefixes(received, index)
+        else:
+            ordered = arrange_kv(received, lengths, layout, documents)
+            packed = torch.cat([ordered[lo:hi] for lo, hi in spans])
+        keys, values = packed.transpose(0, 1).split((k.size(-1), v.size(-1)), dim=-1)
+        return keys, values
 
     @staticmethod
     def backward(ctx: _GatherKVCtx, *grads: Tensor) -> tuple[Tensor | None, ...]:

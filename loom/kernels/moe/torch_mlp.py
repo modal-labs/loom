@@ -72,7 +72,7 @@ def is_native_weight(
 def _packed_mm(rows: Tensor, matrices: Tensor, ends: Tensor) -> Tensor:
     from ..grouped_linear import split_mm
 
-    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+    if rows.is_cuda:
         return F.grouped_mm(rows, matrices, offs=ends)
     return split_mm(rows, matrices.to(rows.dtype), offs=ends)
 

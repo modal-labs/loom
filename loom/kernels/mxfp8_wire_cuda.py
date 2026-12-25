@@ -66,7 +66,6 @@ def reduce_mxfp8_wire(
     n: tl.tensor,
     stride: tl.tensor,
     SOURCES: tl.constexpr,
-    FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     cols = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -75,14 +74,7 @@ def reduce_mxfp8_wire(
         base = packed + i * stride.to(tl.int64)
         q = tl.load(base + cols, cols < n, 0)
         s = tl.load(base + n + cols // 32, cols < n, 0)
-        if FP8:
-            value = q.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        else:
-            exp = (q.to(tl.int32) & 127) >> 3
-            step = ((tl.maximum(1, exp) + 117) << 23).to(tl.float32, bitcast=True)
-            value = step * ((q & 7) + 8 * (exp != 0))
-            value = tl.where(q & 128 != 0, -value, value)
-            value = tl.where(q & 127 == 127, float("nan"), value)
+        value = q.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         decoded = decode_e8m0(s, value)
         if SOURCES == 1:
             acc = decoded
