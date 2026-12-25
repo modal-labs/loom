@@ -94,7 +94,7 @@ class KimiK2(RoutedModel):
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
         self.model = Decoder(c, expert_range)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.model.layers)

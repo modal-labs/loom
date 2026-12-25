@@ -44,14 +44,13 @@ def test_mxfp8_scale_extremes(device: str) -> None:
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     from loom.kernels.blockscaled.rows import cast_mxfp8_rows
 
-    # 456 is within the nearest-even overflow midpoint (464), but the upper
-    # stochastic neighbor (480) requires a block scale of two.
+    # Both rounding modes use scale two so the upper neighbor (480) is finite.
     x = torch.full((1024, 32), 456.0, device="cuda", dtype=torch.bfloat16)
     x[:, 1::2].neg_()
     cu = torch.tensor([0, len(x)], device=x.device, dtype=torch.int32)
-    nearest, old_scales = cast_mxfp8_rows(x, cu)
-    assert torch.all(old_scales.view(torch.uint8)[0, :, 0, :, :, 0] == 127)
-    assert torch.all(nearest.float() == x.sign() * 448)
+    nearest, nearest_scales = cast_mxfp8_rows(x, cu)
+    assert torch.all(nearest_scales.view(torch.uint8)[0, :, 0, :, :, 0] == 128)
+    assert torch.all(nearest.float() * 2 == x.sign() * 448)
 
     draws = RoundingKey(17, x.device).draws(RoundingStream.EXPERT_DY)
     codes, scales = cast_mxfp8_rows(x, cu, rounding=draws)
@@ -69,16 +68,16 @@ def test_nvfp4_rounds_halfway_to_even_codes_and_keeps_negative_zero() -> None:
     assert bank.blocks.flatten().tolist() == list(bytes.fromhex("20426476a8caecfe"))
 
 
-def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
+def test_mxfp8_scale_covers_each_row() -> None:
     w = (
-        torch.tensor([0.0, 232.0, 464.0, 465.0])[:, None]
+        torch.tensor([0.0, 224.0, 448.0, 456.0])[:, None]
         .expand(4, 32)
         .reshape(1, 4, 32)
     )
     p = BlockScaledTensor.quantize(w, "mxfp8")
     assert p.scales.flatten().tolist() == [0, 126, 127, 128]
     assert torch.equal(
-        p.dequantize()[0, :, 0].float(), torch.tensor([0.0, 224.0, 448.0, 480.0])
+        p.dequantize()[0, :, 0].float(), torch.tensor([0.0, 224.0, 448.0, 448.0])
     )
 
 
@@ -93,8 +92,8 @@ def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
         sf = torch.tensor([0, 127, 128, 254, 255], dtype=torch.uint8).repeat(3, 160, 1)
         q[2, 159, 95] = 0x7F  # One NaN poisons only its transposed block scale.
         cu = torch.tensor([0, 1, 1, 2], dtype=torch.int32)
-        codes = torch.tensor([0x40, 0x78, 0x78, 0x7F, 0x7F], dtype=torch.uint8)
-        scales = torch.tensor([0, 120, 121, 247, 255], dtype=torch.uint8)
+        codes = torch.tensor([0x38, 0x78, 0x78, 0x7F, 0x7F], dtype=torch.uint8)
+        scales = torch.tensor([1, 120, 121, 247, 255], dtype=torch.uint8)
 
     w = BlockScaledTensor(q.view(torch.float8_e4m3fn), sf, format=DType.MXFP8)
     actual = prepare_weight(w).materialize_adjoint(cu=cu)

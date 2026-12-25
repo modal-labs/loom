@@ -117,7 +117,7 @@ class DeepseekV41(RoutedModel):
             Layer(c, i, expert_range) for i in range(c.num_hidden_layers)
         )
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
         self._top_k = c.num_experts_per_tok
         self.host_parameter_names = tuple(
             f"layers.{i}.engram.embed.{part}"

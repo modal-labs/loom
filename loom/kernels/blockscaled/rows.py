@@ -240,7 +240,7 @@ def _cast_mxfp8(p: tuple, m: Int32, config: c.Constexpr, tiling: c.Constexpr) ->
                         cute.arch.shuffle_sync_bfly(mx, offset=1 << j, mask=active),
                     )
                 mag = max(mx & 0x7FFF, (mx >> 16) & 0x7FFF)
-                byte = mx_scale(mag, stochastic)
+                byte = mx_scale(mag)
                 inv = cute.make_rmem_tensor(8, Int32)
                 inv.fill(((254 - byte) << 7) * 0x10001)
                 # The fused SwiGLU backward uses the same 16-value counter order.

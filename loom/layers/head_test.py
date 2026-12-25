@@ -17,7 +17,7 @@ from loom.layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 
 def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
     torch.manual_seed(731)
-    base = Linear(16, 23, bias=False, dtype=torch.bfloat16, fp32_output=True)
+    base = Linear(16, 23, dtype=torch.bfloat16, fp32_output=True)
     head = LoRALinear(base.requires_grad_(False), 4, num_adapters=2)
     x = torch.randn(1, 6, 16, dtype=torch.bfloat16)
     ids = torch.arange(6).view(1, -1)
@@ -141,9 +141,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
     logit_scale: float,
 ) -> None:
     torch.manual_seed(610)
-    base = Linear(
-        64, 2301, bias=False, device="cuda", dtype=torch.bfloat16, fp32_output=True
-    )
+    base = Linear(64, 2301, device="cuda", dtype=torch.bfloat16, fp32_output=True)
     head = LoRALinear(
         base.requires_grad_(False), 16, num_adapters=5, slot_ranks=(16, 16, 0, 8, 4)
     )
@@ -435,7 +433,9 @@ def test_custom_head_preserves_forward_hooks_and_tiny_logprobs(
 @pytest.mark.gpu(sm_min=80)
 def test_linear_head_candidate_and_sft_gradients() -> None:
     torch.manual_seed(191)
-    head = Linear(64, 257, device="cuda", dtype=torch.bfloat16, fp32_output=True)
+    head = Linear(
+        64, 257, bias=True, device="cuda", dtype=torch.bfloat16, fp32_output=True
+    )
     x = torch.randn(2, 9, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     ids = torch.randint(251, (2, 9), device="cuda", dtype=torch.int32)
     labels = torch.stack((ids, ids.roll(1, -1), ids), dim=-1)

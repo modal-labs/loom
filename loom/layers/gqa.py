@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
     from loom.layers.context import TokenLayout
+    from loom.numerics import DType
 
 
 type Rotary = tuple[Tensor, Tensor]
@@ -63,7 +64,12 @@ class Attention(nn.Module):
     sinks: nn.Parameter | None
 
     def __init__(
-        self, config: PretrainedConfig, index: int, dtype: torch.dtype
+        self,
+        config: PretrainedConfig,
+        index: int,
+        dtype: torch.dtype,
+        *,
+        weight_format: DType | None = None,
     ) -> None:
         super().__init__()
         width = config.hidden_size
@@ -71,10 +77,18 @@ class Attention(nn.Module):
         q = config.num_attention_heads * self.head_dim
         kv = config.num_key_value_heads * self.head_dim
         bias = config.attention_bias
-        self.q_proj = Linear(width, q, bias=bias, dtype=dtype)
-        self.k_proj = Linear(width, kv, bias=bias, dtype=dtype)
-        self.v_proj = Linear(width, kv, bias=bias, dtype=dtype)
-        self.o_proj = Linear(q, width, bias=bias, dtype=dtype)
+        self.q_proj = Linear(
+            width, q, bias=bias, dtype=dtype, weight_format=weight_format
+        )
+        self.k_proj = Linear(
+            width, kv, bias=bias, dtype=dtype, weight_format=weight_format
+        )
+        self.v_proj = Linear(
+            width, kv, bias=bias, dtype=dtype, weight_format=weight_format
+        )
+        self.o_proj = Linear(
+            q, width, bias=bias, dtype=dtype, weight_format=weight_format
+        )
         self.sinks = None
         self.layer_type = config.layer_types[index]
         self.sliding_window = (

@@ -83,10 +83,7 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
     packed = BlockScaledTensor(values, scales, outer, format=DType.NVFP4)
     bank = prepare_weight(packed)
     nearest = bank.materialize_adjoint()
-    assert (nearest.qdata.float() == 448).all()
-    assert (
-        unpack_scale_blocked_to_2d(nearest.scale.view(torch.uint8), k, n // 32) == 127
-    ).all()
+    assert (nearest.qdata.float() == 224).all()
     bank = replace(bank, grad_key=RoundingKey(47321, "cuda"))
     reference = bank.materialize_adjoint()
     graph = torch.cuda.CUDAGraph()
@@ -96,6 +93,7 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
     assert torch.equal(
         replay.qdata.view(torch.uint8), reference.qdata.view(torch.uint8)
     )
+    assert torch.equal(nearest.scale.view(torch.uint8), replay.scale.view(torch.uint8))
     assert (
         unpack_scale_blocked_to_2d(replay.scale.view(torch.uint8), k, n // 32) == 128
     ).all()

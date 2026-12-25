@@ -68,9 +68,9 @@ def test_saved_preactivation_replay(activation: str) -> None:
         torch.randn(rows, n, generator=rng, device="cuda", dtype=torch.bfloat16)
         for n in (2 * width, width, width, width, width)
     )
-    # Force zero blocks and both sides of the nearest-even overflow midpoint.
+    # Force zero, both sides of the 448 scale boundary and the minimum scale.
     pre[0] = gate[0] = up[0] = 0
-    pre[0, 32], pre[0, 64] = 464, 466
+    pre[0, 32], pre[0, 64], pre[0, 96] = 448, 456, 2.0**-120
     cu = torch.tensor([0, 117, 117, rows], device="cuda", dtype=torch.int32)
     draws = RoundingKey(1337, pre.device).draws(RoundingStream.EXPERT_DY)
     expected = gated_activation(pre, gate, up, activation=activation)
@@ -83,9 +83,8 @@ def test_saved_preactivation_replay(activation: str) -> None:
             assert scales is not None
             blocks = post.float().reshape(rows, -1, 32)
             mantissa, exponent = torch.frexp(blocks.abs().amax(-1))
-            power = torch.where(
-                mantissa == 0, -127, exponent - 9 + (mantissa > 464 / 512)
-            )
+            power = (exponent - 9 + (mantissa > 448 / 512)).clamp_min(-126)
+            power = torch.where(mantissa == 0, -127, power)
             assert torch.equal(scales, power + 127)
             codes = (
                 torch.ldexp(blocks, -power[..., None]).clamp(-448, 448).to(saved.dtype)

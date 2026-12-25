@@ -157,7 +157,6 @@ class MuseGlimmer(Model):
             self.lm_head = Linear(
                 config.hidden_size,
                 config.vocab_size,
-                bias=False,
                 dtype=dtype,
                 fp32_output=True,
             )

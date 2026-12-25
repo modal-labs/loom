@@ -74,7 +74,6 @@ def _scale(
     group: Int32,
     first: c.Boolean,
     fmt: c.Constexpr,
-    sr: c.Constexpr,
 ) -> tuple:
     if c.const_expr(fmt == "nvfp4"):
         peak = view(p[5], group, 1)[0]
@@ -92,7 +91,7 @@ def _scale(
         divisor = stored
     else:
         if c.const_expr(fmt == "mxfp8"):
-            byte = mx_scale(maximum.bitcast(Int32), sr, 23)
+            byte = mx_scale(maximum.bitcast(Int32), 23)
         else:
             byte = max(0, (maximum.bitcast(Int32) >> 23) - 2)
         stored = c.Uint8(byte)
@@ -201,9 +200,7 @@ def _convert(
             if (tile < tiles) & (lane == 0):
                 view(p[4], index, 1)[0] = maximum
         else:
-            stored, divisor = _scale(
-                p, maximum, group, (tile == 0) & (lane == 0), fmt, sr
-            )
+            stored, divisor = _scale(p, maximum, group, (tile == 0) & (lane == 0), fmt)
             if tile < tiles:
                 if lane == 0:
                     view(p[4], index, 1)[0] = stored
@@ -247,7 +244,7 @@ def _tiled_mxfp8(p: tuple, config: c.Constexpr) -> None:
         v = values.load().to(Float32)
         mx = cute.math.absf(v).reduce(cute.ReductionOp.MAX, Float32(0), 0)
         peak = reduce_max(mx, lane, 32)
-        byte = mx_scale(peak.bitcast(Int32), False, 23)
+        byte = mx_scale(peak.bitcast(Int32), 23)
         inv = Int32((254 - byte) << 23).bitcast(Float32)
         codes = cute.make_rmem_tensor(32, c.Float8E4M3FN)
         codes.store(((v * 0.0 + v) * inv).to(c.Float8E4M3FN))

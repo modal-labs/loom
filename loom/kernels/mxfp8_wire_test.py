@@ -25,6 +25,10 @@ def test_tail_and_strided_collective_rows(device: str) -> None:
     out = torch.empty(35, device=device)[1:34]
     reduce_mxfp8(joined[:, 1:36], out)
     assert torch.equal(out, x.sum(0))
+    x.zero_()
+    x[0, 32] = 2.0**-120
+    wire = pack_mxfp8(x, key=RoundingKey(7, device))
+    assert wire[:, 33:].tolist() == [[0, 1], [0, 0]]
 
 
 @pytest.mark.parametrize("width", [32, 33])

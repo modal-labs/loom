@@ -30,10 +30,10 @@ class Indexer(nn.Module):
         h, n, d = c.hidden_size, c.index_n_heads, c.index_head_dim
         self.heads, self.width, self.topk = n, d, c.index_topk
         self.q_input_norm = nn.LayerNorm(h, eps=c.index_norm_eps)
-        self.wq_b = Linear(h, n * d, bias=False)
-        self.wk = Linear(h, d, bias=False)
+        self.wq_b = Linear(h, n * d)
+        self.wk = Linear(h, d)
         self.k_norm = nn.LayerNorm(d, eps=c.index_norm_eps)
-        self.weights_proj = Linear(h, n, bias=False)
+        self.weights_proj = Linear(h, n)
 
     @torch.no_grad()
     def keys(self, x: Tensor) -> Tensor:
@@ -94,10 +94,10 @@ class Attention(nn.Module):
         super().__init__()
         h, d = config.hidden_size, config.head_dim
         self.heads = config.n_heads
-        self.wq = Linear(h, self.heads * d, bias=False)
-        self.wk = Linear(h, d, bias=False)
-        self.wv = Linear(h, d, bias=False)
-        self.wo = Linear(self.heads * d, h, bias=False)
+        self.wq = Linear(h, self.heads * d)
+        self.wk = Linear(h, d)
+        self.wv = Linear(h, d)
+        self.wo = Linear(self.heads * d, h)
         self.indexer = Indexer(config).requires_grad_(False)
 
     def forward(self, x: Tensor, layout: TokenLayout) -> Tensor:

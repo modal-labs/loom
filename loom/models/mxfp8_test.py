@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from loom.layers.linear import Linear
 from loom.models import build_model
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
@@ -25,15 +26,26 @@ def test_training_precision_is_independent_of_storage_and_transport(
     )
     assert isinstance(model, Qwen3_5Moe)
     original = dict(model.named_parameters())
+    modules = dict(model.named_modules())
     with pytest.raises(ValueError, match="Blackwell"):
         configure_mxfp8_training(model, enabled=True)
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
     configure_mxfp8_training(model, enabled=True)
     assert dict(model.named_parameters()) == original
-    assert all(bank.training_grad_key is not None for bank in model.expert_banks())
+    assert dict(model.named_modules()) == modules
+    assert all(
+        bank.mxfp8_training and bank.grad_key is not None
+        for bank in model.expert_banks()
+    )
+    prefix = "model.language_model.layers.0."
+    proj = modules[prefix + "linear_attn.in_proj_qkv"]
+    assert (
+        isinstance(proj, Linear) and proj.mxfp8_training and proj.grad_key is not None
+    )
+    # Removing the rounding key must leave the chosen arithmetic intact.
+    proj.grad_key = model.expert_banks()[0].grad_key = None
     layout = Parallelism(num_gpus=4, fsdp=2)
     policies = configure_parameter_numerics(model, parallelism=layout)
-    prefix = "model.language_model.layers.0."
     for name in (
         "linear_attn.in_proj_qkv.weight",
         "mlp.experts.gate_up_proj",

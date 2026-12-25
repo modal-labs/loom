@@ -66,24 +66,32 @@ class GatedMLP(nn.Module):
         activation: MoEActivation = MoEActivation.SWIGLU,
         *,
         dtype: torch.dtype | None = None,
+        weight_format: DType | None = None,
     ) -> None:
         super().__init__()
         self.activation = activation
-        self.gate_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
-        self.up_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
-        self.down_proj = Linear(intermediate, hidden, bias=False, dtype=dtype)
+        self.gate_proj = Linear(
+            hidden, intermediate, dtype=dtype, weight_format=weight_format
+        )
+        self.up_proj = Linear(
+            hidden, intermediate, dtype=dtype, weight_format=weight_format
+        )
+        self.down_proj = Linear(
+            intermediate, hidden, dtype=dtype, weight_format=weight_format
+        )
 
     def flop_count(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         gate = self.gate_proj
         return mlp_flops(batch, gate.in_features, gate.out_features, input_grad)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, pass_index: int = 0) -> Tensor:
         return gated_mlp(
             x,
             self.gate_proj,
             self.up_proj,
             self.down_proj,
             activation=self.activation,
+            pass_index=pass_index,
             save_preactivation=self.save_preactivation,
         )
 
@@ -124,7 +132,7 @@ class ExpertBank(BlockScaledModule):
 
     grad_key: RoundingKey | None = None
     repeat_grad_keys: tuple[RoundingKey, ...] = ()
-    training_grad_key: RoundingKey | None = None
+    mxfp8_training = False
     gate_up_proj: nn.Parameter
     gate_proj: nn.Parameter
     up_proj: nn.Parameter
@@ -234,9 +242,9 @@ class ExpertBank(BlockScaledModule):
     def num_experts(self) -> int:
         return self.down_proj.size(0)
 
-    def precision_metrics(self, mxfp8_training: bool) -> dict[str, object]:
+    def precision_metrics(self) -> dict[str, object]:
         trainable = self.down_proj.requires_grad
-        compute = DType.MXFP8 if mxfp8_training else DType.BF16
+        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
         metrics: dict[str, object] = {
             "resident_dtype": self.weight_format,
             "forward_arithmetic": compute,
@@ -254,6 +262,19 @@ class ExpertBank(BlockScaledModule):
             )
         return metrics
 
+    def projection_grad_keys(
+        self, visit: int
+    ) -> tuple[RoundingKey | None, RoundingKey | None]:
+        key = self.grad_key
+        if key is None:
+            return None, None
+        if visit and self.repeat_grad_keys:
+            key = self.repeat_grad_keys[visit - 1]
+        gate, down = key.site("gate_up_proj"), key.site("down_proj")
+        if visit and not self.repeat_grad_keys:
+            return gate.site("repeat"), down.site("repeat")
+        return gate, down
+
     def operands(
         self, pass_index: int = 0
     ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
@@ -264,14 +285,14 @@ class ExpertBank(BlockScaledModule):
             ):
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
-        key = self.training_grad_key
-        if key is None:
+        if not self.mxfp8_training:
             return self.gate_up_proj, self.down_proj
         from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
+        gate, down = self.projection_grad_keys(pass_index)
         return (
-            MXFP8TrainingWeight(self.gate_up_proj, grad_key=key.site("gate_up_proj")),
-            MXFP8TrainingWeight(self.down_proj, grad_key=key.site("down_proj")),
+            MXFP8TrainingWeight(self.gate_up_proj, grad_key=gate),
+            MXFP8TrainingWeight(self.down_proj, grad_key=down),
         )
 
     def local_backend(self) -> str:
@@ -359,11 +380,21 @@ class ExpertBank(BlockScaledModule):
 class SharedExpertMoE(nn.Module):
     """A sigmoid router with one shared MLP the same size as a routed expert."""
 
-    def __init__(self, bank: ExpertBank, top_k: int, scale: float) -> None:
+    def __init__(
+        self,
+        bank: ExpertBank,
+        top_k: int,
+        scale: float,
+        *,
+        shared_weight_format: DType | None = None,
+    ) -> None:
         super().__init__()
         self.gate = SigmoidRouter(bank.hidden_size, bank.total_experts, top_k, scale)
         self.shared_experts = GatedMLP(
-            bank.hidden_size, bank.intermediate_size, bank.activation
+            bank.hidden_size,
+            bank.intermediate_size,
+            bank.activation,
+            weight_format=shared_weight_format,
         )
         self.experts = bank
 
@@ -372,7 +403,7 @@ class SharedExpertMoE(nn.Module):
     ) -> Tensor:
         rows = x.flatten(0, 1)
         scores, ids = self.gate(rows, routing)
-        shared = self.shared_experts(rows)
+        shared = self.shared_experts(rows, pass_index=pass_index)
         return (
             shared + self.experts(rows, ids, scores, pass_index=pass_index)
         ).view_as(x)
@@ -515,11 +546,21 @@ class RoutedModel(Model):
         family = training_gpu_family(first.down_proj.device)
         policy = self.checkpointing = config.activation_checkpointing
         self._save_preactivation = policy.preactivation if policy else None
-        for module in self.modules():
+        for name, module in self.named_modules():
             if isinstance(module, GatedMLP):
                 module.save_preactivation = self._save_preactivation
             elif isinstance(module, KDA):
                 module.recompute_gate = self._save_preactivation is not None
+            elif (
+                isinstance(module, (Linear, LoRALinear))
+                and isinstance(module.weight, BlockScaledTensor)
+                and module.weight.format == DType.MXFP8
+            ):
+                module.grad_key = (
+                    model_rounding_key(self).site(name)
+                    if mode == "stochastic"
+                    else None
+                )
 
         # Some checkpoint formats also support transient BF16 projections.
         if allow_decode:
@@ -529,7 +570,8 @@ class RoutedModel(Model):
                 )
         key = (
             model_rounding_key(self)
-            if mode == "stochastic" and first.forward_dtype.is_block_scaled
+            if mode == "stochastic"
+            and (first.forward_dtype.is_block_scaled or first.mxfp8_training)
             else None
         )
         for i, bank in enumerate(banks):
@@ -612,7 +654,7 @@ class RoutedModel(Model):
             self.peer_tokens_per_rank = 0
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        return self.expert_banks()[0].precision_metrics(self.mxfp8_training)
+        return self.expert_banks()[0].precision_metrics()
 
 
 @torch.no_grad()

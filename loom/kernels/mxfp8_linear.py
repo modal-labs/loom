@@ -1,15 +1,86 @@
-"""Blackwell MXFP8 dense training with 32×32 weights and bidirectional activations."""
+"""Blackwell MXFP8 projections with frozen 1×32 or trainable 32×32 weights."""
 
 from __future__ import annotations
 
 import torch
 from torch import Tensor
 
+from ..block_scaled_tensor import BlockScaledTensor
 from ..hardware import training_gpu_family
+from ..numerics import DType
 from .autograd import Function, FunctionCtx
 from .blockscaled import MXFP8Buffers, convert
 from .blockscaled.mxfp8 import activation_parts, operand
 from .rounding import RoundingKey
+
+
+def _project(
+    x: Tensor, values_t: Tensor, scales: Tensor, key: RoundingKey | None = None
+) -> Tensor:
+    from .quack import gemm
+
+    qx, sx, _, _ = activation_parts(x.reshape(-1, x.size(-1)), None, True, False, key)
+    assert qx is not None and sx is not None
+    y = gemm(operand(qx, sx, -1), operand(values_t, scales, -2), tuned=False)
+    return y.resize_((*x.shape[:-1], values_t.size(1)))
+
+
+class _FrozenMXFP8MatmulCtx(FunctionCtx[Tensor, Tensor]):
+    grad_key: RoundingKey | None
+
+
+class FrozenMXFP8Matmul(Function):
+    """Dense matmul with packed MXFP8 projections.
+
+    Checkpoint codes for forward and requantize the transpose for dX. This is
+    used for LoRA training with models that natively quantize attention
+    projections or shared experts to MXFP8.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: _FrozenMXFP8MatmulCtx,
+        x: Tensor,
+        weight: BlockScaledTensor,
+        grad_key: RoundingKey | None,
+    ) -> Tensor:
+        from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
+
+        n, k = weight.shape
+        if weight.format != DType.MXFP8 or weight.block_shape != (1, 32) or n % 32:
+            raise ValueError(
+                "MXFP8 linear requires 1×32 blocks and 32-aligned output width"
+            )
+        if x.device != weight.device or training_gpu_family(x.device) != "blackwell":
+            raise ValueError("MXFP8 linear requires a shared Blackwell GPU")
+        if x.dtype != torch.bfloat16 or x.size(-1) != k:
+            raise ValueError("MXFP8 linear requires a matching BF16 input")
+        values, scales = weight.parts
+        if not values.is_contiguous() or not scales.is_contiguous():
+            raise ValueError(
+                "MXFP8 linear requires contiguous weight blocks and scales"
+            )
+        ctx.grad_key = grad_key
+        ctx.save_for_backward(values, scales)
+        if not x.numel():
+            return x.new_empty((*x.shape[:-1], n))
+        with torch.cuda.device(x.device):
+            sw = pack_scale_2d_to_blocked_contig(scales)
+            return _project(x, values.T, sw)
+
+    @staticmethod
+    def backward(ctx: _FrozenMXFP8MatmulCtx, dy: Tensor) -> tuple[Tensor, None, None]:
+        from .moe.weights.blockscaled import prepare_weight
+
+        values, scales = ctx.saved_tensors
+        if not dy.numel():
+            return dy.new_empty((*dy.shape[:-1], values.size(1))), None, None
+        with torch.cuda.device(dy.device):
+            # Use the same MXFP8 transpose as a single frozen expert.
+            weight = BlockScaledTensor(values[None], scales[None], format=DType.MXFP8)
+            adj = prepare_weight(weight).materialize_adjoint()
+            dx = _project(dy, adj.qdata[0], adj.scale, ctx.grad_key)
+        return dx, None, None
 
 
 class _LinearCtx(
@@ -76,6 +147,8 @@ def mxfp8_linear(
 
     A rounding key enables independent stochastic rounding of dY for dX and dW.
     Token counts may be ragged. Padded rows contribute zero to dW.
+
+    This is used for full fine-tuning with `training_precision=DType.MXFP8`.
     """
     if (
         weight.ndim != 2

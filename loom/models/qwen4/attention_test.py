@@ -26,7 +26,7 @@ from loom._testing import full_logits, run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.qsa.select import prepare_index
 from loom.kernels.residual.hyper_connection import inject
-from loom.layers.linear import MXFP8Linear
+from loom.layers.linear import Linear
 from loom.training_state import TrainingState
 
 from .._testing import process_group, zigzag_shard
@@ -348,7 +348,9 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                 == precision
             )
             if precision == DType.MXFP8:
-                assert any(isinstance(m, MXFP8Linear) for m in model.modules())
+                assert any(
+                    isinstance(m, Linear) and m.mxfp8_training for m in model.modules()
+                )
             documents = [
                 Microbatch(doc, sr_seed=i)
                 for i, doc in enumerate(ids.split(lengths, 1))

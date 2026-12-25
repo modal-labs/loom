@@ -159,7 +159,7 @@ class Qwen3_5(Model):
         self.vocab_size = c.vocab_size
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id if c.pad_token_id is not None else 248044
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
         if c.tie_word_embeddings:
             self.lm_head.weight = backbone.embed_tokens.weight
 

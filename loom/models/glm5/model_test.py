@@ -11,11 +11,12 @@ from loom import BlockScaledTensor, DType, LoRAConfig
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
-from loom.layers.linear import LoRALinear, MXFP8Linear
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mla import MLA, mla_flops
 from loom.models import build_model
 from loom.models.moe import ExpertBank, LayerRouting
 from loom.models.mxfp8 import configure_mxfp8_training
+from loom.parameter_policy import configure_parameter_numerics
 from loom.train import ActivationCheckpointing
 
 from .._testing import check_packed_flops, dense_weights, frozen_numel, write_snapshot
@@ -71,6 +72,10 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     prefix = "model" if name == "glm-5.3" else "model.language_model"
     shared = f"{prefix}.layers.3.mlp.shared_experts.up_proj"
     assert shared in dense and f"{prefix}.layers.0.mlp.down_proj" in dense
+    if loop:
+        policy = configure_parameter_numerics(model)[f"{shared}.weight"]
+        assert policy.storage == policy.forward == policy.backward == DType.MXFP8
+        assert policy.gradient is None
     assert len(experts) == len(layers) - 3
     assert all(".indexer." not in k and ".gate." not in k for k in dense)
     model.validate_adapter_snapshot(experts, dense)
@@ -226,8 +231,14 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
     configure_mxfp8_training(model, enabled=True)
-    assert all(bank.training_grad_key is not None for bank in model.expert_banks())
-    assert isinstance(model.decoder_layers()[0].self_attn.o_proj, MXFP8Linear)
+    assert all(
+        bank.mxfp8_training and bank.grad_key is not None
+        for bank in model.expert_banks()
+    )
+    proj = model.decoder_layers()[0].self_attn.o_proj
+    assert (
+        isinstance(proj, Linear) and proj.mxfp8_training and proj.grad_key is not None
+    )
     model.lm_head.weight.requires_grad_(False)
     with pytest.raises(ValueError, match="fully trainable"):
         configure_mxfp8_training(model, enabled=True)
@@ -242,6 +253,7 @@ def test_fp8_checkpoint_local_experts_and_router(
     loop = storage == DType.MXFP8
     c = Glm5Config(
         expert_dtype=storage,
+        linear_dtype=DType.MXFP8 if loop else None,
         hidden_size=128,
         vocab_size=64,
         num_hidden_layers=1,
@@ -260,6 +272,13 @@ def test_fp8_checkpoint_local_experts_and_router(
     with torch.device("meta"):
         model = Glm5(c, (2, 4)).bfloat16().requires_grad_(False)
     tensors = dense_weights(model, fill=0)
+    if loop:
+        for name, param in model.named_parameters():
+            if isinstance(param, BlockScaledTensor) and param.ndim == 2:
+                tensors[name] = torch.ones_like(param.blocks, device="cpu")
+                tensors[name + "_scale_inv"] = torch.full_like(
+                    param.scales, 127, device="cpu"
+                )
     prefix = "model.language_model.layers.0" if loop else "model.layers.0"
     key = f"{prefix}.self_attn.kv_a_proj_with_mqa.weight"
     tensors[key] = torch.ones(192, 128).to(torch.float8_e4m3fn)
@@ -284,9 +303,12 @@ def test_fp8_checkpoint_local_experts_and_router(
     (layer,) = model.decoder_layers()
     assert isinstance(layer.self_attn, MLA)
     weight = layer.self_attn.kv_a_proj_with_mqa.weight
-    assert weight[::128, 0].tolist() == [0.5, 2.0]
     if loop:
+        assert isinstance(weight, BlockScaledTensor) and weight.format == DType.MXFP8
+        assert torch.equal(weight.scales, scales)
+        weight = weight.dequantize()
         assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
+    assert weight[::128, 0].tolist() == [0.5, 2.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
     assert bank.weight_format == storage

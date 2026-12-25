@@ -91,7 +91,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.4 | 20.45% | 1,134 |
 | [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 158.8 / 174.7 | 17.00% | 1,821 |
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 147.3 / 165.4 | 17.73% | 5,319 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 176.3 / 200.6 | 18.46% | 1,485 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 198.8 | 19.42% | 1,563 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -321,8 +321,10 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 ## GLM-5.4 ([#137](https://github.com/modal-labs/loom/pull/137))
 
 On Blackwell, [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) LoRA training
-keeps routed experts in MXFP8 and quantizes their transposes on demand during
-backward. The decoder runs 28 middle layers twice, sharing weights and adapters.
+uses MXFP8 for forward and input-gradient GEMMs in routed experts, shared
+experts, dense MLPs and ordinary attention projections.
+
+The decoder runs 28 middle layers twice, sharing weights and adapters.
 The second pass attends to selected keys from the first pass and its own
 128-token window.
 

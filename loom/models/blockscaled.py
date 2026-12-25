@@ -67,21 +67,6 @@ def decoded_operands(bank: ExpertBank) -> tuple[ExpertWeight, ExpertWeight]:
     )
 
 
-def _grad_keys(
-    bank: ExpertBank, visit: int
-) -> tuple[RoundingKey | None, RoundingKey | None]:
-    layer = bank.grad_key
-    if layer is None:
-        return None, None
-    # Looped models can use the streams of the equivalent unrolled layers.
-    if visit and bank.repeat_grad_keys:
-        layer = bank.repeat_grad_keys[visit - 1]
-    gate, down = layer.site("gate_up_proj"), layer.site("down_proj")
-    if visit and not bank.repeat_grad_keys:
-        return gate.site("repeat"), down.site("repeat")
-    return gate, down
-
-
 class NativeOperands:
     """Cache the two packed projections while their checkpoint storage is resident."""
 
@@ -95,7 +80,7 @@ class NativeOperands:
         activation = bank.activation_format
 
         def prepare(visit: int) -> Pair:
-            gate, down = _grad_keys(bank, visit)
+            gate, down = bank.projection_grad_keys(visit)
             return (
                 self._projection(lambda: bank.gate_up_proj, activation, gate),
                 self._projection(lambda: bank.down_proj, activation, down),
@@ -127,7 +112,7 @@ class NativeOperands:
 
         # Repeated visits share the scale layout with independent rounding.
         if pass_index not in self.repeat:
-            gate, down = _grad_keys(bank, pass_index)
+            gate, down = bank.projection_grad_keys(pass_index)
             self.repeat[pass_index] = (
                 replace(self.first[0], grad_key=gate),
                 replace(self.first[1], grad_key=down),
