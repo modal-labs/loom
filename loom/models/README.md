@@ -59,20 +59,20 @@ attention data and MoE/MLP intermediates to avoid recompute.
 
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 114.5 / 130.8 | 40.20% | 42,447 |
-| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 199.2 / 219.0 | 37.67% | 27,481 |
+| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 114.4 / 131.6 | 39.62% | 41,837 |
+| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 199.0 / 219.6 | 38.18% | 27,852 |
 | [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 / 168.9 | 45.03% | 28,248 |
 | [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 / 165.5 | 44.55% | 27,946 |
 | [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 / 224.6 | 44.94% | 20,160 |
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 216.3 / 220.9 | 44.68% | 20,042 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
-| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.1 / 167.5 | 25.05% | 24,049 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 224.0 / 229.7 | 19.34% | 17,407 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 248.4 | 26.92% | 7,331 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.5 / 229.7 | 16.43% | 14,311 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.9 / 219.0 | 22.29% | 5,212 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 207.9 | 17.29% | 25,986 |
+| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 228.1 | 16.65% | 14,507 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.8 / 218.9 | 22.58% | 5,280 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
@@ -84,14 +84,14 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.0 / 216.4 | 18.25% | 5,309 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 215.0 / 234.1 | 27.38% | 2,922 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
-| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.5 | 21.72% | 666 |
-| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 160.1 / 178.4 | 17.16% | 1,839 |
-| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 150.8 / 169.9 | 18.03% | 5,408 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 178.4 / 206.0 | 18.19% | 1,463 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.2 / 223.6 | 18.60% | 5,411 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 216.6 / 243.4 | 28.18% | 3,008 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 219.1 / 248.7 | 32.71% | 1,600 |
+| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.2 | 21.83% | 670 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.4 | 20.45% | 1,134 |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 158.8 / 174.7 | 17.00% | 1,821 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 147.3 / 165.4 | 17.73% | 5,319 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 176.3 / 200.6 | 18.46% | 1,485 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -126,8 +126,8 @@ and `--activation-checkpointing layer_offload`. Each step trains on the same
 
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 175.1 / 181.6 | 35.15% | 28,068 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 235.7 / 245.3 | 29.86% | 16,552 |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 172.2 / 179.3 | 36.38% | 29,048 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 234.2 / 248.2 | 31.55% | 17,487 |
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -187,10 +187,10 @@ and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens.
 
 | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8× B300 | CP1 FSDP8 | 32K / 32K | 235.4 / 241.7 | 17.44% | 18,558 |
-| 8× B300 | CP2 FSDP8 | 64K / 64K | 236.8 / 242.9 | 16.66% | 17,683 |
-| 8× B300 | CP4 FSDP8 | 136K / 63K | 248.1 / 254.7 | 16.35% | 17,363 |
-| 8× B300 | CP8 FSDP8 | 256K / 63K | 241.3 / 247.8 | 15.93% | 16,919 |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 238.4 / 247.0 | 17.63% | 18,761 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 239.9 / 248.2 | 16.62% | 17,635 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 251.2 / 259.5 | 16.35% | 17,363 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 244.4 / 252.8 | 15.88% | 16,867 |
 
 CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
 of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
