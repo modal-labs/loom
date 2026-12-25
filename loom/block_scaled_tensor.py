@@ -11,6 +11,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from .kernels.blockscaled import convert
 from .numerics import DType
 
 if TYPE_CHECKING:
@@ -45,16 +46,6 @@ def resolve_block_shape(
     return block_shape
 
 
-def _infer_block_shape(fmt: DType, blocks: Tensor, scales: Tensor) -> tuple[int, int]:
-    if fmt != DType.MXFP8:
-        return resolve_block_shape(fmt, None)
-    # An empty dimension may admit several layouts. Prefer the format default.
-    for h, w in _LAYOUTS[fmt][2]:
-        if blocks.shape[-2:] == (scales.size(-2) * h, scales.size(-1) * w):
-            return h, w
-    raise ValueError("MXFP8 scale grid does not match a supported block shape")
-
-
 def _values_shape(
     fmt: DType, shape: tuple[int, ...], grid: tuple[int, ...]
 ) -> tuple[int, ...]:
@@ -65,11 +56,31 @@ def _values_shape(
     return shape
 
 
-def _empty_packed(
+def _infer_layout(
+    fmt: DType, blocks: Tensor, scales: Tensor
+) -> tuple[tuple[int, ...], tuple[int, int]]:
+    """Recover logical dimensions and block shape from the physical components."""
+    if fmt not in _LAYOUTS:
+        raise ValueError(f"expected a block-scaled format, got {fmt}")
+    if scales.ndim not in (2, 3):
+        raise ValueError("expected a matrix or bank of scale grids")
+    *batch, rows, cols = scales.shape
+    # An empty dimension may admit several layouts. Try the format default first.
+    for h, w in _LAYOUTS[fmt][2]:
+        shape = (*batch, rows * h, cols * w)
+        if blocks.shape == _values_shape(fmt, shape, scales.shape):
+            return shape, (h, w)
+    raise ValueError(f"{fmt} scale grid does not match a supported block shape")
+
+
+def empty_packed(
     shape: tuple[int, ...],
     device: torch.device | str | None,
     format: DType,
     block_shape: tuple[int, int] | None,
+    *,
+    zero: bool = False,
+    with_outer: bool = True,
 ) -> BlockScaledTensor:
     """Allocate compact components for a logical matrix or bank."""
     h, w = resolve_block_shape(format, block_shape)
@@ -80,36 +91,16 @@ def _empty_packed(
     values_dtype, scale_dtype, _ = _LAYOUTS[format]
     grid = (*shape[:-2], shape[-2] // h, shape[-1] // w)
     values = _values_shape(format, shape, grid)
-    outer = None
-    if format == DType.NVFP4:
-        alloc = torch.empty if all(shape) else torch.zeros
-        outer = alloc(shape[:-2], dtype=torch.float32, device=device)
+    # An empty NVFP4 matrix still has an outer scale, with no kernel to fill it.
+    alloc = torch.zeros if zero or not all(shape) else torch.empty
     return BlockScaledTensor(
-        torch.empty(values, dtype=values_dtype, device=device),
-        torch.empty(grid, dtype=scale_dtype, device=device),
-        outer,
+        alloc(values, dtype=values_dtype, device=device),
+        alloc(grid, dtype=scale_dtype, device=device),
+        alloc(shape[:-2], dtype=torch.float32, device=device)
+        if format == DType.NVFP4 and with_outer
+        else None,
         format=format,
     )
-
-
-@torch.no_grad()
-def _convert[T: Tensor](
-    src: Tensor,
-    dst: T,
-    *,
-    transpose: bool = False,
-    rounding: RoundingDraws | None = None,
-) -> T:
-    if rounding is not None and rounding.seed.device != src.device:
-        raise ValueError("rounding draws must be on the input device")
-    if not src.numel() or src.is_meta:
-        return dst
-    if src.is_cuda:
-        from .kernels.blockscaled.cuda import convert
-    else:
-        from .kernels.blockscaled.cpu import convert
-    convert(src, dst, transpose, rounding)
-    return dst
 
 
 def _encode(
@@ -123,8 +114,8 @@ def _encode(
     shape = tuple(x.shape)
     if transpose:
         shape = (*shape[:-2], *reversed(shape[-2:]))
-    out = _empty_packed(shape, x.device, DType(format), block_shape)
-    return _convert(x, out, transpose=transpose, rounding=rounding)
+    out = empty_packed(shape, x.device, DType(format), block_shape)
+    return convert(x, out, transpose=transpose, rounding=rounding)
 
 
 class BlockScaledTensor(Tensor):
@@ -170,19 +161,11 @@ class BlockScaledTensor(Tensor):
         _flat: bool = False,
     ) -> Self:
         fmt = DType(format)
-        if scales.ndim not in (2, 3):
-            raise ValueError("expected a matrix or bank of scale grids")
-        height, width = _infer_block_shape(fmt, blocks, scales)
-        shape = (*scales.shape[:-2], scales.size(-2) * height, scales.size(-1) * width)
-        expected = _values_shape(fmt, shape, scales.shape)
+        shape, (height, width) = _infer_layout(fmt, blocks, scales)
         values_dtype, scale_dtype, _ = _LAYOUTS[fmt]
-        if (
-            blocks.shape != expected
-            or blocks.dtype != values_dtype
-            or scales.dtype != scale_dtype
-        ):
+        if blocks.dtype != values_dtype or scales.dtype != scale_dtype:
             raise ValueError(
-                f"{fmt} expects {values_dtype} blocks {expected} and {scale_dtype} scales"
+                f"{fmt} expects {values_dtype} blocks and {scale_dtype} scales"
             )
         if expert_scales is not None:
             if fmt != DType.NVFP4:
@@ -220,7 +203,7 @@ class BlockScaledTensor(Tensor):
     @property
     def block_shape(self) -> tuple[int, int]:
         """Logical rows and columns covered by each scale."""
-        return _infer_block_shape(self.format, self.blocks, self.scales)
+        return _infer_layout(self.format, self.blocks, self.scales)[1]
 
     @classmethod
     def quantize(
@@ -244,7 +227,7 @@ class BlockScaledTensor(Tensor):
             raise ValueError(
                 "expected a matrix or bank and a BF16, FP16 or FP32 output"
             )
-        return _convert(
+        return convert(
             self, torch.empty(self.shape, device=self.device, dtype=dtype or self.dtype)
         )
 
@@ -280,10 +263,9 @@ class BlockScaledTensor(Tensor):
         block_shape: tuple[int, int] | None = None,
     ) -> nn.Parameter:
         """Allocate one frozen checkpoint projection using its logical dimensions."""
-        weight = _empty_packed((experts, rows, cols), device, format, block_shape)
-        if zero:
-            for part in weight.parts:
-                part.zero_()
+        weight = empty_packed(
+            (experts, rows, cols), device, format, block_shape, zero=zero
+        )
         return nn.Parameter(weight, requires_grad=False)
 
     @property
@@ -380,9 +362,7 @@ class BlockScaledTensor(Tensor):
                 or not isinstance(y, cls)
                 or x.format != y.format
                 or x.shape != y.shape
-                or x.blocks.shape != y.blocks.shape
-                or x.scales.shape != y.scales.shape
-                or len(x.parts) != len(y.parts)
+                or [t.shape for t in x.parts] != [t.shape for t in y.parts]
             ):
                 raise ValueError(
                     "copy_ requires matching block-scaled shapes and formats"
@@ -394,23 +374,14 @@ class BlockScaledTensor(Tensor):
             dim = (rest[1] if len(rest) > 1 else 0) % x.ndim
             if dim == x.ndim - 1:
                 raise ValueError("shard block-scaled weights across matrices or rows")
-            blocks = func(x.blocks, rest[0], dim)
-            if dim == x.ndim - 2 and x.block_shape[0] > 1:
-                scales = x.scales.split(
-                    [x._scale_rows(b.size(dim)) for b in blocks], dim
-                )
-            else:
-                scales = func(x.scales, rest[0], dim)
-            outer = x.expert_scales
-            sidecars = (
-                func(outer, rest[0], dim)
-                if outer is not None and dim < outer.ndim
-                else [outer] * len(blocks)
-            )
-            return [
-                cls(*parts, format=x.format)
-                for parts in zip(blocks, scales, sidecars, strict=True)
-            ]
+            # Let ATen validate the sections, then reuse the aligned slice path.
+            shards = []
+            start = 0
+            for block in func(x.blocks, rest[0], dim):
+                stop = start + block.size(dim)
+                shards.append(aten.slice.Tensor(x, dim, start, stop))
+                start = stop
+            return shards
         if func in (aten.slice.Tensor, aten.select.int):
             dim = (rest[0] if rest else 0) % x.ndim
             if dim == x.ndim - 1:
@@ -436,18 +407,17 @@ class BlockScaledTensor(Tensor):
                 *(t[:0] if t.ndim else t for t in x.parts), format=x.format, _flat=True
             )
         if func == aten.new_zeros.default:
-            *prefix, k = rest[0]
-            if not prefix or len(prefix) != x.ndim - 1 or k != x.size(-1):
+            shape = tuple(rest[0])
+            if len(shape) != x.ndim or x.ndim == 1 or shape[-1] != x.size(-1):
                 raise ValueError("expected the same block-scaled input width")
-            parts = [
-                x.blocks.new_zeros((*prefix, *x.blocks.shape[len(prefix) :])),
-                x.scales.new_zeros(
-                    (*prefix[:-1], x._scale_rows(prefix[-1]), x.scales.size(-1))
-                ),
-            ]
-            if x.expert_scales is not None:
-                parts.append(x.expert_scales.new_zeros(prefix[:-1]))
-            return cls(*parts, format=x.format)
+            return empty_packed(
+                shape,
+                x.device,
+                x.format,
+                x.block_shape,
+                zero=True,
+                with_outer=x.expert_scales is not None,
+            )
         # DTensor.full_tensor() gathers on dim 0, then reorders row shards.
         if func == c10d._wrap_tensor_autograd.default:
             return c10d.wait_tensor.default(x)

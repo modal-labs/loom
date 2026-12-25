@@ -9,7 +9,9 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.host_memory import host_writer
+from loom.numerics import DType
 
 from .. import snapshot
 from ..blockscaled import mxfp4_checkpoint_parts
@@ -30,8 +32,9 @@ def _dense(weight: Tensor, scale: Tensor) -> Tensor:
         or scale.shape != (m // 32, n // 32)
     ):
         raise ValueError("Expected 32x32 E4M3 weights and E8M0 scales")
-    tiles = weight.view(m // 32, 32, n // 32, 32).float()
-    return tiles.mul_(scale.float()[:, None, :, None]).view(m, n).bfloat16()
+    return BlockScaledTensor(
+        weight, scale.view(torch.uint8), format=DType.MXFP8
+    ).dequantize()
 
 
 @torch.no_grad()

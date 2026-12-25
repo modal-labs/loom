@@ -13,24 +13,16 @@ from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
+from loom.numerics import DType
+
 from ...autograd import Function, FunctionCtx
-from ...mxfp8 import (
-    _codes,
-    _operand,
-    _power,
-    _scale_index,
-    _scales,
-    cast_weight,
-    weight_layout,
-)
-from ...rounding import RoundingKey, RoundingStream
-from ...triton_utils import next_power_of_2
+from ...blockscaled import MXFP8Buffers, convert
+from ...blockscaled.mxfp8 import activation_parts, operand
+from ...rounding import RoundingKey
 from ..capture import live_moe_rows
-from .blockscaled import NativeMXFP8Weight, validate_projection_inputs
+from .blockscaled import NativePeerWeight, validate_projection_inputs
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -42,143 +34,25 @@ if TYPE_CHECKING:
 
 def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOperand:
     if replicas is None:
-        q, sf, _ = cast_weight(master)
-    else:
+        return convert(
+            master, MXFP8Buffers.empty(master.shape, master.device)
+        ).operand()
 
-        def cast(parts: list[Tensor]) -> None:
-            cast_weight(master, out=parts)
+    def cast(parts: list[Tensor]) -> None:
+        convert(master, MXFP8Buffers(*parts))
 
-        # The same symmetric buffer receives dW, potentially in FP32.
-        q, sf = replicas.stage(
-            "parameters", cast, layout=weight_layout(master), min_bytes=master.nbytes
-        )
-    return _operand(q.mT, sf, -2)
-
-
-@triton.jit
-def _cast_activation(
-    X: tl.tensor,
-    Cu: tl.tensor,
-    LiveRows: tl.tensor,
-    QH: tl.tensor,
-    SH: tl.tensor,
-    QV: tl.tensor,
-    SV: tl.tensor,
-    state: tl.tuple,
-    K: tl.constexpr,
-    X0: tl.constexpr,
-    X1: tl.constexpr,
-    E: tl.constexpr,
-    E_PAD: tl.constexpr,
-    V_SCALE_K: tl.constexpr,
-    HORIZONTAL: tl.constexpr,
-    VERTICAL: tl.constexpr,
-) -> None:
-    # Give each expert disjoint 32-row blocks, including a zero dummy block
-    # for empty experts. The launch size and all index work stay on device.
-    TILES: tl.constexpr = 2 if K % 64 == 0 else 1
-    WIDTH: tl.constexpr = TILES * 32
-    pid = tl.program_id(0)
-    mb, kb = pid // (K // WIDTH), pid % (K // WIDTH) * TILES
-    ex = tl.arange(0, E_PAD)
-    starts = tl.load(Cu + ex, ex < E, 0x7FFFFFFF)
-    expert = tl.sum(((starts // 32 + ex <= mb) & (ex < E)).to(tl.int32), 0) - 1
-    start, end = tl.load(Cu + expert), tl.load(Cu + expert + 1)
-    first = start // 32 + expert
-    row = start + (mb - first) * 32 + tl.arange(0, 32)
-    col = kb * 32 + tl.arange(0, WIDTH)
-    rows = row[:, None].to(tl.int64)
-    # Expert bias can make unused graph rows nonzero. Keep them out of the
-    # last live tile's vertical scale, writing zero codes across the tail.
-    valid = rows < end
-    if LiveRows is not None:
-        live = tl.load(LiveRows).to(tl.int64)
-        valid = valid & (rows < live)
-    x = tl.load(X + rows * X0 + col[None, :] * X1, valid, 0).to(tl.float32)
-    # Preserve one row-major Philox stream per 32x32 tile.
-    tiles = tl.permute(x.reshape(32, TILES, 32), 1, 0, 2)
-    block = (mb.to(tl.int64) * (K // 32) + kb) * (32 * 32 // 16)
-    if HORIZONTAL:
-        h = _power(tl.max(tl.abs(tiles), 2), state is not None)
-        q = _codes(tiles, h[:, :, None], state, block)
-        tl.store(
-            QH + rows * K + col[None, :],
-            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
-            rows < end,
-        )
-        hrow = (start // 128 + expert) * 128 + row - start
-        groups = kb + tl.arange(0, TILES)
-        idx = _scale_index(hrow[:, None], groups[None, :], tl.cdiv(K, 128))
-        tl.store(SH + idx, (tl.trans(h) + 127).to(tl.uint8), row[:, None] < end)
-    if VERTICAL:
-        if HORIZONTAL and state is not None:
-            # Vertical dY starts after the eager horizontal draw range,
-            # including the dummy block reserved for each expert.
-            if LiveRows is not None:
-                block += (live // 32 + E) * (32 * K // 16)
-            else:
-                block += tl.num_programs(0).to(tl.int64) * (32 * WIDTH // 16)
-        v = _power(tl.max(tl.abs(tiles), 1), state is not None)
-        q = _codes(tiles, v[:, None, :], state, block)
-        padded = mb.to(tl.int64) * 32 + tl.arange(0, 32)
-        tl.store(
-            QV + padded[:, None] * K + col[None, :],
-            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
-        )
-        vgroup = (first // 4 + expert) * 4 + mb - first
-        tl.store(
-            SV + _scale_index(col, vgroup, V_SCALE_K),
-            (v.reshape(WIDTH) + 127).to(tl.uint8),
-        )
-
-
-def _activation_parts(
-    x: Tensor,
-    cu: Tensor,
-    horizontal: bool,
-    vertical: bool,
-    key: RoundingKey | None = None,
-    live_rows: Tensor | None = None,
-) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-    m, k = x.shape
-    e = cu.numel() - 1
-    blocks = m // 32 + e
-    scale_v_k = triton.cdiv(blocks, 4) + e - 1
-    scale_h_m = triton.cdiv(m, 128) + e - 1
-    tiles_k = triton.cdiv(k, 128)
-
-    def buffers(rows: int, sm: int, sk: int) -> tuple[Tensor, Tensor]:
-        q = x.new_empty((rows, k), dtype=torch.float8_e4m3fn)
-        return q, _scales((1, sm, sk), x.device)
-
-    qv, sv = buffers(blocks * 32, tiles_k, scale_v_k) if vertical else (None, None)
-    qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
-    state = None
-    if key is not None:
-        state = key.draws(RoundingStream.EXPERT_DY).kernel_args(x.device)
-    _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](
-        x,
-        cu,
-        live_rows,
-        qh,
-        sh,
-        qv,
-        sv,
-        state,
-        k,
-        *x.stride(),
-        e,
-        next_power_of_2(e),
-        scale_v_k,
-        horizontal,
-        vertical,
-        num_warps=1,
+    # The same symmetric buffer receives dW, potentially in FP32.
+    staged = replicas.stage(
+        "parameters",
+        cast,
+        layout=MXFP8Buffers.layout(master.shape),
+        min_bytes=master.nbytes,
     )
-    return qh, sh, qv, sv
+    return MXFP8Buffers(*staged).operand()
 
 
 def _cast_wave(rows: Tensor, cu: Tensor) -> tuple[Tensor, Tensor]:
-    q, scales, _, _ = _activation_parts(rows, cu, True, False)
+    q, scales, _, _ = activation_parts(rows, cu, True, False)
     assert q is not None and scales is not None
     return q, scales.view(torch.float8_e8m0fnu)
 
@@ -193,8 +67,6 @@ class _RoutedInput(NamedTuple):
         self, x: Tensor, cu: Tensor, weights: BlockScaledOperand, peer: PeerPlan
     ) -> Tensor:
         """Publish one packed record per token before peers pull their gate rows."""
-        from loom.numerics import DType
-
         from ..peer.gate import gather_gate_up
         from ..peer.rows import pack_source_rows
 
@@ -205,7 +77,7 @@ class _RoutedInput(NamedTuple):
         return gather_gate_up(
             self.source,
             cu,
-            NativeMXFP8Weight(weights),
+            NativePeerWeight(weights, DType.MXFP8, DType.MXFP8),
             peer,
             self.dest.size(1),
             gather_stream=peer.gather_stream,
@@ -269,21 +141,24 @@ class _Projection(Function):
                 from ..peer.gate import project_mxfp8_waves
 
                 y = project_mxfp8_waves(
-                    x, NativeMXFP8Weight(weights), waves, _cast_wave
+                    x,
+                    NativePeerWeight(weights, DType.MXFP8, DType.MXFP8),
+                    waves,
+                    _cast_wave,
                 )
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
                 if save_vertical:
-                    _, _, vx, vs = _activation_parts(
+                    _, _, vx, vs = activation_parts(
                         x, cu, False, True, live_rows=ctx.live_rows
                     )
             else:
-                qx, sx, vx, vs = _activation_parts(
+                qx, sx, vx, vs = activation_parts(
                     x, cu, True, save_vertical, live_rows=ctx.live_rows
                 )
                 assert qx is not None and sx is not None
                 y = gemm(
-                    _operand(qx, sx, -1),
+                    operand(qx, sx, -1),
                     weights,
                     out=peer.return_rows(x.size(0), master.size(1))
                     if peer is not None and routed is None
@@ -314,7 +189,7 @@ class _Projection(Function):
             )
             return dx, dw, None, None, None
         with torch.cuda.device(grad.device):
-            qy, sy, vy, ys = _activation_parts(
+            qy, sy, vy, ys = activation_parts(
                 grad, cu, need_dx, need_dw, ctx.grad_key, ctx.live_rows
             )
             # Regather consumes the same peer buffer as the upcoming dX.
@@ -322,7 +197,7 @@ class _Projection(Function):
             if need_dw and ctx.regather is not None:
                 assert vx is not None and vs is not None
                 x = ctx.regather(vx, vs)
-                _, _, vx, vs = _activation_parts(
+                _, _, vx, vs = activation_parts(
                     x, cu, False, True, live_rows=ctx.live_rows
                 )
                 del x
@@ -331,7 +206,7 @@ class _Projection(Function):
                 assert master is not None and qy is not None and sy is not None
                 # Recasting a transposed 32x32 tile preserves its codes and scale.
                 dx = gemm(
-                    _operand(qy, sy, -1),
+                    operand(qy, sy, -1),
                     _weight_operand(master.mT, ctx.replicas),
                     out=ctx.plan.return_rows(grad.size(0), ctx.weight_shape[2])
                     if ctx.plan is not None
@@ -348,8 +223,8 @@ class _Projection(Function):
                     + torch.arange(cu.numel(), device=cu.device, dtype=cu.dtype)
                 ) * 32
                 dw = gemm(
-                    _operand(vy.T, ys, -1),
-                    _operand(vx, vs, -2),
+                    operand(vy.T, ys, -1),
+                    operand(vx, vs, -2),
                     cu_seqlens_k=padded,
                     out_dtype=ctx.weight_dtype,
                     tuned=False,

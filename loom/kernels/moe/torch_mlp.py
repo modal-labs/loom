@@ -32,7 +32,7 @@ class ReloadableWeight:
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
-    from .weights.blockscaled import _NativeWeight
+    from .weights.blockscaled import NativePeerWeight
     from .weights.fp8_block import FP8BlockWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
@@ -63,7 +63,9 @@ def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
     return out
 
 
-def is_native_weight(bank: ExpertWeight) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+def is_native_weight(
+    bank: ExpertWeight,
+) -> TypeIs[NativePeerWeight | MXFP8TrainingWeight]:
     return getattr(bank, "native_blockscaled", False)
 
 

@@ -15,14 +15,14 @@ from loom.numerics import DType
 
 if TYPE_CHECKING:
     from loom.kernels.moe.cute_mlp import ExpertWeight
-    from loom.kernels.moe.weights.blockscaled import NativePeerWeight as NativeWeight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
     from loom.kernels.rounding import RoundingKey
     from loom.train import TrainingConfig
 
     from .moe import ExpertBank, RoutedModel
 
-    Pair = tuple[NativeWeight, NativeWeight]
+    Pair = tuple[NativePeerWeight, NativePeerWeight]
 
 
 def _packed(weight: torch.Tensor) -> BlockScaledTensor:
@@ -34,18 +34,14 @@ def _load_projection(
     bank: ExpertBank, *, down: bool
 ) -> BlockScaledTensor | FP8BlockWeight:
     """Read the current parameters, including any fresh FSDP all-gather."""
+    if down:
+        return _packed(bank.down_proj)
     if bank.weight_format != DType.FP8_BLOCK:
-        return _packed(bank.down_proj if down else bank.gate_up_proj)
+        return _packed(bank.gate_up_proj)
 
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
 
-    def fp8(weight: torch.Tensor) -> FP8BlockWeight:
-        packed = _packed(weight)
-        return FP8BlockWeight(packed.blocks, packed.scales)
-
-    if down:
-        return fp8(bank.down_proj)
-    return FP8BlockWeight.from_gate_up(fp8(bank.gate_proj), fp8(bank.up_proj))
+    return FP8BlockWeight.from_gate_up(_packed(bank.gate_proj), _packed(bank.up_proj))
 
 
 def decoded_operands(bank: ExpertBank) -> tuple[ExpertWeight, ExpertWeight]:
@@ -143,20 +139,13 @@ class NativeOperands:
         projection: Callable[[], torch.Tensor],
         activation: DType,
         key: RoundingKey | None,
-    ) -> NativeWeight:
-        from loom.kernels.moe.weights.blockscaled import (
-            NativeMXFP4Weight,
-            prepare_weight,
-        )
+    ) -> NativePeerWeight:
+        from loom.kernels.moe.weights.blockscaled import prepare_weight
 
-        def load() -> NativeWeight:
+        def load() -> NativePeerWeight:
             weight = _packed(projection())
             value = prepare_weight(weight, grad_key=key, activation_format=activation)
-            if (
-                isinstance(value, NativeMXFP4Weight)
-                and value.k_padding
-                and not self.reload
-            ):
+            if value.k_padding and not self.reload:
                 # Keep only the logical checkpoint view of the padded TMA rows.
                 codes = value.forward_operand.qdata.mT.view(torch.uint8)
                 weight.blocks = codes.unflatten(-1, (-1, 16))[

@@ -3,44 +3,12 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
 
 from loom.numerics import DType
 
-from ...activation.gated_mxfp8_backward import _save_preact_mxfp8
+from ...blockscaled.mx_rows import pack_mx_rows
 from ...blockscaled.rows import pack_nvfp4_rows
-from ...mxfp8 import _codes, _power
-from ...triton_utils import next_power_of_2
 from .nvlink import PeerPlan
-
-
-@triton.jit
-def _pack_mxfp8_rows(
-    X: tl.tensor,
-    Packed: tl.tensor,
-    K: tl.constexpr,
-    STRIDE: tl.constexpr,
-    TILE: tl.constexpr,
-    TRAINING: tl.constexpr,
-) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    start = tl.program_id(1) * TILE
-    col = start + tl.arange(0, TILE)
-    x = tl.load(X + row * K + col, col < K, 0)
-    record = Packed + row * STRIDE
-    if TRAINING:
-        # Match the grouped training cast even for NaN and infinity.
-        values = x.to(tl.float32).reshape(TILE // 32, 32)
-        power = _power(tl.max(tl.abs(values), 1))
-        codes = _codes(values, power[:, None]).reshape(TILE)
-        tl.store(record + col, codes.to(tl.uint8, bitcast=True), col < K)
-        group = start // 32 + tl.arange(0, TILE // 32)
-        tl.store(record + K + group, (power + 127).to(tl.uint8), group < K // 32)
-        return
-    even, odd = tl.split(x.reshape(TILE // 2, 2))
-    # Saved preactivations use the same RNE E4M3 pairs and one scale per 32.
-    _save_preact_mxfp8(record, record + K, even, odd, start // 2, K // 2, TILE // 2)
 
 
 def record_layout(k: int, fmt: DType) -> tuple[int, int, int]:
@@ -82,16 +50,9 @@ def pack_source_rows(
             raise ValueError("insufficient peer storage for packed source tokens")
     if not m:
         return records
-    if fmt == DType.MXFP4:
-        from ...blockscaled.mxfp4_rows import encode_mxfp4_rows
-
-        encode_mxfp4_rows(x, records, record_stride=stride)
-    elif fmt == DType.MXFP8:
-        tile = min(2048, next_power_of_2(k))
-        with torch.cuda.device(x.device):
-            _pack_mxfp8_rows[(m, triton.cdiv(k, tile))](
-                x, records, k, stride, tile, mxfp8_training, num_warps=2
-            )
+    if fmt in (DType.MXFP4, DType.MXFP8):
+        fp8 = fmt == DType.MXFP8
+        pack_mx_rows(x, records, stride, fp8=fp8, training=fp8 and mxfp8_training)
     elif fmt == DType.NVFP4:
         pack_nvfp4_rows(x, records, stride)
     else:

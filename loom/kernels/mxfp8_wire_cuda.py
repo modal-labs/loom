@@ -5,12 +5,12 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .mxfp8 import _decode_e8m0, _encode_sr, _power
+from .mxfp8 import decode_e8m0, encode_sr, scale_exponent
 from .rounding import philox
 
 
 @triton.jit
-def _pack_mxfp8_wire(
+def pack_mxfp8_wire(
     x: tl.tensor,
     out: tl.tensor,
     state: tl.tuple,
@@ -27,11 +27,11 @@ def _pack_mxfp8_wire(
     mag = tl.abs(v).to(tl.int32, bitcast=True)
     finite = mag < 0x7F800000
     maximum = tl.max(tl.where(finite, mag, 0).reshape(BLOCK // 32, 32), axis=1)
-    scale = _power(maximum.to(tl.float32, bitcast=True), True) + 127
+    scale = scale_exponent(maximum.to(tl.float32, bitcast=True), True) + 127
     inv = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     z = (v.reshape(BLOCK // 32, 32) * inv[:, None]).reshape(BLOCK)
     if NATIVE_SR:
-        q = _encode_sr(z, state, row * tl.cdiv(n, 16) + start // 16, BLOCK)
+        q = encode_sr(z, state, row * tl.cdiv(n, 16) + start // 16, BLOCK)
     else:
         # Software conversion for GPUs without cvt.rs. The smallest step
         # between E4M3 subnormals is 2^-9.
@@ -52,7 +52,7 @@ def _pack_mxfp8_wire(
 
 
 @triton.jit
-def _reduce_mxfp8_wire(
+def reduce_mxfp8_wire(
     packed: tl.tensor,
     out: tl.tensor,
     n: tl.tensor,
@@ -75,7 +75,7 @@ def _reduce_mxfp8_wire(
             value = step * ((q & 7) + 8 * (exp != 0))
             value = tl.where(q & 128 != 0, -value, value)
             value = tl.where(q & 127 == 127, float("nan"), value)
-        decoded = _decode_e8m0(s, value)
+        decoded = decode_e8m0(s, value)
         if SOURCES == 1:
             acc = decoded
         else:

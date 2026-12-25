@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from .mxfp8 import _decode_e8m0
+from .mxfp8 import decode_e8m0
 
 
 @triton.jit
@@ -35,7 +35,7 @@ def _host_embedding(
     if Scales is not None:
         group = row[:, None] * (WIDTH // 32) + col[None, :] // 32
         code = tl.load(Scales + group, mask, 127)
-        value = value.to(tl.float32) * _decode_e8m0(code)
+        value = value.to(tl.float32) * decode_e8m0(code)
     tl.store(
         Out + i[:, None] * WIDTH + col[None, :],
         value,

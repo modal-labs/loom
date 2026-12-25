@@ -12,7 +12,7 @@ from torch import Tensor
 
 from ..block_scaled_tensor import BlockScaledTensor
 from ..kernels.moe.torch_mlp import ReloadableWeight, is_dense_weight
-from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
+from ..kernels.moe.weights.blockscaled import NativePeerWeight
 from ..kernels.moe.weights.fp8_block import FP8BlockWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
@@ -115,16 +115,18 @@ def _buffer(bank: ExpertWeight) -> ExpertWeight:
     if isinstance(bank, ReloadableWeight):
         bank = bank.load()
     if isinstance(bank, FP8BlockWeight):
-        return FP8BlockWeight.from_parts([_leaf(t) for t in bank.parts])
+        return FP8BlockWeight(*map(_leaf, bank.parts))
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
         return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
-    if isinstance(bank, NativeNVFP4Weight):
-        bank = replace(bank, expert_scales=bank.expert_scales.clone())
-    if isinstance(bank, _NativeWeight):
+    if isinstance(bank, NativePeerWeight):
+        outer = bank.expert_scales
         return replace(
-            bank, forward_operand=_operand(bank.forward_operand), reload=None
+            bank,
+            forward_operand=_operand(bank.forward_operand),
+            expert_scales=outer.clone() if outer is not None else None,
+            reload=None,
         )
     raise TypeError(f"Unsupported E-FSDP graph bank {type(bank).__name__}")
 
@@ -140,14 +142,14 @@ def _copy_bank(dst: ExpertWeight, src: ExpertWeight) -> None:
     elif isinstance(dst, MXFP8TrainingWeight) and isinstance(src, MXFP8TrainingWeight):
         dst.master.copy_(src.master)
     elif (
-        isinstance(dst, _NativeWeight)
-        and isinstance(src, _NativeWeight)
-        and type(src) is type(dst)
+        isinstance(dst, NativePeerWeight)
+        and isinstance(src, NativePeerWeight)
+        and src.weight_format == dst.weight_format
     ):
         dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
-        if isinstance(src, NativeNVFP4Weight):
-            assert isinstance(dst, NativeNVFP4Weight)
+        if src.expert_scales is not None:
+            assert dst.expert_scales is not None
             dst.expert_scales.copy_(src.expert_scales)
     else:
         raise RuntimeError(
@@ -156,7 +158,7 @@ def _copy_bank(dst: ExpertWeight, src: ExpertWeight) -> None:
 
 
 def _loader(bank: ExpertWeight) -> Callable[[], ExpertWeight]:
-    if isinstance(bank, _NativeWeight):
+    if isinstance(bank, NativePeerWeight):
         # Do not retain a gathered projection or its derived scales in autograd.
         return bank.for_backward()
     return lambda: bank
@@ -183,12 +185,15 @@ class ExpertStaging:
             if isinstance(buf, MXFP8TrainingWeight):
                 assert isinstance(bank, MXFP8TrainingWeight)
                 return MXFP8TrainingWeight(buf.master, grad_key=bank.grad_key)
-            if isinstance(buf, _NativeWeight):
-                assert isinstance(bank, _NativeWeight)
-                if isinstance(bank, NativeNVFP4Weight):
-                    assert isinstance(buf, NativeNVFP4Weight)
-                    bank = replace(bank, expert_scales=buf.expert_scales)
-                return replace(bank, forward_operand=buf.forward_operand, reload=None)
+            if isinstance(buf, NativePeerWeight):
+                assert isinstance(bank, NativePeerWeight)
+                assert bank.weight_format == buf.weight_format
+                return replace(
+                    bank,
+                    forward_operand=buf.forward_operand,
+                    expert_scales=buf.expert_scales,
+                    reload=None,
+                )
             return buf
 
         return replace(

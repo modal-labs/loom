@@ -9,6 +9,7 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.numerics import DType
 
 from ..rounding import RoundingDraws
+from . import MXFP8Buffers
 
 
 def _read(src: Tensor, start: int, stop: int, transpose: bool) -> Tensor:
@@ -19,9 +20,7 @@ def _read(src: Tensor, start: int, stop: int, transpose: bool) -> Tensor:
     h, w = src.block_shape
     if transpose:
         # One column of the physical storage holds a group, a pair or one value.
-        width = (
-            32 if src.format == DType.MXFP4 else 2 if src.format == DType.NVFP4 else 1
-        )
+        width = src.size(1) // src.blocks.size(1)
         q = src.blocks[:, start // width : stop // width]
         scale = src.scales[:, start // w : stop // w]
     else:
@@ -36,11 +35,11 @@ def _read(src: Tensor, start: int, stop: int, transpose: bool) -> Tensor:
     m, n = scale.shape
     x = x.reshape(m, h, n, w)
     scale = scale[:, None, :, None]
-    if scale.dtype == torch.uint8:
+    if src.format == DType.MXFP4:
         x = torch.ldexp(x, scale.int() - 127)
-        if src.format == DType.MXFP8:
-            x.masked_fill_(scale == 255, float("nan"))
     else:
+        if src.format == DType.MXFP8:
+            scale = scale.view(torch.float8_e8m0fnu)
         x = x * scale.float()
         if src.expert_scales is not None:
             x = x * src.expert_scales
@@ -48,12 +47,11 @@ def _read(src: Tensor, start: int, stop: int, transpose: bool) -> Tensor:
     return x.mT if transpose else x
 
 
-def _encode(
+def encode_rows(
     x: Tensor,
     dst: BlockScaledTensor,
-    start: int,
-    inverse: Tensor | None,
     draws: Tensor | None,
+    inverse: Tensor | None = None,
 ) -> None:
     h, w = dst.block_shape
     rows, cols = x.shape
@@ -63,11 +61,8 @@ def _encode(
         assert inverse is not None and dst.expert_scales is not None
         scale = (peak / 6 * inverse).clamp_max(448).to(torch.float8_e4m3fn)
         divisor = scale.float() * dst.expert_scales
-        z = torch.where(
-            divisor > 0,
-            blocks / divisor,
-            torch.copysign(torch.zeros_like(blocks), blocks),
-        )
+        z = torch.where(divisor > 0, blocks / divisor, 0.0)
+        z.copysign_(blocks)  # Preserve negative zeros even for all-zero matrices.
     elif dst.format == DType.FP8_BLOCK:
         scale = torch.where(peak == 0, 1.0, peak / 448)
         z = blocks / scale
@@ -82,9 +77,9 @@ def _encode(
         power = torch.where(peak == 0, -127, power.clamp(-127, 127))
         scale = (power + 127).to(torch.uint8)
         z = torch.ldexp(blocks, -power)
-    dst.scales[start // h : (start + rows) // h].copy_(scale[:, 0, :, 0])
+    dst.scales.copy_(scale[:, 0, :, 0])
 
-    out = dst.blocks[start : start + rows]
+    out = dst.blocks
     fp4 = out.dtype == torch.uint8
     z = z.reshape(rows, cols)
     if draws is not None:
@@ -108,11 +103,17 @@ def _encode(
 
 
 def convert(
-    src: Tensor, dst: Tensor, transpose: bool, rounding: RoundingDraws | None
+    src: Tensor,
+    dst: Tensor | MXFP8Buffers,
+    transpose: bool,
+    rounding: RoundingDraws | None,
 ) -> None:
+    if not isinstance(dst, Tensor):
+        raise ValueError("native GEMM buffers require CUDA")
     rows, cols = dst.shape[-2:]
     # Every supported block dimension divides 128, including after transposition.
     step = 128 * max(1, (1 << 20) // (128 * cols))
+    starts = range(0, rows, step)
     for i in range(dst.size(0) if dst.ndim == 3 else 1):
         source = src[i] if src.ndim == 3 else src
         target = dst[i] if dst.ndim == 3 else dst
@@ -121,17 +122,28 @@ def convert(
             # A first pass obtains the shared scale without expanding the entire matrix.
             assert target.expert_scales is not None
             peak = torch.zeros((), dtype=torch.float32, device=src.device)
-            for start in range(0, rows, step):
+            for start in starts:
                 x = _read(source, start, start + step, transpose)
                 peak = torch.maximum(peak, x.abs().amax())
             target.expert_scales.copy_(peak / (448 * 6))
             inverse = torch.where(peak > 0, torch.full_like(peak, 448 * 6) / peak, 0)
-        for start in range(0, rows, step):
+        for start in starts:
             x = _read(source, start, start + step, transpose)
-            if isinstance(target, BlockScaledTensor):
+            out = target[start : start + step]
+            if isinstance(out, BlockScaledTensor):
                 draws = None
                 if rounding is not None:
                     draws = rounding.uniform(x.shape, offset=(i * rows + start) * cols)
-                _encode(x, target, start, inverse, draws)
+                encode_rows(x, out, draws, inverse)
             else:
-                target[start : start + step].copy_(x)
+                out.copy_(x)
+
+
+def decode_fp8(values: Tensor, scales: Tensor, out: Tensor) -> None:
+    """Bound FP32 scratch to 128 rows even on partial checkpoints."""
+    e, n, k = values.shape
+    for expert in range(e):
+        for start in range(0, n, 128):
+            tile = values[expert, start : start + 128]
+            scale = scales[expert, start // 128].float().repeat_interleave(128)
+            out[expert, start : start + 128] = tile.float() * scale[:k]

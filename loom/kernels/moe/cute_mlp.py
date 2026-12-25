@@ -39,16 +39,16 @@ from .torch_mlp import (
     is_native_weight,
     split_weight,
 )
+from .weights.blockscaled import NativePeerWeight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
     from .peer.pipeline import GateWaves
     from .torch_mlp import DecodableWeight
-    from .weights.blockscaled import _NativeWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
-    ExpertWeight = Tensor | DecodableWeight | _NativeWeight | MXFP8TrainingWeight
+    ExpertWeight = Tensor | DecodableWeight | NativePeerWeight | MXFP8TrainingWeight
 
 
 @lru_cache(maxsize=32)
@@ -121,11 +121,11 @@ class _ExpertProjection(Function):
         )
         weights = _values(bank).mT
         if waves and residual is None:
-            from .peer.gate import gate_mm
             from .peer.pipeline import project_waves
+            from .peer.projection import project as project_rows
 
             def project(x: Tensor, local: Tensor, out: Tensor) -> None:
-                gate_mm(x, weights, local, out)
+                project_rows(x, weights, local, out, chunk_rows=x.size(0))
 
             return project_waves(rows, weights.size(-1), waves, project)
         return _project(rows, weights, cu, config, residual)
@@ -585,7 +585,15 @@ def routed_mlp(
         or down_bias is not None
         or bool(gate_waves)
     )
-    if native != is_native_weight(down) or (native and type(gate_up) is not type(down)):
+    if (
+        native != is_native_weight(down)
+        or (native and type(gate_up) is not type(down))
+        or (
+            isinstance(gate_up, NativePeerWeight)
+            and isinstance(down, NativePeerWeight)
+            and gate_up.weight_format != down.weight_format
+        )
+    ):
         raise ValueError("both expert banks must use the same native block-scaled path")
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
@@ -619,11 +627,7 @@ def routed_mlp(
     delta = deltas = down_a = down_b = preactivation = None
     if local_routes is not None:
         from .routing.rows import DispatchRows
-        from .weights.blockscaled import (
-            LocalGateActivation,
-            NativeMXFP8Weight,
-            NativeNVFP4Weight,
-        )
+        from .weights.blockscaled import LocalGateActivation
 
         order, inverse, top_k = local_routes
         if gate_waves is not None or (lora is not None and shared_reduced is None):
@@ -633,7 +637,8 @@ def routed_mlp(
         if (
             lora is None
             and gated
-            and isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
+            and isinstance(gate_up, NativePeerWeight)
+            and gate_up.weight_format in (DType.MXFP8, DType.NVFP4)
             and is_native_weight(down)
             and save_preactivation is not None
             and gate_up_bias is None

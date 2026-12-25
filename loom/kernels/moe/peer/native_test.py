@@ -281,7 +281,6 @@ def _check_peer(
 def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
-    from ..weights.blockscaled import NativeNVFP4Weight
     from .replicas import ReplicaPool, replicate_experts
 
     group = dist.group.WORLD
@@ -306,8 +305,10 @@ def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     try:
         gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
         for bank in (down, gate):
-            assert isinstance(bank, NativeNVFP4Weight)
+            assert isinstance(bank, NativePeerWeight)
+            assert bank.weight_format == bank.activation_format == DType.NVFP4
             restored = bank.for_backward()()
+            assert restored.adjoint_rounding() is None
             assert restored.shape == (6, 256, 128)
             actual = restored.materialize_adjoint()
             for source, result in (

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Self
 
 import torch
 from torch import Tensor
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from ...rounding import RoundingDraws
     from ..peer.pipeline import GateWaves
+    from ..peer.projection import PackedRows
 
 
 def validate_activation_format(weight: DType, activation: DType) -> None:
@@ -94,73 +95,25 @@ def prepare_weight(
         or any(size % 32 for size in bank.shape[-2:])
     ):
         raise ValueError("expected nonempty expert weights with widths divisible by 32")
-    if bank.block_shape[0] != 1:
+    if fmt == DType.MXFP8 and bank.block_shape != (1, 32):
+        bank = bank.packed_cast(DType.MXFP8)
+    elif bank.block_shape[0] != 1:
         raise ValueError("native expert weights require rowwise block scales")
     # Mixed FP8/FP4 MMA unpacks FP4 via TMA in whole 128-column tiles.
     # Scale packing already zero-fills the final partial tile.
     pad = -bank.shape[-1] % 128 if activation != fmt else 0
-    operand = _weight_operand(bank, padding=pad)
-    if fmt == DType.MXFP4:
-        return NativeMXFP4Weight(
-            operand, activation_format=activation, k_padding=pad, grad_key=grad_key
-        )
-    if fmt == DType.NVFP4:
-        if bank.expert_scales is None:
-            raise ValueError("nvfp4 requires one FP32 outer scale per expert")
-        return NativeNVFP4Weight(operand, bank.expert_scales, grad_key=grad_key)
-    return NativeMXFP8Weight(operand, grad_key=grad_key)
-
-
-def _project(
-    x: Tensor,
-    cu: Tensor,
-    w: BlockScaledOperand,
-    expert_scales: Tensor | None = None,
-    *,
-    activation_format: DType | None = None,
-    rounding: RoundingDraws | None = None,
-) -> Tensor:
-    from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
-
-    from ...blockscaled.rows import cast_mxfp8_rows, cast_nvfp4_rows
-    from ...quack import gemm
-
-    if x.size(0) == 0:
-        return x.new_empty((0, w.shape[-1]))
-    if activation_format is None:
-        activation_format = DType(legacy_format_name(w.format))
-    if activation_format == DType.NVFP4:
-        from ..peer.gate import gate_mm
-
-        assert expert_scales is not None
-        values, scales, outer = cast_nvfp4_rows(x.contiguous(), cu, expert_scales)
-        out = x.new_empty((x.size(0), w.shape[-1]))
-        gate_mm(
-            values,
-            w.qdata,
-            cu,
-            out,
-            fmt=DType.NVFP4,
-            scales=scales,
-            weight_scales=w.scale,
-            outer=outer,
-            pipelined=False,
-        )
-        return out
-    if activation_format == DType.MXFP4:
-        from ...blockscaled.mxfp4_rows import cast_mxfp4_rows
-
-        a = cast_mxfp4_rows(x.contiguous(), cu)
-    else:
-        values, scales = cast_mxfp8_rows(
-            x.contiguous(), cu, rounding=rounding, padded_width=w.shape[1]
-        )
-        a = BlockScaledOperand.from_parts(values, scales, "mxfp8_e4m3")
-    return gemm(a, w, cu_seqlens_m=cu, tuned=False)
+    return NativePeerWeight(
+        _weight_operand(bank, padding=pad),
+        fmt,
+        activation,
+        k_padding=pad,
+        expert_scales=bank.expert_scales,
+        grad_key=grad_key,
+    )
 
 
 class _NativeProjectionCtx(FunctionCtx):
-    load_bank: Callable[[], _NativeWeight]
+    load_bank: Callable[[], NativePeerWeight]
     input_width: int
 
 
@@ -170,26 +123,25 @@ class _NativeProjection(Function):
         ctx: _NativeProjectionCtx,
         x: Tensor,
         cu: Tensor,
-        bank: _NativeWeight,
+        bank: NativePeerWeight,
         waves: GateWaves | None,
     ) -> Tensor:
         ctx.save_for_backward(cu)
         ctx.load_bank = bank.for_backward()
         ctx.input_width = x.size(1)
         if waves:
-            if not isinstance(bank, NativeMXFP8Weight):
+            if bank.weight_format != DType.MXFP8:
                 raise ValueError("use the packed FP4 peer plan for FP4 waves")
             from ...blockscaled.rows import cast_mxfp8_rows
             from ..peer.gate import project_mxfp8_waves
 
             return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
-        return _project(
-            x,
-            cu,
-            bank.forward_operand,
-            bank.expert_scales if isinstance(bank, NativeNVFP4Weight) else None,
-            activation_format=bank.activation_format,
-        )
+        from ..peer.projection import project
+
+        out = x.new_empty((x.size(0), bank.shape[1]))
+        if x.size(0):
+            project(bank.pack_rows(x.contiguous(), cu), bank.forward_operand, cu, out)
+        return out
 
     @staticmethod
     def backward(
@@ -198,22 +150,34 @@ class _NativeProjection(Function):
         (cu,) = ctx.saved_tensors
         if not grad.size(0):
             return grad.new_empty((0, ctx.input_width)), None, None, None
-        bank = ctx.load_bank()
-        rounding = bank.activation_rounding()
-        dx = _project(grad, cu, bank.materialize_adjoint(cu=cu), rounding=rounding)
-        return dx, None, None, None
+        return ctx.load_bank().project_adjoint(grad, cu), None, None, None
 
 
 @dataclass(frozen=True)
-class _NativeWeight:
+class NativePeerWeight:
     """GPU-ready block-scaled operands for one frozen [expert, output, input] projection."""
 
-    weight_format: ClassVar[DType]
-    activation_format: DType = field(kw_only=True)
     forward_operand: BlockScaledOperand
+    weight_format: DType
+    activation_format: DType
+    k_padding: int = field(default=0, kw_only=True)
+    expert_scales: Tensor | None = field(default=None, kw_only=True)
+    _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
     grad_key: RoundingKey | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
+
+    def pack_rows(self, x: Tensor, cu: Tensor) -> PackedRows:
+        """Pack activations once for local, scattered or replayed projections."""
+        from ...blockscaled.mx_rows import cast_mxfp4_rows
+        from ...blockscaled.rows import cast_mxfp8_rows, cast_nvfp4_rows
+
+        if self.activation_format == DType.NVFP4:
+            return cast_nvfp4_rows(x, cu, self.expert_scales)
+        if self.activation_format == DType.MXFP4:
+            return cast_mxfp4_rows(x, cu)
+        q, s = cast_mxfp8_rows(x, cu, padded_width=self.forward_operand.shape[1])
+        return q, s, None
 
     def activation_rounding(self) -> RoundingDraws | None:
         if self.grad_key is None:
@@ -226,21 +190,57 @@ class _NativeWeight:
 
     def __post_init__(self) -> None:
         validate_activation_format(self.weight_format, self.activation_format)
+        if (self.expert_scales is not None) != (self.weight_format == DType.NVFP4):
+            raise ValueError("only nvfp4 requires one FP32 outer scale per expert")
         if self.grad_key is not None and self.grad_key.device != self.device:
             raise ValueError(
                 "activation gradient RoundingKey must be on the expert operand device"
             )
 
+    def adjoint_rounding(self) -> RoundingDraws | None:
+        # Replicas use their owner's key for each expert instead of the local key.
+        if (
+            self.weight_format == DType.NVFP4
+            and self.grad_key is not None
+            and self._replica_rounding is None
+        ):
+            return self.grad_key.draws(RoundingStream.ADJOINT_WEIGHT)
+        return None
+
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         """Build a dX operand, optionally restricted to groups with rows in cu."""
-        from ...blockscaled.adjoint import cast_weight_transpose
+        from ...blockscaled import MXFP8Buffers, convert
 
-        return cast_weight_transpose(self.forward_operand, k=self.shape[2], cu=cu)
+        e, n, k = self.shape
+        return convert(
+            self,
+            MXFP8Buffers.empty((e, k, n), self.device),
+            transpose=True,
+            rounding=self.adjoint_rounding(),
+            cu=cu,
+        ).operand()
+
+    def project_adjoint(
+        self, grad: Tensor | tuple[Tensor, Tensor], cu: Tensor
+    ) -> Tensor:
+        """Project BF16 gradients or the MXFP8 rows produced by a fused backward."""
+        from ...blockscaled.mxfp8 import operand
+        from ...blockscaled.rows import cast_mxfp8_rows
+        from ...quack import gemm
+
+        if isinstance(grad, Tensor):
+            if not grad.size(0):
+                return grad.new_empty((0, self.shape[-1]))
+            grad = cast_mxfp8_rows(
+                grad.contiguous(), cu, rounding=self.activation_rounding()
+            )
+        weight = self.materialize_adjoint(cu=cu)
+        return gemm(operand(*grad, -1), weight, cu_seqlens_m=cu, tuned=False)
 
     @property
     def shape(self) -> tuple[int, int, int]:
         e, k, n = self.forward_operand.shape
-        return (e, n, k)
+        return e, n, k - self.k_padding
 
     @property
     def device(self) -> torch.device:
@@ -249,7 +249,8 @@ class _NativeWeight:
     @property
     def storage_bytes(self) -> int:
         op = self.forward_operand
-        return op.qdata.nbytes + op.scale.nbytes
+        outer = 0 if self.expert_scales is None else self.expert_scales.nbytes
+        return op.qdata.nbytes + op.scale.nbytes + outer
 
     def project(
         self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
@@ -257,68 +258,6 @@ class _NativeWeight:
         """Inputs are BF16 [routed rows, K] and int32 E+1 cumulative row offsets."""
         validate_projection_inputs(x, cu, self.shape, self.device)
         return _NativeProjection.apply(x, cu, self, waves)
-
-
-@dataclass(frozen=True)
-class NativeMXFP4Weight(_NativeWeight):
-    """Packed W4A4 or W4A8 forward with a transient MXFP8 dX operand."""
-
-    weight_format = DType.MXFP4
-    activation_format: DType = field(default=DType.MXFP4, kw_only=True)
-    k_padding: int = field(default=0, kw_only=True)
-
-    @property
-    def shape(self) -> tuple[int, int, int]:
-        e, k, n = self.forward_operand.shape
-        return e, n, k - self.k_padding
-
-
-@dataclass(frozen=True)
-class NativeMXFP8Weight(_NativeWeight):
-    """Native W8A8 forward, native MXFP8 dX, frozen base."""
-
-    weight_format = DType.MXFP8
-    activation_format: DType = field(default=DType.MXFP8, kw_only=True)
-
-
-@dataclass(frozen=True)
-class NativeNVFP4Weight(_NativeWeight):
-    """Native W4A4 forward. A key enables independent stochastic casts of dY and Wᵀ."""
-
-    weight_format = DType.NVFP4
-    activation_format: DType = field(default=DType.NVFP4, kw_only=True)
-    expert_scales: Tensor
-    _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
-
-    @property
-    def storage_bytes(self) -> int:
-        return super().storage_bytes + self.expert_scales.nbytes
-
-    def adjoint_rounding(self) -> RoundingDraws:
-        assert self.grad_key is not None
-        return self.grad_key.draws(RoundingStream.ADJOINT_WEIGHT)
-
-    @torch.no_grad()
-    def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        from ...blockscaled.adjoint import cast_weight_transpose
-
-        with torch.profiler.record_function(
-            "Requantize NVFP4 weight transpose to MXFP8"
-        ):
-            reservation = None
-            if self.grad_key is not None and self._replica_rounding is None:
-                reservation = self.adjoint_rounding()
-            return cast_weight_transpose(
-                self.forward_operand,
-                self.expert_scales,
-                cu=cu,
-                rounding=reservation,
-                replica_rounding=self._replica_rounding,
-            )
-
-
-NativeFP4Weight = NativeMXFP4Weight | NativeNVFP4Weight
-NativePeerWeight = NativeFP4Weight | NativeMXFP8Weight
 
 
 class _LocalGateCtx(FunctionCtx[Tensor, Tensor | None, Tensor, Tensor]):
@@ -353,18 +292,13 @@ class LocalGateActivation(Function):
 
     @staticmethod
     def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        from quack.blockscaled.operand import BlockScaledOperand
-
-        from ...activation.gated_mxfp8_backward import _launch_gated_backward
-        from ...quack import gemm
+        from ...activation.gated_mxfp8_backward import launch_gated_backward
         from ..routing.gather import gather_sum
 
         pre, scales, cu, inverse = ctx.saved_tensors
         bank = ctx.load_bank()
-        rounding = bank.activation_rounding()
-        codes, sf = _launch_gated_backward(
-            pre, scales, grad, cu, ctx.activation, rounding
+        packed = launch_gated_backward(
+            pre, scales, grad, cu, ctx.activation, bank.activation_rounding()
         )
-        a = BlockScaledOperand.from_parts(codes, sf, "mxfp8_e4m3")
-        dx = gemm(a, bank.materialize_adjoint(cu=cu), cu_seqlens_m=cu, tuned=False)
+        dx = bank.project_adjoint(packed, cu)
         return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

@@ -175,15 +175,15 @@ def _unpack_scales(sf: torch.Tensor, height: int, width: int) -> torch.Tensor:
 
 
 def test_packed_tokens_match_grouped_cast() -> None:
+    from loom.kernels.blockscaled.mxfp8 import activation_parts
     from loom.kernels.moe.peer.rows import pack_source_rows
-    from loom.kernels.moe.weights.mxfp8_training import _activation_parts
     from loom.numerics import DType
 
     # Include every BF16 encoding, including infinities and NaNs.
     x = torch.arange(65536, device="cuda").short().view(torch.bfloat16).view(512, 128)
     m, k = x.shape
     cu = torch.tensor([0, m], dtype=torch.int32, device=x.device)
-    q, sf, _, _ = _activation_parts(x, cu, True, False)
+    q, sf, _, _ = activation_parts(x, cu, True, False)
     assert q is not None and sf is not None
     packed = pack_source_rows(x, DType.MXFP8, mxfp8_training=True)
     assert torch.equal(packed[:, :k], q.view(torch.uint8))
@@ -191,21 +191,25 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom.kernels.mxfp8 import cast_weight
+    from loom import BlockScaledTensor, DType
+    from loom.kernels.blockscaled import MXFP8Buffers, convert
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
     w[0, 0, 0], w[0, 0, 32] = 464, -465  # Last RNE midpoint and next scale.
-    q, s, st = cast_weight(w, adjoint=True)
+    q, s, st = convert(w, MXFP8Buffers.empty(w.shape, w.device, adjoint=True))
     assert st is not None
-    recast, scales, _ = cast_weight(w.mT)
+    recast, scales, _ = convert(w.mT, MXFP8Buffers.empty(w.mT.shape, w.mT.device))
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
+    compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
+    assert torch.equal(q.view(torch.uint8), compact.blocks.view(torch.uint8))
     n, k = w.shape[1:]
 
     for e in range(2):
         f = _unpack_scales(s[e], n, k)
         t = _unpack_scales(st[e], k, n)
+        assert torch.equal(compact.scales[e], f[::32])
         decoded = q[e].float() * f.view(torch.float8_e8m0fnu).float().repeat_interleave(
             32, dim=1
         )

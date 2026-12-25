@@ -108,7 +108,7 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     from loom._testing import small_gpt_oss_config
     from loom.hardware import training_gpu_family
     from loom.kernels.moe.torch_mlp import _reference_projection, is_native_weight
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
     from loom.models.gpt_oss.packed_test import make_packed
     from loom.models.moe import ExpertBank
 
@@ -131,7 +131,8 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
         def forward(self, x: Tensor, cu: Tensor) -> Tensor:
             down = self.bank.operands()[1]
             if is_native_weight(down):
-                assert isinstance(down, NativeMXFP4Weight)
+                assert isinstance(down, NativePeerWeight)
+                assert down.weight_format == DType.MXFP4
                 self.operand = weakref.ref(down.forward_operand.qdata)
                 return down.project(x, cu)
             return _reference_projection(x, down, cu[1:])

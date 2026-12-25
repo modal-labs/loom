@@ -10,7 +10,6 @@ import cutlass as c
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
-from cutlass.memory import SmemAllocator
 from quack.rounding import philox
 from torch import Tensor
 
@@ -18,14 +17,23 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.numerics import DType
 
 from ..rounding import PHILOX_ROUNDS, RoundingDraws
-from .common import _dispatch, divide, view
+from . import MXFP8Buffers
+from .common import dispatch, divide, reduce_max, sf_offset, view
+from .mxfp8 import mx_scale
 
 
 @cute.jit
 def _read(
-    p: tuple, i: Int64, group: Int32, k: c.Constexpr, layout: c.Constexpr
+    p: tuple,
+    group: Int32,
+    row: Int32,
+    col: Int32,
+    n: c.Constexpr,
+    k: c.Constexpr,
+    layout: c.Constexpr,
 ) -> Float32:
     fmt, h, w, outer = layout
+    i = (Int64(group) * n + row) * k + col
     values, scales, experts = p[0], p[1], p[2]
     if c.const_expr(fmt == "dense"):
         value = Float32(view(values, i, 1)[0])
@@ -42,7 +50,9 @@ def _read(
         if c.const_expr(h == 1):
             offset = i // w
         else:
-            offset = i // (k * h) * (k // w) + i % k // w
+            # A checkpoint may end in a partial 128×128 block.
+            block = Int64(group) * cute.ceil_div(n, h) + row // h
+            offset = block * cute.ceil_div(k, w) + col // w
         s = view(scales, offset, 1)[0]
         if c.const_expr(fmt == "mxfp8" or fmt == "mxfp4"):
             byte = Int32(s) & 0xFF
@@ -55,23 +65,6 @@ def _read(
             if c.const_expr(outer):
                 value = value * view(experts, group, 1)[0]
     return value
-
-
-@cute.jit
-def _reduce_max(x: Float32, lane: Int32, lanes: c.Constexpr) -> Float32:
-    for bit in c.range_constexpr(min(5, lanes.bit_length() - 1)):
-        x = cute.arch.fmax(x, cute.arch.shuffle_sync_bfly(x, offset=1 << bit))
-    if c.const_expr(lanes > 32):
-        smem = SmemAllocator().allocate_tensor(
-            Float32, cute.make_layout(lanes // 32), byte_alignment=4
-        )
-        if lane % 32 == 0:
-            smem[lane // 32] = x
-        cute.arch.sync_threads()
-        x = smem[0]
-        for i in c.range_constexpr(1, lanes // 32):
-            x = cute.arch.fmax(x, smem[i])
-    return x
 
 
 @cute.jit
@@ -98,13 +91,10 @@ def _scale(
         stored = divide(maximum, Float32(448)) if maximum > 0 else Float32(1)
         divisor = stored
     else:
-        bits = maximum.bitcast(Int32)
         if c.const_expr(fmt == "mxfp8"):
-            # Nearest-even accepts 464, whereas SR needs room for both neighbors.
-            threshold = 0x600000 if c.const_expr(sr) else 0x680000
-            byte = max(0, (bits >> 23) - 8 + Int32((bits & 0x7FFFFF) > threshold))
+            byte = mx_scale(maximum.bitcast(Int32), sr, 23)
         else:
-            byte = max(0, (bits >> 23) - 2)
+            byte = max(0, (maximum.bitcast(Int32) >> 23) - 2)
         stored = c.Uint8(byte)
         divisor = Int32(byte << 23 if byte > 0 else 1 << 22).bitcast(Float32)
     return stored, divisor
@@ -166,17 +156,13 @@ def _write(
 @cute.kernel
 def _convert(
     p: tuple,
-    n: c.Constexpr,
-    k: c.Constexpr,
-    src: c.Constexpr,
-    dst: c.Constexpr,
-    transpose: c.Constexpr,
-    sr: c.Constexpr,
+    config: c.Constexpr,
     lanes: c.Constexpr,
     threads: c.Constexpr,
     vec: c.Constexpr,
 ) -> None:
-    fmt, h, w = dst
+    n, k, src, dst, transpose, sr = config
+    fmt, h, w = dst[:3]
     width = n if c.const_expr(transpose) else k
     tiles = n * k // (h * w)
     ctas = cute.ceil_div(tiles, threads // lanes)
@@ -195,21 +181,22 @@ def _convert(
     for step in c.range_constexpr(steps):
         start = (step * lanes + lane) * vec
         for j in c.range_constexpr(vec):
-            if c.const_expr(h == 1 and not transpose):
-                i = base + valid * w + start + j
-            else:
-                r, s = row + start // w, col + start % w + j
-                i = base + s * k + r if c.const_expr(transpose) else base + r * k + s
-            x = _read(p, i, group, k, src)
+            r, s = row + start // w, col + start % w + j
+            if c.const_expr(transpose):
+                r, s = s, r
+            x = _read(p, group, r, s, n, k, src)
             values[step * vec + j] = x
             maximum = cute.arch.fmax(maximum, cute.math.absf(x))
     if c.const_expr(fmt == "dense"):
         if tile < tiles:
             out = cute.make_rmem_tensor(vec, p[3].dtype)
             out.store(values.load().to(p[3].dtype))
-            cute.autovec_copy(out, view(p[3], index * vec, vec))
+            offset = index * vec
+            if c.const_expr(dst[3] != k):
+                offset = (Int64(group) * n + row) * dst[3] + col
+            cute.autovec_copy(out, view(p[3], offset, vec))
     else:
-        maximum = _reduce_max(maximum, lane, lanes)
+        maximum = reduce_max(maximum, lane, lanes)
         if c.const_expr(fmt == "peak"):
             if (tile < tiles) & (lane == 0):
                 view(p[4], index, 1)[0] = maximum
@@ -229,64 +216,176 @@ def _convert(
                     _write(p, frag, offset, divisor, fmt, sr, vec)
 
 
+@cute.kernel
+def _tiled_mxfp8(p: tuple, config: c.Constexpr) -> None:
+    """A warp owns one 32×32 scale, whether stored compactly or in GEMM order."""
+    x, q, scales, adjoint = p
+    n, k, strides, native, both = config
+    se, sn, sk = strides
+    tile, _, e = cute.arch.block_idx()
+    tid, _, _ = cute.arch.thread_idx()
+    tile = tile * 4 + tid // 32
+    lane = tid % 32
+    if tile < (n // 32) * (k // 32):
+        rb, cb = tile // (k // 32), tile % (k // 32)
+        row, col = rb * 32, cb * 32
+        base = Int64(e) * se + row * sn + col * sk
+        values = cute.make_rmem_tensor(32, x.dtype)
+        # Transpose an 8x4 fragment in registers so both the read and
+        # write use contiguous vectors even for a transposed master.
+        if c.const_expr(sk == 1):
+            for i in c.range_constexpr(4):
+                off = base + (lane // 4 + 8 * i) * sn + lane % 4 * 8
+                cute.autovec_copy(view(x, off, 8), view(values.iterator, i * 8, 8))
+        else:
+            height, width = 8, 4
+            r, s = lane % width * height, lane // width * width
+            for i in c.range_constexpr(width):
+                off = base + r * sn + (s + i) * sk
+                for j in c.range_constexpr(height):
+                    values[j * width + i] = view(x, off + j * sn, 1)[0]
+        v = values.load().to(Float32)
+        mx = cute.math.absf(v).reduce(cute.ReductionOp.MAX, Float32(0), 0)
+        peak = reduce_max(mx, lane, 32)
+        byte = mx_scale(peak.bitcast(Int32), False, 23)
+        inv = Int32((254 - byte) << 23).bitcast(Float32)
+        codes = cute.make_rmem_tensor(32, c.Float8E4M3FN)
+        codes.store(((v * 0.0 + v) * inv).to(c.Float8E4M3FN))
+        dst = (Int64(e) * n + row) * k + col
+        if c.const_expr(sk == 1):
+            for i in c.range_constexpr(4):
+                off = dst + (lane // 4 + 8 * i) * k + lane % 4 * 8
+                cute.autovec_copy(view(codes.iterator, i * 8, 8), view(q, off, 8))
+        else:
+            for i in c.range_constexpr(height):
+                off = dst + (r + i) * k + s
+                cute.autovec_copy(
+                    view(codes.iterator, i * width, width), view(q, off, width)
+                )
+        if c.const_expr(native):
+            sf = Int64(e) * cute.ceil_div(n, 128) * cute.ceil_div(k, 128) * 512
+            view(scales, sf + sf_offset(row + lane, cb, k // 32), 1)[0] = c.Uint8(byte)
+            if c.const_expr(both):
+                view(adjoint, sf + sf_offset(col + lane, rb, n // 32), 1)[0] = c.Uint8(
+                    byte
+                )
+        elif lane == 0:
+            view(scales, Int64(e) * (n * k // 1024) + tile, 1)[0] = c.Uint8(byte)
+
+
+@cute.jit
+def _launch_tiled(
+    p: tuple, e: Int32, config: c.Constexpr, stream: cuda.CUstream
+) -> None:
+    n, k = config[:2]
+    _tiled_mxfp8(p, config).launch(
+        grid=(cute.ceil_div(n * k // 1024, 4), 1, e), block=(128, 1, 1), stream=stream
+    )
+
+
 @cute.jit
 def _launch(
     buffers: tuple,
     groups: Int32,
-    n: c.Constexpr,
-    k: c.Constexpr,
-    src: c.Constexpr,
-    dst: c.Constexpr,
-    transpose: c.Constexpr,
-    sr: c.Constexpr,
+    config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
-    fmt, h, w = dst
+    n, k, _, dst, _, _ = config
+    fmt, h, w = dst[:3]
     vec = w if c.const_expr(fmt == "dense") else min(4, w)
     lanes = min(256, h * w // vec)
     threads = max(128, lanes)
     grid = groups * cute.ceil_div(n * k // (h * w), threads // lanes)
-    _convert(buffers, n, k, src, dst, transpose, sr, lanes, threads, vec).launch(
+    _convert(buffers, config, lanes, threads, vec).launch(
         grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream
     )
 
 
+def decode_fp8(values: Tensor, scales: Tensor, out: Tensor) -> None:
+    fmt = DType.FP8_BLOCK
+    if scales.dtype == torch.float8_e8m0fnu:
+        scales, fmt = scales.view(torch.uint8), DType.MXFP8
+    _decode_into((values, scales, None), out, (fmt.value, 128, 128, False))
+
+
+def _decode_into(
+    inputs: tuple[Tensor, Tensor, Tensor | None],
+    dst: Tensor,
+    layout: tuple,
+) -> None:
+    """Decode into regular rows, including paired gate/up output views."""
+    n, k = dst.shape[-2:]
+    stride = dst.stride(-2)
+    if (
+        stride < k
+        or dst.stride(-1) != 1
+        or (dst.ndim == 3 and dst.size(0) > 1 and dst.stride(0) != n * stride)
+    ):
+        raise ValueError("expected a regular grid of contiguous output rows")
+    batch = inputs[0] if dst.ndim == 3 else inputs[0].unsqueeze(0)
+    target = ("dense", 1, 16 if k % 16 == 0 and stride % 16 == 0 else 1, stride)
+    out = dst.as_strided((1,), (1,))
+    buffers = (*inputs, out, None, None, None, None, 0)
+    dispatch(_launch, batch, buffers, (n, k, layout, target, False, False))
+
+
 def convert(
-    src: Tensor, dst: Tensor, transpose: bool, rounding: RoundingDraws | None
+    src: Tensor,
+    dst: Tensor | MXFP8Buffers,
+    transpose: bool,
+    rounding: RoundingDraws | None,
 ) -> None:
     n, k = src.shape[-2:]
     if isinstance(src, BlockScaledTensor):
+        if not isinstance(dst, Tensor):
+            raise ValueError("native MXFP8 training requires a dense master")
         layout = (src.format.value, *src.block_shape, src.expert_scales is not None)
         inputs = (
             src.blocks.contiguous(),
             src.scales.contiguous(),
             src.expert_scales.contiguous() if src.expert_scales is not None else None,
         )
+        if not isinstance(dst, BlockScaledTensor):
+            if transpose:
+                raise ValueError("dequantization preserves the matrix orientation")
+            _decode_into(inputs, dst, layout)
+            return
+    elif isinstance(dst, MXFP8Buffers) or (
+        isinstance(dst, BlockScaledTensor)
+        and dst.block_shape == (32, 32)
+        and rounding is None
+    ):
+        if transpose or rounding is not None:
+            raise ValueError("expected a dense master and nearest rounding")
+        master = src if src.ndim == 3 else src.unsqueeze(0)
+        native = isinstance(dst, MXFP8Buffers)
+        st = dst.adjoint_scales if isinstance(dst, MXFP8Buffers) else None
+        config = (n, k, tuple(master.stride()), native, st is not None)
+        buffers = (master.as_strided((1,), (1,)), dst.blocks, dst.scales, st)
+        dispatch(_launch_tiled, master, buffers, config)
+        return
     else:
         layout = ("dense", 1, 1, False)
         inputs = (src.contiguous(), None, None)
+    assert isinstance(dst, BlockScaledTensor)
     batch = src if src.ndim == 3 else inputs[0].unsqueeze(0)
     args = (n, k, layout)
-    if isinstance(dst, BlockScaledTensor):
-        target = (dst.format.value, *dst.block_shape)
-        peak = None
-        if dst.format == DType.NVFP4:
-            # NVFP4 needs the whole matrix maximum. Reduce compact block maxima
-            # so even a packed transpose never allocates a dense floating copy.
-            maxima = torch.empty_like(dst.scales, dtype=torch.float32)
-            _dispatch(
-                _launch,
-                batch,
-                (*inputs, None, maxima, None, None, None, 0),
-                (*args, ("peak", *dst.block_shape), transpose, False),
-            )
-            peak = maxima.amax((-2, -1))
-        outputs = (dst.blocks.view(torch.uint8), dst.scales, peak, dst.expert_scales)
-    else:
-        target = ("dense", 1, 16 if k % 16 == 0 else 1)
-        outputs = (dst, None, None, None)
+    target = (dst.format.value, *dst.block_shape)
+    peak = None
+    if dst.format == DType.NVFP4:
+        # NVFP4 needs the whole matrix maximum. Reduce compact block maxima
+        # so even a packed transpose never allocates a dense floating copy.
+        maxima = torch.empty_like(dst.scales, dtype=torch.float32)
+        dispatch(
+            _launch,
+            batch,
+            (*inputs, None, maxima, None, None, None, 0),
+            (*args, ("peak", *dst.block_shape), transpose, False),
+        )
+        peak = maxima.amax((-2, -1))
+    outputs = (dst.blocks.view(torch.uint8), dst.scales, peak, dst.expert_scales)
     key = rounding.kernel_args(src.device) if rounding is not None else (None, 0)
-    _dispatch(
+    dispatch(
         _launch,
         batch,
         (*inputs, *outputs, *key),

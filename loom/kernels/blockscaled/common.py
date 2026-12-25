@@ -14,6 +14,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.memory import SmemAllocator
 from torch import Tensor
 
 
@@ -89,6 +90,49 @@ def loadvec(p: cute.Pointer, offset: Int64, n: c.Constexpr) -> cute.Tensor:
     return frag
 
 
+@cute.jit
+def sf_offset(pm: Int64, group: Int32, groups: c.Constexpr) -> Int64:
+    # Physical CUTLASS scale tile [32, 4, 4], including the last partial K tile.
+    return (
+        (pm // 128 * cute.ceil_div(groups, 4) + group // 4) * 512
+        + pm % 32 * 16
+        + pm % 128 // 32 * 4
+        + group % 4
+    )
+
+
+def packed_max(a: Int32, b: Int32) -> Int32:
+    return packed_op("max.xorsign.abs.bf16x2 $0,$1,$2;", a, b)
+
+
+def quant4(a: Int32, b: Int32, inv: Int32, inv_b: Int32 | None = None) -> Int32:
+    return packed_op(
+        "{ .reg .b32 a,b; .reg .b16 lo,hi; mul.rn.bf16x2 a,$1,$3; mul.rn.bf16x2 b,$2,$4;"
+        " cvt.rn.satfinite.e4m3x2.bf16x2 lo,a; cvt.rn.satfinite.e4m3x2.bf16x2 hi,b; mov.b32 $0,{lo,hi}; }",
+        a,
+        b,
+        inv,
+        inv if inv_b is None else inv_b,
+    )
+
+
+@cute.jit
+def reduce_max(x: Float32, lane: Int32, lanes: c.Constexpr) -> Float32:
+    for bit in c.range_constexpr(min(5, lanes.bit_length() - 1)):
+        x = cute.arch.fmax(x, cute.arch.shuffle_sync_bfly(x, offset=1 << bit))
+    if c.const_expr(lanes > 32):
+        smem = SmemAllocator().allocate_tensor(
+            Float32, cute.make_layout(lanes // 32), byte_alignment=4
+        )
+        if lane % 32 == 0:
+            smem[lane // 32] = x
+        cute.arch.sync_threads()
+        x = smem[0]
+        for i in c.range_constexpr(1, lanes // 32):
+            x = cute.arch.fmax(x, smem[i])
+    return x
+
+
 _DTYPES = {
     torch.bfloat16: c.BFloat16,
     torch.float16: c.Float16,
@@ -117,10 +161,10 @@ def _compile(
             else Int64(0)
             for dtype, align in signature
         )
-        return cute.compile(launcher, pointers, Int32(1), *config, cuda.CUstream(0))
+        return cute.compile(launcher, pointers, Int32(1), config, cuda.CUstream(0))
 
 
-def _dispatch(
+def dispatch(
     launcher: Callable,
     x: Tensor,
     buffers: tuple[Tensor | int | None, ...],

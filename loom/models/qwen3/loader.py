@@ -38,11 +38,7 @@ def fp8_model(
         n, k = layer.weight.shape
         if layer.bias is not None or n % 128 or k % 128:
             raise ValueError(f"Unsupported Qwen3 FP8 projection {name}")
-        weight = BlockScaledTensor(
-            torch.empty((n, k), device="meta", dtype=torch.float8_e4m3fn),
-            torch.empty((n // 128, k // 128), device="meta", dtype=torch.float32),
-            format=DType.FP8_BLOCK,
-        )
+        weight = BlockScaledTensor.quantize(layer.weight, DType.FP8_BLOCK)
         model.set_submodule(name, FP8BlockLinear(weight))
     model.requires_grad_(False)
     if device.type != "meta":

@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from typing import TYPE_CHECKING
+
 import cutlass as c
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
-from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
 from loom.numerics import DType
 
 from ..rounding import PHILOX_ROUNDS, RoundingDraws
-from .common import _dispatch, loadvec, packed_op, view
-from .rows import (
-    packed_max,
-    quant4,
-    sf_offset,
-)
+from .common import dispatch, loadvec, packed_max, packed_op, quant4, sf_offset, view
+from .mxfp8 import clean_pair, mx_scale
+
+if TYPE_CHECKING:
+    from ..moe.weights.blockscaled import NativePeerWeight
+    from . import MXFP8Buffers
 
 
 def _decode_pair(q: Int32, scale: Int32, fmt: str, pair: int) -> Int32:
@@ -94,9 +96,7 @@ def _store_rne(
         mask = mask | cute.arch.shuffle_sync_bfly(mask, offset=1, mask=live)
         byte = byte | -((mask >> (lane * 16)) & 1)
         for i in c.range_constexpr(16):
-            x[i] = packed_op(
-                "{ .reg .b32 z; mov.b32 z,0; fma.rn.bf16x2 $0,$1,z,$1; }", x[i]
-            )
+            x[i] = clean_pair(x[i])
     view(osf, dst + lane * 16, 1)[0] = c.Uint8(byte)
     # PRMT transposes two E4M3 pairs into consecutive output rows.
     even = cute.make_rmem_tensor(4, Int32)
@@ -130,7 +130,7 @@ def _store_sr(
     for j in c.range_constexpr(2):
         mag = ((peak >> (16 * j)) & 0x7FFF) << 16
         maximum = mag.bitcast(Float32) * abs(outer)
-        byte = max(0, ((maximum.bitcast(Int32) + 0x1FFFFF) >> 23) - 8)
+        byte = mx_scale(maximum.bitcast(Int32), True, 23)
         inv = Int32((254 - byte) << 23).bitcast(Float32)
         if lane == j:
             view(osf, dst + j * 16, 1)[0] = c.Uint8(byte)
@@ -146,18 +146,10 @@ def _store_sr(
 
 
 @cute.kernel
-def _cast_transpose(
-    p: tuple,
-    n: c.Constexpr,
-    k: c.Constexpr,
-    stride: c.Constexpr,
-    fmt: c.Constexpr,
-    has_cu: c.Constexpr,
-    stochastic: c.Constexpr,
-    home_experts: c.Constexpr,
-    rows: c.Constexpr,
-    group: c.Constexpr,
-) -> None:
+def _cast_transpose(p: tuple, config: c.Constexpr) -> None:
+    n, k, stride, fmt, has_cu, stochastic, home_experts = config
+    rows = 8 if c.const_expr(stochastic) else 16
+    group = 16 if c.const_expr(fmt == "nvfp4") else 32
     q, sf, out, osf, cu, outer, key, stream_id = p
     kb, nb, e = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
@@ -251,65 +243,28 @@ def _cast_transpose(
 
 @cute.jit
 def _launch(
-    p: tuple,
-    experts: Int32,
-    n: c.Constexpr,
-    k: c.Constexpr,
-    stride: c.Constexpr,
-    fmt: c.Constexpr,
-    has_cu: c.Constexpr,
-    stochastic: c.Constexpr,
-    home_experts: c.Constexpr,
-    rows: c.Constexpr,
-    group: c.Constexpr,
-    stream: cuda.CUstream,
+    p: tuple, experts: Int32, config: c.Constexpr, stream: cuda.CUstream
 ) -> None:
-    _cast_transpose(
-        p, n, k, stride, fmt, has_cu, stochastic, home_experts, rows, group
-    ).launch(
+    n, k = config[:2]
+    _cast_transpose(p, config).launch(
         grid=(cute.ceil_div(k, 256), n // 32, experts), block=(128, 1, 1), stream=stream
     )
 
 
-def cast_weight_transpose(
-    weight: BlockScaledOperand,
-    expert_scales: Tensor | None = None,
-    *,
-    k: int | None = None,
-    cu: Tensor | None = None,
-    rounding: RoundingDraws | None = None,
-    replica_rounding: Tensor | None = None,
-) -> BlockScaledOperand:
-    """Cast a frozen MXFP4, MXFP8 or NVFP4 weight directly to its MXFP8 dX operand.
-
-    k excludes TMA padding. If supplied, cu restricts the cast to active experts.
-    NVFP4 can use stochastic rounding with a local key or per-slot owner keys.
-    """
-    fmt = legacy_format_name(weight.format)
-    e, width, n = weight.shape
-    k = width if k is None else k
-    q = weight.qdata.mT.view(torch.uint8)
-    device = q.device
+def cast(
+    bank: NativePeerWeight,
+    dst: MXFP8Buffers,
+    cu: Tensor | None,
+    rounding: RoundingDraws | None,
+) -> None:
+    """Read the forward operand directly, excluding any K padding."""
+    weight = bank.forward_operand
+    fmt = bank.weight_format
+    e, n, k = bank.shape
+    q, sf = weight.qdata.mT.view(torch.uint8), weight.scale
+    expert_scales, replica_rounding = bank.expert_scales, bank._replica_rounding
     nv = fmt == DType.NVFP4
-    group = 16 if nv else 32
-    sf = weight.scale
-    if (
-        fmt not in (DType.MXFP4, DType.MXFP8, DType.NVFP4)
-        or not q.is_cuda
-        or min(e, n, k) <= 0
-        or k % 32
-        or n % 32
-        or weight.quant_dim != -2
-        or (width != k and (fmt != DType.MXFP4 or width != (k + 127) // 128 * 128))
-        or sf.shape
-        != (e, (n + 127) // 128, (k + 4 * group - 1) // (4 * group), 32, 4, 4)
-    ):
-        raise ValueError("invalid block-scaled expert weight or logical width")
-    if nv != (expert_scales is not None) or (
-        expert_scales is not None
-        and (expert_scales.shape != (e,) or expert_scales.dtype != torch.float32)
-    ):
-        raise ValueError("only NVFP4 requires per-expert FP32 scales")
+    device = q.device
     if cu is not None and (cu.shape != (e + 1,) or cu.dtype != torch.int32):
         raise ValueError("expected contiguous int32 offsets for all experts")
     key, stream_id, home_experts = None, 0, 0
@@ -334,29 +289,21 @@ def cast_weight_transpose(
                 tensor.record_stream(stream)
     else:
         sf = sf.view(torch.uint8)
-    out = torch.empty((e, k, n), device=device, dtype=torch.float8_e4m3fn)
-    alloc = torch.zeros if k % 128 or n % 128 or cu is not None else torch.empty
-    scales = alloc(
-        (e, (k + 127) // 128, (n + 127) // 128, 32, 4, 4),
-        device=device,
-        dtype=torch.uint8,
+    config = (
+        n,
+        k,
+        q.size(-1),
+        fmt.value,
+        cu is not None,
+        key is not None,
+        home_experts,
     )
-    _dispatch(
-        _launch,
-        q,
-        (q, sf, out.view(torch.int32), scales, cu, expert_scales, key, stream_id),
-        (
-            n,
-            k,
-            q.size(-1),
-            fmt,
-            cu is not None,
-            key is not None,
-            home_experts,
-            8 if key is not None else 16,
-            group,
-        ),
+    codes = dst.blocks.view(torch.int32)
+    buffers = (q, sf, codes, dst.scales, cu, expert_scales, key, stream_id)
+    scope = (
+        torch.profiler.record_function("Requantize NVFP4 weight transpose to MXFP8")
+        if nv
+        else nullcontext()
     )
-    return BlockScaledOperand.from_parts(
-        out.mT, scales.view(torch.float8_e8m0fnu), "mxfp8_e4m3", quant_dim=-2
-    )
+    with scope:
+        dispatch(_launch, q, buffers, config)

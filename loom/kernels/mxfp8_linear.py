@@ -3,94 +3,13 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
 from ..hardware import training_gpu_family
 from .autograd import Function, FunctionCtx
-from .mxfp8 import _codes, _operand, _power, _scale_index, cast_weight
-from .rounding import RoundingKey, RoundingStream
-
-
-@triton.jit
-def _cast_dense_mxfp8(
-    X: tl.tensor,
-    H: tl.tensor,
-    SH: tl.tensor,
-    V: tl.tensor,
-    SV: tl.tensor,
-    State: tl.tuple,
-    m: tl.tensor,
-    K: tl.constexpr,
-    SX0: tl.constexpr,
-    SX1: tl.constexpr,
-    C: tl.constexpr,
-) -> None:
-    # One load feeds 1×32 blocks for forward/dX and 32×1 blocks for dW.
-    # Both code matrices stay row-major. QuACK accepts strided reduction axes.
-    mb, cb = tl.program_id(0), tl.program_id(1)
-    rows = mb * 32 + tl.arange(0, 32)
-    cols = cb * C + tl.arange(0, C)
-    offsets = rows[:, None].to(tl.int64) * SX0 + cols[None, :] * SX1
-    x = tl.load(X + offsets, rows[:, None] < m, 0).to(tl.float32)
-    out = rows[:, None].to(tl.int64) * K + cols[None, :]
-    first = (mb.to(tl.int64) * (K // C) + cb) * (32 * C // 16)
-    if H is not None:
-        groups = cb * (C // 32) + tl.arange(0, C // 32)
-        xh = tl.reshape(x, (32, C // 32, 32))
-        ph = _power(tl.max(tl.abs(xh), 2), State is not None)
-        qh = _codes(xh, ph[:, :, None], State, first)
-        tl.store(H + out, tl.reshape(qh, (32, C)))
-        tl.store(
-            SH + _scale_index(rows[:, None], groups[None, :], tl.cdiv(K, 128)), ph + 127
-        )
-    if V is not None:
-        if H is not None:
-            first += tl.num_programs(0).to(tl.int64) * (32 * K // 16)
-        pv = _power(tl.max(tl.abs(x), 0), State is not None)
-        qv = _codes(x, pv[None, :], State, first)
-        tl.store(V + out, qv)
-        tl.store(SV + _scale_index(cols, mb, tl.cdiv(m, 128)), pv + 127)
-
-
-def _cast(
-    x: Tensor, horizontal: bool, vertical: bool, key: RoundingKey | None = None
-) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-    m, k = x.shape
-    padded = triton.cdiv(m, 32) * 32
-    state = None
-    if key is not None:
-        state = key.draws(RoundingStream.LINEAR_DY).kernel_args(x.device)
-
-    def buffers(rows: int, cols: int) -> tuple[Tensor, Tensor]:
-        q = torch.empty((padded, k), device=x.device, dtype=torch.float8_e4m3fn)
-        # A partial scale tile may still be read by the last MMA.
-        allocate = torch.zeros if rows % 128 or cols % 128 else torch.empty
-        s = allocate(
-            (triton.cdiv(rows, 128), triton.cdiv(cols, 128), 32, 4, 4),
-            device=x.device,
-            dtype=torch.uint8,
-        )
-        return q, s
-
-    h, sh = buffers(padded, k) if horizontal else (None, None)
-    v, sv = buffers(k, padded) if vertical else (None, None)
-    tile = 128 if k % 128 == 0 else 32
-    _cast_dense_mxfp8[(padded // 32, k // tile)](
-        x,
-        h,
-        sh,
-        v,
-        sv,
-        state,
-        m,
-        k,
-        *x.stride(),
-        tile,
-        num_warps=2 if tile == 128 else 1,
-    )
-    return h, sh, v, sv
+from .blockscaled import MXFP8Buffers, convert
+from .blockscaled.mxfp8 import activation_parts, operand
+from .rounding import RoundingKey
 
 
 class _LinearCtx(
@@ -109,10 +28,12 @@ class _Linear(Function):
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         with torch.cuda.device(x.device):
-            qw, sw, st = cast_weight(weight[None], adjoint=need_dx)
-            qx, sx, vx, sv = _cast(x, True, need_dw)
+            qw, sw, st = convert(
+                weight, MXFP8Buffers.empty(weight.shape, weight.device, adjoint=need_dx)
+            )
+            qx, sx, vx, sv = activation_parts(x, None, True, need_dw)
             assert qx is not None and sx is not None
-            y = gemm(_operand(qx, sx, -1), _operand(qw[0].T, sw, -2), tuned=False)
+            y = gemm(operand(qx, sx, -1), operand(qw[0].T, sw, -2), tuned=False)
         ctx.weight_dtype = weight.dtype
         ctx.grad_key = grad_key
         ctx.save_for_backward(qw if need_dx else None, st, vx, sv)
@@ -129,19 +50,19 @@ class _Linear(Function):
         need_dx, need_dw = ctx.needs_input_grad[:2]
         dx = dw = None
         with torch.cuda.device(dy.device):
-            qy, sy, vy, ys = _cast(dy, need_dx, need_dw, ctx.grad_key)
+            qy, sy, vy, ys = activation_parts(dy, None, need_dx, need_dw, ctx.grad_key)
             if need_dx:
                 assert qy is not None and sy is not None
                 assert qw is not None and st is not None
-                dx = gemm(_operand(qy, sy, -1), _operand(qw[0], st, -2), tuned=False)[
+                dx = gemm(operand(qy, sy, -1), operand(qw[0], st, -2), tuned=False)[
                     : dy.size(0)
                 ]
             if need_dw:
                 assert vy is not None and ys is not None
                 assert vx is not None and sv is not None
                 dw = gemm(
-                    _operand(vy.T, ys, -1),
-                    _operand(vx, sv, -2),
+                    operand(vy.T, ys, -1),
+                    operand(vx, sv, -2),
                     out_dtype=ctx.weight_dtype,
                     tuned=False,
                 )

@@ -33,14 +33,14 @@ def project_down(
 
     from torch.utils.checkpoint import checkpoint
 
-    from .weights.blockscaled import _NativeWeight
+    from .weights.blockscaled import NativePeerWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
     # Replaying from a lossy preactivation changes the router gradient.
     run = partial(checkpoint, use_reentrant=False, preserve_rng_state=False)
-    if isinstance(down, _NativeWeight) and down.reload is not None:
+    if isinstance(down, NativePeerWeight) and down.reload is not None:
         # Borrow the current FSDP all-gather only for the original forward.
-        initial: _NativeWeight | None = down
+        initial: NativePeerWeight | None = down
         reload = down.reload
 
         def packed(x: Tensor) -> Tensor:

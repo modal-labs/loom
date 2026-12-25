@@ -8,58 +8,10 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
+from ..block_scaled_tensor import BlockScaledTensor
 from ..hardware import require_training_gpu, training_gpu_family
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
-from .mxfp8 import _decode_e8m0
-
-
-@triton.jit
-def _dequantize_fp8_block(
-    Values: tl.tensor,
-    Scales: tl.tensor,
-    Out: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    OUT_STRIDE: tl.constexpr,
-    ROWS: tl.constexpr,
-    E8M0: tl.constexpr,
-) -> None:
-    # A program spans part of one checkpoint block, sharing a single scale load.
-    pid = tl.program_id(0)
-    nk: tl.constexpr = tl.cdiv(K, 128)
-    nn: tl.constexpr = tl.cdiv(N, ROWS)
-    expert = (pid // (nn * nk)).to(tl.int64)
-    tile_n, tile_k = (pid // nk) % nn, pid % nk
-    scale_row = expert * tl.cdiv(N, 128) + tile_n // (128 // ROWS)
-    scale = tl.load(Scales + scale_row * nk + tile_k)
-    if E8M0:
-        scale = _decode_e8m0(scale)
-    row = tile_n * ROWS + tl.arange(0, ROWS)
-    col = tile_k * 128 + tl.arange(0, 128)
-    valid = (row[:, None] < N) & (col[None, :] < K)
-    row = expert * N + row[:, None]
-    q = tl.load(Values + row * K + col[None, :], valid).to(tl.float32)
-    tl.store(Out + row * OUT_STRIDE + col[None, :], (q * scale).to(tl.bfloat16), valid)
-
-
-def decode_fp8_block(values: Tensor, scales: Tensor, out: Tensor) -> None:
-    """Decode a matrix or expert bank into BF16, including interleaved rows."""
-    n, k = values.shape[-2:]
-    rows = 16
-    grid = (values.numel() // (n * k) * triton.cdiv(n, rows) * triton.cdiv(k, 128),)
-    e8m0 = scales.dtype == torch.float8_e8m0fnu
-    with torch.cuda.device(values.device):
-        _dequantize_fp8_block[grid](
-            values,
-            scales.view(torch.uint8) if e8m0 else scales,
-            out,
-            n,
-            k,
-            out.stride(-2),
-            rows,
-            e8m0,
-        )
 
 
 @triton.jit
@@ -86,12 +38,6 @@ def _quantize_fp8_rows(
 def fp8_block_compute(device: torch.device) -> DType:
     """PyTorch supports FP32 block scales for FP8 GEMMs on Hopper."""
     return DType.FP8_BLOCK if training_gpu_family(device) == "hopper" else DType.BF16
-
-
-def _bf16_weight(values: Tensor, scales: Tensor) -> Tensor:
-    weight = torch.empty_like(values, dtype=torch.bfloat16)
-    decode_fp8_block(values, scales, weight)
-    return weight
 
 
 def _hopper_mm(x: Tensor, w: Tensor, sw: Tensor) -> Tensor:
@@ -124,9 +70,10 @@ class FP8BlockMatmul(Function):
 
     @staticmethod
     def forward(
-        ctx: FunctionCtx[Tensor, Tensor], x: Tensor, values: Tensor, scales: Tensor
+        ctx: FunctionCtx[Tensor, Tensor], x: Tensor, weight: BlockScaledTensor
     ) -> Tensor:
-        n, k = values.shape
+        values, scales = weight.parts
+        n, k = weight.shape
         if (
             not x.is_cuda
             or x.device != values.device
@@ -143,13 +90,11 @@ class FP8BlockMatmul(Function):
         if fp8_block_compute(x.device) == DType.FP8_BLOCK:
             with torch.cuda.device(x.device):
                 return _hopper_mm(x, values, scales)
-        return F.linear(x, _bf16_weight(values, scales))
+        return F.linear(x, weight.dequantize())
 
     @staticmethod
-    def backward(
-        ctx: FunctionCtx[Tensor, Tensor], dy: Tensor
-    ) -> tuple[Tensor, None, None]:
+    def backward(ctx: FunctionCtx[Tensor, Tensor], dy: Tensor) -> tuple[Tensor, None]:
         # No gradient quantization. Materialize just this projection's weight
         # for dX and let the GEMM release the scratch space immediately.
-        values, scales = ctx.saved_tensors
-        return dy @ _bf16_weight(values, scales), None, None
+        weight = BlockScaledTensor(*ctx.saved_tensors, format=DType.FP8_BLOCK)
+        return dy @ weight.dequantize(), None

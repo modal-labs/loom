@@ -79,9 +79,8 @@ class RoundingDraws:
         seed = int(self.seed.item()) ^ self.stream_id
         mask = (1 << 32) - 1
         start, skip = divmod(offset, 4)
-        block = torch.arange(
-            start, start + (skip + n + 3) // 4, dtype=torch.int64, device="cpu"
-        )
+        stop = (offset + n + 3) // 4
+        block = torch.arange(start, stop, dtype=torch.int64, device="cpu")
         a, b = block & mask, block >> 32
         c = d = torch.zeros_like(a)
         k0, k1 = seed & mask, (seed >> 32) & mask

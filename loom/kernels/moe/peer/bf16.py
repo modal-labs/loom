@@ -57,7 +57,7 @@ class BF16GateUp(Function):
         plan: NativePeerPlan,
         bias: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
-        from .gate import gate_mm
+        from .projection import project as project_rows
 
         route = plan.route
         if low.size(1):
@@ -73,7 +73,14 @@ class BF16GateUp(Function):
         weight = _values(bank).mT
 
         def project(chunk: Tensor, offsets: Tensor, out: Tensor) -> None:
-            gate_mm(chunk, weight, offsets, out, bias=bias, pipelined=waves is not None)
+            project_rows(
+                chunk,
+                weight,
+                offsets,
+                out,
+                bias=bias,
+                chunk_rows=chunk.size(0) if waves is not None else None,
+            )
 
         if waves is not None and rows.size(0):
             pre = project_waves(rows, weight.size(-1), waves, project)

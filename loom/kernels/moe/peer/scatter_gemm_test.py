@@ -28,7 +28,7 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
     from quack.gemm_config import default_config
 
     from loom.kernels.moe.cute_mlp import _project
-    from loom.kernels.moe.peer.scatter_gemm import scatter_bf16
+    from loom.kernels.moe.peer.scatter_gemm import scatter
 
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(767)
@@ -56,7 +56,7 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
         ref = ref + residual
     valid = slots >= 0
     expected[slots[valid].long()] = ref[valid]
-    scatter_bf16(rows, cu, w, slots, out, residual, bias)
+    scatter(rows, cu, w, slots, out, residual, bias)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
@@ -65,8 +65,7 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
 def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
     rows: int, hidden: int
 ) -> None:
-    from loom.kernels.moe.peer.mxfp8_scatter import scatter_input_grad
-    from loom.kernels.moe.weights.blockscaled import _project
+    from loom.kernels.moe.peer.scatter_gemm import scatter_input_grad
 
     torch.manual_seed(18469)
     device = torch.device("cuda", torch.cuda.current_device())
@@ -84,9 +83,7 @@ def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
     valid = slots >= 0
     out = torch.full((capacity, hidden), 42.0, device=device, dtype=grad.dtype)
     expected = out.clone()
-    expected[slots[valid].long()] = _project(grad, cu, bank.materialize_adjoint())[
-        valid
-    ]
+    expected[slots[valid].long()] = bank.project_adjoint(grad, cu)[valid]
     scatter_input_grad(grad, cu, bank, slots, out)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
@@ -95,14 +92,12 @@ def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
 def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
     from unittest.mock import Mock
 
-    from loom.kernels.moe.peer.blockscaled_scatter import (
-        scatter_down,
-        scatter_packed_down,
-    )
     from loom.kernels.moe.peer.mxfp8_gather import gather_down_grad
-    from loom.kernels.moe.peer.mxfp8_scatter import scatter_input_grad
     from loom.kernels.moe.peer.nvlink import PeerPlan
-    from loom.kernels.moe.weights.blockscaled import _project
+    from loom.kernels.moe.peer.scatter_gemm import (
+        scatter,
+        scatter_input_grad,
+    )
 
     torch.manual_seed(721)
     m, n, k, e, topk = 263, 160, 352, 4, 3
@@ -117,7 +112,7 @@ def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
     bias = torch.randn(e, n, device=x.device, dtype=x.dtype)
     residual = torch.randn(m, n, device=x.device, dtype=x.dtype)
     out = x.new_full((capacity, n), -17)
-    packed = scatter_down(x, cu, bank, slots, out, residual, bias=bias)
+    packed = scatter(x, cu, bank, slots, out, residual, bias=bias)
     assert packed is not None
     expected = (
         bank.project(x, cu)
@@ -125,7 +120,7 @@ def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
         + residual
     )
     replay = torch.empty_like(expected)
-    scatter_packed_down(packed, cu, bank, None, replay, residual, bias)
+    scatter(packed, cu, bank, None, replay, residual, bias)
     assert torch.equal(replay, expected)
     assert torch.equal(out[slots[valid]], expected[valid])
 
@@ -140,7 +135,7 @@ def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
     expected_dy = (grad[slots // topk] * weights[slots, None]).to(x.dtype)
     expected_dy[~valid] = 0
     assert torch.equal(dy, expected_dy)
-    assert torch.equal(dx, _project(dy, cu, bank.materialize_adjoint()))
+    assert torch.equal(dx, bank.project_adjoint(dy, cu))
     peer = x.new_full((capacity, k), -17)
     scatter_input_grad(dy, cu, bank, slots, peer)
     assert torch.equal(peer[slots[valid]], dx[valid])

@@ -105,7 +105,7 @@ def test_packed_experts_use_transient_bf16(
 
 @pytest.mark.gpu(sm=(100, 103))
 def test_blackwell_packed_experts_use_w4a8() -> None:
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
 
     model = _packed_model().to("cuda")
     model.configure_training(TrainingConfig())
@@ -126,9 +126,11 @@ def test_blackwell_packed_experts_use_w4a8() -> None:
     assert precision["weight_decode"] == "native_blockscaled_mma"
     assert precision["projection_backend"] == "cute_blockscaled_grouped_mm"
     for projection, weight in ((gate_up, bank.gate_up_proj), (down, bank.down_proj)):
-        assert isinstance(projection, NativeMXFP4Weight)
-        assert isinstance(weight, BlockScaledTensor)
+        assert isinstance(projection, NativePeerWeight)
+        assert projection.weight_format == DType.MXFP4
         assert projection.activation_format == DType.MXFP8
+        assert projection.adjoint_rounding() is None
+        assert isinstance(weight, BlockScaledTensor)
         assert projection.shape == weight.shape
         assert projection.forward_operand.qdata.data_ptr() == weight.blocks.data_ptr()
     torch.testing.assert_close(bank.state_dict(), original, rtol=0, atol=0)

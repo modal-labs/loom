@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
@@ -7,12 +9,35 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.rounding import RoundingDraws, RoundingKey, RoundingStream
 from loom.numerics import DType
 
+if TYPE_CHECKING:
+    from quack.blockscaled.operand import BlockScaledOperand
+
 pytestmark = pytest.mark.gpu(sm=(100, 103))
+
+
+def _adjoint(
+    weight: BlockScaledOperand,
+    outer: torch.Tensor | None,
+    *,
+    rounding: RoundingDraws | None = None,
+    replica_rounding: torch.Tensor | None = None,
+) -> BlockScaledOperand:
+    from loom.kernels.blockscaled import MXFP8Buffers, convert
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
+
+    bank = NativePeerWeight(
+        weight,
+        DType.NVFP4,
+        DType.NVFP4,
+        expert_scales=outer,
+        _replica_rounding=replica_rounding,
+    )
+    dst = MXFP8Buffers.empty(weight.shape, bank.device)
+    return convert(bank, dst, transpose=True, rounding=rounding).operand()
 
 
 @pytest.mark.parametrize("n,k", [(32, 32), (160, 224), (256, 384)])
 def test_requantized_nvfp4_adjoint_matches_reference_bytes(n: int, k: int) -> None:
-    from loom.kernels.blockscaled.adjoint import cast_weight_transpose
     from loom.kernels.moe.weights.blockscaled import _weight_operand
 
     gen = torch.Generator(device="cuda").manual_seed(6583)
@@ -30,7 +55,7 @@ def test_requantized_nvfp4_adjoint_matches_reference_bytes(n: int, k: int) -> No
     outer = torch.tensor([0.0, 0.000341, 2.75], device="cuda")
     bank = BlockScaledTensor(values, scales, outer, format=DType.NVFP4)
     ref = _weight_operand(BlockScaledTensor.quantize(bank.dequantize().mT, DType.MXFP8))
-    actual = cast_weight_transpose(_weight_operand(bank), outer)
+    actual = _adjoint(_weight_operand(bank), outer)
     assert actual.shape == ref.shape
     assert actual.qdata.stride() == ref.qdata.stride()
     assert torch.equal(actual.qdata.view(torch.uint8), ref.qdata.view(torch.uint8))
@@ -43,7 +68,6 @@ def test_requantized_nvfp4_adjoint_matches_reference_bytes(n: int, k: int) -> No
 def test_weight_stochastic_rounding_replay_and_probability() -> None:
     from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
 
-    from loom.kernels.blockscaled.adjoint import cast_weight_transpose
     from loom.kernels.moe.weights.blockscaled import _weight_operand
 
     n, k = 64, 4096
@@ -56,14 +80,12 @@ def test_weight_stochastic_rounding_replay_and_probability() -> None:
     bank = _weight_operand(BlockScaledTensor(values, scales, outer, format=DType.NVFP4))
     key = RoundingKey(0xA987654398765432, "cuda", rank=13)
     stream = RoundingStream.ADJOINT_WEIGHT
-    first = cast_weight_transpose(bank, outer, rounding=key.draws(stream))
-    second = cast_weight_transpose(
-        bank, outer, rounding=key.site("other").draws(stream)
-    )
+    first = _adjoint(bank, outer, rounding=key.draws(stream))
+    second = _adjoint(bank, outer, rounding=key.site("other").draws(stream))
     assert not torch.equal(
         first.qdata.view(torch.uint8), second.qdata.view(torch.uint8)
     )
-    replay = cast_weight_transpose(bank, outer, rounding=key.draws(stream))
+    replay = _adjoint(bank, outer, rounding=key.draws(stream))
     assert torch.equal(first.qdata.view(torch.uint8), replay.qdata.view(torch.uint8))
     assert torch.equal(first.scale.view(torch.uint8), replay.scale.view(torch.uint8))
     exp = unpack_scale_blocked_to_2d(first.scale.view(torch.uint8), k, n // 32)
@@ -80,7 +102,6 @@ def test_weight_stochastic_rounding_replay_and_probability() -> None:
 def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> None:
     from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
 
-    from loom.kernels.blockscaled.adjoint import cast_weight_transpose
     from loom.kernels.moe.weights.blockscaled import _weight_operand
 
     n, k = 64, 128
@@ -89,15 +110,15 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
     outer = torch.tensor([456.0], device="cuda")
     bank = _weight_operand(BlockScaledTensor(values, scales, outer, format=DType.NVFP4))
     rounding = RoundingKey(47321, "cuda").draws(RoundingStream.ADJOINT_WEIGHT)
-    nearest = cast_weight_transpose(bank, outer)
+    nearest = _adjoint(bank, outer)
     assert (nearest.qdata.float() == 448).all()
     assert (
         unpack_scale_blocked_to_2d(nearest.scale.view(torch.uint8), k, n // 32) == 127
     ).all()
-    reference = cast_weight_transpose(bank, outer, rounding=rounding)
+    reference = _adjoint(bank, outer, rounding=rounding)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        replay = cast_weight_transpose(bank, outer, rounding=rounding)
+        replay = _adjoint(bank, outer, rounding=rounding)
     graph.replay()
     assert torch.equal(
         replay.qdata.view(torch.uint8), reference.qdata.view(torch.uint8)
@@ -112,7 +133,6 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
 
 @pytest.mark.parametrize("n,k", [(96, 160), (128, 256)])
 def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
-    from loom.kernels.blockscaled.adjoint import cast_weight_transpose
     from loom.kernels.blockscaled.rows import cast_mxfp8_rows
     from loom.kernels.moe.weights.blockscaled import _weight_operand
 
@@ -128,7 +148,7 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
     rounding = RoundingKey(0xFEDCBA9876543210, "cuda", rank=3).draws(
         RoundingStream.ADJOINT_WEIGHT
     )
-    actual = cast_weight_transpose(_weight_operand(bank), outer, rounding=rounding)
+    actual = _adjoint(_weight_operand(bank), outer, rounding=rounding)
 
     # CuTe consumes four words across consecutive quartets. The weight cast
     # consumes the same four words across alternating rows of each eight-row group.
@@ -150,7 +170,6 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
 
 
 def test_replica_rounding_uses_both_halves_of_the_owner_key() -> None:
-    from loom.kernels.blockscaled.adjoint import cast_weight_transpose
     from loom.kernels.moe.weights.blockscaled import _weight_operand
 
     # Home and guest have identical low words. The high word must still change
@@ -165,13 +184,28 @@ def test_replica_rounding_uses_both_halves_of_the_owner_key() -> None:
     packed = BlockScaledTensor.quantize(w.expand(2, -1, -1), DType.NVFP4)
     operand = _weight_operand(packed)
     keys = torch.tensor([73, (1 << 63) + 73], device="cuda", dtype=torch.uint64)
-    result = cast_weight_transpose(operand, packed.expert_scales, replica_rounding=keys)
+    result = _adjoint(operand, packed.expert_scales, replica_rounding=keys)
     home, guest = result.qdata.view(torch.uint8)
     assert not torch.equal(home, guest)
     single = BlockScaledTensor.quantize(w, DType.NVFP4)
-    expected = cast_weight_transpose(
+    expected = _adjoint(
         _weight_operand(single),
         single.expert_scales,
         rounding=RoundingDraws(keys[1:], 0),
     )
     assert torch.equal(guest, expected.qdata[0].view(torch.uint8))
+
+
+@pytest.mark.parametrize("block", [(32, 32), (32, 1)])
+def test_prepare_reblocks_mxfp8(block: tuple[int, int]) -> None:
+    from loom.kernels.moe.weights.blockscaled import prepare_weight
+
+    x = torch.randn(2, 96, 160, device="cuda")
+    source = BlockScaledTensor.quantize(x, DType.MXFP8, block_shape=block)
+    rowwise = BlockScaledTensor.quantize(
+        source.dequantize(dtype=torch.float32), DType.MXFP8
+    )
+    actual = prepare_weight(source).forward_operand
+    ref = prepare_weight(rowwise).forward_operand
+    assert torch.equal(actual.qdata.view(torch.uint8), ref.qdata.view(torch.uint8))
+    assert torch.equal(actual.scale.view(torch.uint8), ref.scale.view(torch.uint8))

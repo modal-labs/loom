@@ -88,7 +88,7 @@ def _project(input: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tenso
             raise ValueError("Packed linear requires a bias-free FP8 block weight")
         from ..kernels.fp8_block import FP8BlockMatmul
 
-        return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
+        return FP8BlockMatmul.apply(input, weight)
     if bias is not None:
         return linear_batch_invariant(input, weight, bias)
     # Narrow gates (e.g. GDN decay and beta) have the same geometry as

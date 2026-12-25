@@ -64,7 +64,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
 
 def test_nvfp4_rounding_survives_operand_reload() -> None:
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
 
     model = _tiny_model("kimi")
     bank = model.expert_banks()[0]
@@ -82,9 +82,12 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
             return_value="blackwell",
         ):
             for operand in bank.operands():
-                assert isinstance(operand, NativeNVFP4Weight)
+                assert isinstance(operand, NativePeerWeight)
                 for weight in (operand, operand.for_backward()()):
-                    assert isinstance(weight, NativeNVFP4Weight)
+                    assert (
+                        weight.weight_format == weight.activation_format == DType.NVFP4
+                    )
+                    assert (weight.adjoint_rounding() is not None) == stochastic
                     assert (weight.grad_key is None) == (bank.grad_key is None)
 
 
