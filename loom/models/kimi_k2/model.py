@@ -53,7 +53,7 @@ class Layer(nn.Module):
         layout: TokenLayout,
         routing: LayerRouting,
     ) -> Tensor:
-        update, _ = self.self_attn(self.input_layernorm(x), layout)
+        update = self.self_attn(self.input_layernorm(x), layout)[0]
         x = x + update
         hidden = self.post_attention_layernorm(x)
         update = (

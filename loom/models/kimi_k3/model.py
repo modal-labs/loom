@@ -111,7 +111,7 @@ class Layer(nn.Module):
             rows, attention_layout = layout.attention_input(hidden)
             update, routes.attention = self.self_attn(
                 rows, attention_layout, routes.attention
-            )
+            )[:2]
             update = layout.to_contiguous(update)
         if self.new_block:
             blocks = (*blocks, x)

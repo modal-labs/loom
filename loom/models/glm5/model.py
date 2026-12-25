@@ -115,7 +115,7 @@ class Layer(nn.Module):
             update = self.self_attn(hidden, layout, states=routing.recurrent)
         else:
             rows, attention_layout = layout.attention_input(hidden)
-            update, routing.attention, kv = self.self_attn.forward_with_kv(
+            update, routing.attention, kv = self.self_attn(
                 rows,
                 attention_layout,
                 routing.attention,

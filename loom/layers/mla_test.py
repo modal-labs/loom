@@ -170,7 +170,7 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False, window: int = 0) -
 
     def forward(t: Tensor) -> tuple[Tensor, Tensor | None]:
         nonlocal cached
-        out, cached, kv = layers[0].forward_with_kv(t, layout, cached)
+        out, cached, kv = layers[0](t, layout, cached)
         return out, kv
 
     with _deterministic_training():
@@ -179,14 +179,15 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False, window: int = 0) -
                 full_heads, _ = forward(local)
             layers[0].checkpoint_heads = True
         y, prefix_kv = checkpoint(forward, local, use_reentrant=False)
+        assert (prefix_kv is not None) == sparse
         if not sparse:
             torch.testing.assert_close(y, full_heads, rtol=0, atol=0)
         if window:
-            out, shared, _ = layers[0].forward_with_kv(
+            out, shared, _ = layers[0](
                 y, layout, cached, prefix_kv=prefix_kv, window=window
             )
         else:
-            out, shared = layers[1](y, layout, cached)
+            out, shared, _ = layers[1](y, layout, cached)
         assert (cached is not None) == sparse
         assert shared is cached
         dx, *grads = torch.autograd.grad(out, (local, *params), dy[:, part])

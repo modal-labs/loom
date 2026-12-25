@@ -345,23 +345,13 @@ class MLA(nn.Module):
         layout: TokenLayout,
         indices: Tensor | None = None,
         *,
-        rotary: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        out, indices, _ = self.forward_with_kv(x, layout, indices, rotary=rotary)
-        return out, indices
-
-    def forward_with_kv(
-        self,
-        x: Tensor,
-        layout: TokenLayout,
-        indices: Tensor | None = None,
-        *,
         prefix_kv: Tensor | None = None,
         window: int = 0,
         rotary: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        """Return local rotated latents for reuse by another sparse attention pass.
+        """Return the output, selected indices and local rotated KV latents.
 
+        Dense attention returns None for both indices and latents.
         With prefix_kv, attend jointly to the earlier pass's selected keys and
         a causal window of the current pass. Only the local latents need to
         survive between passes, including when the layer is checkpointed.
