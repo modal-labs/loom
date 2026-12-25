@@ -10,17 +10,18 @@ from torch import Tensor
 from ..autograd import Function, FunctionCtx
 
 
-def supports_streams(hidden: Tensor, streams: int) -> bool:
+def checked_stream_width(streams: int, hidden_size: int) -> int:
     # Each program covers one complete token without padding either axis.
-    width = hidden.size(-1)
-    return (
-        hidden.is_cuda
-        and hidden.dtype == torch.bfloat16
-        and hidden.numel() > 0
-        and 0 < streams <= width <= 16384
-        and streams & (streams - 1) == 0
-        and width & (width - 1) == 0
-    )
+    width = streams * hidden_size
+    if not (
+        0 < streams <= width <= 16384
+        and streams.bit_count() == hidden_size.bit_count() == 1
+    ):
+        raise ValueError(
+            "Residual stream count and hidden size must be positive powers of two "
+            f"with a total width at most 16384, got {streams} x {hidden_size}"
+        )
+    return width
 
 
 @triton.jit
@@ -93,12 +94,19 @@ class _Inject(Function):
 def inject(hidden: Tensor, update: Tensor, gates: Tensor | None) -> Tensor:
     """Write the same update back to each residual stream with its own gate."""
     assert gates is not None
+    width = checked_stream_width(gates.size(-1), update.size(-1))
     if (
-        supports_streams(hidden, gates.size(-1))
+        hidden.numel() == 0
+        or hidden.shape != (*update.shape[:-1], width)
+        or hidden.shape[:-1] != gates.shape[:-1]
+    ):
+        raise ValueError(
+            f"Incompatible residual shapes {hidden.shape}, {update.shape}, {gates.shape}"
+        )
+    if (
+        hidden.is_cuda
         and hidden.device == update.device == gates.device
-        and hidden.dtype == update.dtype == gates.dtype
-        and hidden.shape[:-1] == update.shape[:-1] == gates.shape[:-1]
-        and hidden.size(-1) == gates.size(-1) * update.size(-1)
+        and hidden.dtype == update.dtype == gates.dtype == torch.bfloat16
     ):
         return _Inject.apply(
             hidden.contiguous(), update.contiguous(), gates.contiguous()

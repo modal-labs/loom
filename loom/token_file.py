@@ -308,17 +308,6 @@ def file_microbatches(
     return batches
 
 
-def _equalize_calls(spans: list[tuple[int, int]], calls: int) -> list[tuple[int, int]]:
-    result = []
-    splits = calls - len(spans)
-    for start, stop in spans:
-        cut = min(splits, stop - start - 1)
-        result.extend((i, i + 1) for i in range(start, start + cut))
-        result.append((start + cut, stop))
-        splits -= cut
-    return result
-
-
 def _pack_boundaries(offsets: list[int], cap: int, world_size: int) -> list[int]:
     """Choose contiguous packs globally, with equal numbers of calls per rank."""
     docs = len(offsets) - 1
@@ -348,73 +337,15 @@ def _pack_boundaries(offsets: list[int], cap: int, world_size: int) -> list[int]
     return [*cuts, docs]
 
 
-def _pack_sizes(
-    lengths: Sequence[int],
-    widths: Sequence[int],
-    cap: int,
-    world_size: int,
-    rank: int,
-    alignment: int,
-) -> tuple[int, ...]:
-    if (
-        len(lengths) == 0
-        or len(lengths) != len(widths)
-        or any(n < 2 or w < n for w, n in zip(widths, lengths, strict=True))
-    ):
-        raise ValueError(
-            "packing requires a physical width covering each real document"
-        )
-    if alignment < 1 or world_size < 1 or not 0 <= rank < world_size:
-        raise ValueError("invalid pack alignment, world size or rank")
-    sizes = aligned_document_lengths(widths, alignment)
-    cap -= cap % alignment
-    if max(sizes) > cap:
-        raise ValueError(
-            f"--microbatch-tokens must fit the longest document ({max(sizes)}) "
-            f"after rounding the cap down to a multiple of {alignment}"
-        )
-    if len(sizes) < world_size:
-        raise ValueError(
-            "packing requires at least one document per data-parallel rank"
-        )
-    return sizes
-
-
-def pack_file_rows(
-    lengths: Sequence[int],
-    widths: Sequence[int],
-    cap: int,
-    world_size: int,
-    rank: int,
-    *,
-    alignment: int = 1,
-) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]], tuple[int, int]]:
-    """Pack the ordered batch globally, then give each DP rank contiguous packs."""
-    sizes = _pack_sizes(lengths, widths, cap, world_size, rank, alignment)
-    offsets = list(accumulate(sizes, initial=0))
-    cuts = _pack_boundaries(offsets, cap, world_size)
-    if not cuts:
-        raise ValueError(
-            "packed rank shards cannot provide equal nonempty backward-call counts within the budget; change --microbatch-tokens or world size"
-        )
-    calls = (len(cuts) - 1) // world_size
-    start = rank * calls
-    bounds = cuts[start : start + calls + 1]
-    spans = list(pairwise(bounds))
-    return (
-        [tuple(lengths[a:b]) for a, b in spans],
-        [tuple(sizes[a:b]) for a, b in spans],
-        (bounds[0], bounds[-1]),
-    )
-
-
 def _balanced_packs(
-    sizes: tuple[int, ...], cap: int, world_size: int
+    sizes: tuple[int, ...],
+    cap: int,
+    world_size: int,
+    offsets: list[int],
+    cuts: list[int],
 ) -> list[list[int]] | None:
     # Never increase the call count or the sum of concurrent peak widths
     # relative to the existing ordered partition.
-    offsets = list(accumulate(sizes, initial=0))
-    cuts = _pack_boundaries(offsets, cap, world_size)
     hi = len(sizes) // world_size
     cost = (offsets[-1], hi + 1)
     if cuts:
@@ -469,6 +400,28 @@ def plan_packed_batches(
 ]:
     """Balance simultaneous packs unless an explicit adapter order was supplied."""
 
+    if (
+        len(lengths) == 0
+        or len(lengths) != len(widths)
+        or any(n < 2 or w < n for w, n in zip(widths, lengths, strict=True))
+    ):
+        raise ValueError(
+            "packing requires a physical width covering each real document"
+        )
+    if alignment < 1 or world_size < 1 or not 0 <= rank < world_size:
+        raise ValueError("invalid pack alignment, world size or rank")
+    sizes = aligned_document_lengths(widths, alignment)
+    cap -= cap % alignment
+    if max(sizes) > cap:
+        raise ValueError(
+            f"--microbatch-tokens must fit the longest document ({max(sizes)}) "
+            f"after rounding the cap down to a multiple of {alignment}"
+        )
+    if len(sizes) < world_size:
+        raise ValueError(
+            "packing requires at least one document per data-parallel rank"
+        )
+
     def align(pack: tuple[int, ...]) -> tuple[int, ...]:
         # Keep pack membership fixed. Limit extra masked rows to 1/64 of
         # the pack so short documents do not pay for whole recurrent chunks.
@@ -480,9 +433,11 @@ def plan_packed_batches(
         tokens = sum(pack)
         return padded if sum(padded) <= min(cap, tokens + tokens // 64) else pack
 
+    # Preserve contiguous source order unless balancing reduces concurrent work.
+    offsets = list(accumulate(sizes, initial=0))
+    cuts = _pack_boundaries(offsets, cap, world_size)
     if world_size > 1 and document_order is None:
-        sizes = _pack_sizes(lengths, widths, cap, world_size, rank, alignment)
-        packs = _balanced_packs(sizes, cap - cap % alignment, world_size)
+        packs = _balanced_packs(sizes, cap, world_size, offsets, cuts)
         if packs is not None:
             local = packs[rank::world_size]
             order = [i for pack in local for i in pack]
@@ -492,7 +447,17 @@ def plan_packed_batches(
                 (0, len(order)),
                 order,
             )
-    layout, physical, bounds = pack_file_rows(
-        lengths, widths, cap, world_size, rank, alignment=alignment
+
+    if not cuts:
+        raise ValueError(
+            "packed rank shards cannot provide equal nonempty backward-call counts within the budget; change --microbatch-tokens or world size"
+        )
+    calls = (len(cuts) - 1) // world_size
+    start = rank * calls
+    bounds = cuts[start : start + calls + 1]
+    return (
+        [tuple(lengths[a:b]) for a, b in pairwise(bounds)],
+        [align(sizes[a:b]) for a, b in pairwise(bounds)],
+        (bounds[0], bounds[-1]),
+        document_order,
     )
-    return layout, [align(pack) for pack in physical], bounds, document_order

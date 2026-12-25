@@ -33,7 +33,6 @@ def _sum_shared_grads(grads: list[Tensor], group: dist.ProcessGroup) -> None:
 def _check_peer(
     dev: torch.device,
     *,
-    align_experts: bool = False,
     mixed: bool = False,
     biased: NativeFormat | None = None,
     mx4_input: DType = DType.MXFP4,
@@ -69,7 +68,6 @@ def _check_peer(
             lora_rank=32 if mixed else r,
             compute=DType(biased) if biased else None,
             mxfp8_training=False if biased else None,
-            align_experts=align_experts,
         ),
     )
     plan = prepared._peer
@@ -342,7 +340,7 @@ def _worker(rank: int, store: str) -> None:
         _check_peer(dev, biased="mxfp4")
         _check_peer(dev, biased="mxfp4", mx4_input=DType.MXFP8)
         _check_peer(dev, biased="nvfp4")
-        _check_peer(dev, mixed=True, align_experts=True)
+        _check_peer(dev, mixed=True)
     finally:
         dist.destroy_process_group()
 
@@ -532,9 +530,7 @@ def _check_duplicate_pulls(dev: torch.device) -> None:
     group = dist.group.WORLD
     assert group is not None
     rank = group.rank()
-    plan = prepare_peer_plan(
-        group, dev, max_rows=16, max_width=272, max_slots=32, max_routes=32
-    )
+    plan = prepare_peer_plan(group, dev, max_rows=16, max_width=272, max_slots=32)
     tokens = torch.arange(16 * 272, device=dev).view(16, 272).bfloat16()
     rows = tokens if rank == 0 else -tokens
     x, low = rows.split([256, 16], dim=1)

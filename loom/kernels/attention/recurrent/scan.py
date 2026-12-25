@@ -256,13 +256,11 @@ def delta_rule(
                 return restore(
                     CuDNNGDP.apply(q, k, v, g, beta, num_householder, cu, peers, pre)
                 )
-        if pre is not None or peers is not None:
+        if pre is not None and peers is None:
             from .gdp import GDP
 
             return restore(
-                GDP.apply(
-                    q, k, v, g, beta, num_householder, cu, cpu, peers, context, pre
-                )
+                GDP.apply(q, k, v, g, beta, num_householder, cu, cpu, context, pre)
             )
         from fla.ops.gated_delta_product import chunk_gated_delta_product as run
 

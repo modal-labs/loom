@@ -218,10 +218,6 @@ class _LinearFactors(nn.Module):
         if not rank:
             self.requires_grad_(False)
 
-    @property
-    def lora_alpha(self) -> int:
-        return self.rank
-
     def active_weights(self, *, padded_rank: int = 0) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
         return (

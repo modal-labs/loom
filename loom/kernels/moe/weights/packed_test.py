@@ -194,8 +194,6 @@ def test_ragged_forward_and_input_adjoint(fmt: str, seed: int, limit: float) -> 
     pytest.importorskip("quack")
     from torch.nn import functional as F
 
-    from loom.kernels.moe.peer.pipeline import stage_waves
-
     rng = torch.Generator(device="cuda").manual_seed(seed)
 
     def noise(*shape: int) -> torch.Tensor:
@@ -220,9 +218,6 @@ def test_ragged_forward_and_input_adjoint(fmt: str, seed: int, limit: float) -> 
     if fmt == "nvfp4":
         expected = _nvfp4_forward(x, weight, cu)
     else:
-        # Split both active experts across waves with an empty expert between them.
-        waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
-        assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
         actual = bank.materialize_adjoint()
         ref = prepare_weight(adjoint).forward_operand
         assert torch.equal(
@@ -314,7 +309,7 @@ def test_fused_gates_and_adjoint_at_saturation(
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize(
-    "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu"]
+    "activation", ["softcapped_swiglu", "swiglu", "clipped_swiglu", "clamped_swiglu"]
 )
 def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> None:
     from loom.kernels.activation.gated import _GatedNVFP4, gated_activation
@@ -328,6 +323,11 @@ def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> No
         ).requires_grad_()
         for width in (2 * k, k, k)
     )
+    # Cross both up bounds after adding LoRA. Only the positive gate is capped.
+    with torch.no_grad():
+        pre[0, :8].zero_()
+        gate[0, :4] = gate.new_tensor([15, 15, -15, 10])
+        up[0, :4] = up.new_tensor([15, -15, 15, -10])
     cu = torch.tensor([0, 117, 117, m], device="cuda", dtype=torch.int32)
     expert_scales = torch.tensor([0.75, 1.25, 0.25], device="cuda")
     expected = gated_activation(pre, gate, up, activation=activation)

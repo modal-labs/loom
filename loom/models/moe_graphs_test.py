@@ -147,7 +147,7 @@ def test_peer_graphs_match_eager(peer_store: str, case: str) -> None:
     "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
 )
 def test_local_qwen_lora_replay(policy: ActivationCheckpointing) -> None:
-    """Bias-free experts fuse the down residual or the entire local MLP."""
+    """Replay the fused LoRA down residual under both checkpoint policies."""
     torch.manual_seed(123)
     device = torch.device("cuda", torch.cuda.current_device())
     model = _tiny_model("qwen").to(device=device, dtype=torch.bfloat16)

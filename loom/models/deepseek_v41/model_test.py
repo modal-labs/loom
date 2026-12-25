@@ -306,9 +306,8 @@ def _check_latents(rank: int, group: dist.ProcessGroup) -> None:
         target = rows[:, 130:].detach().requires_grad_()
         actual = run(rows, layout)
         solo = ContiguousShard(group, layout.cp.position_ids[:, 130:], rank * 518, 1036)
-        expected = run(
-            target, TokenLayout(PackedDocuments.single(1036, target.device), solo)
-        )
+        document = PackedDocuments.from_lengths((1036,), target.device)
+        expected = run(target, TokenLayout(document, solo))
         delta = torch.randn_like(actual)
         (packed_grad,) = torch.autograd.grad(actual, rows, delta)
         (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])

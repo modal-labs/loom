@@ -14,7 +14,6 @@ from loom.token_file import (
     RaggedRows,
     file_microbatches,
     load_token_file,
-    pack_file_rows,
     plan_file_batches,
     plan_packed_batches,
     plan_ragged_batches,
@@ -335,8 +334,8 @@ def test_pack_rows_preserves_padding_boundaries_and_equal_replica_calls(
     capacity = 0
     targets = 0
     for rank in range(world):
-        layout, physical, (start, stop) = pack_file_rows(
-            lengths, widths, 9, world, rank
+        layout, physical, (start, stop), _ = plan_packed_batches(
+            lengths, widths, 9, world, rank, document_order=range(len(lengths))
         )
         batches = file_microbatches(
             rows, layout, start, 64, "cpu", packed_widths=physical, pad_token_id=63
@@ -415,13 +414,14 @@ def test_cp_pack_aligns_each_document_and_masks_only_padding_and_boundaries(
     rows = _ragged_rows(lengths)
     seen, calls, count, targets = [], [], 0, 0
     for rank in range(dp):
-        layout, physical, (start, _) = pack_file_rows(
+        layout, physical, (start, _), _ = plan_packed_batches(
             lengths,
             lengths,
             17,
             dp,
             rank,
             alignment=4,
+            document_order=range(len(lengths)),
         )
         batches = file_microbatches(
             rows,
@@ -453,9 +453,9 @@ def test_cp_pack_aligns_each_document_and_masks_only_padding_and_boundaries(
 
 def test_packing_rejects_oversized_documents_and_impossible_call_counts() -> None:
     with pytest.raises(ValueError, match="longest document"):
-        pack_file_rows([9], [9], 11, 1, 0, alignment=4)
+        plan_packed_batches([9], [9], 11, 1, 0, alignment=4)
     with pytest.raises(ValueError, match="equal nonempty"):
-        pack_file_rows([6] * 3, [6] * 3, 10, 2, 0)
+        plan_packed_batches([6] * 3, [6] * 3, 10, 2, 0)
 
 
 def test_packed_pad_to_longest_applies_before_cp_alignment() -> None:
@@ -471,7 +471,7 @@ def test_packed_pad_to_longest_applies_before_cp_alignment() -> None:
         pad_to_longest=True,
     )
     assert widths == [5, 5, 5]
-    docs, physical, _ = pack_file_rows(lengths, widths, 12, 1, 0, alignment=4)
+    docs, physical, _, _ = plan_packed_batches(lengths, widths, 12, 1, 0, alignment=4)
     assert docs == [(3,), (5,), (4,)]
     assert physical == [(8,), (8,), (8,)]
 

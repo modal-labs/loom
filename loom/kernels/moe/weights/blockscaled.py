@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ...rounding import RoundingDraws
-    from ..peer.pipeline import GateWaves
     from ..peer.projection import PackedRows
 
 
@@ -124,18 +123,10 @@ class _NativeProjection(Function):
         x: Tensor,
         cu: Tensor,
         bank: NativePeerWeight,
-        waves: GateWaves | None,
     ) -> Tensor:
         ctx.save_for_backward(cu)
         ctx.load_bank = bank.for_backward()
         ctx.input_width = x.size(1)
-        if waves:
-            if bank.weight_format != DType.MXFP8:
-                raise ValueError("use the packed FP4 peer plan for FP4 waves")
-            from ...blockscaled.rows import cast_mxfp8_rows
-            from ..peer.gate import project_mxfp8_waves
-
-            return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
         from ..peer.projection import project
 
         out = x.new_empty((x.size(0), bank.shape[1]))
@@ -146,11 +137,11 @@ class _NativeProjection(Function):
     @staticmethod
     def backward(
         ctx: _NativeProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, None, None, None]:
+    ) -> tuple[Tensor | None, None, None]:
         (cu,) = ctx.saved_tensors
         if not grad.size(0):
-            return grad.new_empty((0, ctx.input_width)), None, None, None
-        return ctx.load_bank().project_adjoint(grad, cu), None, None, None
+            return grad.new_empty((0, ctx.input_width)), None, None
+        return ctx.load_bank().project_adjoint(grad, cu), None, None
 
 
 @dataclass(frozen=True)
@@ -252,12 +243,10 @@ class NativePeerWeight:
         outer = 0 if self.expert_scales is None else self.expert_scales.nbytes
         return op.qdata.nbytes + op.scale.nbytes + outer
 
-    def project(
-        self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
-    ) -> Tensor:
+    def project(self, x: Tensor, cu: Tensor) -> Tensor:
         """Inputs are BF16 [routed rows, K] and int32 E+1 cumulative row offsets."""
         validate_projection_inputs(x, cu, self.shape, self.device)
-        return _NativeProjection.apply(x, cu, self, waves)
+        return _NativeProjection.apply(x, cu, self)
 
 
 class _LocalGateCtx(FunctionCtx[Tensor, Tensor | None, Tensor, Tensor]):

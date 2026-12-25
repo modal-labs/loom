@@ -26,10 +26,11 @@ if TYPE_CHECKING:
 
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
-    from .gpt_oss import GptOss, gpt_oss_config
+    from .gpt_oss import GptOss
+    from .gpt_oss.checkpoint import PRESETS
 
     torch.manual_seed(305)
-    config = gpt_oss_config("gpt-oss-20b")
+    config = PRESETS["gpt-oss-20b"].config()
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
     config.num_hidden_layers = 2
     config.layer_types = ["sliding_attention", "full_attention"]

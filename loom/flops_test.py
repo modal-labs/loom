@@ -10,8 +10,8 @@ from loom.flops import FlopBatch, FlopCount
 from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
-from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
-from loom.train import Trainer, batch_flop_count
+from loom.models.gpt_oss import GptOss
+from loom.train import Trainer, TrainingConfig, batch_flop_count
 
 
 def visible_pairs(lengths: Sequence[int], window: int | None = None) -> int:
@@ -119,7 +119,7 @@ def test_packed_reference_metadata() -> None:
         layer.mlp.experts = make_experts(
             model.backbone.config, packed=True, device="meta"
         )
-    configure_gpt_oss_training(model)
+    model.configure_training(TrainingConfig())
     assert model.backbone.layers[0].mlp.experts.forward.__func__ is ExpertBank.forward
     assert (
         model.expert_precision(pretrained=True)["weight_decode"]

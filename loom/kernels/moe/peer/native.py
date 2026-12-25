@@ -39,7 +39,7 @@ from .nvlink import (
     use_grouped_pulls,
 )
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS
-from .placement import Placement, row_bound
+from .placement import Placement
 from .projection import PackedRows
 from .rows import pack_source_rows
 from .scatter_gemm import scatter, scatter_input_grad
@@ -63,7 +63,6 @@ class NativePeerPlan:
     projection_stream: torch.cuda.Stream
     compute: DType | None = None
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
-    align_experts: bool = False
     save_preactivation: DType | None = None
     replay_down: bool = True
     checkpoint_routes: bool = False
@@ -131,8 +130,6 @@ def prepare_native_peer_moe(
     experts_per_rank: int,
     rank: int,
     mxfp8_training: bool | None = None,
-    align_experts: bool = False,
-    gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
     compute: DType | None = None,
 ) -> NativePeerPlan:
     """Allocate scratch for one NVLink fabric and a bounded incoming row count.
@@ -144,9 +141,7 @@ def prepare_native_peer_moe(
     """
     if min(tokens, topk, experts_per_rank, rank, hidden) < 1 or hidden % 32 or rank % 8:
         raise ValueError("expected positive dimensions, H % 32 == 0, rank % 8 == 0")
-    if gate_chunk_rows is not None and gate_chunk_rows < 1:
-        raise ValueError("gate_chunk_rows must be positive or None")
-    capacity = row_bound(tokens * topk, experts_per_rank, 128 if align_experts else 1)
+    capacity = tokens * topk
     if capacity >= 2**31:
         raise ValueError("incoming expert rows must fit signed int32 offsets")
     if device.index is None:
@@ -164,17 +159,12 @@ def prepare_native_peer_moe(
         group,
         device,
         max_rows=staging,
-        max_routes=capacity,
         max_width=width,
-        max_slots=tokens * topk,
+        max_slots=capacity,
     )
     slots = None
     if can_scatter:
-        # Padded experts can exceed the number of physical return slots.
-        rows_per_peer = max(
-            tokens * topk, triton.cdiv(capacity, dist.get_world_size(group))
-        )
-        slots = PeerSlots(group, device, rows_per_peer, hidden)
+        slots = PeerSlots(group, device, capacity, hidden)
     return NativePeerPlan(
         route,
         slots,
@@ -185,8 +175,6 @@ def prepare_native_peer_moe(
         rank,
         torch.cuda.Stream(device),
         compute=compute,
-        align_experts=align_experts,
-        gate_chunk_rows=gate_chunk_rows,
         # Avoid another NVLink exchange for small batches. At 512 MiB per
         # buffer, two saved route tensors already cost 40 GiB over 40 layers.
         # All ranks must decide from the same workspace capacity.
@@ -376,31 +364,26 @@ def _replay_down_grad(
         if residual is not None
         else grad.new_empty((source.numel(), plan.hidden))
     )
-    if source.numel():
-        # Staging dY fences the previous peer accesses. Reuse the idle local
-        # return slots for W2 replay until the barrier after the score dots.
-        _, owner = plan.slots.buffers()
-        values = (
-            owner[: source.numel()]
-            if source.numel() <= owner.size(0)
-            else torch.empty_like(dy)
-        )
-        rows: Tensor | PackedRows = operand
-        if scales is not None:
-            rows = operand, scales, outer
-        elif isinstance(bank, NativePeerWeight):
-            rows = gated_activation(operand, activation=ctx.activation)
-        scatter(
-            rows,
-            cu,
-            bank,
-            None,
-            values,
-            residual,
-            bias.detach() if bias is not None else None,
-        )
-        del rows
-        gather_dy(route, source, plan.topk, dy, values=values)
+    # Staging dY fences the previous peer accesses. Reuse the idle local
+    # return slots for W2 replay until the barrier after the score dots.
+    _, owner = plan.slots.buffers()
+    values = owner[: source.numel()]
+    rows: Tensor | PackedRows = operand
+    if scales is not None:
+        rows = operand, scales, outer
+    elif isinstance(bank, NativePeerWeight):
+        rows = gated_activation(operand, activation=ctx.activation)
+    scatter(
+        rows,
+        cu,
+        bank,
+        None,
+        values,
+        residual,
+        bias.detach() if bias is not None else None,
+    )
+    del rows
+    gather_dy(route, source, plan.topk, dy, values=values)
     route.synchronize()
     ds = (
         route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
@@ -479,8 +462,8 @@ class _PeerDown(Function):
             # A frozen expert needs only the original packed input for dScores.
             # The non-gated latent experts have a much narrower output, so
             # saving their BF16 output is cheaper than keeping the packed input.
-            # Empty owners have no packed operand but must join the same exchanges.
-            replay = None, None, None, bias, *(packed or (act, None, None))
+            assert packed is not None
+            replay = None, None, None, bias, *packed
         plan.route.synchronize()
         # Even a frozen router can propagate score gradients to earlier adapters.
         # Either keep each unweighted output or regenerate it from the gate/up save.

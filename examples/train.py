@@ -289,13 +289,10 @@ def main() -> None:
         args.lr = 1e-3 if args.lora_rank else 1e-5
     if args.lora_rank:
         args.train_attn = args.train_attn is not False
+        args.train_mlp = args.train_mlp is not False
         args.train_unembed = args.train_unembed is not False
-        if args.train_mlp is None:
-            args.train_mlp = preset.supports_mlp_lora
         if not (args.train_attn or args.train_mlp or args.train_unembed):
             parser.error("Enable at least one LoRA target")
-        if args.train_mlp and not preset.supports_mlp_lora:
-            parser.error(f"{args.model} does not support MLP LoRA")
     else:
         if not preset.supports_full_finetuning:
             parser.error(f"{args.model} requires LoRA")

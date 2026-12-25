@@ -112,7 +112,7 @@ def pack_kv(k: Tensor, v: Tensor, lengths: tuple[int, ...], fused: bool) -> Tens
     if _use_cuda_layout(k, fused):
         from .gather_layout import pack
 
-        return pack((k, v), ((0, local),), (local,), max_len, False)
+        return pack(k, v, max_len)
     wire = torch.cat((k.transpose(0, 1), v.transpose(0, 1)), dim=-1)
     if local < max_len:
         wire = torch.cat((wire, wire.new_zeros((max_len - local, *wire.shape[1:]))))
@@ -123,17 +123,12 @@ def arrange_kv(
     received: Tensor,
     lengths: tuple[int, ...],
     layout: ContextLayout,
-    fused: bool,
     documents: tuple[int, ...] | None = None,
 ) -> Tensor:
     """Place received KV rows in chronological order and trim uneven-rank padding."""
     max_len = max(lengths)
     if layout == ContextLayout.CONTIGUOUS and min(lengths) == max_len:
         return received
-    if documents is None and _use_cuda_layout(received, fused):
-        from .gather_layout import arrange
-
-        return arrange(received, lengths, layout == ContextLayout.ZIGZAG)
     rank_rows = received.unflatten(0, (len(lengths), max_len))
     return torch.cat(
         [rank_rows[r, s : s + n] for r, s, n in _ownership(lengths, layout, documents)]
@@ -150,10 +145,16 @@ def pack_kv_grads(
 ) -> Tensor:
     """Sum local query contributions in token-owner order for reduce-scatter."""
     world, max_len = len(lengths), max(lengths)
-    if documents is None and len(spans) <= 2 and _use_cuda_layout(grads[0], fused):
+    if (
+        layout == ContextLayout.CONTIGUOUS
+        and len(spans) == 1
+        and _use_cuda_layout(grads[0], fused)
+    ):
         from .gather_layout import pack
 
-        return pack(grads, spans, lengths, max_len, layout == ContextLayout.ZIGZAG)
+        return pack(
+            grads[0], grads[1], world * max_len, start=spans[0][0], lengths=lengths
+        )
     batch, _, heads, key_dim = grads[0].shape
     value_dim = grads[1].size(-1)
     wire = grads[0].new_zeros((world, max_len, batch, heads, key_dim + value_dim))
@@ -262,10 +263,10 @@ class _GatherKV(Function):
                 ctx.save_for_backward(adjoint)
                 packed = gather_document_prefixes(received, index)
             else:
-                ordered = arrange_kv(received, lengths, layout, False, documents)
+                ordered = arrange_kv(received, lengths, layout, documents)
                 packed = torch.cat([ordered[lo:hi] for lo, hi in spans])
             return packed.transpose(0, 1).split((k.size(-1), v.size(-1)), dim=-1)
-        output = arrange_kv(received, lengths, layout, fused).transpose(0, 1)
+        output = arrange_kv(received, lengths, layout).transpose(0, 1)
         return tuple(
             part
             for start, end in spans
@@ -275,10 +276,10 @@ class _GatherKV(Function):
     @staticmethod
     def backward(ctx: _GatherKVCtx, *grads: Tensor) -> tuple[Tensor | None, ...]:
         if ctx.documents is not None and _use_cuda_layout(grads[0], ctx.fused):
-            from .gather_layout import pack_document_grads
+            from .gather_layout import pack
 
             (adjoint,) = ctx.saved_tensors
-            wire = pack_document_grads(grads[0], grads[1], adjoint)
+            wire = pack(grads[0], grads[1], adjoint.size(0), adjoint=adjoint)
         else:
             if ctx.documents is not None:
                 counts = tuple(hi - lo for lo, hi in ctx.spans)

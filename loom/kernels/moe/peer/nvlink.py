@@ -309,12 +309,11 @@ def prepare_peer_plan(
     max_rows: int,
     max_width: int,
     max_slots: int,
-    max_routes: int,
 ) -> PeerPlan:
     """Collectively allocate one reusable scratch area per EP rank on NVLink."""
     import torch.distributed._symmetric_memory as symm
 
-    if group is None or min(max_rows, max_width, max_slots, max_routes) <= 0:
+    if group is None or min(max_rows, max_width, max_slots) <= 0:
         raise ValueError("an EP group and positive buffer capacities are required")
     device = (
         torch.device("cuda", device)
@@ -336,7 +335,7 @@ def prepare_peer_plan(
 
     wide, ptrs = allocate(max_rows * max_width, torch.bfloat16)
     scores, wptrs = allocate(max_slots, torch.float32)
-    routes, rptrs = allocate(max_routes, torch.int64)
+    routes, rptrs = allocate(max_slots, torch.int64)
     return PeerPlan(
         group,
         (wide, scores, routes),
@@ -544,7 +543,7 @@ class _Combine(Function):
             return y
         plan.stage(y)
         out = y.new_empty(scores.size(0), y.size(1))
-        keep = ctx.needs_input_grad[1]
+        keep = ctx.needs_input_grad[1] and not executor_scores
         saved = y.new_empty(scores.numel(), y.size(1)) if keep else None
         if out.size(0):
             _pull_sum[_grid(*out.shape)](
@@ -590,7 +589,7 @@ def peer_routes(
     """Exchange only route indices. Activations still travel directly over NVLink."""
     from .placement import peer_sources
 
-    if placement.rows > plan.route_buffer.numel() or ids.numel() > plan.max_slots:
+    if max(placement.rows, ids.numel()) > plan.max_slots:
         raise ValueError("input exceeds the prepared EP microbatch size")
     dest = placement.published if placement.published is not None else placement.dest
     source = peer_sources(dest, placement.rows, plan.group)
@@ -650,9 +649,11 @@ def peer_moe(
         down.peer = route
     if packed:
         # The gate consumes source tokens and pulls packed records itself.
-        local_x, shared, waves = x, None, None
+        local_x, shared = x, None
     else:
-        local_x, shared, waves = _Dispatch.apply(x, projected, source, dest, route, cu)
+        local_x, shared, gate_up.waves = _Dispatch.apply(
+            x, projected, source, dest, route, cu
+        )
         if lora is None:
             shared = None
 
@@ -689,7 +690,6 @@ def peer_moe(
         save_preactivation=plan.save_preactivation,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
-        gate_waves=waves,
         combine=combine if replay else None,
     )
     if replay:

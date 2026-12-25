@@ -12,15 +12,10 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.numerics import DType
 
 from .. import snapshot
-from ..base import BuildOptions
 from ..moe import ExpertBank
-from .checkpoint import PRESETS
-from .model import Inkling2
 
 if TYPE_CHECKING:
     from safetensors import safe_open
-
-    from loom.parallelism import Parallelism
 
 
 def checkpoint_weight(
@@ -106,23 +101,3 @@ def load_weights(model: nn.Module, directory: Path, device: torch.device) -> Non
             weights[f"{path}.w13_weight"] = bank.gate_up_proj
             weights[f"{path}.w2_weight"] = bank.down_proj
     snapshot.WeightIndex(directory).load(weights, read=read)
-
-
-def build_inkling2(
-    name: str,
-    device: torch.device,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    parallelism: Parallelism | None = None,
-    directory: Path | None = None,
-) -> Inkling2:
-    return PRESETS[name].build(
-        BuildOptions(
-            device=device,
-            dtype=dtype,
-            weights=weights,
-            parallelism=parallelism,
-            directory=directory,
-        )
-    )

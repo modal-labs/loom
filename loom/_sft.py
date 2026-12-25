@@ -135,17 +135,6 @@ class _Clock:
         if self.stream is not None:
             self.stream.synchronize()
 
-    @contextmanager
-    def measure(self, phase: str) -> Generator[None]:
-        start = self.mark()
-        yield
-        self.intervals[phase].append((start, self.mark()))
-
-    @contextmanager
-    def trace(self, phase: str) -> Generator[None]:
-        with torch.profiler.record_function(f"loom.{phase}"), self.measure(phase):
-            yield
-
     def elapsed_ms(self, phase: str) -> float:
         intervals = self.intervals[phase]
         if self.stream is None:
@@ -161,7 +150,6 @@ def train_step(
     *,
     head_chunk_size: int | None = None,
     context_group: dist.ProcessGroup | None = None,
-    trace_phases: bool = False,
     phase_observer: Callable[[str], AbstractContextManager] | None = None,
 ) -> StepResult:
     """Accumulate one gradient per valid target and take one optimizer step.
@@ -221,15 +209,13 @@ def train_step(
 
     # FSDP and the local reducer both average over the full training group.
     scale = world_size / target_tokens
-    timer = clock.trace if trace_phases else clock.measure
-    if phase_observer is not None:
 
-        @contextmanager
-        def measure(phase: str) -> Generator[None]:
-            with timer(phase), phase_observer(phase):
-                yield
-    else:
-        measure = timer
+    @contextmanager
+    def measure(phase: str) -> Generator[None]:
+        begin = clock.mark()
+        with phase_observer(phase) if phase_observer is not None else nullcontext():
+            yield
+        clock.intervals[phase].append((begin, clock.mark()))
 
     optimizer.zero_grad(set_to_none=True)
     losses = []

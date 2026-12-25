@@ -108,7 +108,6 @@ class MoEWorkspace:
     lora_rank: int = 0
     compute: DType | None = DType.BF16
     mxfp8_training: bool | None = None
-    align_experts: bool = False
 
     def _prepare(
         self, device: torch.device, group: dist.ProcessGroup
@@ -140,7 +139,6 @@ class MoEWorkspace:
             rank=max(8, (self.lora_rank + 7) // 8 * 8),
             mxfp8_training=self.mxfp8_training,
             compute=DType.BF16 if family == "hopper" else self.compute,
-            align_experts=self.align_experts,
         )
         return peer_plan, ReplicaPool(group)
 
@@ -331,9 +329,9 @@ def run_moe(
         max_routes,
         adapters=adapters,
         adapter_slots=adapter_slots,
-        alignment=128 if peer.align_experts else 1,
-        live_tokens=capture.live_tokens if capture is not None else None,
-        max_tokens=capture.max_tokens if capture is not None else None,
+        live_rows=(capture.live_rows, capture.max_rows)
+        if capture is not None
+        else None,
     )
     view.reload = ExpertReload.for_trainable(pool, placement.replicas, gate_up, down)
     gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(

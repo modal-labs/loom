@@ -13,33 +13,6 @@ from ...triton_utils import next_power_of_2
 
 
 @triton.jit
-def _global_token(
-    owner: tl.tensor,
-    local: tl.tensor,
-    max_length: tl.tensor,
-    world: tl.constexpr,
-    zigzag: tl.constexpr,
-    uneven: tl.constexpr,
-    lengths: tl.constexpr,
-    offsets: tl.constexpr,
-) -> tl.tuple:
-    if zigzag:
-        half = max_length // 2
-        first = owner * half + local
-        second = (2 * world - 1 - owner) * half + (local - half)
-        return tl.where(local < half, first, second), local < max_length
-    elif uneven:
-        start = tl.full((), 0, tl.int64)
-        size = tl.full((), 0, tl.int64)
-        for rank in tl.static_range(world):
-            start = tl.where(owner == rank, offsets[rank], start)
-            size = tl.where(owner == rank, lengths[rank], size)
-        return start + local, local < size
-    else:
-        return owner * max_length + local, local < max_length
-
-
-@triton.jit
 def _load_kv(
     k: tl.tensor,
     v: tl.tensor,
@@ -57,175 +30,6 @@ def _load_kv(
     a = tl.load(k + kp + feature * k_strides[3], mask & (feature < dk), other=0)
     b = tl.load(v + vp + (feature - dk) * v_strides[3], mask & (feature >= dk), other=0)
     return tl.where(feature < dk, a, b)
-
-
-@triton.jit
-def _pack(
-    k0: tl.tensor,
-    v0: tl.tensor,
-    k1: tl.tensor,
-    v1: tl.tensor,
-    out: tl.tensor,
-    ks0: tl.tuple,
-    vs0: tl.tuple,
-    ks1: tl.tuple,
-    vs1: tl.tuple,
-    start0: tl.tensor,
-    end0: tl.tensor,
-    start1: tl.tensor,
-    end1: tl.tensor,
-    max_length: tl.tensor,
-    world: tl.constexpr,
-    zigzag: tl.constexpr,
-    uneven: tl.constexpr,
-    lengths: tl.constexpr,
-    offsets: tl.constexpr,
-    two_spans: tl.constexpr,
-    batch: tl.constexpr,
-    heads: tl.constexpr,
-    dk: tl.constexpr,
-    dv: tl.constexpr,
-    block: tl.constexpr,
-) -> None:
-    width: tl.constexpr = batch * heads * (dk + dv)
-    tiles: tl.constexpr = triton.cdiv(width, block)
-    owner = tl.program_id(1).to(tl.int64)
-    local = (tl.program_id(0) // tiles).to(tl.int64)
-    token, valid = _global_token(
-        owner, local, max_length, world, zigzag, uneven, lengths, offsets
-    )
-    i = (tl.program_id(0) % tiles) * block + tl.arange(0, block)
-    b = (i // (heads * (dk + dv))).to(tl.int64)
-    h = (i // (dk + dv)) % heads
-    d = i % (dk + dv)
-    valid = valid & (i < width)
-    value = _load_kv(
-        k0,
-        v0,
-        ks0,
-        vs0,
-        token - start0,
-        b,
-        h,
-        d,
-        dk,
-        valid & (token >= start0) & (token < end0),
-    )
-    if two_spans:
-        # Both query chunks may contribute to the same prefix. Each destination
-        # element has one writer, including zero for invisible or padded keys.
-        other = _load_kv(
-            k1,
-            v1,
-            ks1,
-            vs1,
-            token - start1,
-            b,
-            h,
-            d,
-            dk,
-            valid & (token >= start1) & (token < end1),
-        )
-        value = value + other
-    tl.store(out + (owner * max_length + local) * width + i, value, i < width)
-
-
-@triton.jit
-def _arrange(
-    received: tl.tensor,
-    out: tl.tensor,
-    max_length: tl.tensor,
-    world: tl.constexpr,
-    zigzag: tl.constexpr,
-    uneven: tl.constexpr,
-    lengths: tl.constexpr,
-    offsets: tl.constexpr,
-    width: tl.constexpr,
-    block: tl.constexpr,
-) -> None:
-    tiles: tl.constexpr = triton.cdiv(width, block)
-    owner = tl.program_id(1).to(tl.int64)
-    local = (tl.program_id(0) // tiles).to(tl.int64)
-    token, valid = _global_token(
-        owner, local, max_length, world, zigzag, uneven, lengths, offsets
-    )
-    i = (tl.program_id(0) % tiles) * block + tl.arange(0, block)
-    mask = valid & (i < width)
-    value = tl.load(received + (owner * max_length + local) * width + i, mask, other=0)
-    tl.store(out + token * width + i, value, mask)
-
-
-def _uneven_metadata(
-    lengths: tuple[int, ...],
-) -> tuple[bool, tuple[int, ...], tuple[int, ...]]:
-    # Regular CP uses device-side arithmetic and specializes on neither rank
-    # lengths nor offsets. Uneven collectives additionally compact the wire.
-    if min(lengths) == max(lengths):
-        return False, (), ()
-    return True, lengths, tuple(accumulate(lengths[:-1], initial=0))
-
-
-def pack(
-    tensors: tuple[Tensor, ...],
-    spans: tuple[tuple[int, int], ...],
-    lengths: tuple[int, ...],
-    max_length: int,
-    zigzag: bool,
-) -> Tensor:
-    """Write one or two KV spans directly into a padded rank-major collective input."""
-    k, v = tensors[:2]
-    k1, v1 = tensors[-2:]
-    batch, _, heads, dk = k.shape
-    dv = v.size(-1)
-    world = len(lengths)
-    width = batch * heads * (dk + dv)
-    block = min(1024, next_power_of_2(width))
-    wire = k.new_empty((world * max_length, batch, heads, dk + dv))
-    with torch.cuda.device(k.device):
-        _pack[(max_length * triton.cdiv(width, block), world)](
-            k,
-            v,
-            k1,
-            v1,
-            wire,
-            k.stride(),
-            v.stride(),
-            k1.stride(),
-            v1.stride(),
-            *spans[0],
-            *spans[-1],
-            max_length,
-            world,
-            zigzag,
-            *_uneven_metadata(lengths),
-            len(spans) == 2,
-            batch,
-            heads,
-            dk,
-            dv,
-            block,
-        )
-    return wire
-
-
-def arrange(received: Tensor, lengths: tuple[int, ...], zigzag: bool) -> Tensor:
-    """Copy wire rows to global causal order; discard collective padding."""
-    max_length = max(lengths)
-    width = received[0].numel()
-    block = min(1024, next_power_of_2(width))
-    ordered = received.new_empty((sum(lengths), *received.shape[1:]))
-    with torch.cuda.device(received.device):
-        _arrange[(max_length * triton.cdiv(width, block), len(lengths))](
-            received,
-            ordered,
-            max_length,
-            len(lengths),
-            zigzag,
-            *_uneven_metadata(lengths),
-            width,
-            block,
-        )
-    return ordered
 
 
 @triton.jit
@@ -308,29 +112,51 @@ def _gather_document_prefixes(
 
 
 @triton.jit
-def _pack_document_grads(
+def _pack(
     k: tl.tensor,
     v: tl.tensor,
     out: tl.tensor,
-    index: tl.tensor,
+    adjoint: tl.tensor,
     ks: tl.tuple,
     vs: tl.tuple,
+    start: tl.tensor,
+    rows: tl.tensor,
+    stride: tl.constexpr,
+    lengths: tl.constexpr,
+    offsets: tl.constexpr,
+    batch: tl.constexpr,
     heads: tl.constexpr,
     dk: tl.constexpr,
     dv: tl.constexpr,
     block: tl.constexpr,
 ) -> None:
-    width: tl.constexpr = heads * (dk + dv)
+    width: tl.constexpr = batch * heads * (dk + dv)
     tiles: tl.constexpr = triton.cdiv(width, block)
     token = (tl.program_id(0) // tiles).to(tl.int64)
     i = (tl.program_id(0) % tiles) * block + tl.arange(0, block)
-    a = tl.load(index + token * 2).to(tl.int64)
-    b = tl.load(index + token * 2 + 1).to(tl.int64)
-    h = i // (dk + dv)
+    b = 0 if batch == 1 else (i // (heads * (dk + dv))).to(tl.int64)
+    h = (i // (dk + dv)) % heads
     d = i % (dk + dv)
-    x = _load_kv(k, v, ks, vs, a, 0, h, d, dk, (i < width) & (a >= 0))
-    y = _load_kv(k, v, ks, vs, b, 0, h, d, dk, (i < width) & (b >= 0))
-    tl.store(out + token * width + i, x + y, i < width)
+    if adjoint is not None:
+        # A zigzag row can receive gradients from both visible prefixes.
+        first = tl.load(adjoint + token * 2).to(tl.int64)
+        second = tl.load(adjoint + token * 2 + 1).to(tl.int64)
+        x = _load_kv(k, v, ks, vs, first, b, h, d, dk, (i < width) & (first >= 0))
+        y = _load_kv(k, v, ks, vs, second, b, h, d, dk, (i < width) & (second >= 0))
+        value = x + y
+    else:
+        # Contiguous spans and local sends have one source row per wire row.
+        row = token
+        if stride:
+            owner = token // stride
+            local = token % stride
+            for rank in tl.static_range(len(lengths)):
+                src = tl.where(local < lengths[rank], offsets[rank] + local, -1)
+                row = tl.where(owner == rank, src, row)
+        row -= start
+        valid = (i < width) & (row >= 0) & (row < rows)
+        value = _load_kv(k, v, ks, vs, row, b, h, d, dk, valid)
+    tl.store(out + token * width + i, value, i < width)
 
 
 def gather_document_prefixes(received: Tensor, index: Tensor) -> Tensor:
@@ -346,16 +172,41 @@ def gather_document_prefixes(received: Tensor, index: Tensor) -> Tensor:
     return output
 
 
-def pack_document_grads(k: Tensor, v: Tensor, index: Tensor) -> Tensor:
-    """Sum both packed prefix gradients directly into token-owner order."""
-    _, _, heads, dk = k.shape
+def pack(
+    k: Tensor,
+    v: Tensor,
+    tokens: int,
+    *,
+    start: int = 0,
+    lengths: tuple[int, ...] = (),
+    adjoint: Tensor | None = None,
+) -> Tensor:
+    """Pack KV or its gradients directly into a rank-major collective buffer."""
+    batch, rows, heads, dk = k.shape
     dv = v.size(-1)
-    width = heads * (dk + dv)
-    tokens = index.size(0)
+    width = batch * heads * (dk + dv)
     block = min(1024, next_power_of_2(width))
-    wire = k.new_empty((tokens, 1, heads, dk + dv))
+    wire = k.new_empty((tokens, batch, heads, dk + dv))
+    # Specialize only when the ranks need padding on the wire.
+    uneven = lengths if lengths and min(lengths) != max(lengths) else ()
+    offsets = tuple(accumulate(uneven[:-1], initial=0))
     with torch.cuda.device(k.device):
-        _pack_document_grads[(tokens * triton.cdiv(width, block),)](
-            k, v, wire, index, k.stride(), v.stride(), heads, dk, dv, block
+        _pack[(tokens * triton.cdiv(width, block),)](
+            k,
+            v,
+            wire,
+            adjoint,
+            k.stride(),
+            v.stride(),
+            start,
+            rows,
+            max(uneven, default=0),
+            uneven,
+            offsets,
+            batch,
+            heads,
+            dk,
+            dv,
+            block,
         )
     return wire

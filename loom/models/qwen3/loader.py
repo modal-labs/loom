@@ -12,8 +12,6 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.layers.linear import FP8BlockLinear
 from loom.numerics import DType
 
-from ..base import BuildOptions
-from .checkpoint import PRESETS
 from .model import Qwen3
 
 
@@ -77,21 +75,3 @@ def load_pretrained(
     if revision is not None:
         model.base_model_revision = revision
     return model.train()
-
-
-def build_qwen3(
-    name: str,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    directory: Path | None = None,
-) -> Qwen3:
-    return PRESETS[name].build(
-        BuildOptions(
-            device=torch.device(device),
-            dtype=dtype,
-            weights=weights,
-            directory=directory,
-        )
-    )

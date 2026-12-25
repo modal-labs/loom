@@ -61,6 +61,15 @@ def test_projection_matches_quantized_operands(
     y = bank.project(x, cu)
     leaves = [t for t in (x, w) if t.requires_grad]
     actual = torch.autograd.grad(y, leaves, dy)
+
+    # Split inside expert groups. Vertical casts for dW still use the global boundaries.
+    from loom.kernels.moe.peer.pipeline import stage_waves
+
+    bank.waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
+    split = bank.project(x, cu)
+    assert torch.equal(split, y)
+    for grad, ref in zip(torch.autograd.grad(split, leaves, dy), actual, strict=True):
+        assert torch.equal(grad, ref)
     refs = []
     refy = []
     refdx = []

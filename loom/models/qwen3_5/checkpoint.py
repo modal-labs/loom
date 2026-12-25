@@ -29,6 +29,7 @@ class HybridPreset(ModelPreset):
     """BF16 text models with interleaved attention and Gated DeltaNet."""
 
     recurrent_chunk_size = 64
+    supports_full_finetuning = True
 
     def build(self, options: BuildOptions) -> Qwen3_5:
         from .loader import load_weights
@@ -50,7 +51,6 @@ class HybridPreset(ModelPreset):
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5Preset(HybridPreset):
-    supports_full_finetuning = True
     hidden_size: int
     intermediate_size: int
     num_hidden_layers: int
@@ -90,7 +90,6 @@ class Qwen3_5Preset(HybridPreset):
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5MoePreset(HybridPreset):
-    supports_full_finetuning = True
     has_experts = True
     hidden_size: int = 2048
     num_hidden_layers: int = 40

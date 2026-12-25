@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 import triton
 import triton.language as tl
@@ -13,7 +11,7 @@ from loom.numerics import DType
 from ...triton_utils import blocked_scale_offset, next_power_of_2
 from ..weights.blockscaled import NativePeerWeight
 from .nvlink import PeerPlan
-from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
+from .pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
 from .projection import PackedRows
 from .projection import project as project_rows
 from .rows import pack_source_rows, record_layout
@@ -161,23 +159,6 @@ def local_gate_up(
     out = x.new_empty((order.numel(), bank.shape[1]))
     project_rows(operands, bank.forward_operand, cu, out)
     return out
-
-
-def project_mxfp8_waves(
-    x: torch.Tensor,
-    bank: NativePeerWeight,
-    waves: GateWaves,
-    cast_rows: Callable[
-        [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
-    ],
-) -> torch.Tensor:
-    def project(rows: torch.Tensor, local: torch.Tensor, out: torch.Tensor) -> None:
-        q, scales = cast_rows(rows, local)
-        project_rows(
-            (q, scales, None), bank.forward_operand, local, out, chunk_rows=rows.size(0)
-        )
-
-    return project_waves(x, bank.shape[1], waves, project)
 
 
 @torch.no_grad()

@@ -7,16 +7,15 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.residual.hyper_connection import (
+    checked_stream_width,
     gate_grad,
     mix,
     normalize,
     stream_grad,
-    supports_streams,
 )
 
 if TYPE_CHECKING:
@@ -34,49 +33,31 @@ def _down_weight(layer: HyperConnection) -> Tensor:
     return torch.cat((down, extra))
 
 
-def _normalize(layer: HyperConnection, hidden: Tensor, inv: Tensor) -> Tensor:
-    rows = hidden.float().unflatten(-1, (layer.streams, -1))
-    gain = 1 + layer.hc_norm.weight.float()
-    return ((rows * inv).flatten(-2) * gain).to(hidden.dtype)
-
-
 def _read(
-    layer: HyperConnection, hidden: Tensor
+    layer: HyperConnection, hidden: Tensor, *, fused: bool
 ) -> tuple[Tensor, Tensor | None, Tensor, Tensor]:
     streams = layer.streams
     rank = layer.input_mix_weight_down.out_features
-    rows = hidden.float().unflatten(-1, (streams, -1))
-    inv = torch.rsqrt(rows.square().mean(-1, keepdim=True) + layer.hc_norm.eps)
-    x = _normalize(layer, hidden, inv)
+    if fused:
+        x, inv = normalize(hidden, layer.hc_norm.weight, streams, layer.hc_norm.eps)
+    else:
+        rows = hidden.float().unflatten(-1, (streams, -1))
+        inv = torch.rsqrt(rows.square().mean(-1, keepdim=True) + layer.hc_norm.eps)
+        # Keep separate casts so both gradients accumulate at the input dtype.
+        scaled = hidden.float().unflatten(-1, (streams, -1)) * inv
+        x = (scaled.flatten(-2) * (1 + layer.hc_norm.weight.float())).to(hidden.dtype)
     pre = F.linear(x, _down_weight(layer)) / streams
-    # Per-channel gates read from all streams. A single scalar per stream
-    # controls the later write, shared across that stream's channels.
-    gates = layer.input_mix_weight_up(F.silu(pre[..., :rank])).sigmoid()
-    mixed = (x * gates).unflatten(-1, (streams, -1)).mean(-2)
+    logits = layer.input_mix_weight_up(F.silu(pre[..., :rank]))
+    # Channels have individual read gates. A scalar per stream controls the write.
+    mixed = (
+        mix(x, logits, streams)
+        if fused
+        else (x * logits.sigmoid()).unflatten(-1, (streams, -1)).mean(-2)
+    )
     inject = None
     if layer.block_inject_weight is not None:
         inject = pre[..., rank : rank + streams].sigmoid() * 2
     return mixed, inject, pre, inv
-
-
-def _fused_read(
-    layer: HyperConnection, hidden: Tensor
-) -> tuple[Tensor, Tensor | None, Tensor, Tensor]:
-    """The same read with the full-width passes in fused kernels."""
-    streams = layer.streams
-    rank = layer.input_mix_weight_down.out_features
-    x, inv = normalize(hidden, layer.hc_norm.weight, streams, layer.hc_norm.eps)
-    pre = F.linear(x, _down_weight(layer)) / streams
-    logits = layer.input_mix_weight_up(F.silu(pre[..., :rank]))
-    inject = None
-    if layer.block_inject_weight is not None:
-        inject = pre[..., rank : rank + streams].sigmoid() * 2
-    return mix(x, logits, streams), inject, pre, inv
-
-
-_compiled_read = torch.compile(
-    _read, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
-)
 
 
 class _ReadCtx(FunctionCtx[Tensor, Tensor, Tensor]):
@@ -88,7 +69,7 @@ class _Read(Function):
     def forward(
         ctx: _ReadCtx, layer: HyperConnection, hidden: Tensor, *weights: Tensor
     ) -> tuple[Tensor, ...]:
-        mixed, gates, pre, inv = _fused_read(layer, hidden)
+        mixed, gates, pre, inv = _read(layer, hidden, fused=True)
         ctx.layer = layer
         ctx.save_for_backward(hidden, pre, inv)
         # Returning the residual through this node lets backward add its
@@ -139,8 +120,7 @@ class HyperConnection(nn.Module):
     def __init__(self, config: Qwen4ExpTextConfig, use_combine: bool = True) -> None:
         super().__init__()
         self.streams = config.hc_count
-        self.recompute_read = False
-        width = self.streams * config.hidden_size
+        width = checked_stream_width(self.streams, config.hidden_size)
         self.hc_norm = Qwen4ExpTextRMSNorm(
             width, config.hidden_size, config.rms_norm_eps
         )
@@ -151,9 +131,17 @@ class HyperConnection(nn.Module):
         )
 
     def forward(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor | None]:
-        if supports_streams(hidden, self.streams) and not torch.is_autocast_enabled(
-            "cuda"
-        ):
+        width = self.input_mix_weight_down.in_features
+        if hidden.numel() == 0 or hidden.size(-1) != width:
+            raise ValueError(
+                f"Expected nonempty residuals of width {width}, got {hidden.shape}"
+            )
+        fused = (
+            hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and not torch.is_autocast_enabled("cuda")
+        )
+        if fused and torch.is_grad_enabled():
             weights = (
                 self.hc_norm.weight,
                 self.input_mix_weight_down.weight,
@@ -161,18 +149,10 @@ class HyperConnection(nn.Module):
             )
             if self.block_inject_weight is not None:
                 weights = (*weights, self.block_inject_weight.weight)
-            if torch.is_grad_enabled() and (
-                hidden.requires_grad or any(w.requires_grad for w in weights)
-            ):
+            if hidden.requires_grad or any(w.requires_grad for w in weights):
                 mixed, hidden, *gates = _Read.apply(self, hidden.contiguous(), *weights)
                 return mixed, hidden, gates[0] if gates else None
-            mixed, gates, _, _ = _fused_read(self, hidden.contiguous())
-            return mixed, hidden, gates
-        read = _compiled_read if hidden.is_cuda else _read
-        if self.recompute_read and torch.is_grad_enabled() and hidden.requires_grad:
-            mixed, gates, _, _ = checkpoint(
-                read, self, hidden, use_reentrant=False, preserve_rng_state=False
-            )
-        else:
-            mixed, gates, _, _ = read(self, hidden)
+        mixed, gates, _, _ = _read(
+            self, hidden.contiguous() if fused else hidden, fused=fused
+        )
         return mixed, hidden, gates

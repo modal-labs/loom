@@ -4,7 +4,13 @@ import pytest
 import torch
 from torch import Tensor
 
-from loom.kernels.attention.cp.gather import arrange_kv, pack_kv, pack_kv_grads
+from loom.kernels.attention.cp.gather import (
+    _document_indices,
+    arrange_kv,
+    pack_kv,
+    pack_kv_grads,
+    query_regions,
+)
 from loom.parallelism import ContextLayout
 
 
@@ -38,15 +44,32 @@ def test_kv_collective_layouts_match_reference(
         packed = torch.cat([pack_kv(k, v, lengths, False) for k, v in inputs])
         actual = torch.cat([pack_kv(k, v, lengths, True) for k, v in inputs])
         torch.testing.assert_close(actual, packed, rtol=0, atol=0)
-        torch.testing.assert_close(
-            arrange_kv(actual, lengths, layout, True),
-            arrange_kv(packed, lengths, layout, False),
-            rtol=0,
-            atol=0,
-        )
+        ordered = arrange_kv(packed, lengths, layout)
         grads = tuple(tensors(hi - lo, dim) for lo, hi in spans for dim in (kd, vd))
+        if layout == ContextLayout.ZIGZAG:
+            from .gather_layout import gather_document_prefixes, pack
+
+            index, adjoint = _document_indices(
+                (sum(lengths),), spans, len(lengths), stream
+            )
+            torch.testing.assert_close(
+                gather_document_prefixes(actual, index),
+                torch.cat([ordered[lo:hi] for lo, hi in spans]),
+                rtol=0,
+                atol=0,
+            )
+            dk, dv = (torch.cat(g, dim=1) for g in (grads[::2], grads[1::2]))
+            wire = pack(dk, dv, adjoint.size(0), adjoint=adjoint)
+        else:
+            torch.testing.assert_close(
+                ordered,
+                torch.cat([torch.cat((k, v), -1).transpose(0, 1) for k, v in inputs]),
+                rtol=0,
+                atol=0,
+            )
+            wire = pack_kv_grads(grads, spans, lengths, layout, True)
         torch.testing.assert_close(
-            pack_kv_grads(grads, spans, lengths, layout, True),
+            wire,
             pack_kv_grads(grads, spans, lengths, layout, False),
             rtol=0,
             atol=0,
@@ -55,7 +78,6 @@ def test_kv_collective_layouts_match_reference(
 
 
 def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
-    from loom.kernels.attention.cp.gather import query_regions
 
     assert query_regions((11,), 0, ContextLayout.ZIGZAG, (3, 7, 1), None) == [
         ((0, 11), ((3, 3), (7, 7), (1, 1)))
@@ -67,10 +89,9 @@ def test_single_rank_packed_zigzag_uses_document_causal_regions() -> None:
 def test_fused_document_prefix_gather_and_adjoint(
     world: int, window: int | None
 ) -> None:
-    from loom.kernels.attention.cp.gather import _document_indices, query_regions
     from loom.kernels.attention.cp.gather_layout import (
         gather_document_prefixes,
-        pack_document_grads,
+        pack,
     )
 
     device = torch.device("cuda")
@@ -122,7 +143,7 @@ def test_fused_document_prefix_gather_and_adjoint(
             ):
                 dest.add_(source[:, offset : offset + n].transpose(0, 1))
             offset += n
-        packed_grad = pack_document_grads(*grads, adjoint)
+        packed_grad = pack(*grads, adjoint.size(0), adjoint=adjoint)
         torch.testing.assert_close(
             packed_grad, ref_grad[torch.cat(indices)], rtol=0, atol=0
         )

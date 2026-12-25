@@ -1122,13 +1122,8 @@ def step_utilization(
         # CP peers share documents. EP places their experts on the same mesh.
         alignment = 2 * layout.cp if layout.cp > 1 else 1
         for batch in batches:
-            if batch.packed is None:
-                rows, width = batch.input_ids.shape
-                useful.extend([width] * rows)
-                widths = (width,) * rows
-            else:
-                useful.extend(batch.packed.real_lengths)
-                widths = batch.packed.physical_lengths
+            widths = batch.physical_lengths
+            useful.extend(batch.packed.real_lengths if batch.packed else widths)
             widths = aligned_document_lengths(widths, alignment)
             physical.extend(widths)
             slots.extend(batch._slots or (0,) * len(widths))

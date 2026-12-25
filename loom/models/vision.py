@@ -79,22 +79,28 @@ class VisionCheckpoint:
         # A standalone encoder only needs the shards containing vision tensors.
         return WeightIndex(self.path, index_name=self.preset.weight_index)
 
-    @property
-    def weight_map(self) -> dict[str, str]:
-        assert self.index.weight_map is not None
-        return self.index.weight_map
-
-    def load(
-        self,
-        keys: Iterable[str],
-        device: torch.device | str,
-        dtype: torch.dtype = torch.bfloat16,
+    def _load(
+        self, keys: Iterable[str], device: torch.device | str
     ) -> dict[str, Tensor]:
         return {
-            key: reader.get_tensor(key).to(device=device, dtype=dtype)
+            key: reader.get_tensor(key).to(device=device, dtype=torch.bfloat16)
             for reader, names in self.index.shards(keys)
             for key in names
         }
+
+    def load_prefixes(self, device: torch.device, *prefixes: str) -> dict[str, Tensor]:
+        names = self.index.weight_map
+        assert names is not None
+        return self._load((k for k in names if k.startswith(prefixes)), device)
+
+    def load_module(
+        self, tower: nn.Module, device: torch.device | str, prefix: str
+    ) -> None:
+        state = self._load((prefix + k for k in tower.state_dict()), device)
+        tower.load_state_dict(
+            {k.removeprefix(prefix): v for k, v in state.items()}, assign=True
+        )
+        tower.to(device).eval().requires_grad_(False)
 
     def visual(
         self, device: torch.device | str, config: PretrainedConfig | None = None
@@ -110,12 +116,8 @@ class VisionCheckpoint:
         # Rotary buffers are nonpersistent and must keep their FP32 initialization.
         with init_empty_weights(include_buffers=False):
             tower = AutoModel.from_config(config)
-        prefix = "model.visual."
-        state = self.load((prefix + k for k in tower.state_dict()), device)
-        tower.load_state_dict(
-            {k.removeprefix(prefix): v for k, v in state.items()}, assign=True
-        )
-        return tower.to(device).eval().requires_grad_(False)
+        self.load_module(tower, device, "model.visual.")
+        return tower
 
 
 def image_positions(mask: Tensor, grid: Tensor, merge: int) -> tuple[Tensor, Tensor]:

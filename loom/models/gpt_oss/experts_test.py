@@ -9,11 +9,10 @@ import torch
 
 from loom._testing import build_test_gpt_oss, small_gpt_oss_config
 from loom.layers import build_moe_plan
-from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.models.gpt_oss.experts import make_experts
 from loom.numerics import DType
 from loom.parallelism import ExpertParallel
-from loom.train import ActivationCheckpointing
+from loom.train import ActivationCheckpointing, TrainingConfig
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig
@@ -133,7 +132,7 @@ def test_gpt_oss_model_forward_backward(rank: int) -> None:
     router = base.decoder_layers()[-1].mlp.router
     router.top_k = router.num_experts
     routed = deepcopy(base)
-    configure_gpt_oss_training(routed)
+    routed.configure_training(TrainingConfig())
     expected_backend = (
         "cute" if torch.cuda.get_device_capability()[0] == 10 else "torch"
     )
