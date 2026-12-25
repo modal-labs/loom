@@ -2,6 +2,47 @@
 
 ## Latest
 
+### 0.4.0 (2026-12-25)
+
+This version removes about 4,000 lines of production code and improves numerics.
+
+**Numerics changes**
+
+- GLM-5.4 is better aligned with the base model's quantization. Dense MLPs,
+  shared experts and eligible attention projections now keep their MXFP8
+  checkpoint weights. The sparse indexer scores FP8 queries and keys with FP32
+  head weights.
+- The MXFP8 scale threshold changed from 464 to 448, matching several reference
+  implementations.
+- All MoE models now sum weighted expert outputs in the router's top-k order
+  using FP32 and round once. We removed the legacy fallback that summed in BF16
+  by expert ID to match Hugging Face.
+- Local and expert-parallel MoE layers now share the same fused projections. All
+  EP paths use a simpler pull-and-scatter strategy similar to
+  [Dist-MoE](https://github.com/meta-pytorch/dist_moe) and
+  [MoK](https://github.com/cursor/mixture-of-kittens). Each GPU pulls inputs
+  over NVLink and scatters outputs and input gradients back to the token owners.
+
+**Low-level APIs**
+
+- `Linear` now handles dense, block FP8 and MXFP8 projections. `ExpertBank`
+  replaces model-specific expert classes. Both use `weight_format` to select how
+  weights are stored.
+- `BlockScaledTensor` can now quantize and dequantize weights. It can also
+  convert and transpose packed weights without creating a dense copy.
+- Direct model calls now take `layout=TokenLayout(documents, cp)` in place of
+  `packed=` and `context_parallel=`. The `Trainer` API is unchanged.
+
+**Upgrading from 0.3.4**
+
+- To restore a full GLM-5.4 training checkpoint, use the original MXFP8 blocks
+  and scales for newly packed projections.
+- In full Inkling 2 checkpoints, rename `w13_weight_*` to `gate_up_proj_*` and
+  `w2_weight_*` to `down_proj_*`. Standalone LoRA adapters need no migration for
+  either model.
+
+## 0.3
+
 ### 0.3.4 (2026-12-24)
 
 - Loom supports GLM-5.4 LoRA training. It runs at 256K context on 8x B300, with
