@@ -13,6 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..engine import PackedDocuments, _deterministic_training
 from ..models._testing import process_group, zigzag_shard
+from .context import TokenLayout
 from .mla import MLA, _expand_pools, _Indexer
 
 
@@ -55,6 +56,63 @@ def test_pooled_indices_include_visible_tail() -> None:
         assert row[row >= 0].tolist() == list(range(lo, hi))
 
 
+def _fp8_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        num_attention_heads=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        hidden_size=128,
+        q_lora_rank=64,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=64,
+        index_fp8=True,
+        rope_parameters={"rope_theta": 8_000_000.0},
+    )
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_fp8_index_is_document_local() -> None:
+    torch.manual_seed(61)
+    lengths = (40, 300, 129)
+    with torch.device("cuda"):
+        index = _Indexer(_fp8_config()).bfloat16().requires_grad_(False)
+        x = torch.randn(1, sum(lengths), 128, dtype=torch.bfloat16)
+        qr = torch.randn(1, sum(lengths), 64, dtype=torch.bfloat16)
+        phase = torch.cat([torch.arange(n) for n in lengths])[:, None] * torch.rand(32)
+        rotary = torch.stack((phase.cos(), phase.sin()), -1).flatten(1)
+
+    def select(first: int, start: int, stop: int) -> Tensor:
+        rows, seen = slice(start, stop), slice(first, stop)
+        keys = index.keys(x[:, seen], rotary[seen])
+        return index(
+            x[:, rows], qr[:, rows], keys, rotary[rows], ((stop - start, stop - first),)
+        )
+
+    with _deterministic_training():
+        assert index.weights_proj(x[0]).dtype == torch.float32
+        keys = index.keys(x, rotary)
+        pairs = tuple((n, n) for n in lengths)
+        packed = index(x, qr, keys, rotary, pairs)
+        first = 0
+        for n in lengths:
+            alone = select(first, first, first + n)
+            rows = packed[first : first + n]
+            shifted = torch.where(alone >= 0, alone + first, -1)
+            assert torch.equal(rows[:, : alone.size(1)], shifted)
+            assert (rows[:, alone.size(1) :] == -1).all()
+            assert torch.equal(select(first, first + n - 7, first + n), alone[-7:])
+            first += n
+
+        # Doubling alternate heads changes only their FP8 query scales.
+        # Halving the corresponding head weights must cancel that change.
+        index.wq_b.weight.view(index.heads, index.width, -1)[::2].mul_(2)
+        index.weights_proj.weight[::2].mul_(0.5)
+        assert torch.equal(index(x, qr, keys, rotary, pairs), packed)
+
+
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
 def test_absorbed_attention_matches_expanded_kv(tmp_path: Path) -> None:
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2)
@@ -67,6 +125,23 @@ def _worker(rank: int, rendezvous: str) -> None:
         _compare(rank, sparse=True, window=7)
         _compare(rank, sparse=True, flash=True)
         _compare(rank, sparse=False)
+        _compare_index(rank)
+
+
+def _compare_index(rank: int) -> None:
+    torch.manual_seed(194)
+    device = torch.device("cuda", rank)
+    layer = MLA(_fp8_config(), 0).requires_grad_(False).to(device, torch.bfloat16)
+    docs = (20, 600, 132)
+    x = torch.randn(1, sum(docs), 128, device=device, dtype=torch.bfloat16)
+    packed = PackedDocuments.from_lengths(docs, device)
+    group = dist.group.WORLD
+    assert group is not None
+    part, layout = zigzag_shard(packed, group)
+    with _deterministic_training():
+        whole, _, _ = layer(x, TokenLayout(packed))
+        local, _, _ = layer(x[:, part], layout)
+    assert torch.equal(local, whole[:, part])
 
 
 def _expanded(

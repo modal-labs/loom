@@ -40,6 +40,7 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     assert isinstance(model, Glm5)
     precision = model.expert_precision(pretrained=True)
     loop = name == "glm-5.4"
+    assert model.config.index_fp8 == loop
     assert precision["resident_dtype"] == (DType.MXFP8 if loop else DType.FP8_BLOCK)
     assert precision["forward_arithmetic"] == (DType.MXFP8 if loop else DType.BF16)
     layers = model.decoder_layers()
@@ -48,7 +49,6 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     if loop:
         visits = [i for region, _ in model._regions() for i in region]
         assert visits == [*range(54), *range(26, 78)]
-        assert model.config.index_hadamard
         assert model.config.loop_swa_window == 128
         assert model.config.mla_norm_eps == 1e-5
         # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
@@ -84,6 +84,12 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     with pytest.raises(ValueError, match="adapters"):
         model.validate_adapter_snapshot(set(), dense)
     check_packed_flops(model, adapter, 2003, 3073)
+
+
+def test_fp8_index_rejects_key_pooling() -> None:
+    config = Glm5Config(index_fp8=True, index_kpool=4)
+    with torch.device("meta"), pytest.raises(ValueError, match="index_kpool=1"):
+        MLA(config, 0)
 
 
 def test_checkpointed_loop_matches_expanded_attention(

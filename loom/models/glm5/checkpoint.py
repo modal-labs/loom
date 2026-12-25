@@ -47,7 +47,7 @@ class Glm5Config:
     index_n_heads: int = 32
     index_topk: int = 2048
     index_kpool: int = 1
-    index_hadamard: bool = False
+    index_fp8: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
@@ -112,7 +112,7 @@ class Glm5Preset(ModelPreset):
                 expert_dtype=DType.MXFP8,
                 linear_dtype=DType.MXFP8,
                 mla_norm_eps=1e-5,
-                index_hadamard=True,
+                index_fp8=True,
                 rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},
                 loop_prelude_layers=26,
                 loop_layers=28,

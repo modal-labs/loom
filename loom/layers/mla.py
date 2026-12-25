@@ -15,7 +15,11 @@ from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.causal import Attention, context_parallel_attention
 from ..kernels.attention.cp.gather import gather_kv
 from ..kernels.attention.mla_pack import pack_mla_kv
-from ..kernels.attention.sparse.indexer import rotate_hadamard, select_indices
+from ..kernels.attention.sparse.index_quant import (
+    quantize_index_keys,
+    quantize_index_queries,
+)
+from ..kernels.attention.sparse.indexer import select_indices
 from ..kernels.attention.sparse.latent_rope import latent_rope
 from ..kernels.attention.sparse.mla import project_heads, sparse_mla
 from ..parallelism import ContextLayout
@@ -79,13 +83,11 @@ def _frequencies(
     return (1.0 / (factor * base)) * (1 - keep) + (1.0 / base) * keep
 
 
-def _index_rope(t: Tensor, table: Tensor | None, hadamard: bool) -> Tensor:
+def _index_rope(t: Tensor, table: Tensor | None) -> Tensor:
     # Index queries and keys put rotary channels first. Permute both the
     # same way to let the latent kernel rotate their trailing channels.
     if table is None:
         return t
-    if hadamard:
-        return rotate_hadamard(t, table)
     return latent_rope(t.roll(-table.size(1), -1), table)
 
 
@@ -144,7 +146,9 @@ class _Indexer(nn.Module):
         self.width = config.index_head_dim
         self.topk = config.index_topk
         self.pool = getattr(config, "index_kpool", 1)
-        self.hadamard = getattr(config, "index_hadamard", False)
+        self.fp8 = getattr(config, "index_fp8", False)
+        if self.fp8 and self.pool != 1:
+            raise ValueError("FP8 indexing requires index_kpool=1")
         self.wq_b = Linear(
             config.q_lora_rank, self.heads * self.width, weight_format=weight_format
         )
@@ -152,9 +156,7 @@ class _Indexer(nn.Module):
         self.k_norm = nn.LayerNorm(
             self.width, eps=getattr(config, "index_norm_eps", 1e-6)
         )
-        self.weights_proj = Linear(
-            config.hidden_size, self.heads, fp32_output=self.hadamard
-        )
+        self.weights_proj = Linear(config.hidden_size, self.heads, fp32_output=self.fp8)
         if self.pool > 1:
             self.index_kpool_compress_ape = nn.Parameter(
                 torch.zeros(self.pool, self.width)
@@ -165,7 +167,12 @@ class _Indexer(nn.Module):
 
     @torch.no_grad()
     def keys(self, x: Tensor, rotary: Tensor | None) -> Tensor:
-        keys = _index_rope(self.k_norm(self.wk(x)), rotary, self.hadamard)
+        keys = self.wk(x)
+        if self.fp8:
+            assert rotary is not None
+            norm = self.k_norm
+            return quantize_index_keys(keys, rotary, norm.weight, norm.bias, norm.eps)
+        keys = _index_rope(self.k_norm(keys), rotary)
         if self.pool > 1:
             return torch.cat((keys, F.linear(x, self.index_kpool_compress_gate)), -1)
         return keys
@@ -205,13 +212,15 @@ class _Indexer(nn.Module):
                     total, device=x.device
                 ) + shifts.repeat_interleave(widths, output_size=total)
                 keys = keys.index_select(0, columns)
-            q = _index_rope(
-                self.wq_b(qr).reshape(-1, self.heads, self.width), rotary, self.hadamard
-            )
-            weights = (
-                self.weights_proj(x.flatten(0, 1)).float()
-                * (self.heads * self.width) ** -0.5
-            )
+            q = self.wq_b(qr).reshape(-1, self.heads, self.width)
+            weights = self.weights_proj(x.flatten(0, 1)).float()
+            if self.fp8:
+                assert rotary is not None
+                q, scale = quantize_index_queries(q, rotary)
+                weights = weights * scale
+            else:
+                q = _index_rope(q, rotary)
+            weights = weights * (self.heads * self.width) ** -0.5
             selected, _ = select_indices(
                 q,
                 self._pool(keys) if pool > 1 else keys,

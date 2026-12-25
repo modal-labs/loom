@@ -6,27 +6,8 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
-from .indexer import _block_scores, _compact, rotate_hadamard, select_indices
-
-
-@pytest.mark.gpu(sm_min=90)
-def test_rotary_hadamard_matches_fp32_butterflies() -> None:
-    torch.manual_seed(109)
-    x = torch.randn(71, 32, 128, device="cuda", dtype=torch.bfloat16)
-    phase = torch.randn(71, 32, device="cuda")
-    c, s = phase.cos(), phase.sin()
-    table = torch.stack((c, s), -1).flatten(1)
-    for rows in (x, x[:, :1]):
-        pairs = rows[..., :64].float().unflatten(-1, (32, 2))
-        a, b = pairs.unbind(-1)
-        real = a * c[:, None] - b * s[:, None]
-        imag = a * s[:, None] + b * c[:, None]
-        z = torch.cat((real, imag, rows[..., 64:]), -1).bfloat16().float()
-        for stage in range(7):
-            u, v = z.unflatten(-1, (-1, 2, 2**stage)).unbind(-2)
-            z = torch.stack((u + v, u - v), -2).reshape_as(z)
-        expected = (z * 128**-0.5).bfloat16()
-        assert torch.equal(rotate_hadamard(rows, table), expected)
+from .index_quant import pack_index_keys
+from .indexer import _block_scores, _compact, select_indices
 
 
 def test_candidate_blocks_and_short_cp_prefix() -> None:
@@ -121,3 +102,59 @@ def test_two_level_index_selection() -> None:
     future = torch.arange(519, device="cuda") >= valid
     expected = top(scores[:, :519].masked_fill(future, -torch.inf), 512)
     assert torch.equal(mixed, torch.where(expected < valid, expected, -1))
+
+
+def _fp8_winner(q: Tensor, k: Tensor, weights: Tensor, scale: Tensor) -> int:
+    best, _ = select_indices(
+        q.to(torch.float8_e4m3fn).cuda(),
+        pack_index_keys(k.to(torch.float8_e4m3fn), scale).cuda(),
+        weights.cuda(),
+        ratio=1,
+        ranges=((1, 2),),
+        topk=1,
+    )
+    return int(best.item())
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_fp8_scores_add_32_channels_at_once() -> None:
+    q, k = torch.zeros(1, 32, 128), torch.zeros(2, 128)
+    # Next to 2**16, FP32 drops each 2**-8 alone but keeps the sum of both.
+    q[0, 0, [0, 1, 17]] = k[1, [0, 1, 17]] = torch.tensor([256, 2**-4, 2**-4])
+    k[0, 0] = 128
+    weights = torch.zeros(1, 32)
+    weights[0, 0] = 1
+    assert _fp8_winner(q, k, weights, torch.tensor([2.0, 1.0])) == 1
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_fp8_scoring_preserves_fp32_head_weights() -> None:
+    q, k = torch.zeros(1, 32, 128), torch.eye(2, 128)
+    q[0, :3] = k[[0, 1, 0]]
+    # Key 0 scores 1 + 2**-10. Rounding head 1 to BF16 drops key 1's
+    # score from 1 + 2**-9 to 1, reversing the ranking.
+    weights = torch.zeros(1, 32)
+    weights[0, :3] = torch.tensor([1, 1 + 2**-9, 2**-10])
+    assert _fp8_winner(q, k, weights, torch.ones(2)) == 1
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_packed_fp8_selection_breaks_ties_by_position() -> None:
+    # Equal dot products make scores proportional to the key scales.
+    lengths = (3, 1, 129)
+    q = torch.ones(5, 32, 128, dtype=torch.float8_e4m3fn)
+    k = torch.ones(sum(lengths), 128, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(sum(lengths))
+    scale[:3] = torch.tensor([1, 2, 2])
+    scale[-3:] = torch.tensor([2, 2, 4])
+    picked, _ = select_indices(
+        q.cuda(),
+        pack_index_keys(k, scale).cuda(),
+        torch.ones(5, 32, device="cuda"),
+        ratio=1,
+        ranges=((1, 3), (0, 1), (127, 129)),
+        key_lengths=lengths,
+        topk=2,
+    )
+    # As key 128 becomes visible, key 126 wins the tie with key 127.
+    assert picked.tolist() == [[0, 1], [1, 2], [0, -1], [126, 127], [126, 128]]
