@@ -32,7 +32,7 @@ from ..weights.blockscaled import (
     _project,
 )
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.inkling_quant import InklingPackedWeight
+from ..weights.packed import PackedWeight
 from .bf16 import BF16GateUp, weight_grads
 from .blockscaled_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -53,9 +53,7 @@ from .slots import PeerSlots
 if TYPE_CHECKING:
     from .replicas import ExpertReload
 
-PeerBank = (
-    Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight | NativePeerWeight
-)
+PeerBank = Tensor | ReloadableWeight | PackedWeight | FP8BlockWeight | NativePeerWeight
 
 
 @dataclass

@@ -10,20 +10,16 @@ from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
 from ..blockscaled_cast import _scale_buffer
-from ..rounding import RoundingDraws, philox
+from ..mxfp8 import _pack_sr, _power, _scale_index
+from ..rounding import RoundingDraws
 from ..triton_utils import next_power_of_2
 from .gated import _decode_blocks, _gate_terms
 
 
 @triton.jit
 def _block_power(maximum: tl.tensor, STOCHASTIC: tl.constexpr) -> tl.tensor:
-    # RNE allows the half-ulp at the top code. SR needs an upper neighbor
-    # for every non-representable magnitude, so round the block scale up.
-    limit: tl.constexpr = 96 if STOCHASTIC else 104
-    return tl.maximum(
-        -127,
-        tl.minimum(127, (maximum >> 7) - 135 + ((maximum & 127) > limit).to(tl.int32)),
-    )
+    # BF16 occupies the upper half of an FP32 word.
+    return _power((maximum << 16).to(tl.float32, bitcast=True), STOCHASTIC)
 
 
 @triton.jit
@@ -161,36 +157,19 @@ def _gated_mxfp8_backward(
         # Eight gate/up pairs form a row-major 16-element Philox block.
         block_col = tile_k * (COLS // 8) + tl.arange(0, COLS // 8)
         block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
-        r0, r1, r2, r3 = philox(rounding, block)
-        random_bytes = tl.join(tl.join(r0, r2), tl.join(r1, r3)).reshape(
-            ROWS, COLS // 2
-        )
         inv_scale = inv.to(tl.bfloat16, bitcast=True).to(tl.float32)[:, :, None]
         g = a.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
         u = b.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
         g0, g1 = tl.split(g.reshape(ROWS, COLS // 2, 2))
         u0, u1 = tl.split(u.reshape(ROWS, COLS // 2, 2))
-        q = tl.inline_asm_elementwise(
-            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
-            constraints="=r,f,f,f,f,r",
-            args=[g0, u0, g1, u1, random_bytes],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
+        q = _pack_sr(g0, u0, g1, u1, rounding, block)
         tl.store(
             codes.to(tl.pointer_type(tl.uint32)) + group,
             q,
             (row < end)[:, None] & (group_col < WIDTH // 2)[None, :],
         )
     pm = (start // 128 + expert) * 128 + local
-    scale_index = (
-        ((pm.to(tl.int64) // 128)[:, None] * tl.cdiv(WIDTH, 64) + groups[None, :] // 4)
-        * 512
-        + (pm % 32)[:, None] * 16
-        + (pm % 128 // 32)[:, None] * 4
-        + groups[None, :] % 4
-    )
+    scale_index = _scale_index(pm[:, None], groups[None, :], tl.cdiv(WIDTH, 64))
     tl.store(scales + scale_index, (power + 127).to(tl.uint8), valid_group)
 
 

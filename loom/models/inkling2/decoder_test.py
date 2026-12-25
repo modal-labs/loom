@@ -154,11 +154,12 @@ def test_configure_training_prepares_decoded_experts() -> None:
 @_decoder_attention()
 @patch("loom.models.moe.training_gpu_family", lambda device: "blackwell")
 @patch(
-    "loom.kernels.moe.weights.blockscaled._NativeWeight._validate", lambda bank: None
+    "loom.kernels.moe.weights.blockscaled.training_gpu_family",
+    lambda device: "blackwell",
 )
 @patch(
     "loom.kernels.moe.weights.blockscaled._weight_operand",
-    lambda bank: Mock(qdata=bank.values),
+    lambda bank, *, padding: Mock(qdata=bank.values),
 )
 @patch("loom.models.moe.run_moe", side_effect=lambda plan, x, *args, **kwargs: x)
 def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:

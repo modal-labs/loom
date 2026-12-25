@@ -10,7 +10,9 @@ import torch
 
 from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import random_hf_model, small_gpt_oss_config
-from loom.kernels.moe.weights.mxfp4_decode import decode_weight
+from loom.kernels.moe.weights._testing import quantize
+from loom.kernels.moe.weights.blockscaled import prepare_weight
+from loom.kernels.moe.weights.packed import PackedWeight
 from loom.models import build_model
 from loom.models._testing import write_snapshot
 from loom.models.gpt_oss import GptOss
@@ -60,7 +62,7 @@ def test_packed_experts_use_transient_bf16(
     bank = model.expert_banks()[0]
     original = bank.gate_up_proj
     assert isinstance(original, BlockScaledTensor)
-    expected = decode_weight(*original.parts)
+    expected = PackedWeight(DType.MXFP4, *original.parts).dequantize()
 
     # Exercise the storage policy and routed forward on CPU without launching CUDA.
     monkeypatch.setattr(moe, "training_gpu_family", lambda device: "blackwell")
@@ -138,20 +140,18 @@ def test_blackwell_packed_experts_use_w4a8() -> None:
 def test_nibble_order_and_power_of_two_scales(device: str) -> None:
     # Nibble IDs increase from zero to 15 twice in source coefficient order.
     pairs = [low + ((low + 1) << 4) for low in range(0, 16, 2)] * 2
-    blocks = (
-        torch.tensor(pairs, dtype=torch.uint8)
-        .view(1, 1, 1, 16)
-        .expand(1, 2, 1, 16)
-        .contiguous()
-    )
-    scales = torch.tensor([[[126], [128]]], dtype=torch.uint8)
+    # A native operand may have a padded K stride in the checkpoint view.
+    blocks = torch.zeros((1, 2, 4, 16), device=device, dtype=torch.uint8)
+    blocks[:, :, 0] = torch.tensor(pairs, device=device, dtype=torch.uint8)
+    scales = torch.tensor([[[126, 0], [128, 0]]], dtype=torch.uint8, device=device)
+    bank = PackedWeight(DType.MXFP4, blocks[:, :, :1], scales[:, :, :1])
     expect = torch.tensor(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6] * 2,
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6] * 2,
         dtype=torch.bfloat16,
     )
     reference = torch.stack([expect * 0.5, expect * 2]).unsqueeze(0)
-    actual = decode_weight(blocks.to(device), scales.to(device)).cpu()
-    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    actual = bank.dequantize().cpu()
+    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
 
 
 def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
@@ -163,9 +163,11 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
     packed = make_packed(config)
     dense = GptOssExperts(config).to(torch.bfloat16).requires_grad_(False)
     for key in ["gate_up_proj", "down_proj"]:
-        value = decode_weight(
-            getattr(packed, key + "_blocks"), getattr(packed, key + "_scales")
-        )
+        value = PackedWeight(
+            DType.MXFP4,
+            getattr(packed, key + "_blocks"),
+            getattr(packed, key + "_scales"),
+        ).dequantize()
         getattr(dense, key).copy_(value.transpose(1, 2))
         getattr(dense, key + "_bias").copy_(getattr(packed, key + "_bias"))
     # Expert 2 receives zero assignments. Expert 0 occurs in every token.
@@ -243,7 +245,10 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
             weight = getattr(dense, name)
             assert weight.is_contiguous()
             torch.testing.assert_close(
-                weight, decode_weight(*packed.parts), rtol=0, atol=0
+                weight,
+                PackedWeight(DType.MXFP4, *packed.parts).dequantize(),
+                rtol=0,
+                atol=0,
             )
     torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
     # Rank one of EP2 reads its two expert slices directly from this checkpoint.
@@ -293,8 +298,6 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
 ) -> None:
     from quack.blockscaled.quantize import to_mxfp4
 
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding import RoundingKey
 
     torch.manual_seed(304)
@@ -304,8 +307,8 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
     scales = torch.randint(
         119, 127, blocks.shape[:-1], device="cuda", dtype=torch.uint8
     )
-    bank = NativeMXFP4Weight.from_checkpoint(
-        blocks, scales, activation_format=activation_format
+    bank = prepare_weight(
+        PackedWeight(DType.MXFP4, blocks, scales), activation_format=activation_format
     )
     if activation_format == DType.MXFP4:
         assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
@@ -317,14 +320,16 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
 
     if activation_format == DType.MXFP4:
         codes, sf = to_mxfp4(x.detach())
-        quant_x = decode_weight(
-            codes.reshape(1, len(x), k // 32, 16), sf.view(torch.uint8).unsqueeze(0)
-        )[0]
+        quant_x = PackedWeight(
+            DType.MXFP4,
+            codes.reshape(1, len(x), k // 32, 16),
+            sf.view(torch.uint8).unsqueeze(0),
+        ).dequantize()[0]
     else:
-        quant_x = InklingPackedWeight.quantize(x[None], "mxfp8").dequantize()[0]
-    weight = decode_weight(blocks, scales)
-    weight_t = InklingPackedWeight.quantize(weight.mT, "mxfp8").dequantize()
-    dy8 = InklingPackedWeight.quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
+        quant_x = quantize(x[None], "mxfp8").dequantize()[0]
+    weight = PackedWeight(DType.MXFP4, blocks, scales).dequantize()
+    weight_t = quantize(weight.mT, "mxfp8").dequantize()
+    dy8 = quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
     for rows, experts, result in ((quant_x, weight, y), (dy8, weight_t, dx)):
         expected = torch.cat(
             [
@@ -334,9 +339,8 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
         ).to(result.dtype)
         assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
 
-    bank = NativeMXFP4Weight.from_checkpoint(
-        blocks,
-        scales,
+    bank = prepare_weight(
+        PackedWeight(DType.MXFP4, blocks, scales),
         activation_format=activation_format,
         grad_key=RoundingKey(304, x.device),
     )

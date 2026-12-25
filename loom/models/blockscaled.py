@@ -15,18 +15,13 @@ from loom.numerics import DType
 
 if TYPE_CHECKING:
     from loom.kernels.moe.cute_mlp import ExpertWeight
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP4Weight,
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight as NativeWeight
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
     from loom.kernels.rounding import RoundingKey
     from loom.train import TrainingConfig
 
     from .moe import ExpertBank, RoutedModel
 
-    NativeWeight = NativeMXFP4Weight | NativeNVFP4Weight | NativeMXFP8Weight
     Pair = tuple[NativeWeight, NativeWeight]
 
 
@@ -38,11 +33,11 @@ def _packed(weight: torch.Tensor) -> BlockScaledTensor:
 def _decode(bank: ExpertBank, *, down: bool) -> torch.Tensor | FP8BlockWeight:
     """Read the current parameters, including any fresh FSDP all-gather."""
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
-    from loom.kernels.moe.weights.mxfp4_decode import decode_weight
+    from loom.kernels.moe.weights.packed import PackedWeight
 
     if bank.weight_format == DType.MXFP4:
         weight = bank.down_proj if down else bank.gate_up_proj
-        return decode_weight(*_packed(weight).parts)
+        return PackedWeight(DType.MXFP4, *_packed(weight).parts).dequantize()
 
     def fp8(weight: torch.Tensor) -> FP8BlockWeight:
         packed = _packed(weight)
@@ -55,13 +50,13 @@ def _decode(bank: ExpertBank, *, down: bool) -> torch.Tensor | FP8BlockWeight:
 
 def decoded_operands(bank: ExpertBank) -> tuple[ExpertWeight, ExpertWeight]:
     from loom.kernels.moe.torch_mlp import ReloadableWeight
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights.packed import PackedWeight
 
     if bank.weight_format not in (DType.MXFP4, DType.FP8_BLOCK):
 
-        def packed(weight: torch.Tensor) -> InklingPackedWeight:
+        def packed(weight: torch.Tensor) -> PackedWeight:
             w = _packed(weight)
-            return InklingPackedWeight(w.format, *w.parts)
+            return PackedWeight(w.format, *w.parts)
 
         return packed(bank.gate_up_proj), packed(bank.down_proj)
 
@@ -155,30 +150,28 @@ class NativeOperands:
     ) -> NativeWeight:
         from loom.kernels.moe.weights.blockscaled import (
             NativeMXFP4Weight,
-            NativeMXFP8Weight,
-            NativeNVFP4Weight,
+            prepare_weight,
         )
-        from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+        from loom.kernels.moe.weights.packed import PackedWeight
 
         def load() -> NativeWeight:
             weight = _packed(projection())
-            if weight.format == DType.MXFP4:
-                value = NativeMXFP4Weight.from_checkpoint(
-                    *weight.parts,
-                    grad_key=key,
-                    activation_format=activation,
-                )
-                if value.k_padding and not self.reload:
-                    # Keep only the logical checkpoint view of the padded TMA rows.
-                    codes = value.forward_operand.qdata.mT.view(torch.uint8)
-                    weight.blocks = codes.unflatten(-1, (-1, 16))[
-                        :, :, : weight.scales.size(-1)
-                    ]
-                return value
-            packed = InklingPackedWeight(weight.format, *weight.parts)
-            if weight.format == DType.NVFP4:
-                return NativeNVFP4Weight.prepare(packed, grad_key=key)
-            return NativeMXFP8Weight.prepare(packed, grad_key=key)
+            value = prepare_weight(
+                PackedWeight(weight.format, *weight.parts),
+                grad_key=key,
+                activation_format=activation,
+            )
+            if (
+                isinstance(value, NativeMXFP4Weight)
+                and value.k_padding
+                and not self.reload
+            ):
+                # Keep only the logical checkpoint view of the padded TMA rows.
+                codes = value.forward_operand.qdata.mT.view(torch.uint8)
+                weight.blocks = codes.unflatten(-1, (-1, 16))[
+                    :, :, : weight.scales.size(-1)
+                ]
+            return value
 
         value = load()
         return replace(value, reload=load) if self.reload else value

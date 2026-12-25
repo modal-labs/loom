@@ -77,7 +77,10 @@ def test_nvfp4_rounding_survives_operand_reload() -> None:
         model.configure_training(config)
         assert (bank.grad_key is not None) == stochastic
         # Preparing and reloading the packed views works on CPU without a GEMM.
-        with patch.object(NativeNVFP4Weight, "_validate"):
+        with patch(
+            "loom.kernels.moe.weights.blockscaled.training_gpu_family",
+            return_value="blackwell",
+        ):
             for operand in bank.operands():
                 assert isinstance(operand, NativeNVFP4Weight)
                 for weight in (operand, operand.for_backward()()):

@@ -23,8 +23,8 @@ from ...triton_utils import next_power_of_2
 from ..torch_mlp import ReloadableWeight
 from ..weights.blockscaled import NativeNVFP4Weight, _NativeWeight
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.inkling_quant import InklingPackedWeight
 from ..weights.mxfp8_training import MXFP8TrainingWeight
+from ..weights.packed import PackedWeight
 
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
@@ -356,16 +356,14 @@ class _Replicas:
     def decode(
         self,
         key: str,
-        bank: Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight,
+        bank: Tensor | ReloadableWeight | PackedWeight | FP8BlockWeight,
     ) -> Tensor:
         if isinstance(bank, ReloadableWeight):
             bank = bank.load()
         if isinstance(bank, FP8BlockWeight):
             return FP8BlockWeight.from_parts(self.stage(key, bank.parts)).dequantize()
-        if isinstance(bank, InklingPackedWeight):
-            return InklingPackedWeight(
-                bank.format, *self.stage(key, bank.parts)
-            ).dequantize()
+        if isinstance(bank, PackedWeight):
+            return PackedWeight(bank.format, *self.stage(key, bank.parts)).dequantize()
         return self.stage(key, [bank])[0]
 
     def weight(self, key: str, bank: ExpertWeight) -> ExpertWeight:

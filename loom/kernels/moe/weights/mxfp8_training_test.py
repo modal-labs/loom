@@ -191,14 +191,14 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom.kernels.moe.weights.mxfp8_training import _weight_parts
+    from loom.kernels.mxfp8 import cast_weight
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
     w[0, 0, 0], w[0, 0, 32] = 464, -465  # Last RNE midpoint and next scale.
-    q, s, st = _weight_parts(w, True)
+    q, s, st = cast_weight(w, adjoint=True)
     assert st is not None
-    recast, scales, _ = _weight_parts(w.mT, False)
+    recast, scales, _ = cast_weight(w.mT)
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
     n, k = w.shape[1:]

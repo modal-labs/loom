@@ -5,13 +5,41 @@ from collections.abc import Sequence
 import pytest
 import torch
 
-from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+from loom.kernels.moe.weights._testing import quantize
+from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
+from loom.kernels.moe.weights.packed import PackedWeight
 from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 
 
-def bytes_tensor(data: str, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
-    return torch.tensor(list(bytes.fromhex(data)), dtype=torch.uint8).view(dtype)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_nvfp4_scale_order_and_signed_zero(device: str) -> None:
+    # Combining the two scales before multiplying by 6 would round to 9.25.
+    values = torch.tensor([0x77, 0x80] * 4, device=device, dtype=torch.uint8)
+    scales = torch.tensor([1.5], device=device).to(torch.float8_e4m3fn)
+    outer = torch.tensor([1.0243054628372192], dtype=torch.float32, device=device)
+    bank = PackedWeight(DType.NVFP4, values.view(1, 1, 8), scales.view(1, 1, 1), outer)
+    actual = bank.dequantize().flatten().cpu()
+    expected = torch.tensor([9.1875, 9.1875, 0.0, -0.0] * 4, dtype=torch.bfloat16)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_mxfp8_scale_extremes(device: str) -> None:
+    values = torch.ones(1, 1, 96, device=device).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[[0, 254, 255]]], dtype=torch.uint8, device=device)
+    decoded = PackedWeight(DType.MXFP8, values, scales).dequantize().flatten().cpu()
+    assert (decoded[:32] == 2.0**-127).all()
+    assert (decoded[32:64] == 2.0**127).all()
+    assert decoded[64:].isnan().all()
+
+
+@pytest.mark.parametrize("shape", [(0, 2, 1), (2, 0, 1), (2, 1, 0)])
+def test_mxfp4_empty_projection(shape: tuple[int, int, int]) -> None:
+    values = torch.empty((*shape, 16), dtype=torch.uint8)
+    scales = torch.empty(shape, dtype=torch.uint8)
+    out = PackedWeight(DType.MXFP4, values, scales).dequantize()
+    assert out.shape == (*shape[:2], 32 * shape[2]) and out.dtype == torch.bfloat16
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -35,112 +63,6 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     assert (decoded == 480).float().mean().item() == pytest.approx(0.25, abs=0.015)
 
 
-# First 32 K values of w13_weight[0, 0] in layers 0 and 40 of
-# thinkingmachines/Inkling-2-Small revision 885d78bfca61a7e9a498e33cfa7ad35850533b8c.
-# The sidecars, including the expert amax, are unmodified (Apache-2.0, see NOTICE).
-def test_nvfp4_checkpoint_bytes() -> None:
-    values = bytes_tensor("e464866e9fbb35b147d0c04ef2524556").reshape(1, 1, -1)
-    scales = bytes_tensor("7171", torch.float8_e4m3fn).reshape(1, 1, 2)
-    bank = InklingPackedWeight.from_checkpoint(
-        "nvfp4",
-        values,
-        scales,
-        amax=bytes_tensor("9163a63d", torch.float32),
-        outer_scale_denominator=torch.tensor([2688.0]),
-    )
-    # E4M3 byte 0x71 decodes to 144, before the per-expert multiplier.
-    e2m1 = [
-        2,
-        -4,
-        2,
-        4,
-        4,
-        -0.0,
-        -4,
-        4,
-        -6,
-        -0.5,
-        -1.5,
-        -1.5,
-        3,
-        1.5,
-        0.5,
-        -1.5,
-        6,
-        2,
-        0,
-        -3,
-        0,
-        -2,
-        -4,
-        2,
-        1,
-        -6,
-        1,
-        3,
-        3,
-        2,
-        4,
-        3,
-    ]
-    expected = torch.tensor(e2m1) * 144 * (0.08124459534883499 / 2688)
-    actual = bank.dequantize().flatten()
-    assert torch.equal(actual.view(torch.int16), expected.bfloat16().view(torch.int16))
-    assert bank.storage_bytes == 22
-
-
-def test_mxfp8_checkpoint_bytes() -> None:
-    values = bytes_tensor(
-        "6677717769e96b75faedf8e579eb76f5edfafa6cf3faebf175fa7ae67179687d",
-        torch.float8_e4m3fn,
-    ).reshape(1, 1, 32)
-    bank = InklingPackedWeight.from_checkpoint(
-        "mxfp8", values, bytes_tensor("71").reshape(1, 1, 1)
-    )
-    # UE8M0 byte 113 has exponent -14. All 32 values are normal E4M3.
-    expected = (
-        torch.tensor(
-            [
-                56,
-                240,
-                144,
-                240,
-                72,
-                -72,
-                88,
-                208,
-                -320,
-                -104,
-                -256,
-                -52,
-                288,
-                -88,
-                224,
-                -208,
-                -104,
-                -320,
-                -320,
-                96,
-                -176,
-                -320,
-                -88,
-                -144,
-                208,
-                -320,
-                320,
-                -56,
-                144,
-                288,
-                64,
-                416,
-            ]
-        )
-        * 2.0**-14
-    )
-    assert torch.equal(bank.dequantize().flatten(), expected)
-    assert bank.storage_bytes == 33
-
-
 @pytest.mark.parametrize("fmt,max_rel", [("nvfp4", 0.13), ("mxfp8", 0.04)])
 def test_quantize_roundtrip_preserves_rows_and_zero_experts(
     fmt: str, max_rel: float
@@ -149,7 +71,7 @@ def test_quantize_roundtrip_preserves_rows_and_zero_experts(
     weight = torch.randn(3, 8, 64, generator=g).bfloat16()
     weight[0].zero_()
     weight[2, 1::2] *= -16
-    packed = InklingPackedWeight.quantize(weight, fmt)
+    packed = quantize(weight, fmt)
     expanded = packed.dequantize()
     assert packed.device == weight.device
     assert packed.shape == weight.shape
@@ -181,7 +103,7 @@ def test_nvfp4_rounds_halfway_to_even_codes_and_keeps_negative_zero() -> None:
             -6.0,
         ]
     )
-    bank = InklingPackedWeight.quantize(values.reshape(1, 1, 16), "nvfp4")
+    bank = quantize(values.reshape(1, 1, 16), "nvfp4")
     assert bank.values.flatten().tolist() == [
         0x20,
         0x42,
@@ -200,28 +122,16 @@ def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
         .expand(4, 32)
         .reshape(1, 4, 32)
     )
-    p = InklingPackedWeight.quantize(w, "mxfp8")
+    p = quantize(w, "mxfp8")
     assert p.block_scales.flatten().tolist() == [0, 126, 127, 128]
     assert torch.equal(
         p.dequantize()[0, :, 0].float(), torch.tensor([0.0, 224.0, 448.0, 480.0])
     )
 
 
-def test_checkpoint_rejects_incorrect_layout_and_missing_sidecars() -> None:
-    with pytest.raises(ValueError, match="requires checkpoint"):
-        InklingPackedWeight.from_checkpoint(
-            "nvfp4",
-            torch.zeros(1, 2, 8, dtype=torch.uint8),
-            torch.zeros(1, 2, 1, dtype=torch.float8_e4m3fn),
-        )
-    with pytest.raises(ValueError, match="one block scale per row"):
-        InklingPackedWeight.from_checkpoint(
-            "mxfp8",
-            torch.zeros(2, 32, 32).to(torch.float8_e4m3fn),
-            torch.zeros(2, 1, 1, dtype=torch.uint8),
-        )
+def test_nvfp4_rejects_incomplete_blocks() -> None:
     with pytest.raises(ValueError, match="multiple of 16"):
-        InklingPackedWeight.quantize(torch.zeros(1, 2, 15), "nvfp4")
+        quantize(torch.zeros(1, 2, 15), "nvfp4")
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -230,7 +140,7 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     from torch.nn import functional as F
 
     from loom.kernels.moe.peer.pipeline import stage_waves
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight, _weight_operand
+    from loom.kernels.moe.weights.blockscaled import _weight_operand
 
     device = "cuda"
     rng = torch.Generator(device=device).manual_seed(35)
@@ -238,8 +148,8 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     def noise(shape: Sequence[int]) -> torch.Tensor:
         return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
 
-    w = InklingPackedWeight.quantize(noise((3, 224, 352)), "mxfp8")
-    bank = NativeMXFP8Weight.prepare(w)
+    w = quantize(noise((3, 224, 352)), "mxfp8")
+    bank = prepare_weight(w)
     x = noise((299, 352)).requires_grad_()
     dy = noise((299, 224))
     cu = torch.tensor([0, 117, 117, 299], device=device, dtype=torch.int32)
@@ -249,10 +159,10 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # Independent cast and explicit BF16 oracle for each directional operand.
-    quant_x = InklingPackedWeight.quantize(x.detach()[None], "mxfp8").dequantize()[0]
-    quant_dy = InklingPackedWeight.quantize(dy[None], "mxfp8").dequantize()[0]
+    quant_x = quantize(x.detach()[None], "mxfp8").dequantize()[0]
+    quant_dy = quantize(dy[None], "mxfp8").dequantize()[0]
     weight = w.dequantize()
-    reference = InklingPackedWeight.quantize(weight.mT, "mxfp8")
+    reference = quantize(weight.mT, "mxfp8")
     actual = bank.materialize_adjoint()
     assert torch.equal(
         actual.qdata.mT.view(torch.uint8), reference.values.view(torch.uint8)
@@ -275,8 +185,6 @@ def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
     pytest.importorskip("quack")
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
 
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
-
     # Five 32-column blocks leave a half-warp tail. 2 * 2**127 overflows.
     with torch.device("cuda"):
         q = torch.full((3, 160, 160), 0x40, dtype=torch.uint8)  # E4M3 2.0
@@ -286,8 +194,8 @@ def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
         codes = torch.tensor([0x40, 0x78, 0x78, 0x7F, 0x7F], dtype=torch.uint8)
         scales = torch.tensor([0, 120, 121, 247, 255], dtype=torch.uint8)
 
-    w = InklingPackedWeight(DType.MXFP8, q.view(torch.float8_e4m3fn), sf)
-    actual = NativeMXFP8Weight.prepare(w).materialize_adjoint(cu=cu)
+    w = PackedWeight(DType.MXFP8, q.view(torch.float8_e4m3fn), sf)
+    actual = prepare_weight(w).materialize_adjoint(cu=cu)
     expected = codes.repeat_interleave(32).repeat(2, 160, 1)
     expected[1, 159, 95] = 0x7F
     blocks = scales.repeat_interleave(32)[:, None].repeat(2, 1, 5)
@@ -345,7 +253,6 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     from torch.nn import functional as F
 
     from loom.kernels.blockscaled_cast import cast_nvfp4_rows
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
 
     pytest.importorskip("quack")
     rng = torch.Generator(device="cuda").manual_seed(1999)
@@ -353,7 +260,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     def noise(shape: Sequence[int]) -> torch.Tensor:
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
 
-    weight = InklingPackedWeight.quantize(noise((3, 224, 352)), "nvfp4")
+    weight = quantize(noise((3, 224, 352)), "nvfp4")
     assert weight.expert_scales is not None
     cu = torch.tensor([0, 117, 117, 299], dtype=torch.int32, device="cuda")
     x = noise((299, 352))
@@ -377,11 +284,11 @@ def test_native_nvfp4_ragged_both_directions() -> None:
         combined, outer[:, 0] * weight.expert_scales[experts], rtol=0, atol=0
     )
 
-    bank = NativeNVFP4Weight.prepare(weight)
+    bank = prepare_weight(weight)
     y = bank.project(x, cu)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # E2M1 * E4M3 products fit exactly in BF16 up to the omitted outer scale.
-    nominal_w = InklingPackedWeight(
+    nominal_w = PackedWeight(
         DType.NVFP4,
         weight.values,
         weight.block_scales,
@@ -395,8 +302,8 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     )
     expected = (accum * combined.unsqueeze(1)).bfloat16()
     # Native dX consumes separately quantized MXFP8 gradient and transpose.
-    qt = InklingPackedWeight.quantize(weight.dequantize().mT, "mxfp8").dequantize()
-    qdy = InklingPackedWeight.quantize(dy[None], "mxfp8").dequantize()[0]
+    qt = quantize(weight.dequantize().mT, "mxfp8").dequantize()
+    qdy = quantize(dy[None], "mxfp8").dequantize()[0]
     expected_dx = F.grouped_mm(qdy, qt.mT, offs=cu[1:])
     for result, ref in ((y, expected), (dx, expected_dx)):
         assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.001
@@ -406,17 +313,12 @@ def test_native_nvfp4_ragged_both_directions() -> None:
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_dynamic_weight_backward_storage_and_cuda_graph_replay(fmt: str) -> None:
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
 
     torch.manual_seed(1703)
     device = torch.device("cuda", torch.cuda.current_device())
     w = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
-    packed = InklingPackedWeight.quantize(w, fmt)
-    cls = NativeNVFP4Weight if fmt == "nvfp4" else NativeMXFP8Weight
-    bank = cls.prepare(packed, grad_key=RoundingKey(137, device))
+    packed = quantize(w, fmt)
+    bank = prepare_weight(packed, grad_key=RoundingKey(137, device))
     assert bank.forward_operand.qdata.data_ptr() == packed.values.data_ptr()
     # This geometry has no scale-tile padding.
     assert bank.storage_bytes == packed.storage_bytes
@@ -528,10 +430,6 @@ def test_native_shared_lora_precomputed_input(fmt: str) -> None:
     from torch.nn import functional as F
 
     from loom.kernels.moe.cute_mlp import routed_mlp
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
 
     pytest.importorskip("quack")
     rng = torch.Generator(device="cuda").manual_seed(6765)
@@ -542,11 +440,9 @@ def test_native_shared_lora_precomputed_input(fmt: str) -> None:
     ) -> torch.Tensor:
         return torch.randn(shape, device="cuda", dtype=dtype, generator=rng)
 
-    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
-        packed = InklingPackedWeight.quantize(noise((e, n, k)) / k**0.5, fmt)
-        if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed)
-        return NativeMXFP8Weight.prepare(packed)
+    def bank(n: int, k: int) -> NativePeerWeight:
+        packed = quantize(noise((e, n, k)) / k**0.5, fmt)
+        return prepare_weight(packed)
 
     gate, down = bank(2 * i, h), bank(h, i)
     x = noise((m, h)).requires_grad_()

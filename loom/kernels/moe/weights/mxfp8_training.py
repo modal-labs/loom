@@ -18,7 +18,15 @@ import triton.language as tl
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
-from ...mxfp8_wire_cuda import _encode_sr
+from ...mxfp8 import (
+    _codes,
+    _operand,
+    _power,
+    _scale_index,
+    _scales,
+    cast_weight,
+    weight_layout,
+)
 from ...rounding import RoundingKey, RoundingStream
 from ...triton_utils import next_power_of_2
 from ..capture import live_moe_rows
@@ -32,118 +40,19 @@ if TYPE_CHECKING:
     from ..peer.replicas import _Replicas
 
 
-@triton.jit
-def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
-    # RNE maps 464 to 448. Stochastic rounding needs both neighbors finite.
-    limit: tl.constexpr = 0x600000 if STOCHASTIC else 0x680000
-    # Adding the complement carries into the exponent precisely when the
-    # mantissa exceeds the limit. Even a carry from exponent 255 gives 121.
-    magnitude = maximum.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
-    carry: tl.constexpr = 0x7FFFFF - limit
-    exponent = ((magnitude + carry) >> 23).to(tl.int32)
-    return tl.maximum(-127, exponent - 135)
-
-
-@triton.jit
-def _codes(
-    x: tl.tensor, power: tl.tensor, state: tl.tuple = None, first: tl.tensor = 0
-) -> tl.tensor:
-    # _power bounds finite values within E4M3's rounding range. Build the
-    # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
-    inv = ((127 - power) << 23).to(tl.float32, bitcast=True)
-    # IEEE fma(x, 0, x) preserves finite x, including signed zero, and
-    # maps infinities to NaN. This step is shared by both orientations.
-    clean = tl.fma(x, tl.full(x.shape, 0.0, tl.float32), x)
-    v = clean * inv
-    if state is not None:
-        codes = _encode_sr(v, state, first, x.numel)
-        return tl.reshape(codes, x.shape).to(tl.float8e4nv, bitcast=True)
-    return v.to(tl.float8e4nv)
-
-
-@triton.jit
-def _scale_index(row: tl.tensor, group: tl.tensor, tiles_k: tl.tensor) -> tl.tensor:
-    # Physical CUTLASS scale layout [m_tile, k_tile, 32, 4, 4].
-    return (
-        ((row.to(tl.int64) // 128) * tiles_k + group // 4) * 512
-        + (row % 32) * 16
-        + ((row % 128) // 32) * 4
-        + group % 4
-    )
-
-
-def _scales(shape: tuple[int, ...], device: torch.device) -> Tensor:
-    # A complete 512-byte atom can be loaded even at the matrix edge.
-    return torch.zeros((*shape, 32, 4, 4), dtype=torch.uint8, device=device)
-
-
-@triton.jit
-def _cast_weight(
-    W: tl.tensor,
-    Q: tl.tensor,
-    S: tl.tensor,
-    ST: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    WS0: tl.constexpr,
-    WS1: tl.constexpr,
-    WS2: tl.constexpr,
-    ADJOINT: tl.constexpr,
-) -> None:
-    kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
-    ROWS: tl.constexpr = 2 if N % 64 == 0 else 1
-    n = nb.to(tl.int64) * (32 * ROWS) + tl.arange(0, 32 * ROWS)
-    k = kb.to(tl.int64) * 32 + tl.arange(0, 32)
-    x = tl.load(W + expert * WS0 + n[:, None] * WS1 + k[None, :] * WS2).to(tl.float32)
-    # Two adjacent output tiles share an address calculation and keep
-    # separate 32x32 scales. The transpose sees the same logical tiles.
-    row_max = tl.max(tl.abs(x), 1)
-    p = _power(tl.max(row_max.reshape(ROWS, 32), 1))
-    q = _codes(x.reshape(ROWS, 32, 32), p[:, None, None]).reshape(ROWS * 32, 32)
-    tl.store(Q + expert * N * K + n[:, None] * K + k[None, :], q)
-    sk = tl.cdiv(K, 128)
-    sn = tl.cdiv(N, 128)
-    sf_base = expert * sn * sk * 512
-    scale = tl.broadcast_to(p[:, None], (ROWS, 32)).reshape(ROWS * 32)
-    tl.store(S + sf_base + _scale_index(n, kb, sk), (scale + 127).to(tl.uint8))
-    if ADJOINT:
-        groups = nb * ROWS + tl.arange(0, ROWS)
-        tl.store(
-            ST + sf_base + _scale_index(k[:, None], groups[None, :], sn),
-            (p[None, :] + 127).to(tl.uint8),
-        )
-
-
-def _weight_parts(
-    master: Tensor, adjoint: bool, replicas: _Replicas | None = None
-) -> tuple[Tensor, Tensor, Tensor | None]:
-    """Both orientations share the same codes. Only the scale layout changes."""
-    e, n, k = master.shape
-    sn, sk = triton.cdiv(n, 128), triton.cdiv(k, 128)
-    dtype = torch.float8_e4m3fn
-    st = _scales((e, sk, sn), master.device) if adjoint else None
-
-    def cast(parts: list[Tensor]) -> None:
-        q, sf = parts
-        if n % 128 or k % 128:
-            sf.zero_()
-        grid = (k // 32, n // (64 if n % 64 == 0 else 32), e)
-        _cast_weight[grid](
-            master, q, sf, st, n, k, *master.stride(), adjoint, num_warps=1
-        )
-
-    layout = [((e, n, k), dtype), ((e, sn, sk, 32, 4, 4), torch.uint8)]
+def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOperand:
     if replicas is None:
-        parts = [
-            torch.empty(shape, dtype=dt, device=master.device) for shape, dt in layout
-        ]
-        cast(parts)
+        q, sf, _ = cast_weight(master)
     else:
+
+        def cast(parts: list[Tensor]) -> None:
+            cast_weight(master, out=parts)
+
         # The same symmetric buffer receives dW, potentially in FP32.
-        parts = replicas.stage(
-            "parameters", cast, layout=layout, min_bytes=master.nbytes
+        q, sf = replicas.stage(
+            "parameters", cast, layout=weight_layout(master), min_bytes=master.nbytes
         )
-    return parts[0], parts[1], st
+    return _operand(q.mT, sf, -2)
 
 
 @triton.jit
@@ -269,14 +178,6 @@ def _activation_parts(
     return qh, sh, qv, sv
 
 
-def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
-    from quack.blockscaled.operand import BlockScaledOperand
-
-    return BlockScaledOperand.from_parts(
-        q, s.view(torch.float8_e8m0fnu), "mxfp8_e4m3", quant_dim=axis
-    )
-
-
 def _cast_wave(rows: Tensor, cu: Tensor) -> tuple[Tensor, Tensor]:
     q, scales, _, _ = _activation_parts(rows, cu, True, False)
     assert q is not None and scales is not None
@@ -360,8 +261,7 @@ class _Projection(Function):
             ctx.save_for_backward(cu, None, None, None, None)
             return x.new_empty((0, master.size(1)))
         with torch.cuda.device(x.device):
-            qw, sw, _ = _weight_parts(master, False, bank.replicas)
-            weights = _operand(qw.mT, sw, -2)
+            weights = _weight_operand(master, bank.replicas)
             vx = vs = None
             if dest is not None:
                 assert routed is not None and peer is not None
@@ -431,17 +331,16 @@ class _Projection(Function):
             if need_dx:
                 assert master is not None and qy is not None and sy is not None
                 # Recasting a transposed 32x32 tile preserves its codes and scale.
-                qt, st, _ = _weight_parts(master.mT, False, ctx.replicas)
                 dx = gemm(
                     _operand(qy, sy, -1),
-                    _operand(qt.mT, st, -2),
+                    _weight_operand(master.mT, ctx.replicas),
                     out=ctx.plan.return_rows(grad.size(0), ctx.weight_shape[2])
                     if ctx.plan is not None
                     else None,
                     cu_seqlens_m=cu,
                     tuned=False,
                 )
-                del qt, st, qy, sy
+                del qy, sy
             if need_dw:
                 assert vy is not None and ys is not None
                 assert vx is not None and vs is not None

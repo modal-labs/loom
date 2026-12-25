@@ -33,10 +33,10 @@ if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
     from .weights.blockscaled import _NativeWeight
     from .weights.fp8_block import FP8BlockWeight
-    from .weights.inkling_quant import InklingPackedWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
+    from .weights.packed import PackedWeight
 
-    DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
+    DecodableWeight = PackedWeight | ReloadableWeight | FP8BlockWeight
 
 
 def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:

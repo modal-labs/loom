@@ -9,13 +9,7 @@ from torch import Tensor
 
 from ..hardware import training_gpu_family
 from .autograd import Function, FunctionCtx
-from .moe.weights.mxfp8_training import (
-    _codes,
-    _operand,
-    _power,
-    _scale_index,
-    _weight_parts,
-)
+from .mxfp8 import _codes, _operand, _power, _scale_index, cast_weight
 from .rounding import RoundingKey, RoundingStream
 
 
@@ -116,7 +110,7 @@ class _Linear(Function):
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
         with torch.cuda.device(x.device):
-            qw, sw, st = _weight_parts(weight[None], need_dx)
+            qw, sw, st = cast_weight(weight[None], adjoint=need_dx)
             qx, sx, vx, sv = _cast(x, True, need_dw)
             assert qx is not None and sx is not None
             y = gemm(_operand(qx, sx, -1), _operand(qw[0].T, sw, -2), tuned=False)

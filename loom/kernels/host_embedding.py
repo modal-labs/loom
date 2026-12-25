@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from .mxfp8 import _decode_e8m0
+
 
 @triton.jit
 def _host_embedding(
@@ -32,11 +34,8 @@ def _host_embedding(
     value = tl.load(Weight + offset, mask, 0.0)
     if Scales is not None:
         group = row[:, None] * (WIDTH // 32) + col[None, :] // 32
-        code = tl.load(Scales + group, mask, 127).to(tl.int32)
-        # E8M0 exponent 0 encodes a subnormal FP32, 255 is reserved for NaN.
-        bits = tl.where(code == 0, 1 << 22, code << 23)
-        scale = tl.where(code == 255, float("nan"), bits.to(tl.float32, bitcast=True))
-        value = value.to(tl.float32) * scale
+        code = tl.load(Scales + group, mask, 127)
+        value = value.to(tl.float32) * _decode_e8m0(code)
     tl.store(
         Out + i[:, None] * WIDTH + col[None, :],
         value,

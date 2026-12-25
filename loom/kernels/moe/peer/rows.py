@@ -9,43 +9,10 @@ import triton.language as tl
 from loom.numerics import DType
 
 from ...activation.gated_mxfp8_backward import _save_preact_mxfp8
+from ...blockscaled_cast import pack_nvfp4_rows
+from ...mxfp8 import _codes, _power
 from ...triton_utils import next_power_of_2
-from ..weights.inkling_dequant_cuda import _nvfp4_candidate
-from ..weights.mxfp8_training import _codes, _power
 from .nvlink import PeerPlan
-
-
-@triton.jit
-def _pack_nvfp4_rows(
-    X: tl.tensor,
-    Packed: tl.tensor,
-    K: tl.constexpr,
-    STRIDE: tl.constexpr,
-    WIDTH: tl.constexpr,
-) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.arange(0, WIDTH)
-    x = tl.load(X + row * K + col, col < K, 0).to(tl.float32)
-    maximum = tl.max(tl.abs(x), 0)
-    encoder = tl.minimum(tl.div_rn(1536.0, maximum), 3.4028234663852886e38)
-    decoder = tl.div_rn(1.0, encoder)
-    outer = maximum * (1.0 / 1536.0)
-    blocks = x.reshape(WIDTH // 16, 16)
-    bmax = tl.max(tl.abs(blocks), 1)
-    p6, s6, err6 = _nvfp4_candidate(
-        blocks, bmax * (encoder * (1.0 / 6.0)), decoder, outer, WIDTH // 16
-    )
-    p4, s4, err4 = _nvfp4_candidate(
-        blocks, bmax * (encoder * 0.25), decoder, outer, WIDTH // 16
-    )
-    use4 = err4 < err6
-    packed = tl.where(use4[:, None], p4, p6).reshape(WIDTH // 2)
-    pair = tl.arange(0, WIDTH // 2)
-    group = tl.arange(0, WIDTH // 16)
-    record = Packed + row * STRIDE
-    tl.store(record + pair, packed, pair < K // 2)
-    tl.store(record + K // 2 + group, tl.where(use4, s4, s6), group < K // 16)
-    tl.store((record + STRIDE - 4).to(tl.pointer_type(tl.float32)), outer)
 
 
 @triton.jit
@@ -126,15 +93,7 @@ def pack_source_rows(
                 x, records, k, stride, tile, mxfp8_training, num_warps=2
             )
     elif fmt == DType.NVFP4:
-        _pack_nvfp4_rows[(m,)](
-            x,
-            records,
-            k,
-            stride,
-            next_power_of_2(k),
-            num_warps=8,
-            enable_fp_fusion=False,
-        )
+        pack_nvfp4_rows(x, records, stride)
     else:
         raise ValueError(f"unsupported source row format {fmt}")
     return records

@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from ..hardware import require_training_gpu, training_gpu_family
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
+from .mxfp8 import _decode_e8m0
 
 
 @triton.jit
@@ -33,10 +34,7 @@ def _dequantize_fp8_block(
     scale_row = expert * tl.cdiv(N, 128) + tile_n // (128 // ROWS)
     scale = tl.load(Scales + scale_row * nk + tile_k)
     if E8M0:
-        # Code 0 represents 2**-127, a subnormal FP32. Code 255 is NaN.
-        code = scale.to(tl.int32)
-        bits = tl.where(code == 0, 0x00400000, code << 23)
-        scale = tl.where(code == 255, float("nan"), bits.to(tl.float32, bitcast=True))
+        scale = _decode_e8m0(scale)
     row = tile_n * ROWS + tl.arange(0, ROWS)
     col = tile_k * 128 + tl.arange(0, 128)
     valid = (row[:, None] < N) & (col[None, :] < K)

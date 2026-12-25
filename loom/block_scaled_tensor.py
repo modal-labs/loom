@@ -27,6 +27,38 @@ aten = torch.ops.aten
 c10d = torch.ops._c10d_functional
 
 
+def packed_shape(
+    fmt: DType, blocks: Tensor, scales: Tensor, expert_scales: Tensor | None
+) -> tuple[int, ...]:
+    """Check component shapes and dtypes and return the logical weight dimensions."""
+    if fmt not in _LAYOUTS:
+        raise ValueError(f"expected a block-scaled format, got {fmt}")
+    height, width, values_dtype, scale_dtype = _LAYOUTS[fmt]
+    if scales.ndim not in (2, 3):
+        raise ValueError("expected a matrix or bank of scale grids")
+    shape = (*scales.shape[:-2], scales.size(-2) * height, scales.size(-1) * width)
+    if fmt == DType.MXFP4:
+        expected = (*scales.shape, 16)
+    elif fmt == DType.NVFP4:
+        expected = (*shape[:-1], shape[-1] // 2)
+    else:
+        expected = shape
+    if (
+        blocks.shape != expected
+        or blocks.dtype != values_dtype
+        or scales.dtype != scale_dtype
+    ):
+        raise ValueError(
+            f"{fmt} expects {values_dtype} blocks {expected} and {scale_dtype} scales"
+        )
+    if expert_scales is not None:
+        if fmt != DType.NVFP4:
+            raise ValueError(f"{fmt} only uses block scales")
+        if expert_scales.dtype != torch.float32 or expert_scales.shape != shape[:-2]:
+            raise ValueError("expected one FP32 outer scale per matrix")
+    return shape
+
+
 class BlockScaledTensor(Tensor):
     """A frozen [N, K] matrix or [E, N, K] bank. Kernels consume the parts directly.
 
@@ -65,34 +97,10 @@ class BlockScaledTensor(Tensor):
         _flat: bool = False,
     ) -> Self:
         fmt = DType(format)
-        if fmt not in _LAYOUTS:
-            raise ValueError(f"expected a block-scaled format, got {fmt}")
-        height, width, values_dtype, scale_dtype = _LAYOUTS[fmt]
-        if scales.ndim not in (2, 3) or not scales.size(-1):
+        shape = packed_shape(fmt, blocks, scales, expert_scales)
+        if not scales.size(-1):
             raise ValueError("expected a matrix or bank of scale grids")
-        shape = (*scales.shape[:-2], scales.size(-2) * height, scales.size(-1) * width)
-        if fmt == DType.MXFP4:
-            packed_shape = (*scales.shape, 16)
-        elif fmt == DType.NVFP4:
-            packed_shape = (*shape[:-1], shape[-1] // 2)
-        else:
-            packed_shape = shape
-        if (
-            blocks.shape != packed_shape
-            or blocks.dtype != values_dtype
-            or scales.dtype != scale_dtype
-        ):
-            raise ValueError(
-                f"{fmt} expects {values_dtype} blocks {packed_shape} and {scale_dtype} scales"
-            )
-        if expert_scales is not None:
-            if fmt != DType.NVFP4:
-                raise ValueError(f"{fmt} only uses block scales")
-            if (
-                expert_scales.dtype != torch.float32
-                or expert_scales.shape != shape[:-2]
-            ):
-                raise ValueError("expected one FP32 outer scale per matrix")
+        height, width, _, _ = _LAYOUTS[fmt]
         for t in (blocks, scales, expert_scales):
             if t is not None and (
                 t.device != blocks.device

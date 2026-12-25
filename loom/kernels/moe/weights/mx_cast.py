@@ -1,4 +1,4 @@
-"""Encode routed MXFP4 activations and transient MXFP8 transposes of MX weights."""
+"""Encode routed MXFP4 activations for local GEMMs and peer records."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ import triton.language as tl
 from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
+from ...mxfp8 import _scale_index, _scales
 from ...triton_utils import next_power_of_2
-from .mx_adjoint import encode_mx_adjoint
-from .mxfp8_training import _scale_index, _scales
 
 
 @triton.jit
@@ -112,30 +111,3 @@ def cast_mxfp4_rows(x: Tensor, cu: Tensor) -> BlockScaledOperand:
     return BlockScaledOperand.from_parts(
         q.view(torch.float4_e2m1fn_x2), scales, "mxfp4"
     )
-
-
-def requantize_mx_adjoint(
-    weight: BlockScaledOperand, *, k: int, cu: Tensor | None = None
-) -> BlockScaledOperand:
-    """Decode and transpose to rowwise MXFP8, leaving empty groups unwritten."""
-    e, _, n = weight.shape
-    if cu is not None and (
-        cu.shape != (e + 1,)
-        or cu.dtype != torch.int32
-        or cu.device != weight.qdata.device
-        or not cu.is_contiguous()
-    ):
-        raise ValueError("expected contiguous int32 offsets for all experts")
-    values = torch.empty(
-        (e, k, n), device=weight.qdata.device, dtype=torch.float8_e4m3fn
-    )
-    scales = _scales((e, triton.cdiv(k, 128), triton.cdiv(n, 128)), values.device)
-    encode_mx_adjoint(
-        weight.qdata.mT.view(torch.uint8),
-        weight.scale.view(torch.uint8),
-        values,
-        scales,
-        cu,
-        fp4=weight.format.elem_bits == 4,
-    )
-    return BlockScaledOperand.from_parts(values.mT, scales, "mxfp8_e4m3", quant_dim=-2)

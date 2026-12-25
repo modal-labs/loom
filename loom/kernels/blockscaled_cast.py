@@ -22,15 +22,21 @@ from .rounding import PHILOX_ROUNDS, RoundingDraws
 
 
 @dsl_user_op
-def approx_tanh(
-    x: Float32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
-) -> Float32:
-    return Float32(
+def _ptx[Reg: (Float32, Int32)](
+    result: type[Reg],
+    code: str,
+    constraints: str,
+    *args: Float32 | Int32,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Reg:
+    """Pure register math. Allow the compiler to combine repeated conversions."""
+    return result(
         llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip)],
-            "tanh.approx.f32 $0, $1;",
-            "=f,f",
+            T.f32() if result is Float32 else T.i32(),
+            [v.ir_value(loc=loc, ip=ip) for v in args],
+            code,
+            constraints,
             has_side_effects=False,
             loc=loc,
             ip=ip,
@@ -38,90 +44,40 @@ def approx_tanh(
     )
 
 
-@dsl_user_op
-def divide(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "div.rn.f32 $0, $1, $2;",
-            "=f,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+def packed_op(code: str, *args: Int32) -> Int32:
+    return _ptx(Int32, code, "=r" + ",r" * len(args), *args)
+
+
+def approx_tanh(x: Float32) -> Float32:
+    return _ptx(Float32, "tanh.approx.f32 $0,$1;", "=f,f", x)
+
+
+def divide(x: Float32, y: Float32) -> Float32:
+    return _ptx(Float32, "div.rn.f32 $0,$1,$2;", "=f,f,f", x, y)
+
+
+def subrn(x: Float32, y: Float32) -> Float32:
+    return _ptx(Float32, "sub.rn.f32 $0,$1,$2;", "=f,f,f", x, y)
+
+
+def encode_pair(x: Float32, y: Float32) -> Int32:
+    return _ptx(
+        Int32,
+        "{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b,$2,$1; cvt.u32.u8 $0,b; }",
+        "=r,f,f",
+        x,
+        y,
     )
 
 
-@dsl_user_op
-def subrn(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "sub.rn.f32 $0,$1,$2;",
-            "=f,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def encode_pair(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b,$2,$1; cvt.u32.u8 $0,b; }",
-            "=r,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def decode_pair(
-    q: Int32,
-    high: c.Constexpr,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
+def decode_pair(q: Int32, high: bool) -> Float32:
     target = "h1" if high else "h0"
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [q.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b8 b; .reg .b32 d; .reg .b16 h0,h1; cvt.u8.u32 b,$1; cvt.rn.f16x2.e2m1x2 d,b; mov.b32 {h0,h1},d; cvt.f32.f16 $0,"
-            + target
-            + "; }",
-            "=f,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+    return _ptx(
+        Float32,
+        "{ .reg .b8 b; .reg .b32 d; .reg .b16 h0,h1; cvt.u8.u32 b,$1;"
+        " cvt.rn.f16x2.e2m1x2 d,b; mov.b32 {h0,h1},d; cvt.f32.f16 $0," + target + "; }",
+        "=f,r",
+        q,
     )
 
 
@@ -232,12 +188,14 @@ def _cast_nvfp4(
     activation: c.Constexpr,
     residual: c.Constexpr,
     has_expert_scale: c.Constexpr,
+    record_stride: c.Constexpr,
 ) -> None:
     _, _, _, xout, qout, sout, outerout, expert_sf, cu = p
     row, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     groups = width // 16
     warps = threads // 32
+    packed = record_stride > 0
     passes = cute.ceil_div(groups, threads)
     shared = SmemAllocator().allocate_tensor(
         Float32, cute.make_layout(warps), byte_alignment=4
@@ -265,12 +223,19 @@ def _cast_nvfp4(
     enc = cute.arch.fmin(divide(Float32(1536.0), row_max), 3.4028234663852886e38)
     dec = divide(Float32(1.0), enc)
     outer = row_max * (1.0 / 1536.0)
-    expert, pm = expert_row(cu, row, experts)
-    if tid == 0:
-        multiplier = outer
-        if c.const_expr(has_expert_scale):
-            multiplier = outer * view(expert_sf, expert, 1)[0]
-        view(outerout, row, 1)[0] = multiplier
+    if c.const_expr(packed):
+        # Each source token carries its own scales until the gather selects an expert.
+        record = qout + Int64(row) * record_stride
+        if tid == 0:
+            words = cute.recast_ptr(record, dtype=Float32)
+            view(words, record_stride // 4 - 1, 1)[0] = outer
+    else:
+        expert, pm = expert_row(cu, row, experts)
+        if tid == 0:
+            multiplier = outer
+            if c.const_expr(has_expert_scale):
+                multiplier = outer * view(expert_sf, expert, 1)[0]
+            view(outerout, row, 1)[0] = multiplier
     for step in c.range(passes, unroll_full=(passes == 1)):
         group = step * threads + tid
         if group < groups:
@@ -290,54 +255,27 @@ def _cast_nvfp4(
             q = cute.make_rmem_tensor(8, c.Uint8)
             for j in c.range_constexpr(8):
                 q[j] = q4[j] if e4 < e6 else q6[j]
-            cute.autovec_copy(q, view(qout, offset // 2, 8))
-            view(sout, sf_offset(pm, group, groups), 1)[0] = s4 if e4 < e6 else s6
+            scale = s4 if e4 < e6 else s6
+            if c.const_expr(packed):
+                cute.autovec_copy(q, view(record, group * 8, 8))
+                scales = cute.recast_ptr(record, dtype=c.Float8E4M3FN)
+                view(scales, width // 2 + group, 1)[0] = scale
+            else:
+                cute.autovec_copy(q, view(qout, offset // 2, 8))
+                view(sout, sf_offset(pm, group, groups), 1)[0] = scale
 
 
-@dsl_user_op
-def packed_max(
-    a: Int32,
-    b: Int32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
-            "max.xorsign.abs.bf16x2 $0,$1,$2;",
-            "=r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
+def packed_max(a: Int32, b: Int32) -> Int32:
+    return packed_op("max.xorsign.abs.bf16x2 $0,$1,$2;", a, b)
 
 
-@dsl_user_op
-def quant4(
-    a: Int32,
-    b: Int32,
-    inv: Int32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                a.ir_value(loc=loc, ip=ip),
-                b.ir_value(loc=loc, ip=ip),
-                inv.ir_value(loc=loc, ip=ip),
-            ],
-            "{ .reg .b32 a,b; .reg .b16 lo,hi; mul.rn.bf16x2 a,$1,$3; mul.rn.bf16x2 b,$2,$3; cvt.rn.satfinite.e4m3x2.bf16x2 lo,a; cvt.rn.satfinite.e4m3x2.bf16x2 hi,b; mov.b32 $0,{lo,hi}; }",
-            "=r,r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+def quant4(a: Int32, b: Int32, inv: Int32) -> Int32:
+    return packed_op(
+        "{ .reg .b32 a,b; .reg .b16 lo,hi; mul.rn.bf16x2 a,$1,$3; mul.rn.bf16x2 b,$2,$3;"
+        " cvt.rn.satfinite.e4m3x2.bf16x2 lo,a; cvt.rn.satfinite.e4m3x2.bf16x2 hi,b; mov.b32 $0,{lo,hi}; }",
+        a,
+        b,
+        inv,
     )
 
 
@@ -466,11 +404,19 @@ def _launch_nvfp4(
     activation: c.Constexpr,
     residual: c.Constexpr,
     has_expert_scale: c.Constexpr,
+    record_stride: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     threads = min(256, cute.ceil_div(width // 16, 32) * 32)
     _cast_nvfp4(
-        buffers, width, experts, threads, activation, residual, has_expert_scale
+        buffers,
+        width,
+        experts,
+        threads,
+        activation,
+        residual,
+        has_expert_scale,
+        record_stride,
     ).launch(grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream)
 
 
@@ -598,6 +544,16 @@ def _scale_buffer(x: Tensor, cu: Tensor, group_size: int) -> Tensor:
     return scales
 
 
+def pack_nvfp4_rows(x: Tensor, records: Tensor, record_stride: int) -> None:
+    """Write codes, block scales and a trailing FP32 multiplier per peer record."""
+    _dispatch(
+        _launch_nvfp4,
+        x,
+        (None, None, None, x, records, None, None, None, None),
+        (x.size(1), 0, None, False, False, record_stride),
+    )
+
+
 def cast_nvfp4_rows(
     x: Tensor,
     cu: Tensor,
@@ -635,7 +591,7 @@ def cast_nvfp4_rows(
         _launch_nvfp4,
         x,
         (pre, gate, up, x, q, scales, outer, expert_scales, cu),
-        (width, experts, activation, gate is not None, expert_scales is not None),
+        (width, experts, activation, gate is not None, expert_scales is not None, 0),
     )
     return q.view(torch.float4_e2m1fn_x2), scales, outer
 

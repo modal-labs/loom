@@ -28,10 +28,10 @@ from quack.rounding import RoundingMode
 
 from loom.numerics import DType
 
+from ...mxfp8 import _scale_index
 from ...quack import round_bf16
 from ...triton_utils import next_power_of_2
 from ..weights.blockscaled import NativeMXFP8Weight, NativeNVFP4Weight, NativePeerWeight
-from ..weights.mxfp8_training import _scale_index
 from .nvlink import PeerPlan
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
 from .rows import pack_source_rows, record_layout

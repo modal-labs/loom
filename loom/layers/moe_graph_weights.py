@@ -13,8 +13,8 @@ from torch import Tensor
 from ..kernels.moe.torch_mlp import ReloadableWeight
 from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
 from ..kernels.moe.weights.fp8_block import FP8BlockWeight
-from ..kernels.moe.weights.inkling_quant import InklingPackedWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+from ..kernels.moe.weights.packed import PackedWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -37,8 +37,8 @@ def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
             and a_tensor.dtype == b_tensor.dtype
             and a_tensor.is_set_to(b_tensor)
         )
-    if isinstance(a, (FP8BlockWeight, InklingPackedWeight)) and isinstance(
-        b, (FP8BlockWeight, InklingPackedWeight)
+    if isinstance(a, (FP8BlockWeight, PackedWeight)) and isinstance(
+        b, (FP8BlockWeight, PackedWeight)
     ):
         if a.format != b.format:
             return False

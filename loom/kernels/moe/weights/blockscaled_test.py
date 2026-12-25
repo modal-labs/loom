@@ -12,7 +12,7 @@ from loom.models.moe import ExpertBank
 from loom.numerics import DType
 
 from .._testing import reference_moe
-from .mxfp4_decode import decode_weight
+from .packed import PackedWeight
 
 
 def test_fp4_activation_formats() -> None:
@@ -65,7 +65,7 @@ def test_mxfp4_experts_with_mxfp8_inputs() -> None:
     weights = []
     for w in (bank.gate_up_proj, bank.down_proj):
         assert isinstance(w, BlockScaledTensor)
-        weights.append(decode_weight(w.blocks, w.scales))
+        weights.append(PackedWeight(DType.MXFP4, w.blocks, w.scales).dequantize())
     plan = build_moe_plan(x.device, backend="torch", activation=bank.activation)
     reference = run_moe(plan, x, ids, scores, *weights)
     assert (y.float() - reference.float()).norm() < 0.09 * reference.float().norm()

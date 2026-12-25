@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from loom.kernels.moe.weights.blockscaled import prepare_weight
+
 
 @pytest.mark.gpu(sm=(90, 100, 103))
 @pytest.mark.parametrize(
@@ -63,8 +65,8 @@ def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
     rows: int, hidden: int
 ) -> None:
     from loom.kernels.moe.peer.mxfp8_scatter import scatter_input_grad
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight, _project
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights._testing import quantize
+    from loom.kernels.moe.weights.blockscaled import _project
 
     torch.manual_seed(18469)
     device = torch.device("cuda", torch.cuda.current_device())
@@ -73,7 +75,7 @@ def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
     grad = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
     cu = torch.tensor([0, 0, 59, 199, rows], device=device, dtype=torch.int32)
     base = torch.randn(experts, width, hidden, device=device, dtype=grad.dtype)
-    bank = NativeNVFP4Weight.prepare(InklingPackedWeight.quantize(base, "nvfp4"))
+    bank = prepare_weight(quantize(base, "nvfp4"))
     capacity = 3 * rows + 7
     slots = torch.randperm(capacity, device=device, dtype=torch.int32)[
         :rows
@@ -100,14 +102,14 @@ def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
     from loom.kernels.moe.peer.mxfp8_gather import gather_down_grad
     from loom.kernels.moe.peer.mxfp8_scatter import scatter_input_grad
     from loom.kernels.moe.peer.nvlink import PeerPlan
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight, _project
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights._testing import quantize
+    from loom.kernels.moe.weights.blockscaled import _project
 
     torch.manual_seed(721)
     m, n, k, e, topk = 263, 160, 352, 4, 3
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(e, n, k, device=x.device, dtype=x.dtype) * k**-0.5
-    bank = NativeMXFP8Weight.prepare(InklingPackedWeight.quantize(w, "mxfp8"))
+    bank = prepare_weight(quantize(w, "mxfp8"))
     cu = torch.tensor([0, 0, 59, 199, m], device=x.device, dtype=torch.int32)
     capacity = topk * m
     slots = torch.randperm(capacity, device=x.device, dtype=torch.int32)[:m]

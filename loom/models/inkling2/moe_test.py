@@ -7,7 +7,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from loom.engine import _deterministic_training
-from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+from loom.kernels.moe.weights._testing import quantize
 from loom.layers.moe import build_moe_plan
 from loom.layers.moe_graph_weights import ExpertWeights
 from loom.models.inkling2.checkpoint import Inkling2Config
@@ -54,7 +54,7 @@ def test_split_checkpoint_and_routed_input_gradient(
     shards = {"gate": {f"gate.{k}": v for k, v in mlp.gate.state_dict().items()}}
     dense = []
     for name, cols in (("w13_weight", 64), ("w2_weight", 32)):
-        packed = InklingPackedWeight.quantize(
+        packed = quantize(
             torch.randn(4, 64, cols, generator=rng) * 0.05,
             config.expert_dtype(layer_idx),
         )

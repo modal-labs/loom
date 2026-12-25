@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-if TYPE_CHECKING:
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-
+from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 
@@ -259,11 +253,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
 def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
     from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights._testing import quantize
     from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import build_moe_plan, run_moe
 
@@ -276,13 +266,11 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
     key = RoundingKey(19, x.device)
 
-    def bank(name: str, n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+    def bank(name: str, n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(4, n, k, device=x.device) * 0.02
-        packed = InklingPackedWeight.quantize(weight, fmt)
+        packed = quantize(weight, fmt)
         site = key.site(name)
-        if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, grad_key=site)
-        return NativeMXFP8Weight.prepare(packed, grad_key=site)
+        return prepare_weight(packed, grad_key=site)
 
     gate, down = bank("gate", 448, 352), bank("down", 352, 224)
     plan = build_moe_plan(x.device, activation="softcapped_swiglu")
@@ -316,11 +304,7 @@ def test_native_quantized_gating_and_lora_with_biases(
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
+    from loom.kernels.moe.weights._testing import quantize
 
     torch.manual_seed(421)
     e, h, i, rank = 3, 256, 128, 8
@@ -331,12 +315,10 @@ def test_native_quantized_gating_and_lora_with_biases(
         sum(counts), h, device="cuda", dtype=torch.bfloat16
     ).requires_grad_()
 
-    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+    def bank(n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) * 0.125
-        packed = InklingPackedWeight.quantize(weight, fmt)
-        if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed)
-        return NativeMXFP8Weight.prepare(packed)
+        packed = quantize(weight, fmt)
+        return prepare_weight(packed)
 
     w, v = bank(2 * i, h), bank(h, i)
     factors = tuple(
@@ -356,7 +338,7 @@ def test_native_quantized_gating_and_lora_with_biases(
     db = torch.randn(e, h, device="cuda", requires_grad=train_bias)
     ga, gbank, ua, ubank, da, down_b = [t.bfloat16() for t in factors]
     # Both directions of .project are independently validated against quantized
-    # operands in inkling_quant_test.py. Here exercise their composition with biases and LoRA.
+    # operands in packed_test.py. Here exercise their composition with biases and LoRA.
     pre = w.project(x, cu)
     zparts = []
     for j, (p, rows) in enumerate(zip(pre.split(counts), x.split(counts), strict=True)):

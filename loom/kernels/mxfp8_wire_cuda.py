@@ -5,31 +5,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from .mxfp8 import _decode_e8m0, _encode_sr, _power
 from .rounding import philox
-
-
-@triton.jit
-def _encode_sr(
-    x: tl.tensor, state: tl.tuple, first: tl.tensor, BLOCK: tl.constexpr
-) -> tl.tensor:
-    # One Philox block supplies four packed FP8 conversions on Blackwell.
-    pos = first + tl.arange(0, BLOCK // 16)
-    a, b, c, d = philox(state, pos)
-    words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK // 4)
-    even, odd = tl.split(x.reshape(BLOCK // 2, 2))
-    x0, x2 = tl.split(even.reshape(BLOCK // 4, 2))
-    x1, x3 = tl.split(odd.reshape(BLOCK // 4, 2))
-    packed = tl.inline_asm_elementwise(
-        "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
-        constraints="=r,f,f,f,f,r",
-        args=[x0, x1, x2, x3, words],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-    return (
-        (packed[:, None] >> (8 * tl.arange(0, 4)[None, :])).to(tl.uint8).reshape(BLOCK)
-    )
 
 
 @triton.jit
@@ -50,8 +27,7 @@ def _pack_mxfp8_wire(
     mag = tl.abs(v).to(tl.int32, bitcast=True)
     finite = mag < 0x7F800000
     maximum = tl.max(tl.where(finite, mag, 0).reshape(BLOCK // 32, 32), axis=1)
-    # Keep both neighbors finite when the maximum exceeds 448 at this scale.
-    scale = tl.maximum(0, (maximum >> 23) - 8 + ((maximum & 0x7FFFFF) > 0x600000))
+    scale = _power(maximum.to(tl.float32, bitcast=True), True) + 127
     inv = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     z = (v.reshape(BLOCK // 32, 32) * inv[:, None]).reshape(BLOCK)
     if NATIVE_SR:
@@ -90,8 +66,7 @@ def _reduce_mxfp8_wire(
     for i in range(SOURCES):
         base = packed + i * stride.to(tl.int64)
         q = tl.load(base + cols, cols < n, 0)
-        s = tl.load(base + n + cols // 32, cols < n, 0).to(tl.int32)
-        scale = tl.where(s == 0, 1 << 22, s << 23).to(tl.float32, bitcast=True)
+        s = tl.load(base + n + cols // 32, cols < n, 0)
         if FP8:
             value = q.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         else:
@@ -100,7 +75,7 @@ def _reduce_mxfp8_wire(
             value = step * ((q & 7) + 8 * (exp != 0))
             value = tl.where(q & 128 != 0, -value, value)
             value = tl.where(q & 127 == 127, float("nan"), value)
-        decoded = tl.where(s == 255, float("nan"), value * scale)
+        decoded = _decode_e8m0(s, value)
         if SOURCES == 1:
             acc = decoded
         else:
