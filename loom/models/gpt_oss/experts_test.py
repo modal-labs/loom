@@ -70,7 +70,6 @@ def compare_expert_bank(
     bank.moe_plan = build_moe_plan(
         device,
         activation="clipped_swiglu",
-        ordered_bf16_sum=dtype == torch.bfloat16,
         save_preactivation=None,
     )
     actual = bank(x, routes, scores)

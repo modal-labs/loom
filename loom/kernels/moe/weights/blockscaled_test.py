@@ -8,7 +8,7 @@ import torch.distributed as dist
 
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.layers import MoEActivation, MoEWorkspace, build_moe_plan, run_moe
-from loom.models.fp4 import MXFP4ExpertBank, NVFP4ExpertBank
+from loom.models.blockscaled import MXFP4ExpertBank, NVFP4ExpertBank
 from loom.numerics import DType
 
 from .._testing import reference_moe

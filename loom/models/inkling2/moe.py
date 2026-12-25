@@ -110,24 +110,14 @@ class _Experts(ExpertBank):
         self.logical_layers = config.logical_layers(layer_idx)
         self.forward_dtype = config.expert_dtype(layer_idx)
         self.backward_dtype = DType.MXFP8
-        nvfp4 = self.forward_dtype == DType.NVFP4
         for name, rows, cols in (("w13_weight", 2 * i, h), ("w2_weight", h, i)):
-            shape = (count, rows)
-            weight = BlockScaledTensor(
-                torch.zeros(
-                    *shape,
-                    cols // 2 if nvfp4 else cols,
-                    dtype=torch.uint8 if nvfp4 else torch.float8_e4m3fn,
+            setattr(
+                self,
+                name,
+                BlockScaledTensor.expert_weight(
+                    self.forward_dtype, count, rows, cols, zero=True
                 ),
-                torch.zeros(
-                    *shape,
-                    cols // (16 if nvfp4 else 32),
-                    dtype=torch.float8_e4m3fn if nvfp4 else torch.uint8,
-                ),
-                torch.zeros(count, dtype=torch.float32) if nvfp4 else None,
-                format=self.forward_dtype,
             )
-            self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
 
     # Keep the native checkpoint names for packed weights and rounding keys.
     @property
@@ -185,13 +175,6 @@ class _Experts(ExpertBank):
         if self.moe_plan is None:
             raise RuntimeError("prepare the Inkling-2 experts before running the model")
         return self.w13[pass_index], self.w2[pass_index]
-
-    def forward(
-        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
-    ) -> Tensor:
-        operands = self.operands(pass_index)
-        assert self.moe_plan is not None
-        return self.run(self.moe_plan, x, indices, scores, *operands)
 
 
 class MoE(nn.Module):

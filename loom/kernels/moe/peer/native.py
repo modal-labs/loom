@@ -20,11 +20,11 @@ from loom.numerics import DType
 from ...activation.gated import _GatedNVFP4, gated_activation
 from ...autograd import Function, FunctionCtx
 from ...grouped_linear import FactorProjection, shared_adapter_linear
-from ...triton_utils import next_power_of_2
 from ..capture import project_down_lora
 from ..cute_mlp import _values
 from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
 from ..recompute import expert_activation
+from ..routing.gather import gather_sum
 from ..torch_mlp import ReloadableWeight
 from ..weights.blockscaled import (
     NativeNVFP4Weight,
@@ -255,7 +255,7 @@ def _return_gate_grad(
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
-    table, _ = plan.slots.buffers()
+    table, owner = plan.slots.buffers()
     route.synchronize()
     if isinstance(bank, Tensor):
         scatter_bf16(grad, cu, bank.mT, slots, table)
@@ -271,8 +271,7 @@ def _return_gate_grad(
         )
     route.buffers[0][0][: dlow.numel()].copy_(dlow.reshape(-1))
     route.synchronize()
-    dx = dlow.new_empty((plan.tokens, plan.hidden))
-    _consume_slots(plan, dx)
+    dx = gather_sum(owner[: plan.tokens * plan.topk], None, plan.topk)
     if not dlow.size(1):
         return dx, dlow.new_empty((plan.tokens, 0))
     return dx, sum_peer_rows(route.pointers, dest, dlow.size(1))
@@ -342,53 +341,6 @@ class _PeerGateUp(Function):
                 ctx.plan,
             )
             return (dx, dshared) + (None,) * (len(ctx.needs_input_grad) - 2)
-
-
-@triton.jit
-def _consume(
-    Y: tl.tensor,
-    Scores: tl.tensor,
-    Out: tl.tensor,
-    Snapshot: tl.tensor,
-    K: tl.constexpr,
-    H: tl.constexpr,
-    B: tl.constexpr,
-    WEIGHT: tl.constexpr,
-    SAVE: tl.constexpr,
-) -> None:
-    t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1) * B + tl.arange(0, B)
-    k = tl.arange(0, next_power_of_2(K))
-    offset = (t * K + k[:, None]) * H + h[None, :]
-    valid = (k[:, None] < K) & (h[None, :] < H)
-    y = tl.load(Y + offset, valid, 0)
-    if SAVE:
-        tl.store(Snapshot + offset, y, valid)
-    values = y.to(tl.float32)
-    if WEIGHT:
-        values *= tl.load(Scores + t * K + k, k < K, 0)[:, None]
-    tl.store(Out + t * H + h, tl.sum(values, 0), h < H)
-
-
-def _consume_slots(
-    plan: NativePeerPlan,
-    out: Tensor,
-    scores: Tensor | None = None,
-    saved: Tensor | None = None,
-) -> None:
-    tile = min(1024, next_power_of_2(plan.hidden))
-    _consume[(plan.tokens, triton.cdiv(plan.hidden, tile))](
-        plan.slots.owner,
-        scores,
-        out,
-        saved,
-        plan.topk,
-        plan.hidden,
-        tile,
-        scores is not None,
-        saved is not None,
-        num_warps=4,
-    )
 
 
 @triton.jit
@@ -467,7 +419,7 @@ def _replay_down_grad(
             scatter_packed_down(
                 (operand, scales, outer), cu, bank, None, values, residual, bias
             )
-        gather_dy(route, source, plan.topk, dy, values=values, ordered=ctx.ordered)
+        gather_dy(route, source, plan.topk, dy, values=values)
     route.synchronize()
     ds = (
         route.route_buffer.view(torch.float32)[: scores.numel()].view_as(scores).clone()
@@ -486,7 +438,6 @@ class _PeerDownCtx(
         *tuple[Tensor | None, ...],
     ]
 ):
-    ordered: bool
     activation: str
     load_bank: Callable[[], NativePeerWeight | Tensor] | None
     plan: NativePeerPlan
@@ -506,7 +457,6 @@ class _PeerDown(Function):
         plan: NativePeerPlan,
         packed: PackedDown | None,
         bias: Tensor | None,
-        ordered: bool,
         activation: str,
         replay: tuple[Tensor | None, ...],
     ) -> Tensor:
@@ -552,31 +502,14 @@ class _PeerDown(Function):
             # Empty owners have no packed operand but must join the same exchanges.
             replay = None, None, None, bias, *(packed or (act, None, None))
         plan.route.synchronize()
-        y = act.new_empty((plan.tokens, plan.hidden))
         # Even a frozen router can propagate score gradients to earlier adapters.
         # Either keep each unweighted output or regenerate it from the gate/up save.
         saved = (
-            y.new_empty((scores.numel(), plan.hidden))
+            owner.new_empty((scores.numel(), plan.hidden))
             if ctx.needs_input_grad[2] and not replay
             else None
         )
-        ctx.ordered = ordered
-        if ordered:
-            from ..routing.expert_mix import _mix_forward
-
-            _mix_forward[(plan.tokens,)](
-                owner,
-                scores,
-                None,
-                y,
-                plan.hidden,
-                plan.topk,
-                next_power_of_2(plan.hidden),
-                SNAPSHOT=saved,
-                enable_fp_fusion=False,
-            )
-        else:
-            _consume_slots(plan, y, scores, saved)
+        y = gather_sum(owner[: scores.numel()], None, plan.topk, scores, snapshot=saved)
         saved_weight = bank if isinstance(bank, Tensor) else None
         ctx.save_for_backward(
             scores,
@@ -615,7 +548,7 @@ class _PeerDown(Function):
                 dy, ds = _replay_down_grad(ctx, grad, scores, source, cu, bank, replay)
             else:
                 plan.route.stage(grad, scores)
-                ds = score_gradients(grad, scores, saved, ctx.ordered)
+                ds = score_gradients(grad, scores, saved)
                 if isinstance(bank, NativePeerWeight) and not use_grouped_pulls(
                     plan.route, source, plan.topk, plan.hidden
                 ):
@@ -629,7 +562,7 @@ class _PeerDown(Function):
                         plan.topk,
                         rounding=rounding,
                     )
-                    return (da, dy if residual_grad else None, ds) + (None,) * 10
+                    return (da, dy if residual_grad else None, ds) + (None,) * 9
                 dy = grad.new_empty((source.numel(), plan.hidden))
                 gather_dy(plan.route, source, plan.topk, dy)
             if isinstance(bank, Tensor):
@@ -652,7 +585,6 @@ class _PeerDown(Function):
                     db,
                     None,
                     None,
-                    None,
                 )
             da = _project(
                 dy,
@@ -660,7 +592,7 @@ class _PeerDown(Function):
                 bank.materialize_adjoint(cu=cu),
                 rounding=rounding,
             )
-            return (da, dy if residual_grad else None, ds) + (None,) * 10
+            return (da, dy if residual_grad else None, ds) + (None,) * 9
 
 
 def _validate_peer_banks(
@@ -750,7 +682,6 @@ def native_peer_moe(
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    ordered_bf16_sum: bool = False,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
 ) -> Tensor:
     """Run one routed layer. All ranks participate in each forward and backward."""
@@ -844,7 +775,6 @@ def native_peer_moe(
             plan,
             packed,
             down_bias,
-            ordered_bf16_sum,
             activation.value,
             replay,
         )

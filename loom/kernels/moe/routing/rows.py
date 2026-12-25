@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-import torch
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
 
 
-def _sum_slots(grad: Tensor, inverse: Tensor, k: int) -> Tensor:
-    return (
-        grad.index_select(0, inverse)
-        .reshape(-1, k, grad.size(-1))
-        .sum(dim=1, dtype=torch.float32)
-        .to(grad.dtype)
-    )
+def _sum_slots(
+    rows: Tensor, inverse: Tensor, k: int, scores: Tensor | None = None
+) -> Tensor:
+    if rows.is_cuda:
+        from .gather import gather_sum
+
+        return gather_sum(rows, inverse, k, scores)
+    terms = rows.index_select(0, inverse).view(-1, k, rows.size(1)).float()
+    if scores is not None:
+        terms = terms * scores.float().unsqueeze(-1)
+    out = terms.new_zeros((terms.size(0), rows.size(1)))
+    for term in terms.unbind(dim=1):
+        out.add_(term)
+    return out.to(rows.dtype)
 
 
 class _DispatchRowsCtx(FunctionCtx):
@@ -35,16 +41,7 @@ class DispatchRows(Function):
         ctx: _DispatchRowsCtx, grad: Tensor
     ) -> tuple[Tensor, None, None, None]:
         (inverse,) = ctx.saved_tensors
-        if grad.is_cuda:
-            from .gather import gather_sum
-
-            return gather_sum(grad, inverse, ctx.k), None, None, None
         return _sum_slots(grad, inverse, ctx.k), None, None, None
-
-
-def _weighted_sum(rows: Tensor, inverse: Tensor, scores: Tensor) -> Tensor:
-    slots = rows.index_select(0, inverse).reshape(*scores.shape, rows.size(1))
-    return (slots.float() * scores.float().unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
 
 def _weighted_adjoint(
@@ -82,11 +79,7 @@ class CombineRows(Function):
             inverse if need_scores and not rows.is_cuda else None,
             scores,
         )
-        if rows.is_cuda:
-            from .gather import gather_sum
-
-            return gather_sum(rows, inverse, scores.size(1), scores)
-        return _weighted_sum(rows, inverse, scores)
+        return _sum_slots(rows, inverse, scores.size(1), scores)
 
     @staticmethod
     def backward(

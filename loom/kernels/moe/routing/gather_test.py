@@ -27,9 +27,15 @@ def test_gather_reductions_and_adjoints(tokens: int, k: int, width: int) -> None
     got, got_scores = route_adjoint(dy, rows, order, scores)
     torch.testing.assert_close(got, drows)
     torch.testing.assert_close(got_scores, dscores, rtol=1e-4, atol=5e-5)
-    torch.testing.assert_close(
-        gather_sum(rows, inverse, k, scores), expected, rtol=0.008, atol=1e-5
-    )
+    local = gather_sum(rows, inverse, k, scores)
+    torch.testing.assert_close(local, expected, rtol=0.008, atol=1e-5)
+    # Peer scatter returns rows in slot order, optionally kept for router gradients.
+    peer = rows[inverse]
+    snapshot = torch.empty_like(peer)
+    for saved in (snapshot, None):
+        result = gather_sum(peer, None, k, scores, snapshot=saved)
+        torch.testing.assert_close(result, local, rtol=0, atol=0)
+    torch.testing.assert_close(snapshot, peer, rtol=0, atol=0)
     torch.testing.assert_close(
         gather_sum(rows, inverse, k), slots.sum(dim=1).bfloat16(), rtol=0.008, atol=1e-5
     )

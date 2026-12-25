@@ -57,14 +57,12 @@ def _check_peer(
         dev,
         backend="cute",
         activation=activation,
-        ordered_bf16_sum=bool(biased),
         save_preactivation=DType.MXFP8 if biased else None,
     )
     prepared = build_moe_plan(
         dev,
         group=group,
         activation=activation,
-        ordered_bf16_sum=bool(biased),
         save_preactivation=DType.MXFP8 if biased else None,
         peer=MoEWorkspace(
             tokens_per_rank=t,

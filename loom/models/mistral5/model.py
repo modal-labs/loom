@@ -11,8 +11,8 @@ from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.linear import Linear, LoRALinear
 
 from ..base import run_layer
-from ..fp4 import FP4Model
-from ..moe import LayerRouting
+from ..blockscaled import configure_fp4_training
+from ..moe import LayerRouting, RoutedModel
 from .attention import Attention
 from .checkpoint import Mistral5Config
 from .gdp import GatedDeltaProduct
@@ -73,7 +73,7 @@ class Layer(nn.Module):
         return self.ffn_connection.write(mixed, self.mlp(x))
 
 
-class Mistral5(FP4Model):
+class Mistral5(RoutedModel):
     pad_token_id = 11
     image_token_id = 10
     lora_attention_targets = tuple(
@@ -110,7 +110,7 @@ class Mistral5(FP4Model):
         return cast(Sequence[Layer], self.layers)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        super().configure_training(config)
+        configure_fp4_training(self, config)
         for module in self.modules():
             if isinstance(module, GatedDeltaProduct):
                 module.checkpoint_preactivations = self._save_preactivation is not None

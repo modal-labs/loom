@@ -114,6 +114,37 @@ class BlockScaledTensor(Tensor):
         self.blocks, self.scales, self.expert_scales = blocks, scales, expert_scales
         return self
 
+    @staticmethod
+    def expert_weight(
+        format: DType,
+        experts: int,
+        rows: int,
+        cols: int,
+        *,
+        device: torch.device | str | None = None,
+        zero: bool = False,
+    ) -> nn.Parameter:
+        """Allocate one frozen checkpoint projection using its logical dimensions."""
+        h, w, values_dtype, scale_dtype = _LAYOUTS[format]
+        if rows % h or cols % w:
+            raise ValueError(f"{format} expert shape must be divisible by {h} x {w}")
+        grid = (experts, rows // h, cols // w)
+        shape = (experts, rows, cols)
+        if format == DType.MXFP4:
+            shape = (*grid, 16)
+        elif format == DType.NVFP4:
+            shape = (experts, rows, cols // 2)
+        alloc = torch.zeros if zero else torch.empty
+        weight = BlockScaledTensor(
+            alloc(shape, dtype=values_dtype, device=device),
+            alloc(grid, dtype=scale_dtype, device=device),
+            alloc(experts, dtype=torch.float32, device=device)
+            if format == DType.NVFP4
+            else None,
+            format=format,
+        )
+        return nn.Parameter(weight, requires_grad=False)
+
     @property
     def parts(self) -> tuple[Tensor, ...]:
         if self.expert_scales is None:

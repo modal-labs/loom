@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -13,14 +13,11 @@ from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from ..activation_offload import layer_offload_scope, offload_layer_input
-from ..hardware import training_gpu_family
 from ..layers.adapter_routing import (
     AdapterRouting,
-    ExpertBatch,
     checkpoint_adapter_context,
     current_adapter_routing,
     use_adapter_routing,
-    use_expert_batch,
 )
 from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 from ..numerics import DType
@@ -32,10 +29,9 @@ if TYPE_CHECKING:
     from loom.kernels.rounding import RoundingKey
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
-    from loom.layers.moe_graphs import MoEGraphs
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, ExpertParallel
+    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -116,11 +112,8 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
-    _moe_graphs: MoEGraphs | None = None
-    _expert_lora_capacity = 0
     _sr_key: RoundingKey | None = None
     mxfp8_training = False
-    expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
     logit_scale: float = 1.0
     base_model_name_or_path: str
@@ -178,6 +171,14 @@ class Model(nn.Module, ABC):
         images: ImageBatch | None = None,
     ) -> Tensor:
         """Return the hidden states consumed by the output head."""
+
+    def _forward_context(
+        self,
+        input_ids: Tensor,
+        routing: AdapterRouting | None,
+        context_parallel: ContextShard | None,
+    ) -> AbstractContextManager[None]:
+        return nullcontext()
 
     def forward(
         self,
@@ -238,39 +239,9 @@ class Model(nn.Module, ABC):
         with ExitStack() as stack:
             if routing is not None:
                 stack.enter_context(use_adapter_routing(routing))
-            graphs = self._moe_graphs
-            variable = (
-                (self.num_adapters > 1 or self.max_lora_rank is not None)
-                and self._expert_lora_capacity > 0
-                and training_gpu_family(input_ids.device) is not None
+            stack.enter_context(
+                self._forward_context(input_ids, routing, context_parallel)
             )
-            batch = None
-            if self.expert_parallel is not None:
-                group = self.expert_parallel.group
-                same_pack = (
-                    context_parallel is not None
-                    and context_parallel.group.size() % group.size() == 0
-                )
-                batch = ExpertBatch.prepare(
-                    group,
-                    input_ids,
-                    input_ids.numel(),
-                    num_adapters=self.num_adapters,
-                    same_pack=same_pack,
-                )
-            elif variable or (graphs is not None and graphs.active):
-                active = (
-                    tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
-                )
-                batch = ExpertBatch(None, input_ids.numel(), active)
-            if batch is not None:
-                if variable:
-                    batch = replace(batch, reserved_rank=self._expert_lora_capacity)
-                stack.enter_context(
-                    use_expert_batch(
-                        graphs.bind(batch) if graphs is not None else batch
-                    )
-                )
             if self.training and torch.is_grad_enabled() and input_ids.is_cuda:
                 stack.enter_context(layer_offload_scope())
             hidden = self.forward_hidden(

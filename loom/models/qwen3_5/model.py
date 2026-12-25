@@ -79,7 +79,7 @@ class Layer(nn.Module):
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
 
-class Decoder(nn.Module):
+class QwenBackbone(nn.Module):
     def __init__(self, config: Config, layers: nn.ModuleList) -> None:
         super().__init__()
         self.config = config
@@ -101,11 +101,18 @@ class Decoder(nn.Module):
     def forward(
         self,
         ids: Tensor,
-        positions: Tensor,
         packed: PackedDocuments | None,
         cp: ContextShard | None,
         images: ImageBatch | None = None,
     ) -> Tensor:
+        if cp is not None:
+            positions = cp.position_ids
+        elif packed is not None:
+            if ids.shape != (1, sum(packed.physical_lengths)):
+                raise ValueError("Packed documents must cover one input row")
+            positions = packed.position_ids
+        else:
+            positions = torch.arange(ids.size(1), device=ids.device).expand_as(ids)
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
         layout = contiguous_context(cp)
@@ -133,7 +140,7 @@ class Decoder(nn.Module):
         return layout.restore(self.finish(hidden))
 
 
-class TextDecoder(Decoder):
+class Qwen3_5Backbone(QwenBackbone):
     def __init__(
         self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig, layers: nn.ModuleList
     ) -> None:
@@ -159,11 +166,18 @@ class Qwen3_5(Model):
     )
     lora_mlp_targets = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, decoder: Decoder) -> None:
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        layers = nn.ModuleList(
+            Layer(config, i, MLP(config, config.intermediate_size))
+            for i in range(config.num_hidden_layers)
+        )
+        self._init_backbone(Qwen3_5Backbone(config, layers))
+
+    def _init_backbone(self, backbone: QwenBackbone) -> None:
         super().__init__()
-        c = decoder.config
+        c = backbone.config
         self.model = nn.Module()
-        self.model.add_module("language_model", decoder)
+        self.model.add_module("language_model", backbone)
         self.image_feature_width = c.hidden_size
         self.image_token_id = IMAGE_TOKEN_ID
         self.vocab_size = c.vocab_size
@@ -171,19 +185,11 @@ class Qwen3_5(Model):
         self.pad_token_id = c.pad_token_id if c.pad_token_id is not None else 248044
         self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
         if c.tie_word_embeddings:
-            self.lm_head.weight = decoder.embed_tokens.weight
-
-    @classmethod
-    def dense(cls, config: Qwen3_5TextConfig) -> Qwen3_5:
-        layers = nn.ModuleList(
-            Layer(config, i, MLP(config, config.intermediate_size))
-            for i in range(config.num_hidden_layers)
-        )
-        return cls(TextDecoder(config, layers))
+            self.lm_head.weight = backbone.embed_tokens.weight
 
     @property
-    def backbone(self) -> Decoder:
-        return cast(Decoder, self.model.language_model)
+    def backbone(self) -> QwenBackbone:
+        return cast(QwenBackbone, self.model.language_model)
 
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         """Map each split parameter to its checkpoint keys and destination views."""
@@ -220,23 +226,7 @@ class Qwen3_5(Model):
         context_parallel: ContextShard | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
-        if context_parallel is not None:
-            positions = context_parallel.position_ids
-        elif packed is not None:
-            if input_ids.shape != (1, sum(packed.physical_lengths)):
-                raise ValueError("Packed documents must cover one input row")
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(
-                input_ids.size(1), device=input_ids.device
-            ).expand_as(input_ids)
-        return self.backbone(
-            input_ids,
-            positions,
-            packed,
-            context_parallel,
-            images,
-        )
+        return self.backbone(input_ids, packed, context_parallel, images)
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5TextConfig", self.backbone.config)

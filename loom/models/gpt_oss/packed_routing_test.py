@@ -71,7 +71,6 @@ def test_packed_routed_expert_gradients() -> None:
     packed.moe_plan = build_moe_plan(
         "cuda",
         activation="clipped_swiglu",
-        ordered_bf16_sum=True,
         save_preactivation=None,
     )
     actual = packed(h, indices, scores)

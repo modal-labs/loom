@@ -16,8 +16,8 @@ from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
 from ..base import run_layer
-from ..fp4 import FP4Model, MXFP4ExpertBank
-from ..moe import GatedMLP, LayerRouting, SigmoidRouter
+from ..blockscaled import MXFP4ExpertBank, configure_fp4_training
+from ..moe import GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
 from .checkpoint import KimiConfig
 
 if TYPE_CHECKING:
@@ -134,7 +134,7 @@ class Layer(nn.Module):
         return x + self.block_sparse_moe(hidden, routes)
 
 
-class KimiK3(FP4Model):
+class KimiK3(RoutedModel):
     lora_attention_targets = tuple(
         f"self_attn.{name}"
         for name in (
@@ -194,7 +194,7 @@ class KimiK3(FP4Model):
         self.attach_expert_lora(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        super().configure_training(config)
+        configure_fp4_training(self, config)
         for layer in self.decoder_layers():
             if isinstance(layer.self_attn, KDA):
                 layer.self_attn.recompute_gate = self._save_preactivation is not None

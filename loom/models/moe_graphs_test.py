@@ -12,7 +12,7 @@ import loom
 from loom._testing import check_moe_replay, small_mistral5_config
 from loom.train import ActivationCheckpointing
 
-from .fp4 import NVFP4ExpertBank
+from .blockscaled import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
 from .mistral5.model import Mistral5
@@ -39,7 +39,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
             moe_intermediate_size=256,
             shared_expert_intermediate_size=128,
         )
-        return Qwen3_5Moe.sparse(config, expert_range=None)
+        return Qwen3_5Moe(config)
 
     model = KimiK2(
         KimiK2Config(

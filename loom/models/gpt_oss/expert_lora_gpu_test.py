@@ -32,7 +32,6 @@ def test_packed_routed_expert_lora_backward(rank: int) -> None:
     bank.moe_plan = build_moe_plan(
         "cuda",
         activation="clipped_swiglu",
-        ordered_bf16_sum=True,
         save_preactivation=DType.BF16,
     )
 

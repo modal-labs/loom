@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,6 +15,8 @@ from .linear import Linear, linear_flops, project_attention_qkv
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
+
+    from .gqa import Attention, Rotary
 
 
 def attention_flops(
@@ -42,6 +45,27 @@ def attention_flops(
     attention = FlopCount(forward=work, backward_activation=2 * work if grad else 0)
     out = linear_flops(batch, q_width, width, rank=rank, input_grad=grad)
     return q + kv + kv + attention + out
+
+
+class PreNormLayer[M: nn.Module](nn.Module):
+    def __init__(
+        self, attention: Attention, mlp: M, norm: Callable[[], nn.Module]
+    ) -> None:
+        super().__init__()
+        self.self_attn = attention
+        self.mlp = mlp
+        self.input_layernorm = norm()
+        self.post_attention_layernorm = norm()
+
+    def forward(
+        self,
+        x: Tensor,
+        tables: Rotary,
+        packed: PackedDocuments | None,
+        cp: ContextShard | None,
+    ) -> Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), tables, packed, cp)
+        return x + self.mlp(self.post_attention_layernorm(x))
 
 
 class CausalAttention(nn.Module):

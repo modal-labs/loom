@@ -13,7 +13,7 @@ from loom.layers.gated_mlp import gated_mlp
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..fp4 import MXFP4ExpertBank
+from ..blockscaled import MXFP4ExpertBank
 
 if TYPE_CHECKING:
     from .checkpoint import DeepseekV41Config

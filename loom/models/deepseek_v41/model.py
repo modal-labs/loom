@@ -13,7 +13,8 @@ from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
 from ..base import run_layer
-from ..fp4 import FP4Model
+from ..blockscaled import configure_fp4_training
+from ..moe import RoutedModel
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
@@ -92,7 +93,7 @@ class Layer(nn.Module):
         return hc_post(update, residual, post, mix), pre, memory
 
 
-class DeepseekV41(FP4Model):
+class DeepseekV41(RoutedModel):
     lora_attention_targets = (
         "attn.wq_a",
         "attn.wq_b",
@@ -131,7 +132,7 @@ class DeepseekV41(FP4Model):
         return cast(LayerSequence[Layer], self.layers)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        super().configure_training(config)
+        configure_fp4_training(self, config)
         for layer in self.decoder_layers():
             layer.ffn.shared_experts.save_preactivation = self._save_preactivation
 

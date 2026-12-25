@@ -113,7 +113,6 @@ def _pull_sum(
     WEIGHT: tl.constexpr,
     SAVE: tl.constexpr,
     BLOCK: tl.constexpr,
-    ORDERED: tl.constexpr = False,
 ) -> None:
     # Issue adjacent column panels for the same token. Interleave the
     # partial last panel instead of leaving an entire wave of short reads.
@@ -131,12 +130,7 @@ def _pull_sum(
             x = tl.load(base + (addr & 0xFFFFFFFF) * W + col, col < W, 0)
             if SAVE:
                 tl.store(Saved + slot * W + col, x, col < W)
-            term = x.to(tl.float32) * tl.load(Scores + slot)
-            if ORDERED:
-                term = term.to(tl.bfloat16).to(tl.float32)
-            total += term
-            if ORDERED:
-                total = total.to(tl.bfloat16).to(tl.float32)
+            total += x.to(tl.float32) * tl.load(Scores + slot)
         tl.store(Out + row * W + col, total, col < W)
         return
     slot = row * K + tl.arange(0, next_power_of_2(K))
@@ -166,7 +160,6 @@ def _write_dy(
     grad: tl.tensor,
     col: tl.tensor,
     W: tl.constexpr,
-    ORDERED: tl.constexpr,
 ) -> None:
     # Only the incoming gradient is shared. Each route has its own score
     # and (when replaying W2) its own unweighted expert output.
@@ -174,10 +167,7 @@ def _write_dy(
     if Values is not None:
         ds = tl.load(ScoreGradPtrs + peer).to(tl.pointer_type(tl.float32))
         value = tl.load(Values + row * W + col, col < W, 0).to(tl.float32)
-        product = grad * value
-        if ORDERED:
-            product = product.to(tl.bfloat16).to(tl.float32)
-        tl.store(ds + slot, tl.sum(product, axis=0))
+        tl.store(ds + slot, tl.sum(grad * value, axis=0))
 
 
 @triton.jit
@@ -194,7 +184,6 @@ def _pull_weighted_dy(
     EP: tl.constexpr,
     Values: tl.tensor,
     ScoreGradPtrs: tl.tensor,
-    ORDERED: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
@@ -213,9 +202,7 @@ def _pull_weighted_dy(
     base = tl.multiple_of(base, 16)
     weights = tl.load(WeightPtrs + peer).to(tl.pointer_type(tl.float32))
     grad = tl.load(base + token * W + col, col < W, 0).to(tl.float32)
-    _write_dy(
-        Out, Values, ScoreGradPtrs, weights, peer, slot, row, grad, col, W, ORDERED
-    )
+    _write_dy(Out, Values, ScoreGradPtrs, weights, peer, slot, row, grad, col, W)
     if Rows is not None:
         if peer != rank:
             for j in tl.static_range(K):
@@ -232,7 +219,6 @@ def _pull_weighted_dy(
                         grad,
                         col,
                         W,
-                        ORDERED,
                     )
 
 
@@ -244,20 +230,16 @@ def _dots(
     W: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
-    ROUND_PRODUCT: tl.constexpr = False,
 ) -> None:
     slot = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     a = tl.load(Dy + (slot // K) * W + col, col < W, 0).to(tl.float32)
     b = tl.load(Saved + slot * W + col, col < W, 0).to(tl.float32)
-    product = a * b
-    if ROUND_PRODUCT:
-        product = product.to(tl.bfloat16).to(tl.float32)
-    tl.store(Out + slot, tl.sum(product, axis=0))
+    tl.store(Out + slot, tl.sum(a * b, axis=0))
 
 
 def score_gradients(
-    grad: Tensor, scores: Tensor, saved: Tensor | None, ordered: bool
+    grad: Tensor, scores: Tensor, saved: Tensor | None
 ) -> Tensor | None:
     """Dot the source gradient with each unweighted expert output in slot order."""
     if saved is None or not scores.numel():
@@ -265,7 +247,7 @@ def score_gradients(
     ds = torch.empty_like(scores)
     width = grad.size(1)
     _dots[(scores.numel(),)](
-        grad, saved, ds, width, scores.size(1), next_power_of_2(width), ordered
+        grad, saved, ds, width, scores.size(1), next_power_of_2(width)
     )
     return ds
 
@@ -423,7 +405,6 @@ def gather_dy(
     out: Tensor,
     *,
     values: Tensor | None = None,
-    ordered: bool = False,
 ) -> None:
     """Expand dY with per-route weights and optionally compute W2 score gradients."""
     width = out.size(1)
@@ -442,7 +423,6 @@ def gather_dy(
             plan.group.size(),
             values,
             plan.route_pointers,
-            ordered,
         )
 
 
@@ -542,7 +522,6 @@ class _Dispatch(Function):
 
 class _CombineCtx(FunctionCtx[Tensor, Tensor, Tensor | None]):
     plan: PeerPlan
-    ordered: bool
     executor_scores: bool
 
 
@@ -555,10 +534,8 @@ class _Combine(Function):
         source: Tensor,
         dest: Tensor | None,
         plan: PeerPlan,
-        ordered: bool,
         executor_scores: bool,
     ) -> Tensor:
-        ctx.ordered = ordered
         ctx.plan = plan
         ctx.executor_scores = executor_scores
         if dest is None:
@@ -581,7 +558,6 @@ class _Combine(Function):
                 True,
                 keep,
                 512,
-                ordered,
                 enable_fp_fusion=False,
             )
         ctx.save_for_backward(source, scores, y if executor_scores else saved)
@@ -599,13 +575,13 @@ class _Combine(Function):
             ds.zero_()
         plan.stage(grad, scores)
         dy = grad.new_empty(source.numel(), grad.size(1))
-        gather_dy(plan, source, scores.size(1), dy, values=local, ordered=ctx.ordered)
+        gather_dy(plan, source, scores.size(1), dy, values=local)
         if ds is not None:
             plan.synchronize()
             ds = ds.clone()
         else:
-            ds = score_gradients(grad, scores, saved, ctx.ordered)
-        return dy, ds, None, None, None, None, None
+            ds = score_gradients(grad, scores, saved)
+        return dy, ds, None, None, None, None
 
 
 def peer_routes(
@@ -634,7 +610,6 @@ def peer_moe(
     adapter_slots: Tensor | None,
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
-    ordered_bf16_sum: bool,
     activation: MoEActivation,
 ) -> Tensor:
     """Run the peer gather path for trainable MXFP8 projections."""
@@ -691,7 +666,6 @@ def peer_moe(
             source,
             destination,
             route,
-            ordered_bf16_sum,
             replay,
         )
 

@@ -12,7 +12,7 @@ from torch import Tensor, nn
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import gather_scores
 from loom.layers.linear import linear_batch_invariant
-from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
+from loom.layers.moe import MoEPlan, MoEWorkspace, build_moe_plan
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
@@ -21,7 +21,7 @@ from ..moe import ExpertBank
 if TYPE_CHECKING:
     from transformers import GptOssConfig
 
-    from ..decoder import Backbone
+    from .model import GptOssBackbone
     from .packed import PackedExperts
 
 
@@ -50,7 +50,9 @@ class Experts(ExpertBank):
         yield self, "gate_up_proj_bias"
         yield self, "down_proj_bias"
 
-    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+    def forward(
+        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
+    ) -> Tensor:
         plan = self.moe_plan
         if plan is None:
             if self.num_experts != self.total_experts:
@@ -58,25 +60,15 @@ class Experts(ExpertBank):
                     "reserve the peer workspace before using sharded experts"
                 )
             plan = _expert_plan(self)
-        factors, slots = (
-            self.expert_lora.routed_factors(indices, plan.group)
-            if self.expert_lora is not None
-            else (None, None)
-        )
-        # Transformers accumulates contributions in ascending expert order.
-        indices, order = indices.sort(dim=1)
-        scores = gather_scores(scores, order)
         with torch.autocast(x.device.type, enabled=False):
-            out = run_moe(
+            out = self.run(
                 plan,
                 x.reshape(-1, self.hidden_size),
                 indices,
                 scores,
-                *self.operands(),
+                *self.operands(pass_index),
                 gate_up_bias=self.gate_up_proj_bias,
                 down_bias=self.down_proj_bias,
-                lora=factors,
-                adapter_slots=slots,
             )
         # Keep the FSDP bank output a non-view for its pre-backward hook.
         return out if x.ndim == 2 else out.reshape_as(x)
@@ -154,14 +146,13 @@ def _expert_plan(
         group=group,
         backend="auto" if peer or bf16 else "torch",
         activation=bank.activation,
-        ordered_bf16_sum=bf16,
         save_preactivation=bank.save_preactivation,
         peer=peer,
     )
 
 
 def prepare_expert_plan(
-    backbone: Backbone[GptOssConfig, MLP],
+    backbone: GptOssBackbone,
     *,
     peer: MoEWorkspace | None = None,
     group: dist.ProcessGroup | None = None,
@@ -173,7 +164,7 @@ def prepare_expert_plan(
     return plan
 
 
-def configure_experts(backbone: Backbone[GptOssConfig, MLP]) -> DType:
+def configure_experts(backbone: GptOssBackbone) -> None:
     """Use W4A8 for packed Blackwell experts and BF16 everywhere else."""
     from .packed import PackedExperts
 
@@ -197,4 +188,3 @@ def configure_experts(backbone: Backbone[GptOssConfig, MLP]) -> DType:
     # CPU reference models may still change dtype after loading.
     if family is not None and first.num_experts == first.total_experts:
         prepare_expert_plan(backbone)
-    return compute
