@@ -9,7 +9,7 @@ from torch import Tensor
 from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
-from ..blockscaled_cast import _scale_buffer
+from ..blockscaled.rows import _scale_buffer
 from ..mxfp8 import _pack_sr, _power, _scale_index
 from ..rounding import RoundingDraws
 from ..triton_utils import next_power_of_2

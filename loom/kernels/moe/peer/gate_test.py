@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.moe.weights.blockscaled import prepare_weight
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.numerics import DType
 
 
@@ -57,7 +57,6 @@ def test_staged_gate_replays_changing_routes_and_offsets(
     from loom.kernels.moe.peer.gate import gather_gate_up
     from loom.kernels.moe.peer.nvlink import PeerPlan
     from loom.kernels.moe.peer.rows import pack_source_rows
-    from loom.kernels.moe.weights._testing import quantize
 
     torch.manual_seed(652)
     # Two full waves and a two-row tail below QuACK's small-M threshold.
@@ -69,12 +68,12 @@ def test_staged_gate_replays_changing_routes_and_offsets(
         codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=x.device)
         scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=x.device)
         bank = prepare_weight(
-            PackedWeight(DType.MXFP4, codes, scales),
+            BlockScaledTensor(codes, scales, format=DType.MXFP4),
             activation_format=activation_format,
         )
     else:
         w = torch.randn((e, n, h), device=x.device, dtype=x.dtype) * h**-0.5
-        packed = quantize(w, fmt)
+        packed = BlockScaledTensor.quantize(w, fmt)
         bank = prepare_weight(packed)
     if fmt == DType.MXFP8:
         bias = torch.randn((e, n), device=x.device, dtype=x.dtype)

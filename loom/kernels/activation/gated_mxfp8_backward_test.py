@@ -22,7 +22,7 @@ def test_gated_gradient_matches_separate_cast(
 ) -> None:
     from loom.kernels.activation.gated import gated_activation
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
 
     rng = torch.Generator(device="cuda").manual_seed(7423)
     rows, width = 299, 208
@@ -58,7 +58,7 @@ def test_gated_gradient_matches_separate_cast(
 def test_saved_preactivation_replay(activation: str) -> None:
     from loom.kernels.activation.gated import gated_activation
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
     from loom.kernels.moe.recompute import activate_and_save
     from loom.numerics import DType
 
@@ -120,7 +120,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
 
 
 def test_row_cast_consumes_all_four_philox_words() -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
     from loom.kernels.rounding import RoundingDraws
 
     x = torch.full((1, 32), 1.0625, dtype=torch.bfloat16, device="cuda")

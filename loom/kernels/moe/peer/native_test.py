@@ -11,8 +11,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.numerics import DType
 
 NativeFormat = Literal["mxfp4", "nvfp4", "mxfp8"]
@@ -39,7 +39,6 @@ def _check_peer(
     mx4_input: DType = DType.MXFP4,
 ) -> None:
     from loom.kernels.moe._testing import reference_moe
-    from loom.kernels.moe.weights._testing import quantize
     from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
@@ -83,16 +82,19 @@ def _check_peer(
             plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
         torch.manual_seed(4801 + rank)
 
-        def packed_weight(n: int, width: int) -> PackedWeight:
+        def packed_weight(n: int, width: int) -> BlockScaledTensor:
             w = torch.randn(e, n, width, dtype=torch.bfloat16, device=dev) * width**-0.5
-            return quantize(w, "mxfp8" if biased == "mxfp8" else "nvfp4")
+            return BlockScaledTensor.quantize(
+                w, "mxfp8" if biased == "mxfp8" else "nvfp4"
+            )
 
         def mx_bank(n: int, width: int) -> NativePeerWeight:
             shape = (e, n, width // 32)
             codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=dev)
             scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=dev)
             return prepare_weight(
-                PackedWeight(DType.MXFP4, codes, scales), activation_format=mx4_input
+                BlockScaledTensor(codes, scales, format=DType.MXFP4),
+                activation_format=mx4_input,
             )
 
         if biased == "mxfp4":
@@ -279,7 +281,6 @@ def _check_peer(
 def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
-    from ..weights._testing import quantize
     from ..weights.blockscaled import NativeNVFP4Weight
     from .replicas import ReplicaPool, replicate_experts
 
@@ -295,7 +296,7 @@ def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
 
     def weight() -> NativePeerWeight:
         x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
-        return prepare_weight(quantize(x, "nvfp4"), grad_key=key)
+        return prepare_weight(BlockScaledTensor.quantize(x, "nvfp4"), grad_key=key)
 
     fresh = weight()
     # Simulate an FSDP reshard. The old forward object is now unusable.
@@ -354,7 +355,6 @@ def _check_bf16(dev: torch.device) -> None:
     from loom.kernels.moe._testing import reference_moe
     from loom.kernels.moe.peer.native import PeerBank
     from loom.kernels.moe.torch_mlp import ReloadableWeight
-    from loom.kernels.moe.weights._testing import quantize
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
@@ -407,9 +407,9 @@ def _check_bf16(dev: torch.device) -> None:
             return ReloadableWeight(
                 w.shape,
                 dev,
-                lambda: PackedWeight(DType.MXFP4, blocks, exponents).dequantize(),
+                lambda: BlockScaledTensor(blocks, exponents, format=DType.MXFP4),
             )
-        return quantize(w, fmt)
+        return BlockScaledTensor.quantize(w, fmt)
 
     try:
         for fmt in (DType.BF16, DType.FP8_BLOCK, DType.MXFP8, DType.NVFP4, DType.MXFP4):
@@ -421,7 +421,8 @@ def _check_bf16(dev: torch.device) -> None:
             )
             lora = () if train else factors
             params = (x, scores, *lora)
-            if isinstance(w1, Tensor) and isinstance(w2, Tensor):
+            if train:
+                assert isinstance(w1, Tensor) and isinstance(w2, Tensor)
                 params += (w1, w2, b1, b2)
                 # Replay must preserve exact dScores and dense weight gradients.
                 for first, second, adapter, wrt in (

@@ -13,7 +13,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from ..blockscaled_cast import _dispatch, loadvec, view
+from ..blockscaled.common import _dispatch, loadvec, view
 
 
 @dsl_user_op

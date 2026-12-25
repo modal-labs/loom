@@ -33,7 +33,12 @@ from .lora import (
     validate_factors,
 )
 from .recompute import expert_activation, project_down
-from .torch_mlp import empty_expert_output, is_native_weight
+from .torch_mlp import (
+    empty_expert_output,
+    is_dense_weight,
+    is_native_weight,
+    split_weight,
+)
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
@@ -63,7 +68,7 @@ def _config(
 
 def _values(bank: Tensor | DecodableWeight) -> Tensor:
     # Keep only resident low-precision weights between forward and backward.
-    return bank if isinstance(bank, torch.Tensor) else bank.dequantize()
+    return bank if is_dense_weight(bank) else bank.dequantize()
 
 
 def _project(
@@ -106,12 +111,12 @@ class _ExpertProjection(Function):
         waves: GateWaves | None = None,
         residual: Tensor | None = None,
     ) -> Tensor:
-        ctx.packed = None if isinstance(bank, torch.Tensor) else bank
+        saved_weight, ctx.packed = split_weight(bank)
         ctx.config = config
         ctx.residual = residual is not None
         ctx.save_for_backward(
             rows if ctx.needs_input_grad[1] else None,
-            bank if isinstance(bank, Tensor) else None,
+            saved_weight,
             cu,
         )
         weights = _values(bank).mT
@@ -254,18 +259,16 @@ class _RoutedMLP(Function):
             reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
             residual = F.linear(reduced, down_b)
         out = _project(act, _values(down).mT, cu, config, residual=residual)
-        # Tensor banks use save_for_backward for normal pytorch version checks.
-        # Packed banks are immutable descriptors of non-trainable tensors.
-        ctx.packed_gate_up = None if isinstance(gate_up, torch.Tensor) else gate_up
-        ctx.packed_down = None if isinstance(down, torch.Tensor) else down
+        saved_gate, ctx.packed_gate_up = split_weight(gate_up)
+        saved_down, ctx.packed_down = split_weight(down)
         ctx.config = config
         ctx.save_for_backward(
             cu,
             activations["D"],
             rows if ctx.needs_input_grad[2] else None,
             act if ctx.needs_input_grad[3] or ctx.needs_input_grad[5] else None,
-            gate_up if isinstance(gate_up, Tensor) else None,
-            down if isinstance(down, Tensor) else None,
+            saved_gate,
+            saved_down,
             down_a,
             down_b,
             reduced if ctx.needs_input_grad[6] or ctx.capture is not None else None,
@@ -476,7 +479,7 @@ def _pointwise_mlp(
     )
 
     def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
-        if low is not None and down_bias is None and isinstance(bank, Tensor):
+        if low is not None and down_bias is None and is_dense_weight(bank):
             assert down_b is not None
             return _ExpertProjection.apply(
                 x, bank, cu, config, None, project_down_lora(low, down_b)
@@ -642,7 +645,7 @@ def routed_mlp(
             )
             return project_down(act, down, partial(_project_bank, cu=cu), combine)
         if (
-            isinstance(gate_up, Tensor)
+            is_dense_weight(gate_up)
             and (not gate_up.requires_grad or top_k > 1)
             and save_preactivation is not None
         ):

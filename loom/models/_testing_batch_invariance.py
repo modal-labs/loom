@@ -170,7 +170,6 @@ def _bf16_init(device: torch.device) -> Generator[None]:
 
 
 def _inkling(device: torch.device) -> Inkling2:
-    from loom.kernels.moe.weights._testing import quantize
 
     from .inkling2.checkpoint import Inkling2Config, LoopConfig
     from .inkling2.model import Inkling2
@@ -204,12 +203,7 @@ def _inkling(device: torch.device) -> Inkling2:
         for weight in (bank.gate_up_proj, bank.down_proj):
             assert isinstance(weight, BlockScaledTensor)
             dense = torch.randn(weight.shape, device=device, generator=rng)
-            packed = quantize(dense * 0.02, weight.format)
-            weight.blocks.copy_(packed.values)
-            weight.scales.copy_(packed.block_scales)
-            if packed.expert_scales is not None:
-                assert weight.expert_scales is not None
-                weight.expert_scales.copy_(packed.expert_scales)
+            weight.copy_(BlockScaledTensor.quantize(dense * 0.02, weight.format))
     return model
 
 

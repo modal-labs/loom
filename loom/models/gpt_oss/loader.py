@@ -85,8 +85,6 @@ def load_pretrained(preset: GptOssPreset, options: BuildOptions) -> GptOss:
 
 def _dequantize_experts(model: GptOss) -> None:
     """Decode one bank at a time, keeping the released [expert, out, in] order."""
-    from loom.kernels.moe.weights.packed import PackedWeight
-
     for layer in model.decoder_layers():
         packed = layer.mlp.experts
         assert packed.weight_format == DType.MXFP4
@@ -98,12 +96,8 @@ def _dequantize_experts(model: GptOss) -> None:
         assert (
             packed.gate_up_proj_bias is not None and packed.down_proj_bias is not None
         )
-        dense.gate_up_proj = nn.Parameter(
-            PackedWeight(DType.MXFP4, *packed.gate_up_proj.parts).dequantize()
-        )
-        dense.down_proj = nn.Parameter(
-            PackedWeight(DType.MXFP4, *packed.down_proj.parts).dequantize()
-        )
+        dense.gate_up_proj = nn.Parameter(packed.gate_up_proj.dequantize())
+        dense.down_proj = nn.Parameter(packed.down_proj.dequantize())
         dense.gate_up_proj_bias = nn.Parameter(packed.gate_up_proj_bias)
         dense.down_proj_bias = nn.Parameter(packed.down_proj_bias)
         layer.mlp.experts = dense

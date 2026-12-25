@@ -30,6 +30,7 @@ def test_microbatch_rounding_is_stateless() -> None:
     draws = key.site("layer.1").draws(RoundingStream.GRAD_ACCUMULATION)
     bind_rounding_seed(model, 2**64 - 1)
     expected = draws.uniform((127,))
+    assert torch.equal(draws.uniform((4, 3), offset=7), expected[7:19].view(4, 3))
     bind_rounding_seed(model, None)
     first = draws.uniform((127,))
     bind_rounding_seed(model, None)

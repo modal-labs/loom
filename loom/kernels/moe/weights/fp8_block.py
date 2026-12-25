@@ -15,7 +15,13 @@ from ...fp8_block import decode_fp8_block
 
 @dataclass(frozen=True)
 class FP8BlockWeight:
-    """Checkpoint values [E,N,K] and multipliers [E,ceil(N/128),ceil(K/128)]."""
+    """Decode FP8 checkpoints with partial 128x128 tiles or paired projections.
+
+    BlockScaledTensor stores complete 128x128 FP8 tiles with FP32 scales.
+    Checkpoints may use E8M0 scales or end in a partial tile. GLM also
+    stores gate and up separately. Keeping both scale grids intact lets us
+    decode directly into alternating BF16 rows without an extra copy.
+    """
 
     values: Tensor
     weight_scale_inv: Tensor

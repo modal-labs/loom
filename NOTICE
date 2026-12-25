@@ -24,7 +24,7 @@ interface with fused QKV projections and rotary embeddings.
 https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py
 Copyright 2025 The HuggingFace Team. All rights reserved.
 
-loom/kernels/blockscaled_cast.py uses the two-lane rowwise MXFP8 design
+loom/kernels/blockscaled/rows.py uses the two-lane rowwise MXFP8 design
 from NVIDIA Transformer Engine with Loom's routing and stochastic rounding.
 https://github.com/NVIDIA/TransformerEngine/blob/92daed247e6a2c721f64825e0fb3c9ba3cb28bda/transformer_engine/common/CuTeDSL/cast/mxfp8/quantize_mxfp8_g2r_rowwise_2lane.py
 Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.

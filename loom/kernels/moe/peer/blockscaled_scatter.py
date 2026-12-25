@@ -26,10 +26,10 @@ from quack.rounding import RoundingMode
 
 from loom.numerics import DType
 
-from ...blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
+from ...blockscaled.mxfp4_rows import cast_mxfp4_rows
+from ...blockscaled.rows import cast_mxfp8_rows, cast_nvfp4_rows
 from ...quack import round_bf16
 from ..weights.blockscaled import NativeNVFP4Weight, NativePeerWeight
-from ..weights.mx_cast import cast_mxfp4_rows
 from .scatter_gemm import _ScatterTile
 
 PackedDown = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]

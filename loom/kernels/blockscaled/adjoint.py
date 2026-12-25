@@ -12,16 +12,13 @@ from torch import Tensor
 
 from loom.numerics import DType
 
-from ...blockscaled_cast import (
-    _dispatch,
-    loadvec,
+from ..rounding import PHILOX_ROUNDS, RoundingDraws
+from .common import _dispatch, loadvec, packed_op, view
+from .rows import (
     packed_max,
-    packed_op,
     quant4,
     sf_offset,
-    view,
 )
-from ...rounding import PHILOX_ROUNDS, RoundingDraws
 
 
 def _decode_pair(q: Int32, scale: Int32, fmt: str, pair: int) -> Int32:

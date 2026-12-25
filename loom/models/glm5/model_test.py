@@ -296,7 +296,7 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     )
     monkeypatch.setattr(
         "loom.kernels.moe.weights.blockscaled._weight_operand",
-        lambda bank, *, padding: Mock(qdata=bank.values),
+        lambda bank, *, padding: Mock(qdata=bank.blocks),
     )
     bank = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
     bank.grad_key = RoundingKey(3)

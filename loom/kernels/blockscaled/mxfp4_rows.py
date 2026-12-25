@@ -8,8 +8,8 @@ import triton.language as tl
 from quack.blockscaled.operand import BlockScaledOperand
 from torch import Tensor
 
-from ...mxfp8 import _scale_index, _scales
-from ...triton_utils import next_power_of_2
+from ..mxfp8 import _scale_index, _scales
+from ..triton_utils import next_power_of_2
 
 
 @triton.jit

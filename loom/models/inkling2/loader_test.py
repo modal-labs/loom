@@ -24,41 +24,15 @@ def test_nvfp4_checkpoint_bytes() -> None:
         outer_scale_denominator=torch.tensor([2688.0]),
     )
     # E4M3 byte 0x71 decodes to 144, before the per-expert multiplier.
-    e2m1 = [
-        2,
-        -4,
-        2,
-        4,
-        4,
-        -0.0,
-        -4,
-        4,
-        -6,
-        -0.5,
-        -1.5,
-        -1.5,
-        3,
-        1.5,
-        0.5,
-        -1.5,
-        6,
-        2,
-        0,
-        -3,
-        0,
-        -2,
-        -4,
-        2,
-        1,
-        -6,
-        1,
-        3,
-        3,
-        2,
-        4,
-        3,
-    ]
-    expected = torch.tensor(e2m1) * 144 * (0.08124459534883499 / 2688)
+    e2m1 = torch.tensor(
+        [
+            [2, -4, 2, 4, 4, -0.0, -4, 4],
+            [-6, -0.5, -1.5, -1.5, 3, 1.5, 0.5, -1.5],
+            [6, 2, 0, -3, 0, -2, -4, 2],
+            [1, -6, 1, 3, 3, 2, 4, 3],
+        ]
+    )
+    expected = e2m1.flatten() * 144 * (0.08124459534883499 / 2688)
     actual = bank.dequantize().flatten()
     assert torch.equal(actual.view(torch.int16), expected.bfloat16().view(torch.int16))
     assert bank.storage_bytes == 22
@@ -71,45 +45,15 @@ def test_mxfp8_checkpoint_bytes() -> None:
     ).reshape(1, 1, 32)
     bank = checkpoint_weight("mxfp8", values, bytes_tensor("71").reshape(1, 1, 1))
     # UE8M0 byte 113 has exponent -14. All 32 values are normal E4M3.
-    expected = (
-        torch.tensor(
-            [
-                56,
-                240,
-                144,
-                240,
-                72,
-                -72,
-                88,
-                208,
-                -320,
-                -104,
-                -256,
-                -52,
-                288,
-                -88,
-                224,
-                -208,
-                -104,
-                -320,
-                -320,
-                96,
-                -176,
-                -320,
-                -88,
-                -144,
-                208,
-                -320,
-                320,
-                -56,
-                144,
-                288,
-                64,
-                416,
-            ]
-        )
-        * 2.0**-14
+    e4m3 = torch.tensor(
+        [
+            [56, 240, 144, 240, 72, -72, 88, 208],
+            [-320, -104, -256, -52, 288, -88, 224, -208],
+            [-104, -320, -320, 96, -176, -320, -88, -144],
+            [208, -320, 320, -56, 144, 288, 64, 416],
+        ]
     )
+    expected = e4m3.flatten() * 2.0**-14
     assert torch.equal(bank.dequantize().flatten(), expected)
     assert bank.storage_bytes == 33
 

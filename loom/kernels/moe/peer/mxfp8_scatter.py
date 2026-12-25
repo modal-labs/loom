@@ -10,7 +10,7 @@ from torch import Tensor
 
 from loom.numerics import DType
 
-from ...blockscaled_cast import cast_mxfp8_rows
+from ...blockscaled.rows import cast_mxfp8_rows
 from ...rounding import RoundingDraws
 from ..weights.blockscaled import NativePeerWeight
 from .blockscaled_scatter import _compile

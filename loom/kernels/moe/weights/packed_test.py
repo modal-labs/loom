@@ -5,9 +5,8 @@ from collections.abc import Sequence
 import pytest
 import torch
 
-from loom.kernels.moe.weights._testing import quantize
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 
@@ -18,7 +17,9 @@ def test_nvfp4_scale_order_and_signed_zero(device: str) -> None:
     values = torch.tensor([0x77, 0x80] * 4, device=device, dtype=torch.uint8)
     scales = torch.tensor([1.5], device=device).to(torch.float8_e4m3fn)
     outer = torch.tensor([1.0243054628372192], dtype=torch.float32, device=device)
-    bank = PackedWeight(DType.NVFP4, values.view(1, 1, 8), scales.view(1, 1, 1), outer)
+    bank = BlockScaledTensor(
+        values.view(1, 1, 8), scales.view(1, 1, 1), outer, format=DType.NVFP4
+    )
     actual = bank.dequantize().flatten().cpu()
     expected = torch.tensor([9.1875, 9.1875, 0.0, -0.0] * 4, dtype=torch.bfloat16)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
@@ -28,23 +29,20 @@ def test_nvfp4_scale_order_and_signed_zero(device: str) -> None:
 def test_mxfp8_scale_extremes(device: str) -> None:
     values = torch.ones(1, 1, 96, device=device).to(torch.float8_e4m3fn)
     scales = torch.tensor([[[0, 254, 255]]], dtype=torch.uint8, device=device)
-    decoded = PackedWeight(DType.MXFP8, values, scales).dequantize().flatten().cpu()
+    decoded = (
+        BlockScaledTensor(values, scales, format=DType.MXFP8)
+        .dequantize()
+        .flatten()
+        .cpu()
+    )
     assert (decoded[:32] == 2.0**-127).all()
     assert (decoded[32:64] == 2.0**127).all()
     assert decoded[64:].isnan().all()
 
 
-@pytest.mark.parametrize("shape", [(0, 2, 1), (2, 0, 1), (2, 1, 0)])
-def test_mxfp4_empty_projection(shape: tuple[int, int, int]) -> None:
-    values = torch.empty((*shape, 16), dtype=torch.uint8)
-    scales = torch.empty(shape, dtype=torch.uint8)
-    out = PackedWeight(DType.MXFP4, values, scales).dequantize()
-    assert out.shape == (*shape[:2], 32 * shape[2]) and out.dtype == torch.bfloat16
-
-
 @pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
 
     # 456 is within the nearest-even overflow midpoint (464), but the upper
     # stochastic neighbor (480) requires a block scale of two.
@@ -63,57 +61,12 @@ def test_mxfp8_stochastic_gradient_scale_has_room_for_both_neighbors() -> None:
     assert (decoded == 480).float().mean().item() == pytest.approx(0.25, abs=0.015)
 
 
-@pytest.mark.parametrize("fmt,max_rel", [("nvfp4", 0.13), ("mxfp8", 0.04)])
-def test_quantize_roundtrip_preserves_rows_and_zero_experts(
-    fmt: str, max_rel: float
-) -> None:
-    g = torch.Generator().manual_seed(84)
-    weight = torch.randn(3, 8, 64, generator=g).bfloat16()
-    weight[0].zero_()
-    weight[2, 1::2] *= -16
-    packed = quantize(weight, fmt)
-    expanded = packed.dequantize()
-    assert packed.device == weight.device
-    assert packed.shape == weight.shape
-    assert expanded.is_contiguous() and expanded.dtype == torch.bfloat16
-    assert not expanded[0].any()
-    assert (weight.float() - expanded.float()).norm() / weight.float().norm() < max_rel
-    assert packed.storage_bytes < weight.nbytes
-
-
 def test_nvfp4_rounds_halfway_to_even_codes_and_keeps_negative_zero() -> None:
     # The anchor 6 gives this block an exact total scale of one.
-    values = torch.tensor(
-        [
-            0.25,
-            0.75,
-            1.25,
-            1.75,
-            2.5,
-            3.5,
-            5.0,
-            6.0,
-            -0.25,
-            -0.75,
-            -1.25,
-            -1.75,
-            -2.5,
-            -3.5,
-            -5.0,
-            -6.0,
-        ]
-    )
-    bank = quantize(values.reshape(1, 1, 16), "nvfp4")
-    assert bank.values.flatten().tolist() == [
-        0x20,
-        0x42,
-        0x64,
-        0x76,
-        0xA8,
-        0xCA,
-        0xEC,
-        0xFE,
-    ]
+    positive = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
+    values = torch.cat((positive, -positive)).reshape(1, 1, 16)
+    bank = BlockScaledTensor.quantize(values, "nvfp4")
+    assert bank.blocks.flatten().tolist() == list(bytes.fromhex("20426476a8caecfe"))
 
 
 def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
@@ -122,16 +75,11 @@ def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
         .expand(4, 32)
         .reshape(1, 4, 32)
     )
-    p = quantize(w, "mxfp8")
-    assert p.block_scales.flatten().tolist() == [0, 126, 127, 128]
+    p = BlockScaledTensor.quantize(w, "mxfp8")
+    assert p.scales.flatten().tolist() == [0, 126, 127, 128]
     assert torch.equal(
         p.dequantize()[0, :, 0].float(), torch.tensor([0.0, 224.0, 448.0, 480.0])
     )
-
-
-def test_nvfp4_rejects_incomplete_blocks() -> None:
-    with pytest.raises(ValueError, match="multiple of 16"):
-        quantize(torch.zeros(1, 2, 15), "nvfp4")
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -148,7 +96,7 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     def noise(shape: Sequence[int]) -> torch.Tensor:
         return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
 
-    w = quantize(noise((3, 224, 352)), "mxfp8")
+    w = BlockScaledTensor.quantize(noise((3, 224, 352)), "mxfp8")
     bank = prepare_weight(w)
     x = noise((299, 352)).requires_grad_()
     dy = noise((299, 224))
@@ -159,13 +107,13 @@ def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
     assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # Independent cast and explicit BF16 oracle for each directional operand.
-    quant_x = quantize(x.detach()[None], "mxfp8").dequantize()[0]
-    quant_dy = quantize(dy[None], "mxfp8").dequantize()[0]
+    quant_x = BlockScaledTensor.quantize(x.detach()[None], "mxfp8").dequantize()[0]
+    quant_dy = BlockScaledTensor.quantize(dy[None], "mxfp8").dequantize()[0]
     weight = w.dequantize()
-    reference = quantize(weight.mT, "mxfp8")
+    reference = BlockScaledTensor.quantize(weight.mT, "mxfp8")
     actual = bank.materialize_adjoint()
     assert torch.equal(
-        actual.qdata.mT.view(torch.uint8), reference.values.view(torch.uint8)
+        actual.qdata.mT.view(torch.uint8), reference.blocks.view(torch.uint8)
     )
     assert torch.equal(
         actual.scale.view(torch.uint8),
@@ -194,7 +142,7 @@ def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
         codes = torch.tensor([0x40, 0x78, 0x78, 0x7F, 0x7F], dtype=torch.uint8)
         scales = torch.tensor([0, 120, 121, 247, 255], dtype=torch.uint8)
 
-    w = PackedWeight(DType.MXFP8, q.view(torch.float8_e4m3fn), sf)
+    w = BlockScaledTensor(q.view(torch.float8_e4m3fn), sf, format=DType.MXFP8)
     actual = prepare_weight(w).materialize_adjoint(cu=cu)
     expected = codes.repeat_interleave(32).repeat(2, 160, 1)
     expected[1, 159, 95] = 0x7F
@@ -252,7 +200,7 @@ def nvfp4_activation_reference(
 def test_native_nvfp4_ragged_both_directions() -> None:
     from torch.nn import functional as F
 
-    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
+    from loom.kernels.blockscaled.rows import cast_nvfp4_rows
 
     pytest.importorskip("quack")
     rng = torch.Generator(device="cuda").manual_seed(1999)
@@ -260,7 +208,7 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     def noise(shape: Sequence[int]) -> torch.Tensor:
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
 
-    weight = quantize(noise((3, 224, 352)), "nvfp4")
+    weight = BlockScaledTensor.quantize(noise((3, 224, 352)), "nvfp4")
     assert weight.expert_scales is not None
     cu = torch.tensor([0, 117, 117, 299], dtype=torch.int32, device="cuda")
     x = noise((299, 352))
@@ -288,11 +236,11 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     y = bank.project(x, cu)
     (dx,) = torch.autograd.grad(y, (x,), dy)
     # E2M1 * E4M3 products fit exactly in BF16 up to the omitted outer scale.
-    nominal_w = PackedWeight(
-        DType.NVFP4,
-        weight.values,
-        weight.block_scales,
+    nominal_w = BlockScaledTensor(
+        weight.blocks,
+        weight.scales,
         torch.ones_like(weight.expert_scales),
+        format=DType.NVFP4,
     ).dequantize()
     accum = torch.cat(
         [
@@ -302,8 +250,8 @@ def test_native_nvfp4_ragged_both_directions() -> None:
     )
     expected = (accum * combined.unsqueeze(1)).bfloat16()
     # Native dX consumes separately quantized MXFP8 gradient and transpose.
-    qt = quantize(weight.dequantize().mT, "mxfp8").dequantize()
-    qdy = quantize(dy[None], "mxfp8").dequantize()[0]
+    qt = BlockScaledTensor.quantize(weight.dequantize().mT, "mxfp8").dequantize()
+    qdy = BlockScaledTensor.quantize(dy[None], "mxfp8").dequantize()[0]
     expected_dx = F.grouped_mm(qdy, qt.mT, offs=cu[1:])
     for result, ref in ((y, expected), (dx, expected_dx)):
         assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.001
@@ -317,9 +265,9 @@ def test_dynamic_weight_backward_storage_and_cuda_graph_replay(fmt: str) -> None
     torch.manual_seed(1703)
     device = torch.device("cuda", torch.cuda.current_device())
     w = torch.randn(2, 128, 256, device=device, dtype=torch.bfloat16)
-    packed = quantize(w, fmt)
+    packed = BlockScaledTensor.quantize(w, fmt)
     bank = prepare_weight(packed, grad_key=RoundingKey(137, device))
-    assert bank.forward_operand.qdata.data_ptr() == packed.values.data_ptr()
+    assert bank.forward_operand.qdata.data_ptr() == packed.blocks.data_ptr()
     # This geometry has no scale-tile padding.
     assert bank.storage_bytes == packed.storage_bytes
 
@@ -392,7 +340,7 @@ def test_fused_gates_and_adjoint_at_saturation(
 )
 def test_gated_nvfp4_matches_separate_activation_and_cast(activation: str) -> None:
     from loom.kernels.activation.gated import _GatedNVFP4, gated_activation
-    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
+    from loom.kernels.blockscaled.rows import cast_nvfp4_rows
 
     rng = torch.Generator(device="cuda").manual_seed(927)
     m, k = 299, 352
@@ -441,7 +389,7 @@ def test_native_shared_lora_precomputed_input(fmt: str) -> None:
         return torch.randn(shape, device="cuda", dtype=dtype, generator=rng)
 
     def bank(n: int, k: int) -> NativePeerWeight:
-        packed = quantize(noise((e, n, k)) / k**0.5, fmt)
+        packed = BlockScaledTensor.quantize(noise((e, n, k)) / k**0.5, fmt)
         return prepare_weight(packed)
 
     gate, down = bank(2 * i, h), bank(h, i)

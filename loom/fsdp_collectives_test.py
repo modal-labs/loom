@@ -107,7 +107,7 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
 def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     from loom._testing import small_gpt_oss_config
     from loom.hardware import training_gpu_family
-    from loom.kernels.moe.torch_mlp import ReloadableWeight, _ReferencePacked
+    from loom.kernels.moe.torch_mlp import _reference_projection, is_native_weight
     from loom.kernels.moe.weights.blockscaled import NativeMXFP4Weight
     from loom.models.gpt_oss.packed_test import make_packed
     from loom.models.moe import ExpertBank
@@ -130,13 +130,11 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
 
         def forward(self, x: Tensor, cu: Tensor) -> Tensor:
             down = self.bank.operands()[1]
-            if isinstance(down, NativeMXFP4Weight):
+            if is_native_weight(down):
+                assert isinstance(down, NativeMXFP4Weight)
                 self.operand = weakref.ref(down.forward_operand.qdata)
                 return down.project(x, cu)
-            if isinstance(down, ReloadableWeight):
-                return _ReferencePacked.apply(x, down, cu[1:])
-            assert isinstance(down, Tensor)
-            return nn.functional.grouped_mm(x, down.mT, offs=cu[1:])
+            return _reference_projection(x, down, cu[1:])
 
     # Three experts on two ranks require interleaving the gathered rows
     # within each expert. Both widths also need partial W4A8 tiles.

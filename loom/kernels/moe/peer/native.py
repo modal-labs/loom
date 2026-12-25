@@ -25,14 +25,13 @@ from ..cute_mlp import _values
 from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
 from ..recompute import expert_activation
 from ..routing.gather import gather_sum
-from ..torch_mlp import ReloadableWeight
+from ..torch_mlp import ReloadableWeight, split_weight
 from ..weights.blockscaled import (
     NativeNVFP4Weight,
     NativePeerWeight,
     _project,
 )
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.packed import PackedWeight
 from .bf16 import BF16GateUp, weight_grads
 from .blockscaled_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
@@ -53,7 +52,7 @@ from .slots import PeerSlots
 if TYPE_CHECKING:
     from .replicas import ExpertReload
 
-PeerBank = Tensor | ReloadableWeight | PackedWeight | FP8BlockWeight | NativePeerWeight
+PeerBank = Tensor | ReloadableWeight | FP8BlockWeight | NativePeerWeight
 
 
 @dataclass
@@ -459,6 +458,7 @@ class _PeerDown(Function):
         replay: tuple[Tensor | None, ...],
     ) -> Tensor:
         table, owner = plan.slots.buffers()
+        saved_weight = None
         if isinstance(bank, NativePeerWeight):
             packed = scatter_down(
                 act, cu, bank, slots, table, residual, packed=packed, bias=bias
@@ -476,7 +476,8 @@ class _PeerDown(Function):
             )
             # FSDP may reshard after forward. Keep only the decoder for a
             # frozen packed weight and use saved-tensor hooks for dense banks.
-            ctx.load_bank = None if isinstance(bank, Tensor) else bank.dequantize
+            saved_weight, decoder = split_weight(bank)
+            ctx.load_bank = decoder.dequantize if decoder is not None else None
         if replay:
             # MXFP8 reconstruction changes FP4 rounding decisions. Keep the exact
             # original packed W2 input in that case so dScores still matches.
@@ -508,7 +509,6 @@ class _PeerDown(Function):
             else None
         )
         y = gather_sum(owner[: scores.numel()], None, plan.topk, scores, snapshot=saved)
-        saved_weight = bank if isinstance(bank, Tensor) else None
         ctx.save_for_backward(
             scores,
             source,

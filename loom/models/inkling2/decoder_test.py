@@ -159,7 +159,7 @@ def test_configure_training_prepares_decoded_experts() -> None:
 )
 @patch(
     "loom.kernels.moe.weights.blockscaled._weight_operand",
-    lambda bank, *, padding: Mock(qdata=bank.values),
+    lambda bank, *, padding: Mock(qdata=bank.blocks),
 )
 @patch("loom.models.moe.run_moe", side_effect=lambda plan, x, *args, **kwargs: x)
 def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:

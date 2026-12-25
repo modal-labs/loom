@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING, ClassVar, Self
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.hardware import training_gpu_family
 from loom.numerics import DType
 
 from ...autograd import Function, FunctionCtx
 from ...rounding import RoundingKey, RoundingStream
-from .packed import PackedWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -55,18 +55,19 @@ def validate_projection_inputs(
         )
 
 
-def _weight_operand(bank: PackedWeight, *, padding: int = 0) -> BlockScaledOperand:
+def _weight_operand(bank: BlockScaledTensor, *, padding: int = 0) -> BlockScaledOperand:
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
 
-    values = bank.values
+    values = bank.blocks
     if bank.format == DType.MXFP4:
         if padding:
             values = torch.nn.functional.pad(values, (0, 0, 0, padding // 32))
-        values = values.contiguous().flatten(2)
+        values = values.flatten(2)
+    values = values.contiguous()
     if bank.format != DType.MXFP8:
         values = values.view(torch.float4_e2m1fn_x2)
-    scales = pack_scale_2d_to_blocked_contig(bank.block_scales.view(torch.uint8))
+    scales = pack_scale_2d_to_blocked_contig(bank.scales.view(torch.uint8))
     return BlockScaledOperand.from_parts(
         values.mT, scales, bank.format.value, quant_dim=-2
     )
@@ -74,7 +75,7 @@ def _weight_operand(bank: PackedWeight, *, padding: int = 0) -> BlockScaledOpera
 
 @torch.no_grad()
 def prepare_weight(
-    bank: PackedWeight,
+    bank: BlockScaledTensor,
     *,
     grad_key: RoundingKey | None = None,
     activation_format: DType | None = None,
@@ -87,8 +88,14 @@ def prepare_weight(
         raise ValueError(
             "native block-scaled GEMMs require a Blackwell SM100/SM103 GPU"
         )
-    if not all(bank.shape) or any(size % 32 for size in bank.shape[-2:]):
+    if (
+        bank.ndim != 3
+        or not all(bank.shape)
+        or any(size % 32 for size in bank.shape[-2:])
+    ):
         raise ValueError("expected nonempty expert weights with widths divisible by 32")
+    if bank.block_shape[0] != 1:
+        raise ValueError("native expert weights require rowwise block scales")
     # Mixed FP8/FP4 MMA unpacks FP4 via TMA in whole 128-column tiles.
     # Scale packing already zero-fills the final partial tile.
     pad = -bank.shape[-1] % 128 if activation != fmt else 0
@@ -98,7 +105,8 @@ def prepare_weight(
             operand, activation_format=activation, k_padding=pad, grad_key=grad_key
         )
     if fmt == DType.NVFP4:
-        assert bank.expert_scales is not None
+        if bank.expert_scales is None:
+            raise ValueError("nvfp4 requires one FP32 outer scale per expert")
         return NativeNVFP4Weight(operand, bank.expert_scales, grad_key=grad_key)
     return NativeMXFP8Weight(operand, grad_key=grad_key)
 
@@ -114,7 +122,7 @@ def _project(
 ) -> Tensor:
     from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
 
-    from ...blockscaled_cast import cast_mxfp8_rows, cast_nvfp4_rows
+    from ...blockscaled.rows import cast_mxfp8_rows, cast_nvfp4_rows
     from ...quack import gemm
 
     if x.size(0) == 0:
@@ -140,7 +148,7 @@ def _project(
         )
         return out
     if activation_format == DType.MXFP4:
-        from .mx_cast import cast_mxfp4_rows
+        from ...blockscaled.mxfp4_rows import cast_mxfp4_rows
 
         a = cast_mxfp4_rows(x.contiguous(), cu)
     else:
@@ -171,7 +179,7 @@ class _NativeProjection(Function):
         if waves:
             if not isinstance(bank, NativeMXFP8Weight):
                 raise ValueError("use the packed FP4 peer plan for FP4 waves")
-            from ...blockscaled_cast import cast_mxfp8_rows
+            from ...blockscaled.rows import cast_mxfp8_rows
             from ..peer.gate import project_mxfp8_waves
 
             return project_mxfp8_waves(x, bank, waves, cast_mxfp8_rows)
@@ -225,7 +233,7 @@ class _NativeWeight:
 
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
         """Build a dX operand, optionally restricted to groups with rows in cu."""
-        from .weight_cast import cast_weight_transpose
+        from ...blockscaled.adjoint import cast_weight_transpose
 
         return cast_weight_transpose(self.forward_operand, k=self.shape[2], cu=cu)
 
@@ -292,7 +300,7 @@ class NativeNVFP4Weight(_NativeWeight):
 
     @torch.no_grad()
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
-        from .weight_cast import cast_weight_transpose
+        from ...blockscaled.adjoint import cast_weight_transpose
 
         with torch.profiler.record_function(
             "Requantize NVFP4 weight transpose to MXFP8"

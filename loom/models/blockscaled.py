@@ -30,14 +30,14 @@ def _packed(weight: torch.Tensor) -> BlockScaledTensor:
     return weight
 
 
-def _decode(bank: ExpertBank, *, down: bool) -> torch.Tensor | FP8BlockWeight:
+def _load_projection(
+    bank: ExpertBank, *, down: bool
+) -> BlockScaledTensor | FP8BlockWeight:
     """Read the current parameters, including any fresh FSDP all-gather."""
-    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
-    from loom.kernels.moe.weights.packed import PackedWeight
+    if bank.weight_format != DType.FP8_BLOCK:
+        return _packed(bank.down_proj if down else bank.gate_up_proj)
 
-    if bank.weight_format == DType.MXFP4:
-        weight = bank.down_proj if down else bank.gate_up_proj
-        return PackedWeight(DType.MXFP4, *_packed(weight).parts).dequantize()
+    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
 
     def fp8(weight: torch.Tensor) -> FP8BlockWeight:
         packed = _packed(weight)
@@ -50,28 +50,24 @@ def _decode(bank: ExpertBank, *, down: bool) -> torch.Tensor | FP8BlockWeight:
 
 def decoded_operands(bank: ExpertBank) -> tuple[ExpertWeight, ExpertWeight]:
     from loom.kernels.moe.torch_mlp import ReloadableWeight
-    from loom.kernels.moe.weights.packed import PackedWeight
 
-    if bank.weight_format not in (DType.MXFP4, DType.FP8_BLOCK):
-
-        def packed(weight: torch.Tensor) -> PackedWeight:
-            w = _packed(weight)
-            return PackedWeight(w.format, *w.parts)
-
-        return packed(bank.gate_up_proj), packed(bank.down_proj)
+    if not bank.native.reload:
+        return _load_projection(bank, down=False), _load_projection(bank, down=True)
 
     # Graph replay matches loaders by function, bank and projection. Never
     # capture the temporary parameter tensors or a fresh anonymous function.
-    gate_up = partial(_decode, bank, down=False)
-    down = partial(_decode, bank, down=True)
-    if bank.weight_format == DType.FP8_BLOCK and not bank.native.reload:
-        return gate_up(), down()
     e, h, i = bank.down_proj.shape
     width = 2 * i if bank.activation.gated else i
     device = bank.down_proj.device
     return (
-        ReloadableWeight(torch.Size((e, width, h)), device, gate_up),
-        ReloadableWeight(bank.down_proj.shape, device, down),
+        ReloadableWeight(
+            torch.Size((e, width, h)),
+            device,
+            partial(_load_projection, bank, down=False),
+        ),
+        ReloadableWeight(
+            bank.down_proj.shape, device, partial(_load_projection, bank, down=True)
+        ),
     )
 
 
@@ -152,15 +148,10 @@ class NativeOperands:
             NativeMXFP4Weight,
             prepare_weight,
         )
-        from loom.kernels.moe.weights.packed import PackedWeight
 
         def load() -> NativeWeight:
             weight = _packed(projection())
-            value = prepare_weight(
-                PackedWeight(weight.format, *weight.parts),
-                grad_key=key,
-                activation_format=activation,
-            )
+            value = prepare_weight(weight, grad_key=key, activation_format=activation)
             if (
                 isinstance(value, NativeMXFP4Weight)
                 and value.k_padding

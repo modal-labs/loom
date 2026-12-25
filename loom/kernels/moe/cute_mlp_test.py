@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
@@ -253,7 +254,6 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
 def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
     from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
-    from loom.kernels.moe.weights._testing import quantize
     from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import build_moe_plan, run_moe
 
@@ -268,7 +268,7 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
 
     def bank(name: str, n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(4, n, k, device=x.device) * 0.02
-        packed = quantize(weight, fmt)
+        packed = BlockScaledTensor.quantize(weight, fmt)
         site = key.site(name)
         return prepare_weight(packed, grad_key=site)
 
@@ -304,7 +304,6 @@ def test_native_quantized_gating_and_lora_with_biases(
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights._testing import quantize
 
     torch.manual_seed(421)
     e, h, i, rank = 3, 256, 128, 8
@@ -317,7 +316,7 @@ def test_native_quantized_gating_and_lora_with_biases(
 
     def bank(n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) * 0.125
-        packed = quantize(weight, fmt)
+        packed = BlockScaledTensor.quantize(weight, fmt)
         return prepare_weight(packed)
 
     w, v = bank(2 * i, h), bank(h, i)

@@ -71,14 +71,17 @@ class RoundingDraws:
         self.seed.record_stream(torch.cuda.current_stream(device))
         return self.seed, self.stream_id
 
-    def uniform(self, shape: tuple[int, ...]) -> Tensor:
-        """CPU reference, one word per element in logical order."""
+    def uniform(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
+        """CPU reference, one word per element starting at the logical offset."""
         if self.seed.device.type != "cpu":
             raise ValueError("expected CPU draws")
         n = prod(shape)
         seed = int(self.seed.item()) ^ self.stream_id
         mask = (1 << 32) - 1
-        block = torch.arange((n + 3) // 4, dtype=torch.int64, device="cpu")
+        start, skip = divmod(offset, 4)
+        block = torch.arange(
+            start, start + (skip + n + 3) // 4, dtype=torch.int64, device="cpu"
+        )
         a, b = block & mask, block >> 32
         c = d = torch.zeros_like(a)
         k0, k1 = seed & mask, (seed >> 32) & mask
@@ -92,7 +95,7 @@ class RoundingDraws:
             )
             k0 = (k0 + 0x9E3779B9) & mask
             k1 = (k1 + 0xBB67AE85) & mask
-        bits = torch.stack((a, b, c, d), dim=1).flatten()[:n]
+        bits = torch.stack((a, b, c, d), dim=1).flatten()[skip : skip + n]
         return ((bits >> 8).float() * 2.0**-24).view(shape)
 
 

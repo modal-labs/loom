@@ -9,7 +9,7 @@ from loom.numerics import DType
 def test_nvfp4_peer_record_matches_local_cast(width: int) -> None:
     from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
 
-    from loom.kernels.blockscaled_cast import cast_nvfp4_rows
+    from loom.kernels.blockscaled.rows import cast_nvfp4_rows
     from loom.kernels.moe.peer.rows import pack_source_rows
 
     rng = torch.Generator(device="cuda").manual_seed(734)

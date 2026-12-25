@@ -10,9 +10,7 @@ import torch
 
 from loom import BlockScaledTensor, DType, LoRAConfig
 from loom._testing import random_hf_model, small_gpt_oss_config
-from loom.kernels.moe.weights._testing import quantize
 from loom.kernels.moe.weights.blockscaled import prepare_weight
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.models import build_model
 from loom.models._testing import write_snapshot
 from loom.models.gpt_oss import GptOss
@@ -62,7 +60,7 @@ def test_packed_experts_use_transient_bf16(
     bank = model.expert_banks()[0]
     original = bank.gate_up_proj
     assert isinstance(original, BlockScaledTensor)
-    expected = PackedWeight(DType.MXFP4, *original.parts).dequantize()
+    expected = original.dequantize()
 
     # Exercise the storage policy and routed forward on CPU without launching CUDA.
     monkeypatch.setattr(moe, "training_gpu_family", lambda device: "blackwell")
@@ -75,6 +73,9 @@ def test_packed_experts_use_transient_bf16(
     assert bank.weight_format == DType.MXFP4
     assert bank.forward_dtype == bank.backward_dtype == DType.BF16
     assert bank.grad_key is None
+    gate, down = bank.operands()
+    assert gate is original and down is bank.down_proj
+    bank.prepare_for_fsdp()
     gate, down = bank.operands()
     assert isinstance(gate, ReloadableWeight) and isinstance(down, ReloadableWeight)
     captured = ExpertWeights(gate, down, None, None)
@@ -144,7 +145,7 @@ def test_nibble_order_and_power_of_two_scales(device: str) -> None:
     blocks = torch.zeros((1, 2, 4, 16), device=device, dtype=torch.uint8)
     blocks[:, :, 0] = torch.tensor(pairs, device=device, dtype=torch.uint8)
     scales = torch.tensor([[[126, 0], [128, 0]]], dtype=torch.uint8, device=device)
-    bank = PackedWeight(DType.MXFP4, blocks[:, :, :1], scales[:, :, :1])
+    bank = BlockScaledTensor(blocks[:, :, :1], scales[:, :, :1], format=DType.MXFP4)
     expect = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6] * 2,
         dtype=torch.bfloat16,
@@ -163,11 +164,7 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
     packed = make_packed(config)
     dense = GptOssExperts(config).to(torch.bfloat16).requires_grad_(False)
     for key in ["gate_up_proj", "down_proj"]:
-        value = PackedWeight(
-            DType.MXFP4,
-            getattr(packed, key + "_blocks"),
-            getattr(packed, key + "_scales"),
-        ).dequantize()
+        value = getattr(packed, key).dequantize()
         getattr(dense, key).copy_(value.transpose(1, 2))
         getattr(dense, key + "_bias").copy_(getattr(packed, key + "_bias"))
     # Expert 2 receives zero assignments. Expert 0 occurs in every token.
@@ -246,7 +243,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
             assert weight.is_contiguous()
             torch.testing.assert_close(
                 weight,
-                PackedWeight(DType.MXFP4, *packed.parts).dequantize(),
+                packed.dequantize(),
                 rtol=0,
                 atol=0,
             )
@@ -307,9 +304,8 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
     scales = torch.randint(
         119, 127, blocks.shape[:-1], device="cuda", dtype=torch.uint8
     )
-    bank = prepare_weight(
-        PackedWeight(DType.MXFP4, blocks, scales), activation_format=activation_format
-    )
+    packed = BlockScaledTensor(blocks, scales, format=DType.MXFP4)
+    bank = prepare_weight(packed, activation_format=activation_format)
     if activation_format == DType.MXFP4:
         assert bank.forward_operand.qdata.data_ptr() == blocks.data_ptr()
     x = torch.randn(141, k, dtype=torch.bfloat16, device="cuda", requires_grad=True)
@@ -320,16 +316,16 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
 
     if activation_format == DType.MXFP4:
         codes, sf = to_mxfp4(x.detach())
-        quant_x = PackedWeight(
-            DType.MXFP4,
+        quant_x = BlockScaledTensor(
             codes.reshape(1, len(x), k // 32, 16),
             sf.view(torch.uint8).unsqueeze(0),
+            format=DType.MXFP4,
         ).dequantize()[0]
     else:
-        quant_x = quantize(x[None], "mxfp8").dequantize()[0]
-    weight = PackedWeight(DType.MXFP4, blocks, scales).dequantize()
-    weight_t = quantize(weight.mT, "mxfp8").dequantize()
-    dy8 = quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
+        quant_x = BlockScaledTensor.quantize(x[None], "mxfp8").dequantize()[0]
+    weight = packed.dequantize()
+    weight_t = BlockScaledTensor.quantize(weight.mT, "mxfp8").dequantize()
+    dy8 = BlockScaledTensor.quantize(dy.unsqueeze(0), "mxfp8").dequantize()[0]
     for rows, experts, result in ((quant_x, weight, y), (dy8, weight_t, dx)):
         expected = torch.cat(
             [
@@ -340,7 +336,7 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
         assert (result.float() - expected).norm() < 5e-4 * expected.float().norm()
 
     bank = prepare_weight(
-        PackedWeight(DType.MXFP4, blocks, scales),
+        packed,
         activation_format=activation_format,
         grad_key=RoundingKey(304, x.device),
     )

@@ -7,7 +7,6 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.layers.expert_lora import ExpertLoRA
 from loom.models.gpt_oss.experts import make_experts
 from loom.numerics import DType
@@ -28,12 +27,8 @@ def reference_forward(
     adapter = bank.expert_lora
     assert adapter is not None
     if bank.weight_format == DType.MXFP4:
-        gate_up = PackedWeight(
-            DType.MXFP4, bank.gate_up_proj_blocks, bank.gate_up_proj_scales
-        ).dequantize()
-        down = PackedWeight(
-            DType.MXFP4, bank.down_proj_blocks, bank.down_proj_scales
-        ).dequantize()
+        gate_up = bank.gate_up_proj.dequantize()
+        down = bank.down_proj.dequantize()
     else:
         gate_up, down = bank.gate_up_proj, bank.down_proj
     assert bank.gate_up_proj_bias is not None and bank.down_proj_bias is not None

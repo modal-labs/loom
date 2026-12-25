@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..kernels.moe.torch_mlp import ReloadableWeight
+from ..block_scaled_tensor import BlockScaledTensor
+from ..kernels.moe.torch_mlp import ReloadableWeight, is_dense_weight
 from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
 from ..kernels.moe.weights.fp8_block import FP8BlockWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-from ..kernels.moe.weights.packed import PackedWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 def _master(w: ExpertWeight | None) -> Tensor | None:
-    return w if isinstance(w, Tensor) else getattr(w, "master", None)
+    return w if is_dense_weight(w) else getattr(w, "master", None)
 
 
 def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
@@ -37,8 +37,8 @@ def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
             and a_tensor.dtype == b_tensor.dtype
             and a_tensor.is_set_to(b_tensor)
         )
-    if isinstance(a, (FP8BlockWeight, PackedWeight)) and isinstance(
-        b, (FP8BlockWeight, PackedWeight)
+    if isinstance(a, (FP8BlockWeight, BlockScaledTensor)) and isinstance(
+        b, (FP8BlockWeight, BlockScaledTensor)
     ):
         if a.format != b.format:
             return False

@@ -9,7 +9,7 @@ import triton.language as tl
 from loom.numerics import DType
 
 from ...activation.gated_mxfp8_backward import _save_preact_mxfp8
-from ...blockscaled_cast import pack_nvfp4_rows
+from ...blockscaled.rows import pack_nvfp4_rows
 from ...mxfp8 import _codes, _power
 from ...triton_utils import next_power_of_2
 from .nvlink import PeerPlan
@@ -83,7 +83,7 @@ def pack_source_rows(
     if not m:
         return records
     if fmt == DType.MXFP4:
-        from ..weights.mx_cast import encode_mxfp4_rows
+        from ...blockscaled.mxfp4_rows import encode_mxfp4_rows
 
         encode_mxfp4_rows(x, records, record_stride=stride)
     elif fmt == DType.MXFP8:

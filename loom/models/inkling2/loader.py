@@ -9,7 +9,6 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.kernels.moe.weights.packed import PackedWeight
 from loom.numerics import DType
 
 from .. import snapshot
@@ -31,14 +30,15 @@ def checkpoint_weight(
     *,
     amax: Tensor | None = None,
     outer_scale_denominator: Tensor | None = None,
-) -> PackedWeight:
+) -> BlockScaledTensor:
     """Use the release's _weight, _weight_scale and optional NVFP4 sidecars."""
     fmt = DType(format)
+    if values.ndim != 3 or not values.numel():
+        raise ValueError("Inkling expects a nonempty [expert, output, input] bank")
     if fmt == DType.NVFP4:
         if (
             amax is None
             or outer_scale_denominator is None
-            or values.ndim != 3
             or amax.shape != (values.size(0),)
             or outer_scale_denominator.shape != (1,)
             or amax.dtype != torch.float32
@@ -55,12 +55,17 @@ def checkpoint_weight(
             raise ValueError("nvfp4 denominator must be finite and positive")
         if not (torch.isfinite(amax) & (amax >= 0)).all():
             raise ValueError("nvfp4 amax must be finite and nonnegative")
-        return PackedWeight(fmt, values, block_scales, amax / outer_scale_denominator)
+        return BlockScaledTensor(
+            values, block_scales, amax / outer_scale_denominator, format=fmt
+        )
     if fmt != DType.MXFP8:
         raise ValueError("Inkling expert format must be nvfp4 or mxfp8")
     if amax is not None or outer_scale_denominator is not None:
         raise ValueError("mxfp8 has no amax or outer-scale denominator")
-    return PackedWeight(fmt, values, block_scales)
+    bank = BlockScaledTensor(values, block_scales, format=fmt)
+    if bank.block_shape != (1, 32):
+        raise ValueError("Inkling expects a rowwise MXFP8 scale per 32 columns")
+    return bank
 
 
 def load_weights(model: nn.Module, directory: Path, device: torch.device) -> None:
@@ -85,7 +90,7 @@ def load_weights(model: nn.Module, directory: Path, device: torch.device) -> Non
             return stored[slice(*bank.expert_range)]
 
         nvfp4 = target.format == DType.NVFP4
-        packed = checkpoint_weight(
+        return checkpoint_weight(
             target.format,
             rows(key),
             rows(f"{key}_scale"),
@@ -94,7 +99,6 @@ def load_weights(model: nn.Module, directory: Path, device: torch.device) -> Non
             if nvfp4
             else None,
         )
-        return BlockScaledTensor(*packed.parts, format=target.format)
 
     weights = snapshot.dense_parameters(model)
     for path, bank in model.named_modules():
