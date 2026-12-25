@@ -1,9 +1,10 @@
-"""QuACK grouped projections with local output or direct Hopper and Blackwell peer stores."""
+"""QuACK grouped projections with local or peer-addressed output rows."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
@@ -18,9 +19,8 @@ from cutlass import (
     Int32,
     Int64,
 )
-from cutlass.cute.nvgpu import cpasync
 from quack.blockscaled.operand import BlockScaledOperand, legacy_format_name
-from quack.copy_utils import get_tma_desc_addr, swizzle_ptr
+from quack.copy_utils import swizzle_ptr
 from quack.cute_dsl_utils import get_max_active_clusters
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.math import F2
@@ -44,46 +44,23 @@ from torch import Tensor
 from loom.numerics import DType
 
 from ...quack import round_bf16
+from .nvlink import output_addresses
+
+if TYPE_CHECKING:
+    from .native import NativePeerPlan
 
 PackedRows = tuple[Tensor, Tensor, Tensor | None]
 
 
-class _ScatterTile(TileStore):
-    def __init__(self, capacity: int) -> None:
-        super().__init__("dest")
-        self.capacity = capacity
+class _PeerStore(TileStore):
+    """Store each BF16 row at its token owner's address, eight values per lane."""
 
-    def config_key(self) -> tuple[object, ...]:
-        return (*super().config_key(), self.capacity)
+    def __init__(self) -> None:
+        super().__init__("dest")
 
     def to_params(self, gemm: GemmBase, args: tuple) -> dict[str, object]:
         params = super().to_params(gemm, args)
-        assert self.name is not None
-        view = getattr(args, self.name)
-        if getattr(gemm, "arch") == 90:
-            # Hopper stores from the shared tile via ordinary pointers.
-            params[self.name] = view
-            return params
-        staged = params[self._smem_layout_key()]
-        epi = cute.shape(params[self._epi_tile_key()])
-        width = cute.size(epi, mode=[1])
-        # One bounding box spans one row; scatter4 supplies four absolute row
-        # coordinates to the TMA instruction. Keep the epilogue's shared swizzle.
-        box = cute.make_composed_layout(
-            staged.inner, 0, cute.make_layout((1, width), stride=(width, 1))
-        )
-        # QuACK uses the output's leading extent to type-check per-source-row
-        # operands. Its logical projection and the physical slot table may have
-        # different row counts. The descriptor addresses the complete table.
-        table = cute.make_tensor(
-            view.iterator,
-            cute.make_layout((self.capacity, view.shape[1]), stride=view.stride),
-        )
-        atom, coords = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileS2GOp(), table, box, box.shape
-        )
-        params[self._tma_atom_key()] = atom
-        params[self.name] = coords
+        params["dest"] = getattr(args, "dest")
         return params
 
     def store_setup(
@@ -109,85 +86,82 @@ class _ScatterTile(TileStore):
         cu = varlen_manager.params.cu_seqlens_m
         assert cu is not None
         start, end = cu[expert], cu[expert + 1]
-        slot = getattr(params, "dstrow")
-        lane = tidx % 32
         first = start + tile_coord_mnkl[0] * tile_m
+        pointers = getattr(params, "dstrow")
+        width = getattr(params, "dest").shape[1]
+        lanes = cols_per_subtile // 8
+        rows_per_pass = getattr(gemm, "num_epi_warps") * 32 // lanes
+        assert cols_per_subtile % 8 == 0 and rows_per_subtile % rows_per_pass == 0
+        passes = rows_per_subtile // rows_per_pass
+        row, j = tidx // lanes, (tidx % lanes) * 8
+
+        # Start the pointer loads before draining the accumulators. Each lane
+        # reuses the same row addresses across all column subtiles.
+        @cute.jit
+        def prefetch() -> tuple[Int64, ...]:
+            addresses = []
+            for group in cutlass.range_constexpr(cute.ceil_div(tile_m, rows_per_pass)):
+                idx = first + group * rows_per_pass + row
+                addr = Int64(0)
+                if idx < end:
+                    addr = pointers[idx]
+                addresses.append(addr)
+            return tuple(addresses)
+
+        addresses = prefetch()
 
         @cute.jit
-        def prefetch() -> tuple[Int32, ...]:
-            # Reuse each warp's destinations across output-column subtiles.
-            # A positive out-of-bounds coordinate suppresses scatter4 stores.
-            destinations = []
-            for i in cutlass.range_constexpr(cute.ceil_div(tile_m, 32)):
-                at = first + i * 32 + lane
-                dest = Int32(2147483647)
-                if at < end:
-                    target = slot[at]
-                    if target >= 0:
-                        dest = target
-                destinations.append(dest)
-            return tuple(destinations)
-
-        destinations = prefetch()
-        if getattr(gemm, "arch") == 90:
-            table = getattr(params, "dest")
-            # Each group of lanes copies one row from the swizzled shared
-            # tile. QuACK fences and reuses this stage after the store warp.
-            lanes = cols_per_subtile // 8
-            rows_per_warp = 32 // lanes
-
-            @cute.jit
-            def write_rows(src_idx: Int32, dst_idx: tuple[Int32, Int32]) -> None:
-                j = (lane % lanes) * 8
-                col = tile_coord_mnkl[1] * tile_n + dst_idx[1] * cols_per_subtile + j
-                for group in cutlass.range_constexpr(rows_per_subtile // rows_per_warp):
-                    i = group * rows_per_warp + lane // lanes
-                    row = dst_idx[0] * rows_per_subtile + group * rows_per_warp
-                    target = cute.arch.shuffle_sync(
-                        destinations[row // 32], offset=row % 32 + lane // lanes
+        def write_rows(src_idx: Int32, dst_idx: tuple[Int32, Int32]) -> None:
+            col = tile_coord_mnkl[1] * tile_n + dst_idx[1] * cols_per_subtile + j
+            for group in cutlass.range_constexpr(passes):
+                i = group * rows_per_pass + row
+                target = addresses[dst_idx[0] * passes + group]
+                if target != 0 and col < width:
+                    src = smem_tensor.iterator + smem_tensor.layout((i, j, src_idx))
+                    dst = (
+                        cute.make_ptr(BFloat16, target, cutlass.AddressSpace.gmem) + col
                     )
-                    if target < self.capacity and col < table.shape[1]:
-                        src = smem_tensor.iterator + smem_tensor.layout((i, j, src_idx))
-                        dst = table.iterator + Int64(target) * table.shape[1] + col
-                        cute.autovec_copy(
-                            cute.make_tensor(
-                                swizzle_ptr(src).align(16), cute.make_layout(8)
-                            ),
-                            cute.make_tensor(dst.align(16), cute.make_layout(8)),
-                        )
-
-            return tiled, source_partition, write_rows, None
-
-        descriptor = get_tma_desc_addr(getattr(params, self._tma_atom_key()))
-
-        @cute.jit
-        def write(src_idx: Int32, dst_idx: tuple[Int32, Int32]) -> None:
-            col = tile_coord_mnkl[1] * tile_n + dst_idx[1] * cols_per_subtile
-
-            for group in cutlass.range_constexpr(rows_per_subtile // 4):
-                # All lanes participate in the shuffles before one issues TMA.
-                out = []
-                for idx in cutlass.range_constexpr(4):
-                    i = dst_idx[0] * rows_per_subtile + 4 * group + idx
-                    out.append(
-                        cute.arch.shuffle_sync(destinations[i // 32], offset=i % 32)
-                    )
-                source = smem_tensor[None, None, src_idx].iterator + smem_tensor.layout(
-                    (4 * group, 0, 0)
-                )
-                with cute.arch.elect_one():
-                    cute.arch.inline_ptx(
-                        "cp.async.bulk.tensor.2d.global.shared::cta.tile::scatter4.bulk_group "
-                        "[{$r0}, {{$r1}, {$r2}, {$r3}, {$r4}, {$r5}}], [{$r6}];",
-                        read_only_args=[
-                            descriptor.toint(),
-                            Int32(col),
-                            *out,
-                            Int32(source.toint()),
-                        ],
+                    cute.autovec_copy(
+                        cute.make_tensor(
+                            swizzle_ptr(src).align(16), cute.make_layout(8)
+                        ),
+                        cute.make_tensor(dst.align(16), cute.make_layout(8)),
                     )
 
-        return tiled, source_partition, write, None
+        return tiled, source_partition, write_rows, None
+
+
+class _VectorStores:
+    # QuACK's synchronous epilogue calls the store on all epilogue warps
+    # and fences shared memory before the next subtile can overwrite it.
+    def epilogue(
+        self,
+        params: object,
+        smem: object,
+        loads: object,
+        stores: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        return GemmBase.epilogue(self, params, smem, loads, None, *args, **kwargs)
+
+
+class _BlackwellStores(_VectorStores):
+    """Keep peer writes at 128 contiguous bytes per BF16 row with or without LoRA."""
+
+    _tile: tuple
+
+    @property
+    def epi_tile(self) -> tuple:
+        return self._tile
+
+    @epi_tile.setter
+    def epi_tile(self, tile: tuple) -> None:
+        # CUTLASS defaults to 32 columns when there is no residual. Override
+        # before QuACK allocates the epilogue stages and partitions the stores.
+        if cute.size(tile[0]) == 128 and tile[1].stride == 1:
+            tile = (tile[0], cute.make_layout(64))
+        self._tile = tile
 
 
 @lru_cache(maxsize=64)
@@ -200,7 +174,7 @@ def _compile(
     fmt: DType,
     b_major: str,
     activation_format: DType,
-    capacity: int | None,
+    scatter: bool,
     with_residual: bool,
     with_bias: bool,
 ) -> tuple[Callable[..., None], type]:
@@ -211,7 +185,7 @@ def _compile(
         "bias": RowVecLoad("bias"),
         "dstrow": ColVecLoad("dstrow"),
     }
-    stores = () if capacity is None else (_ScatterTile(capacity),)
+    stores = (_PeerStore(),) if scatter else ()
 
     @gemm_epilogue(outputs=stores, ops=ops)
     def project(
@@ -252,7 +226,7 @@ def _compile(
     args, vectors = [], {}
     if stores:
         args.append(("dstrow", "col"))
-        vectors["dstrow"] = ops["dstrow"].host_fake_arg((Int32, 1), ctx)
+        vectors["dstrow"] = ops["dstrow"].host_fake_arg((Int64, 1), ctx)
         vectors["dest"] = stores[0].host_fake_arg((BFloat16, "n"), ctx)
     if with_residual:
         args.append(("c", "c"))
@@ -267,6 +241,13 @@ def _compile(
     cls = project._mint(
         tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
     )
+    if scatter:
+        stores_cls = (
+            _BlackwellStores
+            if capability[0] == 10 and tile_n % 64 == 0
+            else _VectorStores
+        )
+        cls = type("PeerProjection", (stores_cls, cls), {})
     arguments = cls.EpilogueArguments
     scale_dtype = Float8E4M3FN if fmt == DType.NVFP4 else Float8E8M0FNU
     fn = compile_gemm_kernel(
@@ -302,11 +283,10 @@ def project(
     *,
     bias: Tensor | None = None,
     residual: Tensor | None = None,
-    slots: Tensor | None = None,
+    pointers: Tensor | None = None,
     chunk_rows: int | None = None,
-    input_grad: bool = False,
 ) -> None:
-    """Apply an expert bank in [E,K,N] order. Optional slots map rows into out."""
+    """Apply an expert bank in [E,K,N] order. Optional pointers address the output rows."""
     if isinstance(rows, Tensor):
         assert isinstance(weight, Tensor)
         q, w = rows, weight
@@ -327,18 +307,16 @@ def project(
         if fmt == DType.BF16
         else blockscaled_default_config(chunk_rows or m, n, capability[0])
     )
-    # A 192-column tile reduces scatter4 time on large aligned MXFP8 dX banks.
-    tile_n = 192 if input_grad and m >= 32768 and n % 192 == 0 else config.tile_n
     kernel, arguments = _compile(
         capability,
         config.tile_m,
-        tile_n,
+        config.tile_n,
         config.cluster_m,
         chunk_rows is not None,
         fmt,
         "k" if w.stride(-2) == 1 else "n",
         activation,
-        out.size(0) if slots is not None else None,
+        pointers is not None,
         residual is not None,
         bias is not None,
     )
@@ -347,8 +325,8 @@ def project(
         # Static scheduling leaves about one eighth of the SMs for concurrent peer reads.
         clusters = max(1, clusters - triton.cdiv(clusters, 8))
     vectors = {}
-    if slots is not None:
-        vectors.update(dstrow=slots, dest=out[:m])
+    if pointers is not None:
+        vectors.update(dstrow=pointers, dest=out[:m])
     if outer is not None:
         vectors["outer"] = outer
     if bias is not None:
@@ -356,7 +334,7 @@ def project(
     kernel(
         q,
         w,
-        out[:m] if slots is None else None,
+        out[:m] if pointers is None else None,
         residual,
         arguments(**vectors),
         make_scheduler_args(clusters, config.max_swizzle_size, None),
@@ -364,3 +342,28 @@ def project(
         scales,
         weight_scales,
     )
+
+
+def scatter(
+    rows: Tensor | PackedRows,
+    weight: Tensor | BlockScaledOperand,
+    cu: Tensor,
+    source: Tensor,
+    plan: NativePeerPlan,
+    *,
+    residual: Tensor | None = None,
+    bias: Tensor | None = None,
+    low: Tensor | None = None,
+) -> Tensor:
+    """Project on the expert owner and return ordered slots on the token owner.
+
+    Down sends the expert outputs. Gate/up backward sends input gradients
+    and optionally the narrow LoRA gradients. Each route writes its own slot.
+    Callers must reduce the returned view before reusing the peer buffer.
+    """
+    route = plan.route
+    out = route.return_rows(source.numel(), plan.hidden)
+    pointers = output_addresses(route, source, plan.hidden, low)
+    project(rows, weight, cu, out, residual=residual, bias=bias, pointers=pointers)
+    route.synchronize()
+    return out[: plan.tokens * plan.topk]

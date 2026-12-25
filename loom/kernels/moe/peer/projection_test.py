@@ -1,4 +1,4 @@
-"""Check peer scatter GEMM semantics on both expert-weight orientations."""
+"""Check local and peer-addressed writes on both expert-weight orientations."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from loom.kernels.moe.weights.blockscaled import prepare_weight
         (True, False, True),
     ],
 )
-def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
+def test_projection_empty_experts_and_orientations(
     transpose: bool,
     with_bias: bool,
     with_residual: bool,
@@ -28,7 +28,7 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
     from quack.gemm_config import default_config
 
     from loom.kernels.moe.cute_mlp import _project
-    from loom.kernels.moe.peer.scatter_gemm import scatter
+    from loom.kernels.moe.peer.projection import project
 
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(767)
@@ -40,11 +40,7 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
         else torch.randn(e, n, k, device=device, dtype=rows.dtype)
     )
     cu = torch.tensor([0, 0, 13, 13, m], device=device, dtype=torch.int32)
-    capacity = 2 * m + 127
-    slots = torch.randperm(capacity, device=device, dtype=torch.int32)[:m].contiguous()
-    slots[::7] = -1
-    out = torch.full((capacity, n), -17.0, device=device, dtype=rows.dtype)
-    expected = out.clone()
+    out = rows.new_empty((m, n))
     bias = torch.randn(e, n, device=device, dtype=rows.dtype) if with_bias else None
     residual = (
         torch.randn(m, n, device=device, dtype=rows.dtype) if with_residual else None
@@ -54,50 +50,39 @@ def test_scatter_project_empty_experts_padding_and_nonlocal_slots(
         ref = ref + bias.repeat_interleave(cu.diff(), dim=0, output_size=m)
     if residual is not None:
         ref = ref + residual
-    valid = slots >= 0
-    expected[slots[valid].long()] = ref[valid]
-    scatter(rows, cu, w, slots, out, residual, bias)
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    project(rows, w.mT, cu, out, residual=residual, bias=bias)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize(("rows", "hidden"), [(271, 96), (32769, 384)])
-def test_mxfp8_input_grad_scatter_skips_padding_and_preserves_unused_slots(
-    rows: int, hidden: int
-) -> None:
-    from loom.kernels.moe.peer.scatter_gemm import scatter_input_grad
+def test_mxfp8_input_grad_scatter(rows: int, hidden: int) -> None:
+    from loom.kernels.moe.peer.projection import project
 
     torch.manual_seed(18469)
     device = torch.device("cuda", torch.cuda.current_device())
-    # Cover small partial tiles and the 192-column input-gradient tile.
     width, experts = 160, 4
     grad = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
     cu = torch.tensor([0, 0, 59, 199, rows], device=device, dtype=torch.int32)
     base = torch.randn(experts, width, hidden, device=device, dtype=grad.dtype)
     bank = prepare_weight(BlockScaledTensor.quantize(base, "nvfp4"))
-    capacity = 3 * rows + 7
-    slots = torch.randperm(capacity, device=device, dtype=torch.int32)[
-        :rows
-    ].contiguous()
-    slots[3::5] = -1
-    valid = slots >= 0
-    out = torch.full((capacity, hidden), 42.0, device=device, dtype=grad.dtype)
-    expected = out.clone()
-    expected[slots[valid].long()] = bank.project_adjoint(grad, cu)[valid]
-    scatter_input_grad(grad, cu, bank, slots, out)
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    out = grad.new_empty((rows, hidden))
+    expected = bank.project_adjoint(grad, cu)
+    inputs, weight = bank.adjoint_operands(grad, cu)
+    slots = torch.randperm(rows, device=device)
+    addresses = out.data_ptr() + slots * (hidden * out.element_size())
+    project(inputs, weight, cu, out, pointers=addresses)
+    assert torch.equal(out[slots], expected)
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
+def test_mxfp8_down_replay_and_weighted_adjoint() -> None:
     from unittest.mock import Mock
 
-    from loom.kernels.moe.peer.mxfp8_gather import gather_down_grad
+    from loom.kernels.moe.down import PeerDown, _down_operands
     from loom.kernels.moe.peer.nvlink import PeerPlan
-    from loom.kernels.moe.peer.scatter_gemm import (
-        scatter,
-        scatter_input_grad,
-    )
+    from loom.kernels.moe.peer.projection import project
+    from loom.kernels.moe.routing.rows import ExpertRoutes
 
     torch.manual_seed(721)
     m, n, k, e, topk = 263, 160, 352, 4, 3
@@ -105,37 +90,53 @@ def test_mxfp8_down_scatter_replay_and_weighted_adjoint() -> None:
     w = torch.randn(e, n, k, device=x.device, dtype=x.dtype) * k**-0.5
     bank = prepare_weight(BlockScaledTensor.quantize(w, "mxfp8"))
     cu = torch.tensor([0, 0, 59, 199, m], device=x.device, dtype=torch.int32)
-    capacity = topk * m
-    slots = torch.randperm(capacity, device=x.device, dtype=torch.int32)[:m]
-    slots[::7] = -1
-    valid = slots >= 0
     bias = torch.randn(e, n, device=x.device, dtype=x.dtype)
     residual = torch.randn(m, n, device=x.device, dtype=x.dtype)
-    out = x.new_full((capacity, n), -17)
-    packed = scatter(x, cu, bank, slots, out, residual, bias=bias)
-    assert packed is not None
+    out = x.new_empty((m, n))
+    packed, weight = _down_operands(x, cu, bank)
+    assert isinstance(packed, tuple)
+    project(packed, weight, cu, out, residual=residual, bias=bias)
     expected = (
         bank.project(x, cu)
         + bias.repeat_interleave(cu.diff(), 0, output_size=m)
         + residual
     )
-    replay = torch.empty_like(expected)
-    scatter(packed, cu, bank, None, replay, residual, bias)
+    replay = residual.clone()
+    project(packed, weight, cu, replay, residual=replay, bias=bias)
     assert torch.equal(replay, expected)
-    assert torch.equal(out[slots[valid]], expected[valid])
+    assert torch.equal(out, expected)
 
-    grad = torch.randn(m, n, device=x.device, dtype=x.dtype)
-    weights = torch.rand(capacity, device=x.device, dtype=torch.float32)
+    # A single peer lets us check the complete weighted backward with padded rows.
+    dest = torch.randperm(m, device=x.device)[: 75 * topk].view(-1, topk)
+    slots = dest.new_full((m,), -1)
+    slots[dest] = torch.arange(dest.numel(), device=x.device).view_as(dest)
+    weights = torch.rand(dest.shape, device=x.device, dtype=torch.float32)
     route = Mock(
         spec=PeerPlan,
-        pointers=torch.tensor([grad.data_ptr()], device=x.device),
+        group=Mock(),
+        pointers=torch.tensor([out.data_ptr()], device=x.device),
         weight_pointers=torch.tensor([weights.data_ptr()], device=x.device),
     )
-    dx, dy = gather_down_grad(slots.long(), cu, bank, route, topk)
-    expected_dy = (grad[slots // topk] * weights[slots, None]).to(x.dtype)
-    expected_dy[~valid] = 0
+    route.group.size.return_value = 1
+    route.return_rows.return_value = out
+    route.stage.side_effect = lambda grad, scores: out[: grad.size(0)].copy_(grad)
+    plan = Mock(route=route, tokens=dest.size(0), hidden=n, topk=topk, reload=None)
+    routes = ExpertRoutes(slots, dest, weights, plan)
+    x.requires_grad_()
+    residual.requires_grad_()
+    y = PeerDown.apply(
+        x, residual, weights, bank, bias, cu, routes, None, "swiglu", (), None
+    )
+    # Each source token now owns contiguous route slots, including cases
+    # where the expert's input rows are sparse and the last tile is partial.
+    assert torch.equal(out[: dest.numel()], expected[dest.flatten()])
+    expected_y = torch.zeros_like(y, dtype=torch.float32)
+    for j in range(topk):
+        expected_y += expected[dest[:, j]].float() * weights[:, j, None]
+    assert torch.equal(y, expected_y.bfloat16())
+    grad = torch.randn_like(y)
+    dx, dy = torch.autograd.grad(y, (x, residual), grad)
+    expected_dy = (grad[slots // topk] * weights.flatten()[slots, None]).to(x.dtype)
+    expected_dy[slots < 0] = 0
     assert torch.equal(dy, expected_dy)
     assert torch.equal(dx, bank.project_adjoint(dy, cu))
-    peer = x.new_full((capacity, k), -17)
-    scatter_input_grad(dy, cu, bank, slots, peer)
-    assert torch.equal(peer[slots[valid]], dx[valid])

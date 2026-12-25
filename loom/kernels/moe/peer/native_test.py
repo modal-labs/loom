@@ -73,7 +73,7 @@ def _check_peer(
     plan = prepared._peer
     assert plan is not None
     if biased:
-        assert plan.route.buffers[0][0].numel() == t * (h + 16)
+        assert plan.route.buffers[0][0].numel() == t * k * (h + 16)
         assert plan.route.route_buffer.numel() == t * k
     try:
         if biased:
@@ -352,7 +352,6 @@ def test_blockscaled_peer_reuse_matches_native_all_to_all(peer_store: str) -> No
 
 def _check_bf16(dev: torch.device) -> None:
     from loom.kernels.moe._testing import reference_moe
-    from loom.kernels.moe.peer.native import PeerBank
     from loom.kernels.moe.torch_mlp import ReloadableWeight
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
@@ -387,7 +386,9 @@ def _check_bf16(dev: torch.device) -> None:
     for idx in (0, 2, 5):
         dist.broadcast(factors[idx].detach(), src=0, group=group)
 
-    def weight(fmt: DType, n: int, width: int) -> PeerBank:
+    def weight(
+        fmt: DType, n: int, width: int
+    ) -> Tensor | ReloadableWeight | FP8BlockWeight:
         w = torch.randn(e, width, n, device=dev, dtype=x.dtype).mT * width**-0.5
         if fmt == DType.BF16:
             return w.requires_grad_()

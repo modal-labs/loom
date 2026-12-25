@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, NamedTuple
+
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
+
+if TYPE_CHECKING:
+    from ....numerics import DType
+    from ..peer.native import NativePeerPlan
+
+
+class ExpertRoutes(NamedTuple):
+    """Map tokens to expert rows and weight their return in top-k order."""
+
+    source: Tensor
+    dest: Tensor
+    scores: Tensor
+    peer: NativePeerPlan | None = None
+
+    @property
+    def topk(self) -> int:
+        return self.scores.size(1)
+
+    def checkpoint(self, save: DType | None) -> bool:
+        """Keep source tokens for weight gradients when a second gather is worthwhile."""
+        if self.peer is not None:
+            return self.peer.regather_inputs
+        return self.topk > 1 and save is not None
 
 
 def _sum_slots(

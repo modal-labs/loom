@@ -1,4 +1,4 @@
-"""Check chunked W13 graph replay across expert boundaries and padded scales."""
+"""Check gate/up dispatch, source row packing and replay across expert boundaries."""
 
 from __future__ import annotations
 
@@ -54,9 +54,8 @@ def test_gate_waves_clip_boundaries_during_ramp() -> None:
 def test_staged_gate_replays_changing_routes_and_offsets(
     fmt: DType, activation_format: DType, h: int
 ) -> None:
-    from loom.kernels.moe.peer.gate import gather_gate_up
+    from loom.kernels.moe.peer.dispatch import gather_gate_up, pack_source_rows
     from loom.kernels.moe.peer.nvlink import PeerPlan
-    from loom.kernels.moe.peer.rows import pack_source_rows
 
     torch.manual_seed(652)
     # Two full waves and a two-row tail below QuACK's small-M threshold.
@@ -129,3 +128,26 @@ def test_staged_gate_replays_changing_routes_and_offsets(
             (source < 0)[:, None], 0
         )
         assert torch.equal(local_low, expected_low)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("width", [32, 352, 4128])
+def test_nvfp4_peer_record_matches_local_cast(width: int) -> None:
+    from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
+
+    from loom.kernels.blockscaled.rows import cast_nvfp4_rows
+    from loom.kernels.moe.peer.dispatch import pack_source_rows
+
+    rng = torch.Generator(device="cuda").manual_seed(734)
+    x = torch.randn((9, width), dtype=torch.bfloat16, device="cuda", generator=rng)
+    x[0].zero_()
+    x[1] = x.new_tensor([0.25, -0.75, 1.75, -3.5, 5, -6, 0, -0.0]).repeat(width // 8)
+    cu = torch.tensor([0, len(x)], dtype=torch.int32, device=x.device)
+    codes, scales, outer = cast_nvfp4_rows(x, cu, None)
+    scales = unpack_scale_blocked_to_2d(scales, len(x), width // 16)[0]
+    records = pack_source_rows(x, DType.NVFP4)
+    assert torch.equal(records[:, : width // 2], codes.view(torch.uint8))
+    assert torch.equal(
+        records[:, width // 2 : width // 2 + width // 16], scales.view(torch.uint8)
+    )
+    assert torch.equal(records[:, -4:], outer[:, None].view(torch.uint8))

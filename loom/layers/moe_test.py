@@ -42,6 +42,7 @@ def test_run_moe_local_without_distributed(
     scores = w(*ids.shape)
     factors = None
     if rank:
+        gu, down = gu.detach(), down.detach()
         factors = (w(rank, h), w(e, i, rank), w(e, rank, i), w(h, rank))
         if activation.gated:
             factors = (w(rank, h), w(e, i, rank), *factors)
@@ -90,7 +91,7 @@ def test_run_moe_local_without_distributed(
             outs.append(out * scores[t, slot])
         result.append(torch.stack(outs).sum(dim=0))
     reference = torch.stack(result)
-    leaves = (x, scores, gu, down, bg, bd, *(factors or ()))
+    leaves = (x, scores, bg, bd, *(factors or (gu, down)))
     dy = torch.randn_like(y)
     torch.testing.assert_close(y, reference)
     for got, want in zip(
