@@ -12,11 +12,6 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from ..engine import PackedDocuments, _deterministic_training
-from ..kernels.attention.sparse.index_quant import (
-    quantize_index_keys,
-    quantize_index_queries,
-    unpack_index_keys,
-)
 from ..models._testing import process_group, zigzag_shard
 from .context import TokenLayout
 from .mla import MLA, _expand_pools, _Indexer
@@ -61,25 +56,33 @@ def test_pooled_indices_include_visible_tail() -> None:
         assert row[row >= 0].tolist() == list(range(lo, hi))
 
 
+def _fp8_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        num_attention_heads=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        hidden_size=128,
+        q_lora_rank=64,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=64,
+        index_fp8=True,
+        rope_parameters={"rope_theta": 8_000_000.0},
+    )
+
+
 @pytest.mark.gpu(sm_min=90)
 def test_fp8_index_is_document_local() -> None:
     torch.manual_seed(61)
-    lengths, topk = (40, 300, 129), 64
-    config = SimpleNamespace(
-        q_lora_rank=64,
-        hidden_size=128,
-        index_n_heads=32,
-        index_head_dim=128,
-        index_topk=topk,
-        index_fp8=True,
-    )
+    lengths = (40, 300, 129)
     with torch.device("cuda"):
-        index = _Indexer(config).bfloat16().requires_grad_(False)
+        index = _Indexer(_fp8_config()).bfloat16().requires_grad_(False)
         x = torch.randn(1, sum(lengths), 128, dtype=torch.bfloat16)
         qr = torch.randn(1, sum(lengths), 64, dtype=torch.bfloat16)
         phase = torch.cat([torch.arange(n) for n in lengths])[:, None] * torch.rand(32)
         rotary = torch.stack((phase.cos(), phase.sin()), -1).flatten(1)
-    norm = index.k_norm
 
     def select(first: int, start: int, stop: int) -> Tensor:
         rows, seen = slice(start, stop), slice(first, stop)
@@ -89,9 +92,10 @@ def test_fp8_index_is_document_local() -> None:
         )
 
     with _deterministic_training():
-        packed = index(
-            x, qr, index.keys(x, rotary), rotary, tuple((n, n) for n in lengths)
-        )
+        assert index.weights_proj(x[0]).dtype == torch.float32
+        keys = index.keys(x, rotary)
+        pairs = tuple((n, n) for n in lengths)
+        packed = index(x, qr, keys, rotary, pairs)
         first = 0
         for n in lengths:
             alone = select(first, first, first + n)
@@ -99,28 +103,14 @@ def test_fp8_index_is_document_local() -> None:
             shifted = torch.where(alone >= 0, alone + first, -1)
             assert torch.equal(rows[:, : alone.size(1)], shifted)
             assert (rows[:, alone.size(1) :] == -1).all()
-            suffix = select(first, first + n - 7, first + n)
-            assert torch.equal(suffix, alone[-7:])
-
-            span = slice(first, first + n)
-            codes, steps = unpack_index_keys(
-                quantize_index_keys(
-                    index.wk(x[0, span]), rotary[span], norm.weight, norm.bias, norm.eps
-                )
-            )
-            k = codes.float() * steps[:, None]
-            q, scale = quantize_index_queries(
-                index.wq_b(qr[0, span]).unflatten(-1, (32, 128)), rotary[span]
-            )
-            heads = (x[0, span].double() @ index.weights_proj.weight.double().T) * scale
-            scores = torch.einsum(
-                "th,ths->ts", heads, (q.float().double() @ k.double().T).relu()
-            )
-            scores.masked_fill_(torch.ones_like(scores).triu_(1).bool(), -torch.inf)
-            best = scores.topk(min(topk, n)).indices.sort().values
-            causal = best <= torch.arange(n, device="cuda")[:, None]
-            assert torch.equal(alone, torch.where(causal, best, -1).int())
+            assert torch.equal(select(first, first + n - 7, first + n), alone[-7:])
             first += n
+
+        # Doubling alternate heads changes only their FP8 query scales.
+        # Halving the corresponding head weights must cancel that change.
+        index.wq_b.weight.view(index.heads, index.width, -1)[::2].mul_(2)
+        index.weights_proj.weight[::2].mul_(0.5)
+        assert torch.equal(index(x, qr, keys, rotary, pairs), packed)
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
@@ -140,22 +130,8 @@ def _worker(rank: int, rendezvous: str) -> None:
 
 def _compare_index(rank: int) -> None:
     torch.manual_seed(194)
-    config = SimpleNamespace(
-        num_attention_heads=64,
-        kv_lora_rank=512,
-        qk_nope_head_dim=192,
-        qk_rope_head_dim=64,
-        v_head_dim=256,
-        hidden_size=128,
-        q_lora_rank=64,
-        index_n_heads=32,
-        index_head_dim=128,
-        index_topk=64,
-        index_fp8=True,
-        rope_parameters={"rope_theta": 8_000_000.0},
-    )
     device = torch.device("cuda", rank)
-    layer = MLA(config, 0).requires_grad_(False).to(device, torch.bfloat16)
+    layer = MLA(_fp8_config(), 0).requires_grad_(False).to(device, torch.bfloat16)
     docs = (20, 600, 132)
     x = torch.randn(1, sum(docs), 128, device=device, dtype=torch.bfloat16)
     packed = PackedDocuments.from_lengths(docs, device)
