@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from .mxfp8_wire import pack_mxfp8, reduce_mxfp8, wire_bytes
-from .rounding import RoundingKey
+from .rounding import RoundingKey, RoundingStream
 
 _DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 
@@ -25,6 +25,21 @@ def test_tail_and_strided_collective_rows(device: str) -> None:
     out = torch.empty(35, device=device)[1:34]
     reduce_mxfp8(joined[:, 1:36], out)
     assert torch.equal(out, x.sum(0))
+
+
+@pytest.mark.parametrize("width", [32, 33])
+def test_cpu_wire_philox_row_stride(width: int) -> None:
+    key = RoundingKey(123)
+    x = torch.full((5, width), 456.0)
+    x[:, :3] = torch.tensor([torch.inf, -torch.inf, torch.nan])
+    packed = pack_mxfp8(x, key=key)
+    # 456 has scale two and rounds to 480 with probability 1/4. A short
+    # final block consumes only the Philox words needed by its live values.
+    draws = key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
+    u = draws.uniform((len(x), width + (-width % 4)))[:, :width]
+    assert (packed[:, :3] == 127).all()
+    assert torch.equal(packed[:, 3:width], 0x76 + (u[:, 3:] < 0.25).byte())
+    assert (packed[:, width:] == 128).all()
 
 
 @pytest.mark.parametrize("device", _DEVICES)

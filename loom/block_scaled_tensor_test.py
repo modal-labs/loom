@@ -20,38 +20,26 @@ from torch.distributed.tensor import DTensor, Shard
 
 from loom import BlockScaledTensor, DType
 from loom._testing import run_cpu_workers
-from loom.block_scaled_tensor import BlockScaledModule, prepare_block_scaled_fsdp
+from loom.block_scaled_tensor import (
+    BlockScaledModule,
+    prepare_block_scaled_fsdp,
+    resolve_block_shape,
+)
 from loom.train import training_optimizer
 
 _FORMATS = (DType.MXFP4, DType.MXFP8, DType.NVFP4)
 
 
 def _weight(fmt: DType) -> BlockScaledTensor:
-    def data(*shape: int) -> Tensor:
-        return torch.randint(256, shape, dtype=torch.uint8)
-
-    if fmt == DType.FP8_BLOCK:
-        return BlockScaledTensor(
-            data(256, 128).view(torch.float8_e4m3fn), torch.rand(2, 1), format=fmt
-        )
-    if fmt == DType.MXFP4:
-        return BlockScaledTensor(data(4, 8, 2, 16), data(4, 8, 2), format=fmt)
-    if fmt == DType.MXFP8:
-        return BlockScaledTensor(
-            data(4, 8, 64).view(torch.float8_e4m3fn), data(4, 8, 2), format=fmt
-        )
-    return BlockScaledTensor(
-        data(4, 8, 32),
-        data(4, 8, 4).view(torch.float8_e4m3fn),
-        torch.arange(4, dtype=torch.float32),
-        format=fmt,
-    )
+    shape = (256, 128) if fmt == DType.FP8_BLOCK else (4, 8, 64)
+    return BlockScaledTensor.quantize(torch.randn(shape), fmt)
 
 
 def _check(actual: Tensor, expected: Tensor) -> None:
     assert isinstance(actual, BlockScaledTensor)
     assert isinstance(expected, BlockScaledTensor)
     assert actual.shape == expected.shape and actual.format == expected.format
+    assert actual.block_shape == expected.block_shape
     for a, b in zip(actual.parts, expected.parts, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
@@ -134,6 +122,88 @@ def test_fp8_native_checkpoint_and_row_alignment() -> None:
         BlockScaledTensor(weight.blocks[:, :-1], weight.scales, format=weight.format)
 
 
+def _mxfp8_bank(block_shape: tuple[int, int]) -> BlockScaledTensor:
+    return BlockScaledTensor.quantize(
+        torch.randn(4, 64, 64), DType.MXFP8, block_shape=block_shape
+    )
+
+
+@pytest.mark.parametrize("block_shape", [(1, 32), (32, 32), (32, 1)])
+def test_mxfp8_views_and_shards(block_shape: tuple[int, int]) -> None:
+    bank = _mxfp8_bank(block_shape)
+    h, w = block_shape
+    for x in (bank, bank[0]):
+        assert isinstance(x, BlockScaledTensor)
+        assert x.block_shape == block_shape
+        assert x.stride() == x.blocks.stride()
+        first, last = x.split([32, 32], dim=-2)
+        _check(last, x.narrow(-2, 32, 32))
+        _check(torch.cat((first, last), dim=-2), x)
+        assert isinstance(last, BlockScaledTensor)
+        assert (
+            last.scales.data_ptr() == x.scales.narrow(-2, 32 // h, 32 // h).data_ptr()
+        )
+        zeros = x.new_zeros((*x.shape[:-2], 32, 64))
+        assert isinstance(zeros, BlockScaledTensor)
+        assert zeros.scales.shape == (*x.shape[:-2], 32 // h, 64 // w)
+        flat = x.view(-1)
+        assert isinstance(flat, BlockScaledTensor) and flat.block_shape == block_shape
+        for restored in (flat.view(x.shape), flat.as_strided(x.shape, x.stride())):
+            _check(restored, x)
+            assert isinstance(restored, BlockScaledTensor)
+            assert all(
+                a.data_ptr() == b.data_ptr()
+                for a, b in zip(restored.parts, x.parts, strict=True)
+            )
+        if h > 1:
+            with pytest.raises(ValueError, match="32 rows"):
+                x.split(16, dim=-2)
+            with pytest.raises(ValueError, match="32 rows"):
+                x.narrow(-2, 1, 32)
+
+
+def test_mxfp8_rejects_mismatched_layouts() -> None:
+    tiled, rows = _mxfp8_bank((32, 32)), _mxfp8_bank((1, 32))
+    with pytest.raises(TypeError, match="packed_cast"):
+        BlockScaledTensor.quantize(tiled, "mxfp8")
+    with pytest.raises(ValueError, match="block shape"):
+        resolve_block_shape(DType.MXFP8, (16, 16))
+    with pytest.raises(ValueError, match="block shape"):
+        BlockScaledTensor(rows.blocks, rows.scales[:, ::2], format=DType.MXFP8)
+    with pytest.raises(ValueError):
+        rows.copy_(tiled)
+    with pytest.raises(ValueError):
+        torch.cat((tiled, rows), dim=1)
+    with pytest.raises(ValueError, match="block shape"):
+        _Bank(rows).load_state_dict(_Bank(tiled).state_dict(), assign=True)
+
+
+def test_empty_mxfp8_layout_inference() -> None:
+    empty = torch.empty(0, 64)
+    tiled = BlockScaledTensor.quantize(empty, "mxfp8", block_shape=(32, 32))
+    # A zero row count cannot distinguish 1x32 from 32x32.
+    assert tiled.block_shape == (1, 32)
+    vertical = tiled.packed_cast("mxfp8", block_shape=(32, 1))
+    assert vertical.block_shape == (32, 1)
+    assert vertical.scales.shape == (0, 64)
+    transposed = vertical.packed_cast_adjoint("mxfp4")
+    assert transposed.blocks.shape == (64, 0, 16)
+    assert transposed.dequantize(dtype=torch.float32).shape == (64, 0)
+
+
+@pytest.mark.parametrize("fmt", (*_FORMATS, DType.FP8_BLOCK))
+@pytest.mark.parametrize("shape", [(0, 128, 128), (2, 0, 128), (2, 128, 0)])
+def test_empty_projection(fmt: DType, shape: tuple[int, int, int]) -> None:
+    weight = BlockScaledTensor.expert_weight(fmt, *shape)
+    assert isinstance(weight, BlockScaledTensor)
+    assert weight.shape == shape
+    assert weight.block_shape == resolve_block_shape(fmt, None)
+    out = weight.dequantize()
+    assert out.shape == shape and out.dtype == torch.bfloat16
+    _check(weight.view(-1).view(shape), weight)
+    _check(weight.view(-1).as_strided(shape, out.stride()), weight)
+
+
 def _worker(rank: int, root: Path) -> None:
     dist.init_process_group(
         "gloo",
@@ -145,8 +215,12 @@ def _worker(rank: int, root: Path) -> None:
     try:
         mesh = init_device_mesh("cpu", (2,))
         torch.manual_seed(4)
-        for fmt in (*_FORMATS, DType.FP8_BLOCK):
-            bank = _weight(fmt)
+        for bank in (
+            *map(_weight, (*_FORMATS, DType.FP8_BLOCK)),
+            _mxfp8_bank((32, 32)),
+            _mxfp8_bank((32, 1)),
+        ):
+            fmt = bank.format
             layer = _Bank(bank.clone())
             replica = nn.Sequential(layer, nn.Linear(2, 2))
             assert isinstance(layer.proj, BlockScaledTensor)
@@ -186,7 +260,7 @@ def _worker(rank: int, root: Path) -> None:
                     torch.testing.assert_close(
                         scales.to_local(), weight.scales[rank : rank + 1]
                     )
-                path = root / f"{fmt}-{weight.size(0)}"
+                path = root / f"{fmt}-{bank.block_shape}-{weight.size(0)}"
                 if dim == 0 or weight.size(0) == 1:
                     dcp.save(state, checkpoint_id=path)
                 local = p.to_local()

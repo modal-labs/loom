@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
 from loom.numerics import DType
 
 NativeFormat = Literal["mxfp4", "nvfp4", "mxfp8"]
@@ -37,12 +39,6 @@ def _check_peer(
     mx4_input: DType = DType.MXFP4,
 ) -> None:
     from loom.kernels.moe._testing import reference_moe
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP4Weight,
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
@@ -86,29 +82,30 @@ def _check_peer(
             plan.gate_chunk_rows = 73  # split experts and leave a partial final wave
         torch.manual_seed(4801 + rank)
 
-        def packed_weight(n: int, width: int) -> InklingPackedWeight:
+        def packed_weight(n: int, width: int) -> BlockScaledTensor:
             w = torch.randn(e, n, width, dtype=torch.bfloat16, device=dev) * width**-0.5
-            return InklingPackedWeight.quantize(
+            return BlockScaledTensor.quantize(
                 w, "mxfp8" if biased == "mxfp8" else "nvfp4"
             )
 
-        def mx_bank(n: int, width: int) -> NativeMXFP4Weight:
+        def mx_bank(n: int, width: int) -> NativePeerWeight:
             shape = (e, n, width // 32)
             codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=dev)
             scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=dev)
-            return NativeMXFP4Weight.from_checkpoint(
-                codes, scales, activation_format=mx4_input
+            return prepare_weight(
+                BlockScaledTensor(codes, scales, format=DType.MXFP4),
+                activation_format=mx4_input,
             )
 
         if biased == "mxfp4":
             gu, down = mx_bank(2 * i, h), mx_bank(h, i)
         elif biased == "mxfp8":
-            gu = NativeMXFP8Weight.prepare(packed_weight(2 * i, h))
-            down = NativeMXFP8Weight.prepare(packed_weight(h, i))
+            gu = prepare_weight(packed_weight(2 * i, h))
+            down = prepare_weight(packed_weight(h, i))
         else:
             packed_gu, packed_down = packed_weight(2 * i, h), packed_weight(h, i)
-            gu = NativeNVFP4Weight.prepare(packed_gu)
-            down = NativeNVFP4Weight.prepare(packed_down)
+            gu = prepare_weight(packed_gu)
+            down = prepare_weight(packed_down)
         options: _ActivationOptions = {}
         if biased:
             t -= 21 * rank
@@ -266,12 +263,12 @@ def _check_peer(
                     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             prepared.save_preactivation = None
         if not biased:
-            gu = NativeNVFP4Weight.prepare(packed_gu, grad_key=key.site("gate"))
-            down = NativeNVFP4Weight.prepare(packed_down, grad_key=key.site("down"))
+            gu = prepare_weight(packed_gu, grad_key=key.site("gate"))
+            down = prepare_weight(packed_down, grad_key=key.site("down"))
             first = run(True)
             for a, b in zip(first, run(True), strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
-            gu = NativeNVFP4Weight.prepare(packed_gu, grad_key=key.site("other"))
+            gu = prepare_weight(packed_gu, grad_key=key.site("other"))
             second = run(True)
             assert not torch.equal(first[2], second[2])  # input gradients
             for name, a, b in zip(names, first, second, strict=True):
@@ -284,8 +281,6 @@ def _check_peer(
 def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
-    from ..weights.blockscaled import NativeNVFP4Weight
-    from ..weights.inkling_quant import InklingPackedWeight
     from .replicas import ReplicaPool, replicate_experts
 
     group = dist.group.WORLD
@@ -298,11 +293,9 @@ def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     # Slot 4 on rank 1 needs rank 0's key and expert index 1.
     ids = torch.tensor([[-1, -1, -1], [-1, 1, -1]], device=dev)
 
-    def weight() -> NativeNVFP4Weight:
+    def weight() -> NativePeerWeight:
         x = torch.randn(3, 256, 128, device=dev, dtype=torch.bfloat16)
-        return NativeNVFP4Weight.prepare(
-            InklingPackedWeight.quantize(x, "nvfp4"), grad_key=key
-        )
+        return prepare_weight(BlockScaledTensor.quantize(x, "nvfp4"), grad_key=key)
 
     fresh = weight()
     # Simulate an FSDP reshard. The old forward object is now unusable.
@@ -312,8 +305,10 @@ def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     try:
         gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
         for bank in (down, gate):
-            assert isinstance(bank, NativeNVFP4Weight)
+            assert isinstance(bank, NativePeerWeight)
+            assert bank.weight_format == bank.activation_format == DType.NVFP4
             restored = bank.for_backward()()
+            assert restored.adjoint_rounding() is None
             assert restored.shape == (6, 256, 128)
             actual = restored.materialize_adjoint()
             for source, result in (
@@ -362,8 +357,6 @@ def _check_bf16(dev: torch.device) -> None:
     from loom.kernels.moe.peer.native import PeerBank
     from loom.kernels.moe.torch_mlp import ReloadableWeight
     from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
-    from loom.kernels.moe.weights.mxfp4_decode import decode_weight
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
 
     group = dist.group.WORLD
@@ -413,9 +406,11 @@ def _check_bf16(dev: torch.device) -> None:
                 120, 124, blocks.shape[:-1], dtype=torch.uint8, device=dev
             )
             return ReloadableWeight(
-                w.shape, dev, lambda: decode_weight(blocks, exponents)
+                w.shape,
+                dev,
+                lambda: BlockScaledTensor(blocks, exponents, format=DType.MXFP4),
             )
-        return InklingPackedWeight.quantize(w, fmt)
+        return BlockScaledTensor.quantize(w, fmt)
 
     try:
         for fmt in (DType.BF16, DType.FP8_BLOCK, DType.MXFP8, DType.NVFP4, DType.MXFP4):
@@ -427,7 +422,8 @@ def _check_bf16(dev: torch.device) -> None:
             )
             lora = () if train else factors
             params = (x, scores, *lora)
-            if isinstance(w1, Tensor) and isinstance(w2, Tensor):
+            if train:
+                assert isinstance(w1, Tensor) and isinstance(w2, Tensor)
                 params += (w1, w2, b1, b2)
                 # Replay must preserve exact dScores and dense weight gradients.
                 for first, second, adapter, wrt in (

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
-from .rounding import RoundingKey, RoundingStream
+from ..block_scaled_tensor import BlockScaledTensor, empty_packed
+from ..numerics import DType
+from .rounding import RoundingDraws, RoundingKey, RoundingStream
 
 
 def wire_bytes(n: int) -> int:
@@ -15,25 +18,22 @@ def wire_bytes(n: int) -> int:
     return n + (n + 31) // 32
 
 
-def _cpu_pack(x: Tensor, key: RoundingKey) -> Tensor:
+def _cpu_pack(x: Tensor, rounding: RoundingDraws) -> Tensor:
     rows, n = x.shape
-    z = torch.nn.functional.pad(x, (0, -n % 32)).view(rows, -1, 32)
-    mantissa, exponent = torch.frexp(z.abs().masked_fill(~z.isfinite(), 0).amax(-1))
-    power = (exponent - 9 + (mantissa > 448 / 512)).clamp(-127, 127)
-    power = torch.where(mantissa == 0, -127, power)
-    z = torch.ldexp(z, -power[..., None]).flatten(1)[:, :n]
-    # Each row starts at a Philox block boundary.
-    draws = n + (-n % 4)
-    u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
-        (rows, draws)
-    )[:, :n]
-    _, e = torch.frexp(z.abs())
-    unit = torch.exp2((e - 4).clamp_min(-9).float())
-    v = z.abs() / unit
-    lo = v.floor()
-    z = torch.copysign((lo + (u < v - lo)) * unit, z)
-    codes = z.to(torch.float8_e4m3fn).view(torch.uint8).masked_fill_(~z.isfinite(), 127)
-    return torch.cat((codes, (power + 127).byte()), dim=1)
+    invalid = ~x.isfinite()
+    values = x.masked_fill(invalid, 0)
+    if n % 32:
+        from .blockscaled.cpu import encode_rows
+
+        # Wire rows align to four Philox words. Pad only after generating draws.
+        values = F.pad(values, (0, -n % 32))
+        draws = rounding.uniform((rows, n + (-n % 4)))
+        bank = empty_packed(values.shape, x.device, DType.MXFP8, None)
+        encode_rows(values, bank, F.pad(draws, (0, -draws.size(1) % 32)))
+    else:
+        bank = BlockScaledTensor.quantize(values, DType.MXFP8, rounding=rounding)
+    codes = bank.blocks[:, :n].view(torch.uint8).masked_fill_(invalid, 127)
+    return torch.cat((codes, bank.scales), dim=1)
 
 
 def pack_mxfp8(x: Tensor, *, key: RoundingKey) -> Tensor:
@@ -46,19 +46,18 @@ def pack_mxfp8(x: Tensor, *, key: RoundingKey) -> Tensor:
     width = wire_bytes(n)
     if not x.numel():
         return x.new_empty((rows, width), dtype=torch.uint8)
+    rounding = key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
     if not x.is_cuda:
-        return _cpu_pack(x, key)
+        return _cpu_pack(x, rounding)
     import triton
 
-    from .mxfp8_wire_cuda import _pack_mxfp8_wire
+    from .mxfp8_wire_cuda import pack_mxfp8_wire
 
     out = x.new_empty((rows, width), dtype=torch.uint8)
     with torch.cuda.device(x.device):
         native_sr = torch.cuda.get_device_capability(x.device)[0] == 10
-        state = key.draws(x.numel(), RoundingStream.GRAD_REDUCE_SCATTER).kernel_args(
-            x.numel(), x.device
-        )
-        _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
+        state = rounding.kernel_args(x.device)
+        pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
             x, out, state, n, x.stride(0), width, native_sr, 1024
         )
     return out
@@ -85,19 +84,23 @@ def reduce_mxfp8(packed: Tensor, out: Tensor) -> None:
         out.zero_()
         return
     if not packed.is_cuda:
-        values = packed[:, :n].view(torch.float8_e4m3fn).float()
-        scales = packed[:, n:].view(torch.float8_e8m0fnu).float()
-        rows = values * scales.repeat_interleave(32, dim=1)[:, :n]
+        values = packed[:, :n]
+        if n % 32:
+            values = F.pad(values, (0, -n % 32))
+        bank = BlockScaledTensor(
+            values.view(torch.float8_e4m3fn), packed[:, n:], format=DType.MXFP8
+        )
+        rows = bank.dequantize(dtype=torch.float32)[:, :n]
         out.copy_(rows[0])
         for src in rows[1:]:
             out.add_(src)
         return
     import triton
 
-    from .mxfp8_wire_cuda import _reduce_mxfp8_wire
+    from .mxfp8_wire_cuda import reduce_mxfp8_wire
 
     with torch.cuda.device(packed.device):
         fp8 = torch.cuda.get_device_capability(packed.device) >= (8, 9)
-        _reduce_mxfp8_wire[(triton.cdiv(n, 1024),)](
+        reduce_mxfp8_wire[(triton.cdiv(n, 1024),)](
             packed, out, n, packed.stride(0), packed.size(0), fp8, 1024
         )

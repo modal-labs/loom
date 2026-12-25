@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from ...autograd import Function, FunctionCtx
 from ..cute_mlp import _values, expert_bias_grad
+from ..torch_mlp import split_weight
 from .nvlink import gather_rows, regather_rows
 from .pipeline import project_waves
 
@@ -56,7 +57,7 @@ class BF16GateUp(Function):
         plan: NativePeerPlan,
         bias: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
-        from .gate import gate_mm
+        from .projection import project as project_rows
 
         route = plan.route
         if low.size(1):
@@ -72,7 +73,14 @@ class BF16GateUp(Function):
         weight = _values(bank).mT
 
         def project(chunk: Tensor, offsets: Tensor, out: Tensor) -> None:
-            gate_mm(chunk, weight, offsets, out, bias=bias, pipelined=waves is not None)
+            project_rows(
+                chunk,
+                weight,
+                offsets,
+                out,
+                bias=bias,
+                chunk_rows=chunk.size(0) if waves is not None else None,
+            )
 
         if waves is not None and rows.size(0):
             pre = project_waves(rows, weight.size(-1), waves, project)
@@ -81,8 +89,7 @@ class BF16GateUp(Function):
             if rows.size(0):
                 project(rows, cu, pre)
         ctx.plan = plan
-        ctx.packed = None if isinstance(bank, Tensor) else bank
-        saved_weight = bank if isinstance(bank, Tensor) else None
+        saved_weight, ctx.packed = split_weight(bank)
         # Checkpointing trades a second gather for keeping one input per
         # token instead of one per route across the entire forward pass.
         save_rows = ctx.needs_input_grad[6]

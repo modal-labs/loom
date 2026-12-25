@@ -33,17 +33,22 @@ from .lora import (
     validate_factors,
 )
 from .recompute import expert_activation, project_down
-from .torch_mlp import empty_expert_output, is_native_weight
+from .torch_mlp import (
+    empty_expert_output,
+    is_dense_weight,
+    is_native_weight,
+    split_weight,
+)
+from .weights.blockscaled import NativePeerWeight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
     from .peer.pipeline import GateWaves
     from .torch_mlp import DecodableWeight
-    from .weights.blockscaled import _NativeWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
-    ExpertWeight = Tensor | DecodableWeight | _NativeWeight | MXFP8TrainingWeight
+    ExpertWeight = Tensor | DecodableWeight | NativePeerWeight | MXFP8TrainingWeight
 
 
 @lru_cache(maxsize=32)
@@ -63,7 +68,7 @@ def _config(
 
 def _values(bank: Tensor | DecodableWeight) -> Tensor:
     # Keep only resident low-precision weights between forward and backward.
-    return bank if isinstance(bank, torch.Tensor) else bank.dequantize()
+    return bank if is_dense_weight(bank) else bank.dequantize()
 
 
 def _project(
@@ -106,21 +111,21 @@ class _ExpertProjection(Function):
         waves: GateWaves | None = None,
         residual: Tensor | None = None,
     ) -> Tensor:
-        ctx.packed = None if isinstance(bank, torch.Tensor) else bank
+        saved_weight, ctx.packed = split_weight(bank)
         ctx.config = config
         ctx.residual = residual is not None
         ctx.save_for_backward(
             rows if ctx.needs_input_grad[1] else None,
-            bank if isinstance(bank, Tensor) else None,
+            saved_weight,
             cu,
         )
         weights = _values(bank).mT
         if waves and residual is None:
-            from .peer.gate import gate_mm
             from .peer.pipeline import project_waves
+            from .peer.projection import project as project_rows
 
             def project(x: Tensor, local: Tensor, out: Tensor) -> None:
-                gate_mm(x, weights, local, out)
+                project_rows(x, weights, local, out, chunk_rows=x.size(0))
 
             return project_waves(rows, weights.size(-1), waves, project)
         return _project(rows, weights, cu, config, residual)
@@ -254,18 +259,16 @@ class _RoutedMLP(Function):
             reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
             residual = F.linear(reduced, down_b)
         out = _project(act, _values(down).mT, cu, config, residual=residual)
-        # Tensor banks use save_for_backward for normal pytorch version checks.
-        # Packed banks are immutable descriptors of non-trainable tensors.
-        ctx.packed_gate_up = None if isinstance(gate_up, torch.Tensor) else gate_up
-        ctx.packed_down = None if isinstance(down, torch.Tensor) else down
+        saved_gate, ctx.packed_gate_up = split_weight(gate_up)
+        saved_down, ctx.packed_down = split_weight(down)
         ctx.config = config
         ctx.save_for_backward(
             cu,
             activations["D"],
             rows if ctx.needs_input_grad[2] else None,
             act if ctx.needs_input_grad[3] or ctx.needs_input_grad[5] else None,
-            gate_up if isinstance(gate_up, Tensor) else None,
-            down if isinstance(down, Tensor) else None,
+            saved_gate,
+            saved_down,
             down_a,
             down_b,
             reduced if ctx.needs_input_grad[6] or ctx.capture is not None else None,
@@ -476,7 +479,7 @@ def _pointwise_mlp(
     )
 
     def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
-        if low is not None and down_bias is None and isinstance(bank, Tensor):
+        if low is not None and down_bias is None and is_dense_weight(bank):
             assert down_b is not None
             return _ExpertProjection.apply(
                 x, bank, cu, config, None, project_down_lora(low, down_b)
@@ -582,7 +585,15 @@ def routed_mlp(
         or down_bias is not None
         or bool(gate_waves)
     )
-    if native != is_native_weight(down) or (native and type(gate_up) is not type(down)):
+    if (
+        native != is_native_weight(down)
+        or (native and type(gate_up) is not type(down))
+        or (
+            isinstance(gate_up, NativePeerWeight)
+            and isinstance(down, NativePeerWeight)
+            and gate_up.weight_format != down.weight_format
+        )
+    ):
         raise ValueError("both expert banks must use the same native block-scaled path")
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
@@ -616,11 +627,7 @@ def routed_mlp(
     delta = deltas = down_a = down_b = preactivation = None
     if local_routes is not None:
         from .routing.rows import DispatchRows
-        from .weights.blockscaled import (
-            LocalGateActivation,
-            NativeMXFP8Weight,
-            NativeNVFP4Weight,
-        )
+        from .weights.blockscaled import LocalGateActivation
 
         order, inverse, top_k = local_routes
         if gate_waves is not None or (lora is not None and shared_reduced is None):
@@ -630,7 +637,8 @@ def routed_mlp(
         if (
             lora is None
             and gated
-            and isinstance(gate_up, (NativeMXFP8Weight, NativeNVFP4Weight))
+            and isinstance(gate_up, NativePeerWeight)
+            and gate_up.weight_format in (DType.MXFP8, DType.NVFP4)
             and is_native_weight(down)
             and save_preactivation is not None
             and gate_up_bias is None
@@ -642,7 +650,7 @@ def routed_mlp(
             )
             return project_down(act, down, partial(_project_bank, cu=cu), combine)
         if (
-            isinstance(gate_up, Tensor)
+            is_dense_weight(gate_up)
             and (not gate_up.requires_grad or top_k > 1)
             and save_preactivation is not None
         ):

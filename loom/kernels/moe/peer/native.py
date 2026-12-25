@@ -25,16 +25,10 @@ from ..cute_mlp import _values
 from ..lora import expert_factors, gate_deltas, pad_shared, validate_factors
 from ..recompute import expert_activation
 from ..routing.gather import gather_sum
-from ..torch_mlp import ReloadableWeight
-from ..weights.blockscaled import (
-    NativeNVFP4Weight,
-    NativePeerWeight,
-    _project,
-)
+from ..torch_mlp import ReloadableWeight, split_weight
+from ..weights.blockscaled import NativePeerWeight
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.inkling_quant import InklingPackedWeight
 from .bf16 import BF16GateUp, weight_grads
-from .blockscaled_scatter import PackedDown, scatter_down, scatter_packed_down
 from .nvlink import (
     PeerPlan,
     gather_dy,
@@ -46,16 +40,15 @@ from .nvlink import (
 )
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .placement import Placement, row_bound
+from .projection import PackedRows
 from .rows import pack_source_rows
-from .scatter_gemm import scatter_bf16
+from .scatter_gemm import scatter, scatter_input_grad
 from .slots import PeerSlots
 
 if TYPE_CHECKING:
     from .replicas import ExpertReload
 
-PeerBank = (
-    Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight | NativePeerWeight
-)
+PeerBank = Tensor | ReloadableWeight | FP8BlockWeight | NativePeerWeight
 
 
 @dataclass
@@ -247,18 +240,16 @@ def _return_gate_grad(
     bank: NativePeerWeight | Tensor,
     plan: NativePeerPlan,
 ) -> tuple[Tensor, Tensor]:
-    from .mxfp8_scatter import scatter_input_grad
-
     route = plan.route
     rounding = (
-        bank.activation_rounding(grad.numel())
+        bank.activation_rounding()
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
     table, owner = plan.slots.buffers()
     route.synchronize()
     if isinstance(bank, Tensor):
-        scatter_bf16(grad, cu, bank.mT, slots, table)
+        scatter(grad, cu, bank.mT, slots, table)
     else:
         scatter_input_grad(
             grad,
@@ -322,11 +313,11 @@ class _PeerGateUp(Function):
         if saved is not None:
             # Frozen experts can write the activation adjoint straight to the
             # MXFP8 operand consumed by the return scatter.
-            from ...activation.gated_mxfp8_backward import _launch_gated_backward
+            from ...activation.gated_mxfp8_backward import launch_gated_backward
 
             assert ctx.activation is not None
-            rounding = bank.activation_rounding(saved.numel())
-            dpre, scales = _launch_gated_backward(
+            rounding = bank.activation_rounding()
+            dpre, scales = launch_gated_backward(
                 saved, saved_scales, dpre, cu, ctx.activation, rounding
             )
         with torch.profiler.record_function("Gate/up projection backward"):
@@ -394,31 +385,21 @@ def _replay_down_grad(
             if source.numel() <= owner.size(0)
             else torch.empty_like(dy)
         )
-        if isinstance(bank, Tensor) and bias is not None:
-            # Match the forward order of BF16 rounding, bias and residual.
-            slots = torch.arange(
-                source.numel(), device=values.device, dtype=torch.int32
-            )
-            scatter_bf16(operand, cu, bank, slots, values, residual, bias.detach())
-        elif isinstance(bank, Tensor):
-            from ...quack import bf16_residual
-
-            bf16_residual(
-                operand,
-                bank.mT,
-                residual,
-                cu_seqlens_m=cu,
-                out={"D": values},
-                tuned=False,
-            )
-        elif scales is None:
-            act = gated_activation(operand, activation=ctx.activation)
-            scatter_down(act, cu, bank, None, values, residual, bias=bias)
-            del act
-        else:
-            scatter_packed_down(
-                (operand, scales, outer), cu, bank, None, values, residual, bias
-            )
+        rows: Tensor | PackedRows = operand
+        if scales is not None:
+            rows = operand, scales, outer
+        elif isinstance(bank, NativePeerWeight):
+            rows = gated_activation(operand, activation=ctx.activation)
+        scatter(
+            rows,
+            cu,
+            bank,
+            None,
+            values,
+            residual,
+            bias.detach() if bias is not None else None,
+        )
+        del rows
         gather_dy(route, source, plan.topk, dy, values=values)
     route.synchronize()
     ds = (
@@ -455,30 +436,29 @@ class _PeerDown(Function):
         cu: Tensor,
         bank: PeerBank,
         plan: NativePeerPlan,
-        packed: PackedDown | None,
+        packed: PackedRows | None,
         bias: Tensor | None,
         activation: str,
         replay: tuple[Tensor | None, ...],
     ) -> Tensor:
         table, owner = plan.slots.buffers()
+        saved_weight = None
+        packed = scatter(
+            packed if packed is not None else act,
+            cu,
+            bank if isinstance(bank, NativePeerWeight) else _values(bank),
+            slots,
+            table,
+            residual,
+            bias.detach() if bias is not None else None,
+        )
         if isinstance(bank, NativePeerWeight):
-            packed = scatter_down(
-                act, cu, bank, slots, table, residual, packed=packed, bias=bias
-            )
             ctx.load_bank = bank.for_backward()
         else:
-            scatter_bf16(
-                act,
-                cu,
-                _values(bank),
-                slots,
-                table,
-                residual,
-                bias.detach() if bias is not None else None,
-            )
             # FSDP may reshard after forward. Keep only the decoder for a
             # frozen packed weight and use saved-tensor hooks for dense banks.
-            ctx.load_bank = None if isinstance(bank, Tensor) else bank.dequantize
+            saved_weight, decoder = split_weight(bank)
+            ctx.load_bank = decoder.dequantize if decoder is not None else None
         if replay:
             # MXFP8 reconstruction changes FP4 rounding decisions. Keep the exact
             # original packed W2 input in that case so dScores still matches.
@@ -510,7 +490,6 @@ class _PeerDown(Function):
             else None
         )
         y = gather_sum(owner[: scores.numel()], None, plan.topk, scores, snapshot=saved)
-        saved_weight = bank if isinstance(bank, Tensor) else None
         ctx.save_for_backward(
             scores,
             source,
@@ -539,11 +518,6 @@ class _PeerDown(Function):
                 bank = ctx.load_bank() if ctx.load_bank is not None else weight
             assert bank is not None
             grad = grad.contiguous()
-            rounding = (
-                None
-                if isinstance(bank, Tensor)
-                else bank.activation_rounding(source.numel() * plan.hidden)
-            )
             if replay:
                 dy, ds = _replay_down_grad(ctx, grad, scores, source, cu, bank, replay)
             else:
@@ -554,14 +528,7 @@ class _PeerDown(Function):
                 ):
                     from .mxfp8_gather import gather_down_grad
 
-                    da, dy = gather_down_grad(
-                        source,
-                        cu,
-                        bank,
-                        plan.route,
-                        plan.topk,
-                        rounding=rounding,
-                    )
+                    da, dy = gather_down_grad(source, cu, bank, plan.route, plan.topk)
                     return (da, dy if residual_grad else None, ds) + (None,) * 9
                 dy = grad.new_empty((source.numel(), plan.hidden))
                 gather_dy(plan.route, source, plan.topk, dy)
@@ -586,12 +553,7 @@ class _PeerDown(Function):
                     None,
                     None,
                 )
-            da = _project(
-                dy,
-                cu,
-                bank.materialize_adjoint(cu=cu),
-                rounding=rounding,
-            )
+            da = bank.project_adjoint(dy, cu)
             return (da, dy if residual_grad else None, ds) + (None,) * 9
 
 
@@ -608,7 +570,11 @@ def _validate_peer_banks(
         raise RuntimeError("the native peer plan has been closed")
     native = isinstance(gate_up, NativePeerWeight)
     if native or isinstance(down, NativePeerWeight):
-        if type(gate_up) is not type(down):
+        if (
+            not isinstance(gate_up, NativePeerWeight)
+            or not isinstance(down, NativePeerWeight)
+            or gate_up.weight_format != down.weight_format
+        ):
             raise ValueError("native block-scaled routing requires matching banks")
     elif any(
         isinstance(w, Tensor) and w.dtype != torch.bfloat16 for w in (gate_up, down)
@@ -745,7 +711,7 @@ def native_peer_moe(
     def project_down(
         act: Tensor,
         residual: Tensor | None = None,
-        packed: PackedDown | None = None,
+        packed: PackedRows | None = None,
         reduced: Tensor | None = None,
         down_b: Tensor | None = None,
         mixed: Tensor | None = None,
@@ -830,7 +796,11 @@ def native_peer_moe(
             pre, shared = gate_op.apply(*gate_args)
             gate, up = gate_deltas(shared, gate_b, up_b, lora_cu)
         with torch.profiler.record_function("Expert activation"):
-            if gate is not None and isinstance(down, NativeNVFP4Weight):
+            if (
+                gate is not None
+                and isinstance(down, NativePeerWeight)
+                and down.expert_scales is not None
+            ):
                 act, q, scales, outer = _GatedNVFP4.apply(
                     pre,
                     gate,

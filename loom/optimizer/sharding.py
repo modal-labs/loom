@@ -164,9 +164,7 @@ def _unpack_gradient(part: Tensor, target: Tensor, key: RoundingKey | None) -> T
     if target.dtype != torch.bfloat16:
         return value
     assert key is not None
-    return accumulate_bf16(
-        value, None, key.draws(value.numel(), RoundingStream.REPLICA_AVERAGE)
-    )
+    return accumulate_bf16(value, None, key.draws(RoundingStream.REPLICA_AVERAGE))
 
 
 def reduce_scatter_gradients(

@@ -13,7 +13,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from torch import Tensor
 
 from ..autograd import Function, FunctionCtx
-from ..blockscaled_cast import _dispatch, loadvec, view
+from ..blockscaled.common import dispatch, loadvec, view
 
 
 @dsl_user_op
@@ -88,11 +88,10 @@ def _rope_qk(
 def _launch(
     buffers: tuple,
     rows: Int32,
-    qh: c.Constexpr,
-    kh: c.Constexpr,
-    backward: c.Constexpr,
+    config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
+    qh, kh, backward = config
     # Name the CUDA entry point at compile time, before CuTe snapshots the
     # launch options. The token count stays dynamic and appears in grid.x.
     direction = "backward" if c.const_expr(backward) else "forward"
@@ -111,7 +110,7 @@ def _run(
 ) -> tuple[Tensor, Tensor]:
     q, k = q.contiguous(), k.contiguous()
     oq, ok = torch.empty_like(q), torch.empty_like(k)
-    _dispatch(
+    dispatch(
         _launch,
         q.view(-1, q.size(-2) * 64),
         (q, k, cos, sin, oq, ok),

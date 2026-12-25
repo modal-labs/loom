@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeIs
+from typing import TYPE_CHECKING, TypeGuard, TypeIs
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from ...block_scaled_tensor import BlockScaledTensor
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .capture import project_down_lora
@@ -26,17 +27,30 @@ class ReloadableWeight:
 
     def dequantize(self) -> Tensor:
         weight = self.load()
-        return weight if isinstance(weight, Tensor) else weight.dequantize()
+        return weight if is_dense_weight(weight) else weight.dequantize()
 
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
-    from .weights.blockscaled import _NativeWeight
+    from .weights.blockscaled import NativePeerWeight
     from .weights.fp8_block import FP8BlockWeight
-    from .weights.inkling_quant import InklingPackedWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
-    DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
+    DecodableWeight = BlockScaledTensor | ReloadableWeight | FP8BlockWeight
+
+
+def is_dense_weight(weight: ExpertWeight | None) -> TypeGuard[Tensor]:
+    """Packed parameters have logical BF16 dtype but cannot feed a dense GEMM."""
+    return isinstance(weight, Tensor) and not isinstance(weight, BlockScaledTensor)
+
+
+def split_weight(
+    weight: Tensor | DecodableWeight,
+) -> tuple[Tensor | None, DecodableWeight | None]:
+    """Save dense tensors through autograd and keep a decoder for frozen banks."""
+    if isinstance(weight, BlockScaledTensor) or not isinstance(weight, Tensor):
+        return None, weight
+    return weight, None
 
 
 def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
@@ -49,7 +63,9 @@ def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
     return out
 
 
-def is_native_weight(bank: ExpertWeight) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+def is_native_weight(
+    bank: ExpertWeight,
+) -> TypeIs[NativePeerWeight | MXFP8TrainingWeight]:
     return getattr(bank, "native_blockscaled", False)
 
 
@@ -121,7 +137,7 @@ def _reference_projection(
 ) -> Tensor:
     from ..grouped_linear import grouped_linear
 
-    if isinstance(weight, torch.Tensor):
+    if is_dense_weight(weight):
         return grouped_linear(rows, weight, ends)
     return _ReferencePacked.apply(rows, weight, ends)
 

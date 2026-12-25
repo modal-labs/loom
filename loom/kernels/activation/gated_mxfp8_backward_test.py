@@ -22,7 +22,7 @@ def test_gated_gradient_matches_separate_cast(
 ) -> None:
     from loom.kernels.activation.gated import gated_activation
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
 
     rng = torch.Generator(device="cuda").manual_seed(7423)
     rows, width = 299, 208
@@ -42,7 +42,7 @@ def test_gated_gradient_matches_separate_cast(
     rounding = None
     if stochastic:
         rounding = RoundingKey(0x9876543212345678, pre.device, rank=11).draws(
-            dpre.numel(), RoundingStream.EXPERT_DY
+            RoundingStream.EXPERT_DY
         )
     codes, scales = cast_mxfp8_rows(dpre, cu, rounding=rounding)
 
@@ -58,7 +58,7 @@ def test_gated_gradient_matches_separate_cast(
 def test_saved_preactivation_replay(activation: str) -> None:
     from loom.kernels.activation.gated import gated_activation
     from loom.kernels.activation.gated_mxfp8_backward import gated_mxfp8_replay_backward
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
     from loom.kernels.moe.recompute import activate_and_save
     from loom.numerics import DType
 
@@ -72,7 +72,7 @@ def test_saved_preactivation_replay(activation: str) -> None:
     pre[0] = gate[0] = up[0] = 0
     pre[0, 32], pre[0, 64] = 464, 466
     cu = torch.tensor([0, 117, 117, rows], device="cuda", dtype=torch.int32)
-    draws = RoundingKey(1337, pre.device).draws(pre.numel(), RoundingStream.EXPERT_DY)
+    draws = RoundingKey(1337, pre.device).draws(RoundingStream.EXPERT_DY)
     expected = gated_activation(pre, gate, up, activation=activation)
     post = pre + torch.stack((gate, up), dim=-1).flatten(1)
     for dtype in (DType.BF16, DType.MXFP8):
@@ -120,14 +120,12 @@ def test_saved_preactivation_replay(activation: str) -> None:
 
 
 def test_row_cast_consumes_all_four_philox_words() -> None:
-    from loom.kernels.blockscaled_cast import cast_mxfp8_rows
+    from loom.kernels.blockscaled.rows import cast_mxfp8_rows
     from loom.kernels.rounding import RoundingDraws
 
     x = torch.full((1, 32), 1.0625, dtype=torch.bfloat16, device="cuda")
     cu = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
-    draws = RoundingDraws(
-        torch.zeros(1, dtype=torch.uint64, device=x.device), 0, x.numel()
-    )
+    draws = RoundingDraws(torch.zeros(1, dtype=torch.uint64, device=x.device), 0)
     codes, _ = cast_mxfp8_rows(x, cu, rounding=draws)
     # The scaled value 272 is halfway between E4M3 codes 0x78 and 0x79.
     # The high and low bits of each half-word in the Philox4x32-7 zero vector.
@@ -147,9 +145,7 @@ def test_stochastic_swiglu_cast_probability_and_replay() -> None:
     up[rows // 2 :, 0] = 912
     cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     dy = torch.ones_like(up)
-    rounding = RoundingKey(314159, pre.device).draws(
-        pre.numel(), RoundingStream.EXPERT_DY
-    )
+    rounding = RoundingKey(314159, pre.device).draws(RoundingStream.EXPERT_DY)
     result = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     replay = gated_mxfp8_replay_backward(pre, None, dy, cu, "swiglu", rounding=rounding)
     assert torch.equal(result[0].view(torch.uint8), replay[0].view(torch.uint8))

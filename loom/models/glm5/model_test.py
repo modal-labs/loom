@@ -239,7 +239,8 @@ def test_fp8_checkpoint_local_experts_and_router(
 
         assert weights().matches(weights())
         gate_up, proj = bank.operands()
-        assert isinstance(gate_up, FP8BlockWeight) and isinstance(proj, FP8BlockWeight)
+        assert isinstance(gate_up, FP8BlockWeight)
+        assert isinstance(proj, BlockScaledTensor) and proj is bank.down_proj
         gu, down = gate_up.dequantize(), proj.dequantize()
         bank.prepare_for_fsdp()
         assert weights().matches(weights())
@@ -248,6 +249,8 @@ def test_fp8_checkpoint_local_experts_and_router(
         staged = stage.weights.gate_up
         assert isinstance(staged, FP8BlockWeight)
         assert torch.equal(staged.dequantize(), gu)
+        assert isinstance(stage.weights.down, BlockScaledTensor)
+        assert torch.equal(stage.weights.down.dequantize(), down)
         # Backward must read the new all-gather, including the separate up scales.
         bank.register_parameter("up_proj", bank.get_parameter("gate_proj"))
         reload()
@@ -286,27 +289,32 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     """The repeated visit reuses packed data but has its own reproducible dY cast."""
     from unittest.mock import Mock
 
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
     from loom.kernels.rounding import RoundingKey
 
     # Only packing requires a Blackwell device. Keep the real operand and keys.
-    monkeypatch.setattr(NativeMXFP8Weight, "_validate", lambda bank: None)
+    monkeypatch.setattr(
+        "loom.kernels.moe.weights.blockscaled.training_gpu_family",
+        lambda device: "blackwell",
+    )
     monkeypatch.setattr(
         "loom.kernels.moe.weights.blockscaled._weight_operand",
-        lambda bank: Mock(qdata=bank.values),
+        lambda bank, *, padding: Mock(qdata=bank.blocks),
     )
     bank = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
     bank.grad_key = RoundingKey(3)
 
-    def operand(pass_index: int) -> NativeMXFP8Weight:
+    def operand(pass_index: int) -> NativePeerWeight:
         value = bank.operands(pass_index)[0]
-        assert isinstance(value, NativeMXFP8Weight)
+        assert isinstance(value, NativePeerWeight)
+        assert value.weight_format == value.activation_format == DType.MXFP8
+        assert value.adjoint_rounding() is None
         return value
 
     first, second = operand(0), operand(1)
     assert first.forward_operand is second.forward_operand
     assert operand(1) is second
-    a, b = first.activation_rounding(1), second.activation_rounding(1)
+    a, b = first.activation_rounding(), second.activation_rounding()
     assert a and b and a.stream_id != b.stream_id
 
     weight = bank.gate_up_proj
@@ -315,7 +323,7 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     assert operand(1).forward_operand is not first.forward_operand
     bank.prepare_for_fsdp()
     reloaded = operand(1).for_backward()()
-    draws = reloaded.activation_rounding(1)
+    draws = reloaded.activation_rounding()
     assert draws and draws.stream_id == b.stream_id
     bank.grad_key = None
-    assert operand(1).activation_rounding(1) is None
+    assert operand(1).activation_rounding() is None

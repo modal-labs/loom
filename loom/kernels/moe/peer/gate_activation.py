@@ -88,7 +88,7 @@ class PeerGateActivation(Function):
         with torch.profiler.record_function(
             "Expert activation backward and MXFP8 cast"
         ):
-            rounding = bank.activation_rounding(pre.numel())
+            rounding = bank.activation_rounding()
             dlow = grad_lora.contiguous() if grad_lora is not None else None
             dr = (
                 gemm(dlow, down_a, cu_seqlens_m=lora_cu, tuned=False)

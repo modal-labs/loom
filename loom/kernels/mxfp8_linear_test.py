@@ -39,14 +39,14 @@ def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None
 
 
 def test_dense_stochastic_rounding_preserves_row_major_order() -> None:
-    from .mxfp8_linear import _cast
+    from .blockscaled.mxfp8 import activation_parts
     from .rounding import RoundingKey
 
     # 456 rounds stochastically and gives every group the same scale. One
     # 32×128 tile must consume Philox words in the same order as four 32×32s.
     def codes(rows: int, cols: int) -> torch.Tensor:
         x = torch.full((rows, cols), 456.0, device="cuda", dtype=torch.bfloat16)
-        h, _, v, _ = _cast(x, True, True, RoundingKey(42, x.device))
+        h, _, v, _ = activation_parts(x, None, True, True, RoundingKey(42, x.device))
         assert h is not None and v is not None
         return torch.stack((h.view(torch.uint8), v.view(torch.uint8))).flatten(1)
 

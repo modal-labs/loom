@@ -9,21 +9,10 @@ from torch import Tensor
 from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
-from ..blockscaled_cast import _scale_buffer
-from ..rounding import RoundingDraws, philox
-from ..triton_utils import next_power_of_2
+from ..blockscaled.rows import scale_buffer
+from ..rounding import RoundingDraws, pack_e4m3_sr
+from ..triton_utils import blocked_scale_offset, mxfp8_exponent, next_power_of_2
 from .gated import _decode_blocks, _gate_terms
-
-
-@triton.jit
-def _block_power(maximum: tl.tensor, STOCHASTIC: tl.constexpr) -> tl.tensor:
-    # RNE allows the half-ulp at the top code. SR needs an upper neighbor
-    # for every non-representable magnitude, so round the block scale up.
-    limit: tl.constexpr = 96 if STOCHASTIC else 104
-    return tl.maximum(
-        -127,
-        tl.minimum(127, (maximum >> 7) - 135 + ((maximum & 127) > limit).to(tl.int32)),
-    )
 
 
 @triton.jit
@@ -53,7 +42,7 @@ def _save_preact_mxfp8(
     a = g.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     b = u.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     maximum = tl.max(tl.maximum(a & 0x7FFF, b & 0x7FFF), 1).to(tl.int32)
-    power = _block_power(maximum, False)
+    power = mxfp8_exponent(maximum << 16, False)
     if cuda_capability_geq(10):
         inv = ((127 - power) << 7).to(tl.uint16)
         codes = _encode_pairs(a, b, inv[:, None])
@@ -146,7 +135,7 @@ def _gated_mxfp8_backward(
         dg.to(tl.uint16, bitcast=True) & 0x7FFF, du.to(tl.uint16, bitcast=True) & 0x7FFF
     )
     maximum = tl.max(mag.reshape(ROWS, COLS // 16, 16), 2).to(tl.int32)
-    power = _block_power(maximum, rounding is not None)
+    power = mxfp8_exponent(maximum << 16, rounding is not None)
     inv = ((127 - power) << 7).to(tl.uint16)
     a = dg.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
     b = du.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
@@ -161,36 +150,19 @@ def _gated_mxfp8_backward(
         # Eight gate/up pairs form a row-major 16-element Philox block.
         block_col = tile_k * (COLS // 8) + tl.arange(0, COLS // 8)
         block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
-        r0, r1, r2, r3 = philox(rounding, block)
-        random_bytes = tl.join(tl.join(r0, r2), tl.join(r1, r3)).reshape(
-            ROWS, COLS // 2
-        )
         inv_scale = inv.to(tl.bfloat16, bitcast=True).to(tl.float32)[:, :, None]
         g = a.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
         u = b.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
         g0, g1 = tl.split(g.reshape(ROWS, COLS // 2, 2))
         u0, u1 = tl.split(u.reshape(ROWS, COLS // 2, 2))
-        q = tl.inline_asm_elementwise(
-            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
-            constraints="=r,f,f,f,f,r",
-            args=[g0, u0, g1, u1, random_bytes],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
+        q = pack_e4m3_sr(g0, u0, g1, u1, rounding, block)
         tl.store(
             codes.to(tl.pointer_type(tl.uint32)) + group,
             q,
             (row < end)[:, None] & (group_col < WIDTH // 2)[None, :],
         )
     pm = (start // 128 + expert) * 128 + local
-    scale_index = (
-        ((pm.to(tl.int64) // 128)[:, None] * tl.cdiv(WIDTH, 64) + groups[None, :] // 4)
-        * 512
-        + (pm % 32)[:, None] * 16
-        + (pm % 128 // 32)[:, None] * 4
-        + groups[None, :] % 4
-    )
+    scale_index = blocked_scale_offset(pm[:, None], groups[None, :], tl.cdiv(WIDTH, 64))
     tl.store(scales + scale_index, (power + 127).to(tl.uint8), valid_group)
 
 
@@ -221,7 +193,7 @@ def gated_mxfp8_replay_backward(
     else:
         replay = grad.new_empty(grad.shape)
     deltas = grad.new_empty(grad.shape), grad.new_empty(grad.shape)
-    result = _launch_gated_backward(
+    result = launch_gated_backward(
         pre,
         pre_scales,
         grad,
@@ -254,7 +226,7 @@ def _validate_preactivation(pre: Tensor, pre_scales: Tensor | None) -> None:
         raise ValueError("Expected interleaved BF16 or rowwise MXFP8 preactivations")
 
 
-def _launch_gated_backward(
+def launch_gated_backward(
     pre: Tensor,
     pre_scales: Tensor | None,
     grad: Tensor,
@@ -284,10 +256,8 @@ def _launch_gated_backward(
             "Expected interleaved BF16 or MXFP8 preactivations and matching BF16 gradients"
         )
     # One 32-element block corresponds to 16 columns of the upstream gradient.
-    scales = _scale_buffer(grad, cu, 16)
-    rounding_args = (
-        None if rounding is None else rounding.kernel_args(pre.numel(), pre.device)
-    )
+    scales = scale_buffer(grad, cu, 16)
+    rounding_args = None if rounding is None else rounding.kernel_args(pre.device)
     codes = torch.empty_like(pre, dtype=torch.float8_e4m3fn)
     dg, du = deltas or (None, None)
     rows, width = grad.shape
