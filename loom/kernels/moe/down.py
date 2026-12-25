@@ -33,7 +33,7 @@ from .peer.nvlink import (
 )
 from .peer.projection import PackedRows, project, scatter
 from .routing.gather import gather_sum
-from .routing.rows import CombineRows, ExpertRoutes
+from .routing.rows import CombineRows, ExpertOutputNorm, ExpertRoutes
 from .torch_mlp import ReloadableWeight, is_native_weight, split_weight
 from .weights.blockscaled import NativePeerWeight
 from .weights.mxfp8_training import MXFP8ProjectionState, MXFP8TrainingWeight
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
     from .gate_up import ExpertLoRA, GateOutput
     from .peer.native import NativePeerPlan
+    from .peer.nvlink import PeerPlan
     from .torch_mlp import DecodableWeight
 
 
@@ -55,11 +56,15 @@ def _replay_down(
     gate: GateOutput,
     activation: MoEActivation,
     lora: ExpertLoRA | None,
+    output_norm: ExpertOutputNorm | None,
 ) -> bool:
     """Decide whether to regenerate unweighted outputs for the router gradient."""
     if routes is None or save is None:
         return False
     narrow = down.shape[-1] < down.shape[-2]
+    if output_norm is not None:
+        # Replay the projection and norm instead of saving wide FP32 rows.
+        return narrow
     peer = routes.peer
     if peer is None:
         return narrow and routes.scores.requires_grad
@@ -119,6 +124,42 @@ def _project_rows(
     return out if residual is None else out + residual
 
 
+class _CombinePeerCtx(FunctionCtx[Tensor, Tensor, Tensor]):
+    plan: PeerPlan
+
+
+class _CombinePeerRows(Function):
+    """Return expert rows that need a local operation after the down projection."""
+
+    @staticmethod
+    def forward(
+        ctx: _CombinePeerCtx,
+        rows: Tensor,
+        scores: Tensor,
+        source: Tensor,
+        dest: Tensor | None,
+        plan: PeerPlan,
+    ) -> Tensor:
+        ctx.plan = plan
+        ctx.save_for_backward(source, scores, rows)
+        if dest is None:
+            # During replay the score dots only need the expert-local rows.
+            return rows
+        plan.stage(rows)
+        return gather_sum(
+            rows, dest.flatten(), scores.size(1), scores, peer_pointers=plan.pointers
+        )
+
+    @staticmethod
+    def backward(ctx: _CombinePeerCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        source, scores, rows = ctx.saved_tensors
+        plan = ctx.plan
+        plan.stage(grad.contiguous(), scores)
+        dy = torch.empty_like(rows)
+        ds = gather_replay_gradients(plan, source, scores, dy, rows)
+        return dy, ds, None, None, None
+
+
 def project_down(
     gate: GateOutput,
     down: ExpertWeight,
@@ -129,26 +170,27 @@ def project_down(
     *,
     lora: ExpertLoRA | None,
     bias: Tensor | None,
+    output_norm: ExpertOutputNorm | None = None,
     config: GemmConfig | None = None,
     expert_ids: Tensor | None = None,
 ) -> Tensor:
     """Project and mix the selected experts, or return sorted rows without routes.
 
-    PeerDown scatters all expert formats directly to token owners. Both
-    local and distributed experts sum their outputs in router order.
+    PeerDown scatters directly to token owners unless the full expert output
+    must be normalized first. All paths sum outputs in router order.
     """
     act, low, pre, packed = gate
-    replay = _replay_down(down, routes, save, gate, activation, lora)
+    replay = _replay_down(down, routes, save, gate, activation, lora, output_norm)
     peer = routes.peer if routes is not None else None
     adapter = None
     if lora is not None:
         b = lora.down_b
-        if replay and peer is None and b.ndim == 3:
+        if replay and (peer is None or output_norm is not None) and b.ndim == 3:
             # A later layer can overwrite stacked factors in the shared graph buffer.
             b = b.clone()
         adapter = _DownLoRA(lora.down_a, b, lora.cu, low)
 
-    if routes is not None and peer is not None:
+    if routes is not None and peer is not None and output_norm is None:
         reduced, residual = (
             adapter.project(act) if adapter is not None else (None, None)
         )
@@ -184,10 +226,15 @@ def project_down(
             mx,
         )
 
+    def project_local(x: Tensor, bank: ExpertWeight) -> Tensor:
+        out = _project_rows(x, bank, cu, adapter, bias, config, expert_ids)
+        return output_norm(out, cu[1:]) if output_norm is not None else out
+
     if routes is None:
-        return _project_rows(act, down, cu, adapter, bias, config, expert_ids)
+        return project_local(act, down)
 
     source, dest, scores = routes.source, routes.dest, routes.scores
+    destination: Tensor | None = dest
     # Pass trainable weights through checkpoint for saved-tensor hooks. A
     # borrowed FSDP all-gather must instead be reloaded during recomputation.
     weight: ExpertWeight | None = down
@@ -208,8 +255,11 @@ def project_down(
             assert reload is not None
             bank = borrowed if borrowed is not None else reload()
 
-        out = _project_rows(x, bank, cu, adapter, bias, config, expert_ids)
-        return CombineRows.apply(out, source, dest, scores)
+        out = project_local(x, bank)
+        if peer is not None:
+            return _CombinePeerRows.apply(out, scores, source, destination, peer.route)
+        assert destination is not None
+        return CombineRows.apply(out, source, destination, scores)
 
     if not replay:
         return project_and_combine(act, down)
@@ -222,6 +272,9 @@ def project_down(
     )
     # Release any FSDP all-gather borrowed by the original forward.
     borrowed = None
+    if peer is not None:
+        # Backward replays the local projection without another NVLink exchange.
+        destination = None
     return y
 
 

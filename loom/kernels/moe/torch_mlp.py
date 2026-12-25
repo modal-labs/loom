@@ -182,7 +182,7 @@ def torch_mlp(
         assert shared_reduced is not None
         deltas = grouped_deltas(shared_reduced, gb, ub, lora_ends)
     z = None
-    if activation == "clamped_relu2" or save_preactivation is not None:
+    if activation in ("relu2", "clamped_relu2") or save_preactivation is not None:
         from .recompute import expert_activation
 
         act, z = expert_activation(

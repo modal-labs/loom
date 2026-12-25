@@ -30,6 +30,8 @@ from ..weights.mxfp8_training import MXFP8TrainingWeight
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
 
+    from loom.layers.moe import _ExpertParams
+
     from ..cute_mlp import ExpertWeight
 
 
@@ -412,11 +414,10 @@ def replicate_experts(
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
+    output_norm: Tensor | None = None,
     *,
     reload: ExpertReload | None = None,
-) -> tuple[
-    ExpertWeight, ExpertWeight, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
-]:
+) -> _ExpertParams:
     """Add a temporary guest bank according to the same placement on every rank."""
     if replica_ids.dtype != torch.int64 or replica_ids.shape != (
         pool.group.size(),
@@ -427,17 +428,15 @@ def replicate_experts(
     if reload is None:
         gate_up = replicas.weight("gate", gate_up)
         down = replicas.weight("down", down)
-    parts = [x for x in (gate_up_bias, down_bias) if x is not None]
+    parts = [x for x in (gate_up_bias, down_bias, output_norm) if x is not None]
     if lora is not None:
         parts.append(_pack_lora(lora))
     params = iter(replicas.parameters(parts))
     if reload is not None:
         # Stage both projections last so the two views stay valid through forward.
         gate_up, down = replicas.parameters([reload.gate_up, reload.down], borrow=True)
-    return (
-        gate_up,
-        down,
-        next(params) if gate_up_bias is not None else None,
-        next(params) if down_bias is not None else None,
-        _unpack_lora(lora, next(params)) if lora is not None else None,
-    )
+    gate_up_bias = next(params) if gate_up_bias is not None else None
+    down_bias = next(params) if down_bias is not None else None
+    output_norm = next(params) if output_norm is not None else None
+    lora = _unpack_lora(lora, next(params)) if lora is not None else None
+    return gate_up, down, gate_up_bias, down_bias, lora, output_norm

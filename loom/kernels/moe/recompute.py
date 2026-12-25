@@ -158,8 +158,8 @@ def expert_activation(
 ) -> tuple[Tensor, Tensor | None]:
     """Apply the pointwise expert activation and optionally checkpoint down-A."""
     gate, up = deltas or (None, None)
-    relu2 = activation == "clamped_relu2"
-    if not relu2 and save_preactivation is None:
+    squared = activation in ("relu2", "clamped_relu2")
+    if not squared and save_preactivation is None:
         return gated_activation(pre, gate, up, activation=activation), None
     # Only BF16 has a grouped down-A kernel. Other compute dtypes use the
     # caller's ordinary adapter projection on the returned activation.
@@ -173,12 +173,11 @@ def expert_activation(
         down_a = down_a.to(pre.dtype).contiguous()
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
-    if relu2:
-        from ..activation.relu2 import clamped_relu2
+    if squared:
+        from ..activation.relu2 import clamped_relu2, relu2
 
-        act, low = clamped_relu2(
-            pre, save_preactivation, down_a=down_a, ends=ends, up=up
-        )
+        activate = relu2 if activation == "relu2" else clamped_relu2
+        act, low = activate(pre, save_preactivation, down_a=down_a, ends=ends, up=up)
     else:
         if save_preactivation not in (DType.MXFP8, DType.BF16):
             raise ValueError("saved gate/up preactivations require BF16 or MXFP8")

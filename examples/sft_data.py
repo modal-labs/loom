@@ -116,10 +116,11 @@ def _delimited_encoder(
 ) -> ChatEncoder:
     """Supervise responses and their stop markers in a rendered conversation."""
     prefix = tokenizer.encode(header, add_special_tokens=False)
-    stop = tokenizer.get_added_vocab()[end]
-    first = tokenizer.convert_ids_to_tokens(prefix[0])
-    assert isinstance(first, str)
-    markers = (first, end)
+    added = tokenizer.get_added_vocab()
+    stop = added[end]
+    # Ergo starts with the ordinary word "Assistant" before its control token.
+    tokens = tokenizer.convert_ids_to_tokens(prefix)
+    markers = (next(t for t in tokens if t in added), end)
 
     def encode(messages: list[dict[str, str]]) -> tuple[list[int], list[bool]]:
         # A literal role or stop marker in user content could forge a turn.
@@ -147,6 +148,8 @@ def _chat_encoder(tokenizer: ChatTokenizer) -> ChatEncoder:
         return tokenizer.encode_chat
     # Harmony includes its message delimiters in the added vocabulary only.
     markers = tokenizer.get_added_vocab().keys()
+    if {"<ctrl0>", "<ctrl100>"} <= markers:
+        return _delimited_encoder(tokenizer, "Assistant<ctrl0>", "<ctrl100>")
     if {"<|channel|>", "<|return|>"} <= markers:
         return _harmony_encoder(tokenizer)
     if {"<|start|>", "<|message|>", "<|eot|>"} <= markers:

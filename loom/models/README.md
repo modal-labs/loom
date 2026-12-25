@@ -26,6 +26,7 @@ Hugging Face revision.
 | [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
+| [Amazon Ergo](ergo/) (experimental, Blackwell) | `ergo` | 1,048,576 | Text |  |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -384,3 +385,25 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
     --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
     --activation-checkpointing layer
 ```
+
+## Amazon Ergo (experimental)
+
+The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
+for LoRA on Blackwell. All runs used 64 layers with **synthetic weights
+and tokens** on 8× B300 with CP8 EP8 FSDP8. Routing can differ with pretrained
+weights. Each step used two microbatches, rank-32 LoRA and AdamW. Results
+average three steps after two warmups. P is the training price in dollars per
+million tokens.
+
+| Checkpointing | Microbatch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU | Revenue ($/GPU-hr) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `preact_mxfp8` | 32K / 32K | 212.2 / 223.4 | 23.35% | 2,103 | 7.57 × P |
+| `layer` | 256K / 32K | 218.3 / 254.6 | 9.46% | 852 | 3.07 × P |
+| `layer_offload` | 256K / 32K | 157.2 / 210.9 | 20.83% | 1,876 | 6.76 × P |
+
+Each 256K microbatch contained eight 32K documents. The 32K tokens per GPU
+exceeded the 16K limit for MoE CUDA graphs. The `layer` run logged allocation
+retries on all eight GPUs. With `layer_offload`, Loom moved FP32 residuals to
+pinned host memory (up to 64 GiB per GPU) and logged no allocation retries.
+The 256K runs matched on loss and gradient norm at every timed step. They ran
+on different CPU hosts (Intel for `layer`, AMD for `layer_offload`).

@@ -128,6 +128,7 @@ class _LayerBuffers:
             w.down,
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
+            output_norm=w.output_norm,
             lora=params or None,
             adapter_slots=self.slots[:n] if factors.mixed else None,
         )
@@ -378,9 +379,10 @@ class MoEGraphs:
         gate_up_bias: Tensor | None,
         down_bias: Tensor | None,
         lora: tuple[Tensor, ...] | None,
+        output_norm: Tensor | None,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
-        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias)
+        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias, output_norm)
         i = self.index
         if i == 0 and not self.recomputing:
             self._check_storage(plan)

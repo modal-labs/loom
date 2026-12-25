@@ -28,6 +28,7 @@ def reference_moe(
     group: dist.ProcessGroup,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
+    output_norm: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
@@ -73,13 +74,15 @@ def reference_moe(
             down,
             gate_up_bias=gate_up_bias,
             down_bias=down_bias,
+            output_norm=output_norm,
             lora=lora,
             adapter_slots=slots,
         )
     else:
         # No GEMM on an idle owner, but keep its zero gradients and dispatch edge.
         y = rows
-        for param in (gate_up, down, gate_up_bias, down_bias, *(lora or ())):
+        banks = gate_up, down, gate_up_bias, down_bias, output_norm
+        for param in (*banks, *(lora or ())):
             if isinstance(param, Tensor) and param.requires_grad:
                 y = y + param[:0].sum().to(rows.dtype)
 

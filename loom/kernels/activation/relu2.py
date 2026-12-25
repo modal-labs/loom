@@ -1,6 +1,8 @@
-"""Tanh-clamped squared ReLU for non-gated feed-forward layers."""
+"""Squared ReLU with an optional tanh clamp for non-gated feed-forward layers."""
 
 from __future__ import annotations
+
+from functools import partial
 
 import torch
 import triton
@@ -47,8 +49,10 @@ def _relu2(
             block = base // 32 + tl.arange(0, TILE // 32)
             exponent = tl.load(Scales + block, block < size // 32, 0).to(tl.int32)
             x = _decode_blocks(x.reshape(TILE // 32, 32), exponent).reshape(TILE)
-    t = libdevice.tanh(x * (1.0 / 16.0))
-    clamped = tl.maximum(0.0, t * 16.0, tl.PropagateNan.ALL)
+    if ROUND_CLAMP is not None:
+        t = libdevice.tanh(x * (1.0 / 16.0))
+        x = t * 16.0
+    clamped = tl.maximum(0.0, x, tl.PropagateNan.ALL)
     if ROUND_CLAMP:
         clamped = clamped.to(tl.bfloat16).to(tl.float32)
     if Grad is None:
@@ -57,14 +61,16 @@ def _relu2(
         dy = tl.load(Grad + i, valid, 0)
         if Delta is not None:
             dy += tl.load(Delta + i, valid, 0)
-        dx = dy.to(tl.float32) * (2.0 * clamped) * (1.0 - t * t)
+        dx = dy.to(tl.float32) * (2.0 * clamped)
+        if ROUND_CLAMP is not None:
+            dx *= 1.0 - t * t
         tl.store(Y + i, dx, valid)
         if Replay is not None:
             tl.store(Replay + i, clamped * clamped, valid)
 
 
 class _Context(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
-    round_clamp: bool
+    round_clamp: bool | None
 
 
 class _ReLU2(Function):
@@ -74,7 +80,7 @@ class _ReLU2(Function):
     def forward(
         ctx: _Context,
         x: Tensor,
-        round_clamp: bool,
+        round_clamp: bool | None,
         save: DType | None,
         down_a: Tensor | None,
         ends: Tensor | None,
@@ -149,20 +155,20 @@ class _ReLU2(Function):
         return dx, None, None, da, None, dx if ctx.needs_input_grad[5] else None
 
 
-def clamped_relu2(
+def relu2(
     x: Tensor,
     save: DType | None,
     *,
-    round_clamp: bool = True,
+    round_clamp: bool | None = None,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
     up: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
-    """Optionally round the clamp to the projection dtype before squaring."""
+    """Skip the clamp for None, or apply it with optional projection rounding."""
     if not x.is_cuda or x.dtype != torch.bfloat16 or not x.numel():
         if up is not None:
             x = x + up
-        clamped = 16 * torch.tanh(x.float() / 16)
+        clamped = x if round_clamp is None else 16 * torch.tanh(x.float() / 16)
         if round_clamp:
             clamped = clamped.to(x.dtype)
         y = clamped.relu().square().to(x.dtype)
@@ -177,3 +183,6 @@ def clamped_relu2(
             raise ValueError("up residual must match the projection")
         up = up.contiguous()
     return _ReLU2.apply(x.contiguous(), round_clamp, save, down_a, ends, up)
+
+
+clamped_relu2 = partial(relu2, round_clamp=True)

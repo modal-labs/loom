@@ -17,6 +17,7 @@ from ..numerics import DType
 from ..parallelism import Parallelism, SupportsContextParallel
 from .base import BuildOptions, Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
+from .ergo.checkpoint import PRESETS as _ergo
 from .glm5.checkpoint import PRESETS as _glm5
 from .gpt_oss.checkpoint import PRESETS as _gpt_oss
 from .inkling2.checkpoint import PRESETS as _inkling2
@@ -40,6 +41,7 @@ PRESETS: dict[str, ModelPreset] = {
     **_glm5,
     **_mistral5,
     **_muse_glimmer,
+    **_ergo,
 }
 MODEL_NAMES = tuple(PRESETS)
 

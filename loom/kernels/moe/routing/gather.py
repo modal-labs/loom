@@ -16,6 +16,7 @@ def _gather_sum(
     Scores: tl.tensor,
     Out: tl.tensor,
     Snapshot: tl.tensor,
+    PeerPtrs: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
@@ -35,7 +36,11 @@ def _gather_sum(
             if Inverse is None
             else tl.load(Inverse + slot * INVERSE_STRIDE).to(tl.int64)
         )
-        value = tl.load(Rows + row * ROW_STRIDE + h * COL_STRIDE, h < H, 0)
+        base = Rows
+        if PeerPtrs is not None:
+            base = tl.load(PeerPtrs + (row >> 32)).to(tl.pointer_type(tl.bfloat16))
+            row = row & 0xFFFFFFFF
+        value = tl.load(base + row * ROW_STRIDE + h * COL_STRIDE, h < H, 0)
         if Snapshot is not None:
             tl.store(Snapshot + slot * H + h, value, h < H)
         v = value.to(tl.float32)
@@ -52,8 +57,9 @@ def gather_sum(
     scores: Tensor | None = None,
     *,
     snapshot: Tensor | None = None,
+    peer_pointers: Tensor | None = None,
 ) -> Tensor:
-    """Reduce in router slot order. Peer outputs are already in their slots."""
+    """Reduce in router slot order, optionally pulling staged (peer, row) pairs."""
     tokens = (inverse.numel() if inverse is not None else rows.size(0)) // k
     width = rows.size(1)
     result = rows.new_empty((tokens, width))
@@ -65,6 +71,7 @@ def gather_sum(
             scores,
             result,
             snapshot,
+            peer_pointers,
             width,
             k,
             *rows.stride(),

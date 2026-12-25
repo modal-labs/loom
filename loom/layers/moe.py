@@ -14,7 +14,12 @@ from torch import Tensor
 from ..flops import FlopBatch, FlopCount
 from ..kernels.moe.capture import current_capture
 from ..kernels.moe.lora import source_weight
-from ..kernels.moe.routing.rows import CombineRows, DispatchRows, ExpertRoutes
+from ..kernels.moe.routing.rows import (
+    CombineRows,
+    DispatchRows,
+    ExpertOutputNorm,
+    ExpertRoutes,
+)
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
@@ -26,13 +31,14 @@ if TYPE_CHECKING:
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
 
-    # The two projections, their biases and any LoRA factors travel together.
+    # Projection weights, biases, adapters and output scales travel together.
     type _ExpertParams = tuple[
         ExpertWeight,
         ExpertWeight,
         Tensor | None,
         Tensor | None,
         tuple[Tensor, ...] | None,
+        Tensor | None,
     ]
 
 
@@ -148,6 +154,7 @@ class MoEPlan:
     group: dist.ProcessGroup | None
     activation: MoEActivation
     save_preactivation: DType | None
+    output_norm_eps: float | None = None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
     _peer: NativePeerPlan | None = None
@@ -161,6 +168,12 @@ class MoEPlan:
     @property
     def uses_peer(self) -> bool:
         return self._peer is not None
+
+    def _output_norm(self, weight: Tensor | None) -> ExpertOutputNorm | None:
+        if weight is None:
+            return None
+        assert self.output_norm_eps is not None
+        return ExpertOutputNorm(weight, self.output_norm_eps)
 
     def close(self) -> None:
         """Release peer buffers collectively after all backwards and graph replays."""
@@ -178,6 +191,7 @@ def build_moe_plan(
     *,
     group: dist.ProcessGroup | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
+    output_norm_eps: float | None = None,
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
@@ -229,6 +243,7 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
+        output_norm_eps=output_norm_eps,
         save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
@@ -248,6 +263,7 @@ def run_moe(
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
+    output_norm: Tensor | None = None,
     adapter_slots: Tensor | None = None,
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
@@ -255,13 +271,14 @@ def run_moe(
     Each token combines its routes in the supplied top-k order, weighting and
     accumulating in FP32 before casting once to the expert output dtype.
 
-    Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
+    Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for
     squared ReLU) and down [E,H,I]. EP balances execution across peers and
     reduces guest gradients to the owners. Gate/up A and down B are shared
     across experts. Expert LoRA requires frozen gate/up and down weights.
     Pass A/B pairs for gate, up and down in that order,
     omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
     leading adapter axis and pass a nondecreasing slot ID per source token.
+    Optional output_norm [E,H] scales the RMS-normalized output before mixing.
     """
     mlp = plan._local_mlp
     if mlp is None:
@@ -297,7 +314,11 @@ def run_moe(
         validate_mixed_lora(
             states, gate_up, down, lora, adapter_slots, gated=plan.activation.gated
         )
-    params = gate_up, down, gate_up_bias, down_bias, lora
+    if (output_norm is None) != (plan.output_norm_eps is None):
+        raise ValueError("expert output normalization requires both scales and epsilon")
+    if output_norm is not None and output_norm.shape != down.shape[:2]:
+        raise ValueError("expected one output normalization vector per expert")
+    params = gate_up, down, gate_up_bias, down_bias, lora, output_norm
     if batch is not None and batch.replay is not None:
         output = batch.replay.run(
             plan, states, expert_ids, scores, adapter_slots, batch, *params
@@ -344,8 +365,11 @@ def run_moe(
         if capture is not None
         else None,
     )
-    view.reload = ExpertReload.for_trainable(pool, placement.replicas, gate_up, down)
-    gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
+    if output_norm is None:
+        view.reload = ExpertReload.for_trainable(
+            pool, placement.replicas, gate_up, down
+        )
+    gate_up, down, gate_up_bias, down_bias, lora, output_norm = replicate_experts(
         placement.replicas, pool, *params, reload=view.reload
     )
     return peer_moe(
@@ -361,6 +385,7 @@ def run_moe(
         activation=plan.activation,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
+        output_norm=plan._output_norm(output_norm),
     )
 
 
@@ -376,7 +401,7 @@ def _grouped_routes(
     local_mlp: Callable[..., Tensor],
 ) -> Tensor:
     """Group local rows by expert and adapter, then restore token order."""
-    gate_up, down, gate_up_bias, down_bias, lora = params
+    gate_up, down, gate_up_bias, down_bias, lora, output_norm = params
     options: dict[str, object] = {}
     top_k = expert_ids.size(1)
     keys = expert_ids
@@ -395,9 +420,11 @@ def _grouped_routes(
 
     reduced = _project_source(states, lora, adapter_slots) if lora is not None else None
     # The CuTe gate can gather tokens even when adapters subdivide each expert.
+    norm = plan._output_norm(output_norm)
     fuse_local = plan.backend == "cute"
     if fuse_local:
         options["routes"] = ExpertRoutes(order, slot_inverse, scores)
+        options["output_norm"] = norm
     with torch.profiler.record_function("loom.moe.dispatch"):
         local_x, local_a = states, None
         if not fuse_local or reduced is not None:
@@ -421,6 +448,8 @@ def _grouped_routes(
     )
     if fuse_local:
         return local_y
+    if norm is not None:
+        local_y = norm(local_y, ends)
     return CombineRows.apply(local_y, order, slot_inverse, scores)
 
 

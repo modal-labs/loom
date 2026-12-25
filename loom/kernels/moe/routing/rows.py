@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
+import torch
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
@@ -11,6 +12,21 @@ from ...autograd import Function, FunctionCtx
 if TYPE_CHECKING:
     from ....numerics import DType
     from ..peer.native import NativePeerPlan
+
+
+class ExpertOutputNorm(NamedTuple):
+    """Apply the expert's RMSNorm before weighting its contribution to the token."""
+
+    weight: Tensor
+    eps: float
+
+    def __call__(self, outputs: Tensor, ends: Tensor) -> Tensor:
+        rows = torch.arange(outputs.size(0), device=ends.device, dtype=ends.dtype)
+        experts = torch.searchsorted(ends, rows, right=True)
+        norm = torch.nn.functional.rms_norm(
+            outputs.float(), (outputs.size(1),), eps=self.eps
+        )
+        return (norm * self.weight.index_select(0, experts)).to(outputs.dtype)
 
 
 class ExpertRoutes(NamedTuple):

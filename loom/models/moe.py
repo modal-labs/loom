@@ -138,6 +138,7 @@ class ExpertBank(BlockScaledModule):
     up_proj: nn.Parameter
     gate_up_proj_bias: nn.Parameter | None
     down_proj_bias: nn.Parameter | None
+    output_norm: nn.Parameter | None
 
     def __init__(
         self,
@@ -150,6 +151,7 @@ class ExpertBank(BlockScaledModule):
         activation_format: DType | None = None,
         activation: MoEActivation = MoEActivation.SWIGLU,
         bias: bool = False,
+        output_norm_eps: float | None = None,
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
         zero: bool = False,
@@ -209,6 +211,13 @@ class ExpertBank(BlockScaledModule):
         self.gate_up_proj_bias = bias_param(width)
         self.down_proj = weight(hidden, intermediate)
         self.down_proj_bias = bias_param(hidden)
+        self.output_norm_eps = output_norm_eps
+        self.output_norm = None
+        if output_norm_eps is not None:
+            self.output_norm = nn.Parameter(
+                torch.ones(count, hidden, dtype=torch.float32, device=device),
+                requires_grad=False,
+            )
 
     @property
     def activation_format(self) -> DType:
@@ -354,6 +363,7 @@ class ExpertBank(BlockScaledModule):
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
+                output_norm_eps=self.output_norm_eps,
                 backend=self.local_backend(),
                 save_preactivation=None,
             )
@@ -370,6 +380,7 @@ class ExpertBank(BlockScaledModule):
             *self.operands(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
+            output_norm=self.output_norm,
             lora=factors,
             adapter_slots=slots,
         )
@@ -597,6 +608,7 @@ class RoutedModel(Model):
             group=group,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
+            output_norm_eps=bank.output_norm_eps,
             save_preactivation=self._save_preactivation,
             peer=peer,
             checkpointed_fp4=self._checkpointed_fp4,

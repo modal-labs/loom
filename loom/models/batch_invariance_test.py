@@ -243,6 +243,7 @@ def test_distributed_packing_and_prefix(
         pytest.param("inkling", marks=_SM100),
         pytest.param("gpt-oss-mxfp4", marks=_BLACKWELL),
         pytest.param("mistral5", marks=_BLACKWELL),
+        pytest.param("ergo", marks=_BLACKWELL),
         pytest.param("gpt-oss-single", marks=_BLACKWELL),
     ],
 )
@@ -273,6 +274,7 @@ def test_packed_adapter_scores(name: str) -> None:
         ),
         pytest.param("glm-5.4", _CP2, marks=_BLACKWELL),
         pytest.param("mistral5", _CP_EP, marks=_BLACKWELL),
+        pytest.param("ergo", _CP_EP, marks=_BLACKWELL),
         *[
             pytest.param(model, _CP_EP, marks=_BLACKWELL)
             for model in ("kimi-k2", "kimi-k3", "glm-5.3", "glm-5.3-flash", "deepseek")
@@ -335,7 +337,7 @@ def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) 
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4"])
+@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4", "ergo"])
 @pytest.mark.parametrize(
     "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
 )
