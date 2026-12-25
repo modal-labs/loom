@@ -77,6 +77,39 @@ def gather_sum(
     return result
 
 
+# Preserve the vector width of the peer reduction. Changing how many
+# columns a lane loads also changes the FP32 sum tree across routes.
+@triton.jit(do_not_specialize_on_alignment=["Rows"])
+def _sum_gradients(
+    Rows: tl.tensor,
+    Out: tl.tensor,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    route = tl.arange(0, next_power_of_2(K))
+    slot = token * K + route
+    valid = (route[:, None] < K) & (col[None, :] < H)
+    if BLOCK == 2048:
+        Rows = tl.multiple_of(Rows, 8)
+    rows = tl.load(Rows + slot[:, None] * H + col[None, :], valid, 0)
+    total = tl.sum(rows.to(tl.float32), axis=0)
+    tl.store(Out + token * H + col, total, col < H)
+
+
+def sum_gradients(rows: Tensor, k: int) -> Tensor:
+    """Keep the FP32 reduction tree of trainable MXFP8 and narrow LoRA gradients."""
+    tokens, width = rows.size(0) // k, rows.size(1)
+    out = rows.new_empty(tokens, width)
+    block = 2048 if width >= 2048 and width % 8 == 0 else 512
+    _sum_gradients[(tokens, triton.cdiv(width, block))](
+        rows, out, width, k, block, num_warps=8 if block == 2048 else 4
+    )
+    return out
+
+
 @triton.jit
 def _route_adjoint(
     Grad: tl.tensor,

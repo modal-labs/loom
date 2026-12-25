@@ -65,8 +65,8 @@ def test_projection_matches_quantized_operands(
     # Split inside expert groups. Vertical casts for dW still use the global boundaries.
     from loom.kernels.moe.peer.pipeline import stage_waves
 
-    bank.waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
-    split = bank.project(x, cu)
+    waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
+    split = bank.project(x, cu, waves=waves)
     assert torch.equal(split, y)
     for grad, ref in zip(torch.autograd.grad(split, leaves, dy), actual, strict=True):
         assert torch.equal(grad, ref)
@@ -185,7 +185,7 @@ def _unpack_scales(sf: torch.Tensor, height: int, width: int) -> torch.Tensor:
 
 def test_packed_tokens_match_grouped_cast() -> None:
     from loom.kernels.blockscaled.mxfp8 import activation_parts
-    from loom.kernels.moe.peer.rows import pack_source_rows
+    from loom.kernels.moe.peer.dispatch import pack_source_rows
     from loom.numerics import DType
 
     # Include every BF16 encoding, including infinities and NaNs.
@@ -247,7 +247,7 @@ def test_frozen_projection_saves_only_master_and_offsets() -> None:
     assert saved[0].is_set_to(cu) and saved[1].is_set_to(w)
 
 
-def test_public_routed_layer_master_and_lora_grads() -> None:
+def test_public_routed_layer_master_grads() -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
     pytest.importorskip("quack")
@@ -270,9 +270,11 @@ def test_public_routed_layer_master_and_lora_grads() -> None:
     ids = torch.tensor([[0, 2], [2, 0]], device=x.device).repeat(36, 1)[:71]
     scores = rand(71, 2)
     plan = build_moe_plan(x.device, backend="cute")
-    y = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    with pytest.raises(ValueError, match="expert LoRA requires frozen"):
+        run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    y = run_moe(plan, x, ids, scores, gate, down)
     grads = torch.autograd.grad(
-        y, (x, scores, gate.master, down.master, *lora), torch.randn_like(y)
+        y, (x, scores, gate.master, down.master), torch.randn_like(y)
     )
     for g in grads:
         assert g.isfinite().all() and g.count_nonzero() > 0

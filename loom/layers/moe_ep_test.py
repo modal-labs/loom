@@ -87,11 +87,13 @@ def _worker(rank: int, path: str) -> None:
                 ]
             ).reshape_as(x)
             grads = torch.autograd.grad(
-                y, (x, scores, gate, down, *(factors if adapters else ())), dy
+                y, (x, scores, *(factors if adapters else (gate, down))), dy
             )
             xx, ss, gg, ww = map(
                 local_leaf, (x[rank], scores[rank], gate[sl], down[sl])
             )
+            if adapters:
+                gg, ww = gg.detach(), ww.detach()
             ff = (
                 tuple(
                     local_leaf(v[sl] if n in (1, 3, 4) else v)
@@ -107,14 +109,14 @@ def _worker(rank: int, path: str) -> None:
             if ff:
                 reduce_shared_lora_grads(ff, group)
             torch.testing.assert_close(got, y[rank])
-            for a, b in zip(
-                (xx.grad, ss.grad, gg.grad, ww.grad),
-                (grads[0][rank], grads[1][rank], grads[2][sl], grads[3][sl]),
-                strict=True,
-            ):
-                torch.testing.assert_close(a, b)
-            for n, (a, b) in enumerate(zip(ff or (), grads[4:], strict=True)):
-                torch.testing.assert_close(a.grad, b[sl] if n in (1, 3, 4) else b)
+            torch.testing.assert_close(xx.grad, grads[0][rank])
+            torch.testing.assert_close(ss.grad, grads[1][rank])
+            if ff:
+                for n, (a, b) in enumerate(zip(ff, grads[2:], strict=True)):
+                    torch.testing.assert_close(a.grad, b[sl] if n in (1, 3, 4) else b)
+            else:
+                torch.testing.assert_close(gg.grad, grads[2][sl])
+                torch.testing.assert_close(ww.grad, grads[3][sl])
     finally:
         dist.destroy_process_group()
 

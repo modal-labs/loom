@@ -132,11 +132,11 @@ def _activation(
     raise ValueError(f"unknown MoE activation {activation}")
 
 
-def _reference_projection(
-    rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
-) -> Tensor:
+def _reference_projection(rows: Tensor, weight: ExpertWeight, ends: Tensor) -> Tensor:
     from ..grouped_linear import grouped_linear
 
+    if is_native_weight(weight):
+        return weight.project(rows, F.pad(ends, (1, 0)))
     if is_dense_weight(weight):
         return grouped_linear(rows, weight, ends)
     return _ReferencePacked.apply(rows, weight, ends)
@@ -150,18 +150,24 @@ def _bias_rows(bias: Tensor, ids: Tensor) -> Tensor:
 def torch_mlp(
     x: Tensor,
     ends: Tensor,
-    gate_up: Tensor | DecodableWeight,
-    down: Tensor | DecodableWeight,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     lora: tuple[Tensor, ...] | None,
     *,
     shared_reduced: Tensor | None,
+    adapter_ends: Tensor | None = None,
     activation: str = "swiglu",
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    from ..grouped_linear import grouped_linear
+    from ..grouped_linear import grouped_linear, shared_adapter_linear
 
+    if not x.size(0):
+        return empty_expert_output(
+            x, shared_reduced, gate_up, down, gate_up_bias, down_bias, *(lora or ())
+        )
+    lora_ends = ends if adapter_ends is None else adapter_ends
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))
         ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
@@ -172,15 +178,15 @@ def torch_mlp(
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     deltas = da = None
     if lora is not None:
-        gb, ub, da, db = expert_factors(lora, 0)
+        gb, ub, da, db = expert_factors(lora, 0, x.dtype)
         assert shared_reduced is not None
-        deltas = grouped_deltas(shared_reduced, gb, ub, ends)
+        deltas = grouped_deltas(shared_reduced, gb, ub, lora_ends)
     z = None
-    if activation == "clamped_relu2" or (save_preactivation is not None and gu.size(0)):
+    if activation == "clamped_relu2" or save_preactivation is not None:
         from .recompute import expert_activation
 
         act, z = expert_activation(
-            gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=ends
+            gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=lora_ends
         )
     else:
         act = _activation(gu, *(deltas or (None, None)), activation)
@@ -189,6 +195,8 @@ def torch_mlp(
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if da is not None:
         if z is None:
-            z = grouped_linear(act, da, ends, use_cute=True)
-        y = y + project_down_lora(z, db.to(x.dtype))
+            z = grouped_linear(act, da, lora_ends, use_cute=True)
+        if adapter_ends is not None:
+            return y + shared_adapter_linear(z, db, F.pad(adapter_ends, (1, 0)))
+        y = y + project_down_lora(z, db)
     return y

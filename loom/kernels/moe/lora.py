@@ -59,9 +59,12 @@ def pad_shared(shared: Tensor, padding: int, *, gated: bool) -> Tensor:
 
 
 def expert_factors(
-    factors: tuple[Tensor, ...], padding: int
+    factors: tuple[Tensor, ...], padding: int, dtype: torch.dtype
 ) -> tuple[Tensor | None, Tensor, Tensor, Tensor]:
-    """Align the remaining projections without padding the master weights."""
+    """Align expert factors and place stacked adapters in (expert, adapter) order.
+
+    Keep shared down-B in its original dtype for the reduction across experts.
+    """
     gate_b = factors[1] if len(factors) == 6 else None
     _, up_b, down_a, down_b = factors[-4:]
     if padding:
@@ -70,6 +73,20 @@ def expert_factors(
         up_b = F.pad(up_b, (0, padding))
         down_a = F.pad(down_a, (0, 0, 0, padding))
         down_b = F.pad(down_b, (0, padding))
+    if down_b.ndim == 3:
+
+        def expert_major(w: Tensor) -> Tensor:
+            return (
+                w.transpose(0, 1)
+                .to(dtype, memory_format=torch.contiguous_format)
+                .flatten(0, 1)
+            )
+
+        if gate_b is not None:
+            gate_b = expert_major(gate_b)
+        up_b, down_a = expert_major(up_b), expert_major(down_a)
+    else:
+        down_a, down_b = down_a.to(dtype), down_b.to(dtype)
     return gate_b, up_b, down_a, down_b
 
 

@@ -159,7 +159,7 @@ class NativePeerWeight:
     native_blockscaled = True
 
     def pack_rows(self, x: Tensor, cu: Tensor) -> PackedRows:
-        """Pack activations once for local, scattered or replayed projections."""
+        """Pack activations once for forward and optional replay."""
         from ...blockscaled.mx_rows import cast_mxfp4_rows
         from ...blockscaled.rows import cast_mxfp8_rows, cast_nvfp4_rows
 
@@ -211,22 +211,31 @@ class NativePeerWeight:
             cu=cu,
         ).operand()
 
-    def project_adjoint(
+    def adjoint_operands(
         self, grad: Tensor | tuple[Tensor, Tensor], cu: Tensor
-    ) -> Tensor:
-        """Project BF16 gradients or the MXFP8 rows produced by a fused backward."""
-        from ...blockscaled.mxfp8 import operand
+    ) -> tuple[PackedRows, BlockScaledOperand]:
+        """Use the fused activation gradient when it already has MXFP8 scales."""
         from ...blockscaled.rows import cast_mxfp8_rows
-        from ...quack import gemm
 
         if isinstance(grad, Tensor):
-            if not grad.size(0):
-                return grad.new_empty((0, self.shape[-1]))
             grad = cast_mxfp8_rows(
                 grad.contiguous(), cu, rounding=self.activation_rounding()
             )
-        weight = self.materialize_adjoint(cu=cu)
-        return gemm(operand(*grad, -1), weight, cu_seqlens_m=cu, tuned=False)
+        return (*grad, None), self.materialize_adjoint(cu=cu)
+
+    def project_adjoint(
+        self,
+        grad: Tensor | tuple[Tensor, Tensor],
+        cu: Tensor,
+    ) -> Tensor:
+        """Project BF16 gradients or the MXFP8 rows produced by a fused backward."""
+        from ...blockscaled.mxfp8 import operand
+        from ...quack import gemm
+
+        if isinstance(grad, Tensor) and not grad.size(0):
+            return grad.new_empty((0, self.shape[-1]))
+        (q, scales, _), weight = self.adjoint_operands(grad, cu)
+        return gemm(operand(q, scales, -1), weight, cu_seqlens_m=cu, tuned=False)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -247,47 +256,3 @@ class NativePeerWeight:
         """Inputs are BF16 [routed rows, K] and int32 E+1 cumulative row offsets."""
         validate_projection_inputs(x, cu, self.shape, self.device)
         return _NativeProjection.apply(x, cu, self)
-
-
-class _LocalGateCtx(FunctionCtx[Tensor, Tensor | None, Tensor, Tensor]):
-    load_bank: Callable[[], NativePeerWeight]
-    topk: int
-    activation: str
-
-
-class LocalGateActivation(Function):
-    """Dispatch low-bit activations and encode the gate adjoint without BF16 intermediates."""
-
-    @staticmethod
-    def forward(
-        ctx: _LocalGateCtx,
-        x: Tensor,
-        order: Tensor,
-        inverse: Tensor,
-        cu: Tensor,
-        bank: NativePeerWeight,
-        topk: int,
-        activation: str,
-        save: DType,
-    ) -> Tensor:
-        from ..peer.gate import local_gate_up
-        from ..recompute import activate_and_save
-
-        pre = local_gate_up(x.contiguous(), order, cu, bank, topk)
-        act, saved, scales = activate_and_save(pre, None, None, activation, save)
-        ctx.save_for_backward(saved, scales, cu, inverse)
-        ctx.load_bank, ctx.topk, ctx.activation = bank.for_backward(), topk, activation
-        return act
-
-    @staticmethod
-    def backward(ctx: _LocalGateCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        from ...activation.gated_mxfp8_backward import launch_gated_backward
-        from ..routing.gather import gather_sum
-
-        pre, scales, cu, inverse = ctx.saved_tensors
-        bank = ctx.load_bank()
-        packed = launch_gated_backward(
-            pre, scales, grad, cu, ctx.activation, bank.activation_rounding()
-        )
-        dx = bank.project_adjoint(packed, cu)
-        return (gather_sum(dx, inverse, ctx.topk),) + (None,) * 7

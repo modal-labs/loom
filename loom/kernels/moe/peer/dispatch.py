@@ -1,20 +1,117 @@
-"""Grouped gate/up GEMMs that leave room for concurrent peer transfers."""
+"""Gather BF16 or packed inputs for gate/up and return gradients to token owners."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
 
 from loom.numerics import DType
 
+from ...blockscaled.mx_rows import pack_mx_rows
+from ...blockscaled.rows import pack_nvfp4_rows
 from ...triton_utils import blocked_scale_offset, next_power_of_2
+from ..routing.gather import gather_sum, sum_gradients
+from ..routing.rows import ExpertRoutes
 from ..weights.blockscaled import NativePeerWeight
-from .nvlink import PeerPlan
-from .pipeline import DEFAULT_GATE_CHUNK_ROWS, stage_waves
-from .projection import PackedRows
-from .projection import project as project_rows
-from .rows import pack_source_rows, record_layout
+from .nvlink import PeerPlan, gather_rows
+from .pipeline import DEFAULT_GATE_CHUNK_ROWS, project_waves, stage_waves
+from .projection import PackedRows, project, scatter
+
+if TYPE_CHECKING:
+    from .native import NativePeerPlan
+
+
+def dispatch_bf16(
+    x: Tensor,
+    low: Tensor | None,
+    routes: ExpertRoutes,
+    cu: Tensor,
+    bank: Tensor,
+    bias: Tensor | None,
+) -> tuple[Tensor, Tensor | None, Tensor]:
+    """Gather BF16 inputs in waves and overlap each projection with the next gather."""
+    source, topk, plan = routes.source, routes.topk, routes.peer
+    assert plan is not None
+    route = plan.route
+    if low is not None:
+        main = torch.cuda.current_stream(x.device)
+        main.wait_stream(plan.projection_stream)
+        low.record_stream(main)
+    route.stage(x, extra=low)
+    rows, local_low, waves = gather_rows(
+        x, low, source, topk, route, cu if plan.gate_chunk_rows else None
+    )
+    weight = bank.mT
+
+    def project_chunk(chunk: Tensor, offsets: Tensor, out: Tensor) -> None:
+        project(
+            chunk,
+            weight,
+            offsets,
+            out,
+            bias=bias,
+            chunk_rows=chunk.size(0) if waves is not None else None,
+        )
+
+    if waves is not None:
+        pre = project_waves(rows, weight.size(-1), waves, project_chunk)
+    else:
+        pre = x.new_empty((rows.size(0), weight.size(-1)))
+        project_chunk(rows, cu, pre)
+    return pre, local_low if low is not None else None, rows
+
+
+def record_layout(k: int, fmt: DType) -> tuple[int, int, int]:
+    """Bytes of codes, values per scale, and padded byte stride per source row."""
+    alignment = 32 if k < 64 else 128
+    codes = k if fmt == DType.MXFP8 else k // 2
+    sf_vec = 16 if fmt == DType.NVFP4 else 32
+    payload = codes + k // sf_vec + (4 if fmt == DType.NVFP4 else 0)
+    return codes, sf_vec, (payload + alignment - 1) // alignment * alignment
+
+
+def pack_source_rows(
+    x: Tensor,
+    fmt: DType,
+    route: PeerPlan | None = None,
+    *,
+    mxfp8_training: bool = False,
+) -> Tensor:
+    """Write local records or publish into the peer buffer's hidden-state region."""
+    m, k = x.shape
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not k
+        or k % 32
+    ):
+        raise ValueError("expected contiguous BF16 tokens with width divisible by 32")
+    _, _, stride = record_layout(k, fmt)
+    if route is None:
+        records = x.new_empty((m, stride), dtype=torch.uint8)
+    else:
+        records = route.buffers[0][0].view(torch.uint8)
+        if (
+            records.device != x.device
+            or m > route.max_rows
+            or m * stride > min(records.nbytes, 2 * route.max_rows * k)
+        ):
+            raise ValueError("insufficient peer storage for packed source tokens")
+    if not m:
+        return records
+    if fmt in (DType.MXFP4, DType.MXFP8):
+        fp8 = fmt == DType.MXFP8
+        pack_mx_rows(x, records, stride, fp8=fp8, training=fp8 and mxfp8_training)
+    elif fmt == DType.NVFP4:
+        pack_nvfp4_rows(x, records, stride)
+    else:
+        raise ValueError(f"unsupported source row format {fmt}")
+    return records
 
 
 @triton.jit
@@ -81,12 +178,12 @@ def _gather_packed(
 
 
 def _stage(
-    source: torch.Tensor,
-    cu: torch.Tensor,
+    source: Tensor,
+    cu: Tensor,
     bank: NativePeerWeight,
-    pointers: torch.Tensor,
+    pointers: Tensor,
     topk: int,
-    local_low: torch.Tensor | None = None,
+    local_low: Tensor | None = None,
     low_offset: int = 0,
     *,
     local: bool = False,
@@ -146,34 +243,67 @@ def _stage(
     return q.view(dtype), scales.view(sf_dtype), outer
 
 
-def local_gate_up(
-    x: torch.Tensor,
-    order: torch.Tensor,
-    cu: torch.Tensor,
+def dispatch_packed(
+    x: Tensor,
+    low: Tensor | None,
+    routes: ExpertRoutes,
+    cu: Tensor,
     bank: NativePeerWeight,
-    topk: int,
-) -> torch.Tensor:
-    """Encode once per token and gather compressed rows in expert order."""
-    records = pack_source_rows(x, bank.activation_format)
-    operands = _stage(order, cu, bank, records, topk, local=True)
-    out = x.new_empty((order.numel(), bank.shape[1]))
-    project_rows(operands, bank.forward_operand, cu, out)
-    return out
+    bias: Tensor | None,
+    *,
+    mxfp8_training: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """Pack each token once and gather its expert rows locally or over NVLink."""
+    source, topk, plan = routes.source, routes.topk, routes.peer
+    route = plan.route if plan is not None else None
+    if route is not None:
+        route.synchronize()
+    records = pack_source_rows(
+        x.contiguous(), bank.activation_format, route, mxfp8_training=mxfp8_training
+    )
+    if plan is None:
+        operands = _stage(source, cu, bank, records, topk, local=True)
+        out = x.new_empty((source.numel(), bank.shape[1]))
+        project(operands, bank.forward_operand, cu, out, bias=bias)
+        return out, low
+
+    assert route is not None
+    local_low = None
+    if low is not None:
+        main = torch.cuda.current_stream(x.device)
+        main.wait_stream(plan.projection_stream)
+        low.record_stream(main)
+        offset = route.max_rows * plan.hidden
+        route.buffers[0][0][offset : offset + low.numel()].copy_(low.reshape(-1))
+        local_low = low.new_empty((source.numel(), low.size(1)))
+    route.synchronize()
+    pre = gather_gate_up(
+        source,
+        cu,
+        bank,
+        route,
+        plan.topk,
+        local_low=local_low,
+        bias=bias,
+        gather_stream=plan.projection_stream,
+        chunk_rows=plan.gate_chunk_rows,
+    )
+    return pre, local_low
 
 
 @torch.no_grad()
 def gather_gate_up(
-    source: torch.Tensor,
-    cu: torch.Tensor,
+    source: Tensor,
+    cu: Tensor,
     bank: NativePeerWeight,
     route: PeerPlan,
     topk: int,
     *,
-    local_low: torch.Tensor | None = None,
-    bias: torch.Tensor | None = None,
+    local_low: Tensor | None = None,
+    bias: Tensor | None = None,
     gather_stream: torch.cuda.Stream | None = None,
     chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS,
-) -> torch.Tensor:
+) -> Tensor:
     """Gather source-owned records into QuACK operands and multiply on the caller stream.
 
     If a gather stream is supplied, W13 consumes each completed row chunk on the caller
@@ -226,7 +356,7 @@ def gather_gate_up(
     if not m:
         return out
 
-    def gather(rows: slice, local: torch.Tensor) -> PackedRows:
+    def gather(rows: slice, local: Tensor) -> PackedRows:
         return _stage(
             source[rows],
             local,
@@ -239,15 +369,13 @@ def gather_gate_up(
 
     with torch.cuda.device(source.device):
         if gather_stream is None or chunk_rows is None or m <= chunk_rows:
-            project_rows(
-                gather(slice(None), cu), bank.forward_operand, cu, out, bias=bias
-            )
+            project(gather(slice(None), cu), bank.forward_operand, cu, out, bias=bias)
             return out
 
         consumer = torch.cuda.current_stream(source.device)
         for wave, operands in stage_waves(cu, m, chunk_rows, gather_stream, gather):
             consumer.wait_event(wave.ready)
-            project_rows(
+            project(
                 operands,
                 bank.forward_operand,
                 wave.cu,
@@ -259,3 +387,31 @@ def gather_gate_up(
                 if tensor is not None:
                     tensor.record_stream(consumer)
     return out
+
+
+def return_gate_grad(
+    grad: Tensor,
+    cu: Tensor,
+    source: Tensor,
+    bank: Tensor | NativePeerWeight,
+    plan: NativePeerPlan,
+    dlow: Tensor | None = None,
+    scales: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None]:
+    """Return BF16 or frozen expert gradients, including any LoRA features."""
+    if isinstance(bank, NativePeerWeight):
+        inputs, adjoint = bank.adjoint_operands(
+            grad if scales is None else (grad, scales), cu
+        )
+        out = scatter(inputs, adjoint, cu, source, plan, low=dlow)
+        del inputs, adjoint
+    else:
+        out = scatter(grad, bank, cu, source, plan, low=dlow)
+    dx = gather_sum(out, None, plan.topk)
+    if dlow is None:
+        return dx, None
+    slots = out.size(0)
+    route = plan.route
+    offset = route.max_rows * plan.hidden
+    low = route.buffers[0][0][offset : offset + slots * dlow.size(1)]
+    return dx, sum_gradients(low.view(slots, -1), plan.topk)
