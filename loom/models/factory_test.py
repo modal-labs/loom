@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from .factory import PRESETS, build_model
-from .moe import ExpertBank
+
+
+def test_presets_do_not_import_decoders() -> None:
+    # Data preparation needs tokenizer metadata on machines without Triton.
+    # Start fresh since other tests import the models during collection.
+    code = """
+import sys
+from loom.models import PRESETS
+
+assert PRESETS
+assert not any(m.startswith("loom.models.") and m.endswith(".model") for m in sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_build_uses_the_registered_preset() -> None:
@@ -71,6 +85,8 @@ def test_local_preset_records_directory_without_hub_revision(
     "name", [name for name, preset in PRESETS.items() if preset.has_experts]
 )
 def test_default_lora_adapts_all_routed_experts(name: str) -> None:
+    from .moe import ExpertBank
+
     model = build_model(name, device="meta", lora_rank=8)
     banks = [m for m in model.modules() if isinstance(m, ExpertBank)]
     assert banks and all(bank.expert_lora is not None for bank in banks)
