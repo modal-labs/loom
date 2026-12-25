@@ -1,4 +1,4 @@
-"""GPT-OSS presets, training backends and expert routing diagnostics."""
+"""GPT-OSS decoder, training backends and expert routing diagnostics."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from torch import Tensor, nn
 from transformers import GptOssConfig
 
 from loom.flops import FlopBatch, FlopCount
-from loom.hardware import require_training_gpu
 from loom.layers.gqa import RotaryEmbedding
 from loom.layers.head import head_flops
 from loom.layers.linear import Linear, replay_lora_inputs
@@ -19,45 +18,16 @@ from loom.layers.moe import gated_moe_flops
 from loom.layers.transformer import PreNormLayer, attention_flops
 from loom.train import ActivationCheckpointing, TrainingConfig
 
-from ..base import run_layer
+from ..base import initialize_decoder, run_layer, tie_decoder_weights
 from ..moe import RoutedModel
-from ..snapshot import (
-    initialize_decoder,
-    load_decoder_weights,
-    tie_decoder_weights,
-)
+from ..snapshot import load_decoder_weights
 from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from loom.engine import PackedDocuments
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, Parallelism
-
-
-def gpt_oss_config(name: str) -> GptOssConfig:
-    from .checkpoint import PRESETS
-
-    if (preset := PRESETS.get(name)) is None:
-        raise ValueError(f"Unknown GPT-OSS model {name!r}")
-    # Both releases share the same attention, expert widths and YaRN settings.
-    return GptOssConfig(
-        num_hidden_layers=preset.num_hidden_layers,
-        num_local_experts=preset.num_local_experts,
-        num_experts_per_tok=4,
-        router_aux_loss_coef=0.9,
-        hidden_size=2880,
-        intermediate_size=2880,
-        vocab_size=201088,
-        head_dim=64,
-        num_attention_heads=64,
-        num_key_value_heads=8,
-        pad_token_id=199999,
-        eos_token_id=200002,
-        use_cache=False,
-    )
+    from loom.parallelism import ContextShard
 
 
 class GptOssBackbone(nn.Module):
@@ -251,38 +221,3 @@ def configure_gpt_oss_training(
             expert_grad_rounding=expert_grad_rounding,
         )
     )
-
-
-def build_gpt_oss(
-    name: str,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    train_base: bool = True,
-    parallelism: Parallelism | None = None,
-    directory: Path | None = None,
-) -> GptOss:
-    device = torch.device(device)
-    if device.type != "meta":
-        require_training_gpu(device)
-    config = gpt_oss_config(name)
-    if weights == "pretrained":
-        from .checkpoint import PRESETS, load_pretrained
-
-        preset = PRESETS[name]
-        model = load_pretrained(
-            preset,
-            device,
-            dtype,
-            train_base=train_base,
-            parallelism=parallelism,
-            directory=directory,
-        )
-        model.base_model_name_or_path = (
-            str(directory) if directory else preset.checkpoint
-        )
-        if directory is None:
-            model.base_model_revision = preset.revision
-        return model
-    return GptOss(config, device=device, dtype=dtype)

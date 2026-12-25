@@ -8,17 +8,12 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.block_scaled_tensor import BlockScaledTensor
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 from loom.layers.moe_config import MoEActivation
-from loom.numerics import DType
 
 from ..moe import ExpertBank
 
 if TYPE_CHECKING:
-    from safetensors import safe_open
-
     from .checkpoint import Inkling2Config
 
 
@@ -101,52 +96,6 @@ class MoE(nn.Module):
             activation=MoEActivation.SOFTCAPPED_SWIGLU,
             zero=True,
         )
-
-    def checkpoint_projections(self) -> dict[str, nn.Parameter]:
-        return {
-            "w13_weight": self.experts.gate_up_proj,
-            "w2_weight": self.experts.down_proj,
-        }
-
-    def load_experts(self, reader: safe_open, prefix: str) -> None:
-        """Read only the local rows. Small can split W13 and W2 across files."""
-        if self.experts.moe_plan is not None:
-            raise RuntimeError(
-                "load frozen experts before preparing their GEMM operands"
-            )
-
-        def rows(key: str) -> Tensor:
-            stored = reader.get_slice(key)
-            if stored.get_shape()[0] != self.gate.weight.size(0):
-                raise ValueError(f"unexpected expert count for {key}")
-            return stored[slice(*self.experts.expert_range)]
-
-        keys = set(reader.keys())
-        for name, target in self.checkpoint_projections().items():
-            key = f"{prefix}.{name}"
-            if key not in keys:
-                continue
-            assert isinstance(target, BlockScaledTensor)
-            nvfp4 = target.format == DType.NVFP4
-            packed = InklingPackedWeight.from_checkpoint(
-                target.format,
-                rows(key),
-                rows(f"{key}_scale"),
-                amax=rows(f"{key}_amax") if nvfp4 else None,
-                outer_scale_denominator=reader.get_tensor(
-                    f"{key}_outer_scale_denominator"
-                )
-                if nvfp4
-                else None,
-            )
-            target.copy_(
-                BlockScaledTensor(
-                    packed.values,
-                    packed.block_scales,
-                    packed.expert_scales,
-                    format=target.format,
-                )
-            )
 
     def forward(self, x: Tensor, pass_index: int = 0) -> Tensor:
         if self.experts.moe_plan is None:

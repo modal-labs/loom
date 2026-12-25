@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     )
 
     from loom import Microbatch, Trainer
+    from loom.models.base import BuildOptions
     from loom.models.gpt_oss import GptOss
     from loom.models.mistral5.checkpoint import Mistral5Config
     from loom.models.qwen3 import Qwen3
@@ -124,14 +125,15 @@ def small_muse_glimmer_config() -> MuseGlimmerTextConfig:
 def use_small_gpt_oss() -> Generator[None]:
     from loom.kernels.attention._testing import reference_attention
     from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.checkpoint import GptOssPreset
 
-    def build(
-        name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
-    ) -> GptOss:
-        assert name == "gpt-oss-20b" and weights == "random"
-        return GptOss(small_gpt_oss_config(), device=device, dtype=dtype)
+    def build(preset: GptOssPreset, options: BuildOptions) -> GptOss:
+        assert preset.checkpoint == "openai/gpt-oss-20b" and options.weights == "random"
+        return GptOss(
+            small_gpt_oss_config(), device=options.device, dtype=options.dtype
+        )
 
-    with patch("loom.models.gpt_oss.build_gpt_oss", build), reference_attention():
+    with patch.object(GptOssPreset, "build", build), reference_attention():
         yield
 
 

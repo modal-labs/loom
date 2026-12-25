@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import cached_property
@@ -11,11 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.multimodal import ImageFeatures
+
+from .snapshot import WeightIndex
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -75,8 +75,14 @@ class VisionCheckpoint:
         return json.loads(self.path("config.json").read_text())
 
     @cached_property
+    def index(self) -> WeightIndex:
+        # A standalone encoder only needs the shards containing vision tensors.
+        return WeightIndex(self.path, index_name=self.preset.weight_index)
+
+    @property
     def weight_map(self) -> dict[str, str]:
-        return json.loads(self.path(self.preset.weight_index).read_text())["weight_map"]
+        assert self.index.weight_map is not None
+        return self.index.weight_map
 
     def load(
         self,
@@ -84,17 +90,11 @@ class VisionCheckpoint:
         device: torch.device | str,
         dtype: torch.dtype = torch.bfloat16,
     ) -> dict[str, Tensor]:
-        shards: dict[str, list[str]] = defaultdict(list)
-        for key in keys:
-            if key not in self.weight_map:
-                raise ValueError(f"Missing vision tensor {key}")
-            shards[self.weight_map[key]].append(key)
-        state = {}
-        for shard, names in shards.items():
-            with safe_open(self.path(shard), framework="pt", device="cpu") as reader:
-                for key in names:
-                    state[key] = reader.get_tensor(key).to(device=device, dtype=dtype)
-        return state
+        return {
+            key: reader.get_tensor(key).to(device=device, dtype=dtype)
+            for reader, names in self.index.shards(keys)
+            for key in names
+        }
 
     def visual(
         self, device: torch.device | str, config: PretrainedConfig | None = None

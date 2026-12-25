@@ -2,37 +2,30 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor, nn
 
-from loom.block_scaled_tensor import BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
-from loom.hardware import require_training_gpu
 from loom.layers.head import head_flops
 from loom.layers.linear import linear_flops
 from loom.layers.moe import gated_moe_flops
 from loom.layers.transformer import attention_flops
 from loom.numerics import DType
-from loom.parallelism import owned_expert_range
 
 from ..moe import RoutedModel
-from ..snapshot import prepare_snapshot
-from .checkpoint import IMAGE_TOKEN_ID, PRESETS, Inkling2Config
+from .checkpoint import IMAGE_TOKEN_ID, Inkling2Config
 from .decoder import Decoder, _Layer
-from .moe import MoE
 
 if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.layers.linear import LoRALinear
     from loom.layers.moe import MoEWorkspace
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, Parallelism
+    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -187,80 +180,3 @@ class Inkling2(RoutedModel):
                 count += moe
                 grad = bool(moe.backward)
         return count + head_flops(batch, h, self.vocab_size, grad)
-
-
-@torch.no_grad()
-def load_weights(model: Inkling2, directory: Path) -> None:
-    """Stream just the text stack and locally owned expert rows from the pinned shards."""
-    from safetensors import safe_open
-
-    index = json.loads((directory / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
-    dense = {
-        key: p
-        for key, p in model.named_parameters()
-        if not isinstance(p, BlockScaledTensor)
-    }
-    projections = [
-        f"{prefix}.experts.{name}"
-        for prefix, module in model.named_modules()
-        if isinstance(module, MoE)
-        for name in module.checkpoint_projections()
-    ]
-    by_shard: dict[str, list[str]] = {}
-    for key in (*dense, *projections):
-        if key not in index:
-            raise ValueError(f"Missing Inkling 2 checkpoint parameter {key}")
-        by_shard.setdefault(index[key], []).append(key)
-    for shard, keys in by_shard.items():
-        if Path(shard).name != shard:
-            raise ValueError(f"Invalid Inkling 2 shard name: {shard}")
-        with safe_open(directory / shard, framework="pt", device="cpu") as reader:
-            if not set(keys).issubset(reader.keys()):
-                raise ValueError(f"Incomplete Inkling 2 checkpoint shard: {shard}")
-            for key in keys:
-                if key not in dense:
-                    continue
-                value = reader.get_tensor(key)
-                if value.shape != dense[key].shape or value.dtype != dense[key].dtype:
-                    raise ValueError(
-                        f"Wrong Inkling 2 tensor shape or dtype for {key}: {value.shape} {value.dtype}"
-                    )
-                dense[key].copy_(value)
-            for prefix in {k.rsplit(".", 1)[0] for k in keys if k not in dense}:
-                mlp = model.get_submodule(prefix.removesuffix(".experts"))
-                assert isinstance(mlp, MoE)
-                mlp.load_experts(reader, prefix)
-
-
-def build_inkling2(
-    name: str,
-    device: torch.device,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    parallelism: Parallelism | None = None,
-    directory: Path | None = None,
-) -> Inkling2:
-    if dtype != torch.bfloat16:
-        raise ValueError("Inkling 2 uses BF16 activations")
-    if parallelism and parallelism.efsdp > 1:
-        raise ValueError("Inkling 2 requires unsharded local expert banks")
-    if device.type != "meta":
-        require_training_gpu(device)
-        if weights != "pretrained":
-            raise ValueError("Inkling 2 requires --weights pretrained")
-    preset = PRESETS[name]
-    interval = owned_expert_range(preset.config.n_routed_experts, parallelism)
-    previous = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(dtype)
-        with torch.device("meta"):
-            model = Inkling2(preset.config, expert_range=interval)
-    finally:
-        torch.set_default_dtype(previous)
-    if snapshot := prepare_snapshot(model, preset, device, directory):
-        model.to_empty(device=device)
-        load_weights(model, snapshot)
-    return model

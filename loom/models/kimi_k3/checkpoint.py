@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from functools import partial
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import KimiK3
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -55,6 +60,19 @@ class KimiPreset(ModelPreset):
     has_experts = True
     custom_tokenizer = True
     config: KimiConfig
+
+    def build(self, options: BuildOptions) -> KimiK3:
+        from .loader import load_weights
+        from .model import KimiK3
+
+        layout = options.parallelism
+        return build_pretrained(
+            self,
+            options,
+            lambda: KimiK3(self.config, options.expert_range(self.config.num_experts)),
+            partial(load_weights, stage_dense=layout is not None and layout.fsdp > 1),
+            require_blackwell=True,
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

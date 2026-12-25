@@ -148,7 +148,7 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     torch.testing.assert_close(loaded(ids), stock(ids).logits)
 
     with (
-        patch("loom.models.qwen3.model.require_training_gpu"),
+        patch("loom.models.qwen3.checkpoint.require_training_gpu"),
         patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
     ):
         model = build_model(

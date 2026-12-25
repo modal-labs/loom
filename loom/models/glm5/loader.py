@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -11,16 +9,13 @@ import torch
 from torch import Tensor
 
 from loom.block_scaled_tensor import BlockScaledTensor
-from loom.hardware import require_training_gpu
 from loom.numerics import DType
-from loom.parallelism import owned_expert_range
 
+from .. import snapshot
 from ..moe import ExpertBank
-from ..snapshot import prepare_snapshot
-from .checkpoint import Glm5Preset
 
 if TYPE_CHECKING:
-    from loom.parallelism import Parallelism
+    from safetensors import safe_open
 
     from .model import Glm5
 
@@ -75,62 +70,17 @@ def _decode_fp8(src: Tensor, scale: Tensor, dest: Tensor) -> None:
 
 @torch.no_grad()
 def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
-    from safetensors import safe_open
-
-    index = json.loads((directory / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
+    index = snapshot.WeightIndex(directory)
     model.to_empty(device=device)
-    shards: dict[str, dict[str, Tensor]] = defaultdict(dict)
-    for name, dest in _destinations(model).items():
-        shard = index[name]
-        if not shard or Path(shard).name != shard:
-            raise ValueError(f"Invalid GLM checkpoint shard {shard!r}")
-        shards[shard][name] = dest
-    for shard, parts in shards.items():
-        with safe_open(directory / shard, framework="pt", device="cpu") as reader:
-            for name, dest in parts.items():
-                src = reader.get_tensor(name)
-                if src.shape != dest.shape:
-                    raise ValueError(f"Invalid GLM tensor shape for {name}")
-                if src.dtype == dest.dtype:
-                    dest.copy_(src)
-                elif src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
-                    scale = reader.get_tensor(name + "_scale_inv")
-                    _decode_fp8(src.to(device), scale.to(device), dest)
-                else:
-                    raise ValueError(
-                        f"Invalid GLM tensor dtype for {name}: {src.dtype}"
-                    )
 
+    def read(reader: safe_open, key: str, dest: Tensor) -> Tensor:
+        src = reader.get_tensor(key)
+        if src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
+            if src.shape != dest.shape:
+                raise ValueError(f"Invalid GLM tensor shape for {key}")
+            scale = reader.get_tensor(key + "_scale_inv")
+            _decode_fp8(src.to(device), scale.to(device), dest)
+            return dest
+        return src
 
-def build_glm5(
-    preset: Glm5Preset,
-    device: torch.device,
-    dtype: torch.dtype,
-    weights: str,
-    parallelism: Parallelism | None,
-    directory: Path | None = None,
-    *,
-    full_finetuning: bool = False,
-) -> Glm5:
-    from .model import Glm5
-
-    if dtype != torch.bfloat16:
-        raise ValueError("GLM-5 requires BF16 activations")
-    if device.type != "meta":
-        if weights != "pretrained":
-            raise ValueError("GLM-5 requires pretrained weights")
-        if require_training_gpu(device) != "blackwell":
-            raise ValueError("GLM-5 requires Blackwell for sparse attention indexing")
-    c = preset.config(full_finetuning=full_finetuning)
-    previous = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(dtype)
-        with torch.device("meta"):
-            model = Glm5(c, owned_expert_range(c.n_routed_experts, parallelism))
-    finally:
-        torch.set_default_dtype(previous)
-    if snapshot := prepare_snapshot(model, preset, device, directory):
-        load_weights(model, snapshot, device)
-    return model.requires_grad_(False)
+    index.load(_destinations(model), read=read)

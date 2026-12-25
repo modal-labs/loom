@@ -13,8 +13,8 @@ from loom._testing import small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.models import build_model
 from loom.models.gpt_oss import GptOss
-from loom.models.gpt_oss.checkpoint import load_packed_snapshot
 from loom.models.gpt_oss.experts import make_experts
+from loom.models.gpt_oss.loader import load_packed_snapshot
 from loom.models.gpt_oss.metrics import resident_projection_bytes
 from loom.train import TrainingConfig
 
@@ -226,7 +226,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     ids = torch.tensor([[1, 3, 5]])
     torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
     with (
-        patch("loom.models.gpt_oss.model.require_training_gpu"),
+        patch("loom.models.gpt_oss.checkpoint.require_training_gpu"),
         patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
     ):
         loaded = build_model(
@@ -271,9 +271,9 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
 
     # Full fine-tuning decodes only those same experts, including their biases.
     with (
-        patch("loom.models.gpt_oss.model.require_training_gpu"),
+        patch("loom.models.gpt_oss.checkpoint.require_training_gpu"),
         patch(
-            "loom.models.gpt_oss.checkpoint.owned_expert_range",
+            "loom.models.base.owned_expert_range",
             return_value=(start, end),
         ),
     ):

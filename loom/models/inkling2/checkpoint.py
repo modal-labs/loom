@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 
 from loom.numerics import DType
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import Inkling2
 
 IMAGE_TOKEN_ID = 200054  # <|unused_200054|> in the checkpoint's chat template
 
@@ -90,6 +95,22 @@ class Inkling2Preset(ModelPreset):
     config: Inkling2Config
 
     has_experts = True
+
+    def build(self, options: BuildOptions) -> Inkling2:
+        from .loader import load_weights
+        from .model import Inkling2
+
+        if options.parallelism and options.parallelism.efsdp > 1:
+            raise ValueError("Inkling 2 requires unsharded local expert banks")
+        return build_pretrained(
+            self,
+            options,
+            lambda: Inkling2(
+                self.config,
+                expert_range=options.expert_range(self.config.n_routed_experts),
+            ),
+            load_weights,
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

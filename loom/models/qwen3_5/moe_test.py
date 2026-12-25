@@ -8,7 +8,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from .loader import _load_projection
+from .loader import _read_projection
 from .moe import SparseMoE
 
 
@@ -38,7 +38,8 @@ def test_qwen_sparse_checkpoint_and_gradients(tmp_path: Path) -> None:
     with safe_open(path, framework="pt") as reader:
         for name in reader.keys():
             for bank in (layer.experts, shard):
-                _load_projection(bank, reader, name, torch.device("cpu"))
+                data = _read_projection(bank, reader, name, torch.device("cpu"))
+                setattr(bank, name, torch.nn.Parameter(data))
             torch.testing.assert_close(
                 getattr(shard, name), getattr(layer.experts, name)[2:]
             )

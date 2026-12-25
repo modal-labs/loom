@@ -21,7 +21,7 @@ class Qwen4MoePreset(HybridPreset):
     has_experts = True
     tokenizer_subfolder = "tokenizer-compat"
 
-    def build(self, parallelism: Parallelism | None) -> Qwen4Moe:
+    def create(self, parallelism: Parallelism | None) -> Qwen4Moe:
         from .model import Qwen4Moe
 
         config = self.config()

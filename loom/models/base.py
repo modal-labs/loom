@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -20,7 +21,9 @@ from ..layers.adapter_routing import (
     use_adapter_routing,
 )
 from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
+from ..layers.linear import Linear
 from ..numerics import DType
+from ..parallelism import Parallelism, owned_expert_range
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
 if TYPE_CHECKING:
@@ -33,6 +36,35 @@ if TYPE_CHECKING:
     from loom.multimodal import ImageBatch
     from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
+
+    from .gpt_oss.model import GptOss
+    from .qwen3.model import Qwen3
+
+
+def initialize_decoder(model: Qwen3 | GptOss, dtype: torch.dtype) -> None:
+    config = model.backbone.config
+    if config.attention_dropout:
+        raise ValueError("Loom attention requires zero dropout")
+    model.pad_token_id = config.pad_token_id or 0
+    model.vocab_size = config.vocab_size
+    model.max_seq_len = config.max_position_embeddings
+    model.lm_head = Linear(
+        config.hidden_size, config.vocab_size, bias=False, dtype=dtype
+    )
+    for module in model.modules():
+        if isinstance(module, (Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, std=config.initializer_range)
+            if isinstance(module, Linear) and module.bias is not None:
+                nn.init.zeros_(module.bias)
+            if isinstance(module, nn.Embedding) and module.padding_idx is not None:
+                nn.init.zeros_(module.weight[module.padding_idx])
+
+    model.tie_weights()
+
+
+def tie_decoder_weights(model: Qwen3 | GptOss) -> None:
+    if model.backbone.config.tie_word_embeddings:
+        model.lm_head.weight = model.backbone.embed_tokens.weight
 
 
 def run_layer(
@@ -72,8 +104,23 @@ def run_layer(
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BuildOptions:
+    """Inputs shared by preset builders, before attaching any adapters."""
+
+    device: torch.device
+    dtype: torch.dtype = torch.bfloat16
+    weights: str = "random"
+    parallelism: Parallelism | None = None
+    directory: Path | None = None
+    full_finetuning: bool = False
+
+    def expert_range(self, total: int) -> tuple[int, int] | None:
+        return owned_expert_range(total, self.parallelism)
+
+
 @dataclass(frozen=True)
-class ModelPreset:
+class ModelPreset(ABC):
     """Checkpoint identity and capabilities needed before loading its weights."""
 
     checkpoint: str
@@ -83,6 +130,10 @@ class ModelPreset:
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
     supports_mlp_lora: ClassVar[bool] = True
+
+    @abstractmethod
+    def build(self, options: BuildOptions) -> Model:
+        """Construct the base decoder and load the requested weights."""
 
     @property
     def recurrent_chunk_size(self) -> int:

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
-    from .gpt_oss.model import GptOss, gpt_oss_config
+    from .gpt_oss import GptOss, gpt_oss_config
 
     torch.manual_seed(305)
     config = gpt_oss_config("gpt-oss-20b")
