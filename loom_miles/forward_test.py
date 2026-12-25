@@ -15,7 +15,7 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import _FactoryShard
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.context import TokenLayout
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.parallelism import ContextLayout
 from loom.train import (
     ActivationCheckpointing,

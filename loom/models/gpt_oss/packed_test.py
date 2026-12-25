@@ -13,10 +13,10 @@ from loom._testing import random_hf_model, small_gpt_oss_config
 from loom.kernels.moe.weights.blockscaled import prepare_weight
 from loom.models import build_model
 from loom.models._testing import write_snapshot
-from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.experts import make_experts
 from loom.models.gpt_oss.loader import load_packed_snapshot
 from loom.models.gpt_oss.metrics import resident_projection_bytes
+from loom.models.gpt_oss.model import GptOss
 from loom.train import TrainingConfig
 
 if TYPE_CHECKING:

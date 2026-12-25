@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from loom import LoRAConfig
 from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.parallelism import Parallelism
 from loom.train import training_optimizer
 

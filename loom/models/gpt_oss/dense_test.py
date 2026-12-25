@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 from loom.train import TrainingConfig
 
 if TYPE_CHECKING:

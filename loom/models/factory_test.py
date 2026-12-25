@@ -1,17 +1,30 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from .factory import PRESETS, build_model
-from .moe import ExpertBank
+
+
+def test_presets_import_without_triton() -> None:
+    # Data preparation reads tokenizer metadata before building any model.
+    # Start fresh because other tests import Triton during collection.
+    code = """
+import sys
+sys.modules["triton"] = None
+from loom.models import PRESETS
+assert PRESETS
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_build_uses_the_registered_preset() -> None:
-    from .gpt_oss import GptOss
     from .gpt_oss.checkpoint import GptOssPreset
+    from .gpt_oss.model import GptOss
 
     preset = GptOssPreset(
         "test/small", "local", num_hidden_layers=1, num_local_experts=4
@@ -71,6 +84,8 @@ def test_local_preset_records_directory_without_hub_revision(
     "name", [name for name, preset in PRESETS.items() if preset.has_experts]
 )
 def test_default_lora_adapts_all_routed_experts(name: str) -> None:
+    from .moe import ExpertBank
+
     model = build_model(name, device="meta", lora_rank=8)
     banks = [m for m in model.modules() if isinstance(m, ExpertBank)]
     assert banks and all(bank.expert_lora is not None for bank in banks)

@@ -9,7 +9,7 @@ from loom._testing import build_test_gpt_oss
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
-from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.model import GptOss
 
 
 @pytest.mark.parametrize(

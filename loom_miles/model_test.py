@@ -108,7 +108,7 @@ def test_miles_gpt_oss_checkpoints_and_trainable_targets(tmp_path: Path) -> None
 def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
-    from loom.models.qwen3 import Qwen3
+    from loom.models.qwen3.model import Qwen3
     from loom.models.qwen3.model_test import _write_fp8_checkpoint
     from loom_miles.model import _load_policy
 
@@ -158,7 +158,7 @@ def test_miles_qwen3_dense_targets(tmp_path: Path) -> None:
 def test_miles_inkling2_checkpoint_and_rollout_paths(tmp_path: Path) -> None:
     from transformers import AutoConfig
 
-    from loom.models.inkling2 import Inkling2
+    from loom.models.inkling2.model import Inkling2
     from loom.parallelism import Parallelism
     from loom_miles.inkling2 import resolve_targets
     from loom_miles.model import _load, _lora
