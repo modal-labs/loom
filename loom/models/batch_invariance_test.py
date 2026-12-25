@@ -298,6 +298,11 @@ def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) 
             model.precision_metrics(config, pretrained=False)["expert_grad_rounding"]
             == rounding
         )
+        if name == "glm-5.4":
+            shared = model.get_submodule(
+                "model.language_model.layers.0.mlp.shared_experts.up_proj"
+            )
+            assert (shared.grad_key is not None) == (rounding == "stochastic")
 
         def gradients(batch: Microbatch) -> torch.Tensor:
             trainer.zero_grad()

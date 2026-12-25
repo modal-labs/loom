@@ -22,8 +22,8 @@ class DenseMLP(nn.Module):
 
     def __init__(self, hidden: int, intermediate: int) -> None:
         super().__init__()
-        self.w1 = Linear(hidden, intermediate, bias=False)
-        self.w2 = Linear(intermediate, hidden, bias=False)
+        self.w1 = Linear(hidden, intermediate)
+        self.w2 = Linear(intermediate, hidden)
 
     def forward(self, x: Tensor) -> Tensor:
         pre = self.w1(x).reshape(-1, self.w1.out_features)
@@ -73,7 +73,7 @@ class ShortcutMoE(nn.Module):
         self.router_biases = nn.Parameter(
             torch.zeros(c.num_experts, dtype=torch.float32)
         )
-        self.routed_expert_down_proj = Linear(h, d, bias=False)
+        self.routed_expert_down_proj = Linear(h, d)
         self.experts = ExpertBank(
             d,
             c.expert_hidden_dim,
@@ -84,7 +84,7 @@ class ShortcutMoE(nn.Module):
             activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
-        self.routed_expert_up_proj = Linear(d, h, bias=False)
+        self.routed_expert_up_proj = Linear(d, h)
         self.shared_experts = DenseMLP(h, c.expert_hidden_dim)
 
     def forward(

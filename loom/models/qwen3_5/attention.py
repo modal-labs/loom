@@ -62,10 +62,10 @@ class GatedAttention(nn.Module):
         h, d = config.hidden_size, config.head_dim
         q, kv = config.num_attention_heads * d, config.num_key_value_heads * d
         self.head_dim = d
-        self.q_proj = Linear(h, 2 * q, bias=False)
-        self.k_proj = Linear(h, kv, bias=False)
-        self.v_proj = Linear(h, kv, bias=False)
-        self.o_proj = Linear(q, h, bias=False)
+        self.q_proj = Linear(h, 2 * q)
+        self.k_proj = Linear(h, kv)
+        self.v_proj = Linear(h, kv)
+        self.o_proj = Linear(q, h)
         self.q_norm = RMSNorm(d, config.rms_norm_eps)
         self.k_norm = RMSNorm(d, config.rms_norm_eps)
 

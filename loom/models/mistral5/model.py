@@ -101,7 +101,7 @@ class Mistral5(RoutedModel):
         )
         self.wide_residual_readout = Readout()
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False, fp32_output=True)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size, fp32_output=True)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)

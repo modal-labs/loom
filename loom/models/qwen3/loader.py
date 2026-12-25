@@ -5,12 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
-from torch import nn
 from transformers import Qwen3Config
-
-from loom.block_scaled_tensor import BlockScaledTensor
-from loom.layers.linear import FP8BlockLinear
-from loom.numerics import DType
 
 from .model import Qwen3
 
@@ -21,7 +16,7 @@ def fp8_model(
     checkpoint: str | Path,
     revision: str | None = None,
 ) -> Qwen3:
-    """Install packed linears on a meta decoder before reading any weights."""
+    """Validate the FP8 format before allocating the packed decoder."""
     quant = config.quantization_config
     if (
         quant.get("fmt", "e4m3") != "e4m3"
@@ -30,14 +25,6 @@ def fp8_model(
     ):
         raise ValueError("Qwen3 FP8 requires dynamic E4M3 with 128x128 weight blocks")
     model = Qwen3(config, device="meta", dtype=torch.bfloat16)
-    for name, layer in tuple(model.named_modules()):
-        if not isinstance(layer, nn.Linear) or name == "lm_head":
-            continue
-        n, k = layer.weight.shape
-        if layer.bias is not None or n % 128 or k % 128:
-            raise ValueError(f"Unsupported Qwen3 FP8 projection {name}")
-        weight = BlockScaledTensor.quantize(layer.weight, DType.FP8_BLOCK)
-        model.set_submodule(name, FP8BlockLinear(weight))
     model.requires_grad_(False)
     if device.type != "meta":
         model.load_safetensors(checkpoint, device, revision=revision, strict_dtype=True)

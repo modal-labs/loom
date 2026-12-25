@@ -9,46 +9,58 @@ from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import _deterministic_training
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.gated_mlp import gated_mlp
-from loom.layers.linear import FP8BlockLinear, Linear, LoRALinear, trainable_bf16_weight
+from loom.layers.linear import Linear, LoRALinear, trainable_bf16_weight
 from loom.numerics import DType
 
 
 def test_replay_respects_down_projection_hooks_and_precision() -> None:
-    down = Linear(16, 8, bias=False, dtype=torch.bfloat16)
+    down = Linear(16, 8, dtype=torch.bfloat16)
     assert trainable_bf16_weight(down) is down.weight
     with down.register_forward_hook(lambda module, args, out: out):
         assert trainable_bf16_weight(down) is None
     assert trainable_bf16_weight(down.requires_grad_(False)) is None
-    assert trainable_bf16_weight(Linear(16, 8, bias=False, dtype=torch.float32)) is None
+    assert trainable_bf16_weight(Linear(16, 8, dtype=torch.float32)) is None
 
 
-def _projection(k: int, n: int, fp8: bool) -> nn.Linear:
-    if fp8:
-        values = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
-        scales = torch.full((n // 128, k // 128), 0.04, device="cuda")
-        return FP8BlockLinear(BlockScaledTensor(values, scales, format=DType.FP8_BLOCK))
-    return nn.Linear(k, n, bias=False, device="cuda", dtype=torch.bfloat16)
+def _projection(k: int, n: int, fmt: DType | None) -> nn.Linear:
+    base = Linear(k, n, device="cuda", dtype=torch.bfloat16, weight_format=fmt)
+    if isinstance(base.weight, BlockScaledTensor):
+        base.weight.blocks.copy_(torch.randn(n, k, device="cuda"))
+        base.weight.scales.fill_(122 if fmt == DType.MXFP8 else 0.04)
+    return base
+
+
+_MXFP8 = pytest.param(DType.MXFP8, marks=pytest.mark.gpu(sm=(100, 103)))
 
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize(
-    "ranks,sizes,fp8",
+    "ranks,sizes,fmt",
     [
-        pytest.param((), (), False, id="full"),
-        pytest.param((32,), (), False, id="lora"),
-        pytest.param((32,), (), True, id="lora-fp8"),
-        pytest.param((0, 8, 32), (137,), False, id="one-local"),
-        pytest.param((0, 8, 32), (93, 44), False, id="mixed"),
-        pytest.param((0, 8, 32), (44, 23, 70), False, id="mixed-disabled"),
-        pytest.param((0, 8, 32), (44, 23, 70), True, id="mixed-disabled-fp8"),
+        pytest.param((), (), None, id="full"),
+        pytest.param((32,), (), None, id="lora"),
+        pytest.param((32,), (), DType.FP8_BLOCK, id="lora-fp8"),
+        pytest.param((0, 8, 32), (137,), None, id="one-local"),
+        pytest.param((0, 8, 32), (93, 44), None, id="mixed"),
+        pytest.param((0, 8, 32), (44, 23, 70), None, id="mixed-disabled"),
+        pytest.param(
+            (0, 8, 32), (44, 23, 70), DType.FP8_BLOCK, id="mixed-disabled-fp8"
+        ),
+        pytest.param(
+            (0, 8, 32),
+            (44, 23, 70),
+            DType.MXFP8,
+            marks=pytest.mark.gpu(sm=(100, 103)),
+            id="mixed-disabled-mxfp8",
+        ),
     ],
 )
 def test_dense_swiglu_replay(
-    ranks: tuple[int, ...], sizes: tuple[int, ...], fp8: bool
+    ranks: tuple[int, ...], sizes: tuple[int, ...], fmt: DType | None
 ) -> None:
     """Check saved activations and gradients for full tuning and LoRA."""
     torch.manual_seed(29)
-    width, inner, rows = 128, 256 if fp8 else 288, 137
+    width, inner, rows = 128, 256 if fmt else 288, 137
     routing = None
     if sizes:
         # CP can see just the last adapter, or a mix of different ranks.
@@ -61,7 +73,7 @@ def test_dense_swiglu_replay(
         routing = AdapterRouting.from_tokens(ids, ids, len(ranks))
 
     def projection(k: int, n: int) -> nn.Linear | LoRALinear:
-        base = _projection(k, n, fp8)
+        base = _projection(k, n, fmt)
         if not ranks:
             return base
         layer = LoRALinear(base.requires_grad_(False), rank=32, num_adapters=len(ranks))
@@ -118,9 +130,9 @@ def test_dense_swiglu_replay(
 
 
 @pytest.mark.gpu(sm_min=90)
-@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("fmt", [None, DType.FP8_BLOCK, _MXFP8])
 @_deterministic_training()
-def test_grouped_mlp_matches_single_adapter(fp8: bool) -> None:
+def test_grouped_mlp_matches_single_adapter(fmt: DType | None) -> None:
     """Grouping changes how projections launch, including the replayed down-A adjoint."""
     torch.manual_seed(43)
     widths = (37, 113, 26, 4158, 48, 79, 12, 63)
@@ -131,7 +143,7 @@ def test_grouped_mlp_matches_single_adapter(fp8: bool) -> None:
     span = slice(sum(widths[:target]), sum(widths[: target + 1]))
 
     def projection(k: int, n: int) -> LoRALinear:
-        base = _projection(k, n, fp8)
+        base = _projection(k, n, fmt)
         layer = LoRALinear(
             base.requires_grad_(False),
             rank=8,

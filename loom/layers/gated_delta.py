@@ -318,10 +318,10 @@ class GatedDeltaNet(nn.Module):
         k, v = self.num_k_heads * self.head_k_dim, self.num_v_heads * self.head_v_dim
         self.widths = (k, k, v)
         channels = sum(self.widths)
-        self.in_proj_qkv = Linear(hidden, channels, bias=False)
-        self.in_proj_z = Linear(hidden, v, bias=False)
-        self.in_proj_a = Linear(hidden, self.num_v_heads, bias=False)
-        self.in_proj_b = Linear(hidden, self.num_v_heads, bias=False)
+        self.in_proj_qkv = Linear(hidden, channels)
+        self.in_proj_z = Linear(hidden, v)
+        self.in_proj_a = Linear(hidden, self.num_v_heads)
+        self.in_proj_b = Linear(hidden, self.num_v_heads)
         self.conv1d = nn.Conv1d(
             channels,
             channels,
@@ -334,7 +334,7 @@ class GatedDeltaNet(nn.Module):
         )
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         self.norm = nn.RMSNorm(self.head_v_dim, eps=config.rms_norm_eps)
-        self.out_proj = Linear(v, hidden, bias=False)
+        self.out_proj = Linear(v, hidden)
 
     def forward(self, hidden_states: Tensor, layout: TokenLayout) -> Tensor:
         layout = layout.contiguous()

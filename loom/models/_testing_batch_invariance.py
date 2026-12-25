@@ -74,22 +74,14 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
         tie_word_embeddings=True,
         use_cache=False,
     )
+    if fp8:
+        config.quantization_config = {"quant_method": "fp8"}
     model = Qwen3(config, device=device, dtype=torch.bfloat16)
     if fp8:
-        from loom.layers.linear import FP8BlockLinear
-
-        config.quantization_config = {"quant_method": "fp8"}
-        for name, layer in tuple(model.named_modules()):
-            if not name.endswith("_proj") or not isinstance(layer, torch.nn.Linear):
-                continue
-            weight = layer.weight.detach()
-            n, k = weight.shape
-            scaled = BlockScaledTensor(
-                (weight * 128).to(torch.float8_e4m3fn),
-                torch.full((n // 128, k // 128), 1 / 128, device=device),
-                format=DType.FP8_BLOCK,
-            )
-            model.set_submodule(name, FP8BlockLinear(scaled))
+        for weight in model.parameters():
+            if isinstance(weight, BlockScaledTensor):
+                weight.blocks.copy_(torch.randn(weight.shape, device=device))
+                weight.scales.fill_(2**-6)
     return model
 
 

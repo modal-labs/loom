@@ -35,11 +35,8 @@ class Qwen3_5Moe(RoutedModel, Qwen3_5):
         return tuple(m for m in self.modules() if isinstance(m, SparseMoE))
 
     def _configure_mlp(self, config: TrainingConfig) -> None:
-        blocks = self._moe_blocks()
-        self._top_k = blocks[0].gate.top_k
+        self._top_k = self._moe_blocks()[0].gate.top_k
         self._configure_experts(config)
-        for block in blocks:
-            block.shared_expert.save_preactivation = self._save_preactivation
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5MoeTextConfig|Qwen4ExpTextConfig", self.backbone.config)

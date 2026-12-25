@@ -1,4 +1,4 @@
-"""Stream local text parameters, keeping frozen routed experts in checkpoint precision."""
+"""Stream local text parameters into dense or packed checkpoint weights."""
 
 from __future__ import annotations
 
@@ -23,10 +23,18 @@ if TYPE_CHECKING:
 
 def _destinations(model: Glm5) -> dict[str, Tensor]:
     weights: dict[str, Tensor] = {}
+
+    def add(key: str, weight: Tensor, *index: int | slice) -> None:
+        if isinstance(weight, BlockScaledTensor):
+            weights[key] = weight.blocks[index]
+            weights[key + "_scale_inv"] = weight.scales[index]
+        else:
+            weights[key] = weight[index]
+
     for path, module in model.named_modules():
         if not isinstance(module, ExpertBank):
             for name, param in module.named_parameters(recurse=False):
-                weights[f"{path}.{name}"] = param
+                add(f"{path}.{name}", param)
             continue
         # Block FP8 stores independent scale grids for gate and up.
         if module.weight_format == DType.FP8_BLOCK:
@@ -42,12 +50,7 @@ def _destinations(model: Glm5) -> dict[str, Tensor]:
             )
         for local, expert in enumerate(range(*module.expert_range)):
             for name, weight, rows in projections:
-                key = f"{path}.{expert}.{name}.weight"
-                if isinstance(weight, BlockScaledTensor):
-                    weights[key] = weight.blocks[local, rows]
-                    weights[key + "_scale_inv"] = weight.scales[local, rows]
-                else:
-                    weights[key] = weight[local, rows]
+                add(f"{path}.{expert}.{name}.weight", weight, local, rows)
     return weights
 
 
@@ -77,12 +80,23 @@ def load_weights(model: Glm5, directory: Path, device: torch.device) -> None:
     index = snapshot.WeightIndex(directory)
     model.to_empty(device=device)
 
+    def tensor(reader: safe_open, key: str) -> Tensor:
+        value = reader.get_tensor(key)
+        # UE8M0 reserves byte 255 for NaN. Check on CPU before the device copy.
+        if (
+            value.dtype == torch.uint8
+            and key.endswith("_scale_inv")
+            and value.amax() == 255
+        ):
+            raise ValueError(f"Nonfinite MXFP8 scale {key}")
+        return value
+
     def read(reader: safe_open, key: str, dest: Tensor) -> Tensor:
-        src = reader.get_tensor(key)
+        src = tensor(reader, key)
         if src.dtype == torch.float8_e4m3fn and dest.dtype == torch.bfloat16:
             if src.shape != dest.shape:
                 raise ValueError(f"Invalid GLM tensor shape for {key}")
-            scale = reader.get_tensor(key + "_scale_inv")
+            scale = tensor(reader, key + "_scale_inv")
             _decode_fp8(src.to(device), scale.to(device), dest)
             return dest
         return src

@@ -13,6 +13,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from loom.layers.context import CausalHistory
+from loom.layers.linear import Linear
 
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -77,8 +78,8 @@ class PLE(nn.Module):
         self.ple_embedding = Qwen4ExpTextNGramEmbedding(
             config, dim, config.ple_layer_ids[0] - 1
         )
-        self.key_proj = nn.Linear(dim, total, bias=False)
-        self.value_proj = nn.Linear(dim, self.width, bias=False)
+        self.key_proj = Linear(dim, total)
+        self.value_proj = Linear(dim, self.width)
         self.norm_key = Qwen4ExpTextRMSNorm(total, self.width, config.rms_norm_eps)
         self.norm_query = Qwen4ExpTextRMSNorm(total, self.width, config.rms_norm_eps)
         self.norm_conv = Qwen4ExpTextRMSNorm(total, self.width, config.rms_norm_eps)

@@ -34,6 +34,7 @@ class Glm5Config:
     num_experts_per_tok: int = 8
     moe_intermediate_size: int = 2048
     expert_dtype: DType = DType.BF16
+    linear_dtype: DType | None = None
     routed_scaling_factor: float = 2.5
     num_attention_heads: int = 64
     q_lora_rank: int = 2048
@@ -109,6 +110,7 @@ class Glm5Preset(ModelPreset):
         if self.variant == "glm-5.4":
             return Glm5Config(
                 expert_dtype=DType.MXFP8,
+                linear_dtype=DType.MXFP8,
                 mla_norm_eps=1e-5,
                 index_hadamard=True,
                 rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},

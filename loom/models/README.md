@@ -321,8 +321,13 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 ## GLM-5.4 ([#137](https://github.com/modal-labs/loom/pull/137))
 
 On Blackwell, [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) LoRA training
-keeps routed experts in MXFP8 and quantizes their transposes on demand during
-backward. The decoder runs 28 middle layers twice, sharing weights and adapters.
+uses MXFP8 for forward and input-gradient GEMMs in routed experts, shared
+experts, dense MLPs and ordinary attention projections. Backward requantizes
+the transposed weights on demand. `expert_grad_rounding` controls rounding
+of the incoming gradients for all these projections.
+Absorbed KV and the indexer's key and score projections stay dense.
+
+The decoder runs 28 middle layers twice, sharing weights and adapters.
 The second pass attends to selected keys from the first pass and its own
 128-token window.
 

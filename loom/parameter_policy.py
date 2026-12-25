@@ -22,6 +22,7 @@ def _parameter_policies(
     compress: bool | None = None,
 ) -> tuple[dict[str, ParameterNumerics], set[str]]:
     from .fsdp import local_parameters
+    from .models.moe import ExpertBank
 
     if getattr(model, "loom_replicas", False) and torch.distributed.is_initialized():
         replicas = torch.distributed.get_world_size()
@@ -50,11 +51,10 @@ def _parameter_policies(
     mxfp8_weights = set()
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
-        if getattr(module, "training_grad_key", None) is not None:
-            if isinstance(module, nn.Linear):
-                mxfp8_weights.add(module.weight)
-            else:
-                mxfp8_weights.update((module.gate_up_proj, module.down_proj))
+        if isinstance(module, Linear) and module.mxfp8_training:
+            mxfp8_weights.add(module.weight)
+        elif isinstance(module, ExpertBank) and module.mxfp8_training:
+            mxfp8_weights.update((module.gate_up_proj, module.down_proj))
         if isinstance(module, LoRALinear):
             for slot in range(module.num_adapters):
                 group = "" if slot == 0 else f"extra_adapters.{slot - 1}."
@@ -100,7 +100,9 @@ def _parameter_policies(
                 from .kernels.fp8_block import fp8_block_compute
 
                 compute = fp8_block_compute(shard.device)
-            backward = getattr(owner, "backward_dtype", compute)
+                backward = DType.BF16
+            else:
+                backward = getattr(owner, "backward_dtype", compute)
         else:
             storage = DType.from_torch(param.dtype)
             compute = backward = DType.from_torch(dtype)
