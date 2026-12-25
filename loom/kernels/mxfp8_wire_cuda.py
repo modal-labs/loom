@@ -5,8 +5,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .mxfp8 import decode_e8m0, encode_sr, scale_exponent
-from .rounding import philox
+from .rounding import pack_e4m3_sr, philox_words
+from .triton_utils import decode_e8m0, mxfp8_exponent
 
 
 @triton.jit
@@ -27,11 +27,20 @@ def pack_mxfp8_wire(
     mag = tl.abs(v).to(tl.int32, bitcast=True)
     finite = mag < 0x7F800000
     maximum = tl.max(tl.where(finite, mag, 0).reshape(BLOCK // 32, 32), axis=1)
-    scale = scale_exponent(maximum.to(tl.float32, bitcast=True), True) + 127
+    scale = mxfp8_exponent(maximum, True) + 127
     inv = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     z = (v.reshape(BLOCK // 32, 32) * inv[:, None]).reshape(BLOCK)
     if NATIVE_SR:
-        q = encode_sr(z, state, row * tl.cdiv(n, 16) + start // 16, BLOCK)
+        first = row * tl.cdiv(n, 16) + start // 16 + tl.arange(0, BLOCK // 16)
+        even, odd = tl.split(z.reshape(BLOCK // 2, 2))
+        x0, x2 = tl.split(even.reshape(BLOCK // 4, 2))
+        x1, x3 = tl.split(odd.reshape(BLOCK // 4, 2))
+        packed = pack_e4m3_sr(x0, x1, x2, x3, state, first)
+        q = (
+            (packed[:, None] >> (8 * tl.arange(0, 4)[None, :]))
+            .to(tl.uint8)
+            .reshape(BLOCK)
+        )
     else:
         # Software conversion for GPUs without cvt.rs. The smallest step
         # between E4M3 subnormals is 2^-9.
@@ -39,8 +48,7 @@ def pack_mxfp8_wire(
         exponent = tl.maximum(121, tl.abs(z).to(tl.int32, bitcast=True) >> 23)
         units = tl.abs(z) * ((257 - exponent) << 23).to(tl.float32, bitcast=True)
         first = row * tl.cdiv(n, 4) + start // 4 + tl.arange(0, BLOCK // 4)
-        a, b, c, d = philox(state, first)
-        words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
+        words = philox_words(state, first).reshape(BLOCK)
         u = (words >> 8).to(tl.float32) * 2.0**-24
         lo = tl.floor(units)
         rounded = lo + (u < units - lo)

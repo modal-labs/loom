@@ -10,16 +10,9 @@ from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
 from ..blockscaled.rows import scale_buffer
-from ..mxfp8 import pack_sr, scale_exponent, scale_offset
-from ..rounding import RoundingDraws
-from ..triton_utils import next_power_of_2
+from ..rounding import RoundingDraws, pack_e4m3_sr
+from ..triton_utils import blocked_scale_offset, mxfp8_exponent, next_power_of_2
 from .gated import _decode_blocks, _gate_terms
-
-
-@triton.jit
-def _block_power(maximum: tl.tensor, STOCHASTIC: tl.constexpr) -> tl.tensor:
-    # BF16 occupies the upper half of an FP32 word.
-    return scale_exponent((maximum << 16).to(tl.float32, bitcast=True), STOCHASTIC)
 
 
 @triton.jit
@@ -49,7 +42,7 @@ def _save_preact_mxfp8(
     a = g.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     b = u.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     maximum = tl.max(tl.maximum(a & 0x7FFF, b & 0x7FFF), 1).to(tl.int32)
-    power = _block_power(maximum, False)
+    power = mxfp8_exponent(maximum << 16, False)
     if cuda_capability_geq(10):
         inv = ((127 - power) << 7).to(tl.uint16)
         codes = _encode_pairs(a, b, inv[:, None])
@@ -142,7 +135,7 @@ def _gated_mxfp8_backward(
         dg.to(tl.uint16, bitcast=True) & 0x7FFF, du.to(tl.uint16, bitcast=True) & 0x7FFF
     )
     maximum = tl.max(mag.reshape(ROWS, COLS // 16, 16), 2).to(tl.int32)
-    power = _block_power(maximum, rounding is not None)
+    power = mxfp8_exponent(maximum << 16, rounding is not None)
     inv = ((127 - power) << 7).to(tl.uint16)
     a = dg.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
     b = du.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
@@ -162,14 +155,14 @@ def _gated_mxfp8_backward(
         u = b.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
         g0, g1 = tl.split(g.reshape(ROWS, COLS // 2, 2))
         u0, u1 = tl.split(u.reshape(ROWS, COLS // 2, 2))
-        q = pack_sr(g0, u0, g1, u1, rounding, block)
+        q = pack_e4m3_sr(g0, u0, g1, u1, rounding, block)
         tl.store(
             codes.to(tl.pointer_type(tl.uint32)) + group,
             q,
             (row < end)[:, None] & (group_col < WIDTH // 2)[None, :],
         )
     pm = (start // 128 + expert) * 128 + local
-    scale_index = scale_offset(pm[:, None], groups[None, :], tl.cdiv(WIDTH, 64))
+    scale_index = blocked_scale_offset(pm[:, None], groups[None, :], tl.cdiv(WIDTH, 64))
     tl.store(scales + scale_index, (power + 127).to(tl.uint8), valid_group)
 
 

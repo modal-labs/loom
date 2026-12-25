@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from .mxfp8 import decode_e8m0
+from .triton_utils import decode_e8m0
 
 
 @triton.jit

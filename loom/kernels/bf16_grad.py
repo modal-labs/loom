@@ -11,7 +11,7 @@ try:
     import triton
     import triton.language as tl
 
-    from .rounding import philox
+    from .rounding import philox_words
 except ImportError:
     triton = None
 
@@ -47,8 +47,7 @@ if triton is not None:
             value += tl.load(Out + dst, index < n, 0).to(tl.float32)
 
         first = start // 4 + tl.arange(0, BLOCK // 4)
-        a, b, c, d = philox(State, first)
-        words = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
+        words = philox_words(State, first).reshape(BLOCK)
         bits = value.to(tl.uint32, bitcast=True)
         # Increment the truncated magnitude with probability low_bits / 2**16.
         # Both signs share the same encoding, including subnormal magnitudes.

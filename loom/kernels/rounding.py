@@ -43,9 +43,31 @@ if triton is not None:
     _ROUNDS = tl.constexpr(PHILOX_ROUNDS)
 
     @triton.jit
-    def philox(key: tl.tuple, block: tl.tensor) -> tl.tuple:
+    def philox_words(key: tl.tuple, block: tl.tensor) -> tl.tensor:
         seed = tl.load(key[0]) ^ key[1].to(tl.uint64)
-        return tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
+        a, b, c, d = tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
+        # Interleave the counter's four words in logical element order.
+        return tl.join(tl.join(a, c), tl.join(b, d))
+
+    @triton.jit
+    def pack_e4m3_sr(
+        x0: tl.tensor,
+        x1: tl.tensor,
+        x2: tl.tensor,
+        x3: tl.tensor,
+        state: tl.tuple,
+        block: tl.tensor,
+    ) -> tl.tensor:
+        # One Philox block supplies four packed FP8 conversions on Blackwell.
+        words = philox_words(state, block).reshape(x0.shape)
+        return tl.inline_asm_elementwise(
+            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
+            constraints="=r,f,f,f,f,r",
+            args=[x0, x1, x2, x3, words],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
 
 
 @lru_cache(maxsize=32768)

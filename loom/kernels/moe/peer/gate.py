@@ -10,8 +10,7 @@ import triton.language as tl
 
 from loom.numerics import DType
 
-from ...mxfp8 import scale_offset
-from ...triton_utils import next_power_of_2
+from ...triton_utils import blocked_scale_offset, next_power_of_2
 from ..weights.blockscaled import NativePeerWeight
 from .nvlink import PeerPlan
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS, GateWaves, project_waves, stage_waves
@@ -66,7 +65,7 @@ def _gather_packed(
     sf = tl.load(record + CODE_BYTES + group, (group < K // SF_VEC) & (slot >= 0), 0)
     tiles: tl.constexpr = tl.cdiv(K // SF_VEC, 4)
     # Zero the final scale atom's padding when the last K tile is partial.
-    tl.store(S + scale_offset(pm, group, tiles), sf, group < tiles * 4)
+    tl.store(S + blocked_scale_offset(pm, group, tiles), sf, group < tiles * 4)
     if SF_VEC == 16:
         outer = tl.load(
             (record + STRIDE - 4).to(tl.pointer_type(tl.float32)), slot >= 0, 0
