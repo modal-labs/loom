@@ -14,20 +14,19 @@ from loom.hardware import require_training_gpu
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.linear import active_factor, attach_configured_lora
 from loom.layers.lora_config import LoRAConfig
-from loom.models import PRESETS
+from loom.models import PRESETS, BuildOptions, ModelPreset
 from loom.models.deepseek_v41.checkpoint import DeepseekV41Preset
 from loom.models.deepseek_v41.model import DeepseekV41
 from loom.models.glm5.checkpoint import Glm5Preset
 from loom.models.glm5.model import Glm5
-from loom.models.gpt_oss import GptOss, build_gpt_oss
-from loom.models.gpt_oss.checkpoint import load_packed_snapshot
-from loom.models.gpt_oss.packed import PackedExperts
-from loom.models.inkling2 import Inkling2, build_inkling2
+from loom.models.gpt_oss import GptOss
+from loom.models.gpt_oss.checkpoint import GptOssPreset
+from loom.models.gpt_oss.loader import load_packed_snapshot
+from loom.models.inkling2 import Inkling2
 from loom.models.inkling2.checkpoint import Inkling2Preset
 from loom.models.qwen3 import Qwen3, load_pretrained
 from loom.models.qwen3.checkpoint import Qwen3Preset
 from loom.models.qwen3_5.checkpoint import HybridPreset
-from loom.models.qwen3_5.loader import build_hybrid
 from loom.models.qwen3_5.model import Qwen3_5
 from loom.parallelism import ExpertParallel, Parallelism, owned_expert_range
 from loom.train import (
@@ -46,39 +45,38 @@ type Policy = GptOss | Qwen3 | Inkling2 | Qwen3_5 | Glm5 | DeepseekV41
 def _load(
     checkpoint: str | Path, device: torch.device, *, layout: Parallelism
 ) -> Policy:
-    official = {preset.checkpoint: name for name, preset in PRESETS.items()}
-    if name := official.get(str(checkpoint)):
-        preset = PRESETS[name]
-        if isinstance(preset, HybridPreset):
-            return build_hybrid(
-                preset, device, torch.bfloat16, "pretrained", parallelism=layout
+    def build(preset: ModelPreset, directory: Path | None = None) -> Policy:
+        if not isinstance(
+            preset,
+            (
+                GptOssPreset,
+                Qwen3Preset,
+                HybridPreset,
+                Inkling2Preset,
+                Glm5Preset,
+                DeepseekV41Preset,
+            ),
+        ):
+            raise ValueError(f"Miles does not support {preset.checkpoint}")
+        return preset.build(
+            BuildOptions(
+                device=device,
+                weights="pretrained",
+                parallelism=layout,
+                directory=directory,
             )
-        if isinstance(PRESETS[name], Inkling2Preset):
-            return build_inkling2(
-                name, device, torch.bfloat16, "pretrained", parallelism=layout
-            )
-        if isinstance(preset, (Glm5Preset, DeepseekV41Preset)):
-            return routed.build(preset, device, layout)
-        if isinstance(PRESETS[name], Qwen3Preset):
-            if layout.ep != 1:
-                raise ValueError("Dense Qwen3 requires EP1")
-            return load_pretrained(
-                checkpoint, device, torch.bfloat16, revision=PRESETS[name].revision
-            )
-        return build_gpt_oss(
-            name,
-            device,
-            torch.bfloat16,
-            "pretrained",
-            train_base=False,
-            parallelism=layout,
         )
+
+    official = {preset.checkpoint: preset for preset in PRESETS.values()}
+    if preset := official.get(str(checkpoint)):
+        return build(preset)
     if not checkpoint or not Path(checkpoint).is_dir():
         raise ValueError(
             f"Expected a local model checkpoint or one of {', '.join(official)}"
         )
-    if preset := routed.local_preset(Path(checkpoint)):
-        return routed.build(preset, device, layout, Path(checkpoint))
+    directory = Path(checkpoint)
+    if preset := routed.local_preset(directory):
+        return build(preset, directory)
 
     from transformers import AutoConfig
 
@@ -86,25 +84,11 @@ def _load(
     qwen.register_config()
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     if config.model_type in qwen.FAMILIES:
-        if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
+        if not (directory / "model.safetensors.index.json").is_file():
             raise ValueError("Hybrid Qwen requires an indexed safetensors checkpoint")
-        return build_hybrid(
-            qwen.local_preset(config),
-            device,
-            torch.bfloat16,
-            "pretrained",
-            parallelism=layout,
-            directory=Path(checkpoint),
-        )
+        return build(qwen.local_preset(config), directory)
     if name := inkling2.local_preset(config):
-        return build_inkling2(
-            name,
-            device,
-            torch.bfloat16,
-            "pretrained",
-            parallelism=layout,
-            directory=Path(checkpoint),
-        )
+        return build(PRESETS[name], directory)
     if config.model_type == "qwen3":
         if layout.ep != 1:
             raise ValueError("Dense Qwen3 requires EP1")
@@ -116,7 +100,7 @@ def _load(
     if quantization and quantization.get("quant_method") != "mxfp4":
         raise ValueError("Loom supports BF16 or MXFP4 GPT-OSS checkpoints")
     if quantization:
-        if not (Path(checkpoint) / "model.safetensors.index.json").is_file():
+        if not (directory / "model.safetensors.index.json").is_file():
             raise ValueError("Packed MXFP4 requires an indexed safetensors checkpoint")
         owned = owned_expert_range(config.num_local_experts, layout)
         model = load_packed_snapshot(checkpoint, device, expert_range=owned)
@@ -233,7 +217,7 @@ def _load_policy(args: Any, device: torch.device, *, reference: bool) -> Policy:
         or (isinstance(model, Qwen3) and model.fp8)
         or (
             isinstance(model, GptOss)
-            and isinstance(model.expert_banks()[0], PackedExperts)
+            and model.expert_banks()[0].weight_format.is_block_scaled
         )
     )
     if quantized and not (reference or adapter):

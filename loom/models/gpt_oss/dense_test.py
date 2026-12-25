@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
+from loom.models.gpt_oss import GptOss
+from loom.train import TrainingConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -115,27 +116,16 @@ def test_replay_normalized_lora_inputs(device: str) -> None:
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
-def compare_dense() -> dict[str, float]:
-    from transformers import GptOssConfig
-
-    from loom._testing import hf_lora_reference
+@pytest.mark.gpu(sm_min=90)
+def test_fused_gpt_oss_dense_parity() -> None:
+    pytest.importorskip("transformers")
+    from loom._testing import hf_lora_reference, small_gpt_oss_config
     from loom.layers.head import chunked_target_logprobs
 
     torch.manual_seed(47)
-    config = GptOssConfig(
-        hidden_size=256,
-        intermediate_size=256,
-        num_local_experts=4,
-        num_experts_per_tok=2,
-        num_hidden_layers=2,
-        head_dim=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        vocab_size=512,
-        eos_token_id=None,
-        pad_token_id=None,
-        use_cache=False,
-    )
+    config = small_gpt_oss_config()
+    config.hidden_size = config.intermediate_size = 256
+    config.head_dim = 64
     fused = GptOss(config, device="cuda", dtype=torch.bfloat16)
     fused.attach_adapters((LoRAConfig(8, train_mlp=False, train_unembed=False),))
     with torch.no_grad():
@@ -148,7 +138,7 @@ def compare_dense() -> dict[str, float]:
         for layer in fused.decoder_layers():
             layer.mlp.router.bias[:2].add_(3)
     eager = hf_lora_reference(fused)
-    configure_gpt_oss_training(fused, activation_checkpointing=None)
+    fused.configure_training(TrainingConfig(activation_checkpointing=None))
     ids = torch.randint(512, (1, 513), device="cuda")
 
     def run(
@@ -163,20 +153,15 @@ def compare_dense() -> dict[str, float]:
         ) -> None:
             routes.append(outputs[-1].detach().sort(dim=-1).values)
 
-        hooks = [
-            layer.mlp.router.register_forward_hook(observe)
-            for layer in model.model.layers
-        ]
-        try:
+        with ExitStack() as stack:
+            for layer in model.model.layers:
+                stack.enter_context(layer.mlp.router.register_forward_hook(observe))
             if isinstance(model, GptOss):
                 values = model(ids, head_chunk_size=128)
             else:
                 hidden = model.model(ids).last_hidden_state
                 values = chunked_target_logprobs(hidden, model.lm_head, ids, 128)
             values.mean().backward()
-        finally:
-            for h in hooks:
-                h.remove()
         gradients = []
         for _, p in sorted(model.named_parameters()):
             if p.requires_grad:
@@ -186,26 +171,11 @@ def compare_dense() -> dict[str, float]:
 
     wanted, ref_grads, ref_routes = run(eager)
     actual, grads, routes = run(fused)
-    error = (actual - wanted).abs()
-    grad_errors = [
-        ((a - b).norm() / b.norm()).item()
-        for a, b in zip(grads, ref_grads, strict=True)
-    ]
-    return {
-        "max_logprob_abs": error.max().item(),
-        "logprob_relative_l2": (error.norm() / wanted.norm()).item(),
-        "route_sets_changed": (ref_routes != routes).any(dim=-1).sum().item(),
-        "max_lora_grad_relative_l2": max(grad_errors),
-    }
-
-
-@pytest.mark.gpu(sm_min=90)
-def test_fused_gpt_oss_dense_parity() -> None:
-    pytest.importorskip("transformers")
-    result = compare_dense()
-    assert result["logprob_relative_l2"] < 0.001
-    assert result["max_lora_grad_relative_l2"] < 0.05
-    assert result["route_sets_changed"] == 0
+    assert torch.equal(ref_routes, routes)
+    assert ((actual - wanted).norm() / wanted.norm()).item() < 0.001
+    assert ref_grads
+    for a, b in zip(grads, ref_grads, strict=True):
+        assert ((a - b).norm() / b.norm()).item() < 0.05
 
 
 @pytest.mark.gpu(sm_min=90)

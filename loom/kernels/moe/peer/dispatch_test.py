@@ -1,4 +1,4 @@
-"""Check chunked W13 graph replay across expert boundaries and padded scales."""
+"""Check gate/up dispatch, source row packing and replay across expert boundaries."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.kernels.moe.weights.blockscaled import prepare_weight
 from loom.numerics import DType
 
 
@@ -52,15 +54,8 @@ def test_gate_waves_clip_boundaries_during_ramp() -> None:
 def test_staged_gate_replays_changing_routes_and_offsets(
     fmt: DType, activation_format: DType, h: int
 ) -> None:
-    from loom.kernels.moe.peer.gate import gather_gate_up
+    from loom.kernels.moe.peer.dispatch import gather_gate_up, pack_source_rows
     from loom.kernels.moe.peer.nvlink import PeerPlan
-    from loom.kernels.moe.peer.rows import pack_source_rows
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP4Weight,
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     torch.manual_seed(652)
     # Two full waves and a two-row tail below QuACK's small-M threshold.
@@ -71,21 +66,18 @@ def test_staged_gate_replays_changing_routes_and_offsets(
         shape = (e, n, h // 32)
         codes = torch.randint(256, (*shape, 16), dtype=torch.uint8, device=x.device)
         scales = torch.randint(120, 124, shape, dtype=torch.uint8, device=x.device)
-        bank = NativeMXFP4Weight.from_checkpoint(
-            codes, scales, activation_format=activation_format
+        bank = prepare_weight(
+            BlockScaledTensor(codes, scales, format=DType.MXFP4),
+            activation_format=activation_format,
         )
     else:
         w = torch.randn((e, n, h), device=x.device, dtype=x.dtype) * h**-0.5
-        packed = InklingPackedWeight.quantize(w, fmt)
-        bank = (
-            NativeMXFP8Weight.prepare(packed)
-            if fmt == DType.MXFP8
-            else NativeNVFP4Weight.prepare(packed)
-        )
+        packed = BlockScaledTensor.quantize(w, fmt)
+        bank = prepare_weight(packed)
     if fmt == DType.MXFP8:
         bias = torch.randn((e, n), device=x.device, dtype=x.dtype)
-        # RNE rounds 464 to the top finite code, then raises the scale above it.
-        x[0, 0], x[1, -1] = 464, 466
+        # Dispatch and the local cast must agree on both sides of the scale boundary.
+        x[0, 0], x[1, -1] = 448, 450
     else:
         bias = None
     width = 32
@@ -136,3 +128,26 @@ def test_staged_gate_replays_changing_routes_and_offsets(
             (source < 0)[:, None], 0
         )
         assert torch.equal(local_low, expected_low)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("width", [32, 352, 4128])
+def test_nvfp4_peer_record_matches_local_cast(width: int) -> None:
+    from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
+
+    from loom.kernels.blockscaled.rows import cast_nvfp4_rows
+    from loom.kernels.moe.peer.dispatch import pack_source_rows
+
+    rng = torch.Generator(device="cuda").manual_seed(734)
+    x = torch.randn((9, width), dtype=torch.bfloat16, device="cuda", generator=rng)
+    x[0].zero_()
+    x[1] = x.new_tensor([0.25, -0.75, 1.75, -3.5, 5, -6, 0, -0.0]).repeat(width // 8)
+    cu = torch.tensor([0, len(x)], dtype=torch.int32, device=x.device)
+    codes, scales, outer = cast_nvfp4_rows(x, cu, None)
+    scales = unpack_scale_blocked_to_2d(scales, len(x), width // 16)[0]
+    records = pack_source_rows(x, DType.NVFP4)
+    assert torch.equal(records[:, : width // 2], codes.view(torch.uint8))
+    assert torch.equal(
+        records[:, width // 2 : width // 2 + width // 16], scales.view(torch.uint8)
+    )
+    assert torch.equal(records[:, -4:], outer[:, None].view(torch.uint8))

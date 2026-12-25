@@ -2,19 +2,50 @@
 
 from __future__ import annotations
 
-import torch
+from typing import TYPE_CHECKING, NamedTuple
+
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
 
+if TYPE_CHECKING:
+    from ....numerics import DType
+    from ..peer.native import NativePeerPlan
 
-def _sum_slots(grad: Tensor, inverse: Tensor, k: int) -> Tensor:
-    return (
-        grad.index_select(0, inverse)
-        .reshape(-1, k, grad.size(-1))
-        .sum(dim=1, dtype=torch.float32)
-        .to(grad.dtype)
-    )
+
+class ExpertRoutes(NamedTuple):
+    """Map tokens to expert rows and weight their return in top-k order."""
+
+    source: Tensor
+    dest: Tensor
+    scores: Tensor
+    peer: NativePeerPlan | None = None
+
+    @property
+    def topk(self) -> int:
+        return self.scores.size(1)
+
+    def checkpoint(self, save: DType | None) -> bool:
+        """Keep source tokens for weight gradients when a second gather is worthwhile."""
+        if self.peer is not None:
+            return self.peer.regather_inputs
+        return self.topk > 1 and save is not None
+
+
+def _sum_slots(
+    rows: Tensor, inverse: Tensor, k: int, scores: Tensor | None = None
+) -> Tensor:
+    if rows.is_cuda:
+        from .gather import gather_sum
+
+        return gather_sum(rows, inverse, k, scores)
+    terms = rows.index_select(0, inverse).view(-1, k, rows.size(1)).float()
+    if scores is not None:
+        terms = terms * scores.float().unsqueeze(-1)
+    out = terms.new_zeros((terms.size(0), rows.size(1)))
+    for term in terms.unbind(dim=1):
+        out.add_(term)
+    return out.to(rows.dtype)
 
 
 class _DispatchRowsCtx(FunctionCtx):
@@ -35,16 +66,7 @@ class DispatchRows(Function):
         ctx: _DispatchRowsCtx, grad: Tensor
     ) -> tuple[Tensor, None, None, None]:
         (inverse,) = ctx.saved_tensors
-        if grad.is_cuda:
-            from .gather import gather_sum
-
-            return gather_sum(grad, inverse, ctx.k), None, None, None
         return _sum_slots(grad, inverse, ctx.k), None, None, None
-
-
-def _weighted_sum(rows: Tensor, inverse: Tensor, scores: Tensor) -> Tensor:
-    slots = rows.index_select(0, inverse).reshape(*scores.shape, rows.size(1))
-    return (slots.float() * scores.float().unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
 
 def _weighted_adjoint(
@@ -82,11 +104,7 @@ class CombineRows(Function):
             inverse if need_scores and not rows.is_cuda else None,
             scores,
         )
-        if rows.is_cuda:
-            from .gather import gather_sum
-
-            return gather_sum(rows, inverse, scores.size(1), scores)
-        return _weighted_sum(rows, inverse, scores)
+        return _sum_slots(rows, inverse, scores.size(1), scores)
 
     @staticmethod
     def backward(

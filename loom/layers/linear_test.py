@@ -15,7 +15,7 @@ def test_single_token_biased_linear_matches_packed(outputs: int) -> None:
     # GPT-OSS-120B router and K/V dimensions. Only a few rows hit the
     # rounding boundary, so check a range of inputs one token at a time.
     torch.manual_seed(317)
-    layer = Linear(2880, outputs, device="cuda", dtype=torch.bfloat16)
+    layer = Linear(2880, outputs, bias=True, device="cuda", dtype=torch.bfloat16)
     x = torch.randn(1, 2048, 2880, device="cuda", dtype=torch.bfloat16)
     with _deterministic_training():
         packed = layer(x)[:, :128]
@@ -25,7 +25,7 @@ def test_single_token_biased_linear_matches_packed(outputs: int) -> None:
 
 def test_linear_autocast_keeps_fp32_gradients() -> None:
     torch.manual_seed(17)
-    layer = Linear(23, 13, bias=False)
+    layer = Linear(23, 13)
     original = layer.weight.detach().clone()
     x = torch.randn(7, 23, requires_grad=True)
     probe = torch.randn(7, 13)
@@ -44,10 +44,10 @@ def test_linear_autocast_keeps_fp32_gradients() -> None:
     assert not torch.equal(original, layer.weight)
 
 
-def test_linear_default_matches_torch_checkpoint_and_autocast() -> None:
+def test_biased_linear_matches_torch_checkpoint_and_autocast() -> None:
     torch.manual_seed(19)
     original = nn.Linear(11, 9)
-    layer = Linear(11, 9)
+    layer = Linear(11, 9, bias=True)
     layer.load_state_dict(original.state_dict(), strict=True)
     original.load_state_dict(layer.state_dict(), strict=True)
     x = torch.randn(3, 11)
@@ -58,7 +58,7 @@ def test_linear_default_matches_torch_checkpoint_and_autocast() -> None:
 def test_attach_preserves_base_weight_and_adapter_autocast() -> None:
     torch.manual_seed(23)
     model = nn.Module()
-    base = Linear(17, 15, bias=False)
+    base = Linear(17, 15)
     model.proj = base
     setattr(model, "lora_targets", ("proj",))
     weight = base.weight
@@ -93,20 +93,48 @@ def test_lora_rejects_linear_with_custom_forward_before_freezing() -> None:
     assert model[0].weight.requires_grad
 
 
+@pytest.mark.gpu(sm=(100, 103))
+def test_frozen_mxfp8_lora_rounding() -> None:
+    from loom import BlockScaledTensor, DType
+    from loom.kernels.rounding import RoundingKey
+
+    torch.manual_seed(19)
+    base = Linear(128, 128, device="cuda", weight_format=DType.MXFP8)
+    assert isinstance(base.weight, BlockScaledTensor)
+    base.weight.blocks.copy_(torch.randn(128, 128, device="cuda"))
+    base.weight.scales.fill_(122)
+    layer = LoRALinear(base, rank=16)
+    layer.grad_key = RoundingKey(42, "cuda")
+    a, b = layer.active_weights()
+    nn.init.normal_(b, std=0.02)
+    x = torch.randn(93, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+
+    def run(visit: int) -> tuple[torch.Tensor, ...]:
+        y = layer(x, pass_index=visit)
+        return y, *torch.autograd.grad(y, (x, a, b), dy)
+
+    first, second = run(0), run(1)
+    for i, (one, two, replay) in enumerate(zip(first, second, run(1), strict=True)):
+        assert torch.equal(two, replay)
+        assert torch.equal(one, two) == (i != 1)  # Only dX uses the rounded dY.
+
+
 @pytest.mark.gpu(sm=(90, 100, 103))
 def test_fp8_block_linear_lora() -> None:
     from loom.block_scaled_tensor import BlockScaledTensor
     from loom.hardware import training_gpu_family
-    from loom.layers.linear import FP8BlockLinear
     from loom.numerics import DType
     from loom.parameter_policy import configure_parameter_numerics
 
     torch.manual_seed(123)
     n, k = 384, 640
-    values = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
-    scales = torch.rand(n // 128, k // 128, device="cuda") / 32
-    weight = BlockScaledTensor(values, scales, format=DType.FP8_BLOCK)
-    layer = LoRALinear(FP8BlockLinear(weight), rank=32)
+    base = Linear(k, n, device="cuda", weight_format=DType.FP8_BLOCK)
+    assert isinstance(base.weight, BlockScaledTensor)
+    values, scales = base.weight.parts
+    values.copy_(torch.randn(n, k, device="cuda"))
+    scales.uniform_(0, 1 / 32)
+    layer = LoRALinear(base, rank=32)
     a, b = layer.active_weights()
     nn.init.normal_(b, std=0.04)
     x = torch.randn(2, 521, k, device="cuda", dtype=torch.bfloat16)

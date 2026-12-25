@@ -1,0 +1,184 @@
+"""Prepare native or decoded projections from block-scaled checkpoint weights."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING
+
+import torch
+
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.layers.mla import MLA
+from loom.numerics import DType
+
+if TYPE_CHECKING:
+    from loom.kernels.moe.cute_mlp import ExpertWeight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
+    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
+    from loom.kernels.rounding import RoundingKey
+    from loom.train import TrainingConfig
+
+    from .moe import ExpertBank, RoutedModel
+
+    Pair = tuple[NativePeerWeight, NativePeerWeight]
+
+
+def _packed(weight: torch.Tensor) -> BlockScaledTensor:
+    assert isinstance(weight, BlockScaledTensor)
+    return weight
+
+
+def _load_projection(
+    bank: ExpertBank, *, down: bool
+) -> BlockScaledTensor | FP8BlockWeight:
+    """Read the current parameters, including any fresh FSDP all-gather."""
+    if down:
+        return _packed(bank.down_proj)
+    if bank.weight_format != DType.FP8_BLOCK:
+        return _packed(bank.gate_up_proj)
+
+    from loom.kernels.moe.weights.fp8_block import FP8BlockWeight
+
+    return FP8BlockWeight.from_gate_up(_packed(bank.gate_proj), _packed(bank.up_proj))
+
+
+def decoded_operands(bank: ExpertBank) -> tuple[ExpertWeight, ExpertWeight]:
+    from loom.kernels.moe.torch_mlp import ReloadableWeight
+
+    if not bank.native.reload:
+        return _load_projection(bank, down=False), _load_projection(bank, down=True)
+
+    # Graph replay matches loaders by function, bank and projection. Never
+    # capture the temporary parameter tensors or a fresh anonymous function.
+    e, h, i = bank.down_proj.shape
+    width = 2 * i if bank.activation.gated else i
+    device = bank.down_proj.device
+    return (
+        ReloadableWeight(
+            torch.Size((e, width, h)),
+            device,
+            partial(_load_projection, bank, down=False),
+        ),
+        ReloadableWeight(
+            bank.down_proj.shape, device, partial(_load_projection, bank, down=True)
+        ),
+    )
+
+
+class NativeOperands:
+    """Cache the two packed projections while their checkpoint storage is resident."""
+
+    def __init__(self, *, reload: bool = False) -> None:
+        self.reload = reload
+        self.stamp: tuple | None = None
+        self.first: Pair | None = None
+        self.repeat: dict[int, Pair] = {}
+
+    def get(self, bank: ExpertBank, pass_index: int = 0) -> Pair:
+        activation = bank.activation_format
+
+        def prepare(visit: int) -> Pair:
+            gate, down = bank.projection_grad_keys(visit)
+            return (
+                self._projection(lambda: bank.gate_up_proj, activation, gate),
+                self._projection(lambda: bank.down_proj, activation, down),
+            )
+
+        if self.reload:
+            return prepare(pass_index)
+
+        def stamp() -> tuple:
+            return (
+                activation,
+                bank.grad_key,
+                bank.repeat_grad_keys,
+                *(
+                    (id(t), t._version)
+                    for weight in (bank.gate_up_proj, bank.down_proj)
+                    for t in _packed(weight).parts
+                ),
+            )
+
+        if self.first is None or self.stamp != stamp():
+            # Padded storage needs version counters even when scoring first.
+            with torch.inference_mode(False):
+                self.first = prepare(0)
+            self.stamp = stamp()
+            self.repeat.clear()
+        if not pass_index or bank.grad_key is None:
+            return self.first
+
+        # Repeated visits share the scale layout with independent rounding.
+        if pass_index not in self.repeat:
+            gate, down = bank.projection_grad_keys(pass_index)
+            self.repeat[pass_index] = (
+                replace(self.first[0], grad_key=gate),
+                replace(self.first[1], grad_key=down),
+            )
+        return self.repeat[pass_index]
+
+    def _projection(
+        self,
+        projection: Callable[[], torch.Tensor],
+        activation: DType,
+        key: RoundingKey | None,
+    ) -> NativePeerWeight:
+        from loom.kernels.moe.weights.blockscaled import prepare_weight
+
+        def load() -> NativePeerWeight:
+            weight = _packed(projection())
+            value = prepare_weight(weight, grad_key=key, activation_format=activation)
+            if value.k_padding and not self.reload:
+                # Keep only the logical checkpoint view of the padded TMA rows.
+                codes = value.forward_operand.qdata.mT.view(torch.uint8)
+                weight.blocks = codes.unflatten(-1, (-1, 16))[
+                    :, :, : weight.scales.size(-1)
+                ]
+            return value
+
+        value = load()
+        return replace(value, reload=load) if self.reload else value
+
+
+def mxfp4_checkpoint_parts(
+    bank: ExpertBank, prefix: str, data: str, scales: str
+) -> dict[str, torch.Tensor]:
+    """Expose per-expert destinations, interleaving gate and up when gated."""
+    parts = {}
+    projections = []
+    if bank.activation.gated:
+        projections.extend(
+            [
+                ("w1", bank.gate_up_proj, slice(0, None, 2)),
+                ("w3", bank.gate_up_proj, slice(1, None, 2)),
+            ]
+        )
+    else:
+        projections.append(("w1", bank.gate_up_proj, slice(None)))
+    projections.append(("w2", bank.down_proj, slice(None)))
+    for key, weight, rows in projections:
+        assert isinstance(weight, BlockScaledTensor)
+        for offset, expert in enumerate(range(*bank.expert_range)):
+            name = f"{prefix}.{expert}.{key}."
+            parts[name + data] = weight.blocks[offset, rows].flatten(1)
+            parts[name + scales] = weight.scales[offset, rows]
+    return parts
+
+
+def configure_fp4_training(model: RoutedModel, config: TrainingConfig) -> None:
+    from loom.train import ActivationCheckpointing
+
+    policy = config.activation_checkpointing
+    model._checkpointed_fp4 = bool(policy and policy.whole_layer)
+    model._configure_experts(config)
+    for module in model.modules():
+        if isinstance(module, MLA):
+            module.save_values = model._save_preactivation is not None
+            module.checkpoint_heads = policy is ActivationCheckpointing.LAYER_OFFLOAD
+    if model._checkpointed_fp4:
+        # Release duplicate interleaved scales between layers. The E2M1 data
+        # always aliases the weights.
+        for bank in model.expert_banks():
+            bank.native = NativeOperands(reload=True)

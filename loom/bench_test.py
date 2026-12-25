@@ -164,6 +164,7 @@ def test_microbatch_token_limit_without_global_budget(
         ],
     )
     args = parse_args()
+    assert (args.lora_rank, args.lr, args.warmup, args.steps) == (32, 1e-4, 1, 2)
     assert args.pack_tokens == 1024
     assert args.moe_cuda_graph_max_tokens == 16_384
     assert args.activation_checkpointing is ActivationCheckpointing.PREACT_MXFP8

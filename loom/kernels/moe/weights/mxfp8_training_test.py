@@ -19,7 +19,7 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     blocks = padded.reshape(padded.size(0) // rows, rows, padded.size(1) // cols, cols)
     amax = blocks.abs().amax((1, 3), keepdim=True)
     mantissa, exponent = torch.frexp(amax)
-    e = (exponent - 9 + (mantissa > 464 / 512)).clamp(-127, 127)
+    e = (exponent - 9 + (mantissa > 448 / 512)).clamp(-126, 127)
     scale = torch.where(amax > 0, torch.exp2(e.float()), 1)
     return (
         (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
@@ -61,6 +61,15 @@ def test_projection_matches_quantized_operands(
     y = bank.project(x, cu)
     leaves = [t for t in (x, w) if t.requires_grad]
     actual = torch.autograd.grad(y, leaves, dy)
+
+    # Split inside expert groups. Vertical casts for dW still use the global boundaries.
+    from loom.kernels.moe.peer.pipeline import stage_waves
+
+    waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
+    split = bank.project(x, cu, waves=waves)
+    assert torch.equal(split, y)
+    for grad, ref in zip(torch.autograd.grad(split, leaves, dy), actual, strict=True):
+        assert torch.equal(grad, ref)
     refs = []
     refy = []
     refdx = []
@@ -97,7 +106,7 @@ def test_stochastic_gradient_casts_replay_independently() -> None:
     x = torch.eye(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = x.detach().repeat(2, 1, 1).requires_grad_()
     cu = torch.tensor([0, 0, len(x)], device=x.device, dtype=torch.int32)
-    # RNE rounds 456 to 448. SR needs a larger scale to also represent 480.
+    # At scale two, 456 rounds stochastically to 448 or 480.
     dy = torch.full_like(x, 456.0)
 
     def gradients(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,15 +184,15 @@ def _unpack_scales(sf: torch.Tensor, height: int, width: int) -> torch.Tensor:
 
 
 def test_packed_tokens_match_grouped_cast() -> None:
-    from loom.kernels.moe.peer.rows import pack_source_rows
-    from loom.kernels.moe.weights.mxfp8_training import _activation_parts
+    from loom.kernels.blockscaled.mxfp8 import activation_parts
+    from loom.kernels.moe.peer.dispatch import pack_source_rows
     from loom.numerics import DType
 
     # Include every BF16 encoding, including infinities and NaNs.
     x = torch.arange(65536, device="cuda").short().view(torch.bfloat16).view(512, 128)
     m, k = x.shape
     cu = torch.tensor([0, m], dtype=torch.int32, device=x.device)
-    q, sf, _, _ = _activation_parts(x, cu, True, False)
+    q, sf, _, _ = activation_parts(x, cu, True, False)
     assert q is not None and sf is not None
     packed = pack_source_rows(x, DType.MXFP8, mxfp8_training=True)
     assert torch.equal(packed[:, :k], q.view(torch.uint8))
@@ -191,22 +200,25 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom.kernels.moe.weights.mxfp8_training import _weight_parts
+    from loom import BlockScaledTensor, DType
+    from loom.kernels.blockscaled import MXFP8Buffers, convert
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
-    w[0, 0, 0], w[0, 0, 32] = 464, -465  # Last RNE midpoint and next scale.
-    q, s, qt, st = _weight_parts(w, True)
-    assert qt is not None and st is not None
-    assert torch.equal(q.view(torch.uint8).mT, qt.view(torch.uint8))
-    recast, scales, _, _ = _weight_parts(w.mT, False)
-    assert torch.equal(recast.view(torch.uint8), qt.view(torch.uint8))
+    w[0, 0, 0], w[0, 0, 32] = 448, -449  # Last finite code and next scale.
+    q, s, st = convert(w, MXFP8Buffers.empty(w.shape, w.device, adjoint=True))
+    assert st is not None
+    recast, scales, _ = convert(w.mT, MXFP8Buffers.empty(w.mT.shape, w.mT.device))
+    assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
+    compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
+    assert torch.equal(q.view(torch.uint8), compact.blocks.view(torch.uint8))
     n, k = w.shape[1:]
 
     for e in range(2):
         f = _unpack_scales(s[e], n, k)
         t = _unpack_scales(st[e], k, n)
+        assert torch.equal(compact.scales[e], f[::32])
         decoded = q[e].float() * f.view(torch.float8_e8m0fnu).float().repeat_interleave(
             32, dim=1
         )
@@ -235,7 +247,7 @@ def test_frozen_projection_saves_only_master_and_offsets() -> None:
     assert saved[0].is_set_to(cu) and saved[1].is_set_to(w)
 
 
-def test_public_routed_layer_master_and_lora_grads() -> None:
+def test_public_routed_layer_master_grads() -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
     pytest.importorskip("quack")
@@ -258,9 +270,11 @@ def test_public_routed_layer_master_and_lora_grads() -> None:
     ids = torch.tensor([[0, 2], [2, 0]], device=x.device).repeat(36, 1)[:71]
     scores = rand(71, 2)
     plan = build_moe_plan(x.device, backend="cute")
-    y = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    with pytest.raises(ValueError, match="expert LoRA requires frozen"):
+        run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    y = run_moe(plan, x, ids, scores, gate, down)
     grads = torch.autograd.grad(
-        y, (x, scores, gate.master, down.master, *lora), torch.randn_like(y)
+        y, (x, scores, gate.master, down.master), torch.randn_like(y)
     )
     for g in grads:
         assert g.isfinite().all() and g.count_nonzero() > 0

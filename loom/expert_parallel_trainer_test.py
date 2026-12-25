@@ -52,8 +52,11 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
             # One owner serves every token through expert 2. Expert 3 stays empty.
             layer.mlp.router.bias[2:] = layer.mlp.router.bias.new_tensor([1.0, -10.0])
             bank = layer.mlp.experts
+            assert (
+                bank.gate_up_proj_bias is not None and bank.down_proj_bias is not None
+            )
             bank.gate_up_proj_bias.normal_(std=0.1)
-            bank.gate_up_proj_bias[:, :2] += bank.limit + 1
+            bank.gate_up_proj_bias[:, :2] += model.backbone.config.swiglu_limit + 1
             bank.down_proj_bias.normal_(std=0.1)
         for p in model.parameters():
             if p.requires_grad:

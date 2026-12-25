@@ -9,10 +9,10 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
+from loom.layers.gqa import Rotary, RotaryEmbedding
 from loom.layers.linear import Linear, attach_configured_lora
 
 from ..base import Model, run_layer
-from ..decoder import Rotary, RotaryEmbedding
 from ..moe import GatedMLP
 from .attention import Attention, fixed_rms_norm
 from .checkpoint import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID
@@ -21,10 +21,9 @@ from .metrics import flop_count
 if TYPE_CHECKING:
     from transformers import MuseGlimmerTextConfig
 
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing, TrainingConfig
 
 
@@ -63,10 +62,9 @@ class Layer(nn.Module):
         self,
         x: Tensor,
         tables: Rotary,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
     ) -> Tensor:
-        delta = self.self_attn(self.input_layernorm(x), tables, packed, cp)
+        delta = self.self_attn(self.input_layernorm(x), tables, layout)
         x = x + self.post_attention_layernorm(delta)
         return x + self.post_feedforward_layernorm(
             self.mlp(self.pre_feedforward_layernorm(x))
@@ -85,32 +83,25 @@ class TextDecoder(nn.Module):
         self.layers = nn.ModuleList(
             Layer(config, i, dtype) for i in range(config.num_hidden_layers)
         )
-        self.rotary_emb = RotaryEmbedding(config, device)
+        self.rotary_emb = RotaryEmbedding(config, device, full_width=True)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
 
     def forward(
         self,
         ids: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         images: ImageBatch | None,
         checkpointing: ActivationCheckpointing | None,
     ) -> Tensor:
-        if cp is not None:
-            positions = cp.position_ids
-        elif packed is not None:
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(ids.size(-1), device=ids.device)[None, :]
         x = self.embed_tokens(ids)
         # Both modalities enter the residual stream normalized. The frozen
         # vision encoder has already applied its own gain-free RMSNorm.
         x = fixed_rms_norm(x, self.config.rms_norm_eps)
         if images is not None:
             x = images.inject(x, zigzag=True)
-        tables = self.rotary_emb(x, positions)
+        tables = self.rotary_emb(x, layout.position_ids)
         for layer in self.layers:
-            x = run_layer(checkpointing, layer, x, tables, packed, cp)
+            x = run_layer(checkpointing, layer, x, tables, layout)
         return self.norm(x)
 
 
@@ -166,7 +157,6 @@ class MuseGlimmer(Model):
             self.lm_head = Linear(
                 config.hidden_size,
                 config.vocab_size,
-                bias=False,
                 dtype=dtype,
                 fp32_output=True,
             )
@@ -193,22 +183,18 @@ class MuseGlimmer(Model):
         for layer in self.decoder_layers():
             layer.mlp.save_preactivation = policy.preactivation if policy else None
 
-    def forward_hidden(
+    def _forward_hidden(
         self,
         input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+        layout: TokenLayout,
+        images: ImageBatch | None,
     ) -> Tensor:
         # The multimodal checkpoint looks up token zero for placeholders
         # before inserting the projected features.
         input_ids = input_ids.masked_fill(
             (input_ids == self.image_token_id) | (input_ids == VIDEO_TOKEN_ID), 0
         )
-        return self.backbone(
-            input_ids, packed, context_parallel, images, self.checkpointing
-        )
+        return self.backbone(input_ids, layout, images, self.checkpointing)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         return flop_count(self.backbone.config, batch)

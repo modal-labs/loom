@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-if TYPE_CHECKING:
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-
+from loom.block_scaled_tensor import BlockScaledTensor
+from loom.kernels.moe.weights.blockscaled import NativePeerWeight, prepare_weight
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
 
@@ -29,30 +24,6 @@ def _gate(g: torch.Tensor, u: torch.Tensor, activation: str) -> torch.Tensor:
     else:
         z = F.silu(g) * u
     return z.bfloat16()
-
-
-def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
-    from loom.kernels.moe.cute_epilogues import expert_epilogues
-
-    gate = [6.96875, 7.0, 7.03125, 2.0, 2.0, 2.0, 2.0, 2.0]
-    up = [1.0, 1.0, 1.0, -7.03125, -7.0, 0.0, 7.0, 7.03125]
-    pre = (
-        torch.tensor(
-            list(zip(gate, up, strict=True)), dtype=torch.bfloat16, device="cuda"
-        )
-        .flatten()
-        .repeat(8, 16)
-        .requires_grad_()
-    )
-    # An identity down projection lets us supply the activation gradient directly.
-    grad = torch.ones(8, 128, device=pre.device, dtype=pre.dtype)
-    down = torch.eye(128, device=pre.device, dtype=pre.dtype).unsqueeze(0)
-    cu = torch.tensor([0, 8], device=pre.device, dtype=torch.int32)
-    reference = _gate(pre[:, ::2], pre[:, 1::2], "clipped_swiglu")
-    expected = torch.autograd.grad(reference, pre, grad)[0]
-    _, _, adjoint, _ = expert_epilogues("clipped_swiglu")
-    result = adjoint(grad, down, pre.detach(), cu_seqlens_m=cu, tuned=False)
-    torch.testing.assert_close(result["D"], expected, atol=0, rtol=0.008)
 
 
 @pytest.mark.parametrize(
@@ -182,8 +153,7 @@ def test_expert_bias_skewed_segments() -> None:
 @pytest.mark.parametrize("rank, mxfp8", [(0, False), (32, False), (0, True)])
 def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
-    from loom.kernels.moe.routing.expert_mix import ordered_sum
-    from loom.kernels.moe.routing.rows import DispatchRows
+    from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import _project_source, build_moe_plan, run_moe
@@ -210,9 +180,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     else:
         lora = None
         trainable = (gate.requires_grad_(), down.requires_grad_())
-    plan = build_moe_plan(
-        x.device, ordered_bf16_sum=True, save_preactivation=DType.MXFP8
-    )
+    plan = build_moe_plan(x.device, save_preactivation=DType.MXFP8)
 
     if mxfp8:
         key = RoundingKey(33, x.device)
@@ -236,7 +204,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
         save_preactivation=plan.save_preactivation,
     )
-    reference = ordered_sum(rows, scores, order, inverse)
+    reference = CombineRows.apply(rows, order, inverse, scores)
     leaves = (x, scores, *trainable)
     expected = torch.autograd.grad(reference, leaves, dy)
 
@@ -256,17 +224,25 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     torch.testing.assert_close(
         torch.autograd.grad(actual, leaves, dy), expected, rtol=0, atol=0
     )
+    if lora is not None:
+        # Saving MXFP8 may change gradients, but must preserve the BF16 forward.
+        plan.save_preactivation = None
+
+        def unsaved_grads() -> tuple[torch.Tensor, ...]:
+            out = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+            assert torch.equal(out.view(torch.uint8), actual.view(torch.uint8))
+            return torch.autograd.grad(out, leaves, dy)
+
+        for a, b in zip(unsaved_grads(), unsaved_grads(), strict=True):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            )
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
     from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers.moe import build_moe_plan, run_moe
 
@@ -279,13 +255,11 @@ def test_local_packed_dispatch_matches_expanded_rows(fmt: str) -> None:
     scores = torch.rand_like(ids, dtype=torch.float32, requires_grad=True)
     key = RoundingKey(19, x.device)
 
-    def bank(name: str, n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+    def bank(name: str, n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(4, n, k, device=x.device) * 0.02
-        packed = InklingPackedWeight.quantize(weight, fmt)
+        packed = BlockScaledTensor.quantize(weight, fmt)
         site = key.site(name)
-        if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, grad_key=site)
-        return NativeMXFP8Weight.prepare(packed, grad_key=site)
+        return prepare_weight(packed, grad_key=site)
 
     gate, down = bank("gate", 448, 352), bank("down", 352, 224)
     plan = build_moe_plan(x.device, activation="softcapped_swiglu")
@@ -319,11 +293,6 @@ def test_native_quantized_gating_and_lora_with_biases(
     from loom.kernels.moe.cute_mlp import routed_mlp
 
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import (
-        NativeMXFP8Weight,
-        NativeNVFP4Weight,
-    )
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     torch.manual_seed(421)
     e, h, i, rank = 3, 256, 128, 8
@@ -334,12 +303,10 @@ def test_native_quantized_gating_and_lora_with_biases(
         sum(counts), h, device="cuda", dtype=torch.bfloat16
     ).requires_grad_()
 
-    def bank(n: int, k: int) -> NativeMXFP8Weight | NativeNVFP4Weight:
+    def bank(n: int, k: int) -> NativePeerWeight:
         weight = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) * 0.125
-        packed = InklingPackedWeight.quantize(weight, fmt)
-        if fmt == "nvfp4":
-            return NativeNVFP4Weight.prepare(packed, adjoint_mode="dynamic-rne")
-        return NativeMXFP8Weight.prepare(packed)
+        packed = BlockScaledTensor.quantize(weight, fmt)
+        return prepare_weight(packed)
 
     w, v = bank(2 * i, h), bank(h, i)
     factors = tuple(
@@ -359,7 +326,7 @@ def test_native_quantized_gating_and_lora_with_biases(
     db = torch.randn(e, h, device="cuda", requires_grad=train_bias)
     ga, gbank, ua, ubank, da, down_b = [t.bfloat16() for t in factors]
     # Both directions of .project are independently validated against quantized
-    # operands in inkling_quant_test.py. Here exercise their composition with biases and LoRA.
+    # operands in packed_test.py. Here exercise their composition with biases and LoRA.
     pre = w.project(x, cu)
     zparts = []
     for j, (p, rows) in enumerate(zip(pre.split(counts), x.split(counts), strict=True)):

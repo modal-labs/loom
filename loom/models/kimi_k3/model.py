@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 from torch import Tensor, nn
 
 from loom.kernels.residual.attention import residual_attention
-from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
@@ -16,16 +15,15 @@ from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
 from ..base import run_layer
-from ..fp4 import FP4Model, MXFP4ExpertBank
-from ..moe import GatedMLP, LayerRouting, SigmoidRouter
+from ..blockscaled import configure_fp4_training
+from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
 from .checkpoint import KimiConfig
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.layers.context import TokenLayout
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -39,17 +37,18 @@ class LatentMoE(nn.Module):
             c.num_shared_experts * c.moe_intermediate_size,
             MoEActivation.SOFTCAPPED_SWIGLU,
         )
-        self.routed_expert_down_proj = Linear(h, d, bias=False)
-        self.experts = MXFP4ExpertBank(
+        self.routed_expert_down_proj = Linear(h, d)
+        self.experts = ExpertBank(
             d,
             c.moe_intermediate_size,
             c.num_experts,
             expert_range,
             activation=MoEActivation.SOFTCAPPED_SWIGLU,
+            weight_format=DType.MXFP4,
             activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
-        self.routed_expert_up_proj = Linear(d, h, bias=False)
+        self.routed_expert_up_proj = Linear(d, h)
 
     def forward(self, x: Tensor, routes: LayerRouting) -> Tensor:
         rows = x.flatten(0, 1)
@@ -100,25 +99,19 @@ class Layer(nn.Module):
         self,
         x: Tensor,
         blocks: tuple[Tensor, ...],
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
+        layout: TokenLayout,
         routes: LayerRouting,
     ) -> Tensor:
         hidden = self.input_layernorm(
             _read(blocks, x, self.self_attention_res_proj, self.self_attention_res_norm)
         )
         if isinstance(self.self_attn, KDA):
-            update = self.self_attn(
-                hidden,
-                packed=packed,
-                context_parallel=layout.shard,
-                states=routes.recurrent,
-            )
+            update = self.self_attn(hidden, layout, states=routes.recurrent)
         else:
-            rows, cp = layout.attention_input(hidden)
+            rows, attention_layout = layout.attention_input(hidden)
             update, routes.attention = self.self_attn(
-                rows, packed, cp, routes.attention
-            )
+                rows, attention_layout, routes.attention
+            )[:2]
             update = layout.to_contiguous(update)
         if self.new_block:
             blocks = (*blocks, x)
@@ -134,7 +127,7 @@ class Layer(nn.Module):
         return x + self.block_sparse_moe(hidden, routes)
 
 
-class KimiK3(FP4Model):
+class KimiK3(RoutedModel):
     lora_attention_targets = tuple(
         f"self_attn.{name}"
         for name in (
@@ -175,7 +168,7 @@ class KimiK3(FP4Model):
         self.output_attn_res_norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.output_attn_res_proj = nn.Linear(c.hidden_size, 1, bias=False)
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)
@@ -194,27 +187,16 @@ class KimiK3(FP4Model):
         self.attach_expert_lora(configs)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        super().configure_training(config)
-        for layer in self.decoder_layers():
-            if isinstance(layer.self_attn, KDA):
-                layer.self_attn.recompute_gate = self._save_preactivation is not None
+        configure_fp4_training(self, config)
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
-        layout = contiguous_context(context_parallel)
+        layout = layout.contiguous()
         x = layout.inject(self.embed_tokens(layout.to_contiguous(input_ids)), images)
-        out = self._decode(x, packed, layout)
-        return layout.restore(out)
+        return layout.restore(self._decode(x, layout))
 
-    def _decode(
-        self, x: Tensor, packed: PackedDocuments | None, layout: DecoderContext
-    ) -> Tensor:
+    def _decode(self, x: Tensor, layout: TokenLayout) -> Tensor:
         blocks = ()
         for layer in self.decoder_layers():
             # Later residual reads reuse each completed block on the GPU.
@@ -223,7 +205,6 @@ class KimiK3(FP4Model):
                 layer,
                 x,
                 blocks,
-                packed,
                 layout,
                 LayerRouting(),
                 keep_input=layer.new_block,

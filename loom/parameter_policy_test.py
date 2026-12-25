@@ -7,7 +7,7 @@ from transformers import GptOssConfig
 
 from loom.layers import LoRALinear
 from loom.layers.host_embedding import MXFP8Embedding
-from loom.models.gpt_oss.packed import PackedExperts
+from loom.models.gpt_oss.experts import make_experts
 from loom.numerics import DType, ParameterNumerics
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_fsdp_transport, configure_parameter_numerics
@@ -68,8 +68,9 @@ def test_host_embedding_has_one_policy_and_no_collectives() -> None:
 def test_discover_packed_and_trainable_storage() -> None:
     model = nn.Module()
     model.mlp = mlp = nn.Module()
-    bank = PackedExperts(
-        GptOssConfig(num_local_experts=2, hidden_size=32, intermediate_size=32)
+    bank = make_experts(
+        GptOssConfig(num_local_experts=2, hidden_size=32, intermediate_size=32),
+        packed=True,
     )
     mlp.experts = bank
     bank.attach_lora((2,))

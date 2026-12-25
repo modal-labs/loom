@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -10,7 +10,8 @@ import torch
 
 from loom.parallelism import owned_expert_range
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
 
 IMAGE_TOKEN_ID = 248056
@@ -24,10 +25,18 @@ if TYPE_CHECKING:
     from .sparse import Qwen3_5Moe
 
 
-class HybridPreset(ModelPreset, ABC):
+class HybridPreset(ModelPreset):
     """BF16 text models with interleaved attention and Gated DeltaNet."""
 
     recurrent_chunk_size = 64
+    supports_full_finetuning = True
+
+    def build(self, options: BuildOptions) -> Qwen3_5:
+        from .loader import load_weights
+
+        return build_pretrained(
+            self, options, lambda: self.create(options.parallelism), load_weights
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
@@ -37,12 +46,11 @@ class HybridPreset(ModelPreset, ABC):
         return build_vision(checkpoint, device)
 
     @abstractmethod
-    def build(self, parallelism: Parallelism | None) -> Qwen3_5: ...
+    def create(self, parallelism: Parallelism | None) -> Qwen3_5: ...
 
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5Preset(HybridPreset):
-    supports_full_finetuning = True
     hidden_size: int
     intermediate_size: int
     num_hidden_layers: int
@@ -51,12 +59,12 @@ class Qwen3_5Preset(HybridPreset):
     linear_num_value_heads: int = 32
     tie_word_embeddings: bool = False
 
-    def build(self, parallelism: Parallelism | None) -> Qwen3_5:
+    def create(self, parallelism: Parallelism | None) -> Qwen3_5:
         from .model import Qwen3_5
 
         if parallelism and parallelism.ep != 1:
             raise ValueError("Dense Qwen requires EP1")
-        return Qwen3_5.dense(self.config())
+        return Qwen3_5(self.config())
 
     def config(self) -> Qwen3_5TextConfig:
         from transformers import Qwen3_5TextConfig
@@ -82,7 +90,6 @@ class Qwen3_5Preset(HybridPreset):
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen3_5MoePreset(HybridPreset):
-    supports_full_finetuning = True
     has_experts = True
     hidden_size: int = 2048
     num_hidden_layers: int = 40
@@ -92,13 +99,11 @@ class Qwen3_5MoePreset(HybridPreset):
     num_experts: int = 256
     num_experts_per_tok: int = 8
 
-    def build(self, parallelism: Parallelism | None) -> Qwen3_5Moe:
+    def create(self, parallelism: Parallelism | None) -> Qwen3_5Moe:
         from .sparse import Qwen3_5Moe
 
         config = self.config()
-        return Qwen3_5Moe.sparse(
-            config, owned_expert_range(config.num_experts, parallelism)
-        )
+        return Qwen3_5Moe(config, owned_expert_range(config.num_experts, parallelism))
 
     def config(self) -> Qwen3_5MoeTextConfig:
         from transformers import Qwen3_5MoeTextConfig

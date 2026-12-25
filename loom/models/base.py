@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -13,30 +14,57 @@ from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from ..activation_offload import layer_offload_scope, offload_layer_input
-from ..hardware import training_gpu_family
+from ..block_scaled_tensor import BlockScaledTensor
 from ..layers.adapter_routing import (
     AdapterRouting,
-    ExpertBatch,
     checkpoint_adapter_context,
     current_adapter_routing,
     use_adapter_routing,
-    use_expert_batch,
 )
+from ..layers.context import TokenLayout
 from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
+from ..layers.linear import Linear
 from ..numerics import DType
+from ..parallelism import Parallelism, owned_expert_range
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
     from loom.kernels.rounding import RoundingKey
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
-    from loom.layers.moe_graphs import MoEGraphs
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard, ExpertParallel
     from loom.train import TrainingConfig
+
+    from .gpt_oss.model import GptOss
+    from .qwen3.model import Qwen3
+
+
+def initialize_decoder(model: Qwen3 | GptOss, dtype: torch.dtype) -> None:
+    config = model.backbone.config
+    if config.attention_dropout:
+        raise ValueError("Loom attention requires zero dropout")
+    model.pad_token_id = config.pad_token_id or 0
+    model.vocab_size = config.vocab_size
+    model.max_seq_len = config.max_position_embeddings
+    model.lm_head = Linear(config.hidden_size, config.vocab_size, dtype=dtype)
+    for module in model.modules():
+        if isinstance(module, (Linear, nn.Embedding)):
+            if isinstance(module.weight, BlockScaledTensor):
+                continue
+            nn.init.normal_(module.weight, std=config.initializer_range)
+            if isinstance(module, Linear) and module.bias is not None:
+                nn.init.zeros_(module.bias)
+            if isinstance(module, nn.Embedding) and module.padding_idx is not None:
+                nn.init.zeros_(module.weight[module.padding_idx])
+
+    model.tie_weights()
+
+
+def tie_decoder_weights(model: Qwen3 | GptOss) -> None:
+    if model.backbone.config.tie_word_embeddings:
+        model.lm_head.weight = model.backbone.embed_tokens.weight
 
 
 def run_layer(
@@ -76,8 +104,23 @@ def run_layer(
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BuildOptions:
+    """Inputs shared by preset builders, before attaching any adapters."""
+
+    device: torch.device
+    dtype: torch.dtype = torch.bfloat16
+    weights: str = "random"
+    parallelism: Parallelism | None = None
+    directory: Path | None = None
+    full_finetuning: bool = False
+
+    def expert_range(self, total: int) -> tuple[int, int] | None:
+        return owned_expert_range(total, self.parallelism)
+
+
 @dataclass(frozen=True)
-class ModelPreset:
+class ModelPreset(ABC):
     """Checkpoint identity and capabilities needed before loading its weights."""
 
     checkpoint: str
@@ -86,7 +129,10 @@ class ModelPreset:
     weight_index: ClassVar[str] = "model.safetensors.index.json"
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
-    supports_mlp_lora: ClassVar[bool] = True
+
+    @abstractmethod
+    def build(self, options: BuildOptions) -> Model:
+        """Construct the base decoder and load the requested weights."""
 
     @property
     def recurrent_chunk_size(self) -> int:
@@ -116,11 +162,8 @@ class Model(nn.Module, ABC):
         @property
         def lm_head(self) -> nn.Linear | LoRALinear: ...
 
-    _moe_graphs: MoEGraphs | None = None
-    _expert_lora_capacity = 0
     _sr_key: RoundingKey | None = None
     mxfp8_training = False
-    expert_parallel: ExpertParallel | None = None
     logit_softcap: float | None = None
     logit_scale: float = 1.0
     base_model_name_or_path: str
@@ -168,16 +211,38 @@ class Model(nn.Module, ABC):
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         """Count logical model work for the specified documents and training targets."""
 
-    @abstractmethod
     def forward_hidden(
         self,
         input_ids: Tensor,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
         """Return the hidden states consumed by the output head."""
+        shape = input_ids.shape
+        if layout is None:
+            layout = TokenLayout.from_rows(input_ids)
+            input_ids = input_ids.reshape(1, -1)
+            if images is not None:
+                images = replace(
+                    images, position_ids=images.position_ids.reshape(3, 1, -1)
+                )
+        layout.validate(input_ids)
+        hidden = self._forward_hidden(input_ids, layout, images)
+        return hidden.reshape(*shape, hidden.size(-1))
+
+    @abstractmethod
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
+    ) -> Tensor: ...
+
+    def _forward_context(
+        self,
+        input_ids: Tensor,
+        routing: AdapterRouting | None,
+        layout: TokenLayout | None,
+    ) -> AbstractContextManager[None]:
+        return nullcontext()
 
     def forward(
         self,
@@ -186,35 +251,12 @@ class Model(nn.Module, ABC):
         head_chunk_size: int = 0,
         images: ImageBatch | None = None,
         adapter_slots: Tensor | AdapterRouting | None = None,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
         target_ids: Tensor | None = None,
         head_loss: _HeadLoss | None = None,
     ) -> Tensor:
-        if context_parallel is not None and packed is not None:
-            raise ValueError("pass global packed offsets in context_parallel.packed")
         if not head_chunk_size and (target_ids is not None or head_loss is not None):
             raise ValueError("target_ids and head_loss require a chunked output head")
-        # Keep a single plain document on the same variable-length attention
-        # and scan paths it takes when packed with other adapters.
-        if (
-            self.num_adapters
-            and input_ids.is_cuda
-            and input_ids.size(0) == 1
-            and packed is None
-            and (context_parallel is None or context_parallel.packed is None)
-        ):
-            from loom.engine import PackedDocuments
-
-            if context_parallel is None:
-                packed = PackedDocuments.single(input_ids.size(1), input_ids.device)
-            else:
-                context_parallel = replace(
-                    context_parallel,
-                    packed=PackedDocuments.single(
-                        context_parallel.global_length, input_ids.device
-                    ),
-                )
         routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
@@ -238,47 +280,10 @@ class Model(nn.Module, ABC):
         with ExitStack() as stack:
             if routing is not None:
                 stack.enter_context(use_adapter_routing(routing))
-            graphs = self._moe_graphs
-            variable = (
-                (self.num_adapters > 1 or self.max_lora_rank is not None)
-                and self._expert_lora_capacity > 0
-                and training_gpu_family(input_ids.device) is not None
-            )
-            batch = None
-            if self.expert_parallel is not None:
-                group = self.expert_parallel.group
-                same_pack = (
-                    context_parallel is not None
-                    and context_parallel.group.size() % group.size() == 0
-                )
-                batch = ExpertBatch.prepare(
-                    group,
-                    input_ids,
-                    input_ids.numel(),
-                    num_adapters=self.num_adapters,
-                    same_pack=same_pack,
-                )
-            elif variable or (graphs is not None and graphs.active):
-                active = (
-                    tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
-                )
-                batch = ExpertBatch(None, input_ids.numel(), active)
-            if batch is not None:
-                if variable:
-                    batch = replace(batch, reserved_rank=self._expert_lora_capacity)
-                stack.enter_context(
-                    use_expert_batch(
-                        graphs.bind(batch) if graphs is not None else batch
-                    )
-                )
+            stack.enter_context(self._forward_context(input_ids, routing, layout))
             if self.training and torch.is_grad_enabled() and input_ids.is_cuda:
                 stack.enter_context(layer_offload_scope())
-            hidden = self.forward_hidden(
-                input_ids,
-                packed=packed,
-                context_parallel=context_parallel,
-                images=images,
-            )
+            hidden = self.forward_hidden(input_ids, layout=layout, images=images)
             if head_chunk_size:
                 return chunked_target_logprobs(
                     hidden,

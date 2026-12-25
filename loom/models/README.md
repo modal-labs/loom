@@ -23,7 +23,7 @@ Hugging Face revision.
 | [Kimi K3](kimi_k3/) | `kimi-k3`, `kimi-k3.1-pro` | 1,048,576 | Text, Image |  |
 | [GLM-5.3](glm5/) | `glm-5.3` | 1,048,576 | Text |  |
 | [GLM-5.3-Flash](glm5/) | `glm-5.3-flash` | 1,048,576 | Text, Image | ✔️ |
-| [GLM-5.4](glm5/) | `glm-5.4`, `glm-5.4-mxfp8` | 1,048,576 | Text, Image |  |
+| [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 
@@ -49,8 +49,8 @@ The Peak HBM column reports the highest `torch.cuda.max_memory_allocated()`
 and `torch.cuda.max_memory_reserved()` across GPUs, in that order.
 Reserved memory includes CUDA graph pools.
 
-“Batch” means microbatch size, which bounds the maximum context length
-supported by the trainer.
+“Batch” is the microbatch token limit per CP group. Divide by the CP degree
+for the per-GPU limit. “Context” is the longest document in the batch.
 
 ### Saved preactivations
 
@@ -59,20 +59,20 @@ attention data and MoE/MLP intermediates to avoid recompute.
 
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 114.5 / 130.8 | 40.20% | 42,447 |
-| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 199.2 / 219.0 | 37.67% | 27,481 |
+| [GPT-OSS-20B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 114.4 / 131.6 | 39.62% | 41,837 |
+| [GPT-OSS-120B](gpt_oss/) | 2× B300 | CP2 EP2 | 128K / 32K | 199.0 / 219.6 | 38.18% | 27,852 |
 | [Qwen3-4B](qwen3/) | 1× B300 | — | 64K / 32K | 167.7 / 168.9 | 45.03% | 28,248 |
 | [Qwen3-4B FP8](qwen3/) | 1× B300 | — | 64K / 32K | 164.3 / 165.5 | 44.55% | 27,946 |
 | [Qwen3-8B](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 219.9 / 224.6 | 44.94% | 20,160 |
 | [Qwen3-8B FP8](qwen3/) | 2× B300 | CP2 FSDP2 | 128K / 32K | 216.3 / 220.9 | 44.68% | 20,042 |
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
-| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.3 / 168.0 | 25.21% | 24,197 |
+| [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.1 / 167.5 | 25.05% | 24,049 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 204.8 / 206.2 | 16.69% | 25,070 |
-| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 224.0 / 229.7 | 19.34% | 17,407 |
-| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 248.4 | 26.92% | 7,331 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.5 / 229.7 | 16.43% | 14,311 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.9 / 219.0 | 22.29% | 5,212 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 207.9 | 17.29% | 25,986 |
+| [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
+| [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 228.1 | 16.65% | 14,507 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.8 / 218.9 | 22.58% | 5,280 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
@@ -84,14 +84,14 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.0 / 216.4 | 18.25% | 5,309 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 215.0 / 234.1 | 27.38% | 2,922 |
-| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 222.6 / 255.2 | 32.77% | 1,603 |
-| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.5 | 21.72% | 666 |
-| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.7 | 19.95% | 1,107 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 240.8 / 253.0 | 17.05% | 1,827 |
-| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 217.9 / 225.9 | 18.07% | 5,421 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 | 256K / 256K | 206.5 / 231.1 | 18.63% | 1,499 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.2 / 223.6 | 18.60% | 5,411 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 216.6 / 243.4 | 28.18% | 3,008 |
+| [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 219.1 / 248.7 | 32.71% | 1,600 |
+| [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.2 | 21.83% | 670 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.4 | 20.45% | 1,134 |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 158.8 / 174.7 | 17.00% | 1,821 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 147.3 / 165.4 | 17.73% | 5,319 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 198.8 | 19.42% | 1,563 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
@@ -111,25 +111,33 @@ uv run python -m examples.prepare_data --model deepseek-v4.1-flash \
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model gpt-oss-20b --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
-Use `--model gpt-oss-120b` for the larger model. Both sizes share the Harmony
-tokenizer and alternate sliding-window and full attention. For pretrained
-LoRA, Loom keeps the checkpoint's MXFP4 expert weights.
-Blackwell uses MXFP8 activations (W4A8) and MXFP8 input gradients.
-Hopper decodes each projection to BF16. Full fine-tuning loads trainable
-BF16 experts.
+Use `--model gpt-oss-120b` for the larger model. Loom keeps the MXFP4 base
+weights when training LoRA, with MXFP8 activations (W4A8) and MXFP8 input
+gradients on Blackwell. Hopper decodes each projection to BF16.
+
+### GPT-OSS full fine-tuning
+
+These runs use pretrained weights, `--lora-rank 0`, `--training-precision mxfp8`
+and `--activation-checkpointing layer_offload`. Each step trains on the same
+1,047,068 ShareGPT tokens.
+
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 172.2 / 179.3 | 36.38% | 29,048 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 234.2 / 248.2 | 31.55% | 17,487 |
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
 ```bash
 LOOM_GPU=B300 uv run modal run -m modal_train::main \
-    --model qwen3-4b --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --model qwen3-4b --context-length 32768 --microbatch-tokens 65536
 
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3-8b --cp 2 --fsdp 2 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
 FP8 presets require pretrained weights, BF16 activations and LoRA. Loom
@@ -142,11 +150,11 @@ to 128 rows. Blackwell decodes each projection to BF16. Hopper uses PyTorch
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --cp 2 --fsdp 2 \
-    --context-length 65536 --microbatch-tokens 65536 --steps 2
+    --context-length 65536 --microbatch-tokens 65536
 
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-35b-a3b --cp 2 --ep 2 --fsdp 2 \
-    --context-length 65536 --microbatch-tokens 65536 --steps 2
+    --context-length 65536 --microbatch-tokens 65536
 ```
 
 The Qwen3.5, 3.6 and 3.8 presets share a hybrid decoder. Gated DeltaNet
@@ -163,7 +171,7 @@ stays local and routers stay frozen.
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen4-35b-a3b --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --context-length 32768 --microbatch-tokens 65536
 ```
 
 Qwen4 uses masked FA4 for the forward pass. On Blackwell it skips unselected
@@ -172,28 +180,21 @@ keys in the backward pass for long prefixes. Its frozen n-gram table takes
 
 ### Qwen4 full fine-tuning
 
-Full fine-tuning keeps the n-gram table and the attention indexer frozen. The
-indexer selects key groups with a hard top-k, which gives it no gradient.
+Full fine-tuning keeps the n-gram table and the attention indexer frozen.
 
-For local BF16 experts, Loom saves one input row per token and rebuilds
-the rows for each selected expert during backward. It also replays the down
-projection from its BF16 input to compute router gradients.
+These runs use BF16 training with pretrained weights, EP1, `--lora-rank 0`
+and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens.
 
-These runs use BF16 training with pretrained weights on eight B300s,
-FSDP8, EP1, `--lora-rank 0` and `preact_mxfp8`. Each step trains on 524,288
-synthetic tokens in two microbatches per GPU. MFU includes AdamW.
-
-| CP | Batch / context | Peak HBM (GiB) | Step ms | MFU | Tokens/s/GPU |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 32,768 / 32,768 | 235.4 / 241.7 | 3,531 | 17.44% | 18,558 |
-| 2 | 65,536 / 65,536 | 236.8 / 242.9 | 3,706 | 16.66% | 17,683 |
-| 4 | 139,264 / 64,512 | 248.1 / 254.7 | 3,774 | 16.35% | 17,363 |
-| 8 | 262,144 / 64,512 | 241.3 / 247.8 | 3,873 | 15.93% | 16,919 |
+| GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 238.4 / 247.0 | 17.63% | 18,761 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 239.9 / 248.2 | 16.62% | 17,635 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 251.2 / 259.5 | 16.35% | 17,363 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 244.4 / 252.8 | 15.88% | 16,867 |
 
 CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
 of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
-order. To reproduce the CP2 run, set `LOOM_HF_VOLUME` to the volume
-containing the pretrained cache.
+order.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
@@ -206,11 +207,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 ```bash
 LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model inkling-2-mini --cp 2 --ep 2 \
-    --context-length 32768 --microbatch-tokens 65536 --steps 2
+    --context-length 32768 --microbatch-tokens 65536
 
 LOOM_GPU=B300:8 uv run modal run -m modal_train::main \
     --model inkling-2-small --cp 8 --ep 8 \
-    --context-length 32768 --microbatch-tokens 131072 --steps 2
+    --context-length 32768 --microbatch-tokens 131072
 ```
 
 Mini and Small use BF16 activations. LoRA adapts six attention projections,
@@ -229,8 +230,7 @@ use FA4 for older keys and merge the two ranges using their log normalizers.
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model deepseek-v4.1-flash --weights pretrained --token-file deepseek.npz \
-    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer
 ```
 
 Use the same preset for data preparation and training. The original Flash,
@@ -250,8 +250,7 @@ memory** for the MXFP8 Engram tables.
 ```bash
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model kimi-k2.6-nvfp4 --weights pretrained --token-file kimi-32k.npz \
-    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 131072 --activation-checkpointing layer \
-    --lr 1e-4 --warmup 1 --steps 2
+    --cp 4 --ep 4 --fsdp 4 --microbatch-tokens 131072 --activation-checkpointing layer
 ```
 
 For 128K context, use a 128K token file.
@@ -267,7 +266,7 @@ computes input gradients in MXFP8.
 LOOM_GPU=GB200:16 uv run modal run -m modal_bench::main \
     --model kimi-k3.1-pro --weights pretrained --token-file kimi.npz \
     --cp 16 --ep 16 --fsdp 16 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload
 ```
 
 K3 uses full gated multi-head latent attention (MLA) with FA4. K3.1 Pro
@@ -285,15 +284,16 @@ and offloads the other 85 (18.6 GiB per GPU in BF16).
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.3 --weights pretrained --token-file glm.npz \
     --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
-    --activation-checkpointing layer --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer
 
 LOOM_GPU=B300:4 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
     --cp 4 --ep 4 --microbatch-tokens 262144 \
-    --activation-checkpointing layer_offload --lr 1e-4 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload
 ```
 
-Both models decode 128×128 FP8 blocks to BF16 at load time.
+For LoRA, both models keep routed experts in 128×128 FP8 blocks and decode
+one projection at a time to BF16 for forward and backward.
 GLM-5.3 shares sparse MLA selections across groups of four layers after
 the first two. Flash interleaves sparse MLA with Kimi Delta Attention.
 
@@ -321,16 +321,18 @@ At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 
 ## GLM-5.4 ([#137](https://github.com/modal-labs/loom/pull/137))
 
 On Blackwell, [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) LoRA training
-keeps routed experts in MXFP8 and quantizes their transposes on demand during
-backward. The decoder runs 28 middle layers twice, sharing weights and adapters.
+uses MXFP8 for forward and input-gradient GEMMs in routed experts, shared
+experts, dense MLPs and ordinary attention projections.
+
+The decoder runs 28 middle layers twice, sharing weights and adapters.
 The second pass attends to selected keys from the first pass and its own
 128-token window.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model glm-5.4 --weights pretrained --token-file glm.npz \
-    --cp 8 --ep 8 --microbatch-tokens 262144 \
-    --activation-checkpointing layer --lora-rank 32 --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
+    --activation-checkpointing layer
 ```
 
 ## Mistral 5 ([#88](https://github.com/modal-labs/loom/pull/88))
@@ -339,11 +341,11 @@ LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
     --model mistral-5-nano-preview --weights pretrained --token-file nano.npz \
-    --cp 2 --ep 2 --microbatch-tokens 65536 --lr 1e-4 --warmup 1 --steps 2
+    --cp 2 --ep 2 --microbatch-tokens 65536
 
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model mistral-5-flash-preview --weights pretrained --token-file flash.npz \
-    --cp 8 --ep 8 --microbatch-tokens 98304 --lr 1e-4 --warmup 1 --steps 2
+    --cp 8 --ep 8 --microbatch-tokens 98304
 ```
 
 [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
@@ -372,7 +374,7 @@ Glimmer benchmarks use one synthetic sequence per microbatch. The 16K and
 
 ```bash
 LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::main \
-    --model muse-glimmer-1.5 --weights pretrained --lora-rank 32 --lr 1e-4 \
+    --model muse-glimmer-1.5 --weights pretrained \
     --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
     --activation-checkpointing layer
 ```

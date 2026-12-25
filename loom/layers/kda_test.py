@@ -20,6 +20,7 @@ from loom.engine import (
 )
 from loom.parallelism import ContiguousShard
 
+from .context import TokenLayout
 from .kda import KDA
 from .linear import LoRALinear
 
@@ -94,13 +95,14 @@ def _compare(
     start = sum(widths[:rank])
     owned = slice(start, start + widths[rank])
     cp = ContiguousShard(
-        group, packed.position_ids[:, owned], packed, start, sum(widths), widths
+        group, packed.position_ids[:, owned], start, sum(widths), widths
     )
+    layout = TokenLayout(packed, cp)
     local = x[:, owned].detach().to(device, torch.bfloat16).requires_grad_()
     params = [p for p in layer.parameters() if p.requires_grad]
 
     def run() -> tuple[Tensor, ...]:
-        out = layer(local, context_parallel=cp)
+        out = layer(local, layout)
         grads = torch.autograd.grad(out, (local, *params), dy[:, owned].to(device))
         return (out, *grads)
 
@@ -132,7 +134,7 @@ def _check_zigzag(layer: KDA, group: dist.ProcessGroup, device: torch.device) ->
     packed = PackedDocuments.from_lengths(docs, device)
     ids = torch.arange(sum(docs), device=device)[None]
     local = prepare_microbatch(Microbatch(ids, packed=packed), group)
-    cp, owned = local["context_parallel"], local["input_ids"][0]
+    layout, owned = local["layout"], local["input_ids"][0]
     torch.manual_seed(57)
     x = torch.randn(
         1, sum(docs), 128, device=device, dtype=torch.bfloat16, requires_grad=True
@@ -141,11 +143,9 @@ def _check_zigzag(layer: KDA, group: dist.ProcessGroup, device: torch.device) ->
     params = tuple(p for p in layer.parameters() if p.requires_grad)
     shard = x.detach()[:, owned].requires_grad_()
     with _deterministic_training():
-        ref = layer(x, packed=packed)
+        ref = layer(x, TokenLayout(packed))
         dx, *dw = torch.autograd.grad(ref, (x, *params), dy)
-        out = checkpoint(
-            layer, shard, context_parallel=cp, states=[], use_reentrant=False
-        )
+        out = checkpoint(layer, shard, layout, states=[], use_reentrant=False)
         local_dx, *local_dw = torch.autograd.grad(out, (shard, *params), dy[:, owned])
         for grad in local_dw:
             dist.all_reduce(grad, group=group)

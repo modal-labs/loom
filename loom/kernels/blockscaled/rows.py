@@ -2,161 +2,43 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import lru_cache
-
 import cutlass as c
 import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm
-from cutlass.cute.runtime import make_ptr
-from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass.memory import SmemAllocator
-from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
-from .rounding import PHILOX_ROUNDS, RoundingDraws
-
-
-@dsl_user_op
-def approx_tanh(
-    x: Float32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip)],
-            "tanh.approx.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def divide(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "div.rn.f32 $0, $1, $2;",
-            "=f,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def subrn(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "sub.rn.f32 $0,$1,$2;",
-            "=f,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def encode_pair(
-    x: Float32,
-    y: Float32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b,$2,$1; cvt.u32.u8 $0,b; }",
-            "=r,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def decode_pair(
-    q: Int32,
-    high: c.Constexpr,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Float32:
-    target = "h1" if high else "h0"
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [q.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b8 b; .reg .b32 d; .reg .b16 h0,h1; cvt.u8.u32 b,$1; cvt.rn.f16x2.e2m1x2 d,b; mov.b32 {h0,h1},d; cvt.f32.f16 $0,"
-            + target
-            + "; }",
-            "=f,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@cute.jit
-def view(p: cute.Pointer, offset: Int64, n: c.Constexpr) -> cute.Tensor:
-    return cute.make_tensor(p + offset, cute.make_layout(n))
-
-
-@cute.jit
-def loadvec(p: cute.Pointer, offset: Int64, n: c.Constexpr) -> cute.Tensor:
-    frag = cute.make_rmem_tensor(n, p.dtype)
-    cute.autovec_copy(view(p, offset, n), frag)
-    return frag
+from ..rounding import RoundingDraws
+from .common import (
+    approx_tanh,
+    decode_pair,
+    dispatch,
+    divide,
+    encode_pair,
+    loadvec,
+    packed_max,
+    reduce_max,
+    sf_offset,
+    subrn,
+    view,
+)
+from .mxfp8 import mx_scale, store_mxfp8
 
 
 @cute.jit
 def expert_row(cu: cute.Pointer, row: Int32, experts: c.Constexpr) -> tuple:
     starts = view(cu, 0, experts + 1)
-    expert = Int32(0)
-    for bit in c.range_constexpr((experts - 1).bit_length() - 1, -1, -1):
-        probe = min(expert + (1 << bit), experts - 1)
-        expert = probe if starts[probe] <= row else expert
-    start = starts[expert]
-    return expert, (Int64(start) // 128 + expert) * 128 + row - start
-
-
-@cute.jit
-def sf_offset(pm: Int64, group: Int32, groups: c.Constexpr) -> Int64:
-    # Physical CUTLASS scale tile [32, 4, 4], including the last partial K tile.
-    return (
-        (pm // 128 * cute.ceil_div(groups, 4) + group // 4) * 512
-        + pm % 32 * 16
-        + pm % 128 // 32 * 4
-        + group % 4
-    )
+    # Each expert adds a 128-row tile minus its starting offset in the
+    # tile. This padding strictly increases, even across empty experts.
+    lane = cute.arch.lane_idx()
+    padding = Int32(0)
+    for base in c.range(0, experts, 32, unroll_full=experts <= 256):
+        probe = min(base + lane, experts - 1)
+        start = starts[probe]
+        padding = probe * 128 - (Int32(start) & 127) if start <= row else padding
+    padding = Int32(cute.arch.warp_redux_sync(padding, "max"))
+    return (padding + 127) // 128, Int64(row) + padding
 
 
 @cute.jit
@@ -199,6 +81,9 @@ def load_activated_group(
             if c.const_expr(residual):
                 g = Float32(c.BFloat16(g + Float32(dg[i])))
                 u = Float32(c.BFloat16(u + Float32(du[i])))
+            if c.const_expr(activation == "clamped_swiglu"):
+                g = cute.arch.fmin(g, 10.0)
+                u = cute.arch.fmax(-10.0, cute.arch.fmin(10.0, u))
             arg = g
             if c.const_expr(activation == "clipped_swiglu"):
                 g = cute.arch.fmin(g, 7.0)
@@ -224,24 +109,14 @@ def group_max(values: cute.Tensor) -> Float32:
 
 
 @cute.kernel
-def _cast_nvfp4(
-    p: tuple,
-    width: c.Constexpr,
-    experts: c.Constexpr,
-    threads: c.Constexpr,
-    activation: c.Constexpr,
-    residual: c.Constexpr,
-    has_expert_scale: c.Constexpr,
-) -> None:
+def _cast_nvfp4(p: tuple, config: c.Constexpr, threads: c.Constexpr) -> None:
+    width, experts, activation, residual, has_expert_scale, record_stride = config
     _, _, _, xout, qout, sout, outerout, expert_sf, cu = p
     row, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     groups = width // 16
-    warps = threads // 32
+    packed = record_stride > 0
     passes = cute.ceil_div(groups, threads)
-    shared = SmemAllocator().allocate_tensor(
-        Float32, cute.make_layout(warps), byte_alignment=4
-    )
     values = cute.make_rmem_tensor(16, c.BFloat16)
     local_max = Float32(0.0)
     for step in c.range(passes, unroll_full=(passes == 1)):
@@ -250,27 +125,24 @@ def _cast_nvfp4(
             offset = Int64(row) * width + group * 16
             values.store(load_activated_group(p, offset, activation, residual).load())
             local_max = cute.arch.fmax(local_max, group_max(values))
-    warp_max = local_max
-    for n in c.range_constexpr(5):
-        warp_max = cute.arch.fmax(
-            warp_max, cute.arch.shuffle_sync_bfly(warp_max, offset=1 << n)
-        )
-    if tid % 32 == 0:
-        shared[tid // 32] = warp_max
-    cute.arch.sync_threads()
-    row_max = shared[0]
-    for i in c.range_constexpr(1, warps):
-        row_max = cute.arch.fmax(row_max, shared[i])
+    row_max = reduce_max(local_max, tid, threads)
     # Four-Over-Six normalizes the activation row by 6 * 256.
     enc = cute.arch.fmin(divide(Float32(1536.0), row_max), 3.4028234663852886e38)
     dec = divide(Float32(1.0), enc)
     outer = row_max * (1.0 / 1536.0)
-    expert, pm = expert_row(cu, row, experts)
-    if tid == 0:
-        multiplier = outer
-        if c.const_expr(has_expert_scale):
-            multiplier = outer * view(expert_sf, expert, 1)[0]
-        view(outerout, row, 1)[0] = multiplier
+    if c.const_expr(packed):
+        # Each source token carries its own scales until the gather selects an expert.
+        record = qout + Int64(row) * record_stride
+        if tid == 0:
+            words = cute.recast_ptr(record, dtype=Float32)
+            view(words, record_stride // 4 - 1, 1)[0] = outer
+    else:
+        expert, pm = expert_row(cu, row, experts)
+        if tid == 0:
+            multiplier = outer
+            if c.const_expr(has_expert_scale):
+                multiplier = outer * view(expert_sf, expert, 1)[0]
+            view(outerout, row, 1)[0] = multiplier
     for step in c.range(passes, unroll_full=(passes == 1)):
         group = step * threads + tid
         if group < groups:
@@ -290,76 +162,25 @@ def _cast_nvfp4(
             q = cute.make_rmem_tensor(8, c.Uint8)
             for j in c.range_constexpr(8):
                 q[j] = q4[j] if e4 < e6 else q6[j]
-            cute.autovec_copy(q, view(qout, offset // 2, 8))
-            view(sout, sf_offset(pm, group, groups), 1)[0] = s4 if e4 < e6 else s6
-
-
-@dsl_user_op
-def packed_max(
-    a: Int32,
-    b: Int32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
-            "max.xorsign.abs.bf16x2 $0,$1,$2;",
-            "=r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def quant4(
-    a: Int32,
-    b: Int32,
-    inv: Int32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                a.ir_value(loc=loc, ip=ip),
-                b.ir_value(loc=loc, ip=ip),
-                inv.ir_value(loc=loc, ip=ip),
-            ],
-            "{ .reg .b32 a,b; .reg .b16 lo,hi; mul.rn.bf16x2 a,$1,$3; mul.rn.bf16x2 b,$2,$3; cvt.rn.satfinite.e4m3x2.bf16x2 lo,a; cvt.rn.satfinite.e4m3x2.bf16x2 hi,b; mov.b32 $0,{lo,hi}; }",
-            "=r,r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
+            scale = s4 if e4 < e6 else s6
+            if c.const_expr(packed):
+                cute.autovec_copy(q, view(record, group * 8, 8))
+                scales = cute.recast_ptr(record, dtype=c.Float8E4M3FN)
+                view(scales, width // 2 + group, 1)[0] = scale
+            else:
+                cute.autovec_copy(q, view(qout, offset // 2, 8))
+                view(sout, sf_offset(pm, group, groups), 1)[0] = scale
 
 
 # Two-lane rowwise tiling and packed BF16 operations follow the design of
 # NVIDIA Transformer Engine's quantize_mxfp8_g2r_rowwise_2lane.py.
 # Loom's rounding threshold, ragged scale layout and weighted gather are retained.
 @cute.kernel
-def _cast_mxfp8(
-    p: tuple,
-    m: Int32,
-    width: c.Constexpr,
-    padded_width: c.Constexpr,
-    experts: c.Constexpr,
-    topk: c.Constexpr,
-    stochastic: c.Constexpr,
-    ceil_scale: c.Constexpr,
-    v: c.Constexpr,
-    tx: c.Constexpr,
-    rows: c.Constexpr,
-    stages: c.Constexpr,
-) -> None:
+def _cast_mxfp8(p: tuple, m: Int32, config: c.Constexpr, tiling: c.Constexpr) -> None:
+    width, padded_width, experts, topk, stochastic = config
+    v, tx, rows, stages = tiling
     xout, qout, sout, cu, src, srcptr, wptr, key, stream_id = p
+    seed = c.Uint64(0)
     if c.const_expr(stochastic):
         seed = view(key, 0, 1)[0] ^ c.Uint64(stream_id)
     tiles = cute.ceil_div(width, tx * v * stages)
@@ -419,43 +240,14 @@ def _cast_mxfp8(
                         cute.arch.shuffle_sync_bfly(mx, offset=1 << j, mask=active),
                     )
                 mag = max(mx & 0x7FFF, (mx >> 16) & 0x7FFF)
-                e4m3_max_mantissa, overflow_mantissa = 96, 104
-                threshold = (
-                    e4m3_max_mantissa
-                    if c.const_expr(stochastic or ceil_scale)
-                    else overflow_mantissa
-                )
-                power = min(
-                    127, max(-127, (mag >> 7) - 135 + Int32((mag & 127) > threshold))
-                )
-                if c.const_expr(ceil_scale):
-                    power = max(-126, power) if mag != 0 else Int32(0)
-                q = cute.make_rmem_tensor(v, c.Float8E4M3FN)
-                qp = cute.recast_tensor(q, Int32)
-                if c.const_expr(stochastic):
-                    inv_scale = Int32((127 - power) << 23).bitcast(Float32)
-                    # A lane owns 16 consecutive elements and consumes all four
-                    # words in register order. The fused SwiGLU uses this order too.
-                    counter = c.Uint64(idx // 16)
-                    words = philox(counter, seed, n_rounds=PHILOX_ROUNDS)
-                    for j in c.range_constexpr(v // 4):
-                        qp[j] = cvt_f32x4_f8x4_rs(
-                            Float32(f[j * 4]) * inv_scale,
-                            Float32(f[j * 4 + 1]) * inv_scale,
-                            Float32(f[j * 4 + 2]) * inv_scale,
-                            Float32(f[j * 4 + 3]) * inv_scale,
-                            words[j],
-                            "e4m3",
-                        )
-                else:
-                    inv = (127 - power) << 7
-                    inv = inv | (inv << 16)
-                    for j in c.range_constexpr(v // 4):
-                        qp[j] = quant4(fp[2 * j], fp[2 * j + 1], inv)
-                cute.autovec_copy(q, view(qout, out_idx, v))
-                if lane % (32 // v) == 0:
+                byte = mx_scale(mag)
+                inv = cute.make_rmem_tensor(8, Int32)
+                inv.fill(((254 - byte) << 7) * 0x10001)
+                # The fused SwiGLU backward uses the same 16-value counter order.
+                store_mxfp8(qout, out_idx, fp, inv, idx // 16, seed, stochastic)
+                if lane % 2 == 0:
                     view(sout, sf_offset(pm, col // 32, width // 32), 1)[0] = c.Uint8(
-                        power + 127
+                        byte
                     )
             elif col < padded_width:
                 zeros = cute.make_rmem_tensor(v, c.Float8E4M3FN)
@@ -467,121 +259,34 @@ def _cast_mxfp8(
 def _launch_nvfp4(
     buffers: tuple,
     rows: Int32,
-    width: c.Constexpr,
-    experts: c.Constexpr,
-    activation: c.Constexpr,
-    residual: c.Constexpr,
-    has_expert_scale: c.Constexpr,
+    config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
-    threads = min(256, cute.ceil_div(width // 16, 32) * 32)
-    _cast_nvfp4(
-        buffers, width, experts, threads, activation, residual, has_expert_scale
-    ).launch(grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream)
+    threads = min(256, cute.ceil_div(config[0] // 16, 32) * 32)
+    _cast_nvfp4(buffers, config, threads).launch(
+        grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream
+    )
 
 
 @cute.jit
 def _launch_mxfp8(
     buffers: tuple,
     m: Int32,
-    width: c.Constexpr,
-    padded_width: c.Constexpr,
-    experts: c.Constexpr,
-    topk: c.Constexpr,
-    stochastic: c.Constexpr,
-    ceil_scale: c.Constexpr,
+    config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
     # Each warp covers 512 columns, with two lanes per MXFP8 block.
+    width, _, experts, topk, _ = config
     values, lanes, rows = 16, 32, 4
     stages = min(9 if topk else 2, cute.ceil_div(width, lanes * values))
     tiles = cute.ceil_div(width, lanes * values * stages)
     waves = cute.ceil_div(m, experts * rows)
-    _cast_mxfp8(
-        buffers,
-        m,
-        width,
-        padded_width,
-        experts,
-        topk,
-        stochastic,
-        ceil_scale,
-        values,
-        lanes,
-        rows,
-        stages,
-    ).launch(
+    _cast_mxfp8(buffers, m, config, (values, lanes, rows, stages)).launch(
         grid=(tiles * waves * experts, 1, 1), block=(lanes * rows, 1, 1), stream=stream
     )
 
 
-_DTYPES = {
-    torch.bfloat16: c.BFloat16,
-    torch.int32: Int32,
-    torch.int64: Int64,
-    torch.uint64: c.Uint64,
-    torch.uint8: c.Uint8,
-    torch.float8_e4m3fn: c.Float8E4M3FN,
-    torch.float32: Float32,
-}
-
-
-@lru_cache(maxsize=256)
-def _compile(
-    launcher: Callable,
-    device: torch.device,
-    signature: tuple[tuple[type[c.Numeric], int], ...],
-    config: tuple,
-) -> Callable:
-    # Compile with placeholder addresses. Both row count and stream are runtime
-    # arguments so changing routes or streams can reuse the same device code.
-    with torch.cuda.device(device):
-        pointers = tuple(
-            make_ptr(dtype, 0, c.AddressSpace.gmem, assumed_align=align)
-            if align
-            else Int64(0)
-            for dtype, align in signature
-        )
-        return cute.compile(launcher, pointers, Int32(1), *config, cuda.CUstream(0))
-
-
-def _dispatch(
-    launcher: Callable,
-    x: Tensor,
-    buffers: tuple[Tensor | int | None, ...],
-    config: tuple,
-) -> None:
-    if not x.size(0):
-        return
-    signature = []
-    pointers = []
-    for tensor in buffers:
-        if isinstance(tensor, int):
-            # Stream IDs are runtime scalars so all layers share one compiled kernel.
-            signature.append((Int64, 0))
-            pointers.append(Int64(tensor))
-            continue
-        if tensor is None:
-            dtype, address, alignment = c.Uint8, 0, 1
-        else:
-            if tensor.device != x.device or not tensor.is_contiguous():
-                raise ValueError("Cast buffers must be contiguous on the same device")
-            dtype = _DTYPES[tensor.dtype]
-            address = tensor.data_ptr()
-            alignment = (
-                min(16, address & -address) if address else tensor.element_size()
-            )
-        signature.append((dtype, alignment))
-        pointers.append(
-            make_ptr(dtype, address, c.AddressSpace.gmem, assumed_align=alignment)
-        )
-    with torch.cuda.device(x.device):
-        kernel = _compile(launcher, x.device, tuple(signature), config)
-        stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-        kernel(tuple(pointers), Int32(x.size(0)), stream)
-
-
-def _scale_buffer(x: Tensor, cu: Tensor, group_size: int) -> Tensor:
+def scale_buffer(x: Tensor, cu: Tensor, group_size: int) -> Tensor:
     if not x.is_cuda or x.ndim != 2 or x.dtype != torch.bfloat16:
         raise ValueError("Expected a CUDA BF16 matrix")
     if (
@@ -606,6 +311,16 @@ def _scale_buffer(x: Tensor, cu: Tensor, group_size: int) -> Tensor:
     return scales
 
 
+def pack_nvfp4_rows(x: Tensor, records: Tensor, record_stride: int) -> None:
+    """Write codes, block scales and a trailing FP32 multiplier per peer record."""
+    dispatch(
+        _launch_nvfp4,
+        x,
+        (None, None, None, x, records, None, None, None, None),
+        (x.size(1), 0, None, False, False, record_stride),
+    )
+
+
 def cast_nvfp4_rows(
     x: Tensor,
     cu: Tensor,
@@ -614,7 +329,7 @@ def cast_nvfp4_rows(
     gated: tuple[Tensor, Tensor | None, Tensor | None, str] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Encode BF16 rows using Four-Over-Six, optionally fusing the gated activation."""
-    scales = _scale_buffer(x, cu, 16).view(torch.float8_e4m3fn)
+    scales = scale_buffer(x, cu, 16).view(torch.float8_e4m3fn)
     rows, width = x.shape
     experts = cu.numel() - 1
     if expert_scales is not None and (
@@ -623,7 +338,7 @@ def cast_nvfp4_rows(
         raise ValueError("Expected one FP32 outer scale per expert")
     pre = gate = up = activation = None
     if gated is not None:
-        from ..layers.moe_config import MoEActivation
+        from ...layers.moe_config import MoEActivation
 
         pre, gate, up, activation = gated
         activation = MoEActivation(activation).value
@@ -639,11 +354,11 @@ def cast_nvfp4_rows(
             )
     q = torch.empty((rows, width // 2), device=x.device, dtype=torch.uint8)
     outer = torch.empty(rows, device=x.device, dtype=torch.float32)
-    _dispatch(
+    dispatch(
         _launch_nvfp4,
         x,
         (pre, gate, up, x, q, scales, outer, expert_scales, cu),
-        (width, experts, activation, gate is not None, expert_scales is not None),
+        (width, experts, activation, gate is not None, expert_scales is not None, 0),
     )
     return q.view(torch.float4_e2m1fn_x2), scales, outer
 
@@ -655,14 +370,13 @@ def cast_mxfp8_rows(
     padded_width: int | None = None,
     gather: tuple[Tensor, Tensor, Tensor, int] | None = None,
     rounding: RoundingDraws | None = None,
-    ceil_scale: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Encode BF16 rows, consuming one stochastic draw per element if supplied.
 
     A peer gather writes its BF16 gradients into x during the cast. For W4A8,
     zero-pad only the output codes to the end of the last 128-column scale tile.
     """
-    scales = _scale_buffer(x, cu, 32)
+    scales = scale_buffer(x, cu, 32)
     m, width = x.shape
     if padded_width is None:
         padded_width = width
@@ -687,12 +401,12 @@ def cast_mxfp8_rows(
         raise ValueError("Expected one int64 source slot per output row")
     q = torch.empty((m, padded_width), device=x.device, dtype=torch.float8_e4m3fn)
     key, stream_id = (
-        rounding.kernel_args(x.numel(), x.device) if rounding is not None else (None, 0)
+        rounding.kernel_args(x.device) if rounding is not None else (None, 0)
     )
-    _dispatch(
+    dispatch(
         _launch_mxfp8,
         x,
         (x, q, scales, cu, src, data, weights, key, stream_id),
-        (width, padded_width, cu.numel() - 1, topk, rounding is not None, ceil_scale),
+        (width, padded_width, cu.numel() - 1, topk, rounding is not None),
     )
     return q, scales.view(torch.float8_e8m0fnu)

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     )
 
     from loom import Microbatch, Trainer
+    from loom.models.base import BuildOptions
     from loom.models.gpt_oss import GptOss
     from loom.models.mistral5.checkpoint import Mistral5Config
     from loom.models.qwen3 import Qwen3
@@ -124,14 +125,15 @@ def small_muse_glimmer_config() -> MuseGlimmerTextConfig:
 def use_small_gpt_oss() -> Generator[None]:
     from loom.kernels.attention._testing import reference_attention
     from loom.models.gpt_oss import GptOss
+    from loom.models.gpt_oss.checkpoint import GptOssPreset
 
-    def build(
-        name: str, device: torch.device, dtype: torch.dtype, weights: str, **kwargs: Any
-    ) -> GptOss:
-        assert name == "gpt-oss-20b" and weights == "random"
-        return GptOss(small_gpt_oss_config(), device=device, dtype=dtype)
+    def build(preset: GptOssPreset, options: BuildOptions) -> GptOss:
+        assert preset.checkpoint == "openai/gpt-oss-20b" and options.weights == "random"
+        return GptOss(
+            small_gpt_oss_config(), device=options.device, dtype=options.dtype
+        )
 
-    with patch("loom.models.gpt_oss.build_gpt_oss", build), reference_attention():
+    with patch.object(GptOssPreset, "build", build), reference_attention():
         yield
 
 
@@ -141,14 +143,21 @@ def reference_ep() -> Generator[None]:
     from dataclasses import replace
 
     from loom.kernels.moe._testing import reference_moe
-    from loom.layers.moe import MoEPlan, run_moe
-    from loom.models.gpt_oss import GptOss, experts
+    from loom.layers.moe import MoEPlan, build_moe_plan, run_moe
+    from loom.models.gpt_oss import GptOss
 
     def reserve(model: GptOss, tokens_per_rank: int) -> None:
         assert model.expert_parallel is not None and tokens_per_rank > 0
         assert next(model.parameters()).device.type == "cpu"
-        plan = experts.prepare_expert_plan(model.backbone)
+        banks = model.expert_banks()
+        plan = build_moe_plan(
+            banks[0].down_proj.device,
+            activation=banks[0].activation,
+            save_preactivation=None,
+        )
         plan.group = model.expert_parallel.group
+        for bank in banks:
+            bank.moe_plan = plan
         model.peer_tokens_per_rank = tokens_per_rank
 
     def run(plan: MoEPlan, *args: Any, **kwargs: Any) -> torch.Tensor:
@@ -161,7 +170,7 @@ def reference_ep() -> Generator[None]:
     with (
         patch("loom.hardware.require_peer_access"),
         patch.object(GptOss, "reserve_peer_workspace", reserve),
-        patch.object(experts, "run_moe", run),
+        patch("loom.models.moe.run_moe", run),
     ):
         yield
 
@@ -189,19 +198,17 @@ def build_miles_test_model(
     reference: bool = False,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
-    from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
-    from loom.train import ActivationCheckpointing
+    from loom.models.gpt_oss import GptOss
+    from loom.train import ActivationCheckpointing, TrainingConfig
     from loom_miles.model import _load_policy
 
     assert device.type == "cpu"
     model = _load_policy(args, device, reference=reference)
     assert isinstance(model, GptOss)
-    configure_gpt_oss_training(
-        model,
-        activation_checkpointing=ActivationCheckpointing.LAYER
-        if not reference and args.backend.gradient_checkpointing
-        else None,
-    )
+    checkpointing = None
+    if not reference and args.backend.gradient_checkpointing:
+        checkpointing = ActivationCheckpointing.LAYER
+    model.configure_training(TrainingConfig(activation_checkpointing=checkpointing))
     return model
 
 

@@ -64,6 +64,7 @@ from .train import (
 )
 
 DEFAULT_MICROBATCHES = 4
+DEFAULT_LORA_LR = 1e-4
 
 
 def _supports_packing(args: argparse.Namespace) -> bool:
@@ -89,7 +90,7 @@ def parse_args() -> argparse.Namespace:
         help="round activation gradients and transposed NVFP4 expert weights when casting to MXFP8 in backward (default stochastic)",
     )
     add_parallelism_arguments(parser)
-    add_training_arguments(parser)
+    add_training_arguments(parser, default_lora_lr=DEFAULT_LORA_LR)
     parser.add_argument("--dtype", choices=["auto", "fp32", "bf16"], default="auto")
     parser.add_argument(
         "--peak-tflops",
@@ -132,10 +133,16 @@ def parse_args() -> argparse.Namespace:
         help="right-pad each microbatch to the longest",
     )
     parser.add_argument(
-        "--warmup", type=int, default=3, help="unmeasured optimizer steps"
+        "--warmup",
+        type=int,
+        default=1,
+        help="unmeasured optimizer steps (default %(default)s)",
     )
     parser.add_argument(
-        "--steps", type=int, default=10, help="measured optimizer steps"
+        "--steps",
+        type=int,
+        default=2,
+        help="measured optimizer steps (default %(default)s)",
     )
     parser.add_argument(
         "--num-adapters",
@@ -248,17 +255,14 @@ def parse_args() -> argparse.Namespace:
         if not isinstance(args.lora_adapters, list) or not args.lora_adapters:
             parser.error("--lora-adapters requires a nonempty list of JSON objects")
         try:
-            defaults: dict[str, Any] = (
-                {"train_mlp": preset.supports_mlp_lora} if preset else {}
-            )
-            slots = [LoRAConfig(**{**defaults, **spec}) for spec in args.lora_adapters]
+            slots = [LoRAConfig(**spec) for spec in args.lora_adapters]
         except (TypeError, ValueError) as error:
             parser.error(f"--lora-adapters: {error}")
         args.lora_adapters = [asdict(slot) for slot in slots]
         args.num_adapters = len(slots)
         args.lora_rank = max(slot.rank for slot in slots)
     if args.lr is None:
-        args.lr = 1e-3 if args.lora_rank else 1e-5
+        args.lr = DEFAULT_LORA_LR if args.lora_rank else 1e-5
     if args.training_precision == DType.MXFP8 and (
         args.lora_rank or preset is None or args.dtype not in ("auto", "bf16")
     ):
@@ -618,11 +622,7 @@ def _benchmark(
             ]
         offset = 0
         for index, batch in enumerate(batches):
-            docs = (
-                len(batch.packed.physical_lengths)
-                if batch.packed
-                else batch.input_ids.size(0)
-            )
+            docs = len(batch.physical_lengths)
             slots = torch.tensor(document_slots[offset : offset + docs], device=device)
             batches[index] = replace(batch, adapter_slots=slots)
             offset += docs
@@ -662,10 +662,8 @@ def _benchmark(
     ]
     physical_tokens, real_tokens, documents = map(sum, zip(*counts, strict=True))
     physical_widths = [
-        sum(aligned_document_lengths(b.packed.physical_lengths, cp_alignment))
-        if b.packed is not None and cp_alignment > 1
-        else aligned_document_lengths((b.input_ids.size(1),), cp_alignment)[0]
-        for b in batches
+        physical * cp // batch.input_ids.size(0)
+        for batch, (physical, _, _) in zip(batches, counts, strict=True)
     ]
     local: dict[str, Any] = {
         "rank": rank,
@@ -738,11 +736,10 @@ def _benchmark(
                     batch["adapter_slots"], batch["input_ids"], args.num_adapters
                 )
             )
-            options = {"packed": batch["packed"]} if batch["packed"] is not None else {}
-            if context_group is not None:
-                options["context_parallel"] = batch["context_parallel"]
             with torch.no_grad(), use_adapter_routing(routing):
-                counts.append(count_expert_rows(batch["input_ids"], **options))
+                counts.append(
+                    count_expert_rows(batch["input_ids"], layout=batch["layout"])
+                )
         local["expert_rows_by_layer"] = torch.stack(counts).sum(0).tolist()
     if args.trace_dir:
         from .tracing import capture_trace

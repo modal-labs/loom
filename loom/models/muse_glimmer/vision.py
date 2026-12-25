@@ -89,11 +89,7 @@ def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTow
                 ),
             }
         )
-    state = checkpoint.load(("model." + k for k in tower.state_dict()), device)
-    tower.load_state_dict(
-        {k.removeprefix("model."): v for k, v in state.items()}, assign=True
-    )
-    tower.to(device).eval().requires_grad_(False)
+    checkpoint.load_module(tower, device, "model.")
 
     def encode(rgb: Tensor, expand: ExpandPlaceholder) -> tuple[Tensor, ImageFeatures]:
         pixels, grid = image_patches(rgb, processor)

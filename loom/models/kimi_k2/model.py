@@ -14,20 +14,22 @@ from loom.layers.mla import MLA, mla_flops
 from loom.numerics import DType
 
 from ..base import run_layer
-from ..fp4 import FP4Model, NVFP4ExpertBank
-from ..moe import GatedMLP, LayerRouting, SharedExpertMoE
+from ..blockscaled import configure_fp4_training
+from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import KimiK2Config
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
+    from loom.train import TrainingConfig
 
 
 class MoE(SharedExpertMoE):
     def __init__(self, c: KimiK2Config, expert_range: tuple[int, int] | None) -> None:
         h, mid = c.hidden_size, c.moe_intermediate_size
-        bank = NVFP4ExpertBank(h, mid, c.n_routed_experts, expert_range)
+        bank = ExpertBank(
+            h, mid, c.n_routed_experts, expert_range, weight_format=DType.NVFP4
+        )
         super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
 
 
@@ -48,11 +50,10 @@ class Layer(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         routing: LayerRouting,
     ) -> Tensor:
-        update, _ = self.self_attn(self.input_layernorm(x), packed, cp)
+        update = self.self_attn(self.input_layernorm(x), layout)[0]
         x = x + update
         hidden = self.post_attention_layernorm(x)
         update = (
@@ -71,8 +72,7 @@ class Decoder(nn.Module):
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
 
 
-class KimiK2(FP4Model):
-    _compute = DType.NVFP4
+class KimiK2(RoutedModel):
     lora_attention_targets = (
         "self_attn.q_a_proj",
         "self_attn.q_b_proj",
@@ -94,26 +94,22 @@ class KimiK2(FP4Model):
         self.pad_token_id = c.pad_token_id
         self._top_k = c.num_experts_per_tok
         self.model = Decoder(c, expert_range)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.model.layers)
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def configure_training(self, config: TrainingConfig) -> None:
+        configure_fp4_training(self, config)
+
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         x = self.model.embed_tokens(input_ids)
         if images is not None:
             x = images.inject(x, zigzag=True)
         for layer in self.decoder_layers():
-            x = run_layer(
-                self.checkpointing, layer, x, packed, context_parallel, LayerRouting()
-            )
+            x = run_layer(self.checkpointing, layer, x, layout, LayerRouting())
         return self.model.norm(x)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:

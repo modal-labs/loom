@@ -194,12 +194,12 @@ def prepare_model(
 
 
 def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
-    from .models.base import Model
+    from .models.moe import RoutedModel
 
     limit = config.moe_cuda_graph_max_tokens
     if (
         not limit
-        or not isinstance(model, Model)
+        or not isinstance(model, RoutedModel)
         or training_gpu_family(next(model.parameters()).device) is None
     ):
         return
@@ -209,15 +209,13 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
     if config.microbatch_tokens is not None:
         cp = config.parallelism.cp
         limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
-    if limit:
-        policy = config.activation_checkpointing
-        model._moe_graphs = MoEGraphs(
-            limit,
-            variable=model.num_adapters > 1 or model.max_lora_rank is not None,
-            recompute=bool(policy and policy.whole_layer),
-            sharded=config.parallelism.efsdp > 1
-            and bool(getattr(model, "expert_banks", None)),
-        )
+    policy = config.activation_checkpointing
+    model._moe_graphs = MoEGraphs(
+        limit,
+        variable=model.num_adapters > 1 or model.max_lora_rank is not None,
+        recompute=bool(policy and policy.whole_layer),
+        sharded=config.parallelism.efsdp > 1,
+    )
 
 
 def _warmup_moe_graphs(model: nn.Module) -> None:
@@ -477,6 +475,7 @@ class Trainer:
             batch,
             cp,
             pad_token_id=getattr(module, "pad_token_id", 0),
+            model=module,
             order=order if batch is not microbatch else None,
         )
         _validate_inputs(
@@ -1048,7 +1047,7 @@ def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
 def temporary_update(
     model: nn.Module, optimizer: torch.optim.AdamW
 ) -> Generator[torch.optim.AdamW]:
-    """Isolate a warmup or trace replay from the adapter, AdamW and RNG state."""
+    """Run one warmup or trace step without changing weights, AdamW state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
         for group in optimizer.param_groups
@@ -1059,6 +1058,8 @@ def temporary_update(
     from .optimizer.adam import fresh_optimizer
 
     scratch = fresh_optimizer(optimizer)
+    if isinstance(scratch, MasterAdamW):
+        scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device
@@ -1120,13 +1121,8 @@ def step_utilization(
         # CP peers share documents. EP places their experts on the same mesh.
         alignment = 2 * layout.cp if layout.cp > 1 else 1
         for batch in batches:
-            if batch.packed is None:
-                rows, width = batch.input_ids.shape
-                useful.extend([width] * rows)
-                widths = (width,) * rows
-            else:
-                useful.extend(batch.packed.real_lengths)
-                widths = batch.packed.physical_lengths
+            widths = batch.physical_lengths
+            useful.extend(batch.packed.real_lengths if batch.packed else widths)
             widths = aligned_document_lengths(widths, alignment)
             physical.extend(widths)
             slots.extend(batch._slots or (0,) * len(widths))

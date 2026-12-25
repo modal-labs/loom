@@ -8,16 +8,14 @@ import torch
 from torch import Tensor
 
 from loom.kernels.attention.gated import sigmoid_gate
+from loom.layers.gqa import Attention as GroupedQueryAttention
+from loom.layers.gqa import Rotary, rotate
 from loom.layers.linear import Linear, project_lora_qkv
-
-from ..decoder import Attention as DecoderAttention
-from ..decoder import Rotary, rotate
 
 if TYPE_CHECKING:
     from transformers import MuseGlimmerTextConfig
 
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
 
 def fixed_rms_norm(
@@ -35,13 +33,13 @@ def fixed_rms_norm(
     return rotate(y, tables) if tables is not None else y
 
 
-class Attention(DecoderAttention):
+class Attention(GroupedQueryAttention):
     def __init__(
         self, config: MuseGlimmerTextConfig, index: int, dtype: torch.dtype
     ) -> None:
         super().__init__(config, index, dtype)
         self.gate_proj = Linear(
-            config.hidden_size, self.q_proj.out_features, bias=False, dtype=dtype
+            config.hidden_size, self.q_proj.out_features, dtype=dtype
         )
         self.eps = config.rms_norm_eps
         self.qk_scale_factor = config.qk_scale_factor
@@ -52,8 +50,7 @@ class Attention(DecoderAttention):
         self,
         x: Tensor,
         tables: Rotary,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
     ) -> Tensor:
         projections = self.q_proj, self.k_proj, self.v_proj, self.gate_proj
         shape = (*x.shape[:-1], -1, self.head_dim)
@@ -61,5 +58,5 @@ class Attention(DecoderAttention):
         rotary = tables if self.use_rope else None
         q = fixed_rms_norm(q, self.eps, self.qk_scale_factor, rotary)
         k = fixed_rms_norm(k, self.eps, tables=rotary)
-        output = self.attend(q, k, v, packed, cp)
+        output = self.attend(q, k, v, layout)
         return self.o_proj(sigmoid_gate(output, gate))

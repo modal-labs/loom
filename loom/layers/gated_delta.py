@@ -17,9 +17,8 @@ from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.exchange import HaloExchange
 from ..kernels.attention.recurrent.scan import delta_rule, document_offsets
 from ..kernels.attention.short_conv import QKVConv
-from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
-from .context import SegmentedShard, contiguous_context
+from .context import SegmentedShard, TokenLayout
 from .linear import (
     Linear,
     bf16_adapters,
@@ -31,9 +30,7 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
     from torch.distributed import ProcessGroup
 
-    from ..engine import PackedDocuments
     from ..kernels.attention.recurrent.kda import KDAState
-    from ..parallelism import ContextShard
 
 
 class GatedDeltaConfig(Protocol):
@@ -108,40 +105,39 @@ def delta_scan(
     dt_bias: Tensor,
     key_dim: int,
     value_dim: int,
-    packed: PackedDocuments | None,
-    cp: ContextShard | None,
+    layout: TokenLayout,
     *,
     lower_bound: float | None = None,
     state: KDAState | None = None,
     num_householder: int | None = None,
     recompute_gdp: bool = False,
 ) -> Tensor:
-    """Convolve and scan the same packed row, including rectangular batches."""
-    batch, tokens = qkv.shape[:2]
-    qkv, a, b = (x.flatten(0, 1).unsqueeze(0) for x in (qkv, a, b))
+    """Convolve and scan the same contiguous packed row."""
+    tokens = qkv.size(1)
     inference = torch.is_inference_mode_enabled()
     context = None
-    group = cp.group if cp is not None and cp.group.size() > 1 else None
-    lengths = packed.physical_lengths if packed else (tokens,) * batch
-    if group is not None and cp is not None:
+    group = None
+    lengths = layout.documents.physical_lengths
+    if layout.cp is not None and layout.cp.group.size() > 1:
+        group = layout.cp.group
         if torch.is_grad_enabled() and not qkv.requires_grad:
             # Dummy ranks must participate in reverse exchanges too.
             qkv = qkv.requires_grad_()
-        if isinstance(cp, SegmentedShard):
-            lengths = cp.document_widths
-        elif (packed and len(lengths) > 1) or cp.widths != (tokens,) * group.size():
+        if isinstance(layout.cp, SegmentedShard):
+            lengths = layout.cp.document_widths
+        elif len(lengths) > 1 or layout.cp.widths != (tokens,) * group.size():
             # Explicit contiguous shards can start and end in different
             # documents, unlike the trainer's document-aware redistribution.
             context = _context(
-                lengths if packed else (cp.global_length,),
-                cp.widths,
+                lengths,
+                layout.cp.widths,
                 group,
                 torch.cuda.current_stream(qkv.device),
                 inference,
             )
             group = None
         else:
-            lengths = (tokens,) * batch
+            lengths = (tokens,)
 
     if context is not None:
         cu, cpu = context.cu_seqlens, context.cu_seqlens_cpu
@@ -153,7 +149,7 @@ def delta_scan(
         weight,
         channels,
         HaloExchange(
-            cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
+            layout.cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
         ),
         context,
         cu,
@@ -168,7 +164,7 @@ def delta_scan(
     )
     if lower_bound is not None and num_householder is None:
         a = a.view_as(q)
-    out = delta_rule(
+    return delta_rule(
         q,
         k,
         v,
@@ -185,7 +181,6 @@ def delta_scan(
         recompute_gdp=recompute_gdp,
         kv_update_major=kv_update_major,
     )
-    return out.view(batch, tokens, *out.shape[2:])
 
 
 def _convolve(
@@ -323,10 +318,10 @@ class GatedDeltaNet(nn.Module):
         k, v = self.num_k_heads * self.head_k_dim, self.num_v_heads * self.head_v_dim
         self.widths = (k, k, v)
         channels = sum(self.widths)
-        self.in_proj_qkv = Linear(hidden, channels, bias=False)
-        self.in_proj_z = Linear(hidden, v, bias=False)
-        self.in_proj_a = Linear(hidden, self.num_v_heads, bias=False)
-        self.in_proj_b = Linear(hidden, self.num_v_heads, bias=False)
+        self.in_proj_qkv = Linear(hidden, channels)
+        self.in_proj_z = Linear(hidden, v)
+        self.in_proj_a = Linear(hidden, self.num_v_heads)
+        self.in_proj_b = Linear(hidden, self.num_v_heads)
         self.conv1d = nn.Conv1d(
             channels,
             channels,
@@ -339,28 +334,12 @@ class GatedDeltaNet(nn.Module):
         )
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         self.norm = nn.RMSNorm(self.head_v_dim, eps=config.rms_norm_eps)
-        self.out_proj = Linear(v, hidden, bias=False)
+        self.out_proj = Linear(v, hidden)
 
-    def forward(
-        self,
-        hidden_states: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        layout = contiguous_context(context_parallel)
-        out = self._contiguous(
-            layout.to_contiguous(hidden_states), packed, layout.shard
-        )
-        return layout.restore(out)
-
-    def _contiguous(
-        self,
-        hidden_states: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-    ) -> Tensor:
-        packed = context_documents(hidden_states, packed, cp)
+    def forward(self, hidden_states: Tensor, layout: TokenLayout) -> Tensor:
+        layout = layout.contiguous()
+        hidden_states = layout.to_contiguous(hidden_states)
+        layout.validate(hidden_states)
         qkv, a, b, z = self._inputs(hidden_states)
         out = delta_scan(
             qkv,
@@ -372,16 +351,14 @@ class GatedDeltaNet(nn.Module):
             self.dt_bias,
             self.head_k_dim,
             self.head_v_dim,
-            packed,
-            cp,
+            layout,
         )
         if z is not None:
-            return self._project_output(out, z)
-
-        # Rebuild the wide Z and gated LoRA input without replaying either
-        # collective, the convolution, or the recurrent scan.
-        if self.recompute_gate and torch.is_grad_enabled():
-            return checkpoint(
+            y = self._project_output(out, z)
+        elif self.recompute_gate and torch.is_grad_enabled():
+            # Rebuild the wide Z and gated LoRA input without replaying either
+            # collective, the convolution, or the recurrent scan.
+            y = checkpoint(
                 self._gate,
                 hidden_states,
                 out,
@@ -389,7 +366,9 @@ class GatedDeltaNet(nn.Module):
                 preserve_rng_state=False,
                 context_fn=checkpoint_adapter_context,
             )
-        return self._gate(hidden_states, out)
+        else:
+            y = self._gate(hidden_states, out)
+        return layout.restore(y)
 
     def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
         if current_adapter_routing() is not None:

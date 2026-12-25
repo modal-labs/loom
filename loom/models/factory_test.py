@@ -9,6 +9,20 @@ from .factory import PRESETS, build_model
 from .moe import ExpertBank
 
 
+def test_build_uses_the_registered_preset() -> None:
+    from .gpt_oss import GptOss
+    from .gpt_oss.checkpoint import GptOssPreset
+
+    preset = GptOssPreset(
+        "test/small", "local", num_hidden_layers=1, num_local_experts=4
+    )
+    with patch.dict(PRESETS, {"small": preset}):
+        model = build_model("small", device="meta")
+    assert isinstance(model, GptOss)
+    assert len(model.decoder_layers()) == 1
+    assert model.expert_banks()[0].total_experts == 4
+
+
 def test_directory_requires_a_pretrained_preset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="weights='pretrained'"):
         build_model("qwen3-4b", directory=tmp_path)
@@ -23,7 +37,7 @@ def test_missing_snapshot_never_falls_back_to_the_hub(tmp_path: Path) -> None:
                 "gpt-oss-20b", weights="pretrained", directory=tmp_path / "missing"
             )
         with (
-            patch("loom.models.qwen3_5.loader.require_training_gpu"),
+            patch("loom.models.snapshot.require_training_gpu"),
             pytest.raises(FileNotFoundError, match="model.safetensors.index.json"),
         ):
             build_model(
@@ -39,7 +53,6 @@ def test_missing_snapshot_never_falls_back_to_the_hub(tmp_path: Path) -> None:
         "inkling-2-mini",
         "glm-5.3",
         "glm-5.4",
-        "glm-5.4-mxfp8",
         "deepseek-v4.1-flash",
         "kimi-k2.6-nvfp4",
         "kimi-k3",

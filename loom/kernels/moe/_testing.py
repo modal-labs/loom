@@ -14,7 +14,7 @@ from loom.layers.moe import MoEPlan, run_moe
 from .routing.rows import CombineRows, DispatchRows
 
 if TYPE_CHECKING:
-    from .cute_mlp import ExpertBank
+    from .cute_mlp import ExpertWeight
 
 
 def reference_moe(
@@ -22,8 +22,8 @@ def reference_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     group: dist.ProcessGroup,
     gate_up_bias: Tensor | None = None,
@@ -86,8 +86,4 @@ def reference_moe(
     if adapter_slots is not None:
         y = y[by_slot.argsort()]
     returned = exchange(y, recv, send)
-    if plan.ordered_bf16_sum:
-        from .routing.expert_mix import ordered_sum
-
-        return ordered_sum(returned, scores, order, inverse)
     return CombineRows.apply(returned, order, inverse, scores)

@@ -10,11 +10,13 @@ from loom.flops import FlopBatch
 from loom.layers.gated_delta import GatedDeltaNet
 from loom.layers.lora_config import LoRAConfig
 from loom.numerics import DType
+from loom.parallelism import Parallelism
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .loader import load_weights
 from .mlp import MLP
 from .model import Qwen3_5
+from .sparse import Qwen3_5Moe
 
 
 def test_hybrid_checkpoint_and_adapters(tmp_path: Path) -> None:
@@ -51,7 +53,7 @@ def test_hybrid_checkpoint_and_adapters(tmp_path: Path) -> None:
         json.dumps({"weight_map": dict.fromkeys(tensors, name)})
     )
     with torch.device("meta"):
-        model = Qwen3_5.dense(config).bfloat16()
+        model = Qwen3_5(config).bfloat16()
     load_weights(model, tmp_path, torch.device("cpu"))
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     torch.testing.assert_close(model.backbone.state_dict(), state, equal_nan=True)
@@ -89,3 +91,23 @@ def test_full_finetuning_owns_the_entire_decoder() -> None:
         model.attach_adapters((LoRAConfig(rank=16),))
         for key, param in model.named_parameters():
             assert param.requires_grad == ("lora" in key), key
+
+
+def test_sparse_qwen_expert_parallel_training() -> None:
+    from loom.models import build_model
+
+    layout = Parallelism(num_gpus=2, ep=2)
+    config = TrainingConfig(
+        parallelism=layout,
+        activation_checkpointing=ActivationCheckpointing.PREACT_MXFP8,
+    )
+    for name in ("qwen3.5-35b-a3b", "qwen4-35b-a3b"):
+        model = build_model(name, device="meta", parallelism=layout, lora_rank=16)
+        assert isinstance(model, Qwen3_5Moe)
+        model.configure_training(config)
+        block = model._moe_blocks()[0]
+        assert block.experts.expert_lora is not None
+        assert block.shared_expert.save_preactivation is DType.MXFP8
+        assert any(
+            isinstance(m, GatedDeltaNet) and m.recompute_gate for m in model.modules()
+        )

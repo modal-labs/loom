@@ -18,7 +18,7 @@ def test_single_bank_preserves_grouped_dtype_under_autocast() -> None:
     with torch.autocast("cuda", dtype=torch.float16):
         y = grouped_linear(x, w, ends[1:])
         two = grouped_linear(x, w.expand(2, -1, -1), ends)
-        fallback = split_mm(x, w.mT, offs=ends[1:])
+    fallback = split_mm(x, w.mT, offs=ends[1:])
     assert y.dtype == two.dtype == fallback.dtype == x.dtype
     torch.testing.assert_close(y, two)
     torch.testing.assert_close(fallback, x @ w[0].T, rtol=0, atol=0)

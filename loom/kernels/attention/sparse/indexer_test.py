@@ -8,27 +8,7 @@ from torch.nn import functional as F
 from loom.engine import _deterministic_training
 
 from .index_quant import pack_index_keys
-from .indexer import _block_scores, _compact, rotate_hadamard, select_indices
-
-
-@pytest.mark.gpu(sm_min=90)
-def test_rotary_hadamard_matches_fp32_butterflies() -> None:
-    torch.manual_seed(109)
-    x = torch.randn(71, 32, 128, device="cuda", dtype=torch.bfloat16)
-    phase = torch.randn(71, 32, device="cuda")
-    c, s = phase.cos(), phase.sin()
-    table = torch.stack((c, s), -1).flatten(1)
-    for rows in (x, x[:, :1]):
-        pairs = rows[..., :64].float().unflatten(-1, (32, 2))
-        a, b = pairs.unbind(-1)
-        real = a * c[:, None] - b * s[:, None]
-        imag = a * s[:, None] + b * c[:, None]
-        z = torch.cat((real, imag, rows[..., 64:]), -1).bfloat16().float()
-        for stage in range(7):
-            u, v = z.unflatten(-1, (-1, 2, 2**stage)).unbind(-2)
-            z = torch.stack((u + v, u - v), -2).reshape_as(z)
-        expected = (z * 128**-0.5).bfloat16()
-        assert torch.equal(rotate_hadamard(rows, table), expected)
+from .indexer import _block_scores, _compact, select_indices
 
 
 def test_candidate_blocks_and_short_cp_prefix() -> None:
@@ -136,6 +116,25 @@ def test_fp8_scores_add_32_channels_at_once() -> None:
     best, _ = select_indices(
         q.to(torch.float8_e4m3fn).cuda(),
         pack_index_keys(k.to(torch.float8_e4m3fn), torch.tensor([2.0, 1.0])).cuda(),
+        weights.cuda(),
+        ratio=1,
+        ranges=((1, 2),),
+        topk=1,
+    )
+    assert best.tolist() == [[1]]
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_fp8_scoring_preserves_fp32_head_weights() -> None:
+    q, k = torch.zeros(1, 32, 128), torch.eye(2, 128)
+    q[0, :3] = k[[0, 1, 0]]
+    # Key 0 scores 1 + 2**-10. Rounding head 1 to BF16 drops key 1's
+    # score from 1 + 2**-9 to 1, reversing the ranking.
+    weights = torch.zeros(1, 32)
+    weights[0, :3] = torch.tensor([1, 1 + 2**-9, 2**-10])
+    best, _ = select_indices(
+        q.to(torch.float8_e4m3fn).cuda(),
+        pack_index_keys(k.to(torch.float8_e4m3fn), torch.ones(2)).cuda(),
         weights.cuda(),
         ratio=1,
         ranges=((1, 2),),

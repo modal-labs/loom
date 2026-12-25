@@ -7,16 +7,16 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.layers.expert_lora import ExpertLoRA
-from loom.models.gpt_oss.packed import PackedExperts
+from loom.models.gpt_oss.experts import make_experts
+from loom.numerics import DType
 
 if TYPE_CHECKING:
-    from .experts import DenseExperts
+    from loom.models.moe import ExpertBank
 
 
 def reference_forward(
-    bank: PackedExperts | DenseExperts,
+    bank: ExpertBank,
     hidden: torch.Tensor,
     indices: torch.Tensor,
     weights: torch.Tensor,
@@ -26,11 +26,12 @@ def reference_forward(
     out = torch.zeros_like(states)
     adapter = bank.expert_lora
     assert adapter is not None
-    if isinstance(bank, PackedExperts):
-        gate_up = decode_weight(bank.gate_up_proj_blocks, bank.gate_up_proj_scales)
-        down = decode_weight(bank.down_proj_blocks, bank.down_proj_scales)
+    if bank.weight_format == DType.MXFP4:
+        gate_up = bank.gate_up_proj.dequantize()
+        down = bank.down_proj.dequantize()
     else:
         gate_up, down = bank.gate_up_proj, bank.down_proj
+    assert bank.gate_up_proj_bias is not None and bank.down_proj_bias is not None
     for expert in range(bank.num_experts):
         tokens, choices = torch.where(indices == expert)
         x = states[tokens]
@@ -41,8 +42,8 @@ def reference_forward(
         u = gu[:, 1::2] + F.linear(
             F.linear(x, adapter.up_A.to(x.dtype)), adapter.up_B[expert].to(x.dtype)
         )
-        g = g.clamp(max=bank.limit)
-        h = (u.clamp(-bank.limit, bank.limit) + 1) * (g * torch.sigmoid(g * bank.alpha))
+        g = g.clamp(max=7)
+        h = (u.clamp(-7, 7) + 1) * (g * torch.sigmoid(g * 1.702))
         y = F.linear(h, down[expert]) + bank.down_proj_bias[expert]
         y = y + F.linear(
             F.linear(h, adapter.down_A[expert].to(x.dtype)), adapter.down_B.to(x.dtype)
@@ -54,7 +55,6 @@ def reference_forward(
 @pytest.mark.parametrize("packed", [False, True])
 def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
     transformers = pytest.importorskip("transformers")
-    from .experts import DenseExperts
 
     torch.manual_seed(17)
     config = transformers.GptOssConfig(
@@ -65,10 +65,10 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
 
         bank = make_packed(config)
     else:
-        bank = DenseExperts(config, torch.float32).requires_grad_(False)
+        bank = make_experts(config, torch.float32).requires_grad_(False)
         for p in bank.parameters():
             p.normal_(std=0.05)
-    dtype = bank.down_proj_bias.dtype
+    dtype = bank.down_proj.dtype
     indices = torch.tensor([[0, 1], [3, 0], [2, 0], [0, 1], [0, 3], [0, 1]])
     x = torch.randn(6, 32, dtype=dtype).requires_grad_()
     scores = torch.randn(indices.shape, dtype=dtype).requires_grad_()
@@ -105,13 +105,12 @@ def test_expert_adapter_outputs_and_all_gradients(packed: bool) -> None:
 
 def test_training_one_expert_leaves_unrouted_expert_at_base() -> None:
     transformers = pytest.importorskip("transformers")
-    from .experts import DenseExperts
 
     torch.manual_seed(23)
     config = transformers.GptOssConfig(
         hidden_size=32, intermediate_size=48, num_local_experts=2
     )
-    bank = DenseExperts(config, torch.float32).requires_grad_(False)
+    bank = make_experts(config, torch.float32).requires_grad_(False)
     with torch.no_grad():
         for p in bank.parameters():
             p.normal_(std=0.05)

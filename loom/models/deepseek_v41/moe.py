@@ -13,7 +13,7 @@ from loom.layers.gated_mlp import gated_mlp
 from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
-from ..fp4 import MXFP4ExpertBank
+from ..moe import ExpertBank
 
 if TYPE_CHECKING:
     from .checkpoint import DeepseekV41Config
@@ -84,12 +84,13 @@ class MoE(nn.Module):
         super().__init__()
         self.gate = Router(c)
         self.shared_experts = SharedExpert(c)
-        self.experts = MXFP4ExpertBank(
+        self.experts = ExpertBank(
             c.hidden_size,
             c.moe_intermediate_size,
             c.n_routed_experts,
             expert_range,
             activation=MoEActivation.CLAMPED_SWIGLU,
+            weight_format=DType.MXFP4,
             activation_format=DType.MXFP8,
         )
 

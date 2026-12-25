@@ -18,8 +18,7 @@ if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
 
 class RMSNorm(nn.Module):
@@ -63,10 +62,10 @@ class GatedAttention(nn.Module):
         h, d = config.hidden_size, config.head_dim
         q, kv = config.num_attention_heads * d, config.num_key_value_heads * d
         self.head_dim = d
-        self.q_proj = Linear(h, 2 * q, bias=False)
-        self.k_proj = Linear(h, kv, bias=False)
-        self.v_proj = Linear(h, kv, bias=False)
-        self.o_proj = Linear(q, h, bias=False)
+        self.q_proj = Linear(h, 2 * q)
+        self.k_proj = Linear(h, kv)
+        self.v_proj = Linear(h, kv)
+        self.o_proj = Linear(q, h)
         self.q_norm = RMSNorm(d, config.rms_norm_eps)
         self.k_norm = RMSNorm(d, config.rms_norm_eps)
 
@@ -89,18 +88,18 @@ class GatedAttention(nn.Module):
         self,
         x: Tensor,
         rotary: tuple[Tensor, Tensor],
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
     ) -> Tensor:
+        x, attention = layout.attention_input(x)
         q, k, v, gate = self.project(x, rotary)
         output = context_parallel_attention(
             q,
             k,
             v,
-            group=cp.group if cp else None,
-            packed=cp.packed if cp else packed,
+            group=attention.cp.group if attention.cp else None,
+            packed=attention.documents,
         )
-        return self.project_output(output, gate)
+        return layout.to_contiguous(self.project_output(output, gate))
 
 
 def gated_attention_flops(

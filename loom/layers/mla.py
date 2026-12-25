@@ -13,22 +13,21 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.causal import Attention, context_parallel_attention
-from ..kernels.attention.cp.gather import gather_kv, query_regions
+from ..kernels.attention.cp.gather import gather_kv
 from ..kernels.attention.mla_pack import pack_mla_kv
 from ..kernels.attention.sparse.index_quant import (
     quantize_index_keys,
     quantize_index_queries,
 )
-from ..kernels.attention.sparse.indexer import rotate_hadamard, select_indices
+from ..kernels.attention.sparse.indexer import select_indices
 from ..kernels.attention.sparse.latent_rope import latent_rope
 from ..kernels.attention.sparse.mla import project_heads, sparse_mla
-from ..kernels.moe.routing.router import router_projection
-from ..parallelism import ContextLayout, context_documents
+from ..parallelism import ContextLayout
 from .linear import Linear, linear_flops
 
 if TYPE_CHECKING:
-    from ..engine import PackedDocuments
-    from ..parallelism import ContextShard
+    from ..numerics import DType
+    from .context import TokenLayout
 
 
 class MLAConfig(Protocol):
@@ -84,13 +83,11 @@ def _frequencies(
     return (1.0 / (factor * base)) * (1 - keep) + (1.0 / base) * keep
 
 
-def _index_rope(t: Tensor, table: Tensor | None, hadamard: bool) -> Tensor:
+def _index_rope(t: Tensor, table: Tensor | None) -> Tensor:
     # Index queries and keys put rotary channels first. Permute both the
     # same way to let the latent kernel rotate their trailing channels.
     if table is None:
         return t
-    if hadamard:
-        return rotate_hadamard(t, table)
     return latent_rope(t.roll(-table.size(1), -1), table)
 
 
@@ -143,22 +140,23 @@ def _window_indices(
 
 
 class _Indexer(nn.Module):
-    def __init__(self, config: MLAConfig) -> None:
+    def __init__(self, config: MLAConfig, weight_format: DType | None = None) -> None:
         super().__init__()
         self.heads = config.index_n_heads
         self.width = config.index_head_dim
         self.topk = config.index_topk
         self.pool = getattr(config, "index_kpool", 1)
         self.fp8 = getattr(config, "index_fp8", False)
-        self.hadamard = getattr(config, "index_hadamard", False)
-        self.wq_b = Linear(config.q_lora_rank, self.heads * self.width, bias=False)
-        self.wk = Linear(config.hidden_size, self.width, bias=False)
+        if self.fp8 and self.pool != 1:
+            raise ValueError("FP8 indexing requires index_kpool=1")
+        self.wq_b = Linear(
+            config.q_lora_rank, self.heads * self.width, weight_format=weight_format
+        )
+        self.wk = Linear(config.hidden_size, self.width)
         self.k_norm = nn.LayerNorm(
             self.width, eps=getattr(config, "index_norm_eps", 1e-6)
         )
-        self.weights_proj = Linear(
-            config.hidden_size, self.heads, bias=False, fp32_output=self.hadamard
-        )
+        self.weights_proj = Linear(config.hidden_size, self.heads, fp32_output=self.fp8)
         if self.pool > 1:
             self.index_kpool_compress_ape = nn.Parameter(
                 torch.zeros(self.pool, self.width)
@@ -174,7 +172,7 @@ class _Indexer(nn.Module):
             assert rotary is not None
             norm = self.k_norm
             return quantize_index_keys(keys, rotary, norm.weight, norm.bias, norm.eps)
-        keys = _index_rope(self.k_norm(keys), rotary, self.hadamard)
+        keys = _index_rope(self.k_norm(keys), rotary)
         if self.pool > 1:
             return torch.cat((keys, F.linear(x, self.index_kpool_compress_gate)), -1)
         return keys
@@ -215,14 +213,13 @@ class _Indexer(nn.Module):
                 ) + shifts.repeat_interleave(widths, output_size=total)
                 keys = keys.index_select(0, columns)
             q = self.wq_b(qr).reshape(-1, self.heads, self.width)
-            rows = x.flatten(0, 1)
+            weights = self.weights_proj(x.flatten(0, 1)).float()
             if self.fp8:
                 assert rotary is not None
                 q, scale = quantize_index_queries(q, rotary)
-                weights = router_projection(rows, self.weights_proj.weight) * scale
+                weights = weights * scale
             else:
-                q = _index_rope(q, rotary, self.hadamard)
-                weights = self.weights_proj(rows).float()
+                q = _index_rope(q, rotary)
             weights = weights * (self.heads * self.width) ** -0.5
             selected, _ = select_indices(
                 q,
@@ -255,6 +252,7 @@ class MLA(nn.Module):
         *,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        weight_format: DType | None = None,
     ) -> None:
         super().__init__()
         c = config
@@ -276,27 +274,34 @@ class MLA(nn.Module):
                 self.scale *= all_dims**2
                 self.rotary_scale = (1 + gain * rope.get("mscale", 1)) / all_dims
         eps = getattr(c, "mla_norm_eps", 1e-6)
-        self.q_a_proj = Linear(c.hidden_size, c.q_lora_rank, bias=False)
+        self.q_a_proj = Linear(
+            c.hidden_size, c.q_lora_rank, weight_format=weight_format
+        )
         self.q_a_layernorm = nn.RMSNorm(c.q_lora_rank, eps=eps)
         self.q_b_proj = Linear(
-            c.q_lora_rank, self.heads * (self.nope + self.extra), bias=False
+            c.q_lora_rank,
+            self.heads * (self.nope + self.extra),
+            weight_format=weight_format,
         )
         self.kv_a_proj_with_mqa = Linear(
-            c.hidden_size, c.kv_lora_rank + self.extra, bias=False
+            c.hidden_size, c.kv_lora_rank + self.extra, weight_format=weight_format
         )
         self.kv_a_layernorm = nn.RMSNorm(c.kv_lora_rank, eps=eps)
-        self.kv_b_proj = Linear(
-            c.kv_lora_rank, self.heads * (self.nope + self.value), bias=False
+        # Sparse attention consumes the dense KV expansion weight directly.
+        self.kv_b_proj = Linear(c.kv_lora_rank, self.heads * (self.nope + self.value))
+        self.o_proj = Linear(
+            self.heads * self.value, c.hidden_size, weight_format=weight_format
         )
-        self.o_proj = Linear(self.heads * self.value, c.hidden_size, bias=False)
         self.g_proj = (
-            Linear(c.hidden_size, self.heads * self.value, bias=False)
+            Linear(c.hidden_size, self.heads * self.value, weight_format=weight_format)
             if getattr(c, "mla_use_output_gate", False)
             else None
         )
         self.sparse = c.index_topk > 0
         self.indexer = (
-            _Indexer(c) if self.sparse and not _shared(c, layer_idx) else None
+            _Indexer(c, weight_format)
+            if self.sparse and not _shared(c, layer_idx)
+            else None
         )
         if device is not None or dtype is not None:
             self.to(device=device, dtype=dtype)
@@ -357,28 +362,17 @@ class MLA(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None = None,
-        cp: ContextShard | None = None,
-        indices: Tensor | None = None,
-        *,
-        rotary: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        out, indices, _ = self.forward_with_kv(x, packed, cp, indices, rotary=rotary)
-        return out, indices
-
-    def forward_with_kv(
-        self,
-        x: Tensor,
-        packed: PackedDocuments | None = None,
-        cp: ContextShard | None = None,
+        layout: TokenLayout,
         indices: Tensor | None = None,
         *,
         prefix_kv: Tensor | None = None,
+        pass_index: int = 0,
         window: int = 0,
         rotary: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        """Return local rotated latents for reuse by another sparse attention pass.
+        """Return the output, selected indices and local rotated KV latents.
 
+        Dense attention returns None for both indices and latents.
         With prefix_kv, attend jointly to the earlier pass's selected keys and
         a causal window of the current pass. Only the local latents need to
         survive between passes, including when the layer is checkpointed.
@@ -389,20 +383,16 @@ class MLA(nn.Module):
             raise ValueError(
                 "A KV prefix requires sparse indices and a positive window"
             )
-        batch, local, _ = x.shape
-        packed = context_documents(x, packed, cp)
+        layout.validate(x)
+        local = x.size(1)
         if self.rope is not None and rotary is None:
-            if cp is not None:
-                pos = cp.position_ids
-            elif packed is not None:
-                pos = packed.position_ids
-            else:
-                pos = torch.arange(local, device=x.device).expand(batch, -1)
-            rotary = self._rotary(pos)
+            rotary = self._rotary(layout.position_ids)
 
-        qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr).reshape(-1, self.heads, self.nope + self.extra)
-        latent = self.kv_a_proj_with_mqa(x)
+        qr = self.q_a_layernorm(self.q_a_proj(x, pass_index=pass_index))
+        q = self.q_b_proj(qr, pass_index=pass_index).reshape(
+            -1, self.heads, self.nope + self.extra
+        )
+        latent = self.kv_a_proj_with_mqa(x, pass_index=pass_index)
         k, k_extra = latent.split((latent.size(-1) - self.extra, self.extra), -1)
         k = self.kv_a_layernorm(k)
         if not self.sparse:
@@ -410,15 +400,15 @@ class MLA(nn.Module):
                 q = latent_rope(q, rotary)
                 k_extra = latent_rope(k_extra, rotary)
             out = context_parallel_attention(
-                q.view(batch, local, self.heads, -1),
+                q.view(1, local, self.heads, -1),
                 k.unsqueeze(2),
                 k_extra.unsqueeze(2),
-                group=cp.group if cp is not None else None,
-                packed=packed,
+                group=layout.cp.group if layout.cp is not None else None,
+                packed=layout.documents,
                 scaling=self.scale,
                 latent_attention=self._dense_attention,
             )
-            return self._output(x, out.flatten(2)), None, None
+            return self._output(x, out.flatten(2), pass_index), None, None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
             (self.nope, self.value), 1
         )
@@ -428,71 +418,65 @@ class MLA(nn.Module):
             kv = latent_rope(kv, rotary)
 
         local_kv = kv
-        docs = packed.physical_lengths if packed is not None else None
+        docs = layout.documents.physical_lengths
         # Reuse the indexer's side of the CP exchange for the earlier pass.
         keys = prefix_kv if prefix_kv is not None else kv[..., :0].detach()
         if indices is None:
             if self.indexer is None:
                 raise ValueError("A shared-index layer requires the previous selection")
             # Every rank must make the same decision about the wire width.
-            longest = max(docs) if docs else cp.global_length if cp else local
-            if longest > self.indexer.topk:
+            if max(docs) > self.indexer.topk:
                 keys = self.indexer.keys(x, rotary)
 
         zigzag = False
-        if cp is not None and cp.group.size() > 1:
-            lengths = cp.widths
+        if layout.cp is not None and layout.cp.group.size() > 1:
             # Keep just the documents seen by this rank and their causal
             # prefixes. Deterministic dKV workspace scales with this span.
-            regions = query_regions(
-                lengths, cp.group.rank(), cp.sequence_layout, docs, None
-            )
+            regions = layout.query_regions()
             pairs = tuple(pair for _, runs in regions for pair in runs)
             spans = tuple(span for span, _ in regions)
-            zigzag = cp.sequence_layout == ContextLayout.ZIGZAG
+            zigzag = layout.cp.sequence_layout == ContextLayout.ZIGZAG
             if zigzag:
                 # The late prefix contains the entire early one. Packed
                 # gather_kv needs a span per run, so leave early spans empty.
-                spans = (
-                    tuple((lo, hi if i % 2 else lo) for i, (lo, hi) in enumerate(spans))
-                    if docs
-                    else spans[1:]
+                spans = tuple(
+                    (lo, hi if i % 2 else lo) for i, (lo, hi) in enumerate(spans)
                 )
             kv, keys = gather_kv(
                 kv.unsqueeze(2),
                 keys.unsqueeze(2),
-                lengths,
-                cp.sequence_layout,
+                layout.cp.widths,
+                layout.cp.sequence_layout,
                 spans,
-                cp.group,
+                layout.cp.group,
                 fused=True,
                 documents=docs if zigzag else None,
             )
             kv, keys = kv.squeeze(2), keys.squeeze(2)
         else:
-            pairs = tuple((n, n) for n in (docs or (local,)))
+            pairs = tuple((n, n) for n in docs)
         if indices is None:
             assert self.indexer is not None
-            indices = self.indexer(x, qr, keys, rotary, pairs * batch, zigzag=zigzag)
+            indices = self.indexer(x, qr, keys, rotary, pairs, zigzag=zigzag)
         selected = indices
         kv = kv.flatten(0, 1)
         if prefix_kv is not None:
             # Keep the fixed-width window first so packing a longer document
             # cannot shift the selected keys within a softmax tile.
-            current = _window_indices(x, pairs * batch, zigzag, window, kv.size(0))
+            current = _window_indices(x, pairs, zigzag, window, kv.size(0))
             selected = torch.cat((current, indices), dim=1)
             kv = torch.cat((keys.flatten(0, 1), kv))
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
         out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale)
-        projected = project_heads(out, wv.mT).view(batch, local, -1)
-        return self._output(x, projected), indices, local_kv
+        projected = project_heads(out, wv.mT).view(1, local, -1)
+        return self._output(x, projected, pass_index), indices, local_kv
 
-    def _output(self, x: Tensor, projected: Tensor) -> Tensor:
+    def _output(self, x: Tensor, projected: Tensor, pass_index: int) -> Tensor:
         if self.g_proj is not None:
-            projected = projected * self.g_proj(x).sigmoid()
-        return self.o_proj(projected)
+            projected = projected * self.g_proj(x, pass_index=pass_index).sigmoid()
+        return self.o_proj(projected, pass_index=pass_index)
 
 
 def mla_flops(

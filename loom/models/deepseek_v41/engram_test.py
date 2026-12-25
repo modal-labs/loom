@@ -4,15 +4,14 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 from tokenizers import Tokenizer, models
 from torch.nn import functional as F
 
 from loom._testing import run_cpu_workers
-from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
-from loom.layers.context import contiguous_context
+from loom.engine import PackedDocuments
 from loom.parallelism import ContiguousShard
 
+from .._testing import process_group, zigzag_shard
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
 
@@ -36,10 +35,7 @@ def _tokenizer(directory: Path) -> None:
 
 
 def _check_rows(rank: int, directory: Path) -> None:
-    dist.init_process_group(
-        "gloo", init_method=(directory / "store").as_uri(), rank=rank, world_size=2
-    )
-    try:
+    with process_group(rank, (directory / "store").as_uri()) as group:
         layer = Engram(_config(), 14)
         layer._prepare_hash(directory, torch.device("cpu"))
         # DeepSeek reference rows for "A b É <space> c B a". The second
@@ -62,9 +58,7 @@ def _check_rows(rank: int, directory: Path) -> None:
         start = sum(widths[:rank])
         cols = slice(start, start + widths[rank])
         pos = packed.position_ids[:, cols]
-        group = dist.group.WORLD
-        assert group is not None
-        cp = ContiguousShard(group, pos, packed, start, ids.size(1), widths)
+        cp = ContiguousShard(group, pos, start, ids.size(1), widths)
         rows = layer.hash_ids(ids[:, cols], pos, cp)
         torch.testing.assert_close(rows[0], expected[cols])
         # An image ending exactly at a rank boundary resets the next rank's
@@ -80,23 +74,18 @@ def _check_rows(rank: int, directory: Path) -> None:
         # shard can contain fewer tokens than the rolling n-gram history.
         packed = PackedDocuments.from_lengths((8, 4), "cpu")
         ids = torch.cat((ids[:, :7], ids[:, :1], ids[:, 7:]), dim=1)
-        batch = Microbatch(torch.arange(ids.size(1))[None], packed=packed)
-        local = prepare_microbatch(batch, group)
-        cols = local["input_ids"][0]
+        cols, zigzag = zigzag_shard(packed, group)
         mask = torch.arange(ids.size(1))[None] == 9
         expected = layer.hash_ids(ids, packed.position_ids, image_mask=mask)
-        layout = contiguous_context(local["context_parallel"])
-        shard = layout.shard
-        assert shard is not None
+        layout = zigzag.contiguous()
+        assert layout.cp is not None
         rows = layer.hash_ids(
             layout.to_contiguous(ids[:, cols]),
-            shard.position_ids,
-            shard,
+            layout.position_ids,
+            layout.cp,
             layout.to_contiguous(mask[:, cols]),
         )
         torch.testing.assert_close(layout.restore(rows), expected[:, cols])
-    finally:
-        dist.destroy_process_group()
 
 
 def test_packed_engram_hash(tmp_path: Path) -> None:
@@ -121,15 +110,8 @@ def test_host_engram_gradients(tmp_path: Path) -> None:
     layer.k_weight.normal_()
     ids = torch.randint(0, c.vocab_size, (1, 37), device="cuda")
     pos = torch.arange(37, device="cuda")[None]
-    x = torch.randn(
-        1,
-        37,
-        c.hc_mult,
-        c.hidden_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-        requires_grad=True,
-    )
+    shape = (1, 37, c.hc_mult, c.hidden_size)
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     dy = torch.randn_like(x)
     actual = layer(x, ids, pos)
     table = layer.embed.weight.float() * layer.embed.scale.float().repeat_interleave(

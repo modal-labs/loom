@@ -11,14 +11,11 @@ from torch.utils.checkpoint import checkpoint
 
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.adapter_routing import checkpoint_adapter_context
-from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import delta_scan, gated_norm
 from loom.layers.linear import Linear, linear_flops, project_attention_qkv
-from loom.parallelism import context_documents
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
     from .checkpoint import Mistral5Config
 
@@ -42,38 +39,32 @@ class GatedDeltaProduct(nn.Module):
         heads, updates = config.gdp_heads, config.gdp_householders
         key, value = heads * config.gdp_key_dim, heads * config.gdp_value_dim
         self.widths = (key, key * updates, value * updates)
-        self.wq = Linear(hidden, key, bias=False)
-        self.wk = Linear(hidden, key * updates, bias=False)
-        self.wv = Linear(hidden, value * updates, bias=False)
+        self.wq = Linear(hidden, key)
+        self.wk = Linear(hidden, key * updates)
+        self.wv = Linear(hidden, value * updates)
         # Mistral stores the depthwise filters as [channels, taps] matrices.
         self.q_conv1d, self.k_conv1d, self.v_conv1d = (
             nn.Linear(config.gdp_conv_size, width, bias=False) for width in self.widths
         )
-        self.w_decay = Linear(hidden, heads, bias=False)
-        self.w_beta = Linear(hidden, heads * updates, bias=False)
+        self.w_decay = Linear(hidden, heads)
+        self.w_beta = Linear(hidden, heads * updates)
         self.decay = _Decay(heads)
-        self.wo_gate = Linear(hidden, value, bias=False)
+        self.wo_gate = Linear(hidden, value)
         self.o_norm = nn.RMSNorm(value, eps=config.rms_norm_eps)
-        self.wo = Linear(value, hidden, bias=False)
+        self.wo = Linear(value, hidden)
 
-    def forward(
-        self,
-        x: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-    ) -> Tensor:
-        layout = contiguous_context(context_parallel)
+    def forward(self, x: Tensor, layout: TokenLayout) -> Tensor:
+        layout = layout.contiguous()
         x = layout.to_contiguous(x)
-        packed = context_documents(x, packed, layout.shard)
+        layout.validate(x)
         qkv = torch.cat(project_attention_qkv(x, (self.wq, self.wk, self.wv)), -1)
         weight = torch.cat(
             (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight)
         )
         c = self.config
         decay, beta = self.w_decay(x), self.w_beta(x)
-        if x.device.type == "cpu" and context_parallel is None:
-            lengths = packed.physical_lengths if packed else (x.size(1),)
+        if x.device.type == "cpu" and layout.cp is None:
+            lengths = layout.documents.physical_lengths
             rows = (t.split(lengths, 1) for t in (qkv, decay, beta))
             out = torch.cat(
                 [self._reference(weight, *doc) for doc in zip(*rows, strict=True)], 1
@@ -89,8 +80,7 @@ class GatedDeltaProduct(nn.Module):
                 self.decay.dt_bias,
                 c.gdp_key_dim,
                 c.gdp_value_dim,
-                packed,
-                layout.shard,
+                layout,
                 num_householder=c.gdp_householders,
                 lower_bound=c.decay_lower_bound,
                 recompute_gdp=self.checkpoint_preactivations,

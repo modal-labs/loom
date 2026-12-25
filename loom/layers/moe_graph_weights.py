@@ -10,21 +10,23 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..kernels.moe.torch_mlp import ReloadableWeight
-from ..kernels.moe.weights.blockscaled import NativeNVFP4Weight, _NativeWeight
+from ..block_scaled_tensor import BlockScaledTensor
+from ..kernels.moe.torch_mlp import ReloadableWeight, is_dense_weight
+from ..kernels.moe.weights.blockscaled import NativePeerWeight
+from ..kernels.moe.weights.fp8_block import FP8BlockWeight
 from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
-    from ..kernels.moe.cute_mlp import ExpertBank
+    from ..kernels.moe.cute_mlp import ExpertWeight
 
 
-def _master(w: ExpertBank | None) -> Tensor | None:
-    return w if isinstance(w, Tensor) else getattr(w, "master", None)
+def _master(w: ExpertWeight | None) -> Tensor | None:
+    return w if is_dense_weight(w) else getattr(w, "master", None)
 
 
-def _same_operand(a: ExpertBank, b: ExpertBank) -> bool:
+def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
     if a is b:
         return True
     a_tensor, b_tensor = _master(a), _master(b)
@@ -35,9 +37,18 @@ def _same_operand(a: ExpertBank, b: ExpertBank) -> bool:
             and a_tensor.dtype == b_tensor.dtype
             and a_tensor.is_set_to(b_tensor)
         )
+    if isinstance(a, (FP8BlockWeight, BlockScaledTensor)) and isinstance(
+        b, (FP8BlockWeight, BlockScaledTensor)
+    ):
+        if a.format != b.format:
+            return False
+        lhs, rhs = a.parts, b.parts
+        return len(lhs) == len(rhs) and all(
+            x.is_set_to(y) for x, y in zip(lhs, rhs, strict=True)
+        )
     if isinstance(a, ReloadableWeight) and isinstance(b, ReloadableWeight):
         # A decoder can also bind a fresh loader to the same frozen bank.
-        left, right = a.dequantize, b.dequantize
+        left, right = a.load, b.load
         return (
             isinstance(left, partial)
             and isinstance(right, partial)
@@ -52,8 +63,8 @@ def _same_operand(a: ExpertBank, b: ExpertBank) -> bool:
 class ExpertWeights:
     """Only the operands that persist across microbatches. Never retain routes."""
 
-    gate_up: ExpertBank
-    down: ExpertBank
+    gate_up: ExpertWeight
+    down: ExpertWeight
     gate_up_bias: Tensor | None
     down_bias: Tensor | None
 
@@ -70,7 +81,7 @@ class ExpertWeights:
         def leaf(t: Tensor) -> Tensor:
             return t.detach().requires_grad_(t.requires_grad)
 
-        def operand(w: ExpertBank) -> ExpertBank:
+        def operand(w: ExpertWeight) -> ExpertWeight:
             if isinstance(w, MXFP8TrainingWeight):
                 return MXFP8TrainingWeight(leaf(w.master), grad_key=w.grad_key)
             return leaf(w) if isinstance(w, Tensor) else w
@@ -100,58 +111,54 @@ def _operand(op: BlockScaledOperand) -> BlockScaledOperand:
     return replace(op, qdata=op.qdata.clone(), scale=op.scale.clone())
 
 
-def _buffer(bank: ExpertBank) -> ExpertBank:
+def _buffer(bank: ExpertWeight) -> ExpertWeight:
+    if isinstance(bank, ReloadableWeight):
+        bank = bank.load()
+    if isinstance(bank, FP8BlockWeight):
+        return FP8BlockWeight(*map(_leaf, bank.parts))
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
         return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
-    if isinstance(bank, ReloadableWeight):
-        return _leaf(bank.dequantize())
-    if isinstance(bank, NativeNVFP4Weight):
-        adjoint, scales = bank.cached_adjoint, bank.expert_scales
-        bank = replace(
-            bank,
-            cached_adjoint=_operand(adjoint) if adjoint is not None else None,
-            expert_scales=scales.clone() if scales is not None else None,
-        )
-    if isinstance(bank, _NativeWeight):
+    if isinstance(bank, NativePeerWeight):
+        outer = bank.expert_scales
         return replace(
-            bank, forward_operand=_operand(bank.forward_operand), reload=None
+            bank,
+            forward_operand=_operand(bank.forward_operand),
+            expert_scales=outer.clone() if outer is not None else None,
+            reload=None,
         )
     raise TypeError(f"Unsupported E-FSDP graph bank {type(bank).__name__}")
 
 
-def _copy_bank(dst: ExpertBank, src: ExpertBank) -> None:
+def _copy_bank(dst: ExpertWeight, src: ExpertWeight) -> None:
     if isinstance(src, ReloadableWeight):
-        src = src.dequantize()
+        src = src.load()
     if isinstance(dst, Tensor) and isinstance(src, Tensor):
         dst.copy_(src)
+    elif isinstance(dst, FP8BlockWeight) and isinstance(src, FP8BlockWeight):
+        for target, source in zip(dst.parts, src.parts, strict=True):
+            target.copy_(source)
     elif isinstance(dst, MXFP8TrainingWeight) and isinstance(src, MXFP8TrainingWeight):
         dst.master.copy_(src.master)
     elif (
-        isinstance(dst, _NativeWeight)
-        and isinstance(src, _NativeWeight)
-        and type(src) is type(dst)
+        isinstance(dst, NativePeerWeight)
+        and isinstance(src, NativePeerWeight)
+        and src.weight_format == dst.weight_format
     ):
         dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
-        if isinstance(src, NativeNVFP4Weight):
-            assert isinstance(dst, NativeNVFP4Weight)
-            if src.expert_scales is not None:
-                assert dst.expert_scales is not None
-                dst.expert_scales.copy_(src.expert_scales)
-            if src.cached_adjoint is not None:
-                assert dst.cached_adjoint is not None
-                dst.cached_adjoint.qdata.copy_(src.cached_adjoint.qdata)
-                dst.cached_adjoint.scale.copy_(src.cached_adjoint.scale)
+        if src.expert_scales is not None:
+            assert dst.expert_scales is not None
+            dst.expert_scales.copy_(src.expert_scales)
     else:
         raise RuntimeError(
             "E-FSDP graph requires matching expert formats across layers"
         )
 
 
-def _loader(bank: ExpertBank) -> Callable[[], ExpertBank]:
-    if isinstance(bank, _NativeWeight):
+def _loader(bank: ExpertWeight) -> Callable[[], ExpertWeight]:
+    if isinstance(bank, NativePeerWeight):
         # Do not retain a gathered projection or its derived scales in autograd.
         return bank.for_backward()
     return lambda: bank
@@ -174,20 +181,19 @@ class ExpertStaging:
     def for_layer(self, weights: ExpertWeights) -> ExpertWeights:
         """Share tensor addresses across graphs, but keep each layer's rounding sites."""
 
-        def bind(buf: ExpertBank, bank: ExpertBank) -> ExpertBank:
+        def bind(buf: ExpertWeight, bank: ExpertWeight) -> ExpertWeight:
             if isinstance(buf, MXFP8TrainingWeight):
                 assert isinstance(bank, MXFP8TrainingWeight)
                 return MXFP8TrainingWeight(buf.master, grad_key=bank.grad_key)
-            if isinstance(buf, _NativeWeight):
-                assert isinstance(bank, _NativeWeight)
-                if isinstance(bank, NativeNVFP4Weight):
-                    assert isinstance(buf, NativeNVFP4Weight)
-                    bank = replace(
-                        bank,
-                        cached_adjoint=buf.cached_adjoint,
-                        expert_scales=buf.expert_scales,
-                    )
-                return replace(bank, forward_operand=buf.forward_operand, reload=None)
+            if isinstance(buf, NativePeerWeight):
+                assert isinstance(bank, NativePeerWeight)
+                assert bank.weight_format == buf.weight_format
+                return replace(
+                    bank,
+                    forward_operand=buf.forward_operand,
+                    expert_scales=buf.expert_scales,
+                    reload=None,
+                )
             return buf
 
         return replace(
@@ -204,7 +210,7 @@ class ExpertStaging:
 
         @torch.no_grad()
         def copy_weights(
-            gate: Callable[[], ExpertBank], down: Callable[[], ExpertBank]
+            gate: Callable[[], ExpertWeight], down: Callable[[], ExpertWeight]
         ) -> None:
             # Reload one bank at a time to limit peak memory in backward.
             _copy_bank(dst.gate_up, gate())

@@ -10,9 +10,9 @@ import torch.distributed as dist
 
 import loom
 from loom._testing import check_moe_replay, small_mistral5_config
+from loom.numerics import DType
 from loom.train import ActivationCheckpointing
 
-from .fp4 import NVFP4ExpertBank
 from .kimi_k2.checkpoint import KimiK2Config
 from .kimi_k2.model import KimiK2
 from .mistral5.model import Mistral5
@@ -39,7 +39,7 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
             moe_intermediate_size=256,
             shared_expert_intermediate_size=128,
         )
-        return Qwen3_5Moe.sparse(config, expert_range=None)
+        return Qwen3_5Moe(config)
 
     model = KimiK2(
         KimiK2Config(
@@ -64,24 +64,30 @@ def _tiny_model(case: str) -> Qwen3_5Moe | KimiK2 | Mistral5:
 
 def test_nvfp4_rounding_survives_operand_reload() -> None:
     pytest.importorskip("quack")
-    from loom.kernels.moe.weights.blockscaled import NativeNVFP4Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
 
     model = _tiny_model("kimi")
     bank = model.expert_banks()[0]
-    assert isinstance(bank, NVFP4ExpertBank)
+    assert bank.weight_format == DType.NVFP4
     bank.prepare_for_fsdp()
-    for config, mode in (
-        (loom.TrainingConfig(), "dynamic-sr"),
-        (loom.TrainingConfig(expert_grad_rounding="nearest"), "dynamic-rne"),
+    for config, stochastic in (
+        (loom.TrainingConfig(), True),
+        (loom.TrainingConfig(expert_grad_rounding="nearest"), False),
     ):
         model.configure_training(config)
-        assert (bank.grad_key is not None) == (mode == "dynamic-sr")
+        assert (bank.grad_key is not None) == stochastic
         # Preparing and reloading the packed views works on CPU without a GEMM.
-        with patch.object(NativeNVFP4Weight, "_validate"):
+        with patch(
+            "loom.kernels.moe.weights.blockscaled.training_gpu_family",
+            return_value="blackwell",
+        ):
             for operand in bank.operands():
+                assert isinstance(operand, NativePeerWeight)
                 for weight in (operand, operand.for_backward()()):
-                    assert isinstance(weight, NativeNVFP4Weight)
-                    assert weight.adjoint_mode == mode
+                    assert (
+                        weight.weight_format == weight.activation_format == DType.NVFP4
+                    )
+                    assert (weight.adjoint_rounding() is not None) == stochastic
                     assert (weight.grad_key is None) == (bank.grad_key is None)
 
 
@@ -141,7 +147,7 @@ def test_peer_graphs_match_eager(peer_store: str, case: str) -> None:
     "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
 )
 def test_local_qwen_lora_replay(policy: ActivationCheckpointing) -> None:
-    """Bias-free experts fuse the down residual or the entire local MLP."""
+    """Replay the fused LoRA down residual under both checkpoint policies."""
     torch.manual_seed(123)
     device = torch.device("cuda", torch.cuda.current_device())
     model = _tiny_model("qwen").to(device=device, dtype=torch.bfloat16)

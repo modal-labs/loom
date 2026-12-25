@@ -11,8 +11,6 @@ from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import router_projection
-from loom.kernels.rounding import model_rounding_key
-from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
@@ -23,16 +21,14 @@ from loom.numerics import DType
 from ..base import run_layer
 from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertMoE
 from .checkpoint import Glm5Config
-from .packed import MXFP8ExpertBank
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
-class _LoopGate(Linear):
+class _LoopGate(nn.Linear):
     def forward(self, input: Tensor) -> Tensor:
         # A single-output BF16 GEMM can change reduction order with pack size.
         assert self.bias is not None
@@ -43,29 +39,22 @@ class _LoopGate(Linear):
 
 class MoE(SharedExpertMoE):
     def __init__(self, c: Glm5Config, expert_range: tuple[int, int] | None) -> None:
-        h, mid = c.hidden_size, c.moe_intermediate_size
-        bank: ExpertBank
-        if c.loop_layers:
-            bank = MXFP8ExpertBank(h, mid, c.n_routed_experts, expert_range)
-            bank.ceil_mxfp8_scale = c.native_mxfp8
-        else:
-            bank = ExpertBank(h, mid, c.n_routed_experts, expert_range)
-            start, stop = bank.expert_range
-            bank.gate_up_proj = nn.Parameter(torch.empty(stop - start, 2 * mid, h))
-            bank.down_proj = nn.Parameter(torch.empty(stop - start, h, mid))
-        bank.activation = c.activation
-        super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
-
-    def forward(
-        self, x: Tensor, routing: LayerRouting, *, repeat: bool = False
-    ) -> Tensor:
-        if not repeat:
-            return super().forward(x, routing)
-        assert isinstance(self.experts, MXFP8ExpertBank)
-        rows = x.flatten(0, 1)
-        scores, ids = self.gate(rows, routing)
-        shared = self.shared_experts(rows)
-        return (shared + self.experts(rows, ids, scores, repeat=True)).view_as(x)
+        bank = ExpertBank(
+            c.hidden_size,
+            c.moe_intermediate_size,
+            c.n_routed_experts,
+            expert_range,
+            weight_format=c.expert_dtype,
+            activation=c.activation,
+        )
+        if c.expert_dtype == DType.BF16:
+            bank.requires_grad_(True)
+        super().__init__(
+            bank,
+            c.num_experts_per_tok,
+            c.routed_scaling_factor,
+            shared_weight_format=c.linear_dtype,
+        )
 
 
 class Layer(nn.Module):
@@ -76,10 +65,17 @@ class Layer(nn.Module):
         self.config = c
         self.share_indices = c.indexer_types[i] == "shared"
         self.self_attn = (
-            KDA(c) if i in c.linear_attn_config.get("kda_layers", ()) else MLA(c, i)
+            KDA(c)
+            if i in c.linear_attn_config.get("kda_layers", ())
+            else MLA(c, i, weight_format=c.linear_dtype)
         )
         self.mlp = (
-            GatedMLP(c.hidden_size, c.intermediate_size, c.activation)
+            GatedMLP(
+                c.hidden_size,
+                c.intermediate_size,
+                c.activation,
+                weight_format=c.linear_dtype,
+            )
             if i < c.first_k_dense_replace
             else MoE(c, expert_range)
         )
@@ -119,30 +115,25 @@ class Layer(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
+        layout: TokenLayout,
         routing: LayerRouting,
         prefix_kv: Tensor | None = None,
         rotary: Tensor | None = None,
+        pass_index: int = 0,
     ) -> tuple[Tensor, Tensor | None]:
         kv = None
         hidden, hc = self._read(x, "attn")
         hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
-            update = self.self_attn(
-                hidden,
-                packed=packed,
-                context_parallel=layout.shard,
-                states=routing.recurrent,
-            )
+            update = self.self_attn(hidden, layout, states=routing.recurrent)
         else:
-            rows, cp = layout.attention_input(hidden)
-            update, routing.attention, kv = self.self_attn.forward_with_kv(
+            rows, attention_layout = layout.attention_input(hidden)
+            update, routing.attention, kv = self.self_attn(
                 rows,
-                packed,
-                cp,
+                attention_layout,
                 routing.attention,
                 prefix_kv=prefix_kv,
+                pass_index=pass_index,
                 window=self.config.loop_swa_window if prefix_kv is not None else 0,
                 rotary=rotary,
             )
@@ -151,9 +142,9 @@ class Layer(nn.Module):
         hidden, hc = self._read(x, "ffn")
         hidden = self.post_attention_layernorm(hidden)
         update = (
-            self.mlp(hidden, routing, repeat=prefix_kv is not None)
+            self.mlp(hidden, routing, pass_index=pass_index)
             if isinstance(self.mlp, MoE)
-            else self.mlp(hidden)
+            else self.mlp(hidden, pass_index=pass_index)
         )
         return (hc_post(update, *hc) if hc else x + update), kv
 
@@ -200,7 +191,6 @@ class Glm5(RoutedModel):
         else:
             self.model = decoder
         if c.loop_layers:
-            self._compute = DType.MXFP8
             if (
                 c.loop_prelude_layers + c.loop_layers + c.loop_coda_layers
                 != c.num_hidden_layers
@@ -208,9 +198,10 @@ class Glm5(RoutedModel):
                 raise ValueError("GLM loop regions must cover all physical layers")
             for cycle in range(c.loop_cycles):
                 self.add_module(
-                    f"loop_region_gate_1_{cycle}", _LoopGate(c.hidden_size, 1)
+                    f"loop_region_gate_1_{cycle}",
+                    _LoopGate(c.hidden_size, 1, bias=True),
                 )
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     @property
     def backbone(self) -> Decoder:
@@ -232,39 +223,7 @@ class Glm5(RoutedModel):
         return excluded
 
     def configure_training(self, config: TrainingConfig) -> None:
-        policy = config.activation_checkpointing
-        self.checkpointing = policy
-        self._save_preactivation = policy.preactivation if policy else None
-        for module in self.modules():
-            if isinstance(module, GatedMLP):
-                module.save_preactivation = self._save_preactivation
-            elif isinstance(module, KDA):
-                module.recompute_gate = self._save_preactivation is not None
-        if self._compute == DType.MXFP8:
-            if config.expert_grad_rounding not in ("nearest", "stochastic"):
-                raise ValueError(
-                    "Expected nearest or stochastic expert gradient rounding"
-                )
-            key = (
-                model_rounding_key(self)
-                if config.expert_grad_rounding == "stochastic"
-                else None
-            )
-            for i, bank in enumerate(self.expert_banks()):
-                bank.grad_key = key.site(f"experts.{i}") if key else None
-        if config.parallelism.ep == 1:
-            self._prepare_experts()
-
-    def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        precision = super().expert_precision(pretrained)
-        if self._compute == DType.MXFP8:
-            precision.update(
-                resident_dtype=DType.MXFP8,
-                forward_arithmetic=DType.MXFP8,
-                forward_activation_dtype=DType.MXFP8,
-                input_gradient_arithmetic=DType.MXFP8,
-            )
-        return precision
+        self._configure_experts(config)
 
     def _regions(self) -> Iterator[tuple[range, int | None]]:
         """Physical layer IDs and optional loop cycle, in execution order."""
@@ -277,19 +236,11 @@ class Glm5(RoutedModel):
                 yield range(start, end), cycle
         yield range(end, c.num_hidden_layers), None
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
-        layout = (
-            contiguous_context(context_parallel)
-            if self.config.linear_attn_config
-            else DecoderContext(context_parallel)
-        )
+        if self.config.linear_attn_config:
+            layout = layout.contiguous()
         x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
         rotary = None
         if images is not None:
@@ -322,11 +273,11 @@ class Glm5(RoutedModel):
                     self.checkpointing,
                     layer,
                     x,
-                    packed,
                     layout,
                     routing,
                     prefix_kv,
                     rotary,
+                    cycle or 0,
                 )
                 if not cycle:
                     indices = routing.attention

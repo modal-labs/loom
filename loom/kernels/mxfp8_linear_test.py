@@ -3,9 +3,47 @@ from __future__ import annotations
 import pytest
 import torch
 
+from ..block_scaled_tensor import BlockScaledTensor
+from ..numerics import DType
 from .moe.weights.mxfp8_training_test import rounded
 
 pytestmark = pytest.mark.gpu(sm=(100, 103))
+
+
+def test_frozen_mxfp8_projection() -> None:
+    from .mxfp8_linear import FrozenMXFP8Matmul
+
+    torch.manual_seed(54)
+    n, k = 576, 160
+    with torch.device("cuda"):
+        x = torch.randint(-32, 33, (2, 65, k)).bfloat16() / 32
+        values = torch.randint(-8, 9, (n, k)).float().to(torch.float8_e4m3fn)
+        scales = torch.randint(120, 125, (n, k // 32), dtype=torch.uint8)
+    # At 456 the sampler doubles the scale, so the smallest E4M3 subnormal
+    # rounds to zero. A peak of 448 still preserves it in the adjacent block.
+    x[0, 0] = 0
+    x[0, 0, 0], x[0, 0, 32] = 456, 448
+    x[0, 0, 1], x[0, 0, 33] = 2**-9, 2**-9
+    values[:3] = 0
+    values[0, 1], values[1, 33] = 1, 1
+    scales[:2] = 127
+    # The transpose groups this tiny weight with the 1 in row zero.
+    values[2, 1], scales[2, 0] = 2**-9, 117
+    weight = BlockScaledTensor(values, scales, format=DType.MXFP8)
+
+    y = FrozenMXFP8Matmul.apply(x.requires_grad_(), weight, None)
+    qx = rounded(x.detach().flatten(0, 1), 1, 32)
+    w = values.float() * (scales.float() - 127).exp2().repeat_interleave(32, 1)
+    assert torch.equal(y, (qx @ w.T).bfloat16().view_as(y))
+    assert y[0, 0, 0] == 0 and y[0, 0, 1] == 2**-9
+    assert torch.equal(y[1, :1], FrozenMXFP8Matmul.apply(x[1, :1], weight, None))
+    dy = torch.randn_like(y)
+    dy[0, 0] = 0
+    dy[0, 0, 2] = 1
+    (dx,) = torch.autograd.grad(y, x, dy)
+    assert dx[0, 0, 1] == 0
+    qdy = rounded(dy.flatten(0, 1), 1, 32)
+    assert torch.equal(dx, (qdy @ rounded(w, 32, 1)).bfloat16().view_as(dx))
 
 
 @pytest.mark.parametrize(
@@ -39,14 +77,14 @@ def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None
 
 
 def test_dense_stochastic_rounding_preserves_row_major_order() -> None:
-    from .mxfp8_linear import _cast
+    from .blockscaled.mxfp8 import activation_parts
     from .rounding import RoundingKey
 
     # 456 rounds stochastically and gives every group the same scale. One
     # 32×128 tile must consume Philox words in the same order as four 32×32s.
     def codes(rows: int, cols: int) -> torch.Tensor:
         x = torch.full((rows, cols), 456.0, device="cuda", dtype=torch.bfloat16)
-        h, _, v, _ = _cast(x, True, True, RoundingKey(42, x.device))
+        h, _, v, _ = activation_parts(x, None, True, True, RoundingKey(42, x.device))
         assert h is not None and v is not None
         return torch.stack((h.view(torch.uint8), v.view(torch.uint8))).flatten(1)
 
@@ -70,41 +108,3 @@ def test_stochastic_gradients_replay() -> None:
 
     for a, b, r in zip(run(42), run(43), run(42), strict=True):
         assert torch.equal(a, r) and not torch.equal(a, b)
-
-
-@pytest.mark.parametrize(
-    "shape", [(1, 1, 128, 128), (2, 65, 576, 160), (3, 0, 64, 128)]
-)
-def test_frozen_mxfp8(shape: tuple[int, int, int, int]) -> None:
-    from ..block_scaled_tensor import BlockScaledTensor
-    from ..layers.linear import FP8BlockLinear
-    from ..numerics import DType
-
-    b, m, n, k = shape
-    torch.manual_seed(54)
-    with torch.device("cuda"):
-        x = torch.randn(b, m, k, dtype=torch.bfloat16)
-        values = (torch.randn(n, k) * 8).to(torch.float8_e4m3fn)
-        scales = torch.randint(116, 122, (n, k // 32), dtype=torch.uint8)
-        dy = torch.randn(b, m, n * 2, dtype=torch.bfloat16)[..., ::2]
-    if m:
-        x[0, 0, ::32] = 456
-        x[0, 0, 1::32] = 2**-9
-        x[0, 0, 2::32] = 448
-        values[0] = 0
-        values[0, 1] = 1
-        scales[0, 0] = 127
-    layer = FP8BlockLinear(BlockScaledTensor(values, scales, format=DType.MXFP8))
-    y = layer(x.requires_grad_())
-    (dx,) = torch.autograd.grad(y, x, dy)
-    blocks = x.detach().float().unflatten(-1, (-1, 32))
-    scale = (blocks.abs().amax(-1, keepdim=True) / 448).log2().ceil().exp2()
-    rounded = ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
-    w = (
-        values.float().unflatten(-1, (-1, 32))
-        * torch.exp2(scales.float() - 127)[..., None]
-    ).flatten(-2)
-    torch.testing.assert_close(y, (rounded @ w.T).bfloat16(), rtol=0, atol=0)
-    assert torch.equal(dx, dy @ w.bfloat16())
-    if m:
-        assert y[0, 0, 0] == 0

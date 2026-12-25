@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
@@ -15,21 +14,25 @@ from torch import Tensor
 from ..flops import FlopBatch, FlopCount
 from ..kernels.moe.capture import current_capture
 from ..kernels.moe.lora import source_weight
-from ..kernels.moe.routing.rows import CombineRows, DispatchRows
+from ..kernels.moe.routing.rows import CombineRows, DispatchRows, ExpertRoutes
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
-from .mixed_lora import mixed_mlp, project_by_adapter, validate_mixed_lora
+from .mixed_lora import project_by_adapter, validate_mixed_lora
 from .moe_config import MoEActivation
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertBank
+    from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
 
     # The two projections, their biases and any LoRA factors travel together.
     type _ExpertParams = tuple[
-        ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
+        ExpertWeight,
+        ExpertWeight,
+        Tensor | None,
+        Tensor | None,
+        tuple[Tensor, ...] | None,
     ]
 
 
@@ -93,8 +96,8 @@ class MoEWorkspace:
     """Bounds for a peer workspace shared across layers on the same mesh.
 
     Set compute=None to infer the arithmetic from each layer's weight banks.
-    For MXFP8, specify whether the banks use MXFP8TrainingWeight or frozen
-    packed weights to reduce scratch space. Leave unset to support both.
+    All banks use the same peer buffer layout. The mxfp8_training hint is
+    accepted for compatibility.
     """
 
     tokens_per_rank: int
@@ -104,7 +107,6 @@ class MoEWorkspace:
     lora_rank: int = 0
     compute: DType | None = DType.BF16
     mxfp8_training: bool | None = None
-    align_experts: bool = False
 
     def _prepare(
         self, device: torch.device, group: dist.ProcessGroup
@@ -134,9 +136,7 @@ class MoEWorkspace:
             hidden=self.hidden,
             experts_per_rank=self.experts_per_rank,
             rank=max(8, (self.lora_rank + 7) // 8 * 8),
-            mxfp8_training=self.mxfp8_training,
             compute=DType.BF16 if family == "hopper" else self.compute,
-            align_experts=self.align_experts,
         )
         return peer_plan, ReplicaPool(group)
 
@@ -147,7 +147,6 @@ class MoEPlan:
 
     group: dist.ProcessGroup | None
     activation: MoEActivation
-    ordered_bf16_sum: bool
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
@@ -179,10 +178,10 @@ def build_moe_plan(
     *,
     group: dist.ProcessGroup | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
-    ordered_bf16_sum: bool = False,
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
+    checkpointed_fp4: bool = False,
 ) -> MoEPlan:
     """Choose expert kernels and communication once, before forwarding any rows.
 
@@ -191,7 +190,9 @@ def build_moe_plan(
     concurrent forwards require separate workspaces. Local execution infers
     expert shapes from the current tensors.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
-    BF16 for uncompressed replay or None for ordinary autograd.
+    BF16 for uncompressed replay or None for ordinary autograd. Set
+    checkpointed_fp4 for FP4 models that checkpoint the whole layer and
+    retain the down projection during MXFP4 LoRA peer replay.
     """
     device = torch.device(device)
     activation = MoEActivation(activation)
@@ -203,11 +204,18 @@ def build_moe_plan(
         raise ValueError("backend must be auto, torch or cute")
     if group is not None and peer is None:
         raise ValueError("expert parallelism requires a peer workspace")
+    if device.type != "cuda":
+        save_preactivation = None
     peer_plan = replicas = None
     if peer is not None:
         if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
         peer_plan, replicas = peer._prepare(device, group)
+        if checkpointed_fp4 and peer.compute == DType.MXFP4 and peer.lora_rank:
+            # A layer replay can save the post-LoRA preactivation in BF16
+            # instead of both wide LoRA deltas and the activation output.
+            save_preactivation = DType.BF16
+            peer_plan.replay_down = False
         backend = "cute"
     elif backend == "auto":
         sm100 = (
@@ -221,8 +229,7 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
-        ordered_bf16_sum=ordered_bf16_sum,
-        save_preactivation=save_preactivation if device.type == "cuda" else None,
+        save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
         _peer=peer_plan,
@@ -235,8 +242,8 @@ def run_moe(
     states: Tensor,
     expert_ids: Tensor,
     scores: Tensor,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     *,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -245,17 +252,28 @@ def run_moe(
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
+    Each token combines its routes in the supplied top-k order, weighting and
+    accumulating in FP32 before casting once to the expert output dtype.
+
     Weights use interleaved gate/up [E,2I,H] (plain up [E,I,H] for clamped
     squared ReLU) and down [E,H,I]. EP balances execution across peers and
     reduces guest gradients to the owners. Gate/up A and down B are shared
-    across experts. Pass A/B pairs for gate, up and down in that order,
+    across experts. Expert LoRA requires frozen gate/up and down weights.
+    Pass A/B pairs for gate, up and down in that order,
     omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
     leading adapter axis and pass a nondecreasing slot ID per source token.
     """
-    if plan._local_mlp is None:
+    mlp = plan._local_mlp
+    if mlp is None:
         raise RuntimeError("MoE plan is closed")
-    if lora is not None and len(lora) != (6 if plan.activation.gated else 4):
-        raise ValueError("Expected an A/B pair for each expert projection")
+    if lora is not None:
+        if len(lora) != (6 if plan.activation.gated else 4):
+            raise ValueError("Expected an A/B pair for each expert projection")
+        if any(
+            hasattr(w, "master") or (isinstance(w, Tensor) and w.requires_grad)
+            for w in (gate_up, down)
+        ):
+            raise ValueError("expert LoRA requires frozen gate/up and down weights")
     if (
         expert_ids.ndim != 2
         or expert_ids.shape != scores.shape
@@ -264,8 +282,6 @@ def run_moe(
         raise ValueError(
             "expected expert IDs and route scores of shape [source tokens, top_k]"
         )
-    if plan.ordered_bf16_sum and states.dtype != torch.bfloat16:
-        raise ValueError("ordered BF16 accumulation requires BF16 states")
     if adapter_slots is None and lora and lora[0].ndim == 3:
         raise ValueError("stacked LoRA factors require one adapter slot per token")
     group = plan.group
@@ -291,16 +307,21 @@ def run_moe(
     save = plan.save_preactivation if grad else None
     adapters = lora[0].size(0) if adapter_slots is not None and lora else 1
     if group is None:
-        mlp = mixed_mlp if adapter_slots is not None else plan._local_mlp
         return _grouped_routes(
-            plan, states, expert_ids, scores, params, adapter_slots, adapters, save, mlp
+            plan,
+            states,
+            expert_ids,
+            scores,
+            params,
+            adapter_slots,
+            adapters,
+            save,
+            mlp,
         )
 
-    from ..kernels.moe.peer.native import PeerBank, native_peer_moe
-    from ..kernels.moe.peer.nvlink import peer_moe
+    from ..kernels.moe.peer.native import peer_moe
     from ..kernels.moe.peer.placement import place_routes
     from ..kernels.moe.peer.replicas import ExpertReload, replicate_experts
-    from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
     peer, pool = plan._peer, plan._replicas
     assert peer is not None and pool is not None
@@ -319,32 +340,25 @@ def run_moe(
         max_routes,
         adapters=adapters,
         adapter_slots=adapter_slots,
-        alignment=128 if peer.align_experts else 1,
-        live_tokens=capture.live_tokens if capture is not None else None,
-        max_tokens=capture.max_tokens if capture is not None else None,
+        live_rows=(capture.live_rows, capture.max_rows)
+        if capture is not None
+        else None,
     )
     view.reload = ExpertReload.for_trainable(pool, placement.replicas, gate_up, down)
     gate_up, down, gate_up_bias, down_bias, lora = replicate_experts(
         placement.replicas, pool, *params, reload=view.reload
     )
-    if isinstance(gate_up, PeerBank) and isinstance(down, PeerBank):
-        kernel = partial(native_peer_moe, gate_up=gate_up, down=down)
-    elif isinstance(gate_up, MXFP8TrainingWeight) and isinstance(
-        down, MXFP8TrainingWeight
-    ):
-        kernel = partial(peer_moe, gate_up=gate_up, down=down)
-    else:
-        raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
-    return kernel(
+    return peer_moe(
         states,
         expert_ids,
         scores.float(),
+        gate_up,
+        down,
+        lora=lora,
+        adapter_slots=adapter_slots,
         plan=view,
         placement=placement,
         activation=plan.activation,
-        ordered_bf16_sum=plan.ordered_bf16_sum,
-        lora=lora,
-        adapter_slots=adapter_slots,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
     )
@@ -376,32 +390,14 @@ def _grouped_routes(
     slot_inverse = torch.empty_like(order)
     slot_inverse.scatter_(0, order, torch.arange(order.numel(), device=order.device))
     if adapter_slots is not None:
-        options.update(backend=plan.backend, adapter_ends=ends)
+        options["adapter_ends"] = ends
         ends = ends[adapters - 1 :: adapters].contiguous()
 
-    def combine(returned: Tensor) -> Tensor:
-        if plan.ordered_bf16_sum:
-            from ..kernels.moe.routing.expert_mix import ordered_sum
-
-            return ordered_sum(returned, scores, order, slot_inverse)
-        return CombineRows.apply(returned, order, slot_inverse, scores)
-
     reduced = _project_source(states, lora, adapter_slots) if lora is not None else None
-    # Only the single-adapter CuTe kernel gathers source rows inside the gate GEMM.
-    fuse_local = plan.backend == "cute" and adapter_slots is None
+    # The CuTe gate can gather tokens even when adapters subdivide each expert.
+    fuse_local = plan.backend == "cute"
     if fuse_local:
-        options["local_routes"] = order, slot_inverse, top_k
-    # A narrow W2 input is cheaper to keep than the per-route output.
-    # This applies equally to packed bases, full tuning and mixed adapters.
-    replay_down = (
-        plan.backend == "cute"
-        and save is not None
-        and states.size(0) > 0
-        and scores.requires_grad
-        and down.shape[-1] < down.shape[-2]
-    )
-    if replay_down:
-        options["combine"] = combine
+        options["routes"] = ExpertRoutes(order, slot_inverse, scores)
     with torch.profiler.record_function("loom.moe.dispatch"):
         local_x, local_a = states, None
         if not fuse_local or reduced is not None:
@@ -423,7 +419,9 @@ def _grouped_routes(
         shared_reduced=local_a,
         **options,
     )
-    return local_y if replay_down else combine(local_y)
+    if fuse_local:
+        return local_y
+    return CombineRows.apply(local_y, order, slot_inverse, scores)
 
 
 def reduce_shared_lora_grads(

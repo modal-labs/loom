@@ -8,22 +8,21 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
-from loom.layers.context import contiguous_context
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
 from ..base import run_layer
-from ..fp4 import FP4Model
+from ..blockscaled import configure_fp4_training
+from ..moe import RoutedModel
 from .attention import Attention, Memory, Sequence
 from .checkpoint import DeepseekV41Config
 from .engram import Engram
 from .moe import MoE
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -92,7 +91,7 @@ class Layer(nn.Module):
         return hc_post(update, residual, post, mix), pre, memory
 
 
-class DeepseekV41(FP4Model):
+class DeepseekV41(RoutedModel):
     lora_attention_targets = (
         "attn.wq_a",
         "attn.wq_b",
@@ -118,7 +117,7 @@ class DeepseekV41(FP4Model):
             Layer(c, i, expert_range) for i in range(c.num_hidden_layers)
         )
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
         self._top_k = c.num_experts_per_tok
         self.host_parameter_names = tuple(
             f"layers.{i}.engram.embed.{part}"
@@ -131,24 +130,18 @@ class DeepseekV41(FP4Model):
         return cast(LayerSequence[Layer], self.layers)
 
     def configure_training(self, config: TrainingConfig) -> None:
-        super().configure_training(config)
+        configure_fp4_training(self, config)
         for layer in self.decoder_layers():
             layer.ffn.shared_experts.save_preactivation = self._save_preactivation
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
-        layout = contiguous_context(context_parallel)
+        layout = layout.contiguous()
         seq = Sequence.prepare(
             layout.to_contiguous(input_ids),
-            packed,
-            layout.shard,
+            layout,
             self.config,
             has_images=images is not None,
         )

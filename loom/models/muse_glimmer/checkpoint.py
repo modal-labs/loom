@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
 
 if TYPE_CHECKING:
     import torch
     from transformers import MuseGlimmerTextConfig
 
     from ..vision import ImageTower, VisionCheckpoint
+    from .model import MuseGlimmer
 
 
 # The processor wraps each run of patches with these tokenizer delimiters.
@@ -21,9 +22,28 @@ IMAGE_TOKEN_ID = 200092
 
 
 class MuseGlimmerPreset(ModelPreset):
-    @property
-    def supports_full_finetuning(self) -> bool:
-        return True
+    supports_full_finetuning = True
+
+    def build(self, options: BuildOptions) -> MuseGlimmer:
+        from loom.hardware import require_training_gpu
+
+        from ..snapshot import prepare_snapshot
+        from .loader import load_weights
+        from .model import MuseGlimmer
+
+        if options.device.type != "meta":
+            require_training_gpu(options.device)
+        pretrained = options.weights == "pretrained"
+        model = MuseGlimmer(
+            self.config(),
+            device="meta" if pretrained else options.device,
+            dtype=options.dtype,
+        )
+        if pretrained and (
+            path := prepare_snapshot(model, self, options.device, options.directory)
+        ):
+            load_weights(model, path, options.device)
+        return model
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

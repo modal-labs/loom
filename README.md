@@ -6,7 +6,7 @@ It's correctness-first and easy to configure. It also happens to be exceptionall
 
 <p align="center">
   <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
-    <img src=".github/assets/loom-training-performance.png" alt="Loom achieved 1.24× to 10.77× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
+    <img src=".github/assets/loom-training-performance.png" width="840" alt="Loom achieved 1.20× to 9.55× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
   </a><br>
   <sup><em>Performance comparison of Loom with Megatron. See the <a href="loom/models/README.md">models page</a> for a full list of supported models.</em></sup>
 </p>
@@ -194,8 +194,7 @@ uv run python -m examples.prepare_data --context-length 32768 --cp 2 \
 
 LOOM_GPU=B300:2 uv run modal run modal_bench.py \
     --model gpt-oss-20b --weights pretrained --token-file .bench-data/sharegpt.npz \
-    --cp 2 --ep 2 --microbatch-tokens 131072 \
-    --warmup 1 --steps 2 --output result.json
+    --cp 2 --ep 2 --microbatch-tokens 131072 --output result.json
 ```
 
 Set `LOOM_GPU=GB200:16` to benchmark on four hosts sharing one NVLink fabric. For offline runs, set `LOOM_HF_VOLUME` to a Modal Volume containing a Hugging Face Hub cache at its root. Loom mounts it read-only and requests 320 GiB of host RAM per full GB200 or B300 node.

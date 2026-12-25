@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import replace
-from functools import partial
 
 import pytest
 import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import Tensor, nn
 
-from loom import LossChunk
+from loom import IGNORE_INDEX, LoRAConfig, LossChunk
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss
 from loom.engine import (
@@ -19,14 +18,11 @@ from loom.engine import (
     _align_packed_batch,
     _deterministic,
     _deterministic_training,
+    prepare_microbatch,
 )
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.head import chunked_target_logprobs
-from loom.train import (
-    Trainer,
-    TrainingConfig,
-    temporary_update,
-)
+from loom.train import Trainer, TrainingConfig, temporary_update
 
 
 class TokenClassifier(nn.Module):
@@ -35,7 +31,7 @@ class TokenClassifier(nn.Module):
         self.embedding = nn.Embedding(17, 5)
         self.head = nn.Linear(5, 17)
 
-    def forward(self, ids: torch.Tensor, *, head_chunk_size: int = 0) -> torch.Tensor:
+    def forward(self, ids: Tensor, *, head_chunk_size: int = 0) -> Tensor:
         hidden = self.embedding(ids)
         if head_chunk_size:
             return chunked_target_logprobs(hidden, self.head, ids, head_chunk_size)
@@ -55,10 +51,8 @@ def test_sr_seed_survives_padding() -> None:
     ids = torch.arange(12).view(1, -1)
     packed = PackedDocuments.from_lengths((2, 7, 3), "cpu")
     batch = Microbatch(ids, packed=packed, sr_seed=2**64 - 1)
-    assert (
-        _align_packed_batch(batch, alignment=4, pad_token_id=0)[0].sr_seed
-        == batch.sr_seed
-    )
+    padded, _ = _align_packed_batch(batch, alignment=4, pad_token_id=0)
+    assert padded.sr_seed == batch.sr_seed
     for invalid in (-1, 2**64, True):
         with pytest.raises(ValueError, match="sr_seed"):
             Microbatch(ids, sr_seed=invalid)
@@ -107,7 +101,7 @@ def batches_for_rank(rank: int) -> list[Microbatch]:
 
 
 def reference_update(
-    model: torch.nn.Module,
+    model: nn.Module,
     optimizer: torch.optim.Optimizer,
     batches: Sequence[Microbatch],
 ) -> float:
@@ -115,11 +109,9 @@ def reference_update(
     predictions, targets = [], []
     for batch in batches:
         ids = batch.input_ids
-        mask = (
-            torch.ones_like(ids, dtype=torch.bool)
-            if batch.loss_mask is None
-            else batch.loss_mask
-        )
+        mask = batch.loss_mask
+        if mask is None:
+            mask = torch.ones_like(ids, dtype=torch.bool)
         predictions.append(model(ids)[:, :-1][mask[:, 1:]])
         targets.append(ids[:, 1:][mask[:, 1:]])
     optimizer.zero_grad(set_to_none=True)
@@ -129,7 +121,7 @@ def reference_update(
     return loss.item()
 
 
-def assert_update_agrees(model: torch.nn.Module, reference: torch.nn.Module) -> None:
+def assert_update_agrees(model: nn.Module, reference: nn.Module) -> None:
     for updated, expected in zip(
         model.parameters(), reference.parameters(), strict=True
     ):
@@ -144,9 +136,7 @@ def test_sft_head_chunk_size_without_cp(chunk: int | None, expected: int) -> Non
     batch = Microbatch(torch.arange(8)[None])
     calls = []
 
-    def observe(
-        module: nn.Module, inputs: tuple, kwargs: dict, output: torch.Tensor
-    ) -> None:
+    def observe(module: nn.Module, inputs: tuple, kwargs: dict, output: Tensor) -> None:
         calls.append((kwargs.get("head_chunk_size", 0), output.shape))
 
     with (
@@ -167,23 +157,82 @@ def test_sft_head_chunk_size_without_cp(chunk: int | None, expected: int) -> Non
 @pytest.mark.parametrize("chunk", [None, 0, 3])
 @reference_attention()
 def test_scoring_and_custom_loss_head_without_cp(chunk: int | None) -> None:
+    ids = torch.arange(16).view(2, 8)
+    mask = ids % 3 != 0
+    batch = Microbatch(ids, mask)
+    prepared = prepare_microbatch(batch, None)
+    layout = prepared["layout"]
+    docs = PackedDocuments.from_lengths((8, 8), "cpu")
+    assert layout.cp is None and layout.documents.physical_lengths == (8, 8)
+    assert torch.equal(layout.documents.position_ids, docs.position_ids)
+    assert torch.equal(prepared["input_ids"], ids.view(1, 16))
+
     model = build_test_gpt_oss(lora_rank=4)
-    ids = torch.arange(8)[None]
-    batch = Microbatch(ids)
     with Trainer(model, TrainingConfig(head_chunk_size=chunk)) as trainer:
         with torch.no_grad():
-            logits = model(ids)[0, :-1]
-            expected = logits.log_softmax(-1).gather(-1, ids[0, 1:, None]).T
+            logits = torch.cat([model(row) for row in ids.split(1)])
+            expected = (
+                logits[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+            )
 
-        def objective(part: LossChunk) -> torch.Tensor:
-            torch.testing.assert_close(part.logits, logits[part.row_indices])
-            torch.testing.assert_close(part.logprobs, expected[0, part.row_indices])
-            return part.logprobs.sum()
+        def objective(part: LossChunk) -> Tensor:
+            torch.testing.assert_close(part.logits, part.gather(logits))
+            torch.testing.assert_close(
+                part.logprobs, part.gather(F.pad(expected, (0, 1)))
+            )
+            return part.logprobs[part.mask].sum()
 
-        torch.testing.assert_close(trainer.forward(batch).logprobs, expected)
-        result = trainer.forward_backward(batch, chunk_loss_fn=objective)
+        # Prompt masks keep scores. The last token of each row has no successor.
+        result = trainer.forward(batch)
         torch.testing.assert_close(result.logprobs, expected)
-        torch.testing.assert_close(result.loss, expected.sum())
+        torch.testing.assert_close(result.loss, -expected[mask[:, 1:]].sum())
+        packed = trainer.forward(Microbatch(ids.view(1, -1), mask.view(1, -1), docs))
+        assert packed.logprobs[0, 7] == 0
+        torch.testing.assert_close(
+            packed.logprobs[0, docs.target_mask()[0, 1:]], expected.flatten()
+        )
+        torch.testing.assert_close(packed.loss, result.loss)
+        custom = trainer.forward_backward(batch, chunk_loss_fn=objective)
+        torch.testing.assert_close(custom.logprobs, expected)
+        torch.testing.assert_close(custom.loss, -result.loss)
+
+
+@pytest.mark.parametrize("slots", [(0, 1), (1, 0)])
+@reference_attention()
+def test_packed_candidates_restore_adapter_order(slots: tuple[int, int]) -> None:
+    torch.manual_seed(43)
+    model = build_test_gpt_oss(lora_adapters=[LoRAConfig(2), LoRAConfig(3)])
+    params = [p for p in model.parameters() if p.requires_grad]
+    with torch.no_grad():
+        for p in params:
+            p.normal_(std=0.03)
+    runner = Trainer._from_prepared(model, torch.optim.AdamW(params))
+    ids = torch.arange(16).view(2, 8)
+    targets = torch.stack((ids + 1, ids + 2), -1)
+    targets[0, 2, 1] = IGNORE_INDEX
+    weights = torch.arange(1, 33).float().view_as(targets)
+    mask = weights % 4 != 0
+    adapters = torch.tensor(slots)
+    batch = Microbatch(ids, loss_mask=mask, target_ids=targets, adapter_slots=adapters)
+
+    def objective(chunk: LossChunk) -> tuple[Tensor, dict[str, Tensor]]:
+        local = chunk.gather(weights)
+        loss = (-local * chunk.logprobs).masked_fill(~chunk.mask, 0).sum()
+        return loss, {"weights": local, "valid": chunk.mask}
+
+    result = runner.forward_backward(batch, chunk_loss_fn=objective)
+    valid = mask & (targets != IGNORE_INDEX)
+    assert torch.equal(result.metrics["weights"], weights)
+    assert torch.equal(result.metrics["valid"], valid)
+    rows = []
+    for row, target, slot in zip(ids, targets, adapters, strict=True):
+        single = Microbatch(
+            row[None], target_ids=target[None], adapter_slots=slot[None]
+        )
+        rows.append(runner.forward(single).logprobs)
+    solo = torch.cat(rows)
+    torch.testing.assert_close(result.logprobs, solo)
+    torch.testing.assert_close(result.loss, -(solo * weights)[valid].sum())
 
 
 def test_sft_defaults_to_logits_for_plain_modules() -> None:
@@ -277,7 +326,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     def inputs(batch: dict) -> Microbatch:
         return Microbatch(batch["features"], target_ids=batch["features"])
 
-    def score(chunk: LossChunk) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def score(chunk: LossChunk) -> tuple[Tensor, dict[str, Tensor]]:
         assert not chunk.logits.requires_grad
         return chunk.logprobs.sum(), {"logits": chunk.logits}
 
@@ -289,31 +338,25 @@ def test_actor_callbacks_control_objective_and_update() -> None:
             entry.metrics["logits"], reference(batch["features"])
         )
 
-    def objective(logits: torch.Tensor, batch: dict) -> torch.Tensor:
+    def objective(logits: Tensor, batch: dict) -> Tensor:
         # The closure supplies an arbitrary objective with its own step-wide scale.
         return logits.square().sum() * batch["weight"]
 
     processed = []
 
-    def lazy_batches() -> Iterator[dict]:
-        for batch in batches:
-            yield batch
-            assert (
-                processed[-1] == batch["uid"]
-            )  # preserve the producer's context through backward
-
-    def record_objective(chunk: LossChunk, batch: dict) -> torch.Tensor:
-        chunk.logits.register_hook(lambda _: processed.append(batch["uid"]))
-        return objective(chunk.logits, batch)
-
     runner.zero_grad()
-    results = [
-        runner.forward_backward(
-            inputs(batch),
-            chunk_loss_fn=partial(record_objective, batch=batch),
+    results = []
+    for batch in batches:
+
+        def record_objective(chunk: LossChunk, current: dict = batch) -> Tensor:
+            chunk.logits.register_hook(lambda _: processed.append(current["uid"]))
+            return objective(chunk.logits, current)
+
+        results.append(
+            runner.forward_backward(inputs(batch), chunk_loss_fn=record_objective)
         )
-        for batch in lazy_batches()
-    ]
+        # The producer can advance as soon as this batch's backward finishes.
+        assert processed[-1] == batch["uid"]
     assert torch.get_deterministic_debug_mode() == previous_mode
     assert calls == [False, False, True, True]
     assert processed == ["a", "b"]

@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 
+from loom.layers.gqa import Attention, Rotary, rotate
 from loom.layers.linear import normalized_input, project_attention_qkv
-
-from ..decoder import Attention, Rotary, rotate
 
 if TYPE_CHECKING:
     from transformers import GptOssConfig

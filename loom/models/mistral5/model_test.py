@@ -5,16 +5,16 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import save_file
 from torch import Tensor
 
-from loom import BlockScaledTensor, LoRAConfig
+from loom import BlockScaledTensor, LoRAConfig, TrainingConfig
 from loom._testing import small_mistral5_config
 from loom.checkpoint import save_adapter
 from loom.layers.linear import LoRALinear
 from loom.models import build_model
 from loom.models.vision import VisionEncoder
 
+from .._testing import dense_weights, frozen_numel, write_snapshot
 from .attention import Attention
 from .loader import INDEX, _checkpoint_key, load_weights
 from .model import Mistral5
@@ -32,8 +32,7 @@ from .vision import _pixels
 def test_presets(name: str, parameters: int, bias_on_logits: bool) -> None:
     model = build_model(name, device="meta", lora_adapters=[LoRAConfig(32)])
     assert isinstance(model, Mistral5)
-    frozen = (p for p in model.parameters() if not p.requires_grad)
-    assert sum(p.numel() for p in frozen) == parameters
+    assert frozen_numel(model) == parameters
     layer = model.decoder_layers()[3]
     assert isinstance(layer.attention, Attention)
     assert isinstance(layer.attention.wk, LoRALinear)
@@ -45,22 +44,29 @@ def test_presets(name: str, parameters: int, bias_on_logits: bool) -> None:
     assert adapter is not None and not adapter.gated
 
 
-def _snapshot(path: Path, tensors: dict[str, Tensor]) -> None:
-    file = "consolidated.safetensors"
-    save_file(tensors, path / file)
-    index = {"weight_map": dict.fromkeys(tensors, file)}
-    (path / INDEX).write_text(json.dumps(index))
+def test_cpu_experts_after_training_setup() -> None:
+    model = Mistral5(small_mistral5_config())
+    bank = model.expert_banks()[0]
+    for weight in (bank.gate_up_proj, bank.down_proj):
+        assert isinstance(weight, BlockScaledTensor)
+        weight.blocks.fill_(17)
+        weight.scales.fill_(120)
+    x = torch.ones(2, bank.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.tensor([[0, 1], [1, 0]])
+    scores = torch.full_like(ids, 0.5, dtype=x.dtype)
+    expected = bank(x, ids, scores)
+    model.configure_training(TrainingConfig())
+    actual = bank(x, ids, scores)
+    assert torch.equal(expected, actual)
+    actual.sum().backward()
+    assert x.grad is not None and x.grad.isfinite().all()
 
 
 def test_consolidated_ep_shard(tmp_path: Path) -> None:
     c = small_mistral5_config()
     with torch.device("meta"):
         model = Mistral5(c, (2, 4)).requires_grad_(False)
-    tensors = {
-        _checkpoint_key(name, c.blocks): torch.ones(p.shape, dtype=p.dtype)
-        for name, p in model.named_parameters()
-        if not isinstance(p, BlockScaledTensor)
-    }
+    tensors = dense_weights(model, lambda name: _checkpoint_key(name, c.blocks))
     tensors["layers.1.ffn.ffn.w1.weight"].fill_(13)
     tensors["layers.2.attention_connection.writer.discount.retention_logit"].fill_(7)
     # Only the local experts are present. Their W1 rows are not interleaved.
@@ -74,7 +80,7 @@ def test_consolidated_ep_shard(tmp_path: Path) -> None:
             tensors[prefix + ".weight_scale"] = torch.full(
                 (n, k // 32), 127 + j, dtype=torch.uint8
             )
-    _snapshot(tmp_path, tensors)
+    write_snapshot(tmp_path, INDEX, consolidated=tensors)
     load_weights(model, tmp_path, torch.device("cpu"))
     assert all(not p.is_meta for p in model.parameters())
     assert model.get_parameter("layers.0.mlp.w1.weight")[0, 0] == 13
@@ -132,7 +138,7 @@ def test_vision_row_delimiters(tmp_path: Path) -> None:
     for module, names in (("attention", "qkvo"), ("feed_forward", "123")):
         for name in names:
             weights[f"{block}.{module}.w{name}.weight"] = torch.randn(8, 8)
-    _snapshot(tmp_path, weights)
+    write_snapshot(tmp_path, INDEX, consolidated=weights)
     tower = VisionEncoder("mistral-5-nano-preview", "cpu", tmp_path)
     tokens, image = tower.encode(
         torch.tensor([1, 10, 2]), torch.zeros(4, 7, 11, dtype=torch.uint8)

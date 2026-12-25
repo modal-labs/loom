@@ -4,27 +4,41 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import DeepseekV41
 
 
 class DeepseekV41Preset(ModelPreset):
     has_experts = True
+
+    def build(self, options: BuildOptions) -> DeepseekV41:
+        from .loader import load_weights
+        from .model import DeepseekV41
+
+        config = DeepseekV41Config()
+        return build_pretrained(
+            self,
+            options,
+            lambda: DeepseekV41(config, options.expert_range(config.n_routed_experts)),
+            load_weights,
+            require_blackwell=True,
+            extra_files=("tokenizer.json",),
+        )
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device
     ) -> ImageTower:
         from .vision import encode_image
 
-        keys = (
-            k
-            for k in checkpoint.weight_map
-            if k.startswith(("vision.", "aligner.", "image_"))
-        )
-        weights = checkpoint.load(keys, device)
+        weights = checkpoint.load_prefixes(device, "vision.", "aligner.", "image_")
         project = partial(
             encode_image, checkpoint.config["vision_config"], weights, device=device
         )

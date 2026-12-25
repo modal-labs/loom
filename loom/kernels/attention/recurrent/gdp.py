@@ -1,19 +1,16 @@
-"""Gated delta products with local WY replay and exact FP32 state handoff."""
+"""Local WY replay for gated delta products on the FLA fallback."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import lru_cache, partial
+from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
 import torch
-import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
 
 from ...autograd import Function, FunctionCtx
-from .gdp_backward import fla_kernel, gdp_backward
-from .scan import handoff
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -51,7 +48,7 @@ def _triangular(
     from fla.ops.common.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
     from fla.ops.utils import solve_tril
 
-    a = fla_kernel(chunk_scaled_dot_kkt_fwd)(
+    a = cast(Callable[..., Tensor], chunk_scaled_dot_kkt_fwd)(
         k=k,
         g=decay,
         beta=beta,
@@ -61,79 +58,6 @@ def _triangular(
     )
     solve = cast(Callable[..., Tensor], solve_tril)
     return solve(A=a, cu_seqlens=expanded, chunk_indices=steps, output_dtype=k.dtype)
-
-
-def _parallel_forward(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    g: Tensor,
-    beta: Tensor,
-    scale: float,
-    updates: int,
-    cu: torch.LongTensor,
-    expanded: torch.LongTensor,
-    tokens: torch.LongTensor,
-    steps: torch.LongTensor,
-    group: dist.ProcessGroup,
-) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-    """Run only the state scan in rank order."""
-    from fla.ops.gated_delta_product.chunk_fwd_h import (
-        chunk_gated_delta_product_fwd_h,
-    )
-    from fla.ops.gated_delta_product.chunk_fwd_o import (
-        chunk_gated_delta_product_fwd_o,
-    )
-    from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
-    from fla.ops.utils import chunk_local_cumsum
-    from fla.ops.utils.constant import RCP_LN2
-
-    # The state decays on the first update of each token. Outputs use
-    # token chunks, whereas WY factorization uses 64 individual updates.
-    decay = g.new_zeros(*g.shape[:2], updates, g.size(2))
-    decay[:, :, 0] = g
-    cumsum = partial(
-        cast(Callable[..., Tensor], chunk_local_cumsum),
-        chunk_size=64,
-        scale=RCP_LN2,
-        output_dtype=torch.float32,
-    )
-    decay = cumsum(g=decay.flatten(1, 2), cu_seqlens=expanded, chunk_indices=steps)
-    g = cumsum(g=g, cu_seqlens=cu, chunk_indices=tokens)
-    a = _triangular(k, decay, beta, expanded, steps)
-    w, u = fla_kernel(chunk_gated_delta_rule_fwd_wy)(
-        k=k, v=v, beta=beta, A=a, g=decay, cu_seqlens=expanded, chunk_indices=steps
-    )
-
-    def scan(initial: Tensor | None) -> tuple[tuple[Tensor, Tensor], Tensor | None]:
-        h, values, final = chunk_gated_delta_product_fwd_h(
-            k=k,
-            w=w,
-            u=u,
-            g=decay,
-            initial_state=initial,
-            output_final_state=group.rank() + 1 < group.size(),
-            cu_seqlens=expanded,
-            num_householder=updates,
-            chunk_indices=tokens,
-        )
-        assert values is not None
-        return (h, values), final
-
-    shape = (len(cu) - 1, v.size(2), k.size(-1), v.size(-1))
-    ((h, values), _), initial = handoff(group, shape, q.device, scan)
-    out = chunk_gated_delta_product_fwd_o(
-        q=q,
-        k=k,
-        v=values,
-        h=h,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu,
-        num_householder=updates,
-        chunk_indices=tokens,
-    )
-    return out, decay, a, initial
 
 
 class _GDPContext(
@@ -147,12 +71,8 @@ class _GDPContext(
         torch.LongTensor,
         torch.LongTensor,
         torch.LongTensor,
-        Tensor | None,
-        Tensor | None,
-        Tensor | None,
     ]
 ):
-    group: dist.ProcessGroup | None
     context: FLACPContext | None
     updates: int
     scale: float
@@ -172,73 +92,63 @@ class GDP(Function):
         updates: int,
         cu: torch.LongTensor,
         cpu: torch.LongTensor,
-        group: dist.ProcessGroup | None,
         context: FLACPContext | None,
-        pre: tuple[Tensor, Tensor, Tensor] | None,
+        pre: tuple[Tensor, Tensor, Tensor],
     ) -> Tensor:
         from fla.ops.gated_delta_product.chunk_fwd import chunk_gated_delta_product_fwd
 
-        q, q_rstd = _normalize(q)
-        k, k_rstd = _normalize(k)
+        q, _ = _normalize(q)
+        k, _ = _normalize(k)
         v = v.contiguous()
         scale = k.size(-1) ** -0.5
         expanded, tokens, steps = _chunks(cu, cpu, updates)
-        ctx.group, ctx.context = group, context
+        ctx.context = context
         ctx.updates, ctx.scale = updates, scale
 
-        args = q, k, v, g, beta, scale
-        if group is None:
-            _, decay, out, a, _, initial = chunk_gated_delta_product_fwd(
-                *args,
-                cu_seqlens=cu,
-                num_householder=updates,
-                chunk_indices=tokens,
-                chunk_indices_dp=steps,
-                cp_context=context,
-            )
-            out = out.to(q)
-        else:
-            out, decay, a, initial = _parallel_forward(
-                *args, updates, cu, expanded, tokens, steps, group
-            )
-
-        # SiLU backward already holds the preactivations. Reuse them instead
-        # of retaining normalized Q/K, V, their norms and the triangular solve.
-        if pre is not None:
-            q, k, v = pre
-            a = q_rstd = k_rstd = None
-        ctx.save_for_backward(
-            q, k, v, decay, beta, initial, cu, expanded, steps, a, q_rstd, k_rstd
+        _, decay, out, _, _, initial = chunk_gated_delta_product_fwd(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            cu_seqlens=cu,
+            num_householder=updates,
+            chunk_indices=tokens,
+            chunk_indices_dp=steps,
+            cp_context=context,
         )
-        return out
+        # SiLU already holds the preactivations. Reuse them for the local solve.
+        ctx.save_for_backward(*pre, decay, beta, initial, cu, expanded, steps)
+        return out.to(q)
 
     @staticmethod
     def backward(ctx: _GDPContext, do: Tensor) -> tuple[Tensor | None, ...]:
         from fla.modules.norm.l2norm import l2norm_bwd
         from fla.ops.gated_delta_product.chunk_bwd import chunk_gated_delta_product_bwd
 
-        q, k, v, decay, beta, initial, cu, expanded, steps, a, q_rstd, k_rstd = (
-            ctx.saved_tensors
+        q, k, v, decay, beta, initial, cu, expanded, steps = ctx.saved_tensors
+        q, q_rstd = _normalize(F.silu(q))
+        k, k_rstd = _normalize(F.silu(k))
+        v = F.silu(v).contiguous()
+        a = _triangular(k, decay, beta, expanded, steps)
+        dq, dk, dv, db, dg, _ = chunk_gated_delta_product_bwd(
+            q,
+            k,
+            v,
+            decay,
+            beta,
+            a,
+            ctx.scale,
+            ctx.updates,
+            initial,
+            do.contiguous(),
+            dht=None,
+            cu_seqlens=cu,
+            chunk_indices_dp=steps,
+            cp_context=ctx.context,
         )
-        if a is None:
-            q, q_rstd = _normalize(F.silu(q))
-            k, k_rstd = _normalize(F.silu(k))
-            v = F.silu(v).contiguous()
-            a = _triangular(k, decay, beta, expanded, steps)
-        assert q_rstd is not None and k_rstd is not None
-
-        args = q, k, v, decay, beta, a, ctx.scale, ctx.updates, initial, do.contiguous()
-        if ctx.group is None:
-            dq, dk, dv, db, dg, _ = chunk_gated_delta_product_bwd(
-                *args,
-                dht=None,
-                cu_seqlens=cu,
-                chunk_indices_dp=steps,
-                cp_context=ctx.context,
-            )
-        else:
-            dq, dk, dv, db, dg = gdp_backward(*args, expanded, steps, ctx.group)
         grad = cast(Callable[[Tensor, Tensor, Tensor], Tensor], l2norm_bwd)
         dq = grad(q, q_rstd, dq)
         dk = grad(k, k_rstd, dk)
-        return (dq.to(q), dk.to(k), dv.to(v), dg, db.to(beta)) + (None,) * 6
+        return (dq.to(q), dk.to(k), dv.to(v), dg, db.to(beta)) + (None,) * 5

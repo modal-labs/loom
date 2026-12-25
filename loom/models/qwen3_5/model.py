@@ -10,7 +10,6 @@ import torch
 from torch import Tensor, nn
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers.context import contiguous_context
 from loom.layers.gated_delta import GatedDeltaNet, gated_delta_flops
 from loom.layers.gated_mlp import mlp_flops
 from loom.layers.head import head_flops
@@ -25,11 +24,9 @@ if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.engine import PackedDocuments
-    from loom.layers.context import DecoderContext
+    from loom.layers.context import TokenLayout
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing, TrainingConfig
 
     type Config = Qwen3_5TextConfig | Qwen3_5MoeTextConfig | Qwen4ExpTextConfig
@@ -38,16 +35,9 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class SequenceInputs:
     ids: Tensor
-    positions: Tensor
-    packed: PackedDocuments | None
-    layout: DecoderContext
+    layout: TokenLayout
     rotary: tuple[Tensor, Tensor]
     image_positions: Tensor | None = None
-
-    def attend(self, attention: GatedAttention, x: Tensor) -> Tensor:
-        rows, cp = self.layout.attention_input(x)
-        update = attention(rows, self.rotary, self.packed, cp)
-        return self.layout.to_contiguous(update)
 
 
 class Layer(nn.Module):
@@ -70,16 +60,14 @@ class Layer(nn.Module):
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
         x = self.input_layernorm(hidden)
         if hasattr(self, "linear_attn"):
-            delta = self.linear_attn(
-                x, packed=inputs.packed, context_parallel=inputs.layout.shard
-            )
+            delta = self.linear_attn(x, inputs.layout)
         else:
-            delta = inputs.attend(self.self_attn, x)
+            delta = self.self_attn(x, inputs.rotary, inputs.layout)
         hidden = hidden + delta
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
 
-class Decoder(nn.Module):
+class QwenBackbone(nn.Module):
     def __init__(self, config: Config, layers: nn.ModuleList) -> None:
         super().__init__()
         self.config = config
@@ -101,39 +89,34 @@ class Decoder(nn.Module):
     def forward(
         self,
         ids: Tensor,
-        positions: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         images: ImageBatch | None = None,
     ) -> Tensor:
         # Keep the residual stream in document order. Only full attention
         # uses the original zigzag positions and token ownership.
-        layout = contiguous_context(cp)
-        local_ids = layout.to_contiguous(ids)
+        contiguous = layout.contiguous()
+        local_ids = contiguous.to_contiguous(ids)
         hidden = self.expand_streams(
-            layout.inject(self.embed_tokens(local_ids), images)
+            contiguous.inject(self.embed_tokens(local_ids), images)
         )
         rotary = rotary_tables(
-            images.rotary_positions() if images is not None else positions,
+            images.rotary_positions() if images is not None else layout.position_ids,
             self.rotary_dim,
             self.theta,
             hidden.dtype,
         )
-        local = layout.shard.position_ids if layout.shard is not None else positions
         inputs = SequenceInputs(
             local_ids,
-            local,
-            packed,
-            layout,
+            contiguous,
             rotary,
             images.position_ids if images is not None else None,
         )
         for layer in self.layers:
             hidden = run_layer(self.checkpointing, layer, hidden, inputs)
-        return layout.restore(self.finish(hidden))
+        return contiguous.restore(self.finish(hidden))
 
 
-class TextDecoder(Decoder):
+class Qwen3_5Backbone(QwenBackbone):
     def __init__(
         self, config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig, layers: nn.ModuleList
     ) -> None:
@@ -159,31 +142,30 @@ class Qwen3_5(Model):
     )
     lora_mlp_targets = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, decoder: Decoder) -> None:
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        layers = nn.ModuleList(
+            Layer(config, i, MLP(config, config.intermediate_size))
+            for i in range(config.num_hidden_layers)
+        )
+        self._init_backbone(Qwen3_5Backbone(config, layers))
+
+    def _init_backbone(self, backbone: QwenBackbone) -> None:
         super().__init__()
-        c = decoder.config
+        c = backbone.config
         self.model = nn.Module()
-        self.model.add_module("language_model", decoder)
+        self.model.add_module("language_model", backbone)
         self.image_feature_width = c.hidden_size
         self.image_token_id = IMAGE_TOKEN_ID
         self.vocab_size = c.vocab_size
         self.max_seq_len = c.max_position_embeddings
         self.pad_token_id = c.pad_token_id if c.pad_token_id is not None else 248044
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
         if c.tie_word_embeddings:
-            self.lm_head.weight = decoder.embed_tokens.weight
-
-    @classmethod
-    def dense(cls, config: Qwen3_5TextConfig) -> Qwen3_5:
-        layers = nn.ModuleList(
-            Layer(config, i, MLP(config, config.intermediate_size))
-            for i in range(config.num_hidden_layers)
-        )
-        return cls(TextDecoder(config, layers))
+            self.lm_head.weight = backbone.embed_tokens.weight
 
     @property
-    def backbone(self) -> Decoder:
-        return cast(Decoder, self.model.language_model)
+    def backbone(self) -> QwenBackbone:
+        return cast(QwenBackbone, self.model.language_model)
 
     def checkpoint_parts(self, device: torch.device) -> dict[str, dict[str, Tensor]]:
         """Map each split parameter to its checkpoint keys and destination views."""
@@ -212,31 +194,13 @@ class Qwen3_5(Model):
             assert isinstance(layer.mlp, MLP)
             layer.mlp.save_preactivation = policy.preactivation if policy else None
 
-    def forward_hidden(
+    def _forward_hidden(
         self,
         input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+        layout: TokenLayout,
+        images: ImageBatch | None,
     ) -> Tensor:
-        if context_parallel is not None:
-            positions = context_parallel.position_ids
-        elif packed is not None:
-            if input_ids.shape != (1, sum(packed.physical_lengths)):
-                raise ValueError("Packed documents must cover one input row")
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(
-                input_ids.size(1), device=input_ids.device
-            ).expand_as(input_ids)
-        return self.backbone(
-            input_ids,
-            positions,
-            packed,
-            context_parallel,
-            images,
-        )
+        return self.backbone(input_ids, layout, images)
 
     def _mlp_flops(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         c = cast("Qwen3_5TextConfig", self.backbone.config)

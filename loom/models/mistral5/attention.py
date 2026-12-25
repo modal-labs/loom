@@ -9,15 +9,14 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.attention.cp.gather import gather_kv, query_regions
+from loom.kernels.attention.cp.gather import gather_kv
 from loom.kernels.attention.sparse.indexer import select_indices
 from loom.kernels.attention.sparse.mqa import sparse_mqa
 from loom.layers.linear import Linear, linear_flops, project_attention_qkv
-from loom.parallelism import ContextLayout, context_documents
+from loom.parallelism import ContextLayout
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
     from .checkpoint import Mistral5Config
 
@@ -31,10 +30,10 @@ class Indexer(nn.Module):
         h, n, d = c.hidden_size, c.index_n_heads, c.index_head_dim
         self.heads, self.width, self.topk = n, d, c.index_topk
         self.q_input_norm = nn.LayerNorm(h, eps=c.index_norm_eps)
-        self.wq_b = Linear(h, n * d, bias=False)
-        self.wk = Linear(h, d, bias=False)
+        self.wq_b = Linear(h, n * d)
+        self.wk = Linear(h, d)
         self.k_norm = nn.LayerNorm(d, eps=c.index_norm_eps)
-        self.weights_proj = Linear(h, n, bias=False)
+        self.weights_proj = Linear(h, n)
 
     @torch.no_grad()
     def keys(self, x: Tensor) -> Tensor:
@@ -95,24 +94,17 @@ class Attention(nn.Module):
         super().__init__()
         h, d = config.hidden_size, config.head_dim
         self.heads = config.n_heads
-        self.wq = Linear(h, self.heads * d, bias=False)
-        self.wk = Linear(h, d, bias=False)
-        self.wv = Linear(h, d, bias=False)
-        self.wo = Linear(self.heads * d, h, bias=False)
+        self.wq = Linear(h, self.heads * d)
+        self.wk = Linear(h, d)
+        self.wv = Linear(h, d)
+        self.wo = Linear(self.heads * d, h)
         self.indexer = Indexer(config).requires_grad_(False)
 
-    def forward(
-        self,
-        x: Tensor,
-        packed: PackedDocuments | None = None,
-        cp: ContextShard | None = None,
-    ) -> Tensor:
-        packed = context_documents(x, packed, cp)
-        batch, local, _ = x.shape
-        width = cp.global_length if cp else local
-        docs = packed.physical_lengths if packed else (width,)
+    def forward(self, x: Tensor, layout: TokenLayout) -> Tensor:
+        layout.validate(x)
+        docs = layout.documents.physical_lengths
         q, k, v = project_attention_qkv(x, (self.wq, self.wk, self.wv))
-        q = q.reshape(batch * local, self.heads, -1)
+        q = q.reshape(x.size(1), self.heads, -1)
         kv = torch.cat((k, v), dim=-1)
         # Use the global lengths for this test. The wire width must agree
         # on every rank even if a local prefix needs no pruning.
@@ -121,35 +113,27 @@ class Attention(nn.Module):
             if max(docs) > self.indexer.topk
             else kv[..., :0].detach()
         )
-        if cp is not None and cp.group.size() > 1:
-            widths = cp.widths
-            zigzag = cp.sequence_layout == ContextLayout.ZIGZAG
-            if zigzag:
-                # Pack all rows for the single-row gather and its adjoint.
-                docs *= batch
-                widths = tuple(n * batch for n in widths)
-                kv, keys = (t.flatten(0, 1).unsqueeze(0) for t in (kv, keys))
-            regions = query_regions(
-                widths, cp.group.rank(), cp.sequence_layout, docs, None
-            )
+        if layout.cp is not None and layout.cp.group.size() > 1:
+            regions = layout.query_regions()
             pairs = tuple(pair for _, runs in regions for pair in runs)
             kv, keys = gather_kv(
                 kv.unsqueeze(2),
                 keys.unsqueeze(2),
-                widths,
-                cp.sequence_layout,
+                layout.cp.widths,
+                layout.cp.sequence_layout,
                 tuple(span for span, _ in regions),
-                cp.group,
+                layout.cp.group,
                 fused=True,
-                documents=docs if zigzag else None,
+                documents=docs
+                if layout.cp.sequence_layout == ContextLayout.ZIGZAG
+                else None,
             )
             kv, keys = kv.squeeze(2), keys.squeeze(2)
         else:
             pairs = tuple((n, n) for n in docs)
-        regions = pairs * kv.size(0)
-        ids = self.indexer(x.flatten(0, 1), keys.flatten(0, 1), regions)
-        out = sparse_mqa(q, kv.flatten(0, 1), ids, regions=regions)
-        return self.wo(out.reshape(batch, local, -1))
+        ids = self.indexer(x[0], keys[0], pairs)
+        out = sparse_mqa(q, kv[0], ids, regions=pairs)
+        return self.wo(out.reshape(1, x.size(1), -1))
 
 
 def attention_flops(

@@ -10,17 +10,15 @@ from torch import Tensor, nn
 
 from loom.kernels.residual.recurrent_gate import FrozenRecurrentGate
 from loom.layers.adapter_routing import use_adapter_routing
-from loom.layers.context import contiguous_context, history_positions
 
 from ..base import run_layer
 from .attention import Attention, Sequence, ShortConv
 from .moe import MoE
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.layers.linear import LoRALinear
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import ActivationCheckpointing
 
     from .checkpoint import Inkling2Config
@@ -177,7 +175,6 @@ class _Layer(nn.Module):
         message_queries: Tensor | None,
         pass_index: int,
     ) -> tuple[Tensor, ...]:
-        positions, context_parallel = sequence.history, sequence.context_parallel
         inputs = (
             (partial,)
             if attn_query is None
@@ -203,8 +200,8 @@ class _Layer(nn.Module):
             v = self.v_input_norm(v)
         attention = self.attn_sconv(
             self.attn(q, k, v, sequence),
-            positions,
-            context_parallel,
+            sequence.history,
+            sequence.cp,
         )
 
         # The block boundary falls between the attention read and its write.
@@ -218,7 +215,7 @@ class _Layer(nn.Module):
             x = self.controllers["mlp"](x, mlp_message, self.mlp_norm)
         else:
             x = self.mlp_norm(x)
-        mlp = self.mlp_sconv(self.mlp(x, pass_index), positions, context_parallel)
+        mlp = self.mlp_sconv(self.mlp(x, pass_index), sequence.history, sequence.cp)
         return (*completed, (updated + mlp).to(partial.dtype))
 
 
@@ -288,22 +285,19 @@ class Decoder(nn.Module):
     def forward(
         self,
         ids: Tensor,
-        positions: Tensor,
-        context_parallel: ContextShard | None = None,
-        packed: PackedDocuments | None = None,
+        layout: TokenLayout,
         *,
         images: ImageBatch | None = None,
     ) -> Tensor:
         # All convolutions need adjacent tokens. Switch once around the stack.
-        layout = contiguous_context(context_parallel, per_document=False)
-        cp = layout.shard
+        layout = layout.contiguous(per_document=False)
         hidden = self.embed_norm(self.embed(layout.to_contiguous(ids)))
         hidden = layout.inject(hidden, images)
-        if cp is not None:
-            positions, packed = cp.position_ids, cp.packed
-        documents = packed.physical_lengths if packed else (ids.size(1),)
         sequence = Sequence(
-            positions, history_positions(positions, packed, cp), cp, documents
+            layout.position_ids,
+            layout.history_positions(),
+            layout.cp,
+            layout.documents.physical_lengths,
         )
         with use_adapter_routing(layout.adapter_routing()):
             hidden = self._decode(hidden, sequence)

@@ -6,9 +6,37 @@ import pytest
 import torch
 
 from loom._testing import build_test_gpt_oss
+from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
-from loom.models.gpt_oss import configure_gpt_oss_training
-from loom.train import ActivationCheckpointing
+from loom.layers.context import TokenLayout
+from loom.train import ActivationCheckpointing, TrainingConfig
+
+
+def test_rectangular_cpu_attention_keeps_documents_independent() -> None:
+    torch.manual_seed(28)
+    attention = build_test_gpt_oss(dtype=torch.bfloat16).backbone.layers[0].self_attn
+    docs = PackedDocuments.from_lengths((7, 7), "cpu")
+    q, k, v = (
+        torch.randn(
+            2, 7, heads, attention.head_dim, dtype=torch.bfloat16, requires_grad=True
+        )
+        for heads in (4, 2, 2)
+    )
+    expected = attention._eager(q, k, v)
+    actual = attention.attend(
+        q.flatten(0, 1)[None],
+        k.flatten(0, 1)[None],
+        v.flatten(0, 1)[None],
+        TokenLayout(documents=docs),
+    ).view_as(q)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    grad = torch.randn_like(q)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (q, k, v), grad),
+        torch.autograd.grad(expected, (q, k, v), grad),
+        atol=0,
+        rtol=0,
+    )
 
 
 @reference_attention()
@@ -31,9 +59,8 @@ def test_gpt_oss_checkpointed_attention_matches_reference() -> None:
                 param.normal_(std=0.05)
 
     checkpointed = deepcopy(model)
-    configure_gpt_oss_training(
-        checkpointed,
-        activation_checkpointing=ActivationCheckpointing.LAYER,
+    checkpointed.configure_training(
+        TrainingConfig(activation_checkpointing=ActivationCheckpointing.LAYER)
     )
     assert checkpointed.state_dict().keys() == model.state_dict().keys()
     assert checkpointed.checkpointing is ActivationCheckpointing.LAYER

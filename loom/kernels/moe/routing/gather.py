@@ -15,6 +15,7 @@ def _gather_sum(
     Inverse: tl.tensor,
     Scores: tl.tensor,
     Out: tl.tensor,
+    Snapshot: tl.tensor,
     H: tl.constexpr,
     K: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
@@ -28,8 +29,16 @@ def _gather_sum(
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0, tl.float32)
     for j in tl.static_range(K):
-        row = tl.load(Inverse + (token * K + j) * INVERSE_STRIDE).to(tl.int64)
-        v = tl.load(Rows + row * ROW_STRIDE + h * COL_STRIDE, h < H, 0).to(tl.float32)
+        slot = token * K + j
+        row = (
+            slot
+            if Inverse is None
+            else tl.load(Inverse + slot * INVERSE_STRIDE).to(tl.int64)
+        )
+        value = tl.load(Rows + row * ROW_STRIDE + h * COL_STRIDE, h < H, 0)
+        if Snapshot is not None:
+            tl.store(Snapshot + slot * H + h, value, h < H)
+        v = value.to(tl.float32)
         if Scores is not None:
             v *= tl.load(Scores + token * SCORE_T + j * SCORE_K).to(tl.float32)
         acc += v
@@ -37,9 +46,15 @@ def _gather_sum(
 
 
 def gather_sum(
-    rows: Tensor, inverse: Tensor, k: int, scores: Tensor | None = None
+    rows: Tensor,
+    inverse: Tensor | None,
+    k: int,
+    scores: Tensor | None = None,
+    *,
+    snapshot: Tensor | None = None,
 ) -> Tensor:
-    tokens = inverse.numel() // k
+    """Reduce in router slot order. Peer outputs are already in their slots."""
+    tokens = (inverse.numel() if inverse is not None else rows.size(0)) // k
     width = rows.size(1)
     result = rows.new_empty((tokens, width))
     if tokens and width:
@@ -49,16 +64,50 @@ def gather_sum(
             inverse,
             scores,
             result,
+            snapshot,
             width,
             k,
             *rows.stride(),
-            inverse.stride(0),
+            inverse.stride(0) if inverse is not None else 0,
             *(scores.stride() if scores is not None else (0, 0)),
             block,
             num_warps=4,
             enable_fp_fusion=False,
         )
     return result
+
+
+# Preserve the vector width of the peer reduction. Changing how many
+# columns a lane loads also changes the FP32 sum tree across routes.
+@triton.jit(do_not_specialize_on_alignment=["Rows"])
+def _sum_gradients(
+    Rows: tl.tensor,
+    Out: tl.tensor,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    route = tl.arange(0, next_power_of_2(K))
+    slot = token * K + route
+    valid = (route[:, None] < K) & (col[None, :] < H)
+    if BLOCK == 2048:
+        Rows = tl.multiple_of(Rows, 8)
+    rows = tl.load(Rows + slot[:, None] * H + col[None, :], valid, 0)
+    total = tl.sum(rows.to(tl.float32), axis=0)
+    tl.store(Out + token * H + col, total, col < H)
+
+
+def sum_gradients(rows: Tensor, k: int) -> Tensor:
+    """Keep the FP32 reduction tree of trainable MXFP8 and narrow LoRA gradients."""
+    tokens, width = rows.size(0) // k, rows.size(1)
+    out = rows.new_empty(tokens, width)
+    block = 2048 if width >= 2048 and width % 8 == 0 else 512
+    _sum_gradients[(tokens, triton.cdiv(width, block))](
+        rows, out, width, k, block, num_warps=8 if block == 2048 else 4
+    )
+    return out
 
 
 @triton.jit
@@ -78,7 +127,6 @@ def _route_adjoint(
     ORDER_S: tl.constexpr,
     SCORE_T: tl.constexpr,
     SCORE_K: tl.constexpr,
-    ORDERED: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
@@ -90,10 +138,7 @@ def _route_adjoint(
     tl.store(DRows + row * H + h, dy * score, h < H)
     if Rows is not None:
         value = tl.load(Rows + row * ROW_T + h * ROW_H, h < H, 0).to(tl.float32)
-        product = value * dy
-        if ORDERED:
-            product = product.to(tl.bfloat16).to(tl.float32)
-        tl.store(DScores + slot, tl.sum(product, axis=0))
+        tl.store(DScores + slot, tl.sum(value * dy, axis=0))
 
 
 def route_adjoint(
@@ -101,8 +146,6 @@ def route_adjoint(
     rows: Tensor | None,
     order: Tensor,
     scores: Tensor,
-    *,
-    ordered: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     """Only the router score gradient needs the unweighted expert outputs."""
     width = grad.size(1)
@@ -122,8 +165,7 @@ def route_adjoint(
             *(rows.stride() if rows is not None else (0, 0)),
             order.stride(0),
             *scores.stride(),
-            ordered,
             next_power_of_2(max(1, width)),
-            num_warps=4 if ordered or width <= 4096 else 8,
+            num_warps=4 if width <= 4096 else 8,
         )
     return drows, dscores

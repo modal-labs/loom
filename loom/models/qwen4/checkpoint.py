@@ -17,17 +17,14 @@ if TYPE_CHECKING:
 
 
 class Qwen4MoePreset(HybridPreset):
-    supports_full_finetuning = True
     has_experts = True
     tokenizer_subfolder = "tokenizer-compat"
 
-    def build(self, parallelism: Parallelism | None) -> Qwen4Moe:
+    def create(self, parallelism: Parallelism | None) -> Qwen4Moe:
         from .model import Qwen4Moe
 
         config = self.config()
-        return Qwen4Moe.from_config(
-            config, owned_expert_range(config.num_experts, parallelism)
-        )
+        return Qwen4Moe(config, owned_expert_range(config.num_experts, parallelism))
 
     def config(self) -> Qwen4ExpTextConfig:
         # The release uses the Qwen4-Exp text schema, with different dimensions.

@@ -26,10 +26,11 @@ if TYPE_CHECKING:
 
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
-    from .gpt_oss.model import GptOss, gpt_oss_config
+    from .gpt_oss import GptOss
+    from .gpt_oss.checkpoint import PRESETS
 
     torch.manual_seed(305)
-    config = gpt_oss_config("gpt-oss-20b")
+    config = PRESETS["gpt-oss-20b"].config()
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
     config.num_hidden_layers = 2
     config.layer_types = ["sliding_attention", "full_attention"]
@@ -42,16 +43,17 @@ def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
     config.num_local_experts = 8
     model = GptOss(config, device=device, dtype=torch.bfloat16)
     if packed:
-        from .gpt_oss.packed import PackedExperts
+        from .gpt_oss.experts import make_experts
 
         for layer in model.decoder_layers():
-            weights = PackedExperts(config, device=device)
+            weights = make_experts(config, packed=True, device=device)
             for proj in (weights.gate_up_proj, weights.down_proj):
                 assert isinstance(proj, BlockScaledTensor)
                 proj.blocks.random_(0, 256)
                 proj.scales.random_(118, 122)
             layer.mlp.experts = weights
     for bank in model.expert_banks():
+        assert bank.gate_up_proj_bias is not None and bank.down_proj_bias is not None
         torch.nn.init.normal_(bank.gate_up_proj_bias, std=0.02)
         torch.nn.init.normal_(bank.down_proj_bias, std=0.02)
     return model
@@ -72,22 +74,14 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
         tie_word_embeddings=True,
         use_cache=False,
     )
+    if fp8:
+        config.quantization_config = {"quant_method": "fp8"}
     model = Qwen3(config, device=device, dtype=torch.bfloat16)
     if fp8:
-        from loom.layers.linear import FP8BlockLinear
-
-        config.quantization_config = {"quant_method": "fp8"}
-        for name, layer in tuple(model.named_modules()):
-            if not name.endswith("_proj") or not isinstance(layer, torch.nn.Linear):
-                continue
-            weight = layer.weight.detach()
-            n, k = weight.shape
-            scaled = BlockScaledTensor(
-                (weight * 128).to(torch.float8_e4m3fn),
-                torch.full((n // 128, k // 128), 1 / 128, device=device),
-                format=DType.FP8_BLOCK,
-            )
-            model.set_submodule(name, FP8BlockLinear(scaled))
+        for weight in model.parameters():
+            if isinstance(weight, BlockScaledTensor):
+                weight.blocks.copy_(torch.randn(weight.shape, device=device))
+                weight.scales.fill_(2**-6)
     return model
 
 
@@ -109,7 +103,7 @@ def _qwen4() -> Qwen4Moe:
     # Only the longest target crosses the indexer budget. PLE stays in
     # layer two, so its halo also participates in the backward pass.
     config.indexer_budget = 128
-    return Qwen4Moe.from_config(config)
+    return Qwen4Moe(config)
 
 
 def _hybrid(name: str, device: torch.device) -> Qwen3_5:
@@ -136,7 +130,7 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
     if name == "qwen3.5":
         from .qwen3_5.model import Qwen3_5
 
-        model = Qwen3_5.dense(Qwen3_5TextConfig(**common, intermediate_size=1024))
+        model = Qwen3_5(Qwen3_5TextConfig(**common, intermediate_size=1024))
     elif name == "qwen4":
         model = _qwen4()
     else:
@@ -147,7 +141,7 @@ def _hybrid(name: str, device: torch.device) -> Qwen3_5:
             moe_intermediate_size=256,
             shared_expert_intermediate_size=512,
         )
-        model = Qwen3_5Moe.sparse(config, expert_range=None)
+        model = Qwen3_5Moe(config)
     if isinstance(model, Qwen3_5Moe):
         # Checkpoint loading normally populates the empty router and expert weights.
         for block in model._moe_blocks():
@@ -169,7 +163,6 @@ def _bf16_init(device: torch.device) -> Generator[None]:
 
 
 def _inkling(device: torch.device) -> Inkling2:
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     from .inkling2.checkpoint import Inkling2Config, LoopConfig
     from .inkling2.model import Inkling2
@@ -200,18 +193,14 @@ def _inkling(device: torch.device) -> Inkling2:
     for layer in model.decoder_layers():
         torch.nn.init.normal_(layer.mlp.gate.weight, std=0.02)
         bank = layer.mlp.experts
-        for weight in (bank.w13_weight, bank.w2_weight):
+        for weight in (bank.gate_up_proj, bank.down_proj):
+            assert isinstance(weight, BlockScaledTensor)
             dense = torch.randn(weight.shape, device=device, generator=rng)
-            packed = InklingPackedWeight.quantize(dense * 0.02, weight.format)
-            weight.blocks.copy_(packed.values)
-            weight.scales.copy_(packed.block_scales)
-            if packed.expert_scales is not None:
-                assert weight.expert_scales is not None
-                weight.expert_scales.copy_(packed.expert_scales)
+            weight.copy_(BlockScaledTensor.quantize(dense * 0.02, weight.format))
     return model
 
 
-def _mla(name: str) -> RoutedModel:
+def _mla(name: str, full_finetuning: bool) -> RoutedModel:
     # Keep the native head dimensions. The smaller expert banks fit on two GPUs.
     common: dict = dict(
         vocab_size=1024, hidden_size=512, q_lora_rank=128, moe_intermediate_size=256
@@ -270,10 +259,11 @@ def _mla(name: str) -> RoutedModel:
             loop_layers=1,
             loop_coda_layers=0,
         )
-    return Glm5(replace(PRESETS[name].config(), **common))
+    config = PRESETS[name].config(full_finetuning=full_finetuning)
+    return Glm5(replace(config, **common))
 
 
-def _quantized(name: str, device: torch.device) -> RoutedModel:
+def _quantized(name: str, device: torch.device, full_finetuning: bool) -> RoutedModel:
     torch.manual_seed(842)
     if name == "mistral5":
         from .mistral5.model import Mistral5
@@ -282,15 +272,15 @@ def _quantized(name: str, device: torch.device) -> RoutedModel:
             model = Mistral5(small_mistral5_config())
     else:
         with _bf16_init(device):
-            model = _mla(name)
+            model = _mla(name, full_finetuning)
     # Populate normally checkpoint-backed tensors, including finite native
     # blocks with nonzero scales and explicit FP32 expert logits.
     model.requires_grad_(False)
     for key, p in model.named_parameters():
         if isinstance(p, BlockScaledTensor):
-            if p.format == DType.MXFP8:
+            if p.format in (DType.MXFP8, DType.FP8_BLOCK):
                 p.blocks.copy_(torch.randn(p.shape, device=device))
-                p.scales.fill_(121)  # 2**-6
+                p.scales.fill_(121 if p.format == DType.MXFP8 else 2**-6)
                 continue
             p.blocks.random_(0, 256)
             if p.expert_scales is not None:
@@ -326,7 +316,7 @@ def make_model(
     elif name in ("qwen3.5", "qwen3.5-moe", "qwen3.5-reserved", "qwen4"):
         model = _hybrid(name, device)
     else:
-        model = _quantized(name, device)
+        model = _quantized(name, device, full_finetuning)
 
     if full_finetuning:
         excluded = model.full_finetuning_exclusions()

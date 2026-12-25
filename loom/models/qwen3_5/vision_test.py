@@ -16,7 +16,7 @@ from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
-from loom.models.vision import VisionEncoder
+from loom.models.vision import VisionCheckpoint, VisionEncoder
 
 from .model import Qwen3_5
 from .vision import QwenVision
@@ -91,7 +91,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": index})
     )
-    encoder = QwenVision.from_pretrained("qwen3.5-9b", "cpu", directory=tmp_path)
+    encoder = QwenVision(VisionCheckpoint("qwen3.5-9b", tmp_path), "cpu")
     assert not encoder.tower.training
     assert all(not p.requires_grad for p in encoder.tower.parameters())
     # Keep the oracle's nonpersistent rotary frequencies in FP32 too.
@@ -119,7 +119,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
     torch.testing.assert_close(image.position_ids, reference.position_ids)
 
     assert isinstance(config.text_config, Qwen3_5TextConfig)
-    model = Qwen3_5.dense(config.text_config)
+    model = Qwen3_5(config.text_config)
     model.image_token_id = config.image_token_id
     model.load_state_dict({k: v for k, v in hf.state_dict().items() if k not in visual})
     model.attach_adapters((LoRAConfig(rank=4),))
@@ -170,7 +170,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
         reference_attention(),
         patch("loom.models.qwen3_5.attention.rms_norm", _norm),
     ):
-        actual = model(ids, packed=batch.packed, images=prepared["images"])
+        actual = model(ids, layout=prepared["layout"], images=prepared["images"])
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-4)
     mask = prepared["target_mask"]
     targets = prepared["target_ids"][mask]

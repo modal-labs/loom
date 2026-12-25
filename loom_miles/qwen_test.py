@@ -159,7 +159,7 @@ def test_initialize_lora_redraws_only_shared_expert_factors(method: str) -> None
     cfg = _sparse_config()
 
     def policy(interval: tuple[int, int] | None, alpha: int) -> Qwen3_5Moe:
-        model = Qwen3_5Moe.sparse(cfg, interval)
+        model = Qwen3_5Moe(cfg, interval)
         torch.manual_seed(38)
         model.attach_adapters((LoRAConfig(4, alpha=alpha),) * 2)
         _initialize_lora(model, method)
@@ -199,7 +199,7 @@ def test_miles_packed_gdn_export() -> None:
 
     from .weights import LoomWeightIterator
 
-    full = Qwen3_5Moe.sparse(_sparse_config(), None)
+    full = Qwen3_5Moe(_sparse_config())
     full.attach_adapters((LoRAConfig(4),) * 2)
     torch.manual_seed(38)
     _initialize_lora(full, "xavier")

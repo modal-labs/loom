@@ -14,7 +14,7 @@ from loom.kernels.residual.hyper_connection import inject
 from loom.layers.gated_delta import GatedDeltaNet
 
 from ..qwen3_5.attention import gated_attention_flops
-from ..qwen3_5.model import Decoder, SequenceInputs
+from ..qwen3_5.model import QwenBackbone, SequenceInputs
 from ..qwen3_5.moe import SparseMoE
 from ..qwen3_5.sparse import Qwen3_5Moe
 from .attention import Attention
@@ -43,26 +43,20 @@ class Layer(nn.Module):
         self.mlp = SparseMoE(c, expert_range=expert_range)
 
     def forward(self, hidden: Tensor, inputs: SequenceInputs) -> Tensor:
-        cp = inputs.layout.shard
+        layout = inputs.layout
         if self.ple is not None:
-            hidden = hidden + self.ple(
-                hidden, inputs.ids, inputs.positions, cp, inputs.packed
-            )
+            hidden = hidden + self.ple(hidden, inputs.ids, layout)
         x, hidden, gates = self.attn_hyper_connection(hidden)
         if hasattr(self, "linear_attn"):
-            update = self.linear_attn(x, packed=inputs.packed, context_parallel=cp)
+            update = self.linear_attn(x, layout)
         else:
-            rows, shard = inputs.layout.attention_input(x)
-            update = self.self_attn(
-                rows, inputs.rotary, inputs.packed, shard, inputs.image_positions
-            )
-            update = inputs.layout.to_contiguous(update)
+            update = self.self_attn(x, inputs.rotary, layout, inputs.image_positions)
         hidden = inject(hidden, update, gates)
         x, hidden, gates = self.mlp_hyper_connection(hidden)
         return inject(hidden, self.mlp(x), gates)
 
 
-class Qwen4Decoder(Decoder):
+class Qwen4Backbone(QwenBackbone):
     def __init__(
         self, c: Qwen4ExpTextConfig, expert_range: tuple[int, int] | None
     ) -> None:
@@ -81,8 +75,10 @@ class Qwen4Decoder(Decoder):
 
 
 class Qwen4Moe(Qwen3_5Moe):
-    def __init__(self, decoder: Qwen4Decoder) -> None:
-        super().__init__(decoder)
+    def __init__(
+        self, config: Qwen4ExpTextConfig, expert_range: tuple[int, int] | None = None
+    ) -> None:
+        self._init_backbone(Qwen4Backbone(config, expert_range))
         self.host_parameter_names = tuple(
             f"{name}.ple_embedding.ngram_embedding.weight"
             for name, module in self.named_modules()
@@ -124,7 +120,7 @@ class Qwen4Moe(Qwen3_5Moe):
 
     def configure_training(self, config: TrainingConfig) -> None:
         super().configure_training(config)
-        # A caller using from_config or assigning a state dict can bypass the
+        # A caller constructing directly or assigning a state dict can bypass the
         # streaming loader. Restore the host placement before replica or FSDP setup.
         device = self.backbone.embed_tokens.weight.device
         if device.type == "cuda":
@@ -138,18 +134,6 @@ class Qwen4Moe(Qwen3_5Moe):
                     if dist.is_initialized():
                         dist.barrier()
                     table.weight = nn.Parameter(host, requires_grad=False)
-        for module in self.modules():
-            if isinstance(module, HyperConnection):
-                module.recompute_read = (
-                    config.activation_checkpointing is not None
-                    and not config.activation_checkpointing.whole_layer
-                )
-
-    @classmethod
-    def from_config(
-        cls, config: Qwen4ExpTextConfig, expert_range: tuple[int, int] | None = None
-    ) -> Qwen4Moe:
-        return cls(Qwen4Decoder(config, expert_range))
 
     def _attention_flops(
         self,

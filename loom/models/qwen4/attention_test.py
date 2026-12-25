@@ -20,18 +20,16 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     apply_rotary_pos_emb,
 )
 
-from loom import Microbatch, Parallelism, Trainer, TrainingConfig
+from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._sft import sft_step, train_step
 from loom._testing import full_logits, run_cpu_workers
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.kernels.attention.qsa.select import prepare_index
 from loom.kernels.residual.hyper_connection import inject
-from loom.layers.linear import MXFP8Linear
-from loom.numerics import DType
-from loom.parallelism import ContextShard
+from loom.layers.linear import Linear
 from loom.training_state import TrainingState
 
+from .._testing import process_group, zigzag_shard
 from ..qwen3_5.attention import RMSNorm, rotary_tables
 from .attention import Attention
 from .checkpoint import PRESETS
@@ -50,7 +48,7 @@ def test_ngram_checkpoint_stays_on_host() -> None:
     config.num_hidden_layers = 2
     config.ngram_vocab_size_base = 32
     with torch.device("meta"):
-        model = Qwen4Moe.from_config(config).bfloat16()
+        model = Qwen4Moe(config).bfloat16()
     (key,) = model.host_parameter_names
     shards = model.checkpoint_parts(torch.device("cuda"))[key]
     for i, part in enumerate(shards.values()):
@@ -110,20 +108,13 @@ def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
     layer = HyperConnection(config, combine).cuda().bfloat16().requires_grad_(False)
-    layer.recompute_read = True
     layer.hc_norm.weight.normal_(std=0.3)
     ref = Qwen4ExpTextGatedResidual(config, combine).cuda().bfloat16()
     ref.load_state_dict(layer.state_dict())
     layer.requires_grad_(trainable)
     ref.requires_grad_(trainable)
-    hidden = torch.randn(
-        1,
-        1031 if trainable else 97,
-        config.hidden_size * config.hc_count,
-        device="cuda",
-        dtype=torch.bfloat16,
-        requires_grad=True,
-    )
+    shape = (1, 1031 if trainable else 97, config.hidden_size * config.hc_count)
+    hidden = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     update = torch.randn_like(hidden[..., : config.hidden_size], requires_grad=True)
     dm, dy = torch.randn_like(update), torch.randn_like(hidden)
 
@@ -215,10 +206,7 @@ def _reference(
 def _packed(rank: int, init: str) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(333)
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=init)
-    try:
-        group = dist.group.WORLD
-        assert group is not None
+    with process_group(rank, init) as group:
         cfg = PRESETS["qwen4-35b-a3b"].config()
         cfg.vocab_size, cfg.eos_token_id = 256, 91
         cfg.ngram_vocab_size_base = 32
@@ -230,7 +218,6 @@ def _packed(rank: int, init: str) -> None:
 
         attn, ref_attn = Attention(cfg), Qwen4ExpTextAttention(cfg, 3)
         hc, ref_hc = HyperConnection(cfg), Qwen4ExpTextGatedResidual(cfg)
-        hc.recompute_read = True
         ple, ref_ple = PLE(cfg), Qwen4ExpTextPLELayer(cfg, 1, 0)
         rope = Qwen4ExpTextRotaryEmbedding(cfg)
         pairs = ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn))
@@ -246,9 +233,6 @@ def _packed(rank: int, init: str) -> None:
         # Split in the middle of a group. EOS resets n-grams even inside a document.
         docs = (12, 4, 8, 32, 4)
         packed = PackedDocuments.from_lengths(docs, "cpu")
-        spans = document_zigzag_spans(docs, 2, rank)
-        cols = torch.cat([torch.arange(lo, hi) for lo, hi in spans])
-        pos = packed.position_ids[:, cols]
         # Give the longest document a 4x6 image span. QSA pools keys
         # across the image, including groups split between CP ranks.
         coords = packed.position_ids.expand(3, -1, -1).clone()
@@ -260,14 +244,7 @@ def _packed(rank: int, init: str) -> None:
         coords[:, 0, start + 24 : start + 30] -= 18
         # The PLE history must use physical starts even when positions are offset.
         packed = PackedDocuments(docs, packed.position_ids + 7)
-        cp = ContextShard(
-            group,
-            pos + 7,
-            packed,
-            spans[0][0],
-            sum(docs),
-            (cols.numel(),) * 2,
-        )
+        cols, zigzag = zigzag_shard(packed, group)
         x = torch.randn(
             1, sum(docs), cfg.hc_count * cfg.hidden_size, requires_grad=True
         )
@@ -297,7 +274,9 @@ def _packed(rank: int, init: str) -> None:
         )
 
         local = x[:, cols].detach().requires_grad_()
-        h = local + ple(local, ids[:, cols], pos + 7, cp)
+        layout = zigzag.contiguous()
+        h = layout.to_contiguous(local)
+        h = h + ple(h, layout.to_contiguous(ids[:, cols]), layout)
         q, h, gates = hc(h)
         with (
             patch.object(RMSNorm, "forward", _norm),
@@ -305,10 +284,9 @@ def _packed(rank: int, init: str) -> None:
             patch("loom.models.qwen4.attention.select_groups", _select),
             patch("loom.kernels.attention.qsa.fa4.attention", _reference),
         ):
-            delta = attn(
-                q, rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype), None, cp, coords
-            )
-        actual = inject(h, delta, gates)
+            rotary = rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype)
+            delta = attn(q, rotary, layout, coords)
+        actual = layout.restore(inject(h, delta, gates))
         grad, *weight_grads = torch.autograd.grad(
             actual, (local, *weights), dy[:, cols], allow_unused=True
         )
@@ -322,8 +300,6 @@ def _packed(rank: int, init: str) -> None:
             if got is not None:
                 dist.all_reduce(got, group=group)
                 torch.testing.assert_close(got, want, msg=lambda m: f"{key}: {m}")
-    finally:
-        dist.destroy_process_group()
 
 
 def test_packed_qwen4_update(tmp_path: Path) -> None:
@@ -347,10 +323,7 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
 
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
-    )
-    try:
+    with process_group(rank, f"file://{store}", "nccl", device_id=device):
         model = _hybrid("qwen4", device)
         assert isinstance(model, Qwen4Moe)
         excluded = model.full_finetuning_exclusions()
@@ -375,7 +348,9 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                 == precision
             )
             if precision == DType.MXFP8:
-                assert any(isinstance(m, MXFP8Linear) for m in model.modules())
+                assert any(
+                    isinstance(m, Linear) and m.mxfp8_training for m in model.modules()
+                )
             documents = [
                 Microbatch(doc, sr_seed=i)
                 for i, doc in enumerate(ids.split(lengths, 1))
@@ -425,8 +400,6 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
             trainer.zero_grad()
             dcp.load(state, checkpoint_id=checkpoint)
             torch.testing.assert_close(step(), expected, rtol=0, atol=0)
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))

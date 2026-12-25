@@ -59,8 +59,7 @@ def _worker(rank: int, store: str) -> None:
                 ),
             )
             assert plan._peer is not None
-            assert plan._peer.route.max_rows == (t * k if provider == "mxfp8" else t)
-            assert (plan._peer._slots is None) == (provider == "mxfp8")
+            assert plan._peer.route.max_rows == t * k
             reference = build_moe_plan(dev, backend="torch", save_preactivation=None)
 
             def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:

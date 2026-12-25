@@ -18,18 +18,19 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
+
 from ...autograd import Function, FunctionCtx
 from ...triton_utils import next_power_of_2
-from ..torch_mlp import ReloadableWeight
-from ..weights.blockscaled import NativeNVFP4Weight, _NativeWeight
+from ..torch_mlp import ReloadableWeight, is_dense_weight
+from ..weights.blockscaled import NativePeerWeight
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.inkling_quant import InklingPackedWeight
 from ..weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
 
-    from ..cute_mlp import ExpertBank
+    from ..cute_mlp import ExpertWeight
 
 
 @triton.jit
@@ -191,12 +192,12 @@ class ExpertReload:
 
     @classmethod
     def for_trainable(
-        cls, pool: ReplicaPool, ids: Tensor, gate_up: ExpertBank, down: ExpertBank
+        cls, pool: ReplicaPool, ids: Tensor, gate_up: ExpertWeight, down: ExpertWeight
     ) -> ExpertReload | None:
         # Frozen and packed banks already own their backward loaders.
         if (
-            isinstance(gate_up, Tensor)
-            and isinstance(down, Tensor)
+            is_dense_weight(gate_up)
+            and is_dense_weight(down)
             and (gate_up.requires_grad or down.requires_grad)
         ):
             return cls(pool, ids, gate_up, down)
@@ -246,7 +247,7 @@ class _Replicas:
     def stage(
         self,
         key: str,
-        source: list[Tensor] | Callable[[list[Tensor]], None],
+        source: Sequence[Tensor] | Callable[[list[Tensor]], None],
         *,
         layout: Sequence[tuple[tuple[int, ...], torch.dtype]] = (),
         defer: bool = False,
@@ -315,56 +316,34 @@ class _Replicas:
         ]
 
     def native(
-        self, key: str, bank: _NativeWeight, *, backward: bool = False
-    ) -> _NativeWeight:
+        self, key: str, bank: NativePeerWeight, *, backward: bool = False
+    ) -> NativePeerWeight:
         operand = bank.forward_operand
         parts = [operand.qdata.mT, operand.scale]
-        if isinstance(bank, NativeNVFP4Weight) and bank.expert_scales is not None:
+        if bank.expert_scales is not None:
             parts.append(bank.expert_scales)
         min_bytes = 0
-        sr = isinstance(bank, NativeNVFP4Weight) and bank.adjoint_mode == "dynamic-sr"
-        if sr:
+        draws = bank.adjoint_rounding()
+        if draws is not None:
             experts = bank.shape[0]
             if backward:
                 # Publish the owner's mixed key, so guest slots replay its transpose.
-                draws = bank.adjoint_rounding()
                 seed = draws.seed.view(torch.int64).expand(experts)
                 parts.append((seed ^ draws.stream_id).view(torch.uint64))
             else:
                 # Leave room for backward without growing a captured buffer.
                 min_bytes = sum(_replica_bytes(x.nbytes) for x in parts)
                 min_bytes += _replica_bytes(8 * experts)
-        adjoint = (
-            bank.cached_adjoint
-            if backward and isinstance(bank, NativeNVFP4Weight)
-            else None
-        )
-        if adjoint is not None:
-            # Only the peer down projection may replay its forward GEMM
-            # to recover router gradients. For dX alone, transfer just the
-            # MXFP8 transpose and use its zero-copy view for shape metadata.
-            if key == "gate":
-                q, scales = self.stage(key, [adjoint.qdata.mT, adjoint.scale])
-                adjoint = replace(adjoint, qdata=q.mT, scale=scales)
-                return NativeNVFP4Weight(adjoint.mT, adjoint, grad_key=bank.grad_key)
-            parts.extend((adjoint.qdata.mT, adjoint.scale))
         # Forward builds only views until parameters() finishes publishing.
         # A backward reload is consumed immediately and needs its own fence.
         staged = self.stage(key, parts, defer=not backward, min_bytes=min_bytes)
         # Capture the owner's loader, never its transient gathered weights.
         reload = bank.for_backward()
-        if isinstance(bank, NativeNVFP4Weight):
-            if adjoint is not None:
-                adjoint = replace(adjoint, qdata=staged[-2].mT, scale=staged[-1])
-            bank = replace(
-                bank,
-                expert_scales=staged[2] if bank.expert_scales is not None else None,
-                cached_adjoint=adjoint,
-                _replica_rounding=staged[-1] if backward and sr else None,
-            )
         return replace(
             bank,
             forward_operand=replace(operand, qdata=staged[0].mT, scale=staged[1]),
+            expert_scales=staged[2] if bank.expert_scales is not None else None,
+            _replica_rounding=staged[3] if backward and draws is not None else None,
             reload=None
             if backward
             else lambda: self.native(key, reload(), backward=True),
@@ -373,29 +352,20 @@ class _Replicas:
     def decode(
         self,
         key: str,
-        bank: Tensor | ReloadableWeight | InklingPackedWeight | FP8BlockWeight,
+        bank: Tensor | ReloadableWeight | FP8BlockWeight,
     ) -> Tensor:
+        if isinstance(bank, ReloadableWeight):
+            bank = bank.load()
         if isinstance(bank, FP8BlockWeight):
-            parts = [bank.values, bank.weight_scale_inv]
-            up = bank._up
-            if up is not None:
-                parts.extend((up.values, up.weight_scale_inv))
-            staged = self.stage(key, parts)
-            if up is not None:
-                up = FP8BlockWeight(*staged[2:])
-            return FP8BlockWeight(*staged[:2], _up=up).dequantize()
-        if isinstance(bank, InklingPackedWeight):
-            parts = [bank.values, bank.block_scales]
-            if bank.expert_scales is not None:
-                parts.append(bank.expert_scales)
-            return InklingPackedWeight(
-                bank.format, *self.stage(key, parts)
+            return FP8BlockWeight(*self.stage(key, bank.parts)).dequantize()
+        if isinstance(bank, BlockScaledTensor):
+            return BlockScaledTensor(
+                *self.stage(key, bank.parts), format=bank.format
             ).dequantize()
-        x = bank if isinstance(bank, Tensor) else bank.dequantize()
-        return self.stage(key, [x])[0]
+        return self.stage(key, [bank])[0]
 
-    def weight(self, key: str, bank: ExpertBank) -> ExpertBank:
-        if isinstance(bank, _NativeWeight):
+    def weight(self, key: str, bank: ExpertWeight) -> ExpertWeight:
+        if isinstance(bank, NativePeerWeight):
             return self.native(key, bank)
         if isinstance(bank, MXFP8TrainingWeight):
             return MXFP8TrainingWeight(
@@ -437,15 +407,15 @@ def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, 
 def replicate_experts(
     replica_ids: Tensor,
     pool: ReplicaPool,
-    gate_up: ExpertBank,
-    down: ExpertBank,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
     *,
     reload: ExpertReload | None = None,
 ) -> tuple[
-    ExpertBank, ExpertBank, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
+    ExpertWeight, ExpertWeight, Tensor | None, Tensor | None, tuple[Tensor, ...] | None
 ]:
     """Add a temporary guest bank according to the same placement on every rank."""
     if replica_ids.dtype != torch.int64 or replica_ids.shape != (

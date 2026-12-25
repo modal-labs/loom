@@ -43,9 +43,31 @@ if triton is not None:
     _ROUNDS = tl.constexpr(PHILOX_ROUNDS)
 
     @triton.jit
-    def philox(key: tl.tuple, block: tl.tensor) -> tl.tuple:
+    def philox_words(key: tl.tuple, block: tl.tensor) -> tl.tensor:
         seed = tl.load(key[0]) ^ key[1].to(tl.uint64)
-        return tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
+        a, b, c, d = tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
+        # Interleave the counter's four words in logical element order.
+        return tl.join(tl.join(a, c), tl.join(b, d))
+
+    @triton.jit
+    def pack_e4m3_sr(
+        x0: tl.tensor,
+        x1: tl.tensor,
+        x2: tl.tensor,
+        x3: tl.tensor,
+        state: tl.tuple,
+        block: tl.tensor,
+    ) -> tl.tensor:
+        # One Philox block supplies four packed FP8 conversions on Blackwell.
+        words = philox_words(state, block).reshape(x0.shape)
+        return tl.inline_asm_elementwise(
+            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
+            constraints="=r,f,f,f,f,r",
+            args=[x0, x1, x2, x3, words],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
 
 
 @lru_cache(maxsize=32768)
@@ -64,23 +86,23 @@ def _stream_ids(name: str, rank: int) -> dict[RoundingStream, int]:
 class RoundingDraws:
     seed: Tensor
     stream_id: int
-    num_values: int
 
-    def kernel_args(self, n: int, device: torch.device) -> tuple[Tensor, int]:
-        if self.num_values != n or self.seed.device != device:
-            raise ValueError("rounding draws must match the input size and device")
+    def kernel_args(self, device: torch.device) -> tuple[Tensor, int]:
+        if self.seed.device != device:
+            raise ValueError("rounding draws must be on the input device")
         self.seed.record_stream(torch.cuda.current_stream(device))
         return self.seed, self.stream_id
 
-    def uniform(self, shape: tuple[int, ...]) -> Tensor:
-        """CPU reference, one word per element in logical order."""
-        if prod(shape) != self.num_values or self.seed.device.type != "cpu":
-            raise ValueError("expected CPU draws of the requested size")
+    def uniform(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
+        """CPU reference, one word per element starting at the logical offset."""
+        if self.seed.device.type != "cpu":
+            raise ValueError("expected CPU draws")
+        n = prod(shape)
         seed = int(self.seed.item()) ^ self.stream_id
         mask = (1 << 32) - 1
-        block = torch.arange(
-            (self.num_values + 3) // 4, dtype=torch.int64, device="cpu"
-        )
+        start, skip = divmod(offset, 4)
+        stop = (offset + n + 3) // 4
+        block = torch.arange(start, stop, dtype=torch.int64, device="cpu")
         a, b = block & mask, block >> 32
         c = d = torch.zeros_like(a)
         k0, k1 = seed & mask, (seed >> 32) & mask
@@ -94,7 +116,7 @@ class RoundingDraws:
             )
             k0 = (k0 + 0x9E3779B9) & mask
             k1 = (k1 + 0xBB67AE85) & mask
-        bits = torch.stack((a, b, c, d), dim=1).flatten()[: self.num_values]
+        bits = torch.stack((a, b, c, d), dim=1).flatten()[skip : skip + n]
         return ((bits >> 8).float() * 2.0**-24).view(shape)
 
 
@@ -171,8 +193,8 @@ class RoundingKey:
         child._ids = _stream_ids(child._name, self._rank)
         return child
 
-    def draws(self, n: int, stream: RoundingStream) -> RoundingDraws:
-        return RoundingDraws(self._input.value, self._ids[stream], n)
+    def draws(self, stream: RoundingStream) -> RoundingDraws:
+        return RoundingDraws(self._input.value, self._ids[stream])
 
 
 def model_rounding_key(model: nn.Module) -> RoundingKey:

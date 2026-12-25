@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, nullcontext
+from dataclasses import replace
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
 
-from loom.block_scaled_tensor import BlockScaledModule
+from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
-from loom.kernels.moe.routing.router import gather_scores, sigmoid_topk
+from loom.hardware import training_gpu_family
+from loom.kernels.moe.routing.router import sigmoid_topk
+from loom.kernels.moe.weights.blockscaled import validate_activation_format
+from loom.layers.adapter_routing import AdapterRouting, ExpertBatch, use_expert_batch
+from loom.layers.context import TokenLayout
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.gated_mlp import gated_mlp, mlp_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
@@ -27,15 +32,16 @@ from loom.layers.moe_config import MoEActivation
 from loom.numerics import DType
 
 from .base import Model
+from .blockscaled import NativeOperands, decoded_operands
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.kernels.attention.recurrent.kda import KDAState
     from loom.kernels.moe import cute_mlp
     from loom.kernels.rounding import RoundingKey
     from loom.layers.lora_config import LoRAConfig
-    from loom.parallelism import ContextShard, ExpertParallel
-    from loom.train import ActivationCheckpointing
+    from loom.layers.moe_graphs import MoEGraphs
+    from loom.parallelism import ExpertParallel
+    from loom.train import ActivationCheckpointing, TrainingConfig
 
 
 class LayerRouting:
@@ -60,24 +66,32 @@ class GatedMLP(nn.Module):
         activation: MoEActivation = MoEActivation.SWIGLU,
         *,
         dtype: torch.dtype | None = None,
+        weight_format: DType | None = None,
     ) -> None:
         super().__init__()
         self.activation = activation
-        self.gate_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
-        self.up_proj = Linear(hidden, intermediate, bias=False, dtype=dtype)
-        self.down_proj = Linear(intermediate, hidden, bias=False, dtype=dtype)
+        self.gate_proj = Linear(
+            hidden, intermediate, dtype=dtype, weight_format=weight_format
+        )
+        self.up_proj = Linear(
+            hidden, intermediate, dtype=dtype, weight_format=weight_format
+        )
+        self.down_proj = Linear(
+            intermediate, hidden, dtype=dtype, weight_format=weight_format
+        )
 
     def flop_count(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         gate = self.gate_proj
         return mlp_flops(batch, gate.in_features, gate.out_features, input_grad)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, pass_index: int = 0) -> Tensor:
         return gated_mlp(
             x,
             self.gate_proj,
             self.up_proj,
             self.down_proj,
             activation=self.activation,
+            pass_index=pass_index,
             save_preactivation=self.save_preactivation,
         )
 
@@ -110,20 +124,35 @@ class SigmoidRouter(nn.Module):
 
 
 class ExpertBank(BlockScaledModule):
-    """Local gate/up and down parameters with an optional expert adapter."""
+    """Local expert projections, optional biases and LoRA for one routed layer.
 
-    activation = MoEActivation.SWIGLU
+    The weight format selects checkpoint storage. The forward dtype selects
+    native or decoded execution. Models own routing and shared experts.
+    """
+
     grad_key: RoundingKey | None = None
-    training_grad_key: RoundingKey | None = None
+    repeat_grad_keys: tuple[RoundingKey, ...] = ()
+    mxfp8_training = False
     gate_up_proj: nn.Parameter
-    down_proj: nn.Parameter
+    gate_proj: nn.Parameter
+    up_proj: nn.Parameter
+    gate_up_proj_bias: nn.Parameter | None
+    down_proj_bias: nn.Parameter | None
 
     def __init__(
         self,
         hidden: int,
         intermediate: int,
         experts: int,
-        expert_range: tuple[int, int] | None,
+        expert_range: tuple[int, int] | None = None,
+        *,
+        weight_format: DType = DType.BF16,
+        activation_format: DType | None = None,
+        activation: MoEActivation = MoEActivation.SWIGLU,
+        bias: bool = False,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+        zero: bool = False,
     ) -> None:
         super().__init__()
         self.total_experts = experts
@@ -135,26 +164,142 @@ class ExpertBank(BlockScaledModule):
         self.intermediate_size = intermediate
         self.expert_lora: ExpertLoRA | None = None
         self.moe_plan: MoEPlan | None = None
+        self.activation = activation
+        if weight_format != DType.BF16 and not weight_format.is_block_scaled:
+            raise ValueError("expected BF16 or a block-scaled expert format")
+        self.weight_format = weight_format
+        self.forward_dtype = (
+            DType.BF16 if weight_format == DType.FP8_BLOCK else weight_format
+        )
+        self._activation_format = activation_format or self.forward_dtype
+        validate_activation_format(self.forward_dtype, self._activation_format)
+        self.native = NativeOperands()
+
+        count = stop - start
+        width = 2 * intermediate if activation.gated else intermediate
+
+        def weight(n: int, k: int) -> nn.Parameter:
+            if weight_format.is_block_scaled:
+                return BlockScaledTensor.expert_weight(
+                    weight_format, count, n, k, device=device, zero=zero
+                )
+            alloc = torch.zeros if zero else torch.empty
+            return nn.Parameter(
+                alloc(count, n, k, dtype=dtype, device=device), requires_grad=False
+            )
+
+        def bias_param(n: int) -> nn.Parameter | None:
+            if not bias:
+                return None
+            kind = torch.bfloat16 if weight_format.is_block_scaled else dtype
+            return nn.Parameter(
+                torch.zeros(count, n, dtype=kind, device=device), requires_grad=False
+            )
+
+        if weight_format == DType.FP8_BLOCK:
+            if not activation.gated or bias:
+                raise ValueError(
+                    "block FP8 requires separate bias-free gate and up projections"
+                )
+            # Keep independent 128 x 128 scale grids until gate/up decoding.
+            self.gate_proj = weight(intermediate, hidden)
+            self.up_proj = weight(intermediate, hidden)
+        else:
+            self.gate_up_proj = weight(width, hidden)
+        self.gate_up_proj_bias = bias_param(width)
+        self.down_proj = weight(hidden, intermediate)
+        self.down_proj_bias = bias_param(hidden)
 
     @property
-    def down_weight(self) -> nn.Parameter:
-        """The local down projection, including banks with native checkpoint names."""
-        return self.down_proj
+    def activation_format(self) -> DType:
+        return (
+            self._activation_format
+            if self.forward_dtype.is_block_scaled
+            else DType.BF16
+        )
+
+    @property
+    def backward_dtype(self) -> DType:
+        return DType.MXFP8 if self.forward_dtype.is_block_scaled else DType.BF16
+
+    def prepare_for_fsdp(self) -> None:
+        self.native = NativeOperands(reload=True)
+
+    def clear_native_operands(self) -> None:
+        self.native = NativeOperands(reload=self.native.reload)
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        self.clear_native_operands()
+        return super()._apply(fn, recurse)
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Tensor], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        self.clear_native_operands()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @property
     def num_experts(self) -> int:
-        return self.down_weight.size(0)
+        return self.down_proj.size(0)
 
-    def operands(self) -> tuple[cute_mlp.ExpertBank, cute_mlp.ExpertBank]:
-        key = self.training_grad_key
+    def precision_metrics(self) -> dict[str, object]:
+        trainable = self.down_proj.requires_grad
+        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
+        metrics: dict[str, object] = {
+            "resident_dtype": self.weight_format,
+            "forward_arithmetic": compute,
+            "input_gradient_arithmetic": compute,
+            "weight_gradient_arithmetic": compute if trainable else None,
+            "experts_per_rank": self.num_experts,
+            "expert_projection_weight_gradients": trainable,
+        }
+
+        if self.forward_dtype.is_block_scaled:
+            metrics.update(
+                forward_arithmetic=self.forward_dtype,
+                forward_activation_dtype=self.activation_format,
+                input_gradient_arithmetic=self.backward_dtype,
+            )
+        return metrics
+
+    def projection_grad_keys(
+        self, visit: int
+    ) -> tuple[RoundingKey | None, RoundingKey | None]:
+        key = self.grad_key
         if key is None:
+            return None, None
+        if visit and self.repeat_grad_keys:
+            key = self.repeat_grad_keys[visit - 1]
+        gate, down = key.site("gate_up_proj"), key.site("down_proj")
+        if visit and not self.repeat_grad_keys:
+            return gate.site("repeat"), down.site("repeat")
+        return gate, down
+
+    def operands(
+        self, pass_index: int = 0
+    ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
+        if self.weight_format.is_block_scaled:
+            if self.forward_dtype == DType.BF16 or (
+                self.weight_format == DType.MXFP4
+                and self.down_proj.device.type == "cpu"
+            ):
+                return decoded_operands(self)
+            return self.native.get(self, pass_index)
+        if not self.mxfp8_training:
             return self.gate_up_proj, self.down_proj
         from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
+        gate, down = self.projection_grad_keys(pass_index)
         return (
-            MXFP8TrainingWeight(self.gate_up_proj, grad_key=key.site("gate_up_proj")),
-            MXFP8TrainingWeight(self.down_proj, grad_key=key.site("down_proj")),
+            MXFP8TrainingWeight(self.gate_up_proj, grad_key=gate),
+            MXFP8TrainingWeight(self.down_proj, grad_key=down),
         )
+
+    def local_backend(self) -> str:
+        weight = self.down_proj
+        if not weight.is_cuda or weight.dtype != torch.bfloat16:
+            return "torch"
+        return "cute" if self.forward_dtype.is_block_scaled else "auto"
 
     def attach_lora(
         self, ranks: tuple[int, ...], *, scales: tuple[float, ...] | None = None
@@ -168,102 +313,100 @@ class ExpertBank(BlockScaledModule):
             self.hidden_size,
             self.intermediate_size,
             self.num_experts,
-            max(ranks),
-            self.down_weight.device,
+            ranks,
+            self.down_proj.device,
             gated=self.activation.gated,
-            num_adapters=len(ranks),
-            slot_ranks=ranks,
-            slot_scales=scales,
+            scales=scales,
         )
 
-    def sharded_leaves(self) -> Iterator[tuple[nn.Module, str]]:
-        yield self, "gate_up_proj"
-        yield self, "down_proj"
-        yield from self.sharded_lora_leaves()
-
-    def sharded_lora_leaves(self) -> Iterator[tuple[nn.Module, str]]:
+    def sharded_leaves(self) -> Iterator[tuple[nn.Module, str, nn.Parameter]]:
+        for name, param in self.named_parameters(recurse=False):
+            yield self, name, param
         if self.expert_lora is not None:
             for i in range(self.expert_lora.num_adapters):
                 adapter = self.expert_lora.adapter_for_slot(i)
-                if adapter.gated:
-                    yield adapter, "gate_B"
-                for name in ("up_B", "down_A"):
-                    yield adapter, name
+                # Per-expert factors are [experts, out, in]. Shared factors are matrices.
+                for name, param in adapter.named_parameters(recurse=False):
+                    if param.ndim == 3:
+                        yield adapter, name, param
 
     def shard(self, start: int, stop: int) -> None:
         if self.expert_range not in {(0, self.total_experts), (start, stop)}:
             raise ValueError("loaded expert range differs from the EP group")
+        self.clear_native_operands()
         self.expert_range = start, stop
-        for owner, name in self.sharded_leaves():
-            param = getattr(owner, name)
+        for owner, name, param in self.sharded_leaves():
             if param.size(0) == self.total_experts:
                 local = param.detach()[start:stop].clone()
-                setattr(
-                    owner, name, nn.Parameter(local, requires_grad=param.requires_grad)
+                owner.register_parameter(
+                    name, nn.Parameter(local, requires_grad=param.requires_grad)
                 )
 
-    def forward(self, x: Tensor, indices: Tensor, scores: Tensor) -> Tensor:
+    def forward(
+        self, x: Tensor, indices: Tensor, scores: Tensor, *, pass_index: int = 0
+    ) -> Tensor:
         plan = self.moe_plan
         if plan is None:
             if self.num_experts != self.total_experts:
                 raise RuntimeError(
-                    "configure EP and its workspace before using sharded experts"
+                    "reserve the peer workspace before using sharded experts"
                 )
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
-                ordered_bf16_sum=self.activation == MoEActivation.SWIGLU
-                and x.dtype == torch.bfloat16,
+                backend=self.local_backend(),
                 save_preactivation=None,
             )
-        return self.run(plan, x, indices, scores, *self.operands())
-
-    def run(
-        self,
-        plan: MoEPlan,
-        x: Tensor,
-        indices: Tensor,
-        scores: Tensor,
-        gate_up: cute_mlp.ExpertBank,
-        down: cute_mlp.ExpertBank,
-    ) -> Tensor:
         factors, slots = (
             self.expert_lora.routed_factors(indices, plan.group)
             if self.expert_lora is not None
             else (None, None)
         )
-        if plan.ordered_bf16_sum:
-            # HF accumulates contributions in ascending expert order.
-            indices, order = indices.sort(dim=1)
-            scores = gather_scores(scores, order)
-        return run_moe(
+        out = run_moe(
             plan,
-            x,
+            x.reshape(-1, self.hidden_size),
             indices,
             scores,
-            gate_up,
-            down,
+            *self.operands(pass_index),
+            gate_up_bias=self.gate_up_proj_bias,
+            down_bias=self.down_proj_bias,
             lora=factors,
             adapter_slots=slots,
         )
+        # Preserve the non-view output for FSDP's pre-backward hook.
+        return out if x.ndim == 2 else out.reshape_as(x)
 
 
 class SharedExpertMoE(nn.Module):
     """A sigmoid router with one shared MLP the same size as a routed expert."""
 
-    def __init__(self, bank: ExpertBank, top_k: int, scale: float) -> None:
+    def __init__(
+        self,
+        bank: ExpertBank,
+        top_k: int,
+        scale: float,
+        *,
+        shared_weight_format: DType | None = None,
+    ) -> None:
         super().__init__()
         self.gate = SigmoidRouter(bank.hidden_size, bank.total_experts, top_k, scale)
         self.shared_experts = GatedMLP(
-            bank.hidden_size, bank.intermediate_size, bank.activation
+            bank.hidden_size,
+            bank.intermediate_size,
+            bank.activation,
+            weight_format=shared_weight_format,
         )
         self.experts = bank
 
-    def forward(self, x: Tensor, routing: LayerRouting) -> Tensor:
+    def forward(
+        self, x: Tensor, routing: LayerRouting, *, pass_index: int = 0
+    ) -> Tensor:
         rows = x.flatten(0, 1)
         scores, ids = self.gate(rows, routing)
-        shared = self.shared_experts(rows)
-        return (shared + self.experts(rows, ids, scores)).view_as(x)
+        shared = self.shared_experts(rows, pass_index=pass_index)
+        return (
+            shared + self.experts(rows, ids, scores, pass_index=pass_index)
+        ).view_as(x)
 
     def flop_count(self, batch: FlopBatch, input_grad: bool) -> FlopCount:
         return self.shared_experts.flop_count(batch, input_grad) + gated_moe_flops(
@@ -281,12 +424,51 @@ class RoutedModel(Model):
 
     checkpointing: ActivationCheckpointing | None = None
     expert_adapter_format = "loom.expert_lora.v1"
+    expert_parallel: ExpertParallel | None = None
     peer_tokens_per_rank = 0
 
-    _compute = DType.BF16
+    _moe_graphs: MoEGraphs | None = None
+    _expert_lora_capacity = 0
     _save_preactivation: DType | None = None
-    _ordered_sum = False
+    _checkpointed_fp4 = False
     _top_k: int
+
+    def _forward_context(
+        self,
+        input_ids: Tensor,
+        routing: AdapterRouting | None,
+        layout: TokenLayout | None,
+    ) -> AbstractContextManager[None]:
+        """Prepare one batch for all routed layers after adapter selection."""
+        graphs = self._moe_graphs
+        variable = (
+            (self.num_adapters > 1 or self.max_lora_rank is not None)
+            and self._expert_lora_capacity > 0
+            and training_gpu_family(input_ids.device) is not None
+        )
+        if self.expert_parallel is not None:
+            group = self.expert_parallel.group
+            same_pack = (
+                layout is not None
+                and layout.cp is not None
+                and layout.cp.group.size() % group.size() == 0
+            )
+            batch = ExpertBatch.prepare(
+                group,
+                input_ids,
+                input_ids.numel(),
+                num_adapters=self.num_adapters,
+                same_pack=same_pack,
+            )
+        elif variable or (graphs is not None and graphs.active):
+            active = tuple(slot for slot, _, _ in routing.spans) if routing else (0,)
+            batch = ExpertBatch(None, input_ids.numel(), active)
+        else:
+            return nullcontext()
+
+        if variable:
+            batch = replace(batch, reserved_rank=self._expert_lora_capacity)
+        return use_expert_batch(graphs.bind(batch) if graphs is not None else batch)
 
     def expert_banks(self) -> tuple[ExpertBank, ...]:
         return tuple(m for m in self.modules() if isinstance(m, ExpertBank))
@@ -295,12 +477,9 @@ class RoutedModel(Model):
         self,
         input_ids: Tensor,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
     ) -> Tensor:
-        return count_expert_rows(
-            self, input_ids, packed=packed, context_parallel=context_parallel
-        )
+        return count_expert_rows(self, input_ids, layout=layout)
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         """Require every routed bank and all configured dense/shared MLP targets."""
@@ -322,9 +501,9 @@ class RoutedModel(Model):
 
     def expert_sharded_parameters(self) -> tuple[nn.Parameter, ...]:
         return tuple(
-            getattr(owner, name)
+            param
             for bank in self.expert_banks()
-            for owner, name in bank.sharded_leaves()
+            for _, _, param in bank.sharded_leaves()
         )
 
     def attach_adapters(self, configs: tuple[LoRAConfig, ...]) -> None:
@@ -344,31 +523,84 @@ class RoutedModel(Model):
             self.lora_targets += ("experts.gate_proj",)
         self.lora_targets += ("experts.up_proj", "experts.down_proj")
 
+    def _configure_experts(
+        self,
+        config: TrainingConfig,
+        *,
+        allow_decode: bool = False,
+        lazy_cpu: bool = False,
+        logical_layers: Callable[[int], range] | None = None,
+    ) -> None:
+        """Select compute before seeding rounding and building the shared plan."""
+        from loom.kernels.rounding import model_rounding_key
+        from loom.layers.kda import KDA
+
+        mode = config.expert_grad_rounding
+        if mode not in ("nearest", "stochastic"):
+            raise ValueError("Expected nearest or stochastic expert gradient rounding")
+        if self.peer_tokens_per_rank:
+            raise ValueError("close the peer workspace before changing expert kernels")
+
+        banks = self.expert_banks()
+        first = banks[0]
+        family = training_gpu_family(first.down_proj.device)
+        policy = self.checkpointing = config.activation_checkpointing
+        self._save_preactivation = policy.preactivation if policy else None
+        for name, module in self.named_modules():
+            if isinstance(module, GatedMLP):
+                module.save_preactivation = self._save_preactivation
+            elif isinstance(module, KDA):
+                module.recompute_gate = self._save_preactivation is not None
+            elif (
+                isinstance(module, (Linear, LoRALinear))
+                and isinstance(module.weight, BlockScaledTensor)
+                and module.weight.format == DType.MXFP8
+            ):
+                module.grad_key = (
+                    model_rounding_key(self).site(name)
+                    if mode == "stochastic"
+                    else None
+                )
+
+        # Some checkpoint formats also support transient BF16 projections.
+        if allow_decode:
+            for bank in banks:
+                bank.forward_dtype = (
+                    bank.weight_format if family == "blackwell" else DType.BF16
+                )
+        key = (
+            model_rounding_key(self)
+            if mode == "stochastic"
+            and (first.forward_dtype.is_block_scaled or first.mxfp8_training)
+            else None
+        )
+        for i, bank in enumerate(banks):
+            # Looped models can request the same streams as an unrolled decoder.
+            layers = logical_layers(i) if logical_layers else (i,)
+            keys = tuple(key.site(f"experts.{j}") for j in layers) if key else ()
+            bank.grad_key = keys[0] if keys else None
+            bank.repeat_grad_keys = keys[1:]
+            bank.clear_native_operands()
+            bank.moe_plan = None
+
+        if lazy_cpu and family is None:
+            self._save_preactivation = None
+        elif config.parallelism.ep == 1 and first.num_experts == first.total_experts:
+            self._prepare_experts()
+
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
         banks = self.expert_banks()
         bank = banks[0]
         group = self.expert_parallel.group if self.expert_parallel is not None else None
         plan = build_moe_plan(
-            bank.down_weight.device,
+            bank.down_proj.device,
             group=group,
-            backend="cute" if self._compute.is_block_scaled else "auto",
-            ordered_bf16_sum=self._ordered_sum,
+            backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
             peer=peer,
+            checkpointed_fp4=self._checkpointed_fp4,
         )
-        if (
-            self.checkpointing is not None
-            and self.checkpointing.whole_layer
-            and peer is not None
-            and peer.compute == DType.MXFP4
-            and peer.lora_rank
-        ):
-            # Within a layer replay, retain post-LoRA gate/up in BF16 instead
-            # of both wide LoRA deltas and SwiGLU. Keep the original W2 output.
-            assert plan._peer is not None
-            plan.save_preactivation = DType.BF16
-            plan._peer.replay_down = False
         for bank in banks:
             bank.moe_plan = plan
 
@@ -405,7 +637,7 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
-                compute=DType.MXFP8 if self.mxfp8_training else self._compute,
+                compute=DType.MXFP8 if self.mxfp8_training else bank.forward_dtype,
                 mxfp8_training=self.mxfp8_training,
             )
         )
@@ -422,18 +654,7 @@ class RoutedModel(Model):
             self.peer_tokens_per_rank = 0
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        bank = self.expert_banks()[0]
-        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
-        return {
-            "resident_dtype": DType.BF16,
-            "forward_arithmetic": compute,
-            "input_gradient_arithmetic": compute,
-            "weight_gradient_arithmetic": compute
-            if bank.gate_up_proj.requires_grad
-            else None,
-            "experts_per_rank": bank.num_experts,
-            "expert_projection_weight_gradients": bank.gate_up_proj.requires_grad,
-        }
+        return self.expert_banks()[0].precision_metrics()
 
 
 @torch.no_grad()
@@ -441,8 +662,7 @@ def count_expert_rows(
     model: RoutedModel,
     input_ids: Tensor,
     *,
-    packed: PackedDocuments | None = None,
-    context_parallel: ContextShard | None = None,
+    layout: TokenLayout | None = None,
 ) -> Tensor:
     """Count routed rows, including padding, in layer execution order."""
     banks = model.expert_banks()
@@ -458,7 +678,5 @@ def count_expert_rows(
     with ExitStack() as cleanup:
         for bank in dict.fromkeys(banks):
             cleanup.enter_context(bank.register_forward_pre_hook(count))
-        model.forward_hidden(
-            input_ids, packed=packed, context_parallel=context_parallel
-        )
+        model.forward_hidden(input_ids, layout=layout)
     return torch.stack(counts)

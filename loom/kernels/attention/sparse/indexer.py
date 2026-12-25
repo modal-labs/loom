@@ -5,71 +5,11 @@ from __future__ import annotations
 from itertools import accumulate
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
 from .index_fp8 import fp8_scorer
 from .index_quant import unpack_index_keys
-
-
-@triton.jit
-def _rotate_hadamard(
-    X: tl.tensor,
-    Table: tl.tensor,
-    Out: tl.tensor,
-    HEADS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    ROTARY: tl.constexpr,
-    STAGES: tl.constexpr,
-    SCALE: tl.constexpr,
-) -> None:
-    row = tl.program_id(0)
-    col = tl.arange(0, WIDTH)
-    # Rotary pairs are adjacent on input. The transform takes the real
-    # components first, then imaginary components, then unrotated channels.
-    pair = col % (ROTARY // 2)
-    base = row.to(tl.int64) * WIDTH
-    a = tl.load(X + base + tl.where(col < ROTARY, 2 * pair, col)).to(tl.float32)
-    b = tl.load(X + base + 2 * pair + 1, col < ROTARY, 0.0).to(tl.float32)
-    pos = row // HEADS * ROTARY + 2 * pair
-    cos = tl.load(Table + pos, col < ROTARY, 1.0)
-    sin = tl.load(Table + pos + 1, col < ROTARY, 0.0)
-    z = tl.where(
-        (col >= ROTARY // 2) & (col < ROTARY), a * sin + b * cos, a * cos - b * sin
-    )
-    z = z.to(tl.bfloat16).to(tl.float32)
-    for stage in tl.static_range(STAGES):
-        other = tl.gather(z, col ^ (1 << stage), axis=0)
-        z = tl.where((col & (1 << stage)) == 0, z + other, other - z)
-    tl.store(Out + base + col, z * SCALE)
-
-
-def rotate_hadamard(x: Tensor, table: Tensor) -> Tensor:
-    """Apply leading interleaved RoPE and a normalized FP32 Hadamard per index head."""
-    width, rotary = x.size(-1), table.size(-1)
-    assert width & (width - 1) == 0 and 0 < rotary <= width and rotary % 2 == 0
-    assert x.dtype == torch.bfloat16 and table.dtype == torch.float32
-    rows = x.numel() // width
-    if not rows:
-        return x
-    if table.ndim != 2 or not table.size(0) or rows % table.size(0):
-        raise ValueError("The rotary table needs one row per token")
-    out = torch.empty_like(x, memory_format=torch.contiguous_format)
-    _rotate_hadamard[(rows,)](
-        x.contiguous(),
-        table.contiguous(),
-        out,
-        rows // table.size(0),
-        width,
-        rotary,
-        width.bit_length() - 1,
-        width**-0.5,
-        num_warps=1,
-        enable_fp_fusion=False,
-    )
-    return out
 
 
 def _blocks(scores: Tensor, size: int) -> Tensor:
@@ -167,6 +107,8 @@ def select_indices(
 
     score = indexer_forward_wrapper
     if q.dtype == torch.float8_e4m3fn:
+        if weights.dtype != torch.float32:
+            raise ValueError("FP8 indexing requires FP32 head weights")
         k, scale = unpack_index_keys(k)
         if torch.cuda.get_device_capability(q.device)[0] > 9:
             score = fp8_scorer(scale, cu_k)

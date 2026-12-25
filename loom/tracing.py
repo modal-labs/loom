@@ -122,11 +122,12 @@ def _decoder_ranges(
         def observe(phase: str) -> Generator[None]:
             nonlocal backward
             backward = phase == "backward"
-            try:
-                yield
-            finally:
-                adjoint.close()
-                backward = False
+            with torch.profiler.record_function(f"loom.{phase}"):
+                try:
+                    yield
+                finally:
+                    adjoint.close()
+                    backward = False
 
         def enter(layer: nn.Module, inputs: tuple) -> None:
             name = "recompute" if backward else "forward"
@@ -177,12 +178,7 @@ def _capture_phases(
         if len(sequence_lengths) != len(batches):
             raise ValueError("Expected document lengths for each microbatch")
         for lengths, batch in zip(sequence_lengths, batches, strict=True):
-            rows, width = batch.input_ids.shape
-            physical = (
-                batch.packed.physical_lengths
-                if batch.packed is not None
-                else (width,) * rows
-            )
+            physical = batch.physical_lengths
             if (
                 tuple(lengths) == (0,)
                 and len(physical) == 1
@@ -205,25 +201,15 @@ def _capture_phases(
         ]
     cp = dist.get_world_size(context_group) if context_group is not None else 1
     cp_rank = dist.get_rank(context_group) if context_group is not None else 0
-    token_counts = [
-        context_token_counts(
-            batch,
-            sequence_lengths[i]
-            if sequence_lengths is not None
-            else (
-                batch.packed.physical_lengths
-                if batch.packed
-                else [batch.input_ids.size(1)] * batch.input_ids.size(0)
-            ),
-            cp,
-            cp_rank,
-        )
-        for i, batch in enumerate(batches)
-    ]
-    if order is not None:
-        for i, indices in enumerate(order):
-            if not indices:
-                token_counts[i] = (token_counts[i][0], 0, 0)
+    token_counts = []
+    for i, batch in enumerate(batches):
+        if sequence_lengths is not None:
+            lengths = sequence_lengths[i]
+        elif order is not None and not order[i]:
+            lengths = (0,)
+        else:
+            lengths = batch.physical_lengths
+        token_counts.append(context_token_counts(batch, lengths, cp, cp_rank))
 
     tracks = {1: "CPU training thread", 2: "CUDA training stream (event intervals)"}
     events: list[dict[str, Any]] = [
@@ -566,7 +552,6 @@ def capture_trace(
             optimizer,
             batches,
             head_chunk_size=head_chunk_size,
-            trace_phases="cpu" in names,
             phase_observer=observe,
             context_group=context_group,
         )

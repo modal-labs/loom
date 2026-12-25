@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from loom.layers.moe_config import MoEActivation
+from loom.numerics import DType
 
-from ..base import ModelPreset
+from ..base import BuildOptions, ModelPreset
+from ..snapshot import build_pretrained
 from ..vision import ImageTower, VisionCheckpoint
+
+if TYPE_CHECKING:
+    from .model import Glm5
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,6 +33,8 @@ class Glm5Config:
     n_routed_experts: int = 256
     num_experts_per_tok: int = 8
     moe_intermediate_size: int = 2048
+    expert_dtype: DType = DType.BF16
+    linear_dtype: DType | None = None
     routed_scaling_factor: float = 2.5
     num_attention_heads: int = 64
     q_lora_rank: int = 2048
@@ -40,9 +47,7 @@ class Glm5Config:
     index_n_heads: int = 32
     index_topk: int = 2048
     index_kpool: int = 1
-    index_hadamard: bool = False
     index_fp8: bool = False
-    native_mxfp8: bool = False
     activation: MoEActivation = MoEActivation.SWIGLU
     hc_mult: int = 1
     hc_sinkhorn_iters: int = 20
@@ -67,7 +72,20 @@ class Glm5Config:
 @dataclass(frozen=True, kw_only=True)
 class Glm5Preset(ModelPreset):
     has_experts = True
-    variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4", "glm-5.4-mxfp8"]
+    variant: Literal["glm-5.3", "glm-5.3-flash", "glm-5.4"]
+
+    def build(self, options: BuildOptions) -> Glm5:
+        from .loader import load_weights
+        from .model import Glm5
+
+        config = self.config(full_finetuning=options.full_finetuning)
+        return build_pretrained(
+            self,
+            options,
+            lambda: Glm5(config, options.expert_range(config.n_routed_experts)),
+            load_weights,
+            require_blackwell=True,
+        )
 
     @property
     def recurrent_chunk_size(self) -> int:
@@ -86,15 +104,15 @@ class Glm5Preset(ModelPreset):
 
         return load_vision(checkpoint, device)
 
-    def config(self) -> Glm5Config:
+    def config(self, *, full_finetuning: bool = False) -> Glm5Config:
         if self.variant == "glm-5.3":
-            return Glm5Config()
-        if self.variant in {"glm-5.4", "glm-5.4-mxfp8"}:
+            return Glm5Config(expert_dtype=DType.FP8_BLOCK)
+        if self.variant == "glm-5.4":
             return Glm5Config(
+                expert_dtype=DType.MXFP8,
+                linear_dtype=DType.MXFP8,
                 mla_norm_eps=1e-5,
-                index_hadamard=True,
-                index_fp8=self.variant == "glm-5.4-mxfp8",
-                native_mxfp8=self.variant == "glm-5.4-mxfp8",
+                index_fp8=True,
                 rope_parameters={"rope_theta": 8_000_000, "mrope_section": (8, 12, 12)},
                 loop_prelude_layers=26,
                 loop_layers=28,
@@ -105,6 +123,7 @@ class Glm5Preset(ModelPreset):
         assert self.variant == "glm-5.3-flash"
         return Glm5Config(
             hidden_size=4096,
+            expert_dtype=DType.BF16 if full_finetuning else DType.FP8_BLOCK,
             mla_norm_eps=1e-5,
             num_hidden_layers=45,
             n_routed_experts=288,
@@ -140,10 +159,5 @@ PRESETS = {
         "zai-org/GLM-5.4",
         "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
         variant="glm-5.4",
-    ),
-    "glm-5.4-mxfp8": Glm5Preset(
-        "zai-org/GLM-5.4",
-        "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
-        variant="glm-5.4-mxfp8",
     ),
 }

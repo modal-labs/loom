@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 
-from ..base import ModelPreset
+from loom.hardware import require_training_gpu
+
+from ..base import BuildOptions, ModelPreset
 
 if TYPE_CHECKING:
     from transformers import Qwen3Config
@@ -26,6 +27,34 @@ class Qwen3Preset(ModelPreset):
     @property
     def supports_full_finetuning(self) -> bool:
         return not self.fp8
+
+    def build(self, options: BuildOptions) -> Qwen3:
+        from .loader import fp8_model, load_pretrained
+        from .model import Qwen3
+
+        device, dtype = options.device, options.dtype
+        if options.parallelism and options.parallelism.ep != 1:
+            raise ValueError("Dense Qwen3 requires EP1")
+        if self.fp8:
+            if dtype != torch.bfloat16:
+                raise ValueError("Qwen3 FP8 requires BF16 activations")
+            if device.type == "meta" and options.directory is None:
+                model = fp8_model(self.config(), device, self.checkpoint)
+                if options.weights == "pretrained":
+                    model.base_model_name_or_path = self.checkpoint
+                    model.base_model_revision = self.revision
+                return model
+            if options.weights != "pretrained":
+                raise ValueError("Qwen3 FP8 requires pretrained weights")
+        if device.type != "meta":
+            require_training_gpu(device)
+        if options.weights == "pretrained":
+            if options.directory is not None:
+                return load_pretrained(options.directory, device, dtype)
+            return load_pretrained(
+                self.checkpoint, device, dtype, revision=self.revision
+            )
+        return Qwen3(self.config(), device=device, dtype=dtype)
 
     def config(self) -> Qwen3Config:
         from transformers import Qwen3Config
@@ -87,44 +116,3 @@ PRESETS = {
         fp8=True,
     ),
 }
-
-
-def fp8_model(
-    config: Qwen3Config,
-    device: torch.device,
-    checkpoint: str | Path,
-    revision: str | None = None,
-) -> Qwen3:
-    """Install packed linears on a meta decoder before reading any weights."""
-    from torch import nn
-
-    from loom.block_scaled_tensor import BlockScaledTensor
-    from loom.layers.linear import FP8BlockLinear
-    from loom.numerics import DType
-
-    from .model import Qwen3
-
-    quant = config.quantization_config
-    if (
-        quant.get("fmt", "e4m3") != "e4m3"
-        or quant.get("weight_block_size") != [128, 128]
-        or quant.get("activation_scheme", "dynamic") != "dynamic"
-    ):
-        raise ValueError("Qwen3 FP8 requires dynamic E4M3 with 128x128 weight blocks")
-    model = Qwen3(config, device="meta", dtype=torch.bfloat16)
-    for name, layer in tuple(model.named_modules()):
-        if not isinstance(layer, nn.Linear) or name == "lm_head":
-            continue
-        n, k = layer.weight.shape
-        if layer.bias is not None or n % 128 or k % 128:
-            raise ValueError(f"Unsupported Qwen3 FP8 projection {name}")
-        weight = BlockScaledTensor(
-            torch.empty((n, k), device="meta", dtype=torch.float8_e4m3fn),
-            torch.empty((n // 128, k // 128), device="meta", dtype=torch.float32),
-            format=DType.FP8_BLOCK,
-        )
-        model.set_submodule(name, FP8BlockLinear(weight))
-    model.requires_grad_(False)
-    if device.type != "meta":
-        model.load_safetensors(checkpoint, device, revision=revision, strict_dtype=True)
-    return model

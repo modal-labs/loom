@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import cached_property
@@ -11,11 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom.multimodal import ImageFeatures
+
+from .snapshot import WeightIndex
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -75,26 +75,32 @@ class VisionCheckpoint:
         return json.loads(self.path("config.json").read_text())
 
     @cached_property
-    def weight_map(self) -> dict[str, str]:
-        return json.loads(self.path(self.preset.weight_index).read_text())["weight_map"]
+    def index(self) -> WeightIndex:
+        # A standalone encoder only needs the shards containing vision tensors.
+        return WeightIndex(self.path, index_name=self.preset.weight_index)
 
-    def load(
-        self,
-        keys: Iterable[str],
-        device: torch.device | str,
-        dtype: torch.dtype = torch.bfloat16,
+    def _load(
+        self, keys: Iterable[str], device: torch.device | str
     ) -> dict[str, Tensor]:
-        shards: dict[str, list[str]] = defaultdict(list)
-        for key in keys:
-            if key not in self.weight_map:
-                raise ValueError(f"Missing vision tensor {key}")
-            shards[self.weight_map[key]].append(key)
-        state = {}
-        for shard, names in shards.items():
-            with safe_open(self.path(shard), framework="pt", device="cpu") as reader:
-                for key in names:
-                    state[key] = reader.get_tensor(key).to(device=device, dtype=dtype)
-        return state
+        return {
+            key: reader.get_tensor(key).to(device=device, dtype=torch.bfloat16)
+            for reader, names in self.index.shards(keys)
+            for key in names
+        }
+
+    def load_prefixes(self, device: torch.device, *prefixes: str) -> dict[str, Tensor]:
+        names = self.index.weight_map
+        assert names is not None
+        return self._load((k for k in names if k.startswith(prefixes)), device)
+
+    def load_module(
+        self, tower: nn.Module, device: torch.device | str, prefix: str
+    ) -> None:
+        state = self._load((prefix + k for k in tower.state_dict()), device)
+        tower.load_state_dict(
+            {k.removeprefix(prefix): v for k, v in state.items()}, assign=True
+        )
+        tower.to(device).eval().requires_grad_(False)
 
     def visual(
         self, device: torch.device | str, config: PretrainedConfig | None = None
@@ -110,12 +116,8 @@ class VisionCheckpoint:
         # Rotary buffers are nonpersistent and must keep their FP32 initialization.
         with init_empty_weights(include_buffers=False):
             tower = AutoModel.from_config(config)
-        prefix = "model.visual."
-        state = self.load((prefix + k for k in tower.state_dict()), device)
-        tower.load_state_dict(
-            {k.removeprefix(prefix): v for k, v in state.items()}, assign=True
-        )
-        return tower.to(device).eval().requires_grad_(False)
+        self.load_module(tower, device, "model.visual.")
+        return tower
 
 
 def image_positions(mask: Tensor, grid: Tensor, merge: int) -> tuple[Tensor, Tensor]:

@@ -11,15 +11,12 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.recurrent.kda import KDAState
-from ..parallelism import context_documents
 from .adapter_routing import checkpoint_adapter_context
-from .context import contiguous_context
 from .gated_delta import delta_scan, gated_norm
 from .linear import Linear, linear_flops, project_attention_qkv
 
 if TYPE_CHECKING:
-    from ..engine import PackedDocuments
-    from ..parallelism import ContextShard
+    from .context import TokenLayout
 
 
 class KDAConfig(Protocol):
@@ -45,15 +42,15 @@ class KDA(nn.Module):
         self.width = width = self.heads * self.dim
         hidden = config.hidden_size
         taps = c["short_conv_kernel_size"]
-        self.q_proj = Linear(hidden, width, bias=False)
-        self.k_proj = Linear(hidden, width, bias=False)
-        self.v_proj = Linear(hidden, width, bias=False)
+        self.q_proj = Linear(hidden, width)
+        self.k_proj = Linear(hidden, width)
+        self.v_proj = Linear(hidden, width)
         self.q_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
         self.k_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
         self.v_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
-        self.b_proj = Linear(hidden, self.heads, bias=False)
-        self.f_a_proj = Linear(hidden, self.dim, bias=False)
-        self.f_b_proj = Linear(self.dim, width, bias=False)
+        self.b_proj = Linear(hidden, self.heads)
+        self.f_a_proj = Linear(hidden, self.dim)
+        self.f_b_proj = Linear(self.dim, width)
         # Some checkpoints pad the per-head decay vector. Keep its storage
         # shape intact and pass only the active entries to the scan.
         if decay_size is not None and decay_size < self.heads:
@@ -63,33 +60,23 @@ class KDA(nn.Module):
         )
         self.dt_bias = nn.Parameter(torch.zeros(width, dtype=torch.float32))
         if c.get("use_full_rank_gate", False):
-            self.g_proj = Linear(hidden, width, bias=False)
+            self.g_proj = Linear(hidden, width)
         else:
-            self.g_a_proj = Linear(hidden, self.dim, bias=False)
-            self.g_b_proj = Linear(self.dim, width, bias=False)
+            self.g_a_proj = Linear(hidden, self.dim)
+            self.g_b_proj = Linear(self.dim, width)
         self.o_norm = nn.RMSNorm(self.dim, eps=config.rms_norm_eps)
-        self.o_proj = Linear(width, hidden, bias=False)
+        self.o_proj = Linear(width, hidden)
 
     def forward(
         self,
         x: Tensor,
+        layout: TokenLayout,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
         states: list[KDAState] | None = None,
     ) -> Tensor:
-        layout = contiguous_context(context_parallel)
-        out = self._contiguous(layout.to_contiguous(x), packed, layout.shard, states)
-        return layout.restore(out)
-
-    def _contiguous(
-        self,
-        x: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-        states: list[KDAState] | None,
-    ) -> Tensor:
-        packed = context_documents(x, packed, cp)
+        layout = layout.contiguous()
+        x = layout.to_contiguous(x)
+        layout.validate(x)
         qkv = torch.cat(
             project_attention_qkv(x, (self.q_proj, self.k_proj, self.v_proj)), -1
         )
@@ -110,13 +97,12 @@ class KDA(nn.Module):
             self.dt_bias,
             self.dim,
             self.dim,
-            packed,
-            cp,
+            layout,
             lower_bound=self.lower_bound,
             state=states[0] if states else None,
         )
         if self.recompute_gate and torch.is_grad_enabled():
-            return checkpoint(
+            y = checkpoint(
                 self._output,
                 x,
                 out,
@@ -124,7 +110,9 @@ class KDA(nn.Module):
                 preserve_rng_state=False,
                 context_fn=checkpoint_adapter_context,
             )
-        return self._output(x, out)
+        else:
+            y = self._output(x, out)
+        return layout.restore(y)
 
     def _output(self, x: Tensor, out: Tensor) -> Tensor:
         if hasattr(self, "g_proj"):
