@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from loom.engine import PackedDocuments, _deterministic_training
+from loom.layers.context import TokenLayout
 from loom.layers.linear import LoRALinear
 
 from .checkpoint import Mistral5Config
@@ -32,7 +33,7 @@ def test_packed_gdp() -> None:
 
     def run(model: GatedDeltaProduct, rows: Tensor) -> tuple[Tensor, ...]:
         packed = PackedDocuments.from_lengths(docs, rows.device)
-        y = model(rows.requires_grad_(), packed=packed)
+        y = model(rows.requires_grad_(), TokenLayout(packed))
         params = [p for p in model.parameters() if p.requires_grad]
         return y, *torch.autograd.grad(y, (rows, *params), dy.to(y))
 

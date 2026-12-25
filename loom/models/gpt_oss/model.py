@@ -25,9 +25,8 @@ from .dense import GptOssAttention, RMSNorm
 from .experts import MLP
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
 
 
 class GptOssBackbone(nn.Module):
@@ -53,25 +52,18 @@ class GptOssBackbone(nn.Module):
             ),
         )
         self.norm = norm()
-        self.rotary_emb = RotaryEmbedding(config, device)
+        self.rotary_emb = RotaryEmbedding(config, device, full_width=False)
 
     def forward(
         self,
         ids: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         checkpointing: ActivationCheckpointing | None,
     ) -> Tensor:
-        if cp is not None:
-            positions = cp.position_ids
-        elif packed is not None:
-            positions = packed.position_ids
-        else:
-            positions = torch.arange(ids.size(-1), device=ids.device)[None, :]
         x = self.embed_tokens(ids)
-        tables = self.rotary_emb(x, positions)
+        tables = self.rotary_emb(x, layout.position_ids)
         for layer in self.layers:
-            x = run_layer(checkpointing, layer, x, tables, packed, cp)
+            x = run_layer(checkpointing, layer, x, tables, layout)
         return self.norm(x)
 
 
@@ -142,13 +134,11 @@ class GptOss(RoutedModel):
                 self._sr_key.to(device)
         return self
 
-    def forward_hidden(
+    def _forward_hidden(
         self,
         input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+        layout: TokenLayout,
+        images: ImageBatch | None,
     ) -> Tensor:
         bank = self.backbone.layers[0].mlp.experts
         if self.expert_parallel is None and bank.num_experts != bank.total_experts:
@@ -167,7 +157,7 @@ class GptOss(RoutedModel):
                 raise ValueError(
                     f"{type(self).__name__} does not support image features"
                 )
-            return self.model(input_ids, packed, context_parallel, self.checkpointing)
+            return self.model(input_ids, layout, self.checkpointing)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         """Compose logical layer costs without reading parameters or adapter slots."""

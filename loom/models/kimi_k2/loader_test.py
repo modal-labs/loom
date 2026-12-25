@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +8,7 @@ from safetensors.torch import save_file
 
 from loom.block_scaled_tensor import BlockScaledTensor
 
+from .._testing import dense_weights, write_snapshot
 from .checkpoint import KimiK2Config
 from .loader import load_weights
 from .model import KimiK2, MoE
@@ -30,11 +30,7 @@ def test_nvfp4_local_experts_across_shards(tmp_path: Path) -> None:
     )
     with torch.device("meta"):
         model = KimiK2(c, (2, 4)).bfloat16().requires_grad_(False)
-    tensors = {
-        f"language_model.{name}": torch.ones(param.shape, dtype=torch.bfloat16)
-        for name, param in model.named_parameters()
-        if ".experts." not in name
-    }
+    tensors = dense_weights(model, lambda name: f"language_model.{name}")
     up = {}
     for e in (2, 3):
         for i, proj in enumerate(("gate", "up", "down")):
@@ -47,14 +43,7 @@ def test_nvfp4_local_experts_across_shards(tmp_path: Path) -> None:
                 torch.float8_e4m3fn
             )
             shard[key + "_scale_2"] = torch.tensor(e + (0.5 if proj == "down" else 0.0))
-    save_file(tensors, tmp_path / "main.safetensors")
-    save_file(up, tmp_path / "up.safetensors")
-    index = dict.fromkeys(tensors, "main.safetensors") | dict.fromkeys(
-        up, "up.safetensors"
-    )
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": index})
-    )
+    write_snapshot(tmp_path, main=tensors, up=up)
     load_weights(model, tmp_path, torch.device("cpu"))
     assert model.lm_head.weight[0, 0] == 1
     mlp = model.decoder_layers()[1].mlp

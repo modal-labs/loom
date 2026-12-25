@@ -27,7 +27,7 @@ class Sequence:
 
     positions: Tensor
     history: Tensor
-    context_parallel: ContextShard | None = None
+    cp: ContextShard | None = None
     documents: tuple[int, ...] | None = None
 
 
@@ -185,15 +185,14 @@ class Attention(nn.Module):
         v_input: Tensor,
         sequence: Sequence,
     ) -> Tensor:
-        positions, context_parallel = sequence.history, sequence.context_parallel
         key = self.wk_dv(k_input)
         value = self.wv_dv(v_input)
         if self.window is None:
-            key = self.k_sconv(key, positions, k_input, context_parallel)
-            value = self.v_sconv(value, positions, v_input, context_parallel)
+            key = self.k_sconv(key, sequence.history, k_input, sequence.cp)
+            value = self.v_sconv(value, sequence.history, v_input, sequence.cp)
         else:
-            key = self.k_sconv(key, positions, context_parallel)
-            value = self.v_sconv(value, positions, context_parallel)
+            key = self.k_sconv(key, sequence.history, sequence.cp)
+            value = self.v_sconv(value, sequence.history, sequence.cp)
         query, key, value, relative = normalize_projections(
             self.wq_du(q_input),
             key,
@@ -211,9 +210,9 @@ class Attention(nn.Module):
             value,
             relative,
             self.rel_logits_proj.proj,
-            positions,
+            sequence.history,
             window=self.window,
-            context_parallel=context_parallel,
+            context_parallel=sequence.cp,
             max_local_tokens=self.max_local_tokens,
             documents=sequence.documents,
         )

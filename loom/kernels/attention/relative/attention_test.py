@@ -64,7 +64,7 @@ def _check_cp(rank: int, rendezvous: str) -> None:
         pos = packed.position_ids
         assert dist.group.WORLD is not None
         cp = ContiguousShard(
-            dist.group.WORLD, pos[:, owned], packed, start, sum(widths), widths
+            dist.group.WORLD, pos[:, owned], start, sum(widths), widths
         )
         inputs = tuple(
             torch.randn(1, sum(widths), h, d, requires_grad=True)
@@ -75,7 +75,12 @@ def _check_cp(rank: int, rendezvous: str) -> None:
         for window in (None, 9):
             expected = relative.relative_attention(*inputs, bank, pos, window=window)
             actual = relative.relative_attention(
-                *local, bank, cp.position_ids, window=window, context_parallel=cp
+                *local,
+                bank,
+                cp.position_ids,
+                window=window,
+                context_parallel=cp,
+                documents=packed.physical_lengths,
             )
             upstream = tuple(torch.randn_like(x) for x in expected)
             grads = torch.autograd.grad(expected, (*inputs, bank), upstream)
@@ -166,7 +171,7 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
         for actual, expected in zip(prefix, reference, strict=True):
             torch.testing.assert_close(actual, expected[:, :length], rtol=0, atol=0)
     start = tokens // 2
-    cp = ContiguousShard(group, pos[:, start:], packed, start, tokens, (start, start))
+    cp = ContiguousShard(group, pos[:, start:], start, tokens, (start, start))
 
     def halo(
         exchange: relative.HaloExchange, _k: Tensor, _v: Tensor
@@ -188,6 +193,7 @@ def test_relative_attention_matches_unsplit_prefix(window: int | None) -> None:
             cp.position_ids,
             window=window,
             context_parallel=cp,
+            documents=packed.physical_lengths,
         )
     for actual, expected in zip(local, reference, strict=True):
         torch.testing.assert_close(actual, expected[:, start:], rtol=0, atol=0)
@@ -204,7 +210,7 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
     local = pos.size(1)
     group = Mock(spec=dist.ProcessGroup)
     group.size.return_value, group.rank.return_value = 2, 1
-    cp = ContiguousShard(group, pos, packed, prefix, total, (prefix, local))
+    cp = ContiguousShard(group, pos, prefix, total, (prefix, local))
 
     def sample(*shape: int) -> Tensor:
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).requires_grad_()
@@ -232,6 +238,7 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
             pos,
             window=None,
             context_parallel=cp,
+            documents=packed.physical_lengths,
             max_local_tokens=2**22,
             use_reentrant=False,
         )

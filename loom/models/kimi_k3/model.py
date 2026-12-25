@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 from torch import Tensor, nn
 
 from loom.kernels.residual.attention import residual_attention
-from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
@@ -21,11 +20,10 @@ from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SigmoidRouter
 from .checkpoint import KimiConfig
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.layers.context import TokenLayout
     from loom.layers.lora_config import LoRAConfig
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -101,24 +99,18 @@ class Layer(nn.Module):
         self,
         x: Tensor,
         blocks: tuple[Tensor, ...],
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
+        layout: TokenLayout,
         routes: LayerRouting,
     ) -> Tensor:
         hidden = self.input_layernorm(
             _read(blocks, x, self.self_attention_res_proj, self.self_attention_res_norm)
         )
         if isinstance(self.self_attn, KDA):
-            update = self.self_attn(
-                hidden,
-                packed=packed,
-                context_parallel=layout.shard,
-                states=routes.recurrent,
-            )
+            update = self.self_attn(hidden, layout, states=routes.recurrent)
         else:
-            rows, cp = layout.attention_input(hidden)
+            rows, attention_layout = layout.attention_input(hidden)
             update, routes.attention = self.self_attn(
-                rows, packed, cp, routes.attention
+                rows, attention_layout, routes.attention
             )
             update = layout.to_contiguous(update)
         if self.new_block:
@@ -197,22 +189,14 @@ class KimiK3(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         configure_fp4_training(self, config)
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
-        layout = contiguous_context(context_parallel)
+        layout = layout.contiguous()
         x = layout.inject(self.embed_tokens(layout.to_contiguous(input_ids)), images)
-        out = self._decode(x, packed, layout)
-        return layout.restore(out)
+        return layout.restore(self._decode(x, layout))
 
-    def _decode(
-        self, x: Tensor, packed: PackedDocuments | None, layout: DecoderContext
-    ) -> Tensor:
+    def _decode(self, x: Tensor, layout: TokenLayout) -> Tensor:
         blocks = ()
         for layer in self.decoder_layers():
             # Later residual reads reuse each completed block on the GPU.
@@ -221,7 +205,6 @@ class KimiK3(RoutedModel):
                 layer,
                 x,
                 blocks,
-                packed,
                 layout,
                 LayerRouting(),
                 keep_input=layer.new_block,

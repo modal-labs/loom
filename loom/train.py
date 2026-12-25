@@ -476,6 +476,7 @@ class Trainer:
             batch,
             cp,
             pad_token_id=getattr(module, "pad_token_id", 0),
+            model=module,
             order=order if batch is not microbatch else None,
         )
         _validate_inputs(

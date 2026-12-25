@@ -8,12 +8,15 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom.engine import _FactoryShard
 from loom.kernels.attention._testing import reference_attention
-from loom.layers.context import contiguous_context
-from loom.parallelism import ContextLayout, ContextShard
+from loom.layers.context import TokenLayout
+from loom.models.gpt_oss import GptOss
+from loom.parallelism import ContextLayout
 from loom.train import (
     ActivationCheckpointing,
     LossReduction,
@@ -23,10 +26,30 @@ from loom.train import (
 from loom_miles.forward import miles_forward, miles_logits, miles_microbatch
 
 
-def _trainer(model: torch.nn.Module, group: dist.ProcessGroup | None = None) -> Trainer:
+def _trainer(model: nn.Module, group: dist.ProcessGroup | None = None) -> Trainer:
     return Trainer._from_prepared(
         model, torch.optim.AdamW(model.parameters()), context_group=group
     )
+
+
+@torch.no_grad()
+def _policy(num_adapters: int) -> GptOss:
+    torch.manual_seed(17)
+    model = build_test_gpt_oss(lora_rank=2, num_adapters=num_adapters)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.normal_(std=0.05)
+    return model
+
+
+def _independent(
+    model: GptOss, docs: list[Tensor], slots: tuple[int, int] | None
+) -> list[Tensor]:
+    outputs = []
+    for i, doc in enumerate(docs):
+        routing = torch.full_like(doc[None], slots[i]) if slots else None
+        outputs.append(model(doc[None], adapter_slots=routing)[0])
+    return outputs
 
 
 @pytest.mark.parametrize("layout", ["thd", "bshd"])
@@ -36,48 +59,35 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
     layout: str,
     slots: tuple[int, int] | None,
 ) -> None:
-    torch.manual_seed(17)
-    model = build_test_gpt_oss(lora_rank=2, num_adapters=3 if slots else 1)
-    with torch.no_grad():
-        for p in model.parameters():
-            if p.requires_grad:
-                p.normal_(std=0.05)
+    model = _policy(3 if slots else 1)
     reference = deepcopy(model)
     docs = [torch.tensor([3, 4, 5, 6]), torch.tensor([7, 8])]
+    rows = 1 if layout == "thd" else 2
     batch: dict = {
         "total_lengths": [4, 2],
         "response_lengths": [2, 1],
         "loss_masks": [torch.tensor([1, 0]), torch.tensor([1])],
         "unconcat_tokens": docs,
+        "tokens": torch.tensor([3, 4, 5, 6, 7, 8, 0, 0]).view(rows, -1),
+        "position_ids": torch.tensor([0, 1, 2, 3, 0, 1, 0, 0]).view(rows, -1),
     }
     if slots is not None:
         batch["adapter_slots"] = slots
     if layout == "thd":
         batch.update(
-            tokens=torch.tensor([[3, 4, 5, 6, 7, 8, 0, 0]]),
-            position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 0, 0]]),
             cu_seqlens_host=(0, 4, 6, 8),
             cu_seqlens=torch.tensor([0, 4, 6, 8], dtype=torch.int32),
         )
     else:
-        batch.update(
-            tokens=torch.tensor([[3, 4, 5, 6], [7, 8, 0, 0]]),
-            position_ids=torch.tensor([[0, 1, 2, 3], [0, 1, 0, 0]]),
-            max_seq_lens=[4, 4],
-        )
+        batch["max_seq_lens"] = [4, 4]
 
-    def split(logits: torch.Tensor) -> list[torch.Tensor]:
+    def split(logits: Tensor) -> list[Tensor]:
         # Both layouts put the two padding positions after the second document.
         return list(logits.flatten(0, 1)[:6].split(batch["total_lengths"]))
 
-    expected = [
-        reference(doc[None], adapter_slots=torch.full_like(doc[None], slots[i]))[0]
-        if slots
-        else reference(doc[None])[0]
-        for i, doc in enumerate(docs)
-    ]
+    expected = _independent(reference, docs, slots)
 
-    def response_loss(rows: Sequence[torch.Tensor]) -> torch.Tensor:
+    def response_loss(rows: Sequence[Tensor]) -> Tensor:
         losses = []
         for scores, doc, mask in zip(rows, docs, batch["loss_masks"], strict=True):
             n = len(mask)
@@ -87,7 +97,7 @@ def test_miles_response_logits_and_gradients_match_independent_documents(
 
     trainer = _trainer(model)
 
-    def backward() -> torch.Tensor:
+    def backward() -> Tensor:
         with miles_logits(trainer, miles_microbatch(model, batch)) as logits:
             response_loss(split(logits)).backward()
             return logits.detach()
@@ -213,21 +223,24 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
             adapter_token_counts=torch.tensor([4, 0, 8]),
         )
 
-        class Probe(torch.nn.Module):
+        # Contiguous ownership splits each physical document in half.
+        owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
+
+        class Probe(nn.Module):
             num_adapters = 3
             lora_adapters = (object(), None, object())
 
             def __init__(self) -> None:
                 super().__init__()
-                self.scale = torch.nn.Parameter(torch.ones(()), requires_grad=False)
+                self.scale = nn.Parameter(torch.ones(()), requires_grad=False)
 
             def forward(
                 self,
-                ids: torch.Tensor,
+                ids: Tensor,
                 *,
-                context_parallel: ContextShard,
-                adapter_slots: torch.Tensor,
-            ) -> torch.Tensor:
+                context_parallel: _FactoryShard,
+                adapter_slots: Tensor,
+            ) -> Tensor:
                 assert adapter_slots.flatten().tolist() == [0] * 4 + [2] * 8
                 cp = context_parallel
                 assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
@@ -235,18 +248,12 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
                 torch.testing.assert_close(ids, tokens)
                 torch.testing.assert_close(cp.position_ids, positions[columns])
                 self.hidden = (ids.unsqueeze(-1) * self.scale).requires_grad_()
-                layout = contiguous_context(cp)
-                local = layout.shard
-                assert local is not None
+                layout = TokenLayout(cp.packed, cp).contiguous()
+                assert layout.cp is not None
                 rows = layout.to_contiguous(columns)
-                expected = torch.tensor(
-                    (
-                        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 20, 21],
-                        [4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 22, 23],
-                    )[rank]
-                )
+                expected = (owners == rank).nonzero().flatten()
                 torch.testing.assert_close(rows[0], expected)
-                torch.testing.assert_close(local.position_ids, positions[rows])
+                torch.testing.assert_close(layout.position_ids, positions[rows])
                 ordered = layout.to_contiguous(self.hidden)
                 return layout.restore(ordered + rank)
 
@@ -254,28 +261,17 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
         inputs = miles_microbatch(model, batch, cp=2)
         with miles_logits(_trainer(model, group), inputs) as output:
             output.backward(output.detach())
-        owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
         torch.testing.assert_close(output[..., 0], tokens.float() + owners[columns])
         torch.testing.assert_close(model.hidden.grad, output)
 
         # Each rank sees four rows from slot 0 and six from slot 2, plus the
         # masked tail. Replay the checkpointed decoder after the forward exits.
-        torch.manual_seed(17)
-        policy = build_test_gpt_oss(lora_rank=2, num_adapters=3)
-        with torch.no_grad():
-            for p in policy.parameters():
-                if p.requires_grad:
-                    p.normal_(std=0.05)
+        policy = _policy(3)
         reference = deepcopy(policy)
         policy.checkpointing = ActivationCheckpointing.LAYER
         with miles_logits(_trainer(policy, group), inputs) as actual:
             actual[keep].square().sum().backward()
-        expected = torch.cat(
-            [
-                reference(doc[None], adapter_slots=torch.full_like(doc[None], slot))[0]
-                for doc, slot in zip(docs, (0, 2), strict=True)
-            ]
-        )
+        expected = torch.cat(_independent(reference, docs, (0, 2)))
         selected = tokens[keep]
         indices = torch.where(selected < 5, selected, selected - 3)
         torch.testing.assert_close(actual[keep], expected[indices])

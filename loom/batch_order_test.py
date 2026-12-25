@@ -40,35 +40,27 @@ def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -
     assert [b.sr_seed for b in separated] == [8, 9, 8, 9]
     ordered, groups = order_adapter_microbatches(original)
     assert groups == [(0,), (2, 1), (3,)]
-    slot_rows = []
-    for b in ordered:
-        assert b._token_slots is not None
-        slot_rows.append(b._token_slots.flatten())
-    token_slots = torch.cat(slot_rows)
-    assert torch.equal(token_slots, token_slots.sort().values)
-    fields = {"input_ids": [], "loss_mask": [], "position_ids": []}
-    for source in original:
-        assert source.packed is not None
-        for k in fields:
-            t = (
-                source.packed.position_ids
-                if k == "position_ids"
-                else getattr(source, k)
+
+    def token_rows(batch: Microbatch) -> torch.Tensor:
+        assert batch.packed is not None and batch.loss_mask is not None
+        assert batch._token_slots is not None
+        return torch.cat(
+            (
+                batch.input_ids,
+                batch.loss_mask,
+                batch.packed.position_ids,
+                batch._token_slots,
             )
-            fields[k].extend(t.flatten().split((7, 3)))
+        )
+
+    docs = [doc for b in original for doc in token_rows(b).split((7, 3), dim=1)]
     for batch, indices in zip(ordered, groups, strict=True):
-        assert batch.packed is not None
         assert batch.sr_seed == 8
         assert batch.input_ids.numel() <= 10
-        for key, chunks in fields.items():
-            actual = (
-                batch.packed.position_ids
-                if key == "position_ids"
-                else getattr(batch, key)
-            )
-            assert torch.equal(
-                actual.flatten(), torch.cat([chunks[i] for i in indices])
-            )
+        expected = torch.cat([docs[i] for i in indices], dim=1)
+        assert torch.equal(token_rows(batch), expected)
+    slots = torch.cat([token_rows(b)[-1] for b in ordered])
+    assert torch.equal(slots, slots.sort().values)
     before = sum(prepare_microbatch(b, None)["target_mask"].sum() for b in original)
     after = sum(prepare_microbatch(b, None)["target_mask"].sum() for b in ordered)
     assert before == after
@@ -140,18 +132,21 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
         for _ in range(2)
     ]
     path = tmp_path / "repacked.json"
-    capture_trace(
-        model,
-        torch.optim.SGD(model.parameters(), lr=0.0),
-        batches,
-        path=path,
-        activities="cpu",
-        mode="phases",
-        sequence_lengths=[(7, 3), (7, 2)],
-    )
-    events = json.loads(path.read_text())["traceEvents"]
-    phases = [e["args"] for e in events if e["name"] == "loom.forward"]
-    assert len(phases) == 3
+
+    def trace(inputs: list[Microbatch], lengths: list[tuple[int, ...]]) -> list[dict]:
+        capture_trace(
+            model,
+            torch.optim.SGD(model.parameters(), lr=0.0),
+            inputs,
+            path=path,
+            activities="cpu",
+            mode="phases",
+            sequence_lengths=lengths,
+        )
+        events = json.loads(path.read_text())["traceEvents"]
+        return [e["args"] for e in events if e["name"] == "loom.forward"]
+
+    phases = trace(batches, [(7, 3), (7, 2)])
     assert [p["real_input_tokens"] for p in phases] == [7, 10, 2]
 
     dummy = Microbatch(
@@ -160,19 +155,6 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
         adapter_slots=torch.tensor([1]),
     )
     sorted_batches, _ = order_adapter_microbatches(batches)
-    capture_trace(
-        model,
-        torch.optim.SGD(model.parameters(), lr=0),
-        [*sorted_batches, dummy],
-        path=path,
-        activities="cpu",
-        mode="phases",
-        sequence_lengths=[(7,), (7, 3), (2,), (0,)],
-    )
-    events = json.loads(path.read_text())["traceEvents"]
-    last = [e["args"] for e in events if e["name"] == "loom.forward"][-1]
-    assert (last["sequences"], last["real_input_tokens"], last["processed_tokens"]) == (
-        0,
-        0,
-        2,
-    )
+    last = trace([*sorted_batches, dummy], [(7,), (7, 3), (2,), (0,)])[-1]
+    counts = last["sequences"], last["real_input_tokens"], last["processed_tokens"]
+    assert counts == (0, 0, 2)

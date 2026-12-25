@@ -59,21 +59,14 @@ def _scores(t: Trainer) -> None:
     ids = torch.arange(1, 11).view(1, -1)
     widths = (3, 3, 4)
     slots = torch.tensor([1, 1, 0])
-    packed = Microbatch(
-        ids,
-        loss_mask=torch.zeros_like(ids, dtype=torch.bool),
-        packed=PackedDocuments.from_lengths(widths, "cpu"),
-        adapter_slots=slots,
-    )
+    docs = PackedDocuments.from_lengths(widths, "cpu")
+    packed = Microbatch(ids, torch.zeros_like(ids, dtype=torch.bool), docs, slots)
     # The first candidate is the next token, except at document boundaries.
     labels = torch.stack((ids + 1, ids), -1)
     expected = []
-    for i, row in enumerate(ids.split(widths, 1)):
-        single = Microbatch(
-            row,
-            adapter_slots=slots[i : i + 1],
-            target_ids=torch.stack((row + 1, row), -1),
-        )
+    rows = zip(ids.split(widths, 1), labels.split(widths, 1), slots, strict=True)
+    for row, targets, slot in rows:
+        single = Microbatch(row, adapter_slots=slot[None], target_ids=targets)
         expected.append(t.forward(single).logprobs)
     scores = torch.cat(expected, 1)
 
@@ -88,7 +81,7 @@ def _scores(t: Trainer) -> None:
     torch.testing.assert_close(shifted.logprobs, next_scores)
     assert shifted.metrics["tokens"].tolist() == [[1, 2, 0, 4, 5, 0, 7, 8, 9]]
 
-    batch = Microbatch(ids, ids != 2, packed.packed, slots, target_ids=labels)
+    batch = Microbatch(ids, ids != 2, docs, slots, target_ids=labels)
     result = t.forward_backward(batch, chunk_loss_fn=objective)
     torch.testing.assert_close(result.logprobs, scores)
     torch.testing.assert_close(result.metrics["tokens"], ids)

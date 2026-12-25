@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import save_file
 
-from loom.block_scaled_tensor import BlockScaledTensor
-from loom.flops import FlopBatch
+from loom import BlockScaledTensor, DType, LoRAConfig
 from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear
-from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA
 from loom.models import build_model
-from loom.numerics import DType
 
+from .._testing import check_packed_flops, dense_weights, frozen_numel, write_snapshot
 from .checkpoint import KimiConfig
 from .loader import load_weights
 from .model import KimiK3
@@ -61,14 +57,8 @@ def test_kimi_text_and_latent_expert_layout(
     assert moe.experts.expert_lora.down_A.shape == (896, 32, 3072)
     assert isinstance(moe.shared_experts.gate_proj, LoRALinear)
     assert not moe.routed_expert_down_proj.weight.requires_grad
-    assert (
-        sum(p.numel() for p in model.parameters() if not p.requires_grad) == parameters
-    )
-    batch = FlopBatch(lengths=(675, 8000), lora=adapter)
-    assert model.flop_count(batch).total == sum(
-        model.flop_count(FlopBatch(lengths=(n,), lora=adapter)).total
-        for n in batch.lengths
-    )
+    assert frozen_numel(model) == parameters
+    check_packed_flops(model, adapter, 675, 8000)
 
 
 def test_kimi_mxfp4_latent_ep_shard(tmp_path: Path) -> None:
@@ -89,15 +79,12 @@ def test_kimi_mxfp4_latent_ep_shard(tmp_path: Path) -> None:
     )
     with torch.device("meta"):
         model = KimiK3(c, (6, 8)).bfloat16().requires_grad_(False)
-    tensors = {}
-    for name, param in model.named_parameters():
-        if not isinstance(param, BlockScaledTensor):
-            prefix = (
-                "language_model."
-                if name == "lm_head.weight"
-                else "language_model.model."
-            )
-            tensors[prefix + name] = torch.ones(param.shape, dtype=param.dtype)
+
+    def key(name: str) -> str:
+        path = name if name == "lm_head.weight" else f"model.{name}"
+        return f"language_model.{path}"
+
+    tensors = dense_weights(model, key)
     root = "language_model.model.layers.1.block_sparse_moe.experts"
     for i in (6, 7):
         for j, n, k in ((1, 128, 64), (3, 128, 64), (2, 64, 128)):
@@ -108,11 +95,7 @@ def test_kimi_mxfp4_latent_ep_shard(tmp_path: Path) -> None:
             tensors[f"{prefix}.weight_scale"] = torch.full(
                 (n, k // 32), 127 + j, dtype=torch.uint8
             )
-    file = "model.safetensors"
-    save_file(tensors, tmp_path / file)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(tensors, file)})
-    )
+    write_snapshot(tmp_path, model=tensors)
     load_weights(model, tmp_path, torch.device("cpu"), stage_dense=True)
     assert all(not p.is_meta for p in model.parameters())
     bank = model.expert_banks()[0]

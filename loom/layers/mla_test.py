@@ -12,7 +12,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from ..engine import PackedDocuments, _deterministic_training
-from ..parallelism import ContextShard
+from ..models._testing import process_group, zigzag_shard
 from .mla import MLA, _expand_pools, _Indexer
 
 
@@ -62,14 +62,11 @@ def test_absorbed_attention_matches_expanded_kv(tmp_path: Path) -> None:
 
 def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2)
-    try:
+    with process_group(rank, rendezvous, "nccl"):
         _compare(rank, sparse=True)
         _compare(rank, sparse=True, window=7)
         _compare(rank, sparse=True, flash=True)
         _compare(rank, sparse=False)
-    finally:
-        dist.destroy_process_group()
 
 
 def _expanded(
@@ -143,15 +140,7 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False, window: int = 0) -
     refs = [deepcopy(layer).float() for layer in layers]
     params = [p for p in layers[0].parameters() if p.requires_grad]
     ref_params = [p for p in refs[0].parameters() if p.requires_grad]
-    docs, widths = (20, 64, 24), (54, 54)
-    part = torch.cat(
-        [
-            doc.chunk(4)[slot]
-            for doc in torch.arange(sum(docs), device=device).split(docs)
-            for slot in (rank, 3 - rank)
-        ]
-    )
-    start = rank * (docs[0] // 4)
+    docs = (20, 64, 24)
     x = (
         torch.randn(1, sum(docs), 128, device=device, dtype=torch.bfloat16)
         .float()
@@ -175,15 +164,13 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False, window: int = 0) -
     packed = PackedDocuments.from_lengths(docs, device)
     group = dist.group.WORLD
     assert group is not None
-    shard = ContextShard(
-        group, packed.position_ids[:, part], packed, start, sum(docs), widths
-    )
+    part, layout = zigzag_shard(packed, group)
     local = x[:, part].detach().bfloat16().requires_grad_()
     cached = None
 
     def forward(t: Tensor) -> tuple[Tensor, Tensor | None]:
         nonlocal cached
-        out, cached, kv = layers[0].forward_with_kv(t, None, shard, cached)
+        out, cached, kv = layers[0].forward_with_kv(t, layout, cached)
         return out, kv
 
     with _deterministic_training():
@@ -196,10 +183,10 @@ def _compare(rank: int, *, sparse: bool, flash: bool = False, window: int = 0) -
             torch.testing.assert_close(y, full_heads, rtol=0, atol=0)
         if window:
             out, shared, _ = layers[0].forward_with_kv(
-                y, None, shard, cached, prefix_kv=prefix_kv, window=window
+                y, layout, cached, prefix_kv=prefix_kv, window=window
             )
         else:
-            out, shared = layers[1](y, None, shard, cached)
+            out, shared = layers[1](y, layout, cached)
         assert (cached is not None) == sparse
         assert shared is cached
         dx, *grads = torch.autograd.grad(out, (local, *params), dy[:, part])

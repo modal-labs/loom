@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -9,9 +9,10 @@ import pytest
 import torch
 
 from loom import BlockScaledTensor, DType, LoRAConfig
-from loom._testing import small_gpt_oss_config
+from loom._testing import random_hf_model, small_gpt_oss_config
 from loom.kernels.moe.weights.mxfp4_decode import decode_weight
 from loom.models import build_model
+from loom.models._testing import write_snapshot
 from loom.models.gpt_oss import GptOss
 from loom.models.gpt_oss.experts import make_experts
 from loom.models.gpt_oss.loader import load_packed_snapshot
@@ -199,47 +200,33 @@ def test_packed_bank_preserves_router_and_activation_adjoint() -> None:
 def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
     tmp_path: Path,
 ) -> None:
-    transformers = pytest.importorskip("transformers")
-    safe = pytest.importorskip("safetensors.torch")
     config = small_gpt_oss_config()
-    model = transformers.AutoModelForCausalLM.from_config(
-        config, dtype=torch.bfloat16, attn_implementation="eager"
-    )
+    model = random_hf_model(config, "cpu", torch.bfloat16)
     for layer in model.model.layers:
         layer.mlp.experts = make_packed(config)
     config.save_pretrained(tmp_path)
     original = model.state_dict()
-    split = len(original) // 2
-    index = {}
-    for i, group in enumerate((list(original)[:split], list(original)[split:])):
-        name = f"weights-{i}.safetensors"
-        safe.save_file({k: original[k] for k in group}, tmp_path / name)
-        index.update(dict.fromkeys(group, name))
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": index})
-    )
+    items = list(original.items())
+    split = len(items) // 2
+    write_snapshot(tmp_path, first=dict(items[:split]), second=dict(items[split:]))
     loaded = load_packed_snapshot(tmp_path, "cpu")
     assert all(v.device.type == "cpu" for v in loaded.buffers())
-    assert original.keys() == loaded.state_dict().keys()
-    for k, v in loaded.state_dict().items():
-        torch.testing.assert_close(original[k], v, atol=0, rtol=0)
+    torch.testing.assert_close(loaded.state_dict(), original, atol=0, rtol=0)
     ids = torch.tensor([[1, 3, 5]])
     torch.testing.assert_close(model(ids).logits, loaded(ids), atol=0, rtol=0)
+    build = partial(
+        build_model,
+        "gpt-oss-20b",
+        device="cpu",
+        weights="pretrained",
+        directory=tmp_path,
+    )
     with (
         patch("loom.models.gpt_oss.checkpoint.require_training_gpu"),
         patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
     ):
-        loaded = build_model(
-            "gpt-oss-20b", device="cpu", weights="pretrained", directory=tmp_path
-        )
-        reserved = build_model(
-            "gpt-oss-20b",
-            device="cpu",
-            weights="pretrained",
-            directory=tmp_path,
-            max_lora_rank=8,
-            num_adapters=2,
-        )
+        loaded = build()
+        reserved = build(max_lora_rank=8, num_adapters=2)
     assert isinstance(reserved, GptOss)
     for bank in reserved.expert_banks():
         assert bank.weight_format == DType.MXFP4
@@ -277,9 +264,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
             return_value=(start, end),
         ),
     ):
-        trainable = build_model(
-            "gpt-oss-20b", device="cpu", weights="pretrained", directory=tmp_path
-        )
+        trainable = build()
     assert isinstance(trainable, GptOss)
     for full, shard in zip(
         loaded.expert_banks(), trainable.expert_banks(), strict=True

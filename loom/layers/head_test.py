@@ -89,7 +89,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
             if name.endswith("lora_B.weight"):
                 param.normal_(std=0.03)
     reference = deepcopy(model)
-    # Five predictions per document. The middle chunk spans both active adapters.
+    # Eleven packed rows include a masked boundary. The middle chunk spans both adapters.
     ids = torch.arange(1, 13).view(2, 6)
     batch = Microbatch(ids, loss_mask=ids % 3 != 0, adapter_slots=torch.tensor([0, 1]))
     expected = train_step(
@@ -114,7 +114,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
             head_chunk_size=4,
         )
     assert events == [
-        (phase, n) for n in (4, 4, 2) for phase in ("forward", "backward")
+        (phase, n) for n in (4, 4, 3) for phase in ("forward", "backward")
     ]
     assert actual.target_tokens == expected.target_tokens == 6
     assert actual.loss == pytest.approx(expected.loss, rel=1e-6)

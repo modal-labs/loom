@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
-from loom.layers.context import contiguous_context
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_pre, hc_read
 
@@ -21,10 +20,9 @@ from .engram import Engram
 from .moe import MoE
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -136,20 +134,14 @@ class DeepseekV41(RoutedModel):
         for layer in self.decoder_layers():
             layer.ffn.shared_experts.save_preactivation = self._save_preactivation
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         # Compression, n-grams and local attention share one sequential layout.
-        layout = contiguous_context(context_parallel)
+        layout = layout.contiguous()
         seq = Sequence.prepare(
             layout.to_contiguous(input_ids),
-            packed,
-            layout.shard,
+            layout,
             self.config,
             has_images=images is not None,
         )

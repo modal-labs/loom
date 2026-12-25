@@ -15,8 +15,7 @@ from loom.layers.linear import Linear, project_lora_qkv
 if TYPE_CHECKING:
     from transformers import MuseGlimmerTextConfig
 
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
 
 def fixed_rms_norm(
@@ -51,8 +50,7 @@ class Attention(GroupedQueryAttention):
         self,
         x: Tensor,
         tables: Rotary,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
     ) -> Tensor:
         projections = self.q_proj, self.k_proj, self.v_proj, self.gate_proj
         shape = (*x.shape[:-1], -1, self.head_dim)
@@ -60,5 +58,5 @@ class Attention(GroupedQueryAttention):
         rotary = tables if self.use_rope else None
         q = fixed_rms_norm(q, self.eps, self.qk_scale_factor, rotary)
         k = fixed_rms_norm(k, self.eps, tables=rotary)
-        output = self.attend(q, k, v, packed, cp)
+        output = self.attend(q, k, v, layout)
         return self.o_proj(sigmoid_gate(output, gate))

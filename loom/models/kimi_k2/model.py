@@ -19,9 +19,8 @@ from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertM
 from .checkpoint import KimiK2Config
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -51,11 +50,10 @@ class Layer(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         routing: LayerRouting,
     ) -> Tensor:
-        update, _ = self.self_attn(self.input_layernorm(x), packed, cp)
+        update, _ = self.self_attn(self.input_layernorm(x), layout)
         x = x + update
         hidden = self.post_attention_layernorm(x)
         update = (
@@ -104,21 +102,14 @@ class KimiK2(RoutedModel):
     def configure_training(self, config: TrainingConfig) -> None:
         configure_fp4_training(self, config)
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         x = self.model.embed_tokens(input_ids)
         if images is not None:
             x = images.inject(x, zigzag=True)
         for layer in self.decoder_layers():
-            x = run_layer(
-                self.checkpointing, layer, x, packed, context_parallel, LayerRouting()
-            )
+            x = run_layer(self.checkpointing, layer, x, layout, LayerRouting())
         return self.model.norm(x)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:

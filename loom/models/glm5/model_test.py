@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import save_file
 from torch import Tensor
 from torch.nn import functional as F
 
-from loom import BlockScaledTensor, DType
+from loom import BlockScaledTensor, DType, LoRAConfig
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
 from loom.layers.linear import LoRALinear, MXFP8Linear
-from loom.layers.lora_config import LoRAConfig
 from loom.layers.mla import MLA, mla_flops
 from loom.models import build_model
 from loom.models.moe import ExpertBank, LayerRouting
 from loom.models.mxfp8 import configure_mxfp8_training
 from loom.train import ActivationCheckpointing
 
+from .._testing import check_packed_flops, dense_weights, frozen_numel, write_snapshot
 from .checkpoint import Glm5Config
 from .loader import load_weights
 from .model import Glm5, MoE
@@ -40,22 +38,15 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     model = build_model(name, device="meta", lora_adapters=[adapter])
     assert isinstance(model, Glm5)
     precision = model.expert_precision(pretrained=True)
-    assert precision["resident_dtype"] == (
-        DType.MXFP8 if name == "glm-5.4" else DType.FP8_BLOCK
-    )
-    assert precision["forward_arithmetic"] == (
-        DType.MXFP8 if name == "glm-5.4" else DType.BF16
-    )
+    loop = name == "glm-5.4"
+    assert precision["resident_dtype"] == (DType.MXFP8 if loop else DType.FP8_BLOCK)
+    assert precision["forward_arithmetic"] == (DType.MXFP8 if loop else DType.BF16)
     layers = model.decoder_layers()
     assert len(layers) == (45 if flash else 78)
-    assert (
-        sum(p.numel() for p in model.parameters() if not p.requires_grad) == parameters
-    )
-    if name == "glm-5.4":
-        assert [i for region, _ in model._regions() for i in region] == [
-            *range(54),
-            *range(26, 78),
-        ]
+    assert frozen_numel(model) == parameters
+    if loop:
+        visits = [i for region, _ in model._regions() for i in region]
+        assert visits == [*range(54), *range(26, 78)]
         # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
         batch = FlopBatch(lengths=(4,))
         repeat = mla_flops(batch, model.config, 26, True, 0, window=3)
@@ -64,13 +55,12 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
         assert repeat == shared + FlopCount(
             forward=extra, backward_activation=2 * extra
         )
-    assert sum(isinstance(layer.self_attn, KDA) for layer in layers) == (
-        34 if flash else 0
-    )
+    attention = [layer.self_attn for layer in layers]
+    assert sum(isinstance(m, KDA) for m in attention) == (34 if flash else 0)
     sources = [
         i
-        for i, layer in enumerate(layers)
-        if isinstance(layer.self_attn, MLA) and layer.self_attn.indexer is not None
+        for i, m in enumerate(attention)
+        if isinstance(m, MLA) and m.indexer is not None
     ]
     assert sources == (list(range(3, 45, 4)) if flash else [0, 1, *range(2, 78, 4)])
     dense = {k for k, m in model.named_modules() if isinstance(m, LoRALinear)}
@@ -85,11 +75,7 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
         model.validate_adapter_snapshot(experts, dense - {shared})
     with pytest.raises(ValueError, match="adapters"):
         model.validate_adapter_snapshot(set(), dense)
-    together = model.flop_count(FlopBatch(lengths=(2003, 3073), lora=adapter))
-    a, b = (
-        model.flop_count(FlopBatch(lengths=(n,), lora=adapter)) for n in (2003, 3073)
-    )
-    assert together == a + b and together.backward_weight > 0
+    check_packed_flops(model, adapter, 2003, 3073)
 
 
 def test_checkpointed_loop_matches_expanded_attention(
@@ -213,11 +199,7 @@ def test_fp8_checkpoint_local_experts_and_router(
     )
     with torch.device("meta"):
         model = Glm5(c, (2, 4)).bfloat16().requires_grad_(False)
-    tensors = {
-        name: torch.zeros(param.shape, dtype=param.dtype)
-        for name, param in model.named_parameters()
-        if ".experts." not in name
-    }
+    tensors = dense_weights(model, fill=0)
     prefix = "model.language_model.layers.0" if loop else "model.layers.0"
     key = f"{prefix}.self_attn.kv_a_proj_with_mqa.weight"
     tensors[key] = torch.ones(192, 128).to(torch.float8_e4m3fn)
@@ -237,11 +219,7 @@ def test_fp8_checkpoint_local_experts_and_router(
                 if loop
                 else torch.tensor([[2.0**i]])
             )
-    file = "model.safetensors"
-    save_file(tensors, tmp_path / file)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(tensors, file)})
-    )
+    write_snapshot(tmp_path, model=tensors)
     load_weights(model, tmp_path, torch.device("cpu"))
     (layer,) = model.decoder_layers()
     assert isinstance(layer.self_attn, MLA)

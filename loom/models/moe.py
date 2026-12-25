@@ -17,6 +17,7 @@ from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.kernels.moe.weights.blockscaled import validate_activation_format
 from loom.layers.adapter_routing import AdapterRouting, ExpertBatch, use_expert_batch
+from loom.layers.context import TokenLayout
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.gated_mlp import gated_mlp, mlp_flops
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
@@ -34,13 +35,12 @@ from .base import Model
 from .blockscaled import NativeOperands, decoded_operands
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.kernels.attention.recurrent.kda import KDAState
     from loom.kernels.moe import cute_mlp
     from loom.kernels.rounding import RoundingKey
     from loom.layers.lora_config import LoRAConfig
     from loom.layers.moe_graphs import MoEGraphs
-    from loom.parallelism import ContextShard, ExpertParallel
+    from loom.parallelism import ExpertParallel
     from loom.train import ActivationCheckpointing, TrainingConfig
 
 
@@ -408,7 +408,7 @@ class RoutedModel(Model):
         self,
         input_ids: Tensor,
         routing: AdapterRouting | None,
-        context_parallel: ContextShard | None,
+        layout: TokenLayout | None,
     ) -> AbstractContextManager[None]:
         """Prepare one batch for all routed layers after adapter selection."""
         graphs = self._moe_graphs
@@ -420,8 +420,9 @@ class RoutedModel(Model):
         if self.expert_parallel is not None:
             group = self.expert_parallel.group
             same_pack = (
-                context_parallel is not None
-                and context_parallel.group.size() % group.size() == 0
+                layout is not None
+                and layout.cp is not None
+                and layout.cp.group.size() % group.size() == 0
             )
             batch = ExpertBatch.prepare(
                 group,
@@ -447,12 +448,9 @@ class RoutedModel(Model):
         self,
         input_ids: Tensor,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
     ) -> Tensor:
-        return count_expert_rows(
-            self, input_ids, packed=packed, context_parallel=context_parallel
-        )
+        return count_expert_rows(self, input_ids, layout=layout)
 
     def validate_adapter_snapshot(self, experts: set[str], dense: set[str]) -> None:
         """Require every routed bank and all configured dense/shared MLP targets."""
@@ -624,8 +622,7 @@ def count_expert_rows(
     model: RoutedModel,
     input_ids: Tensor,
     *,
-    packed: PackedDocuments | None = None,
-    context_parallel: ContextShard | None = None,
+    layout: TokenLayout | None = None,
 ) -> Tensor:
     """Count routed rows, including padding, in layer execution order."""
     banks = model.expert_banks()
@@ -641,7 +638,5 @@ def count_expert_rows(
     with ExitStack() as cleanup:
         for bank in dict.fromkeys(banks):
             cleanup.enter_context(bank.register_forward_pre_hook(count))
-        model.forward_hidden(
-            input_ids, packed=packed, context_parallel=context_parallel
-        )
+        model.forward_hidden(input_ids, layout=layout)
     return torch.stack(counts)

@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
-from itertools import accumulate, repeat
+from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -29,6 +29,7 @@ from .parallelism import (
 
 if TYPE_CHECKING:
     from .layers.adapter_routing import AdapterRouting
+    from .layers.context import TokenLayout
     from .layers.head import _HeadLoss
 
 
@@ -348,6 +349,14 @@ class PackedDocuments:
         return mask.to(self.position_ids.device)
 
     @classmethod
+    def from_rows(cls, x: Tensor) -> PackedDocuments:
+        count, width = x.shape[:2]
+        positions = (
+            torch.arange(width, device=x.device).expand(count, -1).reshape(1, -1)
+        )
+        return cls((width,) * count, positions)
+
+    @classmethod
     def single(
         cls, width: int, device: torch.device | str, *, real_length: int | None = None
     ) -> PackedDocuments:
@@ -517,6 +526,25 @@ class Microbatch:
                 ).view_as(ids)
             object.__setattr__(self, "_token_slots", slots)
 
+    def as_packed(self) -> Microbatch:
+        """Flatten equal-width documents without losing labels, slots or image offsets."""
+        if self.packed is not None:
+            return self
+        ids = self.input_ids
+
+        def flatten(x: Tensor | None) -> Tensor | None:
+            return None if x is None else x.flatten(0, 1)[None]
+
+        return Microbatch(
+            ids.reshape(1, -1),
+            flatten(self.loss_mask),
+            PackedDocuments.from_rows(ids),
+            torch.tensor(self._slots, device="cpu") if self._slots else None,
+            images=self.images,
+            target_ids=flatten(self.target_ids),
+            sr_seed=self.sr_seed,
+        )
+
 
 def _input_rows(batch: Microbatch, order: tuple[int, ...] | None) -> Tensor | None:
     """Map the grouped inputs to flat source positions. None means identity."""
@@ -606,15 +634,32 @@ def prepare_microbatch(
     *,
     pad_token_id: int = 0,
     order: tuple[int, ...] | None = None,
+    model: nn.Module | None = None,
 ) -> dict[str, Any]:
     """Align labels globally, then slice the columns owned by this rank.
 
     For a grouped batch, `order` gives each document's original index.
     `row_indices` follows the input positions, before any next-token shift.
     """
+    from .layers.context import TokenLayout
+    from .models.base import Model
+
+    cp = dist.get_world_size(context_group) if context_group is not None else 1
+    source = batch
+    original_rows = batch.input_ids.size(0)
+    external = (
+        model is not None and not isinstance(model, Model) and batch.packed is None
+    )
+    # External torch modules can require [B, S] and have no packed attention API.
+    if not external or cp > 1:
+        batch = batch.as_packed()
     rows = _input_rows(batch, order)
+    if rows is None and batch.packed is not None and original_rows > 1 and cp == 1:
+        rows = torch.arange(batch.input_ids.numel(), device=batch.input_ids.device)[
+            None
+        ]
     shift = int(batch.target_ids is None)
-    if context_group is None or dist.get_world_size(context_group) == 1:
+    if cp == 1:
         return {
             "input_ids": batch.input_ids,
             "row_indices": rows,
@@ -627,73 +672,77 @@ def prepare_microbatch(
             "target_mask": batch.loss_mask[:, shift:]
             if batch.loss_mask is not None
             else None,
-            "packed": batch.packed,
+            "layout": TokenLayout(batch.packed) if batch.packed is not None else None,
             "adapter_slots": batch._token_slots,
             "images": batch._images,
-            "context_parallel": None,
         }
-    cp = dist.get_world_size(context_group)
-    if batch.packed is not None:
-        batch, rows = _align_packed_batch(batch, 2 * cp, pad_token_id, rows)
-    ids = batch.input_ids
-    length = ids.size(1)
-    rank = dist.get_rank(context_group)
-    docs = (
-        batch.packed.physical_lengths
-        if batch.packed
-        else aligned_document_lengths((length,), 2 * cp)
+    assert context_group is not None
+    batch, rows = _align_packed_batch(batch, 2 * cp, pad_token_id, rows)
+    ids, packed = batch.input_ids, batch.packed
+    assert (
+        packed is not None
+        and batch.loss_mask is not None
+        and batch._score_mask is not None
     )
-    spans = document_zigzag_spans(docs, cp, rank)
-    total = sum(docs)
+    rank = dist.get_rank(context_group)
+    spans = document_zigzag_spans(packed.physical_lengths, cp, rank)
     columns = _span_columns(spans, ids.device)
-    local_columns = columns.clamp_max(length - 1)
+    total = ids.size(1)
     targets = batch.target_ids if batch.target_ids is not None else ids
-    target_columns = (columns + shift).clamp_max(length - 1) if shift else local_columns
-    score_mask = (columns + shift < length).expand(ids.size(0), -1)
-    if targets.ndim == 3:
-        score_mask = score_mask.unsqueeze(-1)
-    if batch._score_mask is not None:
-        score_mask = score_mask & batch._score_mask.index_select(1, target_columns)
-    valid = score_mask
-    if batch.loss_mask is not None and batch.loss_mask is not batch._score_mask:
-        valid = valid & batch.loss_mask.index_select(1, target_columns)
-    local_targets = targets.index_select(1, target_columns)
-    if not shift:
-        local_targets.masked_fill_(~score_mask, IGNORE_INDEX)
-    packed = batch.packed
-    if packed is None:
-        positions = local_columns.expand(ids.size(0), -1)
+    target_columns = (columns + 1).clamp_max(total - 1) if shift else columns
+    score_mask = batch._score_mask.index_select(1, target_columns)
+    if shift:
+        score_mask &= columns + 1 < total
+    valid = (
+        score_mask
+        if batch.loss_mask is batch._score_mask
+        else (score_mask & batch.loss_mask.index_select(1, target_columns))
+    )
+    if external and shift:
+        # Custom heads see masked labels too. Clamp within each unpadded row.
+        next_columns = (columns[: total // cp // original_rows] + 1).clamp_max(
+            source.input_ids.size(1) - 1
+        )
+        local_targets = source.input_ids.index_select(1, next_columns)
     else:
-        positions = packed.position_ids.index_select(1, local_columns)
-    local_ids = ids.index_select(1, local_columns)
-    if rows is not None:
-        rows = rows.index_select(1, local_columns)
-    elif ids.size(0) == 1:
-        rows = columns[None]
-    else:
-        rows = torch.arange(ids.size(0), device=ids.device)[:, None] * length + columns
-    if total > length:
-        local_ids.masked_fill_(columns >= length, pad_token_id)
-        rows = rows.masked_fill(columns >= length, -1)
-    return {
+        local_targets = targets.index_select(1, target_columns)
+        if not shift:
+            local_targets.masked_fill_(~score_mask, IGNORE_INDEX)
+    positions = packed.position_ids.index_select(1, columns)
+    local_ids = ids.index_select(1, columns)
+    rows = columns[None] if rows is None else rows.index_select(1, columns)
+    images = batch._images
+    local = {
         "input_ids": local_ids,
         "row_indices": rows,
-        "images": batch._images.shard(rank, columns) if batch._images else None,
         "target_ids": local_targets,
         "score_mask": score_mask,
         "target_mask": valid,
-        "adapter_slots": batch._token_slots.index_select(1, local_columns)
+        "adapter_slots": batch._token_slots.index_select(1, columns)
         if batch._token_slots is not None
         else None,
-        "context_parallel": ContextShard(
-            context_group,
-            positions,
-            packed,
-            spans[0][0],
-            total,
-            (total // cp,) * cp,
-        ),
-        "packed": None,
+    }
+    if external:
+        # A custom module can rely on the batch dimension to isolate rows.
+        total //= original_rows
+        positions = positions.view(original_rows, -1)
+        images, columns = source._images, columns[: total // cp]
+        local = {
+            k: v.view(original_rows, -1, *v.shape[2:]) if v is not None else None
+            for k, v in local.items()
+        }
+    shard = ContextShard(
+        context_group, positions, spans[0][0], total, (total // cp,) * cp
+    )
+    # Single-document LoRA factories use the real length to exclude CP padding.
+    use_layout = not external or (
+        original_rows == 1 and bool(getattr(model, "lora_adapters", ()))
+    )
+    return {
+        **local,
+        "images": images.shard(rank, columns) if images else None,
+        "layout": TokenLayout(packed, shard) if use_layout else None,
+        "factory_shard": None if use_layout else shard,
     }
 
 
@@ -705,30 +754,17 @@ def context_token_counts(
 ) -> tuple[int, int, int]:
     """Count physical tokens, real tokens and document starts in this CP shard."""
     rows, length = batch.input_ids.shape
-    if batch.packed is not None and cp > 1:
-        physical = aligned_document_lengths(batch.packed.physical_lengths, 2 * cp)
-        spans = iter(document_zigzag_spans(physical, cp, cp_rank))
-        starts = accumulate(physical[:-1], initial=0)
-        real = docs = 0
-        for start, n in zip(starts, lengths, strict=True):
-            for lo, hi in (next(spans), next(spans)):
-                real += max(0, min(hi, start + n) - lo)
-                docs += int(n > 0 and lo == start)
-        return sum(physical) // cp, real, docs
-    (physical_length,) = aligned_document_lengths((length,), 2 * cp if cp > 1 else 1)
-    width = physical_length // cp
-    spans = document_zigzag_spans((physical_length,), cp, cp_rank)
-    starts = (
-        accumulate(batch.packed.physical_lengths[:-1], initial=0)
-        if batch.packed is not None
-        else repeat(0, rows)
-    )
-    real_tokens = documents = 0
-    for start, n in zip(starts, lengths, strict=True):
-        for lo, hi in spans:
-            real_tokens += max(0, min(hi, start + n) - max(lo, start))
-            documents += int(n > 0 and lo <= start < hi)
-    return rows * width, real_tokens, documents
+    widths = batch.packed.physical_lengths if batch.packed else (length,) * rows
+    if cp == 1:
+        return rows * length, sum(lengths), sum(n > 0 for n in lengths)
+    physical = aligned_document_lengths(widths, 2 * cp)
+    spans = iter(document_zigzag_spans(physical, cp, cp_rank))
+    real = docs = 0
+    for start, n in zip(accumulate(physical[:-1], initial=0), lengths, strict=True):
+        for lo, hi in (next(spans), next(spans)):
+            real += max(0, min(hi, start + n) - lo)
+            docs += int(n > 0 and lo == start)
+    return sum(physical) // cp, real, docs
 
 
 def _order_step_documents(
@@ -853,18 +889,12 @@ def _document_routing(
 
     degree = context_group.size() if context_group is not None else 1
     ids = prepared["input_ids"]
-    cp = prepared["context_parallel"]
-    packed = cp.packed if cp is not None else prepared["packed"]
-    if cp is not None and packed is None and ids.size(0) == 1:
-        packed = PackedDocuments.single(
-            cp.global_length, ids.device, real_length=batch.input_ids.size(1)
-        )
-        prepared["context_parallel"] = replace(cp, packed=packed)
+    layout = prepared["layout"]
     if not ids.is_cuda:
         return None
     widths = (
-        tuple(n // degree for n in packed.physical_lengths)
-        if packed is not None
+        tuple(n // degree for n in layout.documents.physical_lengths)
+        if layout is not None
         else (ids.size(1),) * ids.size(0)
     )
     slots = prepared["adapter_slots"]
@@ -891,6 +921,11 @@ def _moe_replay(
     return graphs.activate() if graphs is not None and model.training else nullcontext()
 
 
+@dataclass(frozen=True)
+class _FactoryShard(ContextShard):
+    packed: PackedDocuments | None = None
+
+
 def _forward_batch(
     model: nn.Module,
     batch: dict[str, Any],
@@ -898,11 +933,25 @@ def _forward_batch(
     head_loss: _HeadLoss | None = None,
 ) -> Tensor:
     """Run a prepared model with raw logits, selected scores or a head objective."""
+    from .models.base import Model
+
     kwargs = {
-        k: batch[k]
-        for k in ("context_parallel", "packed", "adapter_slots", "images")
-        if batch.get(k) is not None
+        k: batch[k] for k in ("adapter_slots", "images") if batch.get(k) is not None
     }
+    layout: TokenLayout | None = batch["layout"]
+    if isinstance(model, Model):
+        assert layout is not None
+        kwargs["layout"] = layout
+    elif layout is None:
+        if shard := batch.get("factory_shard"):
+            kwargs["context_parallel"] = _FactoryShard(**vars(shard))
+    elif layout.cp is not None:
+        # Preserve the context-shard contract of external module factories.
+        kwargs["context_parallel"] = _FactoryShard(
+            **vars(layout.cp), packed=layout.documents
+        )
+    else:
+        kwargs["packed"] = layout.documents
     if head_chunk_size:
         kwargs["head_chunk_size"] = head_chunk_size
         if head_loss is not None:

@@ -20,6 +20,7 @@ from ..layers.adapter_routing import (
     current_adapter_routing,
     use_adapter_routing,
 )
+from ..layers.context import TokenLayout
 from ..layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
 from ..layers.linear import Linear
 from ..numerics import DType
@@ -27,14 +28,12 @@ from ..parallelism import Parallelism, owned_expert_range
 from ..train import DEFAULT_HEAD_CHUNK_SIZE, ActivationCheckpointing
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
     from loom.kernels.rounding import RoundingKey
     from loom.layers.linear import LoRALinear
     from loom.layers.lora_config import LoRAConfig
     from loom.models.vision import ImageTower, VisionCheckpoint
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
     from .gpt_oss.model import GptOss
@@ -212,22 +211,36 @@ class Model(nn.Module, ABC):
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         """Count logical model work for the specified documents and training targets."""
 
-    @abstractmethod
     def forward_hidden(
         self,
         input_ids: Tensor,
         *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
         images: ImageBatch | None = None,
     ) -> Tensor:
         """Return the hidden states consumed by the output head."""
+        shape = input_ids.shape
+        if layout is None:
+            layout = TokenLayout.from_rows(input_ids)
+            input_ids = input_ids.reshape(1, -1)
+            if images is not None:
+                images = replace(
+                    images, position_ids=images.position_ids.reshape(3, 1, -1)
+                )
+        layout.validate(input_ids)
+        hidden = self._forward_hidden(input_ids, layout, images)
+        return hidden.reshape(*shape, hidden.size(-1))
+
+    @abstractmethod
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
+    ) -> Tensor: ...
 
     def _forward_context(
         self,
         input_ids: Tensor,
         routing: AdapterRouting | None,
-        context_parallel: ContextShard | None,
+        layout: TokenLayout | None,
     ) -> AbstractContextManager[None]:
         return nullcontext()
 
@@ -238,35 +251,12 @@ class Model(nn.Module, ABC):
         head_chunk_size: int = 0,
         images: ImageBatch | None = None,
         adapter_slots: Tensor | AdapterRouting | None = None,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
+        layout: TokenLayout | None = None,
         target_ids: Tensor | None = None,
         head_loss: _HeadLoss | None = None,
     ) -> Tensor:
-        if context_parallel is not None and packed is not None:
-            raise ValueError("pass global packed offsets in context_parallel.packed")
         if not head_chunk_size and (target_ids is not None or head_loss is not None):
             raise ValueError("target_ids and head_loss require a chunked output head")
-        # Keep a single plain document on the same variable-length attention
-        # and scan paths it takes when packed with other adapters.
-        if (
-            self.num_adapters
-            and input_ids.is_cuda
-            and input_ids.size(0) == 1
-            and packed is None
-            and (context_parallel is None or context_parallel.packed is None)
-        ):
-            from loom.engine import PackedDocuments
-
-            if context_parallel is None:
-                packed = PackedDocuments.single(input_ids.size(1), input_ids.device)
-            else:
-                context_parallel = replace(
-                    context_parallel,
-                    packed=PackedDocuments.single(
-                        context_parallel.global_length, input_ids.device
-                    ),
-                )
         routing = None
         if adapter_slots is not None:
             if self.num_adapters < 1:
@@ -290,17 +280,10 @@ class Model(nn.Module, ABC):
         with ExitStack() as stack:
             if routing is not None:
                 stack.enter_context(use_adapter_routing(routing))
-            stack.enter_context(
-                self._forward_context(input_ids, routing, context_parallel)
-            )
+            stack.enter_context(self._forward_context(input_ids, routing, layout))
             if self.training and torch.is_grad_enabled() and input_ids.is_cuda:
                 stack.enter_context(layer_offload_scope())
-            hidden = self.forward_hidden(
-                input_ids,
-                packed=packed,
-                context_parallel=context_parallel,
-                images=images,
-            )
+            hidden = self.forward_hidden(input_ids, layout=layout, images=images)
             if head_chunk_size:
                 return chunked_target_logprobs(
                     hidden,

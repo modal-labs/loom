@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,30 +7,25 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from safetensors.torch import save_file
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from loom import BlockScaledTensor, DType, LoRAConfig, TrainingConfig
 from loom._testing import run_cpu_workers
-from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import (
-    Microbatch,
     PackedDocuments,
     _deterministic_training,
-    prepare_microbatch,
 )
-from loom.flops import FlopBatch
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
-from loom.layers.context import SegmentedShard, contiguous_context
+from loom.layers.context import SegmentedShard, TokenLayout
 from loom.layers.linear import LoRALinear
-from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.multimodal import ImageBatch
-from loom.numerics import DType
 from loom.parallelism import ContextShard, ContiguousShard, Parallelism
 from loom.parameter_policy import configure_parameter_numerics
-from loom.train import ActivationCheckpointing, TrainingConfig
+from loom.train import ActivationCheckpointing
 
+from .. import _testing as fixtures
 from .attention import Attention, Sequence, _grouped_update
 from .checkpoint import DeepseekV41Config
 from .loader import load_weights
@@ -96,12 +90,7 @@ def test_flash_targets_and_logical_work(suffix: str) -> None:
     expert = policies["layers.0.ffn.experts.gate_up_proj"]
     assert expert.forward == DType.MXFP4 and expert.backward == DType.MXFP8
     assert policies["layers.1.engram.embed.weight"].storage == DType.MXFP8
-    packed = model.flop_count(FlopBatch(lengths=(127, 2053), lora=adapter))
-    solo = [
-        model.flop_count(FlopBatch(lengths=(n,), lora=adapter)) for n in (127, 2053)
-    ]
-    assert packed == solo[0] + solo[1]
-    assert packed.backward_weight > 0
+    fixtures.check_packed_flops(model, adapter, 127, 2053)
 
 
 def _layer_config() -> DeepseekV41Config:
@@ -126,8 +115,8 @@ def test_custom_rotary_positions_keep_window_and_engram_document_local() -> None
     ids = torch.arange(8)[None]
     c = DeepseekV41Config(sliding_window=4)
     docs = PackedDocuments((4, 4), ids + 7)
-    packed = Sequence.prepare(ids, docs, None, c)
-    single = Sequence.prepare(ids, PackedDocuments((8,), ids + 7), None, c)
+    packed = Sequence.prepare(ids, TokenLayout(docs), c)
+    single = Sequence.prepare(ids, TokenLayout(PackedDocuments((8,), ids + 7)), c)
     assert packed.window[4].tolist() == [-1, -1, -1, 4]
     assert packed.positions.tolist() == [[0, 1, 2, 3, 0, 1, 2, 3]]
     torch.testing.assert_close(packed.rotary, single.rotary)
@@ -138,8 +127,7 @@ def test_cp_packed_image_and_head_only_adapter(tmp_path: Path) -> None:
 
 
 def _mixed_adapters(rank: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    try:
+    with fixtures.process_group(rank, rendezvous) as group:
         model = DeepseekV41(_layer_config())
         model.attach_adapters(
             (
@@ -171,10 +159,8 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
             previous = keys.view(2, -1, keys.size(-1))[:, -3:-1].flatten(0, 1).sum(-1)
             return x + previous[None, :, None, None], pre, None
 
-        group = dist.group.WORLD
-        assert group is not None
         packed = PackedDocuments.from_lengths((4, 4), "cpu")
-        cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), packed, rank, 8)
+        cp = ContextShard(group, torch.tensor([[rank, 3 - rank] * 2]), rank, 8)
         # Each rank keeps two tokens from each document, including the head-only one.
         slots = torch.tensor([[0, 0, 1, 1]])
         columns = torch.tensor([rank, 3 - rank, rank + 4, 7 - rank])
@@ -185,11 +171,12 @@ def _mixed_adapters(rank: int, rendezvous: str) -> None:
         ids = torch.tensor([[0, 0, 63, 63, 1, 1, 1, 1]])[:, columns]
         with patch.object(layer, "forward", project):
             model(
-                ids, context_parallel=cp, adapter_slots=slots, images=images
+                ids,
+                layout=TokenLayout(documents=packed, cp=cp),
+                adapter_slots=slots,
+                images=images,
             ).sum().backward()
         assert model.embed.weight.grad is None
-    finally:
-        dist.destroy_process_group()
 
 
 def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
@@ -198,11 +185,9 @@ def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
         model = DeepseekV41(config, (2, 4))
         model.decoder_layers()[0].attn.wq_a.bfloat16()
     # The shard deliberately contains only the experts owned by rank one.
-    tensors = {
-        name.replace("lm_head", "head"): torch.zeros(p.shape, dtype=p.dtype)
-        for name, p in model.named_parameters()
-        if not isinstance(p, BlockScaledTensor)
-    }
+    tensors = fixtures.dense_weights(
+        model, lambda name: name.replace("lm_head", "head"), fill=0
+    )
     key = "layers.0.attn.wq_a"
     tensors[key + ".weight"] = torch.ones(32, 64).to(torch.float8_e4m3fn)
     tensors[key + ".scale"] = torch.tensor([[0.5, 2.0]]).to(torch.float8_e8m0fnu)
@@ -216,11 +201,7 @@ def test_checkpoint_ep_slice_and_router(tmp_path: Path) -> None:
             tensors[name + ".scale"] = torch.full((n, k // 32), 2.0**j).to(
                 torch.float8_e8m0fnu
             )
-    file = "model.safetensors"
-    save_file(tensors, tmp_path / file)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(tensors, file)})
-    )
+    fixtures.write_snapshot(tmp_path, model=tensors)
     load_weights(model, tmp_path, torch.device("cpu"))
     (layer,) = model.decoder_layers()
     assert layer.attn.wq_a.weight[0, ::32].tolist() == [0.5, 2.0]
@@ -266,14 +247,11 @@ def test_packed_shared_latent_gradients(tmp_path: Path) -> None:
 
 def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2)
-    try:
-        _check_latents(rank)
-    finally:
-        dist.destroy_process_group()
+    with fixtures.process_group(rank, rendezvous, "nccl") as group:
+        _check_latents(rank, group)
 
 
-def _check_latents(rank: int) -> None:
+def _check_latents(rank: int, group: dist.ProcessGroup) -> None:
     # The first document has an odd tail and the CP cut bisects a pair in the second.
     torch.manual_seed(9)
     c = DeepseekV41Config(hidden_size=128, q_lora_rank=64, o_lora_rank=32)
@@ -287,9 +265,10 @@ def _check_latents(rank: int) -> None:
             )
         x = torch.randn(1, 174, c.hidden_size, dtype=torch.bfloat16, requires_grad=True)
 
-    def run(x: Tensor, cp: ContextShard | None = None) -> Tensor:
-        seq = Sequence.prepare(x.new_zeros(x.shape[:2], dtype=torch.long), None, cp, c)
-        if cp is None:
+    def run(x: Tensor, layout: TokenLayout | None = None) -> Tensor:
+        layout = layout or TokenLayout.from_rows(x)
+        seq = Sequence.prepare(x.new_zeros(x.shape[:2], dtype=torch.long), layout, c)
+        if layout.cp is None:
             out, memory = source(x, seq, None)
         else:
             out, memory = checkpoint(
@@ -304,13 +283,9 @@ def _check_latents(rank: int) -> None:
     widths = (88, 86)
     start = sum(widths[:rank])
     part = slice(start, start + widths[rank])
-    group = dist.group.WORLD
-    assert group is not None
-    cp = ContiguousShard(
-        group, packed.position_ids[:, part], packed, start, 174, widths
-    )
+    cp = ContiguousShard(group, packed.position_ids[:, part], start, 174, widths)
     local = x[:, part].detach().requires_grad_()
-    together = run(local, cp)
+    together = run(local, TokenLayout(documents=packed, cp=cp))
     separate = torch.cat((run(x[:, :67]), run(x[:, 67:])), dim=1)
     grad = torch.randn_like(separate)
     (dx,) = torch.autograd.grad(together, local, grad[:, part])
@@ -321,20 +296,19 @@ def _check_latents(rank: int) -> None:
     # The second document selects from more than 512 compressed keys.
     # Repacking shifts key offsets and may change cuDNN's dKV reductions.
     docs = PackedDocuments.from_lengths((260, 1036), x.device)
-    batch = Microbatch(docs.position_ids, packed=docs)
-    zigzag = prepare_microbatch(batch, group)["context_parallel"]
+    _, zigzag = fixtures.zigzag_shard(docs, group)
     with _deterministic_training():
-        layout = contiguous_context(zigzag)
-        assert isinstance(layout.shard, SegmentedShard)
+        layout = zigzag.contiguous()
+        assert isinstance(layout.cp, SegmentedShard)
         rows = torch.randn(
             1, 648, c.hidden_size, device=x.device, dtype=x.dtype, requires_grad=True
         )
         target = rows[:, 130:].detach().requires_grad_()
-        actual = run(rows, layout.shard)
-        solo = ContiguousShard(
-            group, layout.shard.position_ids[:, 130:], None, rank * 518, 1036
+        actual = run(rows, layout)
+        solo = ContiguousShard(group, layout.cp.position_ids[:, 130:], rank * 518, 1036)
+        expected = run(
+            target, TokenLayout(PackedDocuments.single(1036, target.device), solo)
         )
-        expected = run(target, solo)
         delta = torch.randn_like(actual)
         (packed_grad,) = torch.autograd.grad(actual, rows, delta)
         (solo_grad,) = torch.autograd.grad(expected, target, delta[:, 130:])
@@ -342,6 +316,6 @@ def _check_latents(rank: int) -> None:
         error = (packed_grad[:, 130:].float() - solo_grad.float()).norm()
         assert error < 0.02 * solo_grad.float().norm()
 
-        replay = run(rows, layout.shard)
+        replay = run(rows, layout)
         (replayed_grad,) = torch.autograd.grad(replay, rows, delta)
         torch.testing.assert_close(replayed_grad, packed_grad, rtol=0, atol=0)

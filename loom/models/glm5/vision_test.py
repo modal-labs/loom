@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import save_file
 
 from loom.engine import Microbatch
 from loom.layers.mla import MLA
+from loom.models._testing import write_snapshot
 from loom.models.vision import VisionEncoder
 
 from .checkpoint import PRESETS
@@ -60,10 +60,7 @@ def test_glm_padded_image_and_target_mask(tmp_path: Path, name: str) -> None:
         {k: v.bfloat16() for k, v in tower.state_dict().items()}, assign=True
     )
     weights = {f"model.visual.{key}": t for key, t in tower.state_dict().items()}
-    save_file(weights, tmp_path / "vision.safetensors")
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(weights, "vision.safetensors")})
-    )
+    write_snapshot(tmp_path, vision=weights)
     with pytest.raises(ValueError, match="does not support images"):
         VisionEncoder("glm-5.3", "cpu", tmp_path)
     encoder = VisionEncoder(name, "cpu", tmp_path)

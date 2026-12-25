@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from loom.engine import PackedDocuments
     from loom.parallelism import ContextShard
 
+    from .context import TokenLayout
     from .gqa import Attention, Rotary
 
 
@@ -57,14 +58,8 @@ class PreNormLayer[M: nn.Module](nn.Module):
         self.input_layernorm = norm()
         self.post_attention_layernorm = norm()
 
-    def forward(
-        self,
-        x: Tensor,
-        tables: Rotary,
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
-    ) -> Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), tables, packed, cp)
+    def forward(self, x: Tensor, tables: Rotary, layout: TokenLayout) -> Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), tables, layout)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -111,7 +106,7 @@ class CausalAttention(nn.Module):
             k,
             v,
             group=context_parallel.group if context_parallel else None,
-            packed=context_parallel.packed if context_parallel else packed,
+            packed=getattr(context_parallel, "packed", packed),
         )
         return self.o_proj(y.reshape(batch, length, width))
 

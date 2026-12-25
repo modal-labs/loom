@@ -11,7 +11,6 @@ from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import router_projection
-from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.head import head_flops
 from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
@@ -24,9 +23,8 @@ from ..moe import ExpertBank, GatedMLP, LayerRouting, RoutedModel, SharedExpertM
 from .checkpoint import Glm5Config
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -105,8 +103,7 @@ class Layer(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
+        layout: TokenLayout,
         routing: LayerRouting,
         prefix_kv: Tensor | None = None,
         rotary: Tensor | None = None,
@@ -115,18 +112,12 @@ class Layer(nn.Module):
         hidden, hc = self._read(x, "attn")
         hidden = self.input_layernorm(hidden)
         if isinstance(self.self_attn, KDA):
-            update = self.self_attn(
-                hidden,
-                packed=packed,
-                context_parallel=layout.shard,
-                states=routing.recurrent,
-            )
+            update = self.self_attn(hidden, layout, states=routing.recurrent)
         else:
-            rows, cp = layout.attention_input(hidden)
+            rows, attention_layout = layout.attention_input(hidden)
             update, routing.attention, kv = self.self_attn.forward_with_kv(
                 rows,
-                packed,
-                cp,
+                attention_layout,
                 routing.attention,
                 prefix_kv=prefix_kv,
                 window=self.config.loop_swa_window if prefix_kv is not None else 0,
@@ -230,19 +221,11 @@ class Glm5(RoutedModel):
                 yield range(start, end), cycle
         yield range(end, c.num_hidden_layers), None
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
-        layout = (
-            contiguous_context(context_parallel)
-            if self.config.linear_attn_config
-            else DecoderContext(context_parallel)
-        )
+        if self.config.linear_attn_config:
+            layout = layout.contiguous()
         x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
         rotary = None
         if images is not None:
@@ -275,7 +258,6 @@ class Glm5(RoutedModel):
                     self.checkpointing,
                     layer,
                     x,
-                    packed,
                     layout,
                     routing,
                     prefix_kv,

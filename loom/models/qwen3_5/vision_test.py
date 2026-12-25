@@ -170,7 +170,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
         reference_attention(),
         patch("loom.models.qwen3_5.attention.rms_norm", _norm),
     ):
-        actual = model(ids, packed=batch.packed, images=prepared["images"])
+        actual = model(ids, layout=prepared["layout"], images=prepared["images"])
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-4)
     mask = prepared["target_mask"]
     targets = prepared["target_ids"][mask]

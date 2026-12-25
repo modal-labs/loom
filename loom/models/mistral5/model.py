@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
-from loom.layers.context import DecoderContext, contiguous_context
 from loom.layers.linear import Linear, LoRALinear
 
 from ..base import run_layer
@@ -20,10 +19,9 @@ from .moe import DenseMLP, ShortcutMoE
 from .residual import Connection, Readout
 
 if TYPE_CHECKING:
-    from loom.engine import PackedDocuments
     from loom.flops import FlopBatch, FlopCount
+    from loom.layers.context import TokenLayout
     from loom.multimodal import ImageBatch
-    from loom.parallelism import ContextShard
     from loom.train import TrainingConfig
 
 
@@ -50,16 +48,15 @@ class Layer(nn.Module):
     def forward(
         self,
         streams: Tensor,
-        packed: PackedDocuments | None,
-        layout: DecoderContext,
+        layout: TokenLayout,
         routes: LayerRouting,
     ) -> Tensor:
         x = self.attention_norm(self.attention_connection(streams))
         if isinstance(self.attention, GatedDeltaProduct):
-            update = self.attention(x, packed=packed, context_parallel=layout.shard)
+            update = self.attention(x, layout)
         else:
-            rows, cp = layout.attention_input(x)
-            update = layout.to_contiguous(self.attention(rows, packed, cp))
+            rows, attention_layout = layout.attention_input(x)
+            update = layout.to_contiguous(self.attention(rows, attention_layout))
         mixed = self.attention_connection.write(streams, update)
         if self.mlp is None:
             return mixed
@@ -117,20 +114,15 @@ class Mistral5(RoutedModel):
             if isinstance(module, DenseMLP):
                 module.save_preactivation = self._save_preactivation
 
-    def forward_hidden(
-        self,
-        input_ids: Tensor,
-        *,
-        packed: PackedDocuments | None = None,
-        context_parallel: ContextShard | None = None,
-        images: ImageBatch | None = None,
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
-        layout = contiguous_context(context_parallel)
+        layout = layout.contiguous()
         x = layout.inject(self.tok_embeddings(layout.to_contiguous(input_ids)), images)
         streams = x.unsqueeze(-2).expand(*x.shape[:-1], 3, x.size(-1)).contiguous()
         for layer in self.decoder_layers():
             streams = run_layer(
-                self.checkpointing, layer, streams, packed, layout, LayerRouting()
+                self.checkpointing, layer, streams, layout, LayerRouting()
             )
         return layout.restore(self.norm(self.wide_residual_readout(streams)))
 

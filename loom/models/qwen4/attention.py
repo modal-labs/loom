@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
-from loom.kernels.attention.cp.gather import gather_kv, query_regions
+from loom.kernels.attention.cp.gather import gather_kv
 from loom.kernels.attention.qsa.select import prepare_index, select_groups
 
 from ..qwen3_5.attention import GatedAttention, rotary_tables
@@ -19,8 +19,7 @@ from ..qwen3_5.attention import GatedAttention, rotary_tables
 if TYPE_CHECKING:
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-    from loom.engine import PackedDocuments
-    from loom.parallelism import ContextShard
+    from loom.layers.context import TokenLayout
 
 
 type Lengths = tuple[tuple[int, int], ...]
@@ -59,16 +58,16 @@ class Attention(GatedAttention):
         self,
         x: Tensor,
         rotary: tuple[Tensor, Tensor],
-        packed: PackedDocuments | None,
-        cp: ContextShard | None,
+        layout: TokenLayout,
         image_positions: Tensor | None = None,
     ) -> Tensor:
         from loom.kernels.attention.qsa.fa4 import attention
 
-        if cp is not None:
-            packed = cp.packed
-        width = cp.global_length if cp is not None else x.size(1)
-        lengths = packed.physical_lengths if packed else (width,)
+        x, attn_layout = layout.attention_input(x)
+        width = (
+            attn_layout.cp.global_length if attn_layout.cp is not None else x.size(1)
+        )
+        lengths = attn_layout.documents.physical_lengths
         q, k, v, gate = self.project(x, rotary)
 
         # Test the same global length on every rank, so that the index key
@@ -91,31 +90,23 @@ class Attention(GatedAttention):
                 )
         pairs = tuple((n, n) for n in lengths)
         regions = None
-        if cp is not None and cp.group.size() > 1:
-            regions = query_regions(
-                cp.widths, cp.group.rank(), cp.sequence_layout, lengths, None
-            )
+        if attn_layout.cp is not None and attn_layout.cp.group.size() > 1:
+            regions = attn_layout.query_regions()
             pairs = tuple(pair for _, runs in regions for pair in runs)
             if index_k is not None:
                 k = torch.cat((k, index_k.unflatten(-1, (k.size(-2), -1))), dim=-1)
             # The packed path copies each document's two visible prefixes
             # straight from the all-gather into varlen FA4 order.
-            views = gather_kv(
+            k, v = gather_kv(
                 k,
                 v,
-                cp.widths,
-                cp.sequence_layout,
+                attn_layout.cp.widths,
+                attn_layout.cp.sequence_layout,
                 tuple(span for span, _ in regions),
-                cp.group,
+                attn_layout.cp.group,
                 fused=True,
-                documents=lengths if len(regions) > 1 and x.size(0) == 1 else None,
+                documents=lengths if len(regions) > 1 else None,
             )
-            if len(views) == 2:
-                k, v = views
-            else:
-                # Multiple unpacked rows share the same two query ranges.
-                k = torch.cat(views[::2], dim=1)
-                v = torch.cat(views[1::2], dim=1)
             if index_k is not None:
                 k, index_k = k.split(
                     (self.head_dim, k.size(-1) - self.head_dim), dim=-1
@@ -129,7 +120,7 @@ class Attention(GatedAttention):
                 image_positions = torch.nn.functional.pad(
                     image_positions, (0, width - image_positions.size(-1))
                 )
-            starts = (
+            origins = (
                 tuple(
                     lo + offset
                     for (lo, _), runs in regions
@@ -140,12 +131,6 @@ class Attention(GatedAttention):
                 if regions is not None
                 else tuple(accumulate(lengths, initial=0))[:-1]
             )
-            origins = tuple(
-                b * image_positions.size(-1) + start
-                for b in range(x.size(0))
-                for start in starts
-            )
-        pairs *= x.size(0)
         flags = None
         longest = max(n for _, n in pairs)
         budget = self.indexer.token_budget // 4
@@ -170,4 +155,4 @@ class Attention(GatedAttention):
                 select_groups(index_q, keys.squeeze(1), flags, pairs, budget)
 
         out = attention(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), pairs, flags)
-        return self.project_output(out, gate)
+        return layout.to_contiguous(self.project_output(out, gate))

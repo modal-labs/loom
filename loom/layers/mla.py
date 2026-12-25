@@ -13,17 +13,16 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.causal import Attention, context_parallel_attention
-from ..kernels.attention.cp.gather import gather_kv, query_regions
+from ..kernels.attention.cp.gather import gather_kv
 from ..kernels.attention.mla_pack import pack_mla_kv
 from ..kernels.attention.sparse.indexer import rotate_hadamard, select_indices
 from ..kernels.attention.sparse.latent_rope import latent_rope
 from ..kernels.attention.sparse.mla import project_heads, sparse_mla
-from ..parallelism import ContextLayout, context_documents
+from ..parallelism import ContextLayout
 from .linear import Linear, linear_flops
 
 if TYPE_CHECKING:
-    from ..engine import PackedDocuments
-    from ..parallelism import ContextShard
+    from .context import TokenLayout
 
 
 class MLAConfig(Protocol):
@@ -343,20 +342,18 @@ class MLA(nn.Module):
     def forward(
         self,
         x: Tensor,
-        packed: PackedDocuments | None = None,
-        cp: ContextShard | None = None,
+        layout: TokenLayout,
         indices: Tensor | None = None,
         *,
         rotary: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
-        out, indices, _ = self.forward_with_kv(x, packed, cp, indices, rotary=rotary)
+        out, indices, _ = self.forward_with_kv(x, layout, indices, rotary=rotary)
         return out, indices
 
     def forward_with_kv(
         self,
         x: Tensor,
-        packed: PackedDocuments | None = None,
-        cp: ContextShard | None = None,
+        layout: TokenLayout,
         indices: Tensor | None = None,
         *,
         prefix_kv: Tensor | None = None,
@@ -375,16 +372,10 @@ class MLA(nn.Module):
             raise ValueError(
                 "A KV prefix requires sparse indices and a positive window"
             )
-        batch, local, _ = x.shape
-        packed = context_documents(x, packed, cp)
+        layout.validate(x)
+        local = x.size(1)
         if self.rope is not None and rotary is None:
-            if cp is not None:
-                pos = cp.position_ids
-            elif packed is not None:
-                pos = packed.position_ids
-            else:
-                pos = torch.arange(local, device=x.device).expand(batch, -1)
-            rotary = self._rotary(pos)
+            rotary = self._rotary(layout.position_ids)
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
         q = self.q_b_proj(qr).reshape(-1, self.heads, self.nope + self.extra)
@@ -396,11 +387,11 @@ class MLA(nn.Module):
                 q = latent_rope(q, rotary)
                 k_extra = latent_rope(k_extra, rotary)
             out = context_parallel_attention(
-                q.view(batch, local, self.heads, -1),
+                q.view(1, local, self.heads, -1),
                 k.unsqueeze(2),
                 k_extra.unsqueeze(2),
-                group=cp.group if cp is not None else None,
-                packed=packed,
+                group=layout.cp.group if layout.cp is not None else None,
+                packed=layout.documents,
                 scaling=self.scale,
                 latent_attention=self._dense_attention,
             )
@@ -414,65 +405,59 @@ class MLA(nn.Module):
             kv = latent_rope(kv, rotary)
 
         local_kv = kv
-        docs = packed.physical_lengths if packed is not None else None
+        docs = layout.documents.physical_lengths
         # Reuse the indexer's side of the CP exchange for the earlier pass.
         keys = prefix_kv if prefix_kv is not None else kv[..., :0].detach()
         if indices is None:
             if self.indexer is None:
                 raise ValueError("A shared-index layer requires the previous selection")
             # Every rank must make the same decision about the wire width.
-            longest = max(docs) if docs else cp.global_length if cp else local
-            if longest > self.indexer.topk:
+            if max(docs) > self.indexer.topk:
                 keys = self.indexer.keys(x, rotary)
 
         zigzag = False
-        if cp is not None and cp.group.size() > 1:
-            lengths = cp.widths
+        if layout.cp is not None and layout.cp.group.size() > 1:
             # Keep just the documents seen by this rank and their causal
             # prefixes. Deterministic dKV workspace scales with this span.
-            regions = query_regions(
-                lengths, cp.group.rank(), cp.sequence_layout, docs, None
-            )
+            regions = layout.query_regions()
             pairs = tuple(pair for _, runs in regions for pair in runs)
             spans = tuple(span for span, _ in regions)
-            zigzag = cp.sequence_layout == ContextLayout.ZIGZAG
+            zigzag = layout.cp.sequence_layout == ContextLayout.ZIGZAG
             if zigzag:
                 # The late prefix contains the entire early one. Packed
                 # gather_kv needs a span per run, so leave early spans empty.
-                spans = (
-                    tuple((lo, hi if i % 2 else lo) for i, (lo, hi) in enumerate(spans))
-                    if docs
-                    else spans[1:]
+                spans = tuple(
+                    (lo, hi if i % 2 else lo) for i, (lo, hi) in enumerate(spans)
                 )
             kv, keys = gather_kv(
                 kv.unsqueeze(2),
                 keys.unsqueeze(2),
-                lengths,
-                cp.sequence_layout,
+                layout.cp.widths,
+                layout.cp.sequence_layout,
                 spans,
-                cp.group,
+                layout.cp.group,
                 fused=True,
                 documents=docs if zigzag else None,
             )
             kv, keys = kv.squeeze(2), keys.squeeze(2)
         else:
-            pairs = tuple((n, n) for n in (docs or (local,)))
+            pairs = tuple((n, n) for n in docs)
         if indices is None:
             assert self.indexer is not None
-            indices = self.indexer(x, qr, keys, rotary, pairs * batch, zigzag=zigzag)
+            indices = self.indexer(x, qr, keys, rotary, pairs, zigzag=zigzag)
         selected = indices
         kv = kv.flatten(0, 1)
         if prefix_kv is not None:
             # Keep the fixed-width window first so packing a longer document
             # cannot shift the selected keys within a softmax tile.
-            current = _window_indices(x, pairs * batch, zigzag, window, kv.size(0))
+            current = _window_indices(x, pairs, zigzag, window, kv.size(0))
             selected = torch.cat((current, indices), dim=1)
             kv = torch.cat((keys.flatten(0, 1), kv))
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
         out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale)
-        projected = project_heads(out, wv.mT).view(batch, local, -1)
+        projected = project_heads(out, wv.mT).view(1, local, -1)
         return self._output(x, projected), indices, local_kv
 
     def _output(self, x: Tensor, projected: Tensor) -> Tensor:
