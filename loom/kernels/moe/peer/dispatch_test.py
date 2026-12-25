@@ -76,8 +76,8 @@ def test_staged_gate_replays_changing_routes_and_offsets(
         bank = prepare_weight(packed)
     if fmt == DType.MXFP8:
         bias = torch.randn((e, n), device=x.device, dtype=x.dtype)
-        # RNE rounds 464 to the top finite code, then raises the scale above it.
-        x[0, 0], x[1, -1] = 464, 466
+        # Dispatch and the local cast must agree on both sides of the scale boundary.
+        x[0, 0], x[1, -1] = 448, 450
     else:
         bias = None
     width = 32

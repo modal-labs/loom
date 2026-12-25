@@ -48,16 +48,6 @@ def _decode_pair(q: Int32, scale: Int32, fmt: str, pair: int) -> Int32:
     )
 
 
-def _scale_pair(mx: Int32) -> Int32:
-    # BF16 magnitude plus 23 carries at mantissa > 104 (464).
-    return packed_op(
-        "{ .reg .b32 x; and.b32 x,$1,0x7fff7fff; add.u32 x,x,0x00170017;"
-        " and.b32 x,x,0xff80ff80; .reg .b32 clamp; mov.b32 clamp,0x04000400; max.bf16x2 x,x,clamp;"
-        " sub.u32 $0,x,0x04000400; }",
-        mx,
-    )
-
-
 def _nan_flags(a: Int32, b: Int32, d: Int32, e: Int32) -> Int32:
     return packed_op(
         "{ .reg .b32 x,y; max.NaN.xorsign.abs.bf16x2 x,$1,$2;"
@@ -85,9 +75,10 @@ def _store_rne(
     live: Int32,
     mx: c.Constexpr,
 ) -> None:
-    power = _scale_pair(peak)
-    inv = Int32(0x7F007F00) - power
-    byte = (power >> 7) >> (lane * 16)
+    lo = mx_scale(peak & 0x7FFF)
+    hi = mx_scale((peak >> 16) & 0x7FFF)
+    inv = ((254 - lo) << 7) | ((254 - hi) << 23)
+    byte = lo if lane == 0 else hi
     if c.const_expr(mx):
         # Preserve MX NaN scale bytes and turn infinite coefficients into NaNs.
         mask = Int32(0)
@@ -124,13 +115,12 @@ def _store_sr(
     noise: cute.Tensor,
     pair: c.Constexpr,
 ) -> None:
-    # SR sees the FP32 product before BF16 rounding and needs a finite
-    # upper neighbor. Grow the scale above 448, not the RNE midpoint 464.
+    # SR sees the FP32 product before BF16 rounding.
     values = cute.recast_tensor(x, c.BFloat16)
     for j in c.range_constexpr(2):
         mag = ((peak >> (16 * j)) & 0x7FFF) << 16
         maximum = mag.bitcast(Float32) * abs(outer)
-        byte = mx_scale(maximum.bitcast(Int32), True, 23)
+        byte = mx_scale(maximum.bitcast(Int32), 23)
         inv = Int32((254 - byte) << 23).bitcast(Float32)
         if lane == j:
             view(osf, dst + j * 16, 1)[0] = c.Uint8(byte)

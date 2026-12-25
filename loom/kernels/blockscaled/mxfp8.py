@@ -32,12 +32,11 @@ def clean_pair(x: Int32) -> Int32:
 
 
 @cute.jit
-def mx_scale(peak: Int32, sr: c.Constexpr, mantissa: c.Constexpr = 7) -> Int32:
-    # Round to nearest accepts the midpoint 464. SR needs a finite upper
-    # neighbor so the scale must grow as soon as the peak exceeds 448.
-    # The distances from 512 are 4/16 (SR) and 3/16 (RNE) of a binade.
-    carry = (4 if c.const_expr(sr) else 3) << (mantissa - 4)
-    return max(0, ((peak + (carry - 1)) >> mantissa) - 8)
+def mx_scale(peak: Int32, mantissa: c.Constexpr = 7) -> Int32:
+    # ceil(log2(amax / 448)) in E8M0. Carry only above 448 / 256 = 1.75.
+    # Reserve byte zero for all-zero blocks, keeping nonzero scales normal.
+    carry = (1 << (mantissa - 2)) - 1
+    return max(Int32(peak != 0), ((peak + carry) >> mantissa) - 8)
 
 
 @cute.jit
@@ -152,7 +151,7 @@ def _cast_activation(
             peak = packed_max(peak, cute.arch.shuffle_sync_bfly(peak, offset=1))
             # Floating max ignores a NaN when only one half is NaN.
             peak = packed_max(peak, cute.arch.prmt(peak, peak, 0x1032))
-            byte = mx_scale(peak & 0x7FFF, sr)
+            byte = mx_scale(peak & 0x7FFF)
             if row + i * step < end:
                 if lane % 2 == 0:
                     off = sf_offset(hrow + i * step, col // 32, k // 32)
@@ -177,8 +176,8 @@ def _cast_activation(
                 peak = packed_max(
                     peak, cute.arch.shuffle_sync_bfly(peak, offset=1 << bit)
                 )
-            lo = mx_scale(peak & 0x7FFF, sr)
-            hi = mx_scale((peak >> 16) & 0x7FFF, sr)
+            lo = mx_scale(peak & 0x7FFF)
+            hi = mx_scale((peak >> 16) & 0x7FFF)
             inv[j] = ((254 - lo) << 7) | ((254 - hi) << 23)
             if group == j:
                 scale_lo, scale_hi = lo, hi

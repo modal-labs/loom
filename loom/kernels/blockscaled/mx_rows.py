@@ -47,7 +47,7 @@ def _cast_mx(buffers: tuple, config: c.Constexpr, threads: c.Constexpr) -> None:
                 mx = packed_op("max.u16x2 $0,$1,$2;", mx, pairs[j] & 0x7FFF7FFF)
             peak = max(mx & 0x7FFF, mx >> 16)
         if c.const_expr(fp8):
-            scale = mx_scale(peak, False)
+            scale = mx_scale(peak)
             inv = ((254 - scale) << 7) * 0x10001
             codes = cute.make_rmem_tensor(8, Int32)
             for j in c.range_constexpr(8):

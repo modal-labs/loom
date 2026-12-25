@@ -123,11 +123,11 @@ def test_stochastic_rounding_neighbors_and_replay(device: str) -> None:
     )
     ref = BlockScaledTensor.quantize(x, DType.MXFP8)
     assert not ref.requires_grad
-    assert (ref.scales == 127).all() and (ref.dequantize() == 448).all()
+    assert (ref.scales == 128).all() and (ref.dequantize() == 448).all()
     draws = RoundingKey(91, device).draws(RoundingStream.ADJOINT_WEIGHT)
     stoch = BlockScaledTensor.quantize(x, DType.MXFP8, rounding=draws)
     _same_storage(stoch, BlockScaledTensor.quantize(x, DType.MXFP8, rounding=draws))
-    assert (stoch.scales == 128).all()
+    assert torch.equal(stoch.scales, ref.scales)
     y = stoch.dequantize(dtype=torch.float16)
     assert ((y == 448) | (y == 480)).all()
     assert (y == 480).float().mean().item() == pytest.approx(0.25, abs=0.01)

@@ -24,15 +24,11 @@ def decode_e8m0(code: tl.tensor, value: tl.tensor = None) -> tl.tensor:
 
 
 @triton.jit
-def mxfp8_exponent(magnitude: tl.tensor, STOCHASTIC: tl.constexpr) -> tl.tensor:
-    # Input is the absolute maximum as FP32 bits.
-    # RNE maps 464 to 448. Stochastic rounding needs both neighbors finite.
-    limit: tl.constexpr = 0x600000 if STOCHASTIC else 0x680000
-    # Adding the complement carries into the exponent precisely when the
-    # mantissa exceeds the limit. Even a carry from exponent 255 gives 121.
-    carry: tl.constexpr = 0x7FFFFF - limit
-    exponent = ((magnitude.to(tl.uint32) + carry) >> 23).to(tl.int32)
-    return tl.maximum(-127, exponent - 135)
+def mxfp8_exponent(magnitude: tl.tensor) -> tl.tensor:
+    # Compute ceil(log2(amax / 448)) from the absolute maximum's FP32 bits.
+    # Add a carry only when the mantissa exceeds that of 448 (0x600000).
+    exponent = ((magnitude.to(tl.uint32) + 0x1FFFFF) >> 23).to(tl.int32)
+    return tl.where(magnitude == 0, -127, tl.maximum(-126, exponent - 135))
 
 
 @triton.jit

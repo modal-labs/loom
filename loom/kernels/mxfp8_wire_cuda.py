@@ -27,7 +27,7 @@ def pack_mxfp8_wire(
     mag = tl.abs(v).to(tl.int32, bitcast=True)
     finite = mag < 0x7F800000
     maximum = tl.max(tl.where(finite, mag, 0).reshape(BLOCK // 32, 32), axis=1)
-    scale = mxfp8_exponent(maximum, True) + 127
+    scale = mxfp8_exponent(maximum) + 127
     inv = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     z = (v.reshape(BLOCK // 32, 32) * inv[:, None]).reshape(BLOCK)
     if NATIVE_SR:

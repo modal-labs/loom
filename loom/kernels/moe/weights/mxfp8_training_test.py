@@ -19,7 +19,7 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     blocks = padded.reshape(padded.size(0) // rows, rows, padded.size(1) // cols, cols)
     amax = blocks.abs().amax((1, 3), keepdim=True)
     mantissa, exponent = torch.frexp(amax)
-    e = (exponent - 9 + (mantissa > 464 / 512)).clamp(-127, 127)
+    e = (exponent - 9 + (mantissa > 448 / 512)).clamp(-126, 127)
     scale = torch.where(amax > 0, torch.exp2(e.float()), 1)
     return (
         (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
@@ -106,7 +106,7 @@ def test_stochastic_gradient_casts_replay_independently() -> None:
     x = torch.eye(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = x.detach().repeat(2, 1, 1).requires_grad_()
     cu = torch.tensor([0, 0, len(x)], device=x.device, dtype=torch.int32)
-    # RNE rounds 456 to 448. SR needs a larger scale to also represent 480.
+    # At scale two, 456 rounds stochastically to 448 or 480.
     dy = torch.full_like(x, 456.0)
 
     def gradients(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -205,7 +205,7 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
-    w[0, 0, 0], w[0, 0, 32] = 464, -465  # Last RNE midpoint and next scale.
+    w[0, 0, 0], w[0, 0, 32] = 448, -449  # Last finite code and next scale.
     q, s, st = convert(w, MXFP8Buffers.empty(w.shape, w.device, adjoint=True))
     assert st is not None
     recast, scales, _ = convert(w.mT, MXFP8Buffers.empty(w.mT.shape, w.mT.device))

@@ -42,7 +42,7 @@ def _save_preact_mxfp8(
     a = g.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     b = u.to(tl.bfloat16).to(tl.uint16, bitcast=True).reshape(TILE // 16, 16)
     maximum = tl.max(tl.maximum(a & 0x7FFF, b & 0x7FFF), 1).to(tl.int32)
-    power = mxfp8_exponent(maximum << 16, False)
+    power = mxfp8_exponent(maximum << 16)
     if cuda_capability_geq(10):
         inv = ((127 - power) << 7).to(tl.uint16)
         codes = _encode_pairs(a, b, inv[:, None])
@@ -135,7 +135,7 @@ def _gated_mxfp8_backward(
         dg.to(tl.uint16, bitcast=True) & 0x7FFF, du.to(tl.uint16, bitcast=True) & 0x7FFF
     )
     maximum = tl.max(mag.reshape(ROWS, COLS // 16, 16), 2).to(tl.int32)
-    power = mxfp8_exponent(maximum << 16, rounding is not None)
+    power = mxfp8_exponent(maximum << 16)
     inv = ((127 - power) << 7).to(tl.uint16)
     a = dg.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
     b = du.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)

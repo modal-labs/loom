@@ -71,9 +71,7 @@ def encode_rows(
         if dst.format == DType.MXFP4:
             power = exponent - 3
         else:
-            # RNE maps 464 to 448. SR needs both neighbors to be finite.
-            limit = 448 if draws is not None else 464
-            power = exponent - 9 + (mantissa > limit / 512)
+            power = (exponent - 9 + (mantissa > 448 / 512)).clamp_min(-126)
         power = torch.where(peak == 0, -127, power.clamp(-127, 127))
         scale = (power + 127).to(torch.uint8)
         z = torch.ldexp(blocks, -power)
