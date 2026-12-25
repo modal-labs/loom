@@ -634,7 +634,7 @@ def cast_mxfp8_rows(
         raise ValueError("Expected one int64 source slot per output row")
     q = torch.empty((m, padded_width), device=x.device, dtype=torch.float8_e4m3fn)
     key, stream_id = (
-        rounding.kernel_args(x.numel(), x.device) if rounding is not None else (None, 0)
+        rounding.kernel_args(x.device) if rounding is not None else (None, 0)
     )
     _dispatch(
         _launch_mxfp8,

@@ -58,14 +58,14 @@ def test_weight_stochastic_rounding_replay_and_probability() -> None:
     bank = _weight_operand(PackedWeight(DType.NVFP4, values, scales, outer))
     key = RoundingKey(0xA987654398765432, "cuda", rank=13)
     stream = RoundingStream.ADJOINT_WEIGHT
-    first = cast_weight_transpose(bank, outer, rounding=key.draws(k * n, stream))
+    first = cast_weight_transpose(bank, outer, rounding=key.draws(stream))
     second = cast_weight_transpose(
-        bank, outer, rounding=key.site("other").draws(k * n, stream)
+        bank, outer, rounding=key.site("other").draws(stream)
     )
     assert not torch.equal(
         first.qdata.view(torch.uint8), second.qdata.view(torch.uint8)
     )
-    replay = cast_weight_transpose(bank, outer, rounding=key.draws(k * n, stream))
+    replay = cast_weight_transpose(bank, outer, rounding=key.draws(stream))
     assert torch.equal(first.qdata.view(torch.uint8), replay.qdata.view(torch.uint8))
     assert torch.equal(first.scale.view(torch.uint8), replay.scale.view(torch.uint8))
     exp = unpack_scale_blocked_to_2d(first.scale.view(torch.uint8), k, n // 32)
@@ -91,7 +91,7 @@ def test_stochastic_adjoint_uses_covering_scale_and_replays_in_cuda_graph() -> N
     scales = torch.ones((1, n, k // 16), device="cuda").to(torch.float8_e4m3fn)
     outer = torch.tensor([456.0], device="cuda")
     bank = _weight_operand(PackedWeight(DType.NVFP4, values, scales, outer))
-    rounding = RoundingKey(47321, "cuda").draws(k * n, RoundingStream.ADJOINT_WEIGHT)
+    rounding = RoundingKey(47321, "cuda").draws(RoundingStream.ADJOINT_WEIGHT)
     nearest = cast_weight_transpose(bank, outer)
     assert (nearest.qdata.float() == 448).all()
     assert (
@@ -130,7 +130,7 @@ def test_adjoint_packed_philox_words_match_cute_cast(n: int, k: int) -> None:
     outer = torch.tensor([1.0625, 1.03125, 2.125], device="cuda")
     bank = PackedWeight(DType.NVFP4, values, scales, outer)
     rounding = RoundingKey(0xFEDCBA9876543210, "cuda", rank=3).draws(
-        e * k * n, RoundingStream.ADJOINT_WEIGHT
+        RoundingStream.ADJOINT_WEIGHT
     )
     actual = cast_weight_transpose(_weight_operand(bank), outer, rounding=rounding)
 
@@ -177,6 +177,6 @@ def test_replica_rounding_uses_both_halves_of_the_owner_key() -> None:
     expected = cast_weight_transpose(
         _weight_operand(single),
         single.expert_scales,
-        rounding=RoundingDraws(keys[1:], 0, w.numel()),
+        rounding=RoundingDraws(keys[1:], 0),
     )
     assert torch.equal(guest, expected.qdata[0].view(torch.uint8))

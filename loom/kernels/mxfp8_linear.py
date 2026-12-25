@@ -61,8 +61,7 @@ def _cast(
     padded = triton.cdiv(m, 32) * 32
     state = None
     if key is not None:
-        count = padded * k * (horizontal + vertical)
-        state = key.draws(count, RoundingStream.LINEAR_DY).kernel_args(count, x.device)
+        state = key.draws(RoundingStream.LINEAR_DY).kernel_args(x.device)
 
     def buffers(rows: int, cols: int) -> tuple[Tensor, Tensor]:
         q = torch.empty((padded, k), device=x.device, dtype=torch.float8_e4m3fn)

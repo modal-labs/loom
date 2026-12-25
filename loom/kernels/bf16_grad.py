@@ -99,7 +99,7 @@ def accumulate_bf16(
         _accumulate[(triton.cdiv(n, block),)](
             grad,
             out,
-            rounding.kernel_args(n, grad.device),
+            rounding.kernel_args(grad.device),
             n,
             tuple(grad.shape)
             if not (grad.is_contiguous() and out.is_contiguous())

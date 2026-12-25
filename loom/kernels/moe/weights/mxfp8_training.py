@@ -155,8 +155,7 @@ def _activation_parts(
     qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
     state = None
     if key is not None:
-        draws = blocks * 32 * k * (horizontal + vertical)
-        state = key.draws(draws, RoundingStream.EXPERT_DY).kernel_args(draws, x.device)
+        state = key.draws(RoundingStream.EXPERT_DY).kernel_args(x.device)
     _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](
         x,
         cu,

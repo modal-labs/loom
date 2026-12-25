@@ -64,23 +64,21 @@ def _stream_ids(name: str, rank: int) -> dict[RoundingStream, int]:
 class RoundingDraws:
     seed: Tensor
     stream_id: int
-    num_values: int
 
-    def kernel_args(self, n: int, device: torch.device) -> tuple[Tensor, int]:
-        if self.num_values != n or self.seed.device != device:
-            raise ValueError("rounding draws must match the input size and device")
+    def kernel_args(self, device: torch.device) -> tuple[Tensor, int]:
+        if self.seed.device != device:
+            raise ValueError("rounding draws must be on the input device")
         self.seed.record_stream(torch.cuda.current_stream(device))
         return self.seed, self.stream_id
 
     def uniform(self, shape: tuple[int, ...]) -> Tensor:
         """CPU reference, one word per element in logical order."""
-        if prod(shape) != self.num_values or self.seed.device.type != "cpu":
-            raise ValueError("expected CPU draws of the requested size")
+        if self.seed.device.type != "cpu":
+            raise ValueError("expected CPU draws")
+        n = prod(shape)
         seed = int(self.seed.item()) ^ self.stream_id
         mask = (1 << 32) - 1
-        block = torch.arange(
-            (self.num_values + 3) // 4, dtype=torch.int64, device="cpu"
-        )
+        block = torch.arange((n + 3) // 4, dtype=torch.int64, device="cpu")
         a, b = block & mask, block >> 32
         c = d = torch.zeros_like(a)
         k0, k1 = seed & mask, (seed >> 32) & mask
@@ -94,7 +92,7 @@ class RoundingDraws:
             )
             k0 = (k0 + 0x9E3779B9) & mask
             k1 = (k1 + 0xBB67AE85) & mask
-        bits = torch.stack((a, b, c, d), dim=1).flatten()[: self.num_values]
+        bits = torch.stack((a, b, c, d), dim=1).flatten()[:n]
         return ((bits >> 8).float() * 2.0**-24).view(shape)
 
 
@@ -171,8 +169,8 @@ class RoundingKey:
         child._ids = _stream_ids(child._name, self._rank)
         return child
 
-    def draws(self, n: int, stream: RoundingStream) -> RoundingDraws:
-        return RoundingDraws(self._input.value, self._ids[stream], n)
+    def draws(self, stream: RoundingStream) -> RoundingDraws:
+        return RoundingDraws(self._input.value, self._ids[stream])
 
 
 def model_rounding_key(model: nn.Module) -> RoundingKey:

@@ -249,7 +249,7 @@ def _return_gate_grad(
 
     route = plan.route
     rounding = (
-        bank.activation_rounding(grad.numel())
+        bank.activation_rounding()
         if scales is None and not isinstance(bank, Tensor)
         else None
     )
@@ -323,7 +323,7 @@ class _PeerGateUp(Function):
             from ...activation.gated_mxfp8_backward import _launch_gated_backward
 
             assert ctx.activation is not None
-            rounding = bank.activation_rounding(saved.numel())
+            rounding = bank.activation_rounding()
             dpre, scales = _launch_gated_backward(
                 saved, saved_scales, dpre, cu, ctx.activation, rounding
             )
@@ -537,11 +537,7 @@ class _PeerDown(Function):
                 bank = ctx.load_bank() if ctx.load_bank is not None else weight
             assert bank is not None
             grad = grad.contiguous()
-            rounding = (
-                None
-                if isinstance(bank, Tensor)
-                else bank.activation_rounding(source.numel() * plan.hidden)
-            )
+            rounding = None if isinstance(bank, Tensor) else bank.activation_rounding()
             if replay:
                 dy, ds = _replay_down_grad(ctx, grad, scores, source, cu, bank, replay)
             else:

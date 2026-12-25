@@ -24,9 +24,7 @@ def _cpu_pack(x: Tensor, key: RoundingKey) -> Tensor:
     z = torch.ldexp(z, -power[..., None]).flatten(1)[:, :n]
     # Each row starts at a Philox block boundary.
     draws = n + (-n % 4)
-    u = key.draws(rows * draws, RoundingStream.GRAD_REDUCE_SCATTER).uniform(
-        (rows, draws)
-    )[:, :n]
+    u = key.draws(RoundingStream.GRAD_REDUCE_SCATTER).uniform((rows, draws))[:, :n]
     _, e = torch.frexp(z.abs())
     unit = torch.exp2((e - 4).clamp_min(-9).float())
     v = z.abs() / unit
@@ -55,9 +53,7 @@ def pack_mxfp8(x: Tensor, *, key: RoundingKey) -> Tensor:
     out = x.new_empty((rows, width), dtype=torch.uint8)
     with torch.cuda.device(x.device):
         native_sr = torch.cuda.get_device_capability(x.device)[0] == 10
-        state = key.draws(x.numel(), RoundingStream.GRAD_REDUCE_SCATTER).kernel_args(
-            x.numel(), x.device
-        )
+        state = key.draws(RoundingStream.GRAD_REDUCE_SCATTER).kernel_args(x.device)
         _pack_mxfp8_wire[(triton.cdiv(n, 1024), rows)](
             x, out, state, n, x.stride(0), width, native_sr, 1024
         )

@@ -309,7 +309,7 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     first, second = operand(0), operand(1)
     assert first.forward_operand is second.forward_operand
     assert operand(1) is second
-    a, b = first.activation_rounding(1), second.activation_rounding(1)
+    a, b = first.activation_rounding(), second.activation_rounding()
     assert a and b and a.stream_id != b.stream_id
 
     weight = bank.gate_up_proj
@@ -318,7 +318,7 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     assert operand(1).forward_operand is not first.forward_operand
     bank.prepare_for_fsdp()
     reloaded = operand(1).for_backward()()
-    draws = reloaded.activation_rounding(1)
+    draws = reloaded.activation_rounding()
     assert draws and draws.stream_id == b.stream_id
     bank.grad_key = None
-    assert operand(1).activation_rounding(1) is None
+    assert operand(1).activation_rounding() is None

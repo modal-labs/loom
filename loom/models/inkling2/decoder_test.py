@@ -170,7 +170,7 @@ def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
         run.reset_mock()
         model.backbone(ids, TokenLayout.from_rows(ids))
         return [
-            bank.activation_rounding(1).stream_id
+            bank.activation_rounding().stream_id
             for call in run.call_args_list
             for bank in call.args[-2:]
         ]
@@ -180,7 +180,7 @@ def test_loop_rounding_matches_unrolled_layers(run: Mock) -> None:
     layers = 2 + 3 * 4 + 2  # Prefix, three passes over the core, suffix.
     key = RoundingKey(0)
     assert actual == [
-        key.site(f"experts.{i}").site(name).draws(1, RoundingStream.EXPERT_DY).stream_id
+        key.site(f"experts.{i}").site(name).draws(RoundingStream.EXPERT_DY).stream_id
         for i in range(layers)
         for name in ("gate_up_proj", "down_proj")
     ]

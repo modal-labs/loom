@@ -329,7 +329,7 @@ def cast_weight_transpose(
     elif rounding is not None:
         if not nv:
             raise ValueError("only NVFP4 uses stochastic weight rounding")
-        key, stream_id = rounding.kernel_args(e * k * n, device)
+        key, stream_id = rounding.kernel_args(device)
     if nv:
         stream = torch.cuda.current_stream(device)
         for tensor in (q, sf, expert_scales, replica_rounding):

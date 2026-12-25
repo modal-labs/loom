@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from math import prod
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
@@ -192,7 +191,7 @@ class _NativeProjection(Function):
         if not grad.size(0):
             return grad.new_empty((0, ctx.input_width)), None, None, None
         bank = ctx.load_bank()
-        rounding = bank.activation_rounding(grad.numel())
+        rounding = bank.activation_rounding()
         dx = _project(grad, cu, bank.materialize_adjoint(cu=cu), rounding=rounding)
         return dx, None, None, None
 
@@ -208,10 +207,10 @@ class _NativeWeight:
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
     native_blockscaled = True
 
-    def activation_rounding(self, n: int) -> RoundingDraws | None:
+    def activation_rounding(self) -> RoundingDraws | None:
         if self.grad_key is None:
             return None
-        return self.grad_key.draws(n, RoundingStream.EXPERT_DY)
+        return self.grad_key.draws(RoundingStream.EXPERT_DY)
 
     def for_backward(self) -> Callable[[], Self]:
         """Keep resident operands, or reload from the owning module after FSDP gathers."""
@@ -289,7 +288,7 @@ class NativeNVFP4Weight(_NativeWeight):
 
     def adjoint_rounding(self) -> RoundingDraws:
         assert self.grad_key is not None
-        return self.grad_key.draws(prod(self.shape), RoundingStream.ADJOINT_WEIGHT)
+        return self.grad_key.draws(RoundingStream.ADJOINT_WEIGHT)
 
     @torch.no_grad()
     def materialize_adjoint(self, *, cu: Tensor | None = None) -> BlockScaledOperand:
@@ -354,7 +353,7 @@ class LocalGateActivation(Function):
 
         pre, scales, cu, inverse = ctx.saved_tensors
         bank = ctx.load_bank()
-        rounding = bank.activation_rounding(pre.numel())
+        rounding = bank.activation_rounding()
         codes, sf = _launch_gated_backward(
             pre, scales, grad, cu, ctx.activation, rounding
         )

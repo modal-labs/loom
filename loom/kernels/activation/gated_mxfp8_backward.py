@@ -264,9 +264,7 @@ def _launch_gated_backward(
         )
     # One 32-element block corresponds to 16 columns of the upstream gradient.
     scales = _scale_buffer(grad, cu, 16)
-    rounding_args = (
-        None if rounding is None else rounding.kernel_args(pre.numel(), pre.device)
-    )
+    rounding_args = None if rounding is None else rounding.kernel_args(pre.device)
     codes = torch.empty_like(pre, dtype=torch.float8_e4m3fn)
     dg, du = deltas or (None, None)
     rows, width = grad.shape
