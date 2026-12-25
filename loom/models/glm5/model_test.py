@@ -387,7 +387,7 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     )
     monkeypatch.setattr(
         "loom.kernels.moe.weights.blockscaled._weight_operand",
-        lambda bank, *, padding: Mock(qdata=bank.blocks),
+        lambda bank, *, padding: Mock(qdata=bank.blocks, scale=bank.scales.clone()),
     )
     bank = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
     bank.grad_key = RoundingKey(3)
@@ -409,6 +409,17 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     assert isinstance(weight, BlockScaledTensor)
     weight.scales.zero_()
     assert operand(1).forward_operand is not first.forward_operand
+
+    updated = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
+    updated.gate_up_proj_scales.fill_(127)
+    bank.load_state_dict(updated.state_dict())
+    for visit in (0, 1):
+        assert operand(visit).forward_operand.scale.eq(127).all()
+    updated.gate_up_proj_scales.fill_(130)
+    weight.copy_(updated.gate_up_proj)
+    for visit in (0, 1):
+        assert operand(visit).forward_operand.scale.eq(130).all()
+
     bank.prepare_for_fsdp()
     reloaded = operand(1).for_backward()()
     draws = reloaded.activation_rounding()
