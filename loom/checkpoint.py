@@ -21,6 +21,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -656,6 +657,7 @@ def _stage_adapter(
     optimizer_state: bool = False,
 ) -> Callable[[], None]:
     """Read and validate a snapshot before replacing any live state."""
+    from safetensors import safe_open
     from safetensors.torch import load_file
 
     if isinstance(source, LoRASnapshot):
@@ -672,10 +674,20 @@ def _stage_adapter(
             raise ValueError("Expected exactly one PEFT or Loom adapter config")
         files = matches[0]
         actual = json.loads((directory / files[0]).read_text())
-        state = load_file(directory / files[1])
-        saved = None
-        if optimizer_state and (directory / _OPTIMIZER_FILE).is_file():
-            saved = load_file(directory / _OPTIMIZER_FILE)
+        weights = directory / files[1]
+        moments = directory / _OPTIMIZER_FILE
+        if optimizer_state and moments.is_file():
+            # _write_snapshot replaces weights before publishing new moments.
+            # Keep the inode alive until both files are open to prevent reuse.
+            with weights.open("rb") as original:
+                state = load_file(weights)
+                with safe_open(moments, framework="pt") as reader:
+                    if not os.path.samefile(original.fileno(), weights):
+                        raise RuntimeError("Adapter checkpoint changed during load")
+                    saved = {k: reader.get_tensor(k) for k in reader.keys()}
+        else:
+            state = load_file(weights)
+            saved = None
 
     slot = None
     requested = None

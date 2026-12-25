@@ -251,6 +251,39 @@ def _random_step(
     optimizer.zero_grad()
 
 
+def test_restore_rejects_weights_replaced_before_reading_adam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loom.layers import LoRALinear
+
+    layer = LoRALinear(torch.nn.Linear(4, 4), rank=2)
+    model = torch.nn.Sequential(layer)
+    params = [*layer.lora_A.parameters(), *layer.lora_B.parameters()]
+    optimizer = MasterAdamW(params, lr=0.01)
+    _random_step(optimizer, params, 1)
+    save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
+    _random_step(optimizer, params, 2)
+    weight = layer.lora_B.weight
+    before = weight.detach().clone()
+    history = optimizer.state[weight]
+    weight.grad = torch.ones_like(weight)
+    load = safetensors.load_file
+
+    def load_and_publish(path: Path) -> dict[str, torch.Tensor]:
+        tensors = load(path)
+        if path.name == "adapter_model.safetensors":
+            # Publish step 2 after the reader has opened the weights from step 1.
+            save_adapter(model, tmp_path, optimizer=optimizer, **BASE)
+        return tensors
+
+    monkeypatch.setattr(safetensors, "load_file", load_and_publish)
+    with pytest.raises(RuntimeError, match="changed during"):
+        load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
+    assert torch.equal(weight, before)
+    assert optimizer.state[weight] is history
+    assert weight.grad is not None
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_saved_optimizer_state_resumes_fp32_masters(
     tmp_path: Path, device: str
