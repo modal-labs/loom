@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from importlib import import_module
 from inspect import signature
 from pathlib import Path
-from typing import Any
 
 import torch
 from torch import nn
@@ -109,8 +108,6 @@ def build_model(
     configure_context_parallel() and accept a per-document zigzag context_parallel
     shard in forward.
     """
-    if parallelism is not None:
-        parallelism.validate_runtime()
     preset = PRESETS.get(name)
     configs = ()
     if max_lora_rank is not None:
@@ -137,12 +134,8 @@ def build_model(
             raise ValueError(
                 "lora_adapters specifies rank, count and targets for each slot"
             )
-        defaults: dict[str, Any] = (
-            {"train_mlp": preset.supports_mlp_lora} if preset else {}
-        )
         configs = tuple(
-            c if isinstance(c, LoRAConfig) else LoRAConfig(**{**defaults, **c})
-            for c in lora_adapters
+            c if isinstance(c, LoRAConfig) else LoRAConfig(**c) for c in lora_adapters
         )
         num_adapters = len(configs)
         lora_rank = max(c.rank for c in configs)

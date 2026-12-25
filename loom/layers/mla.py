@@ -22,6 +22,7 @@ from ..parallelism import ContextLayout
 from .linear import Linear, linear_flops
 
 if TYPE_CHECKING:
+    from ..numerics import DType
     from .context import TokenLayout
 
 
@@ -137,20 +138,22 @@ def _window_indices(
 
 
 class _Indexer(nn.Module):
-    def __init__(self, config: MLAConfig) -> None:
+    def __init__(self, config: MLAConfig, weight_format: DType | None = None) -> None:
         super().__init__()
         self.heads = config.index_n_heads
         self.width = config.index_head_dim
         self.topk = config.index_topk
         self.pool = getattr(config, "index_kpool", 1)
         self.hadamard = getattr(config, "index_hadamard", False)
-        self.wq_b = Linear(config.q_lora_rank, self.heads * self.width, bias=False)
-        self.wk = Linear(config.hidden_size, self.width, bias=False)
+        self.wq_b = Linear(
+            config.q_lora_rank, self.heads * self.width, weight_format=weight_format
+        )
+        self.wk = Linear(config.hidden_size, self.width)
         self.k_norm = nn.LayerNorm(
             self.width, eps=getattr(config, "index_norm_eps", 1e-6)
         )
         self.weights_proj = Linear(
-            config.hidden_size, self.heads, bias=False, fp32_output=self.hadamard
+            config.hidden_size, self.heads, fp32_output=self.hadamard
         )
         if self.pool > 1:
             self.index_kpool_compress_ape = nn.Parameter(
@@ -240,6 +243,7 @@ class MLA(nn.Module):
         *,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        weight_format: DType | None = None,
     ) -> None:
         super().__init__()
         c = config
@@ -261,27 +265,34 @@ class MLA(nn.Module):
                 self.scale *= all_dims**2
                 self.rotary_scale = (1 + gain * rope.get("mscale", 1)) / all_dims
         eps = getattr(c, "mla_norm_eps", 1e-6)
-        self.q_a_proj = Linear(c.hidden_size, c.q_lora_rank, bias=False)
+        self.q_a_proj = Linear(
+            c.hidden_size, c.q_lora_rank, weight_format=weight_format
+        )
         self.q_a_layernorm = nn.RMSNorm(c.q_lora_rank, eps=eps)
         self.q_b_proj = Linear(
-            c.q_lora_rank, self.heads * (self.nope + self.extra), bias=False
+            c.q_lora_rank,
+            self.heads * (self.nope + self.extra),
+            weight_format=weight_format,
         )
         self.kv_a_proj_with_mqa = Linear(
-            c.hidden_size, c.kv_lora_rank + self.extra, bias=False
+            c.hidden_size, c.kv_lora_rank + self.extra, weight_format=weight_format
         )
         self.kv_a_layernorm = nn.RMSNorm(c.kv_lora_rank, eps=eps)
-        self.kv_b_proj = Linear(
-            c.kv_lora_rank, self.heads * (self.nope + self.value), bias=False
+        # Sparse attention consumes the dense KV expansion weight directly.
+        self.kv_b_proj = Linear(c.kv_lora_rank, self.heads * (self.nope + self.value))
+        self.o_proj = Linear(
+            self.heads * self.value, c.hidden_size, weight_format=weight_format
         )
-        self.o_proj = Linear(self.heads * self.value, c.hidden_size, bias=False)
         self.g_proj = (
-            Linear(c.hidden_size, self.heads * self.value, bias=False)
+            Linear(c.hidden_size, self.heads * self.value, weight_format=weight_format)
             if getattr(c, "mla_use_output_gate", False)
             else None
         )
         self.sparse = c.index_topk > 0
         self.indexer = (
-            _Indexer(c) if self.sparse and not _shared(c, layer_idx) else None
+            _Indexer(c, weight_format)
+            if self.sparse and not _shared(c, layer_idx)
+            else None
         )
         if device is not None or dtype is not None:
             self.to(device=device, dtype=dtype)
@@ -345,23 +356,14 @@ class MLA(nn.Module):
         layout: TokenLayout,
         indices: Tensor | None = None,
         *,
-        rotary: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        out, indices, _ = self.forward_with_kv(x, layout, indices, rotary=rotary)
-        return out, indices
-
-    def forward_with_kv(
-        self,
-        x: Tensor,
-        layout: TokenLayout,
-        indices: Tensor | None = None,
-        *,
         prefix_kv: Tensor | None = None,
+        pass_index: int = 0,
         window: int = 0,
         rotary: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        """Return local rotated latents for reuse by another sparse attention pass.
+        """Return the output, selected indices and local rotated KV latents.
 
+        Dense attention returns None for both indices and latents.
         With prefix_kv, attend jointly to the earlier pass's selected keys and
         a causal window of the current pass. Only the local latents need to
         survive between passes, including when the layer is checkpointed.
@@ -377,9 +379,11 @@ class MLA(nn.Module):
         if self.rope is not None and rotary is None:
             rotary = self._rotary(layout.position_ids)
 
-        qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr).reshape(-1, self.heads, self.nope + self.extra)
-        latent = self.kv_a_proj_with_mqa(x)
+        qr = self.q_a_layernorm(self.q_a_proj(x, pass_index=pass_index))
+        q = self.q_b_proj(qr, pass_index=pass_index).reshape(
+            -1, self.heads, self.nope + self.extra
+        )
+        latent = self.kv_a_proj_with_mqa(x, pass_index=pass_index)
         k, k_extra = latent.split((latent.size(-1) - self.extra, self.extra), -1)
         k = self.kv_a_layernorm(k)
         if not self.sparse:
@@ -395,7 +399,7 @@ class MLA(nn.Module):
                 scaling=self.scale,
                 latent_attention=self._dense_attention,
             )
-            return self._output(x, out.flatten(2)), None, None
+            return self._output(x, out.flatten(2), pass_index), None, None
         wk, wv = self.kv_b_proj.weight.unflatten(0, (self.heads, -1)).split(
             (self.nope, self.value), 1
         )
@@ -458,12 +462,12 @@ class MLA(nn.Module):
         )
         out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale)
         projected = project_heads(out, wv.mT).view(1, local, -1)
-        return self._output(x, projected), indices, local_kv
+        return self._output(x, projected, pass_index), indices, local_kv
 
-    def _output(self, x: Tensor, projected: Tensor) -> Tensor:
+    def _output(self, x: Tensor, projected: Tensor, pass_index: int) -> Tensor:
         if self.g_proj is not None:
-            projected = projected * self.g_proj(x).sigmoid()
-        return self.o_proj(projected)
+            projected = projected * self.g_proj(x, pass_index=pass_index).sigmoid()
+        return self.o_proj(projected, pass_index=pass_index)
 
 
 def mla_flops(

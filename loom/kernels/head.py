@@ -49,8 +49,7 @@ class HeadLogprobs(Function):
         # without split-K. Keep the vocabulary stride aligned for both GEMMs.
         vocab = weight.size(0)
         ctx.use_quack = bool(
-            torch.cuda.get_device_capability(inputs.device)[0] >= 9
-            and inputs.size(1) % 8 == 0
+            inputs.size(1) % 8 == 0
             and inputs.is_contiguous()
             and weight.is_contiguous()
             and inputs.storage_offset() % 8 == weight.storage_offset() % 8 == 0

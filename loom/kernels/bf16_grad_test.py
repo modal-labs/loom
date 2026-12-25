@@ -15,11 +15,9 @@ def test_strided_bf16_accumulation(device: str, dtype: torch.dtype) -> None:
     previous = storage[:, ::2]
     previous[1].neg_()
     stream = RoundingStream.GRAD_ACCUMULATION
-    draws = RoundingKey(17).draws(grad.numel(), stream).uniform(grad.shape)
+    draws = RoundingKey(17).draws(stream).uniform(grad.shape)
     expected = signs.cpu()[:, None] * (1 + (draws < 0.25) / 128)
-    result = accumulate_bf16(
-        grad, previous, RoundingKey(17, device).draws(grad.numel(), stream)
-    )
+    result = accumulate_bf16(grad, previous, RoundingKey(17, device).draws(stream))
     assert result is previous
     assert torch.equal(result.cpu(), expected)
     assert (storage[:, 1::2] == 1).all()
@@ -31,7 +29,7 @@ def test_bf16_first_gradient(device: str) -> None:
     bits = torch.tensor([0, -2147483648, 0x7F800000, 0x7F800001], dtype=torch.int32)
     grad = bits.view(torch.float32).to(device)
     key = RoundingKey(7, device)
-    draws = key.draws(grad.numel(), RoundingStream.GRAD_ACCUMULATION)
+    draws = key.draws(RoundingStream.GRAD_ACCUMULATION)
     out = accumulate_bf16(grad, None, draws)
     assert torch.equal(out[:3].view(torch.int16), grad[:3].bfloat16().view(torch.int16))
     assert out[3].isnan()

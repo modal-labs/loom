@@ -7,7 +7,8 @@ import pytest
 import torch
 
 from loom.layers.lora_config import LoRAConfig
-from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
+from loom.models.gpt_oss import GptOss
+from loom.train import TrainingConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -137,7 +138,7 @@ def test_fused_gpt_oss_dense_parity() -> None:
         for layer in fused.decoder_layers():
             layer.mlp.router.bias[:2].add_(3)
     eager = hf_lora_reference(fused)
-    configure_gpt_oss_training(fused, activation_checkpointing=None)
+    fused.configure_training(TrainingConfig(activation_checkpointing=None))
     ids = torch.randint(512, (1, 513), device="cuda")
 
     def run(

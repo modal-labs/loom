@@ -29,6 +29,7 @@ def gated_mlp(
     down: nn.Module,
     *,
     activation: MoEActivation = MoEActivation.SWIGLU,
+    pass_index: int = 0,
     save_preactivation: DType | None = DType.BF16,
 ) -> Tensor:
     """Apply three independent dense projections around a fused SwiGLU.
@@ -52,13 +53,14 @@ def gated_mlp(
             return (gate * (25 * torch.tanh(u.float() / 25))).to(g.dtype)
         return F.silu(g) * u
 
+    kwargs = {"pass_index": pass_index} if pass_index else {}
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
         or not x.numel()
         or torch.is_autocast_enabled("cuda")
     ):
-        return down(activate(gate(x), up(x)))
+        return down(activate(gate(x, **kwargs), up(x, **kwargs)), **kwargs)
 
     from ..kernels.activation.dense_swiglu import SwiGLU
 
@@ -68,13 +70,15 @@ def gated_mlp(
         layer: nn.Module, factors: BF16Adapters | None, low: Tensor | None
     ) -> Tensor:
         if factors is None:
-            return layer(x).reshape(rows.size(0), -1).contiguous()
+            return layer(x, **kwargs).reshape(rows.size(0), -1).contiguous()
         return factors.project(
-            rows, low if low is not None else factors.project_a(rows)
+            rows,
+            low if low is not None else factors.project_a(rows),
+            pass_index=pass_index,
         )
 
-    gate_factors = bf16_adapters(gate, rows.size(0), allow_fp8_block=True)
-    up_factors = bf16_adapters(up, rows.size(0), allow_fp8_block=True)
+    gate_factors = bf16_adapters(gate, rows.size(0), allow_packed=True)
+    up_factors = bf16_adapters(up, rows.size(0), allow_packed=True)
     gate_low = up_low = None
     if gate_factors is not None and up_factors is not None:
         low = gate_factors.project_a(rows, up_factors)
@@ -84,8 +88,8 @@ def gated_mlp(
     g = project(gate, gate_factors, gate_low)
     u = project(up, up_factors, up_low)
     if g.shape != u.shape or g.dtype != x.dtype or u.dtype != x.dtype:
-        return down(activate(g, u).view(*x.shape[:-1], -1))
-    factors = bf16_adapters(down, rows.size(0), allow_fp8_block=True)
+        return down(activate(g, u).view(*x.shape[:-1], -1), **kwargs)
+    factors = bf16_adapters(down, rows.size(0), allow_packed=True)
     weight = None if factors else trainable_bf16_weight(down)
     act, *lows = SwiGLU.apply(
         g,
@@ -100,5 +104,5 @@ def gated_mlp(
     if weight is not None:
         return act.view(*x.shape[:-1], -1)
     if factors is None:
-        return down(act.view(*x.shape[:-1], -1))
-    return factors.project(act, lows[0]).view(*x.shape[:-1], -1)
+        return down(act.view(*x.shape[:-1], -1), **kwargs)
+    return factors.project(act, lows[0], pass_index=pass_index).view(*x.shape[:-1], -1)

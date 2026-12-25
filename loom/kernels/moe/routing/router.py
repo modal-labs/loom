@@ -26,11 +26,7 @@ class _RouterProjection(Function):
         ctx.dtype = x.dtype
         # Fix the reduction order across packed lengths. Keep the scores in
         # FP32 through expert selection, including for BF16 tensor-core inputs.
-        if (
-            x.dtype == weight.dtype == torch.bfloat16
-            and k % 8 == n % 8 == 0
-            and torch.cuda.get_device_capability(x.device)[0] >= 9
-        ):
+        if x.dtype == weight.dtype == torch.bfloat16 and k % 8 == n % 8 == 0:
             from ...quack import gemm
 
             out = gemm(

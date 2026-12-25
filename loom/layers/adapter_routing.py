@@ -177,34 +177,6 @@ def use_adapter_routing(routing: AdapterRouting | None) -> Generator[None]:
         _routing.reset(token)
 
 
-@contextmanager
-def routed_rows(indices: Tensor) -> Generator[None]:
-    """Restrict sorted source spans to one expert's increasing token indices."""
-    routing = current_adapter_routing()
-    if routing is None or len(routing.spans) <= 1:
-        yield
-        return
-    # Both native expert dispatchers enumerate (token, top-k position) with
-    # torch.where, so intersecting these ranges preserves adapter order.
-    boundaries = indices.new_tensor([stop for _, _, stop in routing.spans[:-1]])
-    ends = [
-        0,
-        *torch.searchsorted(indices.contiguous(), boundaries).tolist(),
-        indices.numel(),
-    ]
-    spans = tuple(
-        (slot, start, stop)
-        for (slot, _, _), start, stop in zip(
-            routing.spans, ends[:-1], ends[1:], strict=True
-        )
-        if start < stop
-    )
-    with use_adapter_routing(
-        AdapterRouting(routing.slots.index_select(0, indices), spans)
-    ):
-        yield
-
-
 _recompute_tokens: ContextVar[tuple[Token, ...]] = ContextVar(
     "loom_recompute_slots", default=()
 )

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeIs
+from typing import TYPE_CHECKING, TypeGuard, TypeIs
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from ...block_scaled_tensor import BlockScaledTensor
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .capture import project_down_lora
-from .lora import expert_factors, grouped_deltas, source_weight
+from .lora import expert_factors, grouped_deltas
 
 
 @dataclass(frozen=True)
@@ -26,17 +27,30 @@ class ReloadableWeight:
 
     def dequantize(self) -> Tensor:
         weight = self.load()
-        return weight if isinstance(weight, Tensor) else weight.dequantize()
+        return weight if is_dense_weight(weight) else weight.dequantize()
 
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
-    from .weights.blockscaled import _NativeWeight
+    from .weights.blockscaled import NativePeerWeight
     from .weights.fp8_block import FP8BlockWeight
-    from .weights.inkling_quant import InklingPackedWeight
     from .weights.mxfp8_training import MXFP8TrainingWeight
 
-    DecodableWeight = InklingPackedWeight | ReloadableWeight | FP8BlockWeight
+    DecodableWeight = BlockScaledTensor | ReloadableWeight | FP8BlockWeight
+
+
+def is_dense_weight(weight: ExpertWeight | None) -> TypeGuard[Tensor]:
+    """Packed parameters have logical BF16 dtype but cannot feed a dense GEMM."""
+    return isinstance(weight, Tensor) and not isinstance(weight, BlockScaledTensor)
+
+
+def split_weight(
+    weight: Tensor | DecodableWeight,
+) -> tuple[Tensor | None, DecodableWeight | None]:
+    """Save dense tensors through autograd and keep a decoder for frozen banks."""
+    if isinstance(weight, BlockScaledTensor) or not isinstance(weight, Tensor):
+        return None, weight
+    return weight, None
 
 
 def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
@@ -49,14 +63,16 @@ def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
     return out
 
 
-def is_native_weight(bank: ExpertWeight) -> TypeIs[_NativeWeight | MXFP8TrainingWeight]:
+def is_native_weight(
+    bank: ExpertWeight,
+) -> TypeIs[NativePeerWeight | MXFP8TrainingWeight]:
     return getattr(bank, "native_blockscaled", False)
 
 
 def _packed_mm(rows: Tensor, matrices: Tensor, ends: Tensor) -> Tensor:
     from ..grouped_linear import split_mm
 
-    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+    if rows.is_cuda:
         return F.grouped_mm(rows, matrices, offs=ends)
     return split_mm(rows, matrices.to(rows.dtype), offs=ends)
 
@@ -116,12 +132,12 @@ def _activation(
     raise ValueError(f"unknown MoE activation {activation}")
 
 
-def _reference_projection(
-    rows: Tensor, weight: Tensor | DecodableWeight, ends: Tensor
-) -> Tensor:
+def _reference_projection(rows: Tensor, weight: ExpertWeight, ends: Tensor) -> Tensor:
     from ..grouped_linear import grouped_linear
 
-    if isinstance(weight, torch.Tensor):
+    if is_native_weight(weight):
+        return weight.project(rows, F.pad(ends, (1, 0)))
+    if is_dense_weight(weight):
         return grouped_linear(rows, weight, ends)
     return _ReferencePacked.apply(rows, weight, ends)
 
@@ -134,18 +150,24 @@ def _bias_rows(bias: Tensor, ids: Tensor) -> Tensor:
 def torch_mlp(
     x: Tensor,
     ends: Tensor,
-    gate_up: Tensor | DecodableWeight,
-    down: Tensor | DecodableWeight,
+    gate_up: ExpertWeight,
+    down: ExpertWeight,
     lora: tuple[Tensor, ...] | None,
     *,
-    shared_reduced: Tensor | None = None,
+    shared_reduced: Tensor | None,
+    adapter_ends: Tensor | None = None,
     activation: str = "swiglu",
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
 ) -> Tensor:
-    from ..grouped_linear import grouped_linear
+    from ..grouped_linear import grouped_linear, shared_adapter_linear
 
+    if not x.size(0):
+        return empty_expert_output(
+            x, shared_reduced, gate_up, down, gate_up_bias, down_bias, *(lora or ())
+        )
+    lora_ends = ends if adapter_ends is None else adapter_ends
     if gate_up_bias is not None or down_bias is not None:
         counts = torch.diff(ends, prepend=ends.new_zeros(1))
         ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
@@ -156,19 +178,15 @@ def torch_mlp(
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     deltas = da = None
     if lora is not None:
-        gb, ub, da, db = expert_factors(lora, 0)
-        shared = (
-            shared_reduced
-            if shared_reduced is not None
-            else F.linear(x, source_weight(lora).to(x.dtype))
-        )
-        deltas = grouped_deltas(shared, gb, ub, ends)
+        gb, ub, da, db = expert_factors(lora, 0, x.dtype)
+        assert shared_reduced is not None
+        deltas = grouped_deltas(shared_reduced, gb, ub, lora_ends)
     z = None
-    if activation == "clamped_relu2" or (save_preactivation is not None and gu.size(0)):
+    if activation == "clamped_relu2" or save_preactivation is not None:
         from .recompute import expert_activation
 
         act, z = expert_activation(
-            gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=ends
+            gu, activation, save_preactivation, deltas=deltas, down_a=da, ends=lora_ends
         )
     else:
         act = _activation(gu, *(deltas or (None, None)), activation)
@@ -177,6 +195,8 @@ def torch_mlp(
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if da is not None:
         if z is None:
-            z = grouped_linear(act, da, ends, use_cute=True)
-        y = y + project_down_lora(z, db.to(x.dtype))
+            z = grouped_linear(act, da, lora_ends, use_cute=True)
+        if adapter_ends is not None:
+            return y + shared_adapter_linear(z, db, F.pad(adapter_ends, (1, 0)))
+        y = y + project_down_lora(z, db)
     return y

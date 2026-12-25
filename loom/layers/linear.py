@@ -13,7 +13,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from ..block_scaled_tensor import BlockScaledModule, BlockScaledTensor, empty_packed
 from ..flops import FlopBatch, FlopCount
 from ..kernels.lora import NormReplay, lora_linear
 from ..numerics import DType
@@ -82,13 +82,23 @@ def linear_batch_invariant(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
     return F.linear(x, weight, bias)
 
 
-def _project(input: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+def _project(input: Tensor, layer: Linear | LoRALinear, pass_index: int) -> Tensor:
+    weight, bias = layer.weight, layer.bias
     if isinstance(weight, BlockScaledTensor):
-        if weight.format is not DType.FP8_BLOCK or bias is not None:
-            raise ValueError("Packed linear requires a bias-free FP8 block weight")
-        from ..kernels.fp8_block import FP8BlockMatmul
+        if bias is not None:
+            raise ValueError("Packed linear requires a bias-free weight")
+        if weight.format == DType.FP8_BLOCK:
+            from ..kernels.fp8_block import FP8BlockMatmul
 
-        return FP8BlockMatmul.apply(input, weight.blocks, weight.scales)
+            return FP8BlockMatmul.apply(input, weight)
+        if weight.format == DType.MXFP8:
+            from ..kernels.mxfp8_linear import FrozenMXFP8Matmul
+
+            key = layer.grad_key
+            if key is not None and pass_index:
+                key = key.site(f"pass.{pass_index}")
+            return FrozenMXFP8Matmul.apply(input, weight, key)
+        raise ValueError(f"Unsupported packed linear format: {weight.format}")
     if bias is not None:
         return linear_batch_invariant(input, weight, bias)
     # Narrow gates (e.g. GDN decay and beta) have the same geometry as
@@ -120,23 +130,43 @@ def linear_flops(
     return base + a + b
 
 
-class Linear(nn.Linear):
-    """An nn.Linear with optional FP32 output."""
+class Linear(BlockScaledModule, nn.Linear):
+    """Dense projection or frozen block-scaled checkpoint weight."""
+
+    mxfp8_training = False
+    grad_key: RoundingKey | None = None
 
     def __init__(
         self,
         in_features: int,
         out_features: int,
-        bias: bool = True,
+        *,
+        bias: bool = False,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
-        *,
         fp32_output: bool = False,
+        weight_format: DType | None = None,
     ) -> None:
+        if weight_format is not None and not weight_format.is_block_scaled:
+            dtype, weight_format = weight_format.as_torch(), None
         super().__init__(
-            in_features, out_features, bias=bias, device=device, dtype=dtype
+            in_features,
+            out_features,
+            bias=bias,
+            device="meta" if weight_format is not None else device,
+            dtype=dtype,
         )
         self.fp32_output = fp32_output
+        if weight_format is None:
+            return
+        if weight_format not in (DType.FP8_BLOCK, DType.MXFP8):
+            raise ValueError(f"Unsupported packed linear format: {weight_format}")
+        if bias or fp32_output:
+            raise ValueError(
+                "Packed linear requires a bias-free BF16 output projection"
+            )
+        weight = empty_packed((out_features, in_features), device, weight_format, None)
+        self.weight = nn.Parameter(weight, requires_grad=False)
 
     def flop_count(self, batch: FlopBatch, *, input_grad: bool = True) -> FlopCount:
         """Estimate this projection with the supplied logical adapter, if any."""
@@ -148,44 +178,15 @@ class Linear(nn.Linear):
             rank=batch.lora.rank if batch.lora else 0,
         )
 
-    def forward(self, input: Tensor) -> Tensor:
+    def forward(self, input: Tensor, *, pass_index: int = 0) -> Tensor:
         if self.fp32_output:
             return _fp32_linear(self, input)
-        return _project(input, self.weight, self.bias)
+        if self.mxfp8_training:
+            from ..kernels.mxfp8_linear import mxfp8_linear
 
-
-class MXFP8Linear(Linear):
-    """Use block-scaled GEMMs while keeping BF16 parameters and gradients."""
-
-    def __init__(self, source: nn.Linear, key: RoundingKey) -> None:
-        super().__init__(
-            source.in_features, source.out_features, bias=False, device="meta"
-        )
-        self.weight = source.weight
-        self.bias = source.bias
-        self.training = source.training
-        self.training_grad_key: RoundingKey | None = key
-
-    def forward(self, input: Tensor) -> Tensor:
-        if self.training_grad_key is None:
-            return super().forward(input)
-        from ..kernels.mxfp8_linear import mxfp8_linear
-
-        out = mxfp8_linear(input, self.weight, grad_key=self.training_grad_key)
-        return out if self.bias is None else out + self.bias
-
-
-class FP8BlockLinear(BlockScaledModule, Linear):
-    """Bias-free linear backed by a frozen 128×128 block-scaled checkpoint."""
-
-    backward_dtype = DType.BF16
-
-    def __init__(self, weight: BlockScaledTensor) -> None:
-        if weight.format is not DType.FP8_BLOCK or weight.ndim != 2:
-            raise ValueError("Expected an FP8 block weight matrix")
-        n, k = weight.shape
-        super().__init__(k, n, bias=False, device="meta")
-        self.weight = nn.Parameter(weight, requires_grad=False)
+            out = mxfp8_linear(input, self.weight, grad_key=self.grad_key)
+            return out if self.bias is None else out + self.bias
+        return _project(input, self, pass_index)
 
 
 def active_factor(
@@ -208,6 +209,8 @@ def stack_factors(factors: list[Tensor]) -> Tensor:
 
 
 class _LinearFactors(nn.Module):
+    """A pair of FP32 LoRA factors for a linear projection."""
+
     def __init__(self, base: nn.Linear, rank: int) -> None:
         super().__init__()
         options = {"bias": False, "dtype": torch.float32, "device": base.weight.device}
@@ -218,10 +221,6 @@ class _LinearFactors(nn.Module):
         if not rank:
             self.requires_grad_(False)
 
-    @property
-    def lora_alpha(self) -> int:
-        return self.rank
-
     def active_weights(self, *, padded_rank: int = 0) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
         return (
@@ -231,6 +230,8 @@ class _LinearFactors(nn.Module):
 
 
 def _has_custom_forward(layer: nn.Module) -> bool:
+    if isinstance(layer, Linear) and layer.mxfp8_training:
+        return True
     return bool(
         "forward" in vars(layer)
         or layer._forward_hooks
@@ -256,6 +257,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     """A linear projection plus a unit-scaled FP32 adapter. attach_lora freezes the base."""
 
     bias: nn.Parameter | None
+    grad_key: RoundingKey | None = None
     lora_target: str | None = None
 
     def __init__(
@@ -269,9 +271,7 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
     ) -> None:
         if rank < 1 or num_adapters < 1:
             raise ValueError("LoRA rank and number of adapters must be positive")
-        if type(base) not in (nn.Linear, Linear, FP8BlockLinear) or _has_custom_forward(
-            base
-        ):
+        if type(base) not in (nn.Linear, Linear) or _has_custom_forward(base):
             raise ValueError(
                 "LoRA requires a plain nn.Linear or Loom Linear without custom forward or hooks"
             )
@@ -284,8 +284,6 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         self.in_features = base.in_features
         self.out_features = base.out_features
         self.weight = base.weight
-        if isinstance(base, FP8BlockLinear):
-            self.backward_dtype = base.backward_dtype
         self.register_parameter("bias", base.bias)
         self.projection = projection
         self.fp32_output = isinstance(base, Linear) and base.fp32_output
@@ -333,13 +331,13 @@ class LoRALinear(_LinearFactors, BlockScaledModule):
         with adapter_range(f"{self.projection}.B"):
             return F.linear(reduced, b.to(x.dtype))
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, pass_index: int = 0) -> Tensor:
         if self.fp32_output:
             return _fp32_linear(self, x)
         routing = current_adapter_routing()
         if routing is not None and x.numel():
-            return _packed_projections(x, (self,), routing)[0]
-        return _project(x, self.weight, self.bias) + self._update(x, self)
+            return _packed_projections(x, (self,), routing, pass_index)[0]
+        return _project(x, self, pass_index) + self._update(x, self)
 
 
 def _fp32_linear(layer: Linear | LoRALinear, x: Tensor) -> Tensor:
@@ -373,7 +371,7 @@ def _fp32_linear(layer: Linear | LoRALinear, x: Tensor) -> Tensor:
 class BF16Adapters:
     """Active LoRA factors, grouped when an adapter schedule is present."""
 
-    weight: Tensor
+    layer: LoRALinear
     a: Tensor
     b: Tensor
     ends: Tensor | None = None
@@ -386,8 +384,8 @@ class BF16Adapters:
 
         return grouped_linear(rows, a, self.ends)
 
-    def project(self, rows: Tensor, low: Tensor) -> Tensor:
-        out = _project(rows, self.weight)
+    def project(self, rows: Tensor, low: Tensor, *, pass_index: int = 0) -> Tensor:
+        out = _project(rows, self.layer, pass_index)
         if self.ends is None:
             return out.addmm_(low, self.b.T)
         from ..kernels.grouped_linear import grouped_linear
@@ -395,13 +393,9 @@ class BF16Adapters:
         return grouped_linear(low, self.b, self.ends, residual=out)
 
 
-def _plain_bf16(
-    layer: nn.Linear | LoRALinear, *, allow_fp8_block: bool = False
-) -> bool:
+def _plain_bf16(layer: nn.Linear | LoRALinear, *, allow_packed: bool = False) -> bool:
     # Callers that combine base weights directly require dense BF16.
-    if isinstance(layer.weight, BlockScaledTensor) and (
-        not allow_fp8_block or layer.weight.format != DType.FP8_BLOCK
-    ):
+    if not allow_packed and isinstance(layer.weight, BlockScaledTensor):
         return False
     if layer.weight.dtype != torch.bfloat16 or layer.bias is not None:
         return False
@@ -416,13 +410,13 @@ def trainable_bf16_weight(layer: nn.Module) -> Tensor | None:
 
 
 def bf16_adapters(
-    layer: nn.Module, rows: int, *, allow_fp8_block: bool = False
+    layer: nn.Module, rows: int, *, allow_packed: bool = False
 ) -> BF16Adapters | None:
-    """Only bypass plain frozen BF16 projections."""
+    """Gather BF16 adapters for a frozen base projection."""
     if (
         type(layer) is not LoRALinear
         or layer.weight.requires_grad
-        or not _plain_bf16(layer, allow_fp8_block=allow_fp8_block)
+        or not _plain_bf16(layer, allow_packed=allow_packed)
     ):
         return None
     routing = current_adapter_routing()
@@ -430,30 +424,32 @@ def bf16_adapters(
         if not layer.rank:
             return None
         left, right = layer.active_weights()
-        return BF16Adapters(layer.weight, left.bfloat16(), right.bfloat16())
+        return BF16Adapters(layer, left.bfloat16(), right.bfloat16())
     if (
         not routing.spans
         or routing.slots.numel() != rows
         or not layer.weight.is_cuda
-        or torch.cuda.get_device_capability(layer.weight.device)[0] < 9
         or layer.in_features % 8
         or layer.out_features % 8
     ):
         return None
 
     a, b = layer.packed_weights(routing)
-    return BF16Adapters(layer.weight, a.bfloat16(), b.bfloat16(), routing.ends)
+    return BF16Adapters(layer, a.bfloat16(), b.bfloat16(), routing.ends)
 
 
 def _packed_projections(
-    x: Tensor, layers: tuple[LoRALinear, ...], routing: AdapterRouting
+    x: Tensor,
+    layers: tuple[LoRALinear, ...],
+    routing: AdapterRouting,
+    pass_index: int = 0,
 ) -> tuple[Tensor, ...]:
     """Share the input read and dX reduction for projections with the same input."""
     from ..kernels.grouped_linear import grouped_linear
 
     if x.numel() // x.size(-1) != routing.slots.numel():
         raise ValueError("dense LoRA requires one adapter slot per input row")
-    bases = tuple(_project(x, layer.weight, layer.bias) for layer in layers)
+    bases = tuple(_project(x, layer, pass_index) for layer in layers)
     banks = [layer.packed_weights(routing) for layer in layers]
     weights = [a for a, _ in banks]
     left = torch.cat(weights, dim=1) if len(weights) > 1 else weights[0]

@@ -27,23 +27,13 @@ class Placement:
     occupy the second half in the same order as on their home rank.
     """
 
-    dest: Tensor  # source slot -> executor:32 | padded row:32
+    dest: Tensor  # source slot -> executor:32 | row:32
     ends: Tensor  # local inclusive cumulative counts, expert then adapter
     replicas: Tensor  # [rank, local expert], global expert or -1
     rows: int
     # The exchange skips gaps between unequal senders. Local gathers
     # still need an in-bounds address for every physical slot in dest.
     published: Tensor | None = None
-
-
-def row_bound(max_routes: int, local_experts: int, alignment: int = 1) -> int:
-    """One home and one borrowed group per local expert, each padded once."""
-    if max_routes < 0 or min(local_experts, alignment) < 1:
-        raise ValueError("Invalid route geometry")
-    return (
-        triton.cdiv(max_routes + 2 * local_experts * (alignment - 1), alignment)
-        * alignment
-    )
 
 
 @triton.jit
@@ -87,31 +77,21 @@ def _route_keys(
     dtype = (
         torch.uint8 if groups < 256 else torch.int16 if groups < 32768 else torch.int32
     )
-    if ids.is_cuda:
-        keys = ids.new_empty(ids.numel(), dtype=dtype)
-        if ids.numel():
-            _pack_keys[(triton.cdiv(ids.numel(), 256),)](
-                ids.contiguous(),
-                slots,
-                live_routes,
-                keys,
-                ids.numel(),
-                slots.stride(0) if slots is not None else 0,
-                ids.size(1) if slots is not None else 1,
-                experts,
-                adapters,
-                256,
-            )
-        return keys
-    valid = (ids >= 0) & (ids < experts)
-    if slots is not None:
-        a = slots[:, None]
-        valid &= (a >= 0) & (a < adapters)
-        ids = ids * adapters + a
-    valid = valid.flatten()
-    if live_routes is not None:
-        valid &= torch.arange(ids.numel()) < live_routes
-    return torch.where(valid, ids.flatten(), groups).to(dtype)
+    keys = ids.new_empty(ids.numel(), dtype=dtype)
+    if ids.numel():
+        _pack_keys[(triton.cdiv(ids.numel(), 256),)](
+            ids.contiguous(),
+            slots,
+            live_routes,
+            keys,
+            ids.numel(),
+            slots.stride(0) if slots is not None else 0,
+            ids.size(1) if slots is not None else 1,
+            experts,
+            adapters,
+            256,
+        )
+    return keys
 
 
 @triton.jit
@@ -216,7 +196,6 @@ def _layout(
     WORLD: tl.constexpr,
     HOME: tl.constexpr,
     ADAPTERS: tl.constexpr,
-    ALIGN: tl.constexpr,
     rows: tl.tensor,
     rank: tl.tensor,
     H: tl.constexpr,
@@ -233,17 +212,15 @@ def _layout(
     index = dst * (WORLD * HOME) + expert
     n = tl.load(Alloc + index, valid, 0)
     lo = tl.load(Prefix + index, valid, 0) - n
-    size = tl.cdiv(n, ALIGN) * ALIGN
-    end = tl.cumsum(size, 0)
-    start = end - size
+    end = tl.cumsum(n, 0)
+    start = end - n
     tl.store(Base + index, start - lo, valid)
     tl.store(
         Replica + dst * HOME + local,
         tl.where(n > 0, expert, -1),
         guest & (i < 2 * HOME),
     )
-    # Padding belongs to the last adapter in an expert. No adapter-specific
-    # padding or expert replication is required.
+    # Only the final adapter of the last expert absorbs unused capacity.
     if dst == rank:
         tail = tl.where(i == 2 * HOME - 1, rows, end)
         for start_a in range(0, ADAPTERS, A):
@@ -323,93 +300,6 @@ def _destinations(
         tl.store(Published + slot, tl.where(publish, dest, -1), row < N)
 
 
-def _cpu(
-    histogram: Tensor,
-    rank: int,
-    order: Tensor,
-    starts: Tensor,
-    rows: int,
-    adapters: int,
-    alignment: int,
-    bound: Tensor | None,
-) -> Placement:
-    """CPU/Gloo implementation, using the same lowest-index tie breaking."""
-    world, groups = histogram.shape
-    home = groups // (world * adapters)
-    counts = histogram.sum(0).view(world, home, adapters)
-    sizes = counts.sum(-1).tolist()
-    loads = counts.sum((1, 2)).tolist()
-    quota, extra = divmod(sum(loads), world)
-    delta = [n - quota - (r < extra) for r, n in enumerate(loads)]
-    needs = [[0] * world for _ in range(world)]
-    while max(delta) > 0:
-        donor, dst = delta.index(max(delta)), delta.index(min(delta))
-        needs[donor][dst] = -delta[dst]
-        delta[donor] += delta[dst]
-        delta[dst] = 0
-
-    # Each group records its global expert and how many rows to execute.
-    banks = [[(-1, 0)] * (2 * home) for _ in range(world)]
-    for owner, (local, need) in enumerate(zip(sizes, needs, strict=True)):
-        while max(need) > 0:
-            dst, expert = need.index(max(need)), local.index(max(local))
-            take = min(need[dst], local[expert])
-            banks[dst][home + expert] = (owner * home + expert, take)
-            local[expert] -= take
-            need[dst] -= take
-        for i, n in enumerate(local):
-            banks[owner][i] = (owner * home + i, n)
-
-    # Intersect each contiguous work slice with the source's sorted keys.
-    totals = counts.view(-1, adapters).tolist()
-    origin = (starts[:-1] - histogram[:rank].sum(0)).tolist()
-    boundaries = starts.tolist()
-    offsets = [0] * (home * world)
-    slots = torch.arange(order.numel())
-    dest = slots + (rank << 32)
-    ends = []
-    for dst, bank in enumerate(banks):
-        row = 0
-        for expert, n in bank:
-            if expert < 0:
-                if dst == rank:
-                    ends.extend([row] * adapters)
-                continue
-            lo = offsets[expert]
-            hi = lo + n
-            offsets[expert] = hi
-            for a, size in enumerate(totals[expert]):
-                start = max(lo, 0)
-                count = max(0, min(hi, size) - start)
-                key = expert * adapters + a
-                first = origin[key] + start
-                begin = max(boundaries[key], first)
-                stop = min(boundaries[key + 1], first + count)
-                if begin < stop:
-                    shift = dst * (count // world)
-                    within = (torch.arange(begin, stop) - first - shift) % count
-                    dest[order[begin:stop]] = (dst << 32) + row + within
-                row += count
-                lo, hi = lo - size, hi - size
-                if dst == rank:
-                    ends.append(row)
-            row = (row + alignment - 1) // alignment * alignment
-            if dst == rank:
-                ends[-1] = row
-    ends[-1] = rows
-    replicas = [[expert for expert, _ in bank[home:]] for bank in banks]
-    published = None
-    if bound is not None:
-        published = torch.where((slots < starts[-1]) | (slots >= bound), dest, -1)
-    return Placement(
-        dest,
-        torch.tensor(ends, dtype=torch.int32),
-        torch.tensor(replicas),
-        rows,
-        published,
-    )
-
-
 def _place(
     keys: Tensor,
     order: Tensor,
@@ -418,13 +308,10 @@ def _place(
     rank: int,
     rows: int,
     adapters: int,
-    alignment: int,
     bound: Tensor | None = None,
 ) -> Placement:
     world, groups = histogram.shape
     home = groups // (world * adapters)
-    if keys.device.type == "cpu":
-        return _cpu(histogram, rank, order, starts, rows, adapters, alignment, bound)
     W = next_power_of_2(world)
     A = min(16, next_power_of_2(adapters))
     adapter_ends = histogram.new_empty(world * home, adapters)
@@ -471,7 +358,6 @@ def _place(
         world,
         home,
         adapters,
-        alignment,
         rows,
         rank,
         2 * H,
@@ -506,11 +392,9 @@ def place_routes(
     group: dist.ProcessGroup,
     max_routes: int,
     adapters: int = 1,
-    alignment: int = 1,
     *,
     adapter_slots: Tensor | None = None,
-    live_tokens: Tensor | None = None,
-    max_tokens: Tensor | None = None,
+    live_rows: tuple[Tensor, Tensor] | None = None,
 ) -> Placement:
     """Balance routes over an EP group.
 
@@ -518,24 +402,20 @@ def place_routes(
     precomputed routing keys (expert * adapters + adapter).
     max_routes is the shared upper bound on source rows in this microbatch.
     Every rank executes floor(N / world) or ceil(N / world) of N real routes.
-    Alignment rounds up expert spans once, even with multiple adapters.
-    For a captured peer batch, live_tokens gives the local prefix length.
-    Supply the negotiated max_tokens when ranks may differ. Slots between
-    these lengths have no source to publish. Padding after the maximum stays
-    on its own rank, extending only the final expert/adapter end.
+    During graph replay, live_rows gives the local and maximum route
+    counts as device scalars. Slots between these lengths have no source
+    to publish. Padding after the maximum stays on its own rank, extending
+    only the final expert/adapter end.
     """
     world = group.size()
     if max_routes < ids.numel():
         raise ValueError("expected a common EP bound covering every source's routes")
-    if min(experts, adapters, alignment) < 1 or experts % world:
+    if min(experts, adapters) < 1 or experts % world:
         raise ValueError("expected positive dimensions and evenly sharded experts")
     if ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert routing keys must be int32 or int64")
-    if max_tokens is not None and live_tokens is None:
-        raise ValueError("max_tokens requires live_tokens")
-    rows = row_bound(max_routes, experts // world, alignment)
     groups = experts * adapters
-    if max(rows * world, world * groups) >= 2**31:
+    if max(max_routes * world, world * groups) >= 2**31:
         raise ValueError("EP offsets must fit signed int32")
     if adapter_slots is not None and (
         ids.ndim != 2
@@ -544,26 +424,21 @@ def place_routes(
         or adapter_slots.device != ids.device
     ):
         raise ValueError("expected one integer adapter slot per source token")
-    live_routes = None
-    if live_tokens is not None:
+    live_routes = bound = None
+    if live_rows is not None:
         if (
-            alignment != 1
-            or ids.ndim != 2
-            or ids.size(1) == 0
+            ids.ndim != 2
+            or not ids.size(1)
             or ids.numel() != max_routes
             or any(
-                n.ndim != 0
-                or n.dtype not in (torch.int32, torch.int64)
-                or n.device != ids.device
-                for n in (live_tokens, max_tokens)
-                if n is not None
+                n.ndim != 0 or n.dtype != torch.long or n.device != ids.device
+                for n in live_rows
             )
         ):
             raise ValueError(
-                "a live prefix requires a device integer scalar, "
-                "alignment=1 and [capacity, topk] routes"
+                "a live prefix requires device int64 scalars and [capacity, topk] routes"
             )
-        live_routes = live_tokens.long() * ids.size(1)
+        live_routes, bound = live_rows
     keys = _route_keys(ids, experts, adapters, adapter_slots, live_routes)
     keys, order = keys.sort(stable=True)
     starts = torch.searchsorted(
@@ -574,21 +449,15 @@ def place_routes(
     counts = starts.diff()
     hist = counts.new_empty(world, counts.numel())
     dist.all_gather_single(hist.flatten(), counts, group=group)
-    bound = None
-    if live_routes is None:
+    if live_routes is None or bound is None:
         valid = starts[-1] == ids.numel()
-    elif max_tokens is None:
-        valid = (hist.sum(1) == live_routes).all()
     else:
-        bound = max_tokens.long() * ids.size(1)
         valid = (starts[-1] == live_routes) & (hist.sum(1).max() == bound)
     torch._assert_async(
         valid,
         "Invalid route, unequal live prefixes or incorrect maximum",
     )
-    return _place(
-        keys, order, starts, hist, group.rank(), rows, adapters, alignment, bound
-    )
+    return _place(keys, order, starts, hist, group.rank(), max_routes, adapters, bound)
 
 
 @triton.jit

@@ -42,15 +42,15 @@ class KDA(nn.Module):
         self.width = width = self.heads * self.dim
         hidden = config.hidden_size
         taps = c["short_conv_kernel_size"]
-        self.q_proj = Linear(hidden, width, bias=False)
-        self.k_proj = Linear(hidden, width, bias=False)
-        self.v_proj = Linear(hidden, width, bias=False)
+        self.q_proj = Linear(hidden, width)
+        self.k_proj = Linear(hidden, width)
+        self.v_proj = Linear(hidden, width)
         self.q_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
         self.k_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
         self.v_conv1d = nn.Conv1d(width, width, taps, groups=width, bias=False)
-        self.b_proj = Linear(hidden, self.heads, bias=False)
-        self.f_a_proj = Linear(hidden, self.dim, bias=False)
-        self.f_b_proj = Linear(self.dim, width, bias=False)
+        self.b_proj = Linear(hidden, self.heads)
+        self.f_a_proj = Linear(hidden, self.dim)
+        self.f_b_proj = Linear(self.dim, width)
         # Some checkpoints pad the per-head decay vector. Keep its storage
         # shape intact and pass only the active entries to the scan.
         if decay_size is not None and decay_size < self.heads:
@@ -60,12 +60,12 @@ class KDA(nn.Module):
         )
         self.dt_bias = nn.Parameter(torch.zeros(width, dtype=torch.float32))
         if c.get("use_full_rank_gate", False):
-            self.g_proj = Linear(hidden, width, bias=False)
+            self.g_proj = Linear(hidden, width)
         else:
-            self.g_a_proj = Linear(hidden, self.dim, bias=False)
-            self.g_b_proj = Linear(self.dim, width, bias=False)
+            self.g_a_proj = Linear(hidden, self.dim)
+            self.g_b_proj = Linear(self.dim, width)
         self.o_norm = nn.RMSNorm(self.dim, eps=config.rms_norm_eps)
-        self.o_proj = Linear(width, hidden, bias=False)
+        self.o_proj = Linear(width, hidden)
 
     def forward(
         self,

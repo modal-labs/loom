@@ -39,19 +39,19 @@ class GatedDeltaProduct(nn.Module):
         heads, updates = config.gdp_heads, config.gdp_householders
         key, value = heads * config.gdp_key_dim, heads * config.gdp_value_dim
         self.widths = (key, key * updates, value * updates)
-        self.wq = Linear(hidden, key, bias=False)
-        self.wk = Linear(hidden, key * updates, bias=False)
-        self.wv = Linear(hidden, value * updates, bias=False)
+        self.wq = Linear(hidden, key)
+        self.wk = Linear(hidden, key * updates)
+        self.wv = Linear(hidden, value * updates)
         # Mistral stores the depthwise filters as [channels, taps] matrices.
         self.q_conv1d, self.k_conv1d, self.v_conv1d = (
             nn.Linear(config.gdp_conv_size, width, bias=False) for width in self.widths
         )
-        self.w_decay = Linear(hidden, heads, bias=False)
-        self.w_beta = Linear(hidden, heads * updates, bias=False)
+        self.w_decay = Linear(hidden, heads)
+        self.w_beta = Linear(hidden, heads * updates)
         self.decay = _Decay(heads)
-        self.wo_gate = Linear(hidden, value, bias=False)
+        self.wo_gate = Linear(hidden, value)
         self.o_norm = nn.RMSNorm(value, eps=config.rms_norm_eps)
-        self.wo = Linear(value, hidden, bias=False)
+        self.wo = Linear(value, hidden)
 
     def forward(self, x: Tensor, layout: TokenLayout) -> Tensor:
         layout = layout.contiguous()

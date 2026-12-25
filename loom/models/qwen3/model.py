@@ -18,8 +18,9 @@ from loom.layers.transformer import PreNormLayer, attention_flops
 from loom.numerics import DType
 
 from ..base import Model, initialize_decoder, run_layer, tie_decoder_weights
+from ..moe import GatedMLP
 from ..snapshot import load_decoder_weights
-from .dense import MLP, Qwen3Attention, RMSNorm
+from .dense import Qwen3Attention, RMSNorm
 
 if TYPE_CHECKING:
     from loom.layers.context import TokenLayout
@@ -33,7 +34,12 @@ class Qwen3Backbone(nn.Module):
         self, config: Qwen3Config, device: torch.device, dtype: torch.dtype
     ) -> None:
         super().__init__()
+        if config.hidden_act != "silu":
+            raise ValueError("Dense Qwen3 requires SiLU")
         self.config = config
+        quant = getattr(config, "quantization_config", None)
+        self.fp8 = bool(quant and quant.get("quant_method") == "fp8")
+        weight_format = DType.FP8_BLOCK if self.fp8 else None
         self.embed_tokens = nn.Embedding(
             config.vocab_size, config.hidden_size, config.pad_token_id, dtype=dtype
         )
@@ -42,9 +48,18 @@ class Qwen3Backbone(nn.Module):
             return RMSNorm(config.hidden_size, config.rms_norm_eps, dtype)
 
         self.layers = cast(
-            Sequence[PreNormLayer[MLP]],
+            Sequence[PreNormLayer[GatedMLP]],
             nn.ModuleList(
-                PreNormLayer(Qwen3Attention(config, i, dtype), MLP(config, dtype), norm)
+                PreNormLayer(
+                    Qwen3Attention(config, i, dtype, weight_format),
+                    GatedMLP(
+                        config.hidden_size,
+                        config.intermediate_size,
+                        dtype=dtype,
+                        weight_format=weight_format,
+                    ),
+                    norm,
+                )
                 for i in range(config.num_hidden_layers)
             ),
         )
@@ -83,7 +98,7 @@ class Qwen3(Model):
     def backbone(self) -> Qwen3Backbone:
         return self.model
 
-    def decoder_layers(self) -> Sequence[PreNormLayer[MLP]]:
+    def decoder_layers(self) -> Sequence[PreNormLayer[GatedMLP]]:
         return self.model.layers
 
     tie_weights = tie_decoder_weights
@@ -107,8 +122,7 @@ class Qwen3(Model):
 
     @property
     def fp8(self) -> bool:
-        quant = getattr(self.backbone.config, "quantization_config", None)
-        return bool(quant and quant.get("quant_method") == "fp8")
+        return self.backbone.fp8
 
     def precision_metrics(
         self, config: TrainingConfig, *, pretrained: bool

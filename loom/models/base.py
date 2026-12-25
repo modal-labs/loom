@@ -14,6 +14,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from ..activation_offload import layer_offload_scope, offload_layer_input
+from ..block_scaled_tensor import BlockScaledTensor
 from ..layers.adapter_routing import (
     AdapterRouting,
     checkpoint_adapter_context,
@@ -47,11 +48,11 @@ def initialize_decoder(model: Qwen3 | GptOss, dtype: torch.dtype) -> None:
     model.pad_token_id = config.pad_token_id or 0
     model.vocab_size = config.vocab_size
     model.max_seq_len = config.max_position_embeddings
-    model.lm_head = Linear(
-        config.hidden_size, config.vocab_size, bias=False, dtype=dtype
-    )
+    model.lm_head = Linear(config.hidden_size, config.vocab_size, dtype=dtype)
     for module in model.modules():
         if isinstance(module, (Linear, nn.Embedding)):
+            if isinstance(module.weight, BlockScaledTensor):
+                continue
             nn.init.normal_(module.weight, std=config.initializer_range)
             if isinstance(module, Linear) and module.bias is not None:
                 nn.init.zeros_(module.bias)
@@ -128,7 +129,6 @@ class ModelPreset(ABC):
     weight_index: ClassVar[str] = "model.safetensors.index.json"
     custom_tokenizer: ClassVar[bool] = False
     has_experts: ClassVar[bool] = False
-    supports_mlp_lora: ClassVar[bool] = True
 
     @abstractmethod
     def build(self, options: BuildOptions) -> Model:

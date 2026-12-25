@@ -12,27 +12,46 @@ from loom.models.moe import ExpertBank
 from loom.numerics import DType
 
 from .._testing import reference_moe
-from .mxfp4_decode import decode_weight
 
 
-def test_fp4_activation_formats() -> None:
+@pytest.mark.parametrize(
+    "weight,invalid", [(DType.MXFP4, DType.NVFP4), (DType.NVFP4, DType.MXFP8)]
+)
+def test_fp4_activation_formats(weight: DType, invalid: DType) -> None:
     with torch.device("meta"):
-        assert (
-            ExpertBank(128, 128, 2, weight_format=DType.MXFP4).activation_format
-            == DType.MXFP4
-        )
-        assert (
-            ExpertBank(128, 128, 2, weight_format=DType.NVFP4).activation_format
-            == DType.NVFP4
-        )
-        with pytest.raises(ValueError, match="do not support mxfp8"):
-            ExpertBank(
-                128, 128, 2, weight_format=DType.NVFP4, activation_format=DType.MXFP8
-            )
-        with pytest.raises(ValueError, match="do not support nvfp4"):
-            ExpertBank(
-                128, 128, 2, weight_format=DType.MXFP4, activation_format=DType.NVFP4
-            )
+        assert ExpertBank(128, 128, 2, weight_format=weight).activation_format == weight
+        with pytest.raises(ValueError, match=f"do not support {invalid}"):
+            ExpertBank(128, 128, 2, weight_format=weight, activation_format=invalid)
+
+
+@pytest.mark.parametrize("fmt", [DType.MXFP4, DType.MXFP8, DType.NVFP4])
+def test_packed_graph_stages_fresh_gather_before_backward(fmt: DType) -> None:
+    from loom.layers.moe_graph_weights import ExpertStaging, ExpertWeights
+
+    bank = ExpertBank(64, 32, 2, weight_format=fmt, zero=True)
+    bank.forward_dtype = DType.BF16
+    resident = ExpertWeights(*bank.operands(), None, None)
+    captured = resident.for_capture()
+    assert captured.matches(resident)
+    assert not captured.parameters()
+
+    bank.prepare_for_fsdp()
+    gathered = ExpertWeights(*bank.operands(), None, None)
+    staging = ExpertStaging(gathered)
+    staged = staging.weights.gate_up
+    assert isinstance(staged, BlockScaledTensor)
+    assert not captured.matches(staging.weights)
+    reload = staging.stage(gathered)
+
+    # FSDP replaces the parameter. Replay must update the original graph buffers.
+    replacement = BlockScaledTensor.expert_weight(fmt, 2, 64, 64)
+    assert isinstance(replacement, BlockScaledTensor)
+    for part in replacement.parts:
+        part.view(torch.uint8).fill_(1)
+    bank.gate_up_proj = replacement
+    reload()
+    for dst, src in zip(staged.parts, replacement.parts, strict=True):
+        assert torch.equal(dst.view(torch.uint8), src.view(torch.uint8))
 
 
 def _bank(hidden: int = 256, intermediate: int = 512) -> ExpertBank:
@@ -65,7 +84,7 @@ def test_mxfp4_experts_with_mxfp8_inputs() -> None:
     weights = []
     for w in (bank.gate_up_proj, bank.down_proj):
         assert isinstance(w, BlockScaledTensor)
-        weights.append(decode_weight(w.blocks, w.scales))
+        weights.append(w.dequantize())
     plan = build_moe_plan(x.device, backend="torch", activation=bank.activation)
     reference = run_moe(plan, x, ids, scores, *weights)
     assert (y.float() - reference.float()).norm() < 0.09 * reference.float().norm()

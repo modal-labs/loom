@@ -255,10 +255,7 @@ def parse_args() -> argparse.Namespace:
         if not isinstance(args.lora_adapters, list) or not args.lora_adapters:
             parser.error("--lora-adapters requires a nonempty list of JSON objects")
         try:
-            defaults: dict[str, Any] = (
-                {"train_mlp": preset.supports_mlp_lora} if preset else {}
-            )
-            slots = [LoRAConfig(**{**defaults, **spec}) for spec in args.lora_adapters]
+            slots = [LoRAConfig(**spec) for spec in args.lora_adapters]
         except (TypeError, ValueError) as error:
             parser.error(f"--lora-adapters: {error}")
         args.lora_adapters = [asdict(slot) for slot in slots]
@@ -625,11 +622,7 @@ def _benchmark(
             ]
         offset = 0
         for index, batch in enumerate(batches):
-            docs = (
-                len(batch.packed.physical_lengths)
-                if batch.packed
-                else batch.input_ids.size(0)
-            )
+            docs = len(batch.physical_lengths)
             slots = torch.tensor(document_slots[offset : offset + docs], device=device)
             batches[index] = replace(batch, adapter_slots=slots)
             offset += docs
@@ -669,10 +662,8 @@ def _benchmark(
     ]
     physical_tokens, real_tokens, documents = map(sum, zip(*counts, strict=True))
     physical_widths = [
-        sum(aligned_document_lengths(b.packed.physical_lengths, cp_alignment))
-        if b.packed is not None and cp_alignment > 1
-        else aligned_document_lengths((b.input_ids.size(1),), cp_alignment)[0]
-        for b in batches
+        physical * cp // batch.input_ids.size(0)
+        for batch, (physical, _, _) in zip(batches, counts, strict=True)
     ]
     local: dict[str, Any] = {
         "rank": rank,

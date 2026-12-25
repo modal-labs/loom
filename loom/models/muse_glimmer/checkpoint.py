@@ -22,6 +22,8 @@ IMAGE_TOKEN_ID = 200092
 
 
 class MuseGlimmerPreset(ModelPreset):
+    supports_full_finetuning = True
+
     def build(self, options: BuildOptions) -> MuseGlimmer:
         from loom.hardware import require_training_gpu
 
@@ -42,10 +44,6 @@ class MuseGlimmerPreset(ModelPreset):
         ):
             load_weights(model, path, options.device)
         return model
-
-    @property
-    def supports_full_finetuning(self) -> bool:
-        return True
 
     def load_vision(
         self, checkpoint: VisionCheckpoint, device: torch.device

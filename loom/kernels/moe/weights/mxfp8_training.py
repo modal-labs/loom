@@ -8,440 +8,141 @@ return BF16, while dW writes the gradient in the weight's original dtype.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from copy import copy
-from typing import TYPE_CHECKING, NamedTuple
+from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
+from loom.numerics import DType
+
 from ...autograd import Function, FunctionCtx
-from ...mxfp8_wire_cuda import _encode_sr
-from ...rounding import RoundingKey, RoundingStream
-from ...triton_utils import next_power_of_2
+from ...blockscaled import MXFP8Buffers, convert
+from ...blockscaled.mxfp8 import activation_parts, operand
+from ...rounding import RoundingKey
 from ..capture import live_moe_rows
-from .blockscaled import NativeMXFP8Weight, validate_projection_inputs
+from .blockscaled import NativePeerWeight, validate_projection_inputs
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
-    from ..peer.nvlink import PeerPlan
+    from ..peer.native import NativePeerPlan
     from ..peer.pipeline import GateWaves
+    from ..peer.projection import PackedRows
     from ..peer.replicas import _Replicas
+    from ..routing.rows import ExpertRoutes
 
 
-@triton.jit
-def _power(maximum: tl.tensor, STOCHASTIC: tl.constexpr = False) -> tl.tensor:
-    # RNE maps 464 to 448. Stochastic rounding needs both neighbors finite.
-    limit: tl.constexpr = 0x600000 if STOCHASTIC else 0x680000
-    # Adding the complement carries into the exponent precisely when the
-    # mantissa exceeds the limit. Even a carry from exponent 255 gives 121.
-    magnitude = maximum.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
-    carry: tl.constexpr = 0x7FFFFF - limit
-    exponent = ((magnitude + carry) >> 23).to(tl.int32)
-    return tl.maximum(-127, exponent - 135)
-
-
-@triton.jit
-def _codes(
-    x: tl.tensor, power: tl.tensor, state: tl.tuple = None, first: tl.tensor = 0
-) -> tl.tensor:
-    # _power bounds finite values within E4M3's rounding range. Build the
-    # reciprocal E8M0 scale directly and propagate nonfinite inputs as NaN.
-    inv = ((127 - power) << 23).to(tl.float32, bitcast=True)
-    # IEEE fma(x, 0, x) preserves finite x, including signed zero, and
-    # maps infinities to NaN. This step is shared by both orientations.
-    clean = tl.fma(x, tl.full(x.shape, 0.0, tl.float32), x)
-    v = clean * inv
-    if state is not None:
-        codes = _encode_sr(v, state, first, x.numel)
-        return tl.reshape(codes, x.shape).to(tl.float8e4nv, bitcast=True)
-    return v.to(tl.float8e4nv)
-
-
-@triton.jit
-def _scale_index(row: tl.tensor, group: tl.tensor, tiles_k: tl.tensor) -> tl.tensor:
-    # Physical CUTLASS scale layout [m_tile, k_tile, 32, 4, 4].
-    return (
-        ((row.to(tl.int64) // 128) * tiles_k + group // 4) * 512
-        + (row % 32) * 16
-        + ((row % 128) // 32) * 4
-        + group % 4
-    )
-
-
-def _scales(shape: tuple[int, ...], device: torch.device) -> Tensor:
-    # A complete 512-byte atom can be loaded even at the matrix edge.
-    return torch.zeros((*shape, 32, 4, 4), dtype=torch.uint8, device=device)
-
-
-@triton.jit
-def _cast_weight(
-    W: tl.tensor,
-    Q: tl.tensor,
-    S: tl.tensor,
-    ST: tl.tensor,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    WS0: tl.constexpr,
-    WS1: tl.constexpr,
-    WS2: tl.constexpr,
-    ADJOINT: tl.constexpr,
-) -> None:
-    kb, nb, expert = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
-    ROWS: tl.constexpr = 2 if N % 64 == 0 else 1
-    n = nb.to(tl.int64) * (32 * ROWS) + tl.arange(0, 32 * ROWS)
-    k = kb.to(tl.int64) * 32 + tl.arange(0, 32)
-    x = tl.load(W + expert * WS0 + n[:, None] * WS1 + k[None, :] * WS2).to(tl.float32)
-    # Two adjacent output tiles share an address calculation and keep
-    # separate 32x32 scales. The transpose sees the same logical tiles.
-    row_max = tl.max(tl.abs(x), 1)
-    p = _power(tl.max(row_max.reshape(ROWS, 32), 1))
-    q = _codes(x.reshape(ROWS, 32, 32), p[:, None, None]).reshape(ROWS * 32, 32)
-    tl.store(Q + expert * N * K + n[:, None] * K + k[None, :], q)
-    sk = tl.cdiv(K, 128)
-    sn = tl.cdiv(N, 128)
-    sf_base = expert * sn * sk * 512
-    scale = tl.broadcast_to(p[:, None], (ROWS, 32)).reshape(ROWS * 32)
-    tl.store(S + sf_base + _scale_index(n, kb, sk), (scale + 127).to(tl.uint8))
-    if ADJOINT:
-        groups = nb * ROWS + tl.arange(0, ROWS)
-        tl.store(
-            ST + sf_base + _scale_index(k[:, None], groups[None, :], sn),
-            (p[None, :] + 127).to(tl.uint8),
-        )
-
-
-def _weight_parts(
-    master: Tensor, adjoint: bool, replicas: _Replicas | None = None
-) -> tuple[Tensor, Tensor, Tensor | None]:
-    """Both orientations share the same codes. Only the scale layout changes."""
-    e, n, k = master.shape
-    sn, sk = triton.cdiv(n, 128), triton.cdiv(k, 128)
-    dtype = torch.float8_e4m3fn
-    st = _scales((e, sk, sn), master.device) if adjoint else None
+def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOperand:
+    if replicas is None:
+        return convert(
+            master, MXFP8Buffers.empty(master.shape, master.device)
+        ).operand()
 
     def cast(parts: list[Tensor]) -> None:
-        q, sf = parts
-        if n % 128 or k % 128:
-            sf.zero_()
-        grid = (k // 32, n // (64 if n % 64 == 0 else 32), e)
-        _cast_weight[grid](
-            master, q, sf, st, n, k, *master.stride(), adjoint, num_warps=1
-        )
+        convert(master, MXFP8Buffers(*parts))
 
-    layout = [((e, n, k), dtype), ((e, sn, sk, 32, 4, 4), torch.uint8)]
-    if replicas is None:
-        parts = [
-            torch.empty(shape, dtype=dt, device=master.device) for shape, dt in layout
-        ]
-        cast(parts)
-    else:
-        # The same symmetric buffer receives dW, potentially in FP32.
-        parts = replicas.stage(
-            "parameters", cast, layout=layout, min_bytes=master.nbytes
-        )
-    return parts[0], parts[1], st
-
-
-@triton.jit
-def _cast_activation(
-    X: tl.tensor,
-    Cu: tl.tensor,
-    LiveRows: tl.tensor,
-    QH: tl.tensor,
-    SH: tl.tensor,
-    QV: tl.tensor,
-    SV: tl.tensor,
-    state: tl.tuple,
-    K: tl.constexpr,
-    X0: tl.constexpr,
-    X1: tl.constexpr,
-    E: tl.constexpr,
-    E_PAD: tl.constexpr,
-    V_SCALE_K: tl.constexpr,
-    HORIZONTAL: tl.constexpr,
-    VERTICAL: tl.constexpr,
-) -> None:
-    # Give each expert disjoint 32-row blocks, including a zero dummy block
-    # for empty experts. The launch size and all index work stay on device.
-    TILES: tl.constexpr = 2 if K % 64 == 0 else 1
-    WIDTH: tl.constexpr = TILES * 32
-    pid = tl.program_id(0)
-    mb, kb = pid // (K // WIDTH), pid % (K // WIDTH) * TILES
-    ex = tl.arange(0, E_PAD)
-    starts = tl.load(Cu + ex, ex < E, 0x7FFFFFFF)
-    expert = tl.sum(((starts // 32 + ex <= mb) & (ex < E)).to(tl.int32), 0) - 1
-    start, end = tl.load(Cu + expert), tl.load(Cu + expert + 1)
-    first = start // 32 + expert
-    row = start + (mb - first) * 32 + tl.arange(0, 32)
-    col = kb * 32 + tl.arange(0, WIDTH)
-    rows = row[:, None].to(tl.int64)
-    # Expert bias can make unused graph rows nonzero. Keep them out of the
-    # last live tile's vertical scale, writing zero codes across the tail.
-    valid = rows < end
-    if LiveRows is not None:
-        live = tl.load(LiveRows).to(tl.int64)
-        valid = valid & (rows < live)
-    x = tl.load(X + rows * X0 + col[None, :] * X1, valid, 0).to(tl.float32)
-    # Preserve one row-major Philox stream per 32x32 tile.
-    tiles = tl.permute(x.reshape(32, TILES, 32), 1, 0, 2)
-    block = (mb.to(tl.int64) * (K // 32) + kb) * (32 * 32 // 16)
-    if HORIZONTAL:
-        h = _power(tl.max(tl.abs(tiles), 2), state is not None)
-        q = _codes(tiles, h[:, :, None], state, block)
-        tl.store(
-            QH + rows * K + col[None, :],
-            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
-            rows < end,
-        )
-        hrow = (start // 128 + expert) * 128 + row - start
-        groups = kb + tl.arange(0, TILES)
-        idx = _scale_index(hrow[:, None], groups[None, :], tl.cdiv(K, 128))
-        tl.store(SH + idx, (tl.trans(h) + 127).to(tl.uint8), row[:, None] < end)
-    if VERTICAL:
-        if HORIZONTAL and state is not None:
-            # Vertical dY starts after the eager horizontal draw range,
-            # including the dummy block reserved for each expert.
-            if LiveRows is not None:
-                block += (live // 32 + E) * (32 * K // 16)
-            else:
-                block += tl.num_programs(0).to(tl.int64) * (32 * WIDTH // 16)
-        v = _power(tl.max(tl.abs(tiles), 1), state is not None)
-        q = _codes(tiles, v[:, None, :], state, block)
-        padded = mb.to(tl.int64) * 32 + tl.arange(0, 32)
-        tl.store(
-            QV + padded[:, None] * K + col[None, :],
-            tl.permute(q, 1, 0, 2).reshape(32, WIDTH),
-        )
-        vgroup = (first // 4 + expert) * 4 + mb - first
-        tl.store(
-            SV + _scale_index(col, vgroup, V_SCALE_K),
-            (v.reshape(WIDTH) + 127).to(tl.uint8),
-        )
-
-
-def _activation_parts(
-    x: Tensor,
-    cu: Tensor,
-    horizontal: bool,
-    vertical: bool,
-    key: RoundingKey | None = None,
-    live_rows: Tensor | None = None,
-) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-    m, k = x.shape
-    e = cu.numel() - 1
-    blocks = m // 32 + e
-    scale_v_k = triton.cdiv(blocks, 4) + e - 1
-    scale_h_m = triton.cdiv(m, 128) + e - 1
-    tiles_k = triton.cdiv(k, 128)
-
-    def buffers(rows: int, sm: int, sk: int) -> tuple[Tensor, Tensor]:
-        q = x.new_empty((rows, k), dtype=torch.float8_e4m3fn)
-        return q, _scales((1, sm, sk), x.device)
-
-    qv, sv = buffers(blocks * 32, tiles_k, scale_v_k) if vertical else (None, None)
-    qh, sh = buffers(m, scale_h_m, tiles_k) if horizontal else (None, None)
-    state = None
-    if key is not None:
-        draws = blocks * 32 * k * (horizontal + vertical)
-        state = key.draws(draws, RoundingStream.EXPERT_DY).kernel_args(draws, x.device)
-    _cast_activation[(blocks * (k // (64 if k % 64 == 0 else 32)),)](
-        x,
-        cu,
-        live_rows,
-        qh,
-        sh,
-        qv,
-        sv,
-        state,
-        k,
-        *x.stride(),
-        e,
-        next_power_of_2(e),
-        scale_v_k,
-        horizontal,
-        vertical,
-        num_warps=1,
+    # The same symmetric buffer receives dW, potentially in FP32.
+    staged = replicas.stage(
+        "parameters",
+        cast,
+        layout=MXFP8Buffers.layout(master.shape),
+        min_bytes=master.nbytes,
     )
-    return qh, sh, qv, sv
+    return MXFP8Buffers(*staged).operand()
 
 
-def _operand(q: Tensor, s: Tensor, axis: int) -> BlockScaledOperand:
-    from quack.blockscaled.operand import BlockScaledOperand
+class MXFP8ProjectionState:
+    """Keep casting metadata without holding an FSDP master across forward and backward.
 
-    return BlockScaledOperand.from_parts(
-        q, s.view(torch.float8_e8m0fnu), "mxfp8_e4m3", quant_dim=axis
-    )
+    Local and peer projections share the casts and weight-gradient GEMM.
+    The caller saves the master and vertical input through saved-tensor hooks.
+    """
 
+    def __init__(self, bank: MXFP8TrainingWeight) -> None:
+        self.weight_shape = tuple(bank.master.shape)
+        self.weight_dtype = bank.master.dtype
+        self.grad_key = bank.grad_key
+        self.live_rows = live_moe_rows()
+        self.replicas = bank.replicas
 
-def _cast_wave(rows: Tensor, cu: Tensor) -> tuple[Tensor, Tensor]:
-    q, scales, _, _ = _activation_parts(rows, cu, True, False)
-    assert q is not None and scales is not None
-    return q, scales.view(torch.float8_e8m0fnu)
-
-
-class _RoutedInput(NamedTuple):
-    tokens: Tensor
-    source: Tensor
-    gather: Callable[[Tensor, Tensor], Tensor]
-    dest: Tensor | None = None
-
-    def project_packed(
-        self, x: Tensor, cu: Tensor, weights: BlockScaledOperand, peer: PeerPlan
-    ) -> Tensor:
-        """Publish one packed record per token before peers pull their gate rows."""
-        from loom.numerics import DType
-
-        from ..peer.gate import gather_gate_up
-        from ..peer.rows import pack_source_rows
-
-        assert self.dest is not None
-        peer.synchronize()
-        pack_source_rows(x.contiguous(), DType.MXFP8, peer, mxfp8_training=True)
-        peer.synchronize()
-        return gather_gate_up(
-            self.source,
-            cu,
-            NativeMXFP8Weight(weights),
-            peer,
-            self.dest.size(1),
-            gather_stream=peer.gather_stream,
-            chunk_rows=peer.gate_chunk_rows,
-        )
-
-
-class _ProjectionCtx(
-    FunctionCtx[
-        Tensor,
-        Tensor | None,
-        Tensor | None,
-        Tensor | None,
-        Tensor | None,
-    ]
-):
-    replicas: _Replicas | None
-    regather: Callable[[Tensor, Tensor], Tensor] | None
-    plan: PeerPlan | None
-    weight_shape: tuple[int, ...]
-    weight_dtype: torch.dtype
-    grad_key: RoundingKey | None
-    live_rows: Tensor | None
-
-
-class _Projection(Function):
-    @staticmethod
-    def forward(
-        ctx: _ProjectionCtx,
+    def pack_down(
+        self,
         x: Tensor,
         master: Tensor,
         cu: Tensor,
-        waves: GateWaves | None,
-        bank: MXFP8TrainingWeight,
-    ) -> Tensor:
+        *,
+        save_vertical: bool,
+    ) -> tuple[PackedRows, BlockScaledOperand, Tensor | None, Tensor | None]:
+        """Prepare the same Down operands for scatter and local score replay."""
+        weights = _weight_operand(master, self.replicas)
+        q, scales, vx, vs = activation_parts(
+            x, cu, True, save_vertical, live_rows=self.live_rows
+        )
+        assert q is not None and scales is not None
+        rows = q, scales.view(torch.float8_e8m0fnu), None
+        return rows, weights, vx, vs
+
+    def gradients(
+        self,
+        grad: Tensor,
+        cu: Tensor,
+        master: Tensor | None,
+        vx: Tensor | None,
+        vs: Tensor | None,
+        *,
+        need_dx: bool,
+        need_dw: bool,
+        plan: NativePeerPlan | None = None,
+        source: Tensor | None = None,
+        topk: int = 0,
+    ) -> tuple[Tensor | None, Tensor | None]:
         from ...quack import gemm
 
-        need_dx, need_dw = ctx.needs_input_grad[:2]
-        routed, peer = bank._routed, bank.peer
-        ctx.weight_shape = tuple(master.shape)
-        ctx.weight_dtype = master.dtype
-        ctx.grad_key = bank.grad_key
-        ctx.live_rows = live_moe_rows()
-        ctx.replicas = bank.replicas
-        ctx.plan = peer if routed is not None else None
-        dest = routed.dest if routed is not None else None
-        ctx.regather = routed.gather if routed is not None and need_dw else None
-        # A route checkpoint stores the source and map in place of the
-        # vertically cast input. Both casts use the original expert boundaries.
-        save_vertical = need_dw and routed is None
-        if not x.size(0):
-            ctx.save_for_backward(cu, None, None, None, None)
-            return x.new_empty((0, master.size(1)))
-        with torch.cuda.device(x.device):
-            qw, sw, _ = _weight_parts(master, False, bank.replicas)
-            weights = _operand(qw.mT, sw, -2)
-            vx = vs = None
-            if dest is not None:
-                assert routed is not None and peer is not None
-                y = routed.project_packed(x, cu, weights, peer)
-            elif waves:
-                from ..peer.gate import project_mxfp8_waves
-
-                y = project_mxfp8_waves(
-                    x, NativeMXFP8Weight(weights), waves, _cast_wave
-                )
-                # Vertical groups for dW start at expert boundaries, even when a
-                # wave cuts through a 32-row block. Cast these once after the join.
-                if save_vertical:
-                    _, _, vx, vs = _activation_parts(
-                        x, cu, False, True, live_rows=ctx.live_rows
-                    )
-            else:
-                qx, sx, vx, vs = _activation_parts(
-                    x, cu, True, save_vertical, live_rows=ctx.live_rows
-                )
-                assert qx is not None and sx is not None
-                y = gemm(
-                    _operand(qx, sx, -1),
-                    weights,
-                    out=peer.return_rows(x.size(0), master.size(1))
-                    if peer is not None and routed is None
-                    else None,
-                    cu_seqlens_m=cu,
-                    tuned=False,
-                )
-        if routed is not None and need_dw:
-            vx, vs = routed.tokens, routed.source
-        # FSDP restores the master before backward, including frozen banks.
-        ctx.save_for_backward(cu, master if need_dx else None, vx, vs, dest)
-        return y
-
-    @staticmethod
-    def backward(
-        ctx: _ProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
-        from ...quack import gemm
-
-        cu, master, vx, vs, dest = ctx.saved_tensors
-        need_dx, need_dw = ctx.needs_input_grad[:2]
         if not grad.size(0):
-            dx = grad.new_empty((0, ctx.weight_shape[2])) if need_dx else None
+            dx = grad.new_empty((0, self.weight_shape[2])) if need_dx else None
             dw = (
-                grad.new_zeros(ctx.weight_shape, dtype=ctx.weight_dtype)
+                grad.new_zeros(self.weight_shape, dtype=self.weight_dtype)
                 if need_dw
                 else None
             )
-            return dx, dw, None, None, None
-        with torch.cuda.device(grad.device):
-            qy, sy, vy, ys = _activation_parts(
-                grad, cu, need_dx, need_dw, ctx.grad_key, ctx.live_rows
+            return dx, dw
+        # Keep the replayed vertical cast here so it can be freed before
+        # reducing dW. A caller holding it would overlap both allocations.
+        if need_dw and source is not None and vs is None:
+            assert vx is not None
+            if plan is None:
+                rows = vx.index_select(0, source // topk)
+            else:
+                from ..peer.nvlink import regather_rows
+
+                rows = regather_rows(vx, source, topk=topk, plan=plan.route)
+            _, _, vx, vs = activation_parts(
+                rows, cu, False, True, live_rows=self.live_rows
             )
-            # Regather consumes the same peer buffer as the upcoming dX.
-            # Finish its input cast before the GEMM publishes the return.
-            if need_dw and ctx.regather is not None:
-                assert vx is not None and vs is not None
-                x = ctx.regather(vx, vs)
-                _, _, vx, vs = _activation_parts(
-                    x, cu, False, True, live_rows=ctx.live_rows
-                )
-                del x
+            del rows
+        with torch.cuda.device(grad.device):
+            qy, sy, vy, ys = activation_parts(
+                grad, cu, need_dx, need_dw, self.grad_key, self.live_rows
+            )
             dx = dw = None
             if need_dx:
                 assert master is not None and qy is not None and sy is not None
                 # Recasting a transposed 32x32 tile preserves its codes and scale.
-                qt, st, _ = _weight_parts(master.mT, False, ctx.replicas)
-                dx = gemm(
-                    _operand(qy, sy, -1),
-                    _operand(qt.mT, st, -2),
-                    out=ctx.plan.return_rows(grad.size(0), ctx.weight_shape[2])
-                    if ctx.plan is not None
-                    else None,
-                    cu_seqlens_m=cu,
-                    tuned=False,
-                )
-                del qt, st, qy, sy
+                adjoint = _weight_operand(master.mT, self.replicas)
+                if plan is None:
+                    dx = gemm(
+                        operand(qy, sy, -1), adjoint, cu_seqlens_m=cu, tuned=False
+                    )
+                else:
+                    from ..peer.projection import scatter
+
+                    assert source is not None
+                    parts = qy, sy.view(torch.float8_e8m0fnu), None
+                    dx = scatter(parts, adjoint, cu, source, plan)
+                    del parts
+                # Release the transposed weight cast before allocating dW.
+                del adjoint, qy, sy
             if need_dw:
                 assert vy is not None and ys is not None
                 assert vx is not None and vs is not None
@@ -450,21 +151,145 @@ class _Projection(Function):
                     + torch.arange(cu.numel(), device=cu.device, dtype=cu.dtype)
                 ) * 32
                 dw = gemm(
-                    _operand(vy.T, ys, -1),
-                    _operand(vx, vs, -2),
+                    operand(vy.T, ys, -1),
+                    operand(vx, vs, -2),
                     cu_seqlens_k=padded,
-                    out_dtype=ctx.weight_dtype,
+                    out_dtype=self.weight_dtype,
                     tuned=False,
                 )
-                if ctx.replicas is not None:
-                    dw = ctx.replicas.pool.reduce(dw, ctx.replicas.ids)
-            if dx is not None and dest is not None:
-                from ..peer.nvlink import sum_peer_rows
+                # Release both vertical casts before reducing the replica gradients.
+                del vx, vs, vy, ys
+                if self.replicas is not None:
+                    dw = self.replicas.pool.reduce(dw, self.replicas.ids)
+        return dx, dw
 
-                assert ctx.plan is not None
-                ctx.plan.synchronize()
-                dx = sum_peer_rows(ctx.plan.pointers, dest, ctx.weight_shape[2])
-        return dx, dw, None, None, None
+
+def _project_wave(
+    weight: BlockScaledOperand, rows: Tensor, cu: Tensor, out: Tensor
+) -> None:
+    from ..peer.projection import project
+
+    q, scales, _, _ = activation_parts(rows, cu, True, False)
+    assert q is not None and scales is not None
+    inputs = q, scales.view(torch.float8_e8m0fnu), None
+    project(inputs, weight, cu, out, chunk_rows=rows.size(0))
+
+
+class _MXFP8ProjectionCtx(
+    FunctionCtx[
+        Tensor,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+    ]
+):
+    state: MXFP8ProjectionState
+    plan: NativePeerPlan | None
+    topk: int
+
+
+class MXFP8Projection(Function):
+    """Project local rows or dispatch a routed gate and return dX to its owners.
+
+    Save the vertical input cast for dW unless route checkpointing lets us
+    regenerate it from one BF16 row per token. Peer Down shares the casting
+    and gradient math but owns its weighted combine and score gradients.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: _MXFP8ProjectionCtx,
+        x: Tensor,
+        master: Tensor,
+        cu: Tensor,
+        bank: MXFP8TrainingWeight,
+        routes: ExpertRoutes | None,
+        waves: GateWaves | None,
+    ) -> Tensor:
+        from ...quack import gemm
+        from ..peer.dispatch import dispatch_packed
+        from ..peer.nvlink import gather_rows
+        from ..peer.pipeline import project_waves
+
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        state = ctx.state = MXFP8ProjectionState(bank)
+        plan = ctx.plan = routes.peer if routes is not None else None
+        ctx.topk = routes.topk if routes is not None else 0
+        source = routes.source if routes is not None else None
+        dest = routes.dest if routes is not None and plan is None else None
+        checkpoint = routes is not None and (plan is None or plan.regather_inputs)
+        save_vertical = need_dw and not checkpoint
+        if not x.size(0):
+            ctx.save_for_backward(cu, None, None, None, None, None)
+            return x.new_empty((0, master.size(1)))
+        with torch.cuda.device(x.device):
+            weights = _weight_operand(master, bank.replicas)
+            rows = x
+            chunk = plan.gate_chunk_rows if plan is not None else None
+            pipeline = (
+                chunk is not None and source is not None and source.numel() > chunk
+            )
+            packed = checkpoint and (plan is None or (pipeline and x.size(1) >= 64))
+            if plan is not None and not packed:
+                assert source is not None
+                plan.route.stage(x)
+                rows, _, waves = gather_rows(
+                    x, None, source, plan.topk, plan.route, cu if pipeline else None
+                )
+            vx = vs = None
+            if packed:
+                assert routes is not None
+                gate = NativePeerWeight(weights, DType.MXFP8, DType.MXFP8)
+                y, _ = dispatch_packed(
+                    x, None, routes, cu, gate, None, mxfp8_training=True
+                )
+            elif waves is not None:
+                y = project_waves(
+                    rows, master.size(1), waves, partial(_project_wave, weights)
+                )
+                # Vertical casts must respect expert boundaries across waves.
+                if save_vertical:
+                    _, _, vx, vs = activation_parts(
+                        rows, cu, False, True, live_rows=state.live_rows
+                    )
+            else:
+                qx, sx, vx, vs = activation_parts(
+                    rows, cu, True, save_vertical, live_rows=state.live_rows
+                )
+                assert qx is not None and sx is not None
+                y = gemm(operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
+        if checkpoint and need_dw:
+            vx, vs = x, None
+        ctx.save_for_backward(cu, master if need_dx else None, vx, vs, source, dest)
+        return y
+
+    @staticmethod
+    def backward(ctx: _MXFP8ProjectionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
+        cu, master, vx, vs, source, dest = ctx.saved_tensors
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        dx, dw = ctx.state.gradients(
+            grad,
+            cu,
+            master,
+            vx,
+            vs,
+            need_dx=need_dx,
+            need_dw=need_dw,
+            plan=ctx.plan,
+            source=source,
+            topk=ctx.topk,
+        )
+        if dx is not None and ctx.plan is not None:
+            from ..routing.gather import sum_gradients
+
+            dx = sum_gradients(dx, ctx.topk)
+        elif dx is not None and dest is not None:
+            from ..routing.gather import gather_sum
+
+            dx = gather_sum(dx, dest, ctx.topk)
+        return dx, dw, None, None, None, None
 
 
 class MXFP8TrainingWeight:
@@ -503,20 +328,6 @@ class MXFP8TrainingWeight:
         self.master = master
         self.grad_key = grad_key
         self.replicas = replicas
-        self.peer: PeerPlan | None = None
-        self._routed: _RoutedInput | None = None
-
-    def with_routed_input(
-        self,
-        tokens: Tensor,
-        source: Tensor,
-        gather: Callable[[Tensor, Tensor], Tensor],
-        dest: Tensor | None = None,
-    ) -> MXFP8TrainingWeight:
-        """Remember how to rebuild the input for dW on this dispatch only."""
-        bank = copy(self)
-        bank._routed = _RoutedInput(tokens, source, gather, dest)
-        return bank
 
     @property
     def shape(self) -> torch.Size:
@@ -530,9 +341,13 @@ class MXFP8TrainingWeight:
         return self.master.device
 
     def project(
-        self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
+        self,
+        x: Tensor,
+        cu: Tensor,
+        *,
+        routes: ExpertRoutes | None = None,
+        waves: GateWaves | None = None,
     ) -> Tensor:
+        """Project expert rows, or dispatch source tokens for a routed gate."""
         validate_projection_inputs(x, cu, self.shape, self.device)
-        # Keep the master as an explicit autograd input. Only the metadata
-        # needed for backward survives this call.
-        return _Projection.apply(x, self.master, cu, waves, self)
+        return MXFP8Projection.apply(x, self.master, cu, self, routes, waves)

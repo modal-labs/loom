@@ -45,7 +45,7 @@ base_image = (
     .pip_install(
         "torch==2.15.0+cu132", extra_index_url="https://download.pytorch.org/whl/cu132"
     )
-    .apt_install("build-essential")  # Triton compiles host launchers for FlexAttention.
+    .apt_install("build-essential")  # Triton compiles host launchers at runtime.
     .env({"TORCHINDUCTOR_COMPILE_THREADS": "2"})
     .pip_install_from_pyproject(str(Path(__file__).with_name("pyproject.toml")))
 )

@@ -39,7 +39,7 @@ class Attention(GroupedQueryAttention):
     ) -> None:
         super().__init__(config, index, dtype)
         self.gate_proj = Linear(
-            config.hidden_size, self.q_proj.out_features, bias=False, dtype=dtype
+            config.hidden_size, self.q_proj.out_features, dtype=dtype
         )
         self.eps = config.rms_norm_eps
         self.qk_scale_factor = config.qk_scale_factor

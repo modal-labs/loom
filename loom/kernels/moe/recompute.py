@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from functools import partial
-from typing import TYPE_CHECKING
-
 import torch
 import triton
 import triton.language as tl
@@ -16,56 +12,6 @@ from ...numerics import DType
 from ..activation.gated import _gate_terms, _swiglu, gated_activation
 from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..autograd import Function, FunctionCtx
-
-if TYPE_CHECKING:
-    from .cute_mlp import ExpertWeight
-
-
-def project_down(
-    act: Tensor,
-    down: ExpertWeight,
-    project: Callable[[Tensor, ExpertWeight], Tensor],
-    combine: Callable[[Tensor], Tensor] | None,
-) -> Tensor:
-    """Checkpoint through the router mix so it never pins a wide expert output."""
-    if combine is None:
-        return project(act, down)
-
-    from torch.utils.checkpoint import checkpoint
-
-    from .weights.blockscaled import _NativeWeight
-    from .weights.mxfp8_training import MXFP8TrainingWeight
-
-    # Replaying from a lossy preactivation changes the router gradient.
-    run = partial(checkpoint, use_reentrant=False, preserve_rng_state=False)
-    if isinstance(down, _NativeWeight) and down.reload is not None:
-        # Borrow the current FSDP all-gather only for the original forward.
-        initial: _NativeWeight | None = down
-        reload = down.reload
-
-        def packed(x: Tensor) -> Tensor:
-            bank = initial if initial is not None else reload()
-            return combine(project(x, bank))
-
-        y = run(packed, act)
-        initial = None
-        return y
-
-    # Pass parameters through checkpoint for version checks and saved-tensor hooks.
-    if isinstance(down, MXFP8TrainingWeight):
-        wrap = partial(
-            MXFP8TrainingWeight, grad_key=down.grad_key, replicas=down.replicas
-        )
-        # Replay uses private rows while the peer buffer carries dY.
-        first: MXFP8TrainingWeight | None = down
-
-        def trainable(x: Tensor, w: Tensor) -> Tensor:
-            return combine(project(x, first if first is not None else wrap(w)))
-
-        out = run(trainable, act, down.master)
-        first = None
-        return out
-    return run(lambda x, w: combine(project(x, w)), act, down)
 
 
 @triton.jit

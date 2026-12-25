@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 from .numerics import DType, ParameterNumerics
@@ -53,38 +54,23 @@ __all__ = [
 ]
 
 
+# Configuration and Modal launchers can import Loom without loading Torch.
+_LAZY_EXPORTS = {
+    "BlockScaledTensor": "block_scaled_tensor",
+    "LoRAConfig": "layers.lora_config",
+    "LoRASnapshot": "checkpoint",
+    "LossChunk": "loss",
+    "LossReduction": "train",
+    "Microbatch": "engine",
+    "MicrobatchResult": "loss",
+    "RoundingKey": "kernels.rounding",
+    "Trainer": "train",
+    "TrainingConfig": "train",
+    "logprobs_extract": "kernels.logprobs",
+}
+
+
 def __getattr__(name: str) -> object:
-    # Configuration and Modal launchers can import Loom without loading Torch.
-    if name == "LoRASnapshot":
-        from .checkpoint import LoRASnapshot
-
-        return LoRASnapshot
-    if name == "Microbatch":
-        from .engine import Microbatch
-
-        return Microbatch
-    if name in {"LossChunk", "MicrobatchResult"}:
-        from . import loss
-
-        return getattr(loss, name)
-    if name in {"LossReduction", "Trainer", "TrainingConfig"}:
-        from . import train
-
-        return getattr(train, name)
-    if name == "BlockScaledTensor":
-        from .block_scaled_tensor import BlockScaledTensor
-
-        return BlockScaledTensor
-    if name == "LoRAConfig":
-        from .layers.lora_config import LoRAConfig
-
-        return LoRAConfig
-    if name == "logprobs_extract":
-        from .kernels.logprobs import logprobs_extract
-
-        return logprobs_extract
-    if name == "RoundingKey":
-        from .kernels.rounding import RoundingKey
-
-        return RoundingKey
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name not in _LAZY_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(f".{_LAZY_EXPORTS[name]}", __name__), name)

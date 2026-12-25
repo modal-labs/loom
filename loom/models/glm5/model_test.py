@@ -11,11 +11,12 @@ from loom import BlockScaledTensor, DType, LoRAConfig
 from loom.flops import FlopBatch, FlopCount
 from loom.layers.expert_lora import ExpertLoRA
 from loom.layers.kda import KDA
-from loom.layers.linear import LoRALinear, MXFP8Linear
+from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mla import MLA, mla_flops
 from loom.models import build_model
 from loom.models.moe import ExpertBank, LayerRouting
 from loom.models.mxfp8 import configure_mxfp8_training
+from loom.parameter_policy import configure_parameter_numerics
 from loom.train import ActivationCheckpointing
 
 from .._testing import check_packed_flops, dense_weights, frozen_numel, write_snapshot
@@ -47,6 +48,9 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     if loop:
         visits = [i for region, _ in model._regions() for i in region]
         assert visits == [*range(54), *range(26, 78)]
+        assert model.config.index_hadamard
+        assert model.config.loop_swa_window == 128
+        assert model.config.mla_norm_eps == 1e-5
         # A repeat skips indexing and adds 1 + 2 + 3 + 3 visible window keys.
         batch = FlopBatch(lengths=(4,))
         repeat = mla_flops(batch, model.config, 26, True, 0, window=3)
@@ -68,6 +72,10 @@ def test_text_layout_and_adapter_coverage(name: str, parameters: int) -> None:
     prefix = "model" if name == "glm-5.3" else "model.language_model"
     shared = f"{prefix}.layers.3.mlp.shared_experts.up_proj"
     assert shared in dense and f"{prefix}.layers.0.mlp.down_proj" in dense
+    if loop:
+        policy = configure_parameter_numerics(model)[f"{shared}.weight"]
+        assert policy.storage == policy.forward == policy.backward == DType.MXFP8
+        assert policy.gradient is None
     assert len(experts) == len(layers) - 3
     assert all(".indexer." not in k and ".gate." not in k for k in dense)
     model.validate_adapter_snapshot(experts, dense)
@@ -156,6 +164,63 @@ def test_checkpointed_loop_matches_expanded_attention(
     torch.testing.assert_close(grad, torch.autograd.grad(expected, weight, dy)[0])
 
 
+@pytest.mark.parametrize("loop", [False, True])
+def test_attention_hooks_and_sparse_selection_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    loop: bool,
+) -> None:
+    visits: list[Tensor] = []
+
+    def select(q: Tensor, *_: object, topk: int, **__: object) -> tuple[Tensor, None]:
+        ids = torch.rand(len(q), len(q)).tril().topk(topk).indices.int()
+        return ids.masked_fill(ids > torch.arange(len(q))[:, None], -1), None
+
+    def sparse(
+        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float
+    ) -> Tensor:
+        visits.append(ids)
+        return q.new_zeros(*q.shape[:2], kv.size(1))
+
+    monkeypatch.setattr("loom.layers.mla.select_indices", select)
+    monkeypatch.setattr("loom.layers.mla.sparse_mla", sparse)
+    torch.manual_seed(538)
+    config = Glm5Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=12,
+        num_hidden_layers=11,
+        first_k_dense_replace=11,
+        num_attention_heads=2,
+        q_lora_rank=4,
+        kv_lora_rank=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=0,
+        v_head_dim=4,
+        index_topk=3,
+        loop_prelude_layers=2 if loop else 0,
+        loop_layers=8 if loop else 0,
+        loop_cycles=2,
+        loop_coda_layers=1 if loop else 0,
+        loop_swa_window=2 if loop else 0,
+    )
+    model = Glm5(config)
+    hooks: list[int] = []
+
+    def record(module: torch.nn.Module, inputs: tuple, output: tuple) -> None:
+        hooks.append(len(output))
+
+    model.decoder_layers()[2].self_attn.register_forward_hook(record)
+    model.forward_hidden(torch.arange(9)[None])
+    if not loop:
+        assert hooks == [3]
+        return
+    assert hooks == [3, 3]
+    first, second = visits[2:10], visits[10:18]
+    assert not torch.equal(first[0], first[4])
+    for before, after in zip(first, second, strict=True):
+        assert torch.equal(after[:, 2:], before)
+
+
 def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
     model = build_model("glm-5.3-flash", device="meta", weights="pretrained")
     assert isinstance(model, Glm5)
@@ -166,8 +231,14 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
     configure_mxfp8_training(model, enabled=True)
-    assert all(bank.training_grad_key is not None for bank in model.expert_banks())
-    assert isinstance(model.decoder_layers()[0].self_attn.o_proj, MXFP8Linear)
+    assert all(
+        bank.mxfp8_training and bank.grad_key is not None
+        for bank in model.expert_banks()
+    )
+    proj = model.decoder_layers()[0].self_attn.o_proj
+    assert (
+        isinstance(proj, Linear) and proj.mxfp8_training and proj.grad_key is not None
+    )
     model.lm_head.weight.requires_grad_(False)
     with pytest.raises(ValueError, match="fully trainable"):
         configure_mxfp8_training(model, enabled=True)
@@ -182,6 +253,7 @@ def test_fp8_checkpoint_local_experts_and_router(
     loop = storage == DType.MXFP8
     c = Glm5Config(
         expert_dtype=storage,
+        linear_dtype=DType.MXFP8 if loop else None,
         hidden_size=128,
         vocab_size=64,
         num_hidden_layers=1,
@@ -200,6 +272,13 @@ def test_fp8_checkpoint_local_experts_and_router(
     with torch.device("meta"):
         model = Glm5(c, (2, 4)).bfloat16().requires_grad_(False)
     tensors = dense_weights(model, fill=0)
+    if loop:
+        for name, param in model.named_parameters():
+            if isinstance(param, BlockScaledTensor) and param.ndim == 2:
+                tensors[name] = torch.ones_like(param.blocks, device="cpu")
+                tensors[name + "_scale_inv"] = torch.full_like(
+                    param.scales, 127, device="cpu"
+                )
     prefix = "model.language_model.layers.0" if loop else "model.layers.0"
     key = f"{prefix}.self_attn.kv_a_proj_with_mqa.weight"
     tensors[key] = torch.ones(192, 128).to(torch.float8_e4m3fn)
@@ -224,9 +303,12 @@ def test_fp8_checkpoint_local_experts_and_router(
     (layer,) = model.decoder_layers()
     assert isinstance(layer.self_attn, MLA)
     weight = layer.self_attn.kv_a_proj_with_mqa.weight
-    assert weight[::128, 0].tolist() == [0.5, 2.0]
     if loop:
+        assert isinstance(weight, BlockScaledTensor) and weight.format == DType.MXFP8
+        assert torch.equal(weight.scales, scales)
+        weight = weight.dequantize()
         assert weight[0, ::32].tolist() == [0.5, 1.0, 2.0, 4.0]
+    assert weight[::128, 0].tolist() == [0.5, 2.0]
     assert isinstance(layer.mlp, MoE)
     bank = layer.mlp.experts
     assert bank.weight_format == storage
@@ -239,7 +321,8 @@ def test_fp8_checkpoint_local_experts_and_router(
 
         assert weights().matches(weights())
         gate_up, proj = bank.operands()
-        assert isinstance(gate_up, FP8BlockWeight) and isinstance(proj, FP8BlockWeight)
+        assert isinstance(gate_up, FP8BlockWeight)
+        assert isinstance(proj, BlockScaledTensor) and proj is bank.down_proj
         gu, down = gate_up.dequantize(), proj.dequantize()
         bank.prepare_for_fsdp()
         assert weights().matches(weights())
@@ -248,6 +331,8 @@ def test_fp8_checkpoint_local_experts_and_router(
         staged = stage.weights.gate_up
         assert isinstance(staged, FP8BlockWeight)
         assert torch.equal(staged.dequantize(), gu)
+        assert isinstance(stage.weights.down, BlockScaledTensor)
+        assert torch.equal(stage.weights.down.dequantize(), down)
         # Backward must read the new all-gather, including the separate up scales.
         bank.register_parameter("up_proj", bank.get_parameter("gate_proj"))
         reload()
@@ -286,72 +371,52 @@ def test_loop_expert_rounding_and_cache(monkeypatch: pytest.MonkeyPatch) -> None
     """The repeated visit reuses packed data but has its own reproducible dY cast."""
     from unittest.mock import Mock
 
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
+    from loom.kernels.moe.weights.blockscaled import NativePeerWeight
     from loom.kernels.rounding import RoundingKey
 
     # Only packing requires a Blackwell device. Keep the real operand and keys.
-    monkeypatch.setattr(NativeMXFP8Weight, "_validate", lambda bank: None)
+    monkeypatch.setattr(
+        "loom.kernels.moe.weights.blockscaled.training_gpu_family",
+        lambda device: "blackwell",
+    )
     monkeypatch.setattr(
         "loom.kernels.moe.weights.blockscaled._weight_operand",
-        lambda bank: Mock(qdata=bank.values),
+        lambda bank, *, padding: Mock(qdata=bank.blocks, scale=bank.scales.clone()),
     )
     bank = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
     bank.grad_key = RoundingKey(3)
 
-    def operand(pass_index: int) -> NativeMXFP8Weight:
+    def operand(pass_index: int) -> NativePeerWeight:
         value = bank.operands(pass_index)[0]
-        assert isinstance(value, NativeMXFP8Weight)
+        assert isinstance(value, NativePeerWeight)
+        assert value.weight_format == value.activation_format == DType.MXFP8
+        assert value.adjoint_rounding() is None
         return value
 
     first, second = operand(0), operand(1)
     assert first.forward_operand is second.forward_operand
     assert operand(1) is second
-    a, b = first.activation_rounding(1), second.activation_rounding(1)
+    a, b = first.activation_rounding(), second.activation_rounding()
     assert a and b and a.stream_id != b.stream_id
 
     weight = bank.gate_up_proj
     assert isinstance(weight, BlockScaledTensor)
     weight.scales.zero_()
     assert operand(1).forward_operand is not first.forward_operand
+
+    updated = ExpertBank(128, 128, 2, weight_format=DType.MXFP8)
+    updated.gate_up_proj_scales.fill_(127)
+    bank.load_state_dict(updated.state_dict())
+    for visit in (0, 1):
+        assert operand(visit).forward_operand.scale.eq(127).all()
+    updated.gate_up_proj_scales.fill_(130)
+    weight.copy_(updated.gate_up_proj)
+    for visit in (0, 1):
+        assert operand(visit).forward_operand.scale.eq(130).all()
+
     bank.prepare_for_fsdp()
     reloaded = operand(1).for_backward()()
-    draws = reloaded.activation_rounding(1)
+    draws = reloaded.activation_rounding()
     assert draws and draws.stream_id == b.stream_id
     bank.grad_key = None
-    assert operand(1).activation_rounding(1) is None
-
-
-@pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("reload", ["state_dict", "copy"])
-def test_reloaded_expert_scales_reach_both_passes(reload: str) -> None:
-    from loom.kernels.moe.weights.blockscaled import NativeMXFP8Weight
-    from loom.kernels.rounding import RoundingKey
-
-    def bank(scale: int) -> ExpertBank:
-        experts = ExpertBank(128, 128, 2, weight_format=DType.MXFP8, device="cuda")
-        experts.grad_key = RoundingKey(3, experts.down_proj.device)
-        for weight in experts.parameters():
-            assert isinstance(weight, BlockScaledTensor)
-            weight.blocks.fill_(1)
-            weight.scales.fill_(scale)
-        return experts
-
-    experts = bank(127)
-    x = torch.ones(32, 128, device="cuda", dtype=torch.bfloat16)
-    cu = torch.tensor([0, 12, 32], device=x.device, dtype=torch.int32)
-
-    def project(pass_index: int) -> Tensor:
-        down = experts.operands(pass_index)[1]
-        assert isinstance(down, NativeMXFP8Weight)
-        return down.project(x, cu)
-
-    before = project(0)
-    assert torch.all(before == 128)
-    assert torch.equal(project(1), before)
-    updated = bank(130)
-    if reload == "state_dict":
-        experts.load_state_dict(updated.state_dict())
-    else:
-        experts.down_proj.copy_(updated.down_proj)
-    for visit in (0, 1):
-        assert torch.equal(project(visit), before * 8)
+    assert operand(1).activation_rounding() is None

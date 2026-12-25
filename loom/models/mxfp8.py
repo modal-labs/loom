@@ -7,7 +7,7 @@ from torch import nn
 
 from ..hardware import training_gpu_family
 from ..kernels.rounding import model_rounding_key
-from ..layers.linear import Linear, MXFP8Linear
+from ..layers.linear import Linear
 from .base import Model
 
 
@@ -35,24 +35,24 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
         minimum = min(head.in_features, 2048)
 
     for i, bank in enumerate(banks):
-        bank.training_grad_key = key.site(f"experts.{i}") if key else None
+        bank.mxfp8_training = enabled
+        bank.grad_key = key.site(f"experts.{i}") if key else None
+
     converted = False
     for i, layer in enumerate(layers()):
-        for prefix, parent in layer.named_modules():
-            for name, child in parent.named_children():
-                site = f"linear.{i}.{prefix}.{name}"
-                if isinstance(child, MXFP8Linear):
-                    child.training_grad_key = key.site(site) if key else None
-                    converted = True
-                elif (
-                    key is not None
-                    and type(child) in (nn.Linear, Linear)
-                    and child.weight.requires_grad
-                    and min(child.weight.shape) >= minimum
-                    and all(d % 32 == 0 for d in child.weight.shape)
-                ):
-                    setattr(parent, name, MXFP8Linear(child, key.site(site)))
-                    converted = True
+        for path, proj in layer.named_modules():
+            if type(proj) is not Linear:
+                continue
+            proj.mxfp8_training = (
+                enabled
+                and proj.weight.requires_grad
+                and min(proj.weight.shape) >= minimum
+                and all(d % 32 == 0 for d in proj.weight.shape)
+            )
+            proj.grad_key = (
+                key.site(f"linear.{i}.{path}") if proj.mxfp8_training and key else None
+            )
+            converted |= proj.mxfp8_training
     if enabled and not converted and not banks:
         raise ValueError("No projections support MXFP8 training in this decoder")
     model.mxfp8_training = enabled

@@ -14,14 +14,12 @@ from loom.numerics import DType
 
 from ..base import BuildOptions
 from ..snapshot import WeightIndex, download_snapshot
-from .checkpoint import PRESETS, GptOssPreset
+from .checkpoint import GptOssPreset
 from .experts import make_experts
 from .model import GptOss
 
 if TYPE_CHECKING:
     from safetensors import safe_open
-
-    from loom.parallelism import Parallelism
 
 
 def load_packed_snapshot(
@@ -85,8 +83,6 @@ def load_pretrained(preset: GptOssPreset, options: BuildOptions) -> GptOss:
 
 def _dequantize_experts(model: GptOss) -> None:
     """Decode one bank at a time, keeping the released [expert, out, in] order."""
-    from loom.kernels.moe.weights.mxfp4_decode import decode_weight
-
     for layer in model.decoder_layers():
         packed = layer.mlp.experts
         assert packed.weight_format == DType.MXFP4
@@ -98,30 +94,8 @@ def _dequantize_experts(model: GptOss) -> None:
         assert (
             packed.gate_up_proj_bias is not None and packed.down_proj_bias is not None
         )
-        dense.gate_up_proj = nn.Parameter(decode_weight(*packed.gate_up_proj.parts))
-        dense.down_proj = nn.Parameter(decode_weight(*packed.down_proj.parts))
+        dense.gate_up_proj = nn.Parameter(packed.gate_up_proj.dequantize())
+        dense.down_proj = nn.Parameter(packed.down_proj.dequantize())
         dense.gate_up_proj_bias = nn.Parameter(packed.gate_up_proj_bias)
         dense.down_proj_bias = nn.Parameter(packed.down_proj_bias)
         layer.mlp.experts = dense
-
-
-def build_gpt_oss(
-    name: str,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    train_base: bool = True,
-    parallelism: Parallelism | None = None,
-    directory: Path | None = None,
-) -> GptOss:
-    return PRESETS[name].build(
-        BuildOptions(
-            device=torch.device(device),
-            dtype=dtype,
-            weights=weights,
-            parallelism=parallelism,
-            directory=directory,
-            full_finetuning=train_base,
-        )
-    )

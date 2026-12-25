@@ -37,7 +37,7 @@ class LatentMoE(nn.Module):
             c.num_shared_experts * c.moe_intermediate_size,
             MoEActivation.SOFTCAPPED_SWIGLU,
         )
-        self.routed_expert_down_proj = Linear(h, d, bias=False)
+        self.routed_expert_down_proj = Linear(h, d)
         self.experts = ExpertBank(
             d,
             c.moe_intermediate_size,
@@ -48,7 +48,7 @@ class LatentMoE(nn.Module):
             activation_format=DType.MXFP8,
         )
         self.routed_expert_norm = nn.RMSNorm(d, eps=c.rms_norm_eps)
-        self.routed_expert_up_proj = Linear(d, h, bias=False)
+        self.routed_expert_up_proj = Linear(d, h)
 
     def forward(self, x: Tensor, routes: LayerRouting) -> Tensor:
         rows = x.flatten(0, 1)
@@ -111,7 +111,7 @@ class Layer(nn.Module):
             rows, attention_layout = layout.attention_input(hidden)
             update, routes.attention = self.self_attn(
                 rows, attention_layout, routes.attention
-            )
+            )[:2]
             update = layout.to_contiguous(update)
         if self.new_block:
             blocks = (*blocks, x)
@@ -168,7 +168,7 @@ class KimiK3(RoutedModel):
         self.output_attn_res_norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.output_attn_res_proj = nn.Linear(c.hidden_size, 1, bias=False)
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)

@@ -26,10 +26,11 @@ if TYPE_CHECKING:
 
 
 def _gpt_oss(device: torch.device, packed: bool) -> GptOss:
-    from .gpt_oss import GptOss, gpt_oss_config
+    from .gpt_oss import GptOss
+    from .gpt_oss.checkpoint import PRESETS
 
     torch.manual_seed(305)
-    config = gpt_oss_config("gpt-oss-20b")
+    config = PRESETS["gpt-oss-20b"].config()
     config.vocab_size, config.pad_token_id, config.eos_token_id = 1024, 0, 91
     config.num_hidden_layers = 2
     config.layer_types = ["sliding_attention", "full_attention"]
@@ -73,22 +74,14 @@ def _qwen3(device: torch.device, fp8: bool) -> Qwen3:
         tie_word_embeddings=True,
         use_cache=False,
     )
+    if fp8:
+        config.quantization_config = {"quant_method": "fp8"}
     model = Qwen3(config, device=device, dtype=torch.bfloat16)
     if fp8:
-        from loom.layers.linear import FP8BlockLinear
-
-        config.quantization_config = {"quant_method": "fp8"}
-        for name, layer in tuple(model.named_modules()):
-            if not name.endswith("_proj") or not isinstance(layer, torch.nn.Linear):
-                continue
-            weight = layer.weight.detach()
-            n, k = weight.shape
-            scaled = BlockScaledTensor(
-                (weight * 128).to(torch.float8_e4m3fn),
-                torch.full((n // 128, k // 128), 1 / 128, device=device),
-                format=DType.FP8_BLOCK,
-            )
-            model.set_submodule(name, FP8BlockLinear(scaled))
+        for weight in model.parameters():
+            if isinstance(weight, BlockScaledTensor):
+                weight.blocks.copy_(torch.randn(weight.shape, device=device))
+                weight.scales.fill_(2**-6)
     return model
 
 
@@ -170,7 +163,6 @@ def _bf16_init(device: torch.device) -> Generator[None]:
 
 
 def _inkling(device: torch.device) -> Inkling2:
-    from loom.kernels.moe.weights.inkling_quant import InklingPackedWeight
 
     from .inkling2.checkpoint import Inkling2Config, LoopConfig
     from .inkling2.model import Inkling2
@@ -204,12 +196,7 @@ def _inkling(device: torch.device) -> Inkling2:
         for weight in (bank.gate_up_proj, bank.down_proj):
             assert isinstance(weight, BlockScaledTensor)
             dense = torch.randn(weight.shape, device=device, generator=rng)
-            packed = InklingPackedWeight.quantize(dense * 0.02, weight.format)
-            weight.blocks.copy_(packed.values)
-            weight.scales.copy_(packed.block_scales)
-            if packed.expert_scales is not None:
-                assert weight.expert_scales is not None
-                weight.expert_scales.copy_(packed.expert_scales)
+            weight.copy_(BlockScaledTensor.quantize(dense * 0.02, weight.format))
     return model
 
 

@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from loom.train import TrainingConfig
 
 
-class _LoopGate(Linear):
+class _LoopGate(nn.Linear):
     def forward(self, input: Tensor) -> Tensor:
         # A single-output BF16 GEMM can change reduction order with pack size.
         assert self.bias is not None
@@ -49,7 +49,12 @@ class MoE(SharedExpertMoE):
         )
         if c.expert_dtype == DType.BF16:
             bank.requires_grad_(True)
-        super().__init__(bank, c.num_experts_per_tok, c.routed_scaling_factor)
+        super().__init__(
+            bank,
+            c.num_experts_per_tok,
+            c.routed_scaling_factor,
+            shared_weight_format=c.linear_dtype,
+        )
 
 
 class Layer(nn.Module):
@@ -60,10 +65,17 @@ class Layer(nn.Module):
         self.config = c
         self.share_indices = c.indexer_types[i] == "shared"
         self.self_attn = (
-            KDA(c) if i in c.linear_attn_config.get("kda_layers", ()) else MLA(c, i)
+            KDA(c)
+            if i in c.linear_attn_config.get("kda_layers", ())
+            else MLA(c, i, weight_format=c.linear_dtype)
         )
         self.mlp = (
-            GatedMLP(c.hidden_size, c.intermediate_size, c.activation)
+            GatedMLP(
+                c.hidden_size,
+                c.intermediate_size,
+                c.activation,
+                weight_format=c.linear_dtype,
+            )
             if i < c.first_k_dense_replace
             else MoE(c, expert_range)
         )
@@ -107,6 +119,7 @@ class Layer(nn.Module):
         routing: LayerRouting,
         prefix_kv: Tensor | None = None,
         rotary: Tensor | None = None,
+        pass_index: int = 0,
     ) -> tuple[Tensor, Tensor | None]:
         kv = None
         hidden, hc = self._read(x, "attn")
@@ -115,11 +128,12 @@ class Layer(nn.Module):
             update = self.self_attn(hidden, layout, states=routing.recurrent)
         else:
             rows, attention_layout = layout.attention_input(hidden)
-            update, routing.attention, kv = self.self_attn.forward_with_kv(
+            update, routing.attention, kv = self.self_attn(
                 rows,
                 attention_layout,
                 routing.attention,
                 prefix_kv=prefix_kv,
+                pass_index=pass_index,
                 window=self.config.loop_swa_window if prefix_kv is not None else 0,
                 rotary=rotary,
             )
@@ -128,9 +142,9 @@ class Layer(nn.Module):
         hidden, hc = self._read(x, "ffn")
         hidden = self.post_attention_layernorm(hidden)
         update = (
-            self.mlp(hidden, routing, pass_index=int(prefix_kv is not None))
+            self.mlp(hidden, routing, pass_index=pass_index)
             if isinstance(self.mlp, MoE)
-            else self.mlp(hidden)
+            else self.mlp(hidden, pass_index=pass_index)
         )
         return (hc_post(update, *hc) if hc else x + update), kv
 
@@ -184,9 +198,10 @@ class Glm5(RoutedModel):
                 raise ValueError("GLM loop regions must cover all physical layers")
             for cycle in range(c.loop_cycles):
                 self.add_module(
-                    f"loop_region_gate_1_{cycle}", _LoopGate(c.hidden_size, 1)
+                    f"loop_region_gate_1_{cycle}",
+                    _LoopGate(c.hidden_size, 1, bias=True),
                 )
-        self.lm_head = Linear(c.hidden_size, c.vocab_size, bias=False)
+        self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
     @property
     def backbone(self) -> Decoder:
@@ -262,6 +277,7 @@ class Glm5(RoutedModel):
                     routing,
                     prefix_kv,
                     rotary,
+                    cycle or 0,
                 )
                 if not cycle:
                     indices = routing.attention

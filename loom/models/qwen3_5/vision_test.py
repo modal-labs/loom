@@ -16,7 +16,7 @@ from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.linear import LoRALinear
 from loom.layers.lora_config import LoRAConfig
-from loom.models.vision import VisionEncoder
+from loom.models.vision import VisionCheckpoint, VisionEncoder
 
 from .model import Qwen3_5
 from .vision import QwenVision
@@ -91,7 +91,7 @@ def test_frozen_vision_packed_lora(tmp_path: Path) -> None:
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": index})
     )
-    encoder = QwenVision.from_pretrained("qwen3.5-9b", "cpu", directory=tmp_path)
+    encoder = QwenVision(VisionCheckpoint("qwen3.5-9b", tmp_path), "cpu")
     assert not encoder.tower.training
     assert all(not p.requires_grad for p in encoder.tower.parameters())
     # Keep the oracle's nonpersistent rotary frequencies in FP32 too.
