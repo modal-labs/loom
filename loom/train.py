@@ -209,14 +209,13 @@ def _prepare_moe_graphs(model: nn.Module, config: TrainingConfig) -> None:
     if config.microbatch_tokens is not None:
         cp = config.parallelism.cp
         limit = min(limit, (config.microbatch_tokens + cp - 1) // cp)
-    if limit:
-        policy = config.activation_checkpointing
-        model._moe_graphs = MoEGraphs(
-            limit,
-            variable=model.num_adapters > 1 or model.max_lora_rank is not None,
-            recompute=bool(policy and policy.whole_layer),
-            sharded=config.parallelism.efsdp > 1,
-        )
+    policy = config.activation_checkpointing
+    model._moe_graphs = MoEGraphs(
+        limit,
+        variable=model.num_adapters > 1 or model.max_lora_rank is not None,
+        recompute=bool(policy and policy.whole_layer),
+        sharded=config.parallelism.efsdp > 1,
+    )
 
 
 def _warmup_moe_graphs(model: nn.Module) -> None:
@@ -1122,13 +1121,8 @@ def step_utilization(
         # CP peers share documents. EP places their experts on the same mesh.
         alignment = 2 * layout.cp if layout.cp > 1 else 1
         for batch in batches:
-            if batch.packed is None:
-                rows, width = batch.input_ids.shape
-                useful.extend([width] * rows)
-                widths = (width,) * rows
-            else:
-                useful.extend(batch.packed.real_lengths)
-                widths = batch.packed.physical_lengths
+            widths = batch.physical_lengths
+            useful.extend(batch.packed.real_lengths if batch.packed else widths)
             widths = aligned_document_lengths(widths, alignment)
             physical.extend(widths)
             slots.extend(batch._slots or (0,) * len(widths))

@@ -193,21 +193,3 @@ class GptOss(RoutedModel):
         from .metrics import expert_precision
 
         return expert_precision(self, pretrained)
-
-
-def configure_gpt_oss_training(
-    model: nn.Module,
-    *,
-    activation_checkpointing: ActivationCheckpointing
-    | None = ActivationCheckpointing.PREACT_MXFP8,
-    expert_grad_rounding: str = "stochastic",
-) -> None:
-    """Configure GPT-OSS expert execution and decoder recomputation."""
-    if not isinstance(model, GptOss) or model.backbone.config.model_type != "gpt_oss":
-        raise ValueError("expected a GPT-OSS model")
-    model.configure_training(
-        TrainingConfig(
-            activation_checkpointing=activation_checkpointing,
-            expert_grad_rounding=expert_grad_rounding,
-        )
-    )

@@ -292,12 +292,10 @@ class ExpertBank(BlockScaledModule):
             self.hidden_size,
             self.intermediate_size,
             self.num_experts,
-            max(ranks),
+            ranks,
             self.down_proj.device,
             gated=self.activation.gated,
-            num_adapters=len(ranks),
-            slot_ranks=ranks,
-            slot_scales=scales,
+            scales=scales,
         )
 
     def sharded_leaves(self) -> Iterator[tuple[nn.Module, str, nn.Parameter]]:

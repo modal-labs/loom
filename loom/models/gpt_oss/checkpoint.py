@@ -72,9 +72,3 @@ PRESETS = {
         num_local_experts=128,
     ),
 }
-
-
-def gpt_oss_config(name: str) -> GptOssConfig:
-    if (preset := PRESETS.get(name)) is None:
-        raise ValueError(f"Unknown GPT-OSS model {name!r}")
-    return preset.config()

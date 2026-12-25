@@ -117,8 +117,7 @@ class Inkling2Preset(ModelPreset):
     ) -> ImageTower:
         from .vision import encode_image
 
-        keys = (k for k in checkpoint.weight_map if k.startswith("model.visual."))
-        weights = checkpoint.load(keys, device)
+        weights = checkpoint.load_prefixes(device, "model.visual.")
         project = partial(
             encode_image, checkpoint.config["vision_config"], weights, device=device
         )

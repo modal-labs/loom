@@ -14,8 +14,8 @@ from loom.kernels.attention._testing import reference_attention
 from loom.layers import linear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.context import TokenLayout
-from loom.models.gpt_oss import configure_gpt_oss_training
 from loom.parallelism import ContextShard
+from loom.train import TrainingConfig
 
 
 @pytest.mark.gpu
@@ -28,7 +28,7 @@ def test_cp_model_stacks_routed_qkv_when_eligible(tmp_path: Path) -> None:
         lora_rank=8,
         num_adapters=2,
     )
-    configure_gpt_oss_training(model)
+    model.configure_training(TrainingConfig())
     attention = model.backbone.layers[0].self_attn
     with torch.no_grad():
         for key, value in attention.named_parameters():

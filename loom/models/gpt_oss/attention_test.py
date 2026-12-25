@@ -9,8 +9,7 @@ from loom._testing import build_test_gpt_oss
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.context import TokenLayout
-from loom.models.gpt_oss import configure_gpt_oss_training
-from loom.train import ActivationCheckpointing
+from loom.train import ActivationCheckpointing, TrainingConfig
 
 
 def test_rectangular_cpu_attention_keeps_documents_independent() -> None:
@@ -60,9 +59,8 @@ def test_gpt_oss_checkpointed_attention_matches_reference() -> None:
                 param.normal_(std=0.05)
 
     checkpointed = deepcopy(model)
-    configure_gpt_oss_training(
-        checkpointed,
-        activation_checkpointing=ActivationCheckpointing.LAYER,
+    checkpointed.configure_training(
+        TrainingConfig(activation_checkpointing=ActivationCheckpointing.LAYER)
     )
     assert checkpointed.state_dict().keys() == model.state_dict().keys()
     assert checkpointed.checkpointing is ActivationCheckpointing.LAYER

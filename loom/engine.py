@@ -357,18 +357,6 @@ class PackedDocuments:
         return cls((width,) * count, positions)
 
     @classmethod
-    def single(
-        cls, width: int, device: torch.device | str, *, real_length: int | None = None
-    ) -> PackedDocuments:
-        """Represent a plain row, repeating its last position in CP padding."""
-        positions = torch.arange(width, device=device)
-        if real_length is None:
-            real_length = width
-        elif real_length < width:
-            positions.clamp_max_(real_length - 1)
-        return cls((width,), positions[None], real_lengths=(real_length,))
-
-    @classmethod
     def from_lengths(
         cls,
         lengths: Sequence[int],
@@ -526,6 +514,14 @@ class Microbatch:
                 ).view_as(ids)
             object.__setattr__(self, "_token_slots", slots)
 
+    @property
+    def physical_lengths(self) -> tuple[int, ...]:
+        """Width of each document before any additional CP padding."""
+        if self.packed is not None:
+            return self.packed.physical_lengths
+        rows, width = self.input_ids.shape
+        return (width,) * rows
+
     def as_packed(self) -> Microbatch:
         """Flatten equal-width documents without losing labels, slots or image offsets."""
         if self.packed is not None:
@@ -555,9 +551,8 @@ def _input_rows(batch: Microbatch, order: tuple[int, ...] | None) -> Tensor | No
         rows = torch.arange(ids.numel(), device=ids.device)
     else:
         # Recover each document's original span from the actual packing order.
-        widths = packed.physical_lengths if packed else (ids.size(1),) * ids.size(0)
         original = [0] * len(order)
-        for index, width in zip(order, widths, strict=True):
+        for index, width in zip(order, batch.physical_lengths, strict=True):
             original[index] = width
         offsets = list(accumulate(original, initial=0))
         spans = tuple((offsets[i], offsets[i + 1]) for i in order)
@@ -753,11 +748,9 @@ def context_token_counts(
     cp_rank: int,
 ) -> tuple[int, int, int]:
     """Count physical tokens, real tokens and document starts in this CP shard."""
-    rows, length = batch.input_ids.shape
-    widths = batch.packed.physical_lengths if batch.packed else (length,) * rows
     if cp == 1:
-        return rows * length, sum(lengths), sum(n > 0 for n in lengths)
-    physical = aligned_document_lengths(widths, 2 * cp)
+        return batch.input_ids.numel(), sum(lengths), sum(n > 0 for n in lengths)
+    physical = aligned_document_lengths(batch.physical_lengths, 2 * cp)
     spans = iter(document_zigzag_spans(physical, cp, cp_rank))
     real = docs = 0
     for start, n in zip(accumulate(physical[:-1], initial=0), lengths, strict=True):

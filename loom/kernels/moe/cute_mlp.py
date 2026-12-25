@@ -1,9 +1,4 @@
-"""Rank-local Blackwell gated MoE. Input and output rows are expert-sorted.
-
-QuACK supplies the CuTeDSL grouped GEMM mainloops. Loom supplies the W13
-projection/activation and W2 input-gradient/activation-adjoint epilogues.
-Optional shared-outer LoRA uses the same interleaved preactivation/dpreact.
-"""
+"""Rank-local Blackwell MoE with expert-sorted input and output rows."""
 
 from __future__ import annotations
 
@@ -22,9 +17,9 @@ from ...layers.moe_config import MoEActivation
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from ..grouped_linear import FactorProjection
-from ..lora import lora_linear, weight_gradient
+from ..lora import lora_linear
 from ..triton_utils import next_power_of_2
-from .capture import MoECapture, current_capture, project_down_lora
+from .capture import project_down_lora
 from .lora import (
     expert_factors,
     gate_deltas,
@@ -40,29 +35,22 @@ from .torch_mlp import (
     split_weight,
 )
 from .weights.blockscaled import NativePeerWeight
+from .weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
-    from .peer.pipeline import GateWaves
     from .torch_mlp import DecodableWeight
-    from .weights.mxfp8_training import MXFP8TrainingWeight
 
     ExpertWeight = Tensor | DecodableWeight | NativePeerWeight | MXFP8TrainingWeight
 
 
 @lru_cache(maxsize=32)
-def _config(
-    device: torch.device, tile_m: int, tile_n: int, cluster_m: int, cluster_n: int
-) -> GemmConfig:
+def _config(device: torch.device, tile_n: int = 128) -> GemmConfig:
     from quack.gemm_config import default_config
 
     return replace(
-        default_config(device),
-        tile_m=tile_m,
-        tile_n=tile_n,
-        cluster_m=cluster_m,
-        cluster_n=cluster_n,
+        default_config(device), tile_m=128, tile_n=tile_n, cluster_m=1, cluster_n=1
     )
 
 
@@ -108,8 +96,7 @@ class _ExpertProjection(Function):
         bank: Tensor | DecodableWeight,
         cu: Tensor,
         config: GemmConfig | None,
-        waves: GateWaves | None = None,
-        residual: Tensor | None = None,
+        residual: Tensor | None,
     ) -> Tensor:
         saved_weight, ctx.packed = split_weight(bank)
         ctx.config = config
@@ -119,16 +106,7 @@ class _ExpertProjection(Function):
             saved_weight,
             cu,
         )
-        weights = _values(bank).mT
-        if waves and residual is None:
-            from .peer.pipeline import project_waves
-            from .peer.projection import project as project_rows
-
-            def project(x: Tensor, local: Tensor, out: Tensor) -> None:
-                project_rows(x, weights, local, out, chunk_rows=x.size(0))
-
-            return project_waves(rows, weights.size(-1), waves, project)
-        return _project(rows, weights, cu, config, residual)
+        return _project(rows, _values(bank).mT, cu, config, residual)
 
     @staticmethod
     def backward(ctx: _ExpertProjectionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
@@ -149,7 +127,7 @@ class _ExpertProjection(Function):
             if rows is not None
             else None
         )
-        return dx, dw, None, None, None, grad if ctx.residual else None
+        return dx, dw, None, None, grad if ctx.residual else None
 
 
 def _project_bank(
@@ -157,11 +135,10 @@ def _project_bank(
     bank: ExpertWeight,
     cu: Tensor,
     config: GemmConfig | None = None,
-    waves: GateWaves | None = None,
 ) -> Tensor:
     if is_native_weight(bank):
-        return bank.project(x, cu, waves=waves)
-    return _ExpertProjection.apply(x, bank, cu, config, waves)
+        return bank.project(x, cu)
+    return _ExpertProjection.apply(x, bank, cu, config, None)
 
 
 class _GatherGateCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
@@ -212,137 +189,6 @@ class _GatherGate(Function):
                 grad.T, rows.index_select(0, tokens), cu_seqlens_k=cu, tuned=False
             )
         return dx, dw, None, None, None
-
-
-class _RoutedMLPCtx(FunctionCtx[Tensor, Tensor, *tuple[Tensor | None, ...]]):
-    capture: MoECapture | None
-    packed_gate_up: DecodableWeight | None
-    packed_down: DecodableWeight | None
-    activation: str | MoEActivation
-    config: GemmConfig | None
-
-
-class _RoutedMLP(Function):
-    @staticmethod
-    def forward(
-        ctx: _RoutedMLPCtx,
-        rows: Tensor,
-        cu: Tensor,
-        gate_up: Tensor | DecodableWeight,
-        down: Tensor | DecodableWeight,
-        gate_delta: Tensor | None,
-        down_a: Tensor | None,
-        down_b: Tensor | None,
-        config: GemmConfig | None,
-        activation: str | MoEActivation,
-    ) -> Tensor:
-        from ..quack import gemm
-        from .cute_epilogues import expert_epilogues
-
-        gate_up_act, gate_up_lora_act, _, _ = expert_epilogues(activation)
-        ctx.activation = activation
-
-        epilogue = gate_up_act if gate_delta is None else gate_up_lora_act
-        activations = epilogue(
-            rows,
-            _values(gate_up).mT,
-            gate_delta,
-            cu_seqlens_m=cu,
-            config=config,
-            tuned=False,
-        )
-        act = activations["activated"]
-        ctx.capture = current_capture()
-        reduced = residual = None
-        if down_a is not None:
-            assert down_b is not None
-            reduced = gemm(act, down_a.mT, cu_seqlens_m=cu, tuned=False)
-            residual = F.linear(reduced, down_b)
-        out = _project(act, _values(down).mT, cu, config, residual=residual)
-        saved_gate, ctx.packed_gate_up = split_weight(gate_up)
-        saved_down, ctx.packed_down = split_weight(down)
-        ctx.config = config
-        ctx.save_for_backward(
-            cu,
-            activations["D"],
-            rows if ctx.needs_input_grad[2] else None,
-            act if ctx.needs_input_grad[3] or ctx.needs_input_grad[5] else None,
-            saved_gate,
-            saved_down,
-            down_a,
-            down_b,
-            reduced if ctx.needs_input_grad[6] or ctx.capture is not None else None,
-        )
-        return out
-
-    @staticmethod
-    def backward(ctx: _RoutedMLPCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        from ..quack import gemm
-        from .cute_epilogues import expert_epilogues
-
-        _, _, down_dgrad_act, down_lora_dgrad_act = expert_epilogues(ctx.activation)
-
-        (
-            cu,
-            preact,
-            rows,
-            act,
-            gate_up,
-            down,
-            down_a,
-            down_b,
-            reduced,
-        ) = ctx.saved_tensors
-        grad = grad.contiguous()
-        if gate_up is None:
-            gate_up = ctx.packed_gate_up
-        if down is None:
-            down = ctx.packed_down
-        assert down is not None
-        kwargs = {"cu_seqlens_m": cu, "config": ctx.config, "tuned": False}
-        need = ctx.needs_input_grad
-        need_preact = need[0] or need[2] or need[4]
-        dpre = d_down_a = d_down_b = None
-        if down_a is not None:
-            assert down_b is not None
-            if reduced is not None:
-                if ctx.capture is not None:
-                    ctx.capture.save_down(reduced, grad)
-                else:
-                    d_down_b = weight_gradient(grad, reduced)
-            if need[5] or need_preact:
-                d_reduced = grad @ down_b
-                if need[5]:
-                    assert act is not None
-                    d_down_a = gemm(d_reduced.T, act, cu_seqlens_k=cu, tuned=False)
-                if need_preact:
-                    delta = gemm(d_reduced, down_a, cu_seqlens_m=cu, tuned=False)
-                    dpre = down_lora_dgrad_act(
-                        grad, _values(down), preact, delta=delta, **kwargs
-                    )["D"]
-        elif need_preact:
-            dpre = down_dgrad_act(grad, _values(down), preact, **kwargs)["D"]
-        dx = d_gate_up = d_down = None
-        if dpre is not None:
-            if need[0]:
-                assert gate_up is not None
-                dx = _project(dpre, _values(gate_up), cu, ctx.config)
-            if rows is not None:
-                d_gate_up = gemm(dpre.T, rows, cu_seqlens_k=cu, tuned=False)
-        if need[3]:
-            assert act is not None
-            d_down = gemm(grad.T, act, cu_seqlens_k=cu, tuned=False)
-        return (
-            dx,
-            None,
-            d_gate_up,
-            d_down,
-            dpre if need[4] else None,
-            d_down_a,
-            d_down_b,
-            None,
-            None,
-        )
 
 
 @triton.jit
@@ -441,62 +287,6 @@ def _add_expert_bias(x: Tensor, bias: Tensor, ids: Tensor, cu: Tensor) -> Tensor
     return _ExpertBias.apply(x.contiguous(), bias.to(x.dtype).contiguous(), ids, cu)
 
 
-def _pointwise_mlp(
-    rows: Tensor,
-    cu: Tensor,
-    gate_up: ExpertWeight,
-    down: ExpertWeight,
-    deltas: tuple[Tensor | None, Tensor] | None,
-    down_a: Tensor | None,
-    down_b: Tensor | None,
-    config: GemmConfig | None,
-    activation: str | MoEActivation,
-    preactivation: Tensor | None,
-    gate_up_bias: Tensor | None,
-    down_bias: Tensor | None,
-    save_preactivation: DType | None,
-    combine: Callable[[Tensor], Tensor] | None,
-) -> Tensor:
-    if preactivation is None:
-        preactivation = _project_bank(rows, gate_up, cu, config)
-    expert_ids = None
-    if gate_up_bias is not None or down_bias is not None:
-        expert_ids = torch.searchsorted(
-            cu[1:],
-            torch.arange(preactivation.size(0), device=rows.device, dtype=cu.dtype),
-            right=True,
-        )
-    if gate_up_bias is not None:
-        assert expert_ids is not None
-        preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
-    act, low = expert_activation(
-        preactivation,
-        activation,
-        save_preactivation,
-        deltas=deltas,
-        down_a=down_a,
-        ends=cu[1:],
-    )
-
-    def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
-        if low is not None and down_bias is None and is_dense_weight(bank):
-            assert down_b is not None
-            return _ExpertProjection.apply(
-                x, bank, cu, config, None, project_down_lora(low, down_b)
-            )
-        out = _project_bank(x, bank, cu, config)
-        if down_bias is not None:
-            assert expert_ids is not None
-            out = _add_expert_bias(out, down_bias, expert_ids, cu)
-        if down_a is not None:
-            assert down_b is not None
-            reduced = low if low is not None else FactorProjection.apply(x, down_a, cu)
-            out = out + project_down_lora(reduced, down_b)
-        return out
-
-    return project_down(act, down, project_output, combine)
-
-
 def routed_mlp(
     rows: Tensor,
     ends: Tensor,
@@ -507,15 +297,10 @@ def routed_mlp(
     combine: Callable[[Tensor], Tensor] | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
-    gate_waves: GateWaves | None = None,
     save_preactivation: DType | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    tile_m: int = 128,
-    tile_n: int | None = None,
-    cluster_m: int = 1,
-    cluster_n: int = 1,
 ) -> Tensor:
     """Apply one MoE layer's local experts to sorted BF16 rows on Blackwell.
 
@@ -532,17 +317,14 @@ def routed_mlp(
 
     Gated experts support standard, clipped, clamped, and softcapped SwiGLU.
     Clamped squared ReLU omits both gate factors and uses a single up projection.
-    Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] use a
-    separate activation kernel and are added before their BF16 LoRA residuals.
+    Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] are added
+    before their BF16 LoRA residuals.
 
     lora contains gate_A [r,H], gate_B [E,I,r], up_A [r,H], up_B [E,I,r],
     down_A [E,r,I], and down_B [H,r], in that order. FP32 master tensors
     compute in BF16. shared_reduced optionally supplies the A projections
     computed before dispatch, shaped [M,2r] for SwiGLU or [M,r] for squared
     ReLU. Gradients flow back through it to the source inputs and shared factors.
-
-    BF16 GEMMs can fuse gating into the wide W13 projection. Native block-scaled
-    GEMMs use a pointwise kernel to combine LoRA residuals and activation.
     """
     gated = MoEActivation(activation).gated
     activation = MoEActivation(activation).value
@@ -576,15 +358,6 @@ def routed_mlp(
                 "expert biases must be floating [experts, output_channels] on the input device"
             )
     native = is_native_weight(gate_up)
-    pointwise = (
-        not gated
-        or activation == MoEActivation.CLAMPED_SWIGLU
-        or save_preactivation is not None
-        or native
-        or gate_up_bias is not None
-        or down_bias is not None
-        or bool(gate_waves)
-    )
     if (
         native != is_native_weight(down)
         or (native and type(gate_up) is not type(down))
@@ -615,25 +388,18 @@ def routed_mlp(
         )
 
     cu = F.pad(ends, (1, 0))
-    if tile_n is None:
-        tile_n = (
-            256
-            if save_preactivation and hidden % 256 == intermediate % 256 == 0
-            else 128
-        )
-    config = (
-        None if native else _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
+    tile_n = (
+        256 if save_preactivation and hidden % 256 == intermediate % 256 == 0 else 128
     )
-    delta = deltas = down_a = down_b = preactivation = None
+    config = None if native else _config(rows.device, tile_n)
+    deltas = down_a = down_b = preactivation = None
     if local_routes is not None:
         from .routing.rows import DispatchRows
         from .weights.blockscaled import LocalGateActivation
 
         order, inverse, top_k = local_routes
-        if gate_waves is not None or (lora is not None and shared_reduced is None):
-            raise ValueError(
-                "local gate dispatch requires routed LoRA features and no waves"
-            )
+        if lora is not None and shared_reduced is None:
+            raise ValueError("local gate dispatch requires routed LoRA features")
         if (
             lora is None
             and gated
@@ -656,8 +422,6 @@ def routed_mlp(
         ):
             preactivation = _GatherGate.apply(rows, gate_up, cu, local_routes, config)
         else:
-            from .weights.mxfp8_training import MXFP8TrainingWeight
-
             tokens = order // top_k
             if (
                 isinstance(gate_up, MXFP8TrainingWeight)
@@ -668,9 +432,9 @@ def routed_mlp(
                     rows, tokens, lambda x, indices: x.index_select(0, indices)
                 )
             rows = DispatchRows.apply(rows, tokens, inverse, top_k)
-    if gate_waves:
+    if isinstance(gate_up, MXFP8TrainingWeight) and gate_up.waves is not None:
         # The last wave also fences the gathered shared-A features for LoRA.
-        preactivation = _project_bank(rows, gate_up, cu, config, gate_waves)
+        preactivation = gate_up.project(rows, cu)
     if lora is not None:
         if shared_reduced is None:
             shared_reduced = lora_linear(rows, source_weight(lora).to(rows.dtype))
@@ -678,31 +442,51 @@ def routed_mlp(
         padding = -rank % 8
         shared_reduced = pad_shared(shared_reduced, padding, gated=gated)
         gate_b, up_b, down_a, down_b = expert_factors(lora, padding)
-        gate, up = gate_deltas(shared_reduced, gate_b, up_b, cu)
-        if pointwise:
-            deltas = gate, up
-        else:
-            assert gate is not None
-            delta = torch.stack((gate, up), dim=-1).flatten(1)
+        deltas = gate_deltas(shared_reduced, gate_b, up_b, cu)
         down_a = down_a.to(shared_reduced.dtype)
         down_b = down_b.to(shared_reduced.dtype)
-    if pointwise:
-        return _pointwise_mlp(
-            rows,
-            cu,
-            gate_up,
-            down,
-            deltas,
-            down_a,
-            down_b,
-            config,
-            activation,
-            preactivation,
-            gate_up_bias,
-            down_bias,
-            save_preactivation,
-            combine,
+
+    if preactivation is None:
+        preactivation = _project_bank(rows, gate_up, cu, config)
+    expert_ids = None
+    if gate_up_bias is not None or down_bias is not None:
+        expert_ids = torch.searchsorted(
+            cu[1:],
+            torch.arange(preactivation.size(0), device=rows.device, dtype=cu.dtype),
+            right=True,
         )
-    return _RoutedMLP.apply(
-        rows, cu, gate_up, down, delta, down_a, down_b, config, activation
+    if gate_up_bias is not None:
+        assert expert_ids is not None
+        preactivation = _add_expert_bias(preactivation, gate_up_bias, expert_ids, cu)
+    # Keep the post-LoRA values in BF16 instead of retaining both wide deltas
+    # and the activation for backward when there is no compression policy.
+    if gated and deltas is not None and torch.is_grad_enabled():
+        save_preactivation = save_preactivation or DType.BF16
+    act, low = expert_activation(
+        preactivation,
+        activation,
+        save_preactivation,
+        deltas=deltas,
+        down_a=down_a,
+        ends=cu[1:],
     )
+
+    def project_output(x: Tensor, bank: ExpertWeight) -> Tensor:
+        reduced = low
+        if reduced is None and down_a is not None:
+            reduced = FactorProjection.apply(x, down_a, cu)
+        if reduced is not None and down_bias is None and not is_native_weight(bank):
+            assert down_b is not None
+            return _ExpertProjection.apply(
+                x, bank, cu, config, project_down_lora(reduced, down_b)
+            )
+        out = _project_bank(x, bank, cu, config)
+        if down_bias is not None:
+            assert expert_ids is not None
+            out = _add_expert_bias(out, down_bias, expert_ids, cu)
+        if reduced is not None:
+            assert down_b is not None
+            out = out + project_down_lora(reduced, down_b)
+        return out
+
+    return project_down(act, down, project_output, combine)

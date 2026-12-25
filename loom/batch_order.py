@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import accumulate, groupby
+from itertools import groupby
 
 import torch
 import torch.distributed as dist
@@ -14,48 +14,6 @@ from . import IGNORE_INDEX
 from .engine import Microbatch, PackedDocuments
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .multimodal import ImageFeatures
-from .token_file import _equalize_calls
-
-
-def plan_adapter_packs(
-    lengths: Sequence[int],
-    slots: Sequence[int],
-    *,
-    max_tokens: int,
-    min_packs: int = 1,
-    alignment: int = 1,
-) -> list[tuple[int, ...]]:
-    """Group source document indices into token-capped packs in stable adapter order.
-
-    Lengths are indivisible document widths. Each document rounds up to
-    alignment before packing under max_tokens. A narrow cap can require extra packs.
-    """
-    if len(lengths) == 0 or len(lengths) != len(slots) or min(lengths) < 1:
-        raise ValueError("expected one positive length and one slot per document")
-    if alignment < 1 or not 1 <= min_packs <= len(lengths) or min(slots) < 0:
-        raise ValueError("invalid adapter slots, alignment or minimum pack count")
-    cap = max_tokens - (max_tokens % alignment)
-    order = sorted(range(len(lengths)), key=slots.__getitem__)
-    return _pack_order(
-        order, aligned_document_lengths(lengths, alignment), cap, min_packs
-    )
-
-
-def _pack_order(
-    order: Sequence[int], lengths: Sequence[int], cap: int, min_packs: int
-) -> list[tuple[int, ...]]:
-    if max(lengths) > cap:
-        raise ValueError("a whole document exceeds the aligned microbatch token cap")
-    spans = []
-    start = size = 0
-    for i, doc in enumerate(order):
-        if size + lengths[doc] > cap:
-            spans.append((start, i))
-            start, size = i, 0
-        size += lengths[doc]
-    spans.append((start, len(order)))
-    spans = _equalize_calls(spans, max(min_packs, len(spans)))
-    return [tuple(order[a:b]) for a, b in spans]
 
 
 @dataclass(frozen=True)
@@ -129,14 +87,15 @@ def _materialize(docs: list[_Document], packed: bool) -> Microbatch:
 
 
 def _split_packs(packs: list[tuple[int, ...]], target: int) -> list[tuple[int, ...]]:
-    indices = [i for pack in packs for i in pack]
-    ends = list(accumulate(map(len, packs), initial=0))
-    return [
-        tuple(indices[start:stop])
-        for start, stop in _equalize_calls(
-            list(zip(ends[:-1], ends[1:], strict=True)), target
-        )
-    ]
+    # Split off leading documents until we have enough backward calls.
+    extra = target - len(packs)
+    result = []
+    for pack in packs:
+        cut = min(extra, len(pack) - 1)
+        result.extend((i,) for i in pack[:cut])
+        result.append(pack[cut:])
+        extra -= cut
+    return result
 
 
 def order_adapter_microbatches(
@@ -157,11 +116,7 @@ def order_adapter_microbatches(
     documents = []
     original = []
     for batch in batches:
-        widths = (
-            batch.packed.physical_lengths
-            if batch.packed
-            else (batch.input_ids.size(1),) * batch.input_ids.size(0)
-        )
+        widths = batch.physical_lengths
         slots = batch._slots or (0,) * len(widths)
         start = 0
         original.append(tuple(range(len(documents), len(documents) + len(widths))))
@@ -178,21 +133,20 @@ def order_adapter_microbatches(
         order = sorted(range(len(documents)), key=lambda i: documents[i].slot)
         physical = aligned_document_lengths([d.width for d in documents], cp_alignment)
         cap = max(sum(physical[i] for i in pack) for pack in original)
-        if packed:
-            packs = _pack_order(order, physical, cap, len(batches))
-        else:
-            packs = []
-            for width, indices in groupby(order, key=lambda i: documents[i].width):
-                indices = list(indices)
-                aligned_width = (
-                    (width + cp_alignment - 1) // cp_alignment * cp_alignment
-                )
-                rows = cap // aligned_width
-                packs.extend(
-                    tuple(indices[i : i + rows]) for i in range(0, len(indices), rows)
-                )
-            if len(packs) < len(batches):
-                packs = _split_packs(packs, len(batches))
+        # Rectangular batches require equal row widths, even when different
+        # widths happen to have the same aligned size.
+        packs = []
+        start = size = 0
+        for i, doc in enumerate(order):
+            if size + physical[doc] > cap or (
+                not packed and documents[doc].width != documents[order[start]].width
+            ):
+                packs.append(tuple(order[start:i]))
+                start, size = i, 0
+            size += physical[doc]
+        packs.append(tuple(order[start:]))
+        if len(packs) < len(batches):
+            packs = _split_packs(packs, len(batches))
 
     # A physical microbatch has one rounding seed and one target layout.
     def layout(batch: Microbatch) -> tuple[int | None, tuple[int, ...] | None]:
@@ -211,7 +165,7 @@ def order_adapter_microbatches(
         dist.all_reduce(calls, op=dist.ReduceOp.MAX, group=group)
         count = int(calls)
     if count > len(packs):
-        packs = _split_packs(packs, min(count, len(documents)))
+        packs = _split_packs(packs, count)
     if packs == original:
         result = list(batches)
     else:

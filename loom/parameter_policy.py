@@ -33,7 +33,6 @@ def _parameter_policies(
     parallelism = (
         parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
     )
-    parallelism.validate_runtime()
 
     full = full_fine_tuning(model)
     factors = {}

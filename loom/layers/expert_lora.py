@@ -37,26 +37,21 @@ class ExpertLoRA(nn.Module):
         hidden: int,
         intermediate: int,
         experts: int,
-        rank: int,
+        ranks: tuple[int, ...],
         device: torch.device | str,
         *,
-        gated: bool = True,
-        num_adapters: int = 1,
-        slot_ranks: tuple[int, ...] | None = None,
-        slot_scales: tuple[float, ...] | None = None,
+        gated: bool,
+        scales: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
-        if num_adapters < 1:
-            raise ValueError("number of expert adapters must be positive")
-        self.num_adapters = num_adapters
-        ranks = (rank,) * num_adapters if slot_ranks is None else slot_ranks
-        if len(ranks) != num_adapters or min(ranks) < 0:
+        if not ranks or min(ranks) < 0:
             raise ValueError("Expected one nonnegative expert adapter rank per slot")
-        scales = (1.0,) * num_adapters if slot_scales is None else slot_scales
-        if len(scales) != num_adapters or not all(map(_positive, scales)):
+        self.num_adapters = len(ranks)
+        if scales is None:
+            scales = (1.0,) * self.num_adapters
+        if len(scales) != self.num_adapters or not all(map(_positive, scales)):
             raise ValueError("Expected one positive expert adapter scale per slot")
-        rank = ranks[0]
-        self.rank = rank
+        rank = self.rank = ranks[0]
 
         def factor(*shape: int) -> nn.Parameter:
             return nn.Parameter(torch.empty(shape, device=device, dtype=torch.float32))
@@ -76,20 +71,10 @@ class ExpertLoRA(nn.Module):
             self.requires_grad_(False)
         self.extra_adapters = nn.ModuleList(
             ExpertLoRA(
-                hidden,
-                intermediate,
-                experts,
-                r,
-                device,
-                gated=gated,
-                slot_scales=(s,),
+                hidden, intermediate, experts, (r,), device, gated=gated, scales=(s,)
             )
             for r, s in zip(ranks[1:], scales[1:], strict=True)
         )
-
-    @property
-    def lora_alpha(self) -> int:
-        return self.rank
 
     @torch.no_grad()
     def reset_factors(

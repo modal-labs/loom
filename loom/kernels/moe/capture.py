@@ -28,9 +28,8 @@ class MoECapture:
     ) -> None:
         self.recompute = recompute
         self.tape_owner: torch.cuda.CUDAGraph | None = None
-        self.live_tokens = torch.empty((), device=device, dtype=torch.long)
-        self.max_tokens = torch.empty_like(self.live_tokens)
-        self.max_rows = torch.empty_like(self.live_tokens)
+        self.live_rows = torch.empty((), device=device, dtype=torch.long)
+        self.max_rows = torch.empty_like(self.live_rows)
         self.dy = torch.empty(tokens, hidden, device=device, dtype=torch.bfloat16)
         self.topk = topk
         if rank:

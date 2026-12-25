@@ -73,12 +73,9 @@ class MoonViT:
             checkpoint.path("preprocessor_config.json").read_text()
         )["media_proc_cfg"]
         self.v2 = self.config["mm_projector_type"] == "patchmergerv2"
-        keys = (
-            k
-            for k in checkpoint.weight_map
-            if k.startswith(("vision_tower.", "mm_projector."))
+        self.weights = checkpoint.load_prefixes(
+            device, "vision_tower.", "mm_projector."
         )
-        self.weights = checkpoint.load(keys, device)
 
     def _linear(self, x: Tensor, name: str) -> Tensor:
         bias = None if self.v2 else self.weights[name + ".bias"]

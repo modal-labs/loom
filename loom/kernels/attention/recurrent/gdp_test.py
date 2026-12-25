@@ -162,6 +162,13 @@ def _worker(rank: int, rendezvous: str) -> None:
             shape=(64, 128, 2),
             dtype=torch.float16,
         )
+        # Exercise FLA on the same inputs when cuDNN doesn't cover the layout.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                "loom.kernels.attention.recurrent.gdp_cudnn.supported", lambda *_: False
+            )
+            _compare((pair, world), (256, 512), final_loss=True)
+            _compare((pair, world), (8, 264, 1024), final_loss=False)
     finally:
         dist.destroy_process_group()
 

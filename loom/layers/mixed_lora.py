@@ -15,7 +15,6 @@ from ..numerics import DType
 
 if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertWeight
-    from ..kernels.moe.peer.pipeline import GateWaves
 
 
 def validate_mixed_lora(
@@ -84,12 +83,7 @@ def mixed_mlp(
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    gate_waves: GateWaves | None = None,
     combine: Callable[[Tensor], Tensor] | None = None,
-    tile_m: int = 128,
-    tile_n: int = 128,
-    cluster_m: int = 1,
-    cluster_n: int = 1,
 ) -> Tensor:
     """Wide projections use expert groups. LoRA uses (expert, adapter) subgroups."""
     from ..kernels.moe.torch_mlp import (
@@ -108,19 +102,17 @@ def mixed_mlp(
     if backend == "cute":
         from ..kernels.moe.cute_mlp import _config, _project_bank
 
-        config = _config(rows.device, tile_m, tile_n, cluster_m, cluster_n)
+        config = _config(rows.device)
 
-    def project(
-        x: Tensor, bank: ExpertWeight, waves: GateWaves | None = None
-    ) -> Tensor:
+    def project(x: Tensor, bank: ExpertWeight) -> Tensor:
         if backend == "cute":
-            return _project_bank(x, bank, cu, config, waves)
+            return _project_bank(x, bank, cu, config)
         if is_native_weight(bank):
-            return bank.project(x, cu, waves=waves)
+            return bank.project(x, cu)
         return _reference_projection(x, bank, ends)
 
     gate_b, up_b, down_a, down_b = expert_factors(lora, 0)
-    pre = project(rows, gate_up, gate_waves)
+    pre = project(rows, gate_up)
     if gate_up_bias is not None or down_bias is not None:
         experts = torch.searchsorted(
             ends,

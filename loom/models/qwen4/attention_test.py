@@ -108,7 +108,6 @@ def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
     torch.manual_seed(333)
     config = PRESETS["qwen4-35b-a3b"].config()
     layer = HyperConnection(config, combine).cuda().bfloat16().requires_grad_(False)
-    layer.recompute_read = True
     layer.hc_norm.weight.normal_(std=0.3)
     ref = Qwen4ExpTextGatedResidual(config, combine).cuda().bfloat16()
     ref.load_state_dict(layer.state_dict())
@@ -219,7 +218,6 @@ def _packed(rank: int, init: str) -> None:
 
         attn, ref_attn = Attention(cfg), Qwen4ExpTextAttention(cfg, 3)
         hc, ref_hc = HyperConnection(cfg), Qwen4ExpTextGatedResidual(cfg)
-        hc.recompute_read = True
         ple, ref_ple = PLE(cfg), Qwen4ExpTextPLELayer(cfg, 1, 0)
         rope = Qwen4ExpTextRotaryEmbedding(cfg)
         pairs = ((hc, ref_hc), (ple, ref_ple), (attn, ref_attn))

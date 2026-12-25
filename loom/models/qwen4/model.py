@@ -134,12 +134,6 @@ class Qwen4Moe(Qwen3_5Moe):
                     if dist.is_initialized():
                         dist.barrier()
                     table.weight = nn.Parameter(host, requires_grad=False)
-        for module in self.modules():
-            if isinstance(module, HyperConnection):
-                module.recompute_read = (
-                    config.activation_checkpointing is not None
-                    and not config.activation_checkpointing.whole_layer
-                )
 
     def _attention_flops(
         self,

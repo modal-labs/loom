@@ -14,7 +14,7 @@ from ...block_scaled_tensor import BlockScaledTensor
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .capture import project_down_lora
-from .lora import expert_factors, grouped_deltas, source_weight
+from .lora import expert_factors, grouped_deltas
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,7 @@ def is_native_weight(
 def _packed_mm(rows: Tensor, matrices: Tensor, ends: Tensor) -> Tensor:
     from ..grouped_linear import split_mm
 
-    if rows.is_cuda and torch.cuda.get_device_capability(rows.device)[0] >= 9:
+    if rows.is_cuda:
         return F.grouped_mm(rows, matrices, offs=ends)
     return split_mm(rows, matrices.to(rows.dtype), offs=ends)
 
@@ -154,7 +154,7 @@ def torch_mlp(
     down: Tensor | DecodableWeight,
     lora: tuple[Tensor, ...] | None,
     *,
-    shared_reduced: Tensor | None = None,
+    shared_reduced: Tensor | None,
     activation: str = "swiglu",
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
@@ -173,12 +173,8 @@ def torch_mlp(
     deltas = da = None
     if lora is not None:
         gb, ub, da, db = expert_factors(lora, 0)
-        shared = (
-            shared_reduced
-            if shared_reduced is not None
-            else F.linear(x, source_weight(lora).to(x.dtype))
-        )
-        deltas = grouped_deltas(shared, gb, ub, ends)
+        assert shared_reduced is not None
+        deltas = grouped_deltas(shared_reduced, gb, ub, ends)
     z = None
     if activation == "clamped_relu2" or (save_preactivation is not None and gu.size(0)):
         from .recompute import expert_activation

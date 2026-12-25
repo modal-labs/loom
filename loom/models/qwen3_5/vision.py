@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor
@@ -20,7 +19,7 @@ from ..vision import (
     image_positions,
     merged_patches,
 )
-from .checkpoint import IMAGE_TOKEN_ID, HybridPreset
+from .checkpoint import HybridPreset
 
 if TYPE_CHECKING:
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
@@ -32,7 +31,7 @@ if TYPE_CHECKING:
 
 
 def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTower:
-    encoder = QwenVision.from_checkpoint(checkpoint, device)
+    encoder = QwenVision(checkpoint, device)
     processor = json.loads(checkpoint.path("preprocessor_config.json").read_text())
 
     def encode(rgb: Tensor, expand: ExpandPlaceholder) -> tuple[Tensor, ImageFeatures]:
@@ -47,25 +46,8 @@ class QwenVision:
     """Frozen vision tower and patch merger. The caller owns image preprocessing."""
 
     def __init__(
-        self, tower: VisionTower, image_token_id: int = IMAGE_TOKEN_ID
+        self, checkpoint: VisionCheckpoint, device: torch.device | str
     ) -> None:
-        self.tower = tower.eval().requires_grad_(False)
-        self.image_token_id = image_token_id
-
-    @classmethod
-    def from_pretrained(
-        cls,
-        name: str,
-        device: torch.device | str,
-        directory: str | Path | None = None,
-    ) -> Self:
-        """Read only model.visual.* from the same pinned checkpoint as the decoder."""
-        return cls.from_checkpoint(VisionCheckpoint(name, directory), device)
-
-    @classmethod
-    def from_checkpoint(
-        cls, checkpoint: VisionCheckpoint, device: torch.device | str
-    ) -> Self:
         if not isinstance(checkpoint.preset, HybridPreset):
             raise ValueError("Expected a multimodal Qwen preset")
         config = None
@@ -76,8 +58,8 @@ class QwenVision:
             config = Qwen3_5MoeVisionConfig.from_dict(
                 checkpoint.config["vision_config"]
             )
-        tower = cast("VisionTower", checkpoint.visual(device, config))
-        return cls(tower, checkpoint.config["image_token_id"])
+        self.tower = cast("VisionTower", checkpoint.visual(device, config))
+        self.image_token_id = checkpoint.config["image_token_id"]
 
     @torch.no_grad()
     def encode(
@@ -103,6 +85,7 @@ class QwenVision:
             input_ids.cpu() == self.image_token_id, grid, self.tower.spatial_merge_size
         )
         config = self.tower.config
+        assert isinstance(config.patch_size, int)
         patch_width = (
             config.in_channels * config.temporal_patch_size * config.patch_size**2
         )

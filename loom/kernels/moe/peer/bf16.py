@@ -24,11 +24,7 @@ def weight_grads(
 ) -> tuple[Tensor | None, Tensor | None]:
     dw = db = None
     if rows is not None:
-        dw = (
-            F.grouped_mm(grad.T, rows, offs=cu[1:])
-            if rows.size(0)
-            else grad.new_zeros((cu.numel() - 1, grad.size(1), rows.size(1)))
-        )
+        dw = F.grouped_mm(grad.T, rows, offs=cu[1:])
     if bias_grad:
         db = expert_bias_grad(grad, cu)
     return dw, db
@@ -82,12 +78,11 @@ class BF16GateUp(Function):
                 chunk_rows=chunk.size(0) if waves is not None else None,
             )
 
-        if waves is not None and rows.size(0):
+        if waves is not None:
             pre = project_waves(rows, weight.size(-1), waves, project)
         else:
             pre = x.new_empty((rows.size(0), weight.size(-1)))
-            if rows.size(0):
-                project(rows, cu, pre)
+            project(rows, cu, pre)
         ctx.plan = plan
         saved_weight, ctx.packed = split_weight(bank)
         # Checkpointing trades a second gather for keeping one input per

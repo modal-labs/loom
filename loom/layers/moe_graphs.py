@@ -97,7 +97,7 @@ class _LayerBuffers:
         self.weights = weights
         self.factors = factors
         self.capture = capture
-        device = capture.live_tokens.device
+        device = capture.live_rows.device
         self.base_grads = base_grads
         # Capture records addresses. Replay stages every input, including padding.
         n = capture.dy.size(0)
@@ -400,8 +400,7 @@ class MoEGraphs:
             self.key = graph_capacity(maximum, self.limit)
             if self.key in self.buckets:
                 assert self.capture is not None
-                self.capture.live_tokens.fill_(tokens)
-                self.capture.max_tokens.fill_(maximum)
+                self.capture.live_rows.fill_(tokens * self.topk)
                 self.capture.max_rows.fill_(maximum * self.topk)
         if self.plan is not plan and plan.group is not None:
             raise RuntimeError("MoE replay requires one peer workspace")

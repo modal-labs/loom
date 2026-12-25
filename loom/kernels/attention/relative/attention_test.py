@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,7 +10,6 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
-from torch.nn.attention.flex_attention import AuxOutput, BlockMask
 from torch.utils.checkpoint import checkpoint
 
 from loom._testing import run_cpu_workers
@@ -20,34 +19,38 @@ from loom.parallelism import ContiguousShard
 from . import attention as relative
 
 
-def _dense_flex(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    *,
-    score_mod: Callable[..., Tensor],
-    block_mask: BlockMask,
-    **kwargs: object,
-) -> tuple[Tensor, AuxOutput]:
-    copies = query.size(1) // key.size(1)
-    scores = (
-        query.float()
-        @ key.float().repeat_interleave(copies, 1).mT
-        * query.size(-1) ** -0.5
+def _dense_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    relative: Tensor,
+    bank: Tensor,
+    positions: Tensor,
+    window: int | None,
+    *_: object,
+) -> tuple[Tensor, Tensor]:
+    copies = q.size(2) // k.size(2)
+    nk, nq = k.size(1), q.size(1)
+    k, v = (x.transpose(1, 2).float().repeat_interleave(copies, 1) for x in (k, v))
+    scores = (q.transpose(1, 2).float() @ k.mT) * q.size(-1) ** -0.5
+    lag = torch.arange(nk - nq, nk, device=q.device)[:, None] - torch.arange(
+        nk, device=q.device
     )
-    b, h, i, j = torch.meshgrid(
-        *(torch.arange(n, device=query.device) for n in scores.shape), indexing="ij"
-    )
-    scores = score_mod(scores, b, h, i, j)
-    scores = scores.masked_fill(~block_mask.mask_mod(b, h, i, j), float("-inf"))
-    out = scores.softmax(-1) @ value.float().repeat_interleave(copies, 1)
-    return out.to(query.dtype), AuxOutput(lse=scores.logsumexp(-1))
+    # Distances beyond the bank have zero bias, but remain visible globally.
+    bias = F.pad(relative @ bank, (0, 1)).transpose(1, 2)
+    scores = scores + bias.gather(-1, lag.clamp(0, bank.size(1)).expand_as(scores))
+    if window is not None:
+        positions = positions.clamp_max(window - 1)
+    visible = (lag >= 0) & (lag <= positions[:, None, :, None])
+    scores = scores.masked_fill(~visible, -torch.inf)
+    out = scores.softmax(-1) @ v
+    return out.transpose(1, 2).to(q.dtype), scores.logsumexp(-1).transpose(1, 2)
 
 
 @contextmanager
 def reference_attention() -> Generator[None]:
-    """Evaluate the same score and mask callbacks on short CPU fixtures."""
-    with patch.object(relative, "_flex", _dense_flex):
+    """Keep CP communication intact while evaluating small fixtures densely."""
+    with patch.object(relative, "_packed_attention", _dense_attention):
         yield
 
 
@@ -244,11 +247,10 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
         )
         upstream = tuple(torch.randn_like(x) for x in actual)
         gradients = torch.autograd.grad(actual, differentiable, upstream)
-    with reference_attention():
-        expected = relative.relative_attention(
-            *(x.float() for x in inputs), pos, window=None
-        )
-        reference = torch.autograd.grad(expected, differentiable, upstream)
+    expected = _dense_attention(
+        q.float(), k.float(), v.float(), r.float(), bank.float(), pos, None
+    )
+    reference = torch.autograd.grad(expected, differentiable, upstream)
     names = ("out", "lse", "dq", "dk", "dv", "dr", "dbank")
     for name, result, truth in zip(
         names[:-1] if frozen_bank else names,
@@ -260,29 +262,23 @@ def test_distant_relative_attention(frozen_bank: bool) -> None:
         assert error < 0.025, f"{name} relative L2: {error.item()}"
 
 
-@pytest.mark.parametrize("prefix", [0, 127])
-def test_packed_block_mask_and_its_transpose(prefix: int) -> None:
-    pos = torch.cat([torch.arange(n) for n in (131, 392, 103)])
-    docs = pos.eq(0).cumsum(0)
-    lag = pos[prefix:, None] - pos[None, :]
-    valid = (lag >= 0) & (docs[prefix:, None] == docs[None, :])
-    for window in (129, None):
-        mask = relative._block_mask(pos[None, prefix:], window, prefix)
-        allowed = valid if window is None else valid & (lag < window)
-        block = mask.BLOCK_SIZE[0]
-        tiles = (
-            F.pad(allowed, (0, -pos.numel() % block, 0, -lag.size(0) % block))
-            .unfold(0, block, block)
-            .unfold(1, block, block)
-            .any((-1, -2))
+def test_unsupported_relative_attention() -> None:
+    q = torch.zeros(1, 129, 1, 128, dtype=torch.bfloat16)
+    r = q[..., :16]
+    bank = q.new_zeros(16, 128)
+    positions = torch.arange(129)[None]
+    # Without document lengths a window-only call would drop the oldest key.
+    with pytest.raises(ValueError, match="document lengths"):
+        relative.relative_attention(q, q, q, r, bank, positions, window=None)
+    with pytest.raises(ValueError, match="cover"):
+        relative.relative_attention(
+            q, q, q, r, bank, positions, window=None, documents=(128,)
         )
-        for counts, indices, truth in (
-            (mask.kv_num_blocks, mask.kv_indices, tiles),
-            (mask.q_num_blocks, mask.q_indices, tiles.T),
-        ):
-            assert counts is not None and indices is not None
-            for i, row in enumerate(truth):
-                assert (
-                    indices[0, 0, i, : counts[0, 0, i]].tolist()
-                    == row.nonzero().flatten().tolist()
-                )
+    with pytest.raises(ValueError, match="bank width"):
+        relative.relative_attention(q, q, q, r, bank, positions, window=64)
+    with pytest.raises(ValueError, match="128-wide"):
+        relative.relative_attention(r, r, r, r, bank, positions, window=128)
+    with pytest.raises(ValueError, match="CUDA"):
+        relative.relative_attention(
+            q, q, q, r, bank, positions, window=None, documents=(129,)
+        )

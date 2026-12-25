@@ -198,19 +198,17 @@ def build_miles_test_model(
     reference: bool = False,
 ) -> GptOss:
     """CPU reference for Miles checkpoint, parallelism and gradient tests."""
-    from loom.models.gpt_oss import GptOss, configure_gpt_oss_training
-    from loom.train import ActivationCheckpointing
+    from loom.models.gpt_oss import GptOss
+    from loom.train import ActivationCheckpointing, TrainingConfig
     from loom_miles.model import _load_policy
 
     assert device.type == "cpu"
     model = _load_policy(args, device, reference=reference)
     assert isinstance(model, GptOss)
-    configure_gpt_oss_training(
-        model,
-        activation_checkpointing=ActivationCheckpointing.LAYER
-        if not reference and args.backend.gradient_checkpointing
-        else None,
-    )
+    checkpointing = None
+    if not reference and args.backend.gradient_checkpointing:
+        checkpointing = ActivationCheckpointing.LAYER
+    model.configure_training(TrainingConfig(activation_checkpointing=checkpointing))
     return model
 
 

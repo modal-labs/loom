@@ -8,20 +8,23 @@ import torch
 
 from loom import IGNORE_INDEX
 from loom._testing import build_test_gpt_oss
-from loom.batch_order import order_adapter_microbatches, plan_adapter_packs
+from loom.batch_order import order_adapter_microbatches
 from loom.engine import Microbatch, PackedDocuments, prepare_microbatch
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.lora_config import LoRAConfig
 
 
-def test_stable_step_order_keeps_cap_even_when_it_requires_an_extra_call() -> None:
-    lengths = [7, 3, 7, 3]
-    slots = [0, 1, 0, 1]
-    assert plan_adapter_packs(lengths, slots, max_tokens=10) == [(0,), (2, 1), (3,)]
-    assert plan_adapter_packs([3, 4, 3], [1, 0, 0], max_tokens=9, alignment=4) == [
-        (1, 2),
-        (0,),
+def test_adapter_packing_respects_cp_alignment() -> None:
+    # The first pack sets a six-token cap, or eight after CP alignment.
+    packed = PackedDocuments.from_lengths((3, 3), "cpu")
+    batches = [
+        Microbatch(
+            torch.arange(6)[None], packed=packed, adapter_slots=torch.tensor([1, 0])
+        ),
+        Microbatch(torch.arange(4)[None], adapter_slots=torch.tensor([0])),
     ]
+    assert order_adapter_microbatches(batches)[1] == [(1,), (2,), (0,)]
+    assert order_adapter_microbatches(batches, cp_alignment=4)[1] == [(1, 2), (0,)]
 
 
 def test_sort_reorders_whole_packed_documents_with_positions_masks_and_slots() -> None:
@@ -83,6 +86,16 @@ def test_rectangular_model_keeps_independent_rows_ordered_by_adapter() -> None:
     assert torch.equal(b.input_ids, ids[[1, 2, 0]])
     assert torch.equal(b.loss_mask, mask[[1, 2, 0]])
     assert b.adapter_slots.tolist() == [0, 1, 2]
+
+
+def test_rectangular_packing_separates_widths_before_cp_padding() -> None:
+    batches = [
+        Microbatch(torch.arange(2 * w).view(2, w), adapter_slots=torch.tensor([1, 0]))
+        for w in (3, 4)
+    ]
+    # Both widths round to four, but stacking the original rows would fail.
+    _, packs = order_adapter_microbatches(batches, cp_alignment=4)
+    assert packs == [(1,), (3,), (0,), (2,)]
 
 
 def test_repacking_separates_target_layouts() -> None:

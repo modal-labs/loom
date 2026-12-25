@@ -38,12 +38,7 @@ class DeepseekV41Preset(ModelPreset):
     ) -> ImageTower:
         from .vision import encode_image
 
-        keys = (
-            k
-            for k in checkpoint.weight_map
-            if k.startswith(("vision.", "aligner.", "image_"))
-        )
-        weights = checkpoint.load(keys, device)
+        weights = checkpoint.load_prefixes(device, "vision.", "aligner.", "image_")
         project = partial(
             encode_image, checkpoint.config["vision_config"], weights, device=device
         )

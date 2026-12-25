@@ -14,14 +14,12 @@ from loom.numerics import DType
 
 from ..base import BuildOptions
 from ..snapshot import WeightIndex, download_snapshot
-from .checkpoint import PRESETS, GptOssPreset
+from .checkpoint import GptOssPreset
 from .experts import make_experts
 from .model import GptOss
 
 if TYPE_CHECKING:
     from safetensors import safe_open
-
-    from loom.parallelism import Parallelism
 
 
 def load_packed_snapshot(
@@ -101,25 +99,3 @@ def _dequantize_experts(model: GptOss) -> None:
         dense.gate_up_proj_bias = nn.Parameter(packed.gate_up_proj_bias)
         dense.down_proj_bias = nn.Parameter(packed.down_proj_bias)
         layer.mlp.experts = dense
-
-
-def build_gpt_oss(
-    name: str,
-    device: torch.device | str,
-    dtype: torch.dtype,
-    weights: str,
-    *,
-    train_base: bool = True,
-    parallelism: Parallelism | None = None,
-    directory: Path | None = None,
-) -> GptOss:
-    return PRESETS[name].build(
-        BuildOptions(
-            device=torch.device(device),
-            dtype=dtype,
-            weights=weights,
-            parallelism=parallelism,
-            directory=directory,
-            full_finetuning=train_base,
-        )
-    )

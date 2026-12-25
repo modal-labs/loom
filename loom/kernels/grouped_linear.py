@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
 
 import torch
 from torch import Tensor
@@ -17,15 +16,7 @@ from .lora import NormReplay, weight_gradient
 def split_mm(rows: Tensor, bank: Tensor, *, offs: Tensor) -> Tensor:
     """Reference grouped multiplication, including zero-row experts."""
     parts = rows.tensor_split(offs[:-1].tolist())
-    # Match grouped_mm's BF16 compute even on CUDA devices using this fallback.
-    with (
-        torch.autocast("cuda", enabled=False)
-        if rows.is_cuda and rows.dtype == torch.bfloat16
-        else nullcontext()
-    ):
-        return torch.cat(
-            [part @ matrix for part, matrix in zip(parts, bank, strict=True)]
-        )
+    return torch.cat([part @ matrix for part, matrix in zip(parts, bank, strict=True)])
 
 
 def grouped_mm(x: Tensor, bank: Tensor, ends: Tensor) -> Tensor:
@@ -142,12 +133,7 @@ def factor_gradients(
 
 
 def _use_grouped_mm(x: Tensor) -> bool:
-    return (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and hasattr(F, "grouped_mm")
-        and torch.cuda.get_device_capability(x.device)[0] >= 9
-    )
+    return x.is_cuda and x.dtype == torch.bfloat16
 
 
 def _align_grouped(x: Tensor, weights: Tensor) -> tuple[Tensor, Tensor]:

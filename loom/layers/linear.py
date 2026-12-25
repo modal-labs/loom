@@ -218,10 +218,6 @@ class _LinearFactors(nn.Module):
         if not rank:
             self.requires_grad_(False)
 
-    @property
-    def lora_alpha(self) -> int:
-        return self.rank
-
     def active_weights(self, *, padded_rank: int = 0) -> tuple[Tensor, Tensor]:
         """Use only the active rank while keeping the original FP32 parameters."""
         return (
@@ -435,7 +431,6 @@ def bf16_adapters(
         not routing.spans
         or routing.slots.numel() != rows
         or not layer.weight.is_cuda
-        or torch.cuda.get_device_capability(layer.weight.device)[0] < 9
         or layer.in_features % 8
         or layer.out_features % 8
     ):

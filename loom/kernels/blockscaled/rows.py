@@ -81,6 +81,9 @@ def load_activated_group(
             if c.const_expr(residual):
                 g = Float32(c.BFloat16(g + Float32(dg[i])))
                 u = Float32(c.BFloat16(u + Float32(du[i])))
+            if c.const_expr(activation == "clamped_swiglu"):
+                g = cute.arch.fmin(g, 10.0)
+                u = cute.arch.fmax(-10.0, cute.arch.fmin(10.0, u))
             arg = g
             if c.const_expr(activation == "clipped_swiglu"):
                 g = cute.arch.fmin(g, 7.0)

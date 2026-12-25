@@ -51,12 +51,6 @@ def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOp
     return MXFP8Buffers(*staged).operand()
 
 
-def _cast_wave(rows: Tensor, cu: Tensor) -> tuple[Tensor, Tensor]:
-    q, scales, _, _ = activation_parts(rows, cu, True, False)
-    assert q is not None and scales is not None
-    return q, scales.view(torch.float8_e8m0fnu)
-
-
 class _RoutedInput(NamedTuple):
     tokens: Tensor
     source: Tensor
@@ -110,7 +104,6 @@ class _Projection(Function):
         x: Tensor,
         master: Tensor,
         cu: Tensor,
-        waves: GateWaves | None,
         bank: MXFP8TrainingWeight,
     ) -> Tensor:
         from ...quack import gemm
@@ -137,15 +130,18 @@ class _Projection(Function):
             if dest is not None:
                 assert routed is not None and peer is not None
                 y = routed.project_packed(x, cu, weights, peer)
-            elif waves:
-                from ..peer.gate import project_mxfp8_waves
+            elif bank.waves is not None:
+                from ..peer.pipeline import project_waves
+                from ..peer.projection import project
 
-                y = project_mxfp8_waves(
-                    x,
-                    NativePeerWeight(weights, DType.MXFP8, DType.MXFP8),
-                    waves,
-                    _cast_wave,
-                )
+                def wave(rows: Tensor, local: Tensor, out: Tensor) -> None:
+                    q, scales, _, _ = activation_parts(rows, local, True, False)
+                    assert q is not None and scales is not None
+                    parts = q, scales.view(torch.float8_e8m0fnu), None
+                    project(parts, weights, local, out, chunk_rows=rows.size(0))
+
+                y = project_waves(x, master.size(1), bank.waves, wave)
+                bank.waves = None
                 # Vertical groups for dW start at expert boundaries, even when a
                 # wave cuts through a 32-row block. Cast these once after the join.
                 if save_vertical:
@@ -175,7 +171,7 @@ class _Projection(Function):
     @staticmethod
     def backward(
         ctx: _ProjectionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
+    ) -> tuple[Tensor | None, Tensor | None, None, None]:
         from ...quack import gemm
 
         cu, master, vx, vs, dest = ctx.saved_tensors
@@ -187,7 +183,7 @@ class _Projection(Function):
                 if need_dw
                 else None
             )
-            return dx, dw, None, None, None
+            return dx, dw, None, None
         with torch.cuda.device(grad.device):
             qy, sy, vy, ys = activation_parts(
                 grad, cu, need_dx, need_dw, ctx.grad_key, ctx.live_rows
@@ -237,7 +233,7 @@ class _Projection(Function):
                 assert ctx.plan is not None
                 ctx.plan.synchronize()
                 dx = sum_peer_rows(ctx.plan.pointers, dest, ctx.weight_shape[2])
-        return dx, dw, None, None, None
+        return dx, dw, None, None
 
 
 class MXFP8TrainingWeight:
@@ -277,6 +273,7 @@ class MXFP8TrainingWeight:
         self.grad_key = grad_key
         self.replicas = replicas
         self.peer: PeerPlan | None = None
+        self.waves: GateWaves | None = None
         self._routed: _RoutedInput | None = None
 
     def with_routed_input(
@@ -302,10 +299,8 @@ class MXFP8TrainingWeight:
     def device(self) -> torch.device:
         return self.master.device
 
-    def project(
-        self, x: Tensor, cu: Tensor, *, waves: GateWaves | None = None
-    ) -> Tensor:
+    def project(self, x: Tensor, cu: Tensor) -> Tensor:
         validate_projection_inputs(x, cu, self.shape, self.device)
         # Keep the master as an explicit autograd input. Only the metadata
         # needed for backward survives this call.
-        return _Projection.apply(x, self.master, cu, waves, self)
+        return _Projection.apply(x, self.master, cu, self)

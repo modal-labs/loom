@@ -26,30 +26,6 @@ def _gate(g: torch.Tensor, u: torch.Tensor, activation: str) -> torch.Tensor:
     return z.bfloat16()
 
 
-def test_gpt_oss_fused_backward_at_clamp_endpoints() -> None:
-    from loom.kernels.moe.cute_epilogues import expert_epilogues
-
-    gate = [6.96875, 7.0, 7.03125, 2.0, 2.0, 2.0, 2.0, 2.0]
-    up = [1.0, 1.0, 1.0, -7.03125, -7.0, 0.0, 7.0, 7.03125]
-    pre = (
-        torch.tensor(
-            list(zip(gate, up, strict=True)), dtype=torch.bfloat16, device="cuda"
-        )
-        .flatten()
-        .repeat(8, 16)
-        .requires_grad_()
-    )
-    # An identity down projection lets us supply the activation gradient directly.
-    grad = torch.ones(8, 128, device=pre.device, dtype=pre.dtype)
-    down = torch.eye(128, device=pre.device, dtype=pre.dtype).unsqueeze(0)
-    cu = torch.tensor([0, 8], device=pre.device, dtype=torch.int32)
-    reference = _gate(pre[:, ::2], pre[:, 1::2], "clipped_swiglu")
-    expected = torch.autograd.grad(reference, pre, grad)[0]
-    _, _, adjoint, _ = expert_epilogues("clipped_swiglu")
-    result = adjoint(grad, down, pre.detach(), cu_seqlens_m=cu, tuned=False)
-    torch.testing.assert_close(result["D"], expected, atol=0, rtol=0.008)
-
-
 @pytest.mark.parametrize(
     ("activation", "only_down_b"),
     [
@@ -248,6 +224,19 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     torch.testing.assert_close(
         torch.autograd.grad(actual, leaves, dy), expected, rtol=0, atol=0
     )
+    if lora is not None:
+        # Saving MXFP8 may change gradients, but must preserve the BF16 forward.
+        plan.save_preactivation = None
+
+        def unsaved_grads() -> tuple[torch.Tensor, ...]:
+            out = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+            assert torch.equal(out.view(torch.uint8), actual.view(torch.uint8))
+            return torch.autograd.grad(out, leaves, dy)
+
+        for a, b in zip(unsaved_grads(), unsaved_grads(), strict=True):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            )
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])

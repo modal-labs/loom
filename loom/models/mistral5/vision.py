@@ -67,20 +67,12 @@ def build_vision(checkpoint: VisionCheckpoint, device: torch.device) -> ImageTow
     c = json.loads(checkpoint.path("params.json").read_text())["vision_encoder"]
     token = c["image_token_id"]
     patch, merge = c["patch_size"], c["spatial_merge_size"]
-    weights = checkpoint.load(
-        (
-            key
-            for key in checkpoint.weight_map
-            if key.startswith(
-                (
-                    "vision_encoder.",
-                    "patch_merger.",
-                    "pre_mm_projector_norm.",
-                    "vision_language_adapter.",
-                )
-            )
-        ),
+    weights = checkpoint.load_prefixes(
         device,
+        "vision_encoder.",
+        "patch_merger.",
+        "pre_mm_projector_norm.",
+        "vision_language_adapter.",
     )
 
     def norm(x: Tensor, name: str) -> Tensor:
