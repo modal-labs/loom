@@ -14,24 +14,14 @@ from loom.numerics import DType
 from .._testing import reference_moe
 
 
-def test_fp4_activation_formats() -> None:
+@pytest.mark.parametrize(
+    "weight,invalid", [(DType.MXFP4, DType.NVFP4), (DType.NVFP4, DType.MXFP8)]
+)
+def test_fp4_activation_formats(weight: DType, invalid: DType) -> None:
     with torch.device("meta"):
-        assert (
-            ExpertBank(128, 128, 2, weight_format=DType.MXFP4).activation_format
-            == DType.MXFP4
-        )
-        assert (
-            ExpertBank(128, 128, 2, weight_format=DType.NVFP4).activation_format
-            == DType.NVFP4
-        )
-        with pytest.raises(ValueError, match="do not support mxfp8"):
-            ExpertBank(
-                128, 128, 2, weight_format=DType.NVFP4, activation_format=DType.MXFP8
-            )
-        with pytest.raises(ValueError, match="do not support nvfp4"):
-            ExpertBank(
-                128, 128, 2, weight_format=DType.MXFP4, activation_format=DType.NVFP4
-            )
+        assert ExpertBank(128, 128, 2, weight_format=weight).activation_format == weight
+        with pytest.raises(ValueError, match=f"do not support {invalid}"):
+            ExpertBank(128, 128, 2, weight_format=weight, activation_format=invalid)
 
 
 @pytest.mark.parametrize("fmt", [DType.MXFP4, DType.MXFP8, DType.NVFP4])

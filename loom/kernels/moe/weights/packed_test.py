@@ -83,52 +83,6 @@ def test_mxfp8_scale_is_per_row_and_uses_nearest_finite_threshold() -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-def test_native_mxfp8_ragged_forward_and_input_adjoint() -> None:
-    pytest.importorskip("quack")
-    from torch.nn import functional as F
-
-    from loom.kernels.moe.peer.pipeline import stage_waves
-    from loom.kernels.moe.weights.blockscaled import _weight_operand
-
-    device = "cuda"
-    rng = torch.Generator(device=device).manual_seed(35)
-
-    def noise(shape: Sequence[int]) -> torch.Tensor:
-        return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
-
-    w = BlockScaledTensor.quantize(noise((3, 224, 352)), "mxfp8")
-    bank = prepare_weight(w)
-    x = noise((299, 352)).requires_grad_()
-    dy = noise((299, 224))
-    cu = torch.tensor([0, 117, 117, 299], device=device, dtype=torch.int32)
-    y = bank.project(x, cu)
-    # Split both active experts across waves with an empty expert between them.
-    waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
-    assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
-    (dx,) = torch.autograd.grad(y, (x,), dy)
-    # Independent cast and explicit BF16 oracle for each directional operand.
-    quant_x = BlockScaledTensor.quantize(x.detach()[None], "mxfp8").dequantize()[0]
-    quant_dy = BlockScaledTensor.quantize(dy[None], "mxfp8").dequantize()[0]
-    weight = w.dequantize()
-    reference = BlockScaledTensor.quantize(weight.mT, "mxfp8")
-    actual = bank.materialize_adjoint()
-    assert torch.equal(
-        actual.qdata.mT.view(torch.uint8), reference.blocks.view(torch.uint8)
-    )
-    assert torch.equal(
-        actual.scale.view(torch.uint8),
-        _weight_operand(reference).scale.view(torch.uint8),
-    )
-    adjoint = reference.dequantize()
-    expected = (
-        F.grouped_mm(quant_x, weight.mT, offs=cu[1:]),
-        F.grouped_mm(quant_dy, adjoint.mT, offs=cu[1:]),
-    )
-    for result, ref in zip((y, dx), expected, strict=True):
-        assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.005
-
-
-@pytest.mark.gpu(sm=(100, 103))
 def test_mxfp8_adjoint_partial_tiles_and_nonfinite_values() -> None:
     pytest.importorskip("quack")
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
@@ -196,25 +150,12 @@ def nvfp4_activation_reference(
     )
 
 
-@pytest.mark.gpu(sm=(100, 103))
-def test_native_nvfp4_ragged_both_directions() -> None:
-    from torch.nn import functional as F
-
+def _nvfp4_forward(
+    x: torch.Tensor, weight: BlockScaledTensor, cu: torch.Tensor
+) -> torch.Tensor:
     from loom.kernels.blockscaled.rows import cast_nvfp4_rows
 
-    pytest.importorskip("quack")
-    rng = torch.Generator(device="cuda").manual_seed(1999)
-
-    def noise(shape: Sequence[int]) -> torch.Tensor:
-        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
-
-    weight = BlockScaledTensor.quantize(noise((3, 224, 352)), "nvfp4")
     assert weight.expert_scales is not None
-    cu = torch.tensor([0, 117, 117, 299], dtype=torch.int32, device="cuda")
-    x = noise((299, 352))
-    x[0] = 0
-    x.requires_grad_()
-    dy = noise((299, 224))
     q, scale, combined = cast_nvfp4_rows(x, cu, weight.expert_scales)
     rq, rs, unscaled_x, outer = nvfp4_activation_reference(x)
     assert torch.equal(q.view(torch.uint8), rq)
@@ -232,15 +173,9 @@ def test_native_nvfp4_ragged_both_directions() -> None:
         combined, outer[:, 0] * weight.expert_scales[experts], rtol=0, atol=0
     )
 
-    bank = prepare_weight(weight)
-    y = bank.project(x, cu)
-    (dx,) = torch.autograd.grad(y, (x,), dy)
     # E2M1 * E4M3 products fit exactly in BF16 up to the omitted outer scale.
     nominal_w = BlockScaledTensor(
-        weight.blocks,
-        weight.scales,
-        torch.ones_like(weight.expert_scales),
-        format=DType.NVFP4,
+        weight.blocks, weight.scales, format=DType.NVFP4
     ).dequantize()
     accum = torch.cat(
         [
@@ -248,13 +183,56 @@ def test_native_nvfp4_ragged_both_directions() -> None:
             unscaled_x[117:].float() @ nominal_w[2].float().T,
         ]
     )
-    expected = (accum * combined.unsqueeze(1)).bfloat16()
-    # Native dX consumes separately quantized MXFP8 gradient and transpose.
-    qt = BlockScaledTensor.quantize(weight.dequantize().mT, "mxfp8").dequantize()
-    qdy = BlockScaledTensor.quantize(dy[None], "mxfp8").dequantize()[0]
-    expected_dx = F.grouped_mm(qdy, qt.mT, offs=cu[1:])
+    return (accum * combined.unsqueeze(1)).bfloat16()
+
+
+@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize(
+    "fmt,seed,limit", [("mxfp8", 35, 0.005), ("nvfp4", 1999, 0.001)]
+)
+def test_ragged_forward_and_input_adjoint(fmt: str, seed: int, limit: float) -> None:
+    pytest.importorskip("quack")
+    from torch.nn import functional as F
+
+    from loom.kernels.moe.peer.pipeline import stage_waves
+
+    rng = torch.Generator(device="cuda").manual_seed(seed)
+
+    def noise(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+    weight = BlockScaledTensor.quantize(noise(3, 224, 352), fmt)
+    bank = prepare_weight(weight)
+    x = noise(299, 352)
+    if fmt == "nvfp4":
+        x[0].zero_()
+    x.requires_grad_()
+    dy = noise(299, 224)
+    cu = torch.tensor([0, 117, 117, 299], device=x.device, dtype=torch.int32)
+    y = bank.project(x, cu)
+    (dx,) = torch.autograd.grad(y, (x,), dy)
+
+    # Both formats use independently quantized MXFP8 gradients and transposes.
+    w = weight.dequantize()
+    adjoint = BlockScaledTensor.quantize(w.mT, "mxfp8")
+    qdy = BlockScaledTensor.quantize(dy, "mxfp8").dequantize()
+    expected_dx = F.grouped_mm(qdy, adjoint.dequantize().mT, offs=cu[1:])
+    if fmt == "nvfp4":
+        expected = _nvfp4_forward(x, weight, cu)
+    else:
+        # Split both active experts across waves with an empty expert between them.
+        waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
+        assert torch.equal(bank.project(x.detach(), cu, waves=waves), y)
+        actual = bank.materialize_adjoint()
+        ref = prepare_weight(adjoint).forward_operand
+        assert torch.equal(
+            actual.qdata.mT.view(torch.uint8), adjoint.blocks.view(torch.uint8)
+        )
+        assert torch.equal(actual.scale.view(torch.uint8), ref.scale.view(torch.uint8))
+        qx = BlockScaledTensor.quantize(x, "mxfp8").dequantize()
+        expected = F.grouped_mm(qx, w.mT, offs=cu[1:])
     for result, ref in ((y, expected), (dx, expected_dx)):
-        assert (result.float() - ref.float()).norm() / ref.float().norm() < 0.001
+        assert (result.float() - ref.float()).norm() / ref.float().norm() < limit
 
 
 @pytest.mark.gpu(sm=(100, 103))
