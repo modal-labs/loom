@@ -356,6 +356,10 @@ def _run(
         _atom(buf[0], T * H, tail, D),
         _atom(buf[1], T * H, tail, value_width),
     )
+    _grouped_dkv.set_name_prefix(
+        f"loom_sparse_grouped_dkv_h{H}_d{D}_g{G}",
+        keep_mangled_name=False,
+    )
     _grouped_dkv(buf, atoms, N // G // K, start, end, G, H, D, W, S, CTAS).launch(
         grid=(CTAS, 1, 1), block=(512, 1, 1), stream=stream
     )

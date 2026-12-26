@@ -234,6 +234,9 @@ def _launch(
     chunk: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
+    _indexed_dkv.set_name_prefix(
+        f"loom_qsa_dkv_h{heads}_c{chunk}", keep_mangled_name=False
+    )
     _indexed_dkv(buf, nq, nk, heads, chunk).launch(
         grid=(tiles, cute.ceil_div(nq, chunk), heads),
         block=(544, 1, 1),

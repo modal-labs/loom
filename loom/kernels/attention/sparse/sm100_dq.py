@@ -490,6 +490,7 @@ def _run(
         transfer,
         (64, 32),
     )
+    _kernel.set_name_prefix(f"loom_sparse_dq_h{H}_d{D}", keep_mangled_name=False)
     _kernel(buf, atom, wp, wd, width, H, D, V, KV, num / den).launch(
         grid=(t * ((H + 63) // 64), 1, 1), block=(544, 1, 1), stream=stream
     )
