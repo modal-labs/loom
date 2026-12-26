@@ -71,8 +71,8 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 207.9 | 17.29% | 25,986 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
-| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 228.1 | 16.65% | 14,507 |
-| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.8 / 218.9 | 22.58% | 5,280 |
+| [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 227.4 | 18.93% | 16,491 |
+| [Mistral 5 Flash](mistral5/) | 8× B300 | CP8 EP8 | 96K / 64K | 206.8 / 218.9 | 24.88% | 5,817 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 1× B300 | — | 16K / 16K | 191.0 / 191.2 | 50.03% | 9,694 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 32K / 32K | 170.5 / 177.3 | 46.76% | 8,661 |
 
@@ -84,14 +84,14 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.2 / 223.6 | 18.60% | 5,411 |
+| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.2 / 225.7 | 21.36% | 6,213 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 216.6 / 243.4 | 28.18% | 3,008 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 219.1 / 248.7 | 32.71% | 1,600 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.2 | 21.83% | 670 |
-| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 142.9 / 166.4 | 20.45% | 1,134 |
-| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 158.8 / 174.7 | 17.00% | 1,821 |
-| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 147.3 / 165.4 | 17.73% | 5,319 |
-| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 198.8 | 19.42% | 1,563 |
+| [Kimi K3.1 Pro](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 146.1 / 169.6 | 21.22% | 1,177 |
+| [GLM-5.3](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 158.8 / 175.2 | 20.78% | 2,226 |
+| [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 146.7 / 165.2 | 18.99% | 5,697 |
+| [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 197.9 | 23.94% | 1,927 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._

@@ -294,7 +294,7 @@ def _check_latents(rank: int, group: dist.ProcessGroup) -> None:
         assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()
 
     # The second document selects from more than 512 compressed keys.
-    # Repacking shifts key offsets and may change cuDNN's dKV reductions.
+    # Repacking shifts key offsets and may change dKV reduction groups.
     docs = PackedDocuments.from_lengths((260, 1036), x.device)
     _, zigzag = fixtures.zigzag_shard(docs, group)
     with _deterministic_training():

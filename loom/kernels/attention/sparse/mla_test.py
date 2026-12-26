@@ -96,3 +96,22 @@ def test_sparse_mla_packed_prefix() -> None:
                 d**-0.5,
             )
             torch.testing.assert_close(out[before:], expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_unaligned_storage_and_partial_heads() -> None:
+    from .attention import sparse_attention
+
+    with torch.device("cuda"):
+        q = torch.randn(3, 17, 512, dtype=torch.bfloat16)
+        kv = torch.randn(20, 512, dtype=q.dtype)
+        ids = torch.arange(16, dtype=torch.int32)[1:].view(3, 5)
+        sinks = torch.full((18,), -torch.inf)[1:]
+    scale = 512**-0.5
+    actual = sparse_mla(q, kv, ids, sinks, scale, unique=True)
+    other = sparse_attention(q, kv, ids.clone(), None, scale, unique=True)
+    assert torch.equal(actual, other)
+    expected = (q.float() @ kv[ids.long()].float().mT * scale).softmax(-1) @ kv[
+        ids.long()
+    ].float()
+    assert (actual.float() - expected).norm() < 0.01 * expected.norm()

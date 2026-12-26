@@ -201,7 +201,7 @@ class _Indexer(nn.Module):
             col = torch.arange(max(sizes), dtype=torch.int32, device=x.device)
             selected = torch.where(col < (visible // pool)[:, None], col, -1)
         else:
-            # cuDNN's THD indexer takes one packed K prefix per Q run.
+            # The indexer takes one packed K prefix per Q run.
             # Trim incomplete pools before projecting the whole pack at once.
             keys = keys.flatten(0, 1)
             if zigzag or pool > 1:
@@ -469,7 +469,7 @@ class MLA(nn.Module):
         sinks = torch.full(
             (self.heads,), -torch.inf, dtype=torch.float32, device=x.device
         )
-        out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale)
+        out = sparse_mla(q, kv.contiguous(), selected, sinks, self.scale, unique=True)
         projected = project_heads(out, wv.mT).view(1, local, -1)
         return self._output(x, projected, pass_index), indices, local_kv
 

@@ -20,6 +20,7 @@ dependencies = [
     "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz ; sys_platform == 'linux'",
     "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux'",
     "nvidia-cudnn-frontend==1.35.1; sys_platform == 'linux'",
+    "flashtopk==0.1.1; sys_platform == 'linux'",
     "flash-attn-4[cu13]==4.0.0b43; sys_platform == 'linux'",
     "fla-core==0.6.1; sys_platform == 'linux'",
     "flash-qla==0.1.4; sys_platform == 'linux'",

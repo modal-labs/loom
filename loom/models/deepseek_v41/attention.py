@@ -376,6 +376,7 @@ class Attention(nn.Module):
             indices,
             self.attn_sink,
             c.head_dim**-0.5,
+            unique=True,
         )
         out = latent_rope(out, rotary, inverse=True, format=DType.MXFP8)
         # The first output projection is block-diagonal, one block per head group.

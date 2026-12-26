@@ -588,6 +588,21 @@ wheels = [
 ]
 
 [[package]]
+name = "flashtopk"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "apache-tvm-ffi" },
+    { name = "nvidia-cutlass-dsl" },
+    { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
+    { name = "triton" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a0/43/b12c652873f90b2a048262fb281809225c78e905d3eff67ae3cdde81ffb6/flashtopk-0.1.1.tar.gz", hash = "sha256:fe7d1848d5a42ed1d277ddba8dde3f2c49691a6b0debda99d78fce9671bf74de", size = 120514, upload-time = "2026-12-10T21:50:57.013Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ee/78/a1fbd2ce376154567dd4c0e6e858b2292c39c6209af0bf49c11d68f6b436/flashtopk-0.1.1-py3-none-any.whl", hash = "sha256:5c9b4458565ed75a23ca8af3d0c6de0dc93e67deaad1e41f0a729021964ae9cc", size = 118873, upload-time = "2026-12-10T21:50:55.825Z" },
+]
+
+[[package]]
 name = "frozenlist"
 version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -913,6 +928,7 @@ dependencies = [
     { name = "fla-core", marker = "sys_platform == 'linux'" },
     { name = "flash-attn-4", extra = ["cu13"], marker = "sys_platform == 'linux'" },
     { name = "flash-qla", marker = "sys_platform == 'linux'" },
+    { name = "flashtopk", marker = "sys_platform == 'linux'" },
     { name = "modal" },
     { name = "numpy" },
     { name = "nvidia-cudnn-frontend", marker = "sys_platform == 'linux'" },
@@ -952,6 +968,7 @@ requires-dist = [
     { name = "fla-core", marker = "sys_platform == 'linux'", specifier = "==0.6.1" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "sys_platform == 'linux'", specifier = "==4.0.0b43" },
     { name = "flash-qla", marker = "sys_platform == 'linux'", specifier = "==0.1.4" },
+    { name = "flashtopk", marker = "sys_platform == 'linux'", specifier = "==0.1.1" },
     { name = "modal", specifier = ">=1.7,<2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "nvidia-cudnn-frontend", marker = "sys_platform == 'linux'", specifier = "==1.35.1" },
