@@ -233,6 +233,15 @@ wheels = [
 ]
 
 [[package]]
+name = "autoinference-utils"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/b5/695e178abdc0f594d032348057332c0356025c3be914d18acaca88638376/autoinference_utils-0.3.0.tar.gz", hash = "sha256:6d9217a4a6217ee06a9b22e7bb1f3f6d226cdc87d69414dedd3a014906ae86ff", size = 31200, upload-time = "2026-10-28T06:25:27.659Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c4/f9/82a2d8191e4c63ef0c3327d4d541a1ed85be08410b50eb10d3a4b379230f/autoinference_utils-0.3.0-py3-none-any.whl", hash = "sha256:06f44e0b12401074d55b82e621cb592ad7cf751f9592b8d23f2e304f8dc14568", size = 36429, upload-time = "2026-10-28T06:25:26.575Z" },
+]
+
+[[package]]
 name = "cbor2"
 version = "6.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -950,6 +959,9 @@ dev = [
     { name = "ruff" },
     { name = "ty" },
 ]
+stitch = [
+    { name = "stitch" },
+]
 test = [
     { name = "pytest" },
 ]
@@ -980,6 +992,7 @@ requires-dist = [
     { name = "quack-kernels", extras = ["cu13"], marker = "sys_platform == 'linux'", url = "https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.6,<1" },
     { name = "safetensors", specifier = ">=0.4.3" },
+    { name = "stitch", marker = "extra == 'stitch'", git = "https://github.com/modal-projects/stitch.git?rev=v0.2.0" },
     { name = "tilelang", marker = "sys_platform == 'linux'", specifier = "==0.1.16" },
     { name = "torch", marker = "sys_platform != 'linux'", specifier = "==2.15.0" },
     { name = "torch", marker = "sys_platform == 'linux'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cu132" },
@@ -987,7 +1000,7 @@ requires-dist = [
     { name = "triton", marker = "sys_platform == 'linux'" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=1.4.0" },
 ]
-provides-extras = ["test", "dev"]
+provides-extras = ["stitch", "test", "dev"]
 
 [package.metadata.requires-dev]
 examples = [
@@ -2247,6 +2260,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/58/15/8b3609fd3830ef7b27b655beb4b4e9c62313a4e8da8c676e142cc210d58e/shellingham-1.5.4.tar.gz", hash = "sha256:8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de", size = 10310, upload-time = "2023-10-24T04:13:40.426Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl", hash = "sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686", size = 9755, upload-time = "2023-10-24T04:13:38.866Z" },
+]
+
+[[package]]
+name = "stitch"
+version = "0.2.0"
+source = { git = "https://github.com/modal-projects/stitch.git?rev=v0.2.0#c4ffb845ed876b335b5d26bb81b41de6e7c10a10" }
+dependencies = [
+    { name = "autoinference-utils" },
+    { name = "modal" },
 ]
 
 [[package]]
