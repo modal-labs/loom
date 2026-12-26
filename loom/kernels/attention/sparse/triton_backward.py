@@ -15,7 +15,7 @@ def softmax_delta(
     Out: tl.tensor, DO: tl.tensor, Delta: tl.tensor, V: tl.constexpr
 ) -> None:
     r = tl.program_id(0) * 8 + tl.arange(0, 8)
-    offs = r[:, None] * V + tl.arange(0, V)[None, :]
+    offs = r[:, None].to(tl.int64) * V + tl.arange(0, V)[None, :]
     prod = tl.load(Out + offs).to(tl.float32) * tl.load(DO + offs).to(tl.float32)
     tl.store(Delta + r, tl.sum(prod, 1))
 

@@ -68,7 +68,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.1 / 167.5 | 25.05% | 24,049 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 207.9 | 17.29% | 25,986 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 208.1 | 18.14% | 27,250 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 227.4 | 18.93% | 16,491 |
@@ -174,8 +174,15 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 65536
 ```
 
-Qwen4 uses masked FA4 for the forward pass. On Blackwell it skips unselected
-keys in the backward pass for long prefixes. Its frozen n-gram table takes
+Qwen4 uses FlashTopK to select groups of four keys.
+On Blackwell, Qwen4 uses a custom QSA kernel written in CuteDSL.
+It aligns 16-key reductions to the start of each document so prefill and
+single-query execution agree for the same selection mask.
+During backward, dQ saves BF16 probabilities and score gradients for
+selected pages so dK/dV can reuse them. This temporary buffer takes up
+to 4.01 GiB per 32K local queries, including for dense prefixes. Shorter
+prefixes need fewer slots. The buffer is released after each layer.
+Other GPU architectures use FlashAttention-4. The frozen n-gram table takes
 **38.15 GiB of pinned memory per host**. GPUs read only the selected rows.
 
 ### Qwen4 full fine-tuning
@@ -187,14 +194,15 @@ and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens.
 
 | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8× B300 | CP1 FSDP8 | 32K / 32K | 238.4 / 247.0 | 17.63% | 18,761 |
-| 8× B300 | CP2 FSDP8 | 64K / 64K | 239.9 / 248.2 | 16.62% | 17,635 |
-| 8× B300 | CP4 FSDP8 | 136K / 63K | 251.2 / 259.5 | 16.35% | 17,363 |
-| 8× B300 | CP8 FSDP8 | 256K / 63K | 244.4 / 252.8 | 15.88% | 16,867 |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 238.4 / 247.0 | 18.69% | 19,893 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 239.9 / 248.2 | 18.07% | 19,173 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 251.2 / 259.5 | 17.80% | 18,911 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 244.4 / 252.8 | 17.28% | 18,360 |
+| 8× B300 | CP8 FSDP8 | 256K / 256K | 248.6 / 258.2 | 15.20% | 15,930 |
 
-CP1 and CP2 use equal-length documents. CP4 and CP8 pack ten documents
-of lengths `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that
-order.
+The two 63K context runs pack ten documents of lengths
+`[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
+The other runs use one full-length document per microbatch per data parallel rank.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \

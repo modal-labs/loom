@@ -32,7 +32,7 @@ def _qsa_prepare(
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
     token = row // HEADS
     col = tl.arange(0, DIM)[None, :]
-    src = x + token * POOL * STRIDE + (row % HEADS) * DIM + col
+    src = x + token.to(tl.int64) * POOL * STRIDE + (row % HEADS) * DIM + col
     z = tl.load(src, row < rows, 0.0).to(tl.float32)
     if POOL > 1:
         for i in tl.static_range(1, POOL):
@@ -48,12 +48,16 @@ def _qsa_prepare(
     weight = 1.0 + tl.load(gain + col).to(tl.float32)
     y = (z * inv[:, None] * weight).to(tl.bfloat16)
 
-    table = (token % table_rows) * ROTARY + col
+    table = (token % table_rows).to(tl.int64) * ROTARY + col
     c0 = tl.load(cos + table, col < ROTARY, 1.0)
     s0 = tl.load(sin + table, col < ROTARY, 0.0)
     partner = tl.gather(y, tl.broadcast_to(col ^ (ROTARY // 2), (BLOCK, DIM)), axis=1)
     rotated = y * c0 + tl.where(col < ROTARY // 2, -partner, partner) * s0
-    tl.store(out + row * DIM + col, tl.where(col < ROTARY, rotated, y), row < rows)
+    tl.store(
+        out + row.to(tl.int64) * DIM + col,
+        tl.where(col < ROTARY, rotated, y),
+        row < rows,
+    )
 
 
 def prepare_index(
@@ -97,51 +101,41 @@ def prepare_index(
     return out
 
 
-@triton.jit(do_not_specialize=["stride"])
-def _qsa_scores(
-    q: tl.tensor,
-    k: tl.tensor,
-    scores: tl.tensor,
+@triton.jit
+def _qsa_windows(
     tiles: tl.tensor,
-    stride: int,
+    q: tl.tensor,
+    padded: tl.tensor,
+    starts: tl.tensor,
+    ends: tl.tensor,
     HEADS: tl.constexpr,
-    DIM: tl.constexpr,
-    M: tl.constexpr,
-    N: tl.constexpr,
 ) -> None:
-    # Fuse ReLU and head reduction into the GEMM, retaining one FP32 score
-    # per group. The common positive attention scale cannot change its rank.
     tile = tiles + 4 * tl.program_id(0)
-    start, rows = tl.load(tile), tl.load(tile + 1)
-    key, prefix = tl.load(tile + 2), tl.load(tile + 3)
-    groups = (prefix + rows) // 4
-    if tl.program_id(1) * N >= groups:
-        return
-    q += start * HEADS * DIM
-    k += key * DIM
-    qid = tl.arange(0, M * HEADS)
-    col = tl.program_id(1) * N + tl.arange(0, N)
-    d = tl.arange(0, DIM)
-    queries = tl.load(
-        q + qid[:, None] * DIM + d[None, :], qid[:, None] < rows * HEADS, 0.0
+    i = tl.arange(0, 32)
+    row = tl.program_id(0) * 32 + i
+    live = i < tl.load(tile + 1)
+    count = (tl.load(tile + 3) + i + 1) // 4
+    # FlashTopK takes 32 heads. Only write the live heads into the zeroed buffer.
+    base = tl.load(tile + 2)
+    col = tl.arange(0, next_power_of_2(HEADS) * 128)
+    src = tl.load(tile).to(tl.int64) + i
+    x = tl.load(
+        q + src[:, None] * (HEADS * 128) + col[None, :],
+        live[:, None] & (col[None, :] < HEADS * 128),
+        0,
     )
-    keys = tl.load(k + col[:, None] * DIM + d[None, :], col[:, None] < groups, 0.0)
-    dots = tl.dot(queries, tl.trans(keys))
-    value = tl.sum(tl.maximum(tl.reshape(dots, (M, HEADS, N)), 0.0), 1)
-    row = tl.program_id(0) * M + tl.arange(0, M)
-    tl.store(
-        scores + row[:, None] * stride + col[None, :],
-        value,
-        (row[:, None] % M < rows) & (col[None, :] < groups),
-    )
+    tl.store(padded + row[:, None] * (32 * 128) + col[None, :], x)
+    tl.store(starts + row, base)
+    tl.store(ends + row, tl.where(live, base + count, base))
 
 
-@triton.jit(do_not_specialize=["stride", "words"])
-def _qsa_topk(
-    scores: tl.tensor,
+@triton.jit(do_not_specialize=["words"])
+def _qsa_pack(
+    ids: tl.tensor,
     flags: tl.tensor,
     tiles: tl.tensor,
-    stride: int,
+    starts: tl.tensor,
+    ends: tl.tensor,
     words: int,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -150,42 +144,23 @@ def _qsa_topk(
     tile = tiles + 4 * (row // 32)
     if row % 32 >= tl.load(tile + 1):
         return
-    group = tl.arange(0, BLOCK)
-    complete = (row % 32 + tl.load(tile + 3) + 1) // 4
-    score = tl.load(scores + row * stride + group, group < complete, 0.0)
-    # Nonnegative FP32 scores sort in integer order. Find the largest
-    # threshold retaining at least K groups, then break ties in key order.
-    code = tl.where(group < complete, score.to(tl.int32, bitcast=True), -1)
-    # Search the top four exponents (2**25 codes) if they contain K
-    # winners. Otherwise keep the full 31-bit range, e.g. for outliers.
-    floor = tl.maximum(0, tl.max(code, 0) - ((1 << 25) - 1))
-    within = tl.sum((code >= floor).to(tl.int32), 0)
-    threshold = tl.where(within >= K, floor, 0)
-    bit = tl.where(within >= K, 24, 30)
-    count = tl.where(within >= K, within, complete)
-    # Stop when the lower bound identifies exactly K winners.
-    # Only equal scores at the boundary require the final prefix sum.
-    while (bit >= 0) & (count > K):
-        pivot = threshold + (1 << bit)
-        above = tl.sum((code >= pivot).to(tl.int32), 0)
-        threshold = tl.where(above >= K, pivot, threshold)
-        count = tl.where(above >= K, above, count)
-        bit -= 1
-    keep = code >= threshold
-    if count > K:
-        ties = (code == threshold).to(tl.int32)
-        needed = tl.sum(ties, 0) - (count - K)
-        keep = (code > threshold) | (
-            (code == threshold) & (tl.cumsum(ties, 0) <= needed)
-        )
-    # FA4 removes future keys in the final group. Bits beyond BLOCK
-    # remain set, so a tail at exactly BLOCK is visible too.
-    bits = (keep | (group == complete)).to(tl.int32) << (group & 31)
-    packed = tl.sum(tl.reshape(bits, (BLOCK // 32, 32)), 1)
-    word = tl.arange(0, BLOCK // 32)
-    # A 1M context at CP2 has 524,288 query rows × 8,192 mask words.
-    dest = tl.load(tile).to(tl.int64) + row % 32
-    tl.store(flags + dest * words + word, packed, word < words)
+    dst = flags + (tl.load(tile).to(tl.int64) + row % 32) * words
+    word = tl.arange(0, BLOCK)
+    tl.store(dst + word, 0, word < words)
+    tl.debug_barrier()
+    # Each CTA owns a row. OR is order independent, so winners need no
+    # position sort. Include the open group for the causal tail.
+    base = tl.load(starts + row)
+    i = tl.arange(0, next_power_of_2(K + 1))
+    group = tl.load(ids + row * K + i, i < K, 0) - base
+    group = tl.where(i == K, tl.load(ends + row) - base, group)
+    tl.atomic_or(
+        dst + (group >> 5),
+        1 << (group & 31),
+        mask=(i <= K) & (group >= 0) & ((group >> 5) < words),
+        sem="relaxed",
+        scope="cta",
+    )
 
 
 @lru_cache(maxsize=16)
@@ -214,28 +189,35 @@ def select_groups(
     lengths: tuple[tuple[int, int], ...],
     budget: int,
 ) -> None:
-    """Fill the packed FA4 bitmask. Dense prefixes retain their initial ones."""
+    """Fill the packed four-token group mask. Dense prefixes retain their initial ones."""
+    from flashtopk import Selector
+
     assert q.is_contiguous() and keys.is_contiguous() and flags.is_contiguous()
     _, heads, dim = q.shape
+    assert heads <= 32 and dim == 128 and q.dtype == keys.dtype == torch.bfloat16
     tiles = _tiles(lengths, budget, q.device)
     if not len(tiles):
         return
-    groups = max(nk for _, nk in lengths) // 4
-    block = max(1024, next_power_of_2(groups))
-    # Strip across the pack to bound the score workspace at 128 MiB.
-    chunk = min(len(tiles), (32 << 20) // (32 * groups))
-    scores = q.new_empty((chunk * 32, groups), dtype=torch.float32)
-    for batch in tiles.split(chunk):
-        _qsa_scores[(len(batch), triton.cdiv(groups, 128))](
-            q, keys, scores, batch, groups, heads, dim, 32, 128
-        )
-        _qsa_topk[(len(batch) * 32,)](
-            scores,
-            flags,
-            batch,
-            groups,
-            flags.size(1),
-            budget,
-            block,
-            num_warps=max(4, block // 4096) if block <= 32768 else 32,
-        )
+
+    # Always use FlashTopK's scoring and tie order, independent of pack length.
+    # Bound the candidate workspace to about 1 GiB and reuse it across chunks.
+    chunk = min(len(tiles), 8192 // 32)
+    rows = chunk * 32
+    starts = tiles.new_empty(rows)
+    ends = tiles.new_empty(rows)
+    ids = tiles.new_empty((rows, budget))
+    padded = q.new_zeros((rows, 32, dim))
+    weights = q.new_zeros((rows, 32), dtype=torch.float32)
+    weights[:, :heads] = 1
+    words = flags.size(1)
+    with torch.cuda.device(q.device):
+        selector = Selector(topk=budget, dtype=q.dtype, device=q.device)
+        for batch in tiles.split(chunk):
+            n = len(batch) * 32
+            _qsa_windows[(len(batch),)](batch, q, padded, starts, ends, heads)
+            selector.run(
+                padded[:n], keys, weights[:n], starts[:n], ends[:n], out=ids[:n]
+            )
+            _qsa_pack[(n,)](
+                ids, flags, batch, starts, ends, words, budget, next_power_of_2(words)
+            )

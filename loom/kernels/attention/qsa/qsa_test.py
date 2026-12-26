@@ -11,7 +11,7 @@ from .select import select_groups
 
 @pytest.mark.gpu(sm_min=90)
 def test_qsa_group_selection_and_masked_backward() -> None:
-    from .fa4 import attention
+    from .attention import attention
 
     torch.manual_seed(88)
     nq, nk, budget = 267, 2567, 512
@@ -20,8 +20,7 @@ def test_qsa_group_selection_and_masked_backward() -> None:
         queries = torch.randn(nq, 4, 128, dtype=torch.bfloat16)
         queries[0].zero_()  # Every complete group ties. Keep the earliest K.
         keys = torch.randn(nk // 4, 128, dtype=torch.bfloat16)
-        # The first query channel sees a single outlier, forcing the full
-        # threshold search. All other visible groups tie for the remaining IDs.
+        # One outlier wins. All other visible groups tie for the remaining IDs.
         queries[1].zero_()
         queries[1, 0, 0] = 1
         keys[:, 0] = 1
@@ -72,26 +71,75 @@ def test_qsa_group_selection_and_masked_backward() -> None:
     ).transpose(0, 1)
     expected = torch.autograd.grad(ref, (q, k, v), dy)
     with _deterministic_training():
-        out = attention(q, k, v, ((nq, nk), (short, short)), bits)
+        out = attention(q, k, v, ((nq, nk), (short, short)), bits, budget=budget)
         grads = torch.autograd.grad(out, (q, k, v), dy, retain_graph=True)
         for a, b in zip((out, *grads), (ref, *expected), strict=True):
             assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
         repeated = torch.autograd.grad(out, (q, k, v), dy)
-        first = attention(q[:nq], k[:nk], v[:nk], ((nq, nk),), bits[:nq])
-        last = attention(q[nq:], k[nk:], v[nk:], ((short, short),), None)
+        first = attention(q[:nq], k[:nk], v[:nk], ((nq, nk),), bits[:nq], budget=budget)
+        last = attention(q[nq:], k[nk:], v[nk:], ((short, short),), None, budget=budget)
         torch.testing.assert_close(torch.cat((first, last)), out, rtol=0, atol=0)
         assert all(torch.equal(a, b) for a, b in zip(grads, repeated, strict=True))
 
 
 @pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.parametrize("prefix", [2040, 8185, 32761])
+def test_qsa_prefill_matches_single_query(prefix: int) -> None:
+    from .attention import attention
+
+    torch.manual_seed(42)
+    # Cross the selection budget, a mask word and FlashTopK's dense scan limit.
+    nq, nk = 16, prefix + 16
+    lengths = ((nq, nk),)
+    with torch.device("cuda"), _deterministic_training():
+        q = torch.randn(nq, 8, 256, dtype=torch.bfloat16)
+        k = torch.randn(nk, 1, 256, dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        # Exercise rescales inside a physical 64-key tile.
+        q[::2] *= 8
+        index_q = torch.randn(nq, 4, 128, dtype=torch.bfloat16)
+        index_k = torch.randn(nk // 4, 128, dtype=torch.bfloat16)
+        flags = torch.full((nq, (nk + 127) // 128), -1, dtype=torch.int32)
+        select_groups(index_q, index_k, flags, lengths, 512)
+        prefill = attention(q, k, v, lengths, flags, budget=512)
+        for i in range(nq):
+            end = prefix + i + 1
+            suffix = ((1, end),)
+            mask = None
+            if end // 4 > 512:
+                mask = flags.new_full((1, (end + 127) // 128), -1)
+                select_groups(
+                    index_q[i : i + 1], index_k[: end // 4], mask, suffix, 512
+                )
+                assert torch.equal(mask, flags[i : i + 1, : mask.size(1)])
+            single = attention(q[i : i + 1], k[:end], v[:end], suffix, mask, budget=512)
+            assert torch.equal(
+                prefill[i].view(torch.uint8), single[0].view(torch.uint8)
+            )
+
+
+@pytest.mark.gpu(sm=(100, 103))
+def test_qsa_large_kv_offsets() -> None:
+    from .attention import attention
+
+    # The last 16 keys start at element 2**31. Share K and V to keep
+    # the allocation to 4 GiB and select only this final fragment.
+    with torch.device("cuda"), _deterministic_training():
+        n = 2**22 + 16
+        q = torch.randn(16, 16, 256, dtype=torch.bfloat16)
+        kv = torch.zeros(n, 2, 256, dtype=torch.bfloat16)
+        kv[-16:].normal_()
+        flags = torch.zeros(16, (n + 127) // 128, dtype=torch.int32)
+        flags[:, -1] = 0b1111
+        out = attention(q, kv, kv, ((16, n),), flags, budget=4)
+        expected = attention(q, kv[-16:], kv[-16:], ((16, 16),), None, budget=4)
+        assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("suffix", [4096, 4113])
 def test_sparse_qsa_suffix(suffix: int) -> None:
-    from .fa4 import attention
-    from .sparse import sparse_offsets_fit
-
-    # A one-token prefix can push the padded page table past 2**31.
-    assert sparse_offsets_fit(((262144, 262144),), 16, 2048)
-    assert not sparse_offsets_fit(((370688, 370688),), 16, 2896)
+    from .attention import attention
 
     # Exercise both direct dKV stores and two-chunk reduction on CP suffixes
     # with a partial four-token page. Keep some whole key tiles empty.
@@ -105,10 +153,14 @@ def test_sparse_qsa_suffix(suffix: int) -> None:
         )
         dy = torch.randn_like(q)
         flags = torch.randint(
-            -(2**31), 2**31, (nq, (nk + 127) // 128), dtype=torch.int32
-        )
+            -(2**31), 2**31, (nq, (nk + 127) // 128 + 1), dtype=torch.int32
+        )[:, :-1]
+        if suffix == 4113:
+            flags = flags.repeat_interleave(2, dim=1)[:, ::2]
         flags[:, 1::4] = 0
         flags[:, 0] |= 1
+        flags[-13:] = -1  # Dense when run alone, masked when packed.
+        flags[11] = 0  # A fully masked row has zero output and gradients.
         masks = []
         start = 0
         for queries, keys in lengths:
@@ -128,15 +180,39 @@ def test_sparse_qsa_suffix(suffix: int) -> None:
     ).transpose(0, 1)
     expected = torch.autograd.grad(ref, (q, k, v), dy)
     with _deterministic_training():
+        budget = max(m for _, m in lengths) // 4
 
         def run() -> tuple[torch.Tensor, ...]:
-            out = attention(q, k, v, lengths, flags)
+            out = attention(q, k, v, lengths, flags, budget=budget)
             return out, *torch.autograd.grad(out, (q, k, v), dy)
 
         first = run()
         second = run()
+        # A dense prefix needs only four page slots when run alone.
+        dense = (q[-13:], k[-13:], v[-13:])
+        out = attention(*dense, ((13, 13),), None, budget=budget)
+        grads = torch.autograd.grad(out, dense, dy[-13:])
+        for packed, alone in zip(first, (out, *grads), strict=True):
+            assert torch.equal(packed[-13:], alone)
         with torch.no_grad():
-            assert torch.equal(first[0], attention(q, k, v, lengths, flags))
+            assert torch.equal(
+                first[0], attention(q, k, v, lengths, flags, budget=budget)
+            )
+            # The same document must follow the same path in isolation.
+            start = key = 0
+            for n, m in lengths:
+                mask = flags[start : start + n, : (m + 127) // 128].contiguous()
+                alone = attention(
+                    q[start : start + n],
+                    k[key : key + m],
+                    v[key : key + m],
+                    ((n, m),),
+                    None if n == m else mask,
+                    budget=budget,
+                )
+                assert torch.equal(alone, first[0][start : start + n])
+                start += n
+                key += m
         for actual, repeated, target in zip(
             first, second, (ref, *expected), strict=True
         ):

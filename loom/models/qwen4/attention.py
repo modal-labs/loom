@@ -61,7 +61,7 @@ class Attention(GatedAttention):
         layout: TokenLayout,
         image_positions: Tensor | None = None,
     ) -> Tensor:
-        from loom.kernels.attention.qsa.fa4 import attention
+        from loom.kernels.attention.qsa.attention import attention
 
         x, attn_layout = layout.attention_input(x)
         width = (
@@ -96,7 +96,7 @@ class Attention(GatedAttention):
             if index_k is not None:
                 k = torch.cat((k, index_k.unflatten(-1, (k.size(-2), -1))), dim=-1)
             # The packed path copies each document's two visible prefixes
-            # straight from the all-gather into varlen FA4 order.
+            # straight from the all-gather into query-region order.
             k, v = gather_kv(
                 k,
                 v,
@@ -154,5 +154,12 @@ class Attention(GatedAttention):
                 )
                 select_groups(index_q, keys.squeeze(1), flags, pairs, budget)
 
-        out = attention(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), pairs, flags)
+        out = attention(
+            q.flatten(0, 1),
+            k.flatten(0, 1),
+            v.flatten(0, 1),
+            pairs,
+            flags,
+            budget=budget,
+        )
         return layout.to_contiguous(self.project_output(out, gate))

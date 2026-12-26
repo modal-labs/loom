@@ -42,6 +42,37 @@ def copy_16b(
     )
 
 
+@cute.jit
+def load_row(src: cute.Pointer, dst: cute.Pointer, row: Int32, lane: Int32) -> None:
+    for i in c.range_constexpr(4):
+        d = i * 64 + lane * 8
+        copy_16b(dst + swizzle(row, d), src + d)
+
+
+@dsl_user_op
+def store_page(
+    dst: cute.Pointer,
+    values: cute.Tensor,
+    selected: Int32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """Stream four BF16 score gradients and four probabilities for one head."""
+    llvm.inline_asm(
+        None,
+        [dst.toint().ir_value()]
+        + [values[i].ir_value() for i in range(4)]
+        + [selected.ir_value()],
+        "{ .reg .pred p; setp.ne.s32 p, $5, 0; "
+        "@p st.global.cs.v4.u32 [$0], {$1,$2,$3,$4}; }",
+        "l,r,r,r,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @dsl_user_op
 def mma(
     dst: Int32,
@@ -49,15 +80,15 @@ def mma(
     b: Int32,
     add: Int32,
     op: c.Constexpr,
-    rows: c.Constexpr = 128,
     *,
+    steps: c.Constexpr = 4,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
 ) -> None:
     """Issue a BF16 MMA tile with FP32 accumulation.
 
-    score: Q K.T or dO V.T from shared, M x 64 x 256.
-    dq: dS K from tensor and shared memory, 128 x 256 x 64.
+    score: Q K.T or dO V.T from shared, 128 x 64 x 256.
+    dq: dS K or P V from tensor and shared memory, 128 x 256 x (16 * steps).
     dkv: Q.T dS or dO.T P from shared, 128 x 64 x 64.
     """
     assert op in ("score", "dq", "dkv")
@@ -65,7 +96,7 @@ def mma(
         c.BFloat16,
         c.BFloat16,
         Float32,
-        rows,
+        128,
         256 if op == "dq" else 64,
         Major.MN if op == "dkv" else Major.K,
         Major.K if op == "score" else Major.MN,
@@ -82,7 +113,7 @@ def mma(
         "{ .reg .b64 a,b; .reg .b32 i; .reg .pred p;",
         f"mov.b32 i,{instr}; setp.ne.b32 p,$3,0;",
     ]
-    for step in range(16 if op == "score" else 4):
+    for step in range(16 if op == "score" else steps):
         # In K-major order, advance 16 channels per MMA. Transposed
         # operands instead advance two eight-row panels.
         off = step // 4 * 64 + step % 4 * 2
