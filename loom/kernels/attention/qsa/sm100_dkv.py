@@ -13,8 +13,9 @@ from cutlass.memory import SmemAllocator
 from flash_attn.cute.blackwell_helpers import tcgen05_fence_after_thread_sync
 from torch import Tensor
 
+from ..sparse.sm100 import load_atom, load_tile
 from .inverse import inverse
-from .sm100 import copy_16b, launch, mma, swizzle, tload, view
+from .sm100 import launch, mma, tload, view
 
 
 @cute.jit
@@ -91,27 +92,41 @@ def _load_pages(
         cute.arch.mbarrier_arrive(ready + slot)
 
 
+@cute.jit
+def _load_heads(
+    atom: cute.CopyAtom,
+    dst: cute.Pointer,
+    ready: cute.Pointer,
+    row: Int32,
+) -> None:
+    # Four 8 x 64 panels cover one query's eight BF16 heads.
+    with cute.arch.elect_one():
+        cute.arch.mbarrier_arrive_and_expect_tx(ready, 4096)
+        for i in c.range_constexpr(4):
+            load_tile(atom, dst + i * 512, ready, row, Int32(i * 64))
+
+
 @cute.kernel
 def _indexed_dkv(
     buf: tuple,
-    nq: Int32,
+    atoms: tuple,
+    max_q: Int32,
     nk: Int32,
     capacity: Int32,
     heads: c.Constexpr,
     chunk: c.Constexpr,
 ) -> None:
-    q, do, cache, idx, counts, bases, grads, ranges = buf
+    cache, idx, counts, bases, grads, ranges = buf
     tile, part, h = cute.arch.block_idx()
     span = view(ranges, Int64(tile) * 5, 5)
     query, key_start, klen, local = span[0], span[2], span[3], span[4]
     tid, _, _ = cute.arch.thread_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-    lane = tid % 32
-    count = view(counts, Int64(tile) * cute.ceil_div(nq, chunk) + part, 1)[0]
+    count = view(counts, Int64(tile) * cute.ceil_div(max_q, chunk) + part, 1)[0]
     steps = cute.ceil_div(count, 8)
     # A CTA owns 64 keys for one KV head and one range of queries. The
     # inverse table omits rows that did not select a single key in this tile.
-    ptr = Int64(tile) * nq + part * chunk
+    ptr = Int64(tile) * max_q + part * chunk
     smem = SmemAllocator()
     # Two stages of Q/dO (128 KiB total) and dS/P (32 KiB).
     issuer = 24
@@ -123,10 +138,10 @@ def _indexed_dkv(
     score_ready = bars + 8
     if tid == 0:
         for j in c.range_constexpr(2):
-            cute.arch.mbarrier_init(qfull + j, 256)
+            cute.arch.mbarrier_init(qfull + j, 8)
             cute.arch.mbarrier_init(score_ready + j, 256)
             cute.arch.mbarrier_init(dofree + j, 1)
-            cute.arch.mbarrier_init(dofull + j, 256)
+            cute.arch.mbarrier_init(dofull + j, 8)
             cute.arch.mbarrier_init(qfree + j, 1)
         cute.arch.mbarrier_init_fence()
     if warp == issuer:
@@ -146,22 +161,13 @@ def _indexed_dkv(
                 + part * chunk
                 + (view(idx, ptr + min(j, count - 1), 1)[0] & 0xFFFF)
             )
-            sq = data + slot * 32768
+            start = (row * heads + h) * 8
+            sq = data + slot * 32768 + warp * 2048
             so = sq + 16384
             cute.arch.mbarrier_wait(qfree + slot, phase ^ 1)
-            for t in c.range_constexpr(8):
-                a = Int64((row * heads + h) * 8 + t) * 256 + lane * 8
-                b = swizzle(warp * 8 + t, lane * 8)
-                copy_16b(sq + b, q + a)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_mbarrier_arrive_noinc(qfull + slot)
+            _load_heads(atoms[0], sq, qfull + slot, start)
             cute.arch.mbarrier_wait(dofree + slot, phase ^ 1)
-            for t in c.range_constexpr(8):
-                a = Int64((row * heads + h) * 8 + t) * 256 + lane * 8
-                b = swizzle(warp * 8 + t, lane * 8)
-                copy_16b(so + b, do + a)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_mbarrier_arrive_noinc(dofull + slot)
+            _load_heads(atoms[1], so, dofull + slot, start)
     if warp == issuer:
         sm = data.toint() >> 4
         for it in c.range(steps, unroll=1):
@@ -227,8 +233,9 @@ def _indexed_dkv(
 @cute.jit
 def _launch(
     buf: tuple,
-    nq: Int32,
+    max_q: Int32,
     nk: Int32,
+    total_q: Int32,
     tiles: Int32,
     capacity: Int32,
     heads: c.Constexpr,
@@ -238,8 +245,13 @@ def _launch(
     _indexed_dkv.set_name_prefix(
         f"loom_qsa_dkv_h{heads}_c{chunk}", keep_mangled_name=False
     )
-    _indexed_dkv(buf, nq, nk, capacity, heads, chunk).launch(
-        grid=(tiles, cute.ceil_div(nq, chunk), heads),
+    # Q and dO span the full pack. Each inverse list spans at most max_q rows.
+    atoms = (
+        load_atom(buf[0], total_q * heads * 8, 8, 256),
+        load_atom(buf[1], total_q * heads * 8, 8, 256),
+    )
+    _indexed_dkv(buf[2:], atoms, max_q, nk, capacity, heads, chunk).launch(
+        grid=(tiles, cute.ceil_div(max_q, chunk), heads),
         block=(800, 1, 1),
         stream=stream,
     )
@@ -291,7 +303,7 @@ def dkv(
     launch(
         _launch,
         (q, do, cache, rows, counts, bases, partials, ranges),
-        (max_q, nk, len(ranges), capacity),
+        (max_q, nk, len(q), len(ranges), capacity),
         heads,
         chunk,
     )

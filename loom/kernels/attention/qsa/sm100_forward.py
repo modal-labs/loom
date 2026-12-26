@@ -115,7 +115,7 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
         cute.arch.mbarrier_init(partial, 1)
         cute.arch.mbarrier_init(rescaled, 128)
         cute.arch.mbarrier_init_fence()
-    if warp == 12:
+    if warp == 16:
         cute.arch.alloc_tmem(512, tbuf)
         cute.arch.relinquish_tmem_alloc_permit()
     if tid < 256:
@@ -129,33 +129,32 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
     cute.arch.sync_threads()
     tmem = cute.arch.retrieve_tmem_ptr(Float32, 16, tbuf)
     base = tmem.toint()
-    if warp >= 12:
-        cute.arch.setmaxregister_decrease(48)
-    if warp < 4:
-        cute.arch.setmaxregister_decrease(72)
+    # Across the five warp groups, 56 + 56 + 192 + 136 + 40 registers
+    # per lane use 61,440 of the 65,536 registers available to the CTA.
+    if warp >= 16:
+        cute.arch.setmaxregister_decrease(40)
+    # K is released by QK earlier than V by PV. Use independent producer
+    # warp groups so a full V pipeline cannot stall the next K gather.
+    if warp < 8:
+        src, dst = (k, sk) if warp < 4 else (v, sv)
+        free, full = (kfree, kfull) if warp < 4 else (vfree, vfull)
+        cute.arch.setmaxregister_decrease(56)
         for t in c.range(tiles, unroll=1):
             slot = t % 2
             phase = (t // 2) % 2
-            row = tid // 8
+            row = (tid % 128) // 8
             group = view(pages, batch * words * 32 + t * 16 + row // 4, 16)
             groups = (group[0], group[4], group[8], group[12])
-            cute.arch.mbarrier_wait(kfree + slot, phase ^ 1)
+            cute.arch.mbarrier_wait(free + slot, phase ^ 1)
             for i in c.range_constexpr(4):
                 pos = key + min(limit, groups[i] * 4 + row % 4)
                 off = Int64(pos * heads + head) * 256
-                load_row(k + off, sk + slot * 16384, row + i * 16, tid % 8)
+                load_row(src + off, dst + slot * 16384, row + i * 16, tid % 8)
             cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_mbarrier_arrive_noinc(kfull + slot)
-            cute.arch.mbarrier_wait(vfree + slot, phase ^ 1)
-            for i in c.range_constexpr(4):
-                pos = key + min(limit, groups[i] * 4 + row % 4)
-                off = Int64(pos * heads + head) * 256
-                load_row(v + off, sv + slot * 16384, row + i * 16, tid % 8)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_mbarrier_arrive_noinc(vfull + slot)
+            cute.arch.cp_async_mbarrier_arrive_noinc(full + slot)
     # Overlap the next QK with softmax and rescaling for this tile.
     # Both warp groups signal done before the MMA warp accumulates PV.
-    if warp == 12:
+    if warp == 16:
         aq = sq.toint() >> 4
         ak, av = sk.toint() >> 4, sv.toint() >> 4
         for t in c.range(tiles, unroll=1):
@@ -185,8 +184,8 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
     qrow = start + r // 8
     qh = (qrow * heads + head) * 8 + r % 8
     tm = base + (warp % 4) * (32 << 16)
-    if warp >= 4 and warp < 8:
-        cute.arch.setmaxregister_increase(208)
+    if warp >= 8 and warp < 12:
+        cute.arch.setmaxregister_increase(192)
         stop = length - 15 + r // 8
         # One lane owns the online softmax of a single query head.
         peak = Float32(-1e30)
@@ -202,10 +201,19 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
             dots = tload(tm + slot * 64, 64)
             cute.arch.fence_view_async_tmem_op("load")
             scores = cute.make_rmem_tensor(64, Float32)
-            remaining = stop - t * 64
-            for i in c.range_constexpr(64):
-                live = (((bits >> (i // 4)) & 1) != 0) & (i < remaining)
-                scores[i] = dots[i] * 0.09016844005556021 if live else -Float32.inf
+            # A group has four keys. Fold the causal diagonal into a page
+            # mask for each offset, so each score needs just one bit test.
+            remaining = max(0, stop - t * 64)
+            live = cute.make_rmem_tensor(4, Int32)
+            for i in c.range_constexpr(4):
+                count = min(16, (remaining + 3 - i) // 4)
+                live[i] = bits & ((1 << count) - 1)
+            scale = (Float32(0.09016844005556021),) * 2
+            for i in c.range_constexpr(0, 64, 2):
+                pair = cute.arch.mul_packed_f32x2((dots[i], dots[i + 1]), scale)
+                for h in c.range_constexpr(2):
+                    keep = (live[(i + h) % 4] >> (i // 4)) & 1
+                    scores[i + h] = pair[h] if keep != 0 else -Float32.inf
             # Neighbors can insert or drop whole fragments. Keep every
             # reduction, including the running sum, on the same 16 keys
             # as the PV instruction so a masked fragment is a no-op.
@@ -223,9 +231,13 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
                 if c.const_expr(j > 0):
                     # The first live fragment has no prior output to rescale.
                     changed = changed | Int32((new != peak) & (peak > Float32(-1e30)))
-                for i in c.range_constexpr(16):
-                    fragment[i] = cute.math.exp2(fragment[i] - new, fastmath=True)
-                    p[j * 16 + i] = c.BFloat16(fragment[i])
+                for i in c.range_constexpr(0, 16, 2):
+                    pair = cute.arch.sub_packed_f32x2(
+                        (fragment[i], fragment[i + 1]), (new, new)
+                    )
+                    for h in c.range_constexpr(2):
+                        fragment[i + h] = cute.math.exp2(pair[h], fastmath=True)
+                        p[j * 16 + i + h] = c.BFloat16(fragment[i + h])
                 denom = denom * factor + fragment.load().reduce(
                     cute.ReductionOp.ADD, Float32(0), 0
                 )
@@ -248,8 +260,8 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
                 else Float32.inf
             )
     # Rescale the accumulated output in TMEM and normalize once at the end.
-    if warp >= 8 and warp < 12:
-        cute.arch.setmaxregister_increase(176)
+    if warp >= 12 and warp < 16:
+        cute.arch.setmaxregister_increase(136)
         for t in c.range(tiles, unroll=1):
             slot = t % 2
             phase = (t // 2) % 2
@@ -282,7 +294,7 @@ def _indexed_forward(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
             if qrow < end:
                 cute.autovec_copy(frag, view(out, Int64(qh) * 256 + j * 64, 64))
     cute.arch.sync_threads()
-    if warp == 12:
+    if warp == 16:
         cute.arch.dealloc_tmem(tmem, 512)
 
 
@@ -294,7 +306,7 @@ def _run(
         f"loom_qsa_forward_h{heads}", keep_mangled_name=False
     )
     _indexed_forward(buf, words, heads).launch(
-        grid=(batches * heads, 1, 1), block=(512, 1, 1), stream=stream
+        grid=(batches * heads, 1, 1), block=(640, 1, 1), stream=stream
     )
 
 

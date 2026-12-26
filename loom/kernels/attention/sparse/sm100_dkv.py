@@ -15,7 +15,6 @@ from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 from flash_attn.cute.blackwell_helpers import tcgen05_fence_after_thread_sync
@@ -24,7 +23,7 @@ from torch import Tensor
 
 from loom.kernels.attention.qsa.sm100 import launch, tload, view
 
-from .sm100 import before_sync, gather, kv_widths, load_tile
+from .sm100 import before_sync, gather, kv_widths, load_atom, load_tile
 
 
 @dsl_user_op
@@ -317,20 +316,6 @@ def _grouped_dkv(
 
 
 @cute.jit
-def _atom(
-    ptr: cute.Pointer, rows: Int32, n: c.Constexpr, cols: c.Constexpr
-) -> cute.CopyAtom:
-    g = cute.make_tensor(ptr, cute.make_layout((cols, rows), stride=(1, cols)))
-    panel = cute.make_composed_layout(
-        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, n))
-    )
-    atom, _ = cpasync.make_tiled_tma_atom(
-        cpasync.CopyBulkTensorTileG2SOp(), g, panel, (64, n)
-    )
-    return atom
-
-
-@cute.jit
 def _run(
     buf: tuple,
     T: Int32,
@@ -349,12 +334,12 @@ def _run(
     tail = (H - 1) % 64 + 1
     value_width = min(512, D)
     atoms = (
-        _atom(buf[0], T * H, 64, D),
-        _atom(buf[1], T * H, 64, value_width),
-        _atom(buf[2], T * K, 1, H),
-        _atom(buf[3], T * K, 1, H),
-        _atom(buf[0], T * H, tail, D),
-        _atom(buf[1], T * H, tail, value_width),
+        load_atom(buf[0], T * H, 64, D),
+        load_atom(buf[1], T * H, 64, value_width),
+        load_atom(buf[2], T * K, 1, H),
+        load_atom(buf[3], T * K, 1, H),
+        load_atom(buf[0], T * H, tail, D),
+        load_atom(buf[1], T * H, tail, value_width),
     )
     _grouped_dkv.set_name_prefix(
         f"loom_sparse_grouped_dkv_h{H}_d{D}_g{G}",

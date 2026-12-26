@@ -7,6 +7,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import cute_nvgpu, llvm
+from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import dsl_user_op
 
 
@@ -73,6 +74,21 @@ def gather(
             loc=loc,
             ip=ip,
         )
+
+
+@cute.jit
+def load_atom(
+    ptr: cute.Pointer, rows: Int32, n: c.Constexpr, cols: c.Constexpr
+) -> cute.CopyAtom:
+    """Make a TMA descriptor for n rows of a 64-column SW128 panel."""
+    g = cute.make_tensor(ptr, cute.make_layout((cols, rows), stride=(1, cols)))
+    panel = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, n))
+    )
+    atom, _ = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), g, panel, (64, n)
+    )
+    return atom
 
 
 @dsl_user_op
