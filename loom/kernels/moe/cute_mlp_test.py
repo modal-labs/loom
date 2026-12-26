@@ -361,3 +361,35 @@ def test_native_quantized_gating_and_lora_with_biases(
     ):
         err = (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-8)
         assert err < 0.02, err.item()
+
+
+@pytest.mark.parametrize("activation", ["clamped_relu2", "swiglu"])
+def test_lora_preactivation(activation: str) -> None:
+    from loom.kernels.moe.recompute import expert_activation
+    from loom.numerics import DType
+
+    torch.manual_seed(314)
+    pre = torch.randn(133, 224, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    # Removing projection padding leaves a strided view for each adapter.
+    def residual(width: int) -> torch.Tensor:
+        return pre.new_empty(133, width + 8).normal_()[:, :width].requires_grad_()
+
+    gate, up = (
+        (None, residual(224))
+        if activation == "clamped_relu2"
+        else (residual(112), residual(112))
+    )
+    inputs = (pre, up) if gate is None else (pre, gate, up)
+    grad = torch.randn_like(up)
+    for save in (DType.MXFP8, DType.BF16, None):
+        delta = up if gate is None else torch.stack((gate, up), dim=-1).flatten(1)
+        want, _ = expert_activation(pre + delta, activation, save)
+        got, _ = expert_activation(pre, activation, save, deltas=(gate, up))
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        ref = torch.autograd.grad(want, inputs, grad)
+        actual = torch.autograd.grad(got, inputs, grad)
+        for a, b in zip(actual, ref, strict=True):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            )

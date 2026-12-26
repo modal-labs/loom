@@ -9,7 +9,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ...numerics import DType
-from ..activation.gated import _gate_terms, _swiglu, gated_activation
+from ..activation.gated import _gate_terms, _gated_inputs, _swiglu, gated_activation
 from ..activation.gated_mxfp8_backward import _save_preact_mxfp8
 from ..autograd import Function, FunctionCtx
 
@@ -157,9 +157,10 @@ def expert_activation(
     ends: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Apply the pointwise expert activation and optionally checkpoint down-A."""
+    gate, up = deltas or (None, None)
     relu2 = activation == "clamped_relu2"
     if not relu2 and save_preactivation is None:
-        return gated_activation(pre, *(deltas or ()), activation=activation), None
+        return gated_activation(pre, gate, up, activation=activation), None
     # Only BF16 has a grouped down-A kernel. Other compute dtypes use the
     # caller's ordinary adapter projection on the returned activation.
     if pre.dtype != torch.bfloat16:
@@ -175,27 +176,18 @@ def expert_activation(
     if relu2:
         from ..activation.relu2 import clamped_relu2
 
-        if deltas is not None:
-            pre = pre + deltas[1]
-        act, low = clamped_relu2(pre, save_preactivation, down_a=down_a, ends=ends)
-        return act, low[:, :rank] if low is not None else None
-    gate = up = None
-    if save_preactivation not in (DType.MXFP8, DType.BF16):
-        raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
-    if pre.ndim != 2 or pre.size(1) % 2:
-        raise ValueError("expected interleaved [rows, 2 * intermediate] gate/up")
-    if deltas is not None:
-        gate, up = deltas
-        if (
-            gate is None
-            or gate.shape != up.shape
-            or gate.shape != (pre.size(0), pre.size(1) // 2)
-        ):
-            raise ValueError("gate/up residuals must match the projection halves")
-        gate, up = gate.contiguous(), up.contiguous()
-    offsets = F.pad(ends, (1, 0)) if ends is not None and down_a is not None else None
-    with torch.cuda.device(pre.device):
-        act, low = _CheckpointedActivation.apply(
-            pre.contiguous(), gate, up, activation, save_preactivation, down_a, offsets
+        act, low = clamped_relu2(
+            pre, save_preactivation, down_a=down_a, ends=ends, up=up
         )
+    else:
+        if save_preactivation not in (DType.MXFP8, DType.BF16):
+            raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
+        offsets = (
+            F.pad(ends, (1, 0)) if ends is not None and down_a is not None else None
+        )
+        inputs = _gated_inputs(pre, gate, up)
+        with torch.cuda.device(pre.device):
+            act, low = _CheckpointedActivation.apply(
+                *inputs, activation, save_preactivation, down_a, offsets
+            )
     return act, low[:, :rank] if low is not None else None
