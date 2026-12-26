@@ -174,16 +174,12 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --context-length 32768 --microbatch-tokens 65536
 ```
 
-Qwen4 uses FlashTopK to select groups of four keys.
-On Blackwell, Qwen4 uses a custom QSA kernel written in CuteDSL.
-It aligns 16-key reductions to the start of each document so prefill and
-single-query execution agree for the same selection mask.
-During backward, dQ saves BF16 probabilities and score gradients for
-selected pages so dK/dV can reuse them. This temporary buffer takes up
-to 4.01 GiB per 32K local queries, including for dense prefixes. Shorter
-prefixes need fewer slots. The buffer is released after each layer.
-Other GPU architectures use FlashAttention-4. The frozen n-gram table takes
-**38.15 GiB of pinned memory per host**. GPUs read only the selected rows.
+Qwen4 uses FlashTopK to select groups of four keys. On Blackwell, its custom
+CuTe DSL kernel for QSA gives bitwise-identical results for prefill and
+single queries with the same mask. Its backward cache uses up to 4.01 GiB
+per 32K local queries. Other GPUs use FlashAttention-4.
+
+The frozen n-gram table uses **38.15 GiB of pinned memory per host**.
 
 ### Qwen4 full fine-tuning
 
