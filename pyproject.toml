@@ -29,6 +29,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+stitch = ["stitch @ git+https://github.com/modal-projects/stitch.git@v0.2.0"]
 test = ["pytest>=8"]
 dev = [
     "pytest>=8",
@@ -75,7 +76,7 @@ ignore = ["ANN401"]
 replace-imports-with-any = ["triton", "triton.**"]
 # Miles is supplied by the calling application. CUTLASS uses an executable
 # .pth file and cuda.bindings.driver is a binary module without stubs.
-allowed-unresolved-imports = ["miles", "miles.**", "cutlass", "cutlass.**", "cuda.bindings.driver"]
+allowed-unresolved-imports = ["miles", "miles.**", "stitch", "stitch.**", "cutlass", "cutlass.**", "cuda.bindings.driver"]
 
 [tool.uv.build-backend]
 module-name = ["loom", "loom_miles"]

@@ -46,8 +46,35 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
     pieces = model.checkpoint_parts(device)
     shards = {key: part for parts in pieces.values() for key, part in parts.items()}
     parameters = {}
+    per_expert_targets: dict[str, Tensor] = {}
+    weight_map = index.weight_map
     for key, tensor in model.state_dict().items():
         if key in pieces or (tied and key == "lm_head.weight"):
+            continue
+        prefix, _, leaf = key.rpartition(".")
+        owner = model.get_submodule(prefix) if prefix else model
+        if (
+            isinstance(owner, ExpertBank)
+            and leaf in ("gate_up_proj", "down_proj")
+            and weight_map is not None
+            and key not in weight_map
+        ):
+            # Per-expert HF checkpoint layout (experts.{e}.{gate,up,down}_proj.weight).
+            buf = torch.empty(tensor.shape, dtype=tensor.dtype, device=device)
+            owner.register_parameter(
+                leaf, torch.nn.Parameter(buf, requires_grad=tensor.requires_grad)
+            )
+            start, stop = owner.expert_range
+            for local_i, e in enumerate(range(start, stop)):
+                if leaf == "gate_up_proj":
+                    per_expert_targets[f"{prefix}.{e}.gate_proj.weight"] = buf[
+                        local_i, 0::2
+                    ]
+                    per_expert_targets[f"{prefix}.{e}.up_proj.weight"] = buf[
+                        local_i, 1::2
+                    ]
+                else:
+                    per_expert_targets[f"{prefix}.{e}.down_proj.weight"] = buf[local_i]
             continue
         # Keep higher precision decay and normalization vectors where supplied.
         dtypes = (
@@ -67,7 +94,7 @@ def load_weights(model: Qwen3_5, directory: Path, device: torch.device) -> None:
             raise ValueError(f"Invalid Qwen tensor {key}: {value.dtype}")
         return value if value.ndim == 1 else value.to(target.dtype)
 
-    index.load(parameters | shards, read=read)
+    index.load(parameters | shards | per_expert_targets, read=read)
     if tied:
         model.lm_head.weight = model.backbone.embed_tokens.weight
     if pieces and dist.is_initialized():
