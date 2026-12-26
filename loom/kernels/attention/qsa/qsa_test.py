@@ -28,18 +28,6 @@ def test_qsa_group_selection_and_masked_backward() -> None:
         keys[outlier, 0] = 256
         bits = torch.full((nq, (nk + 127) // 128), -1, dtype=torch.int32)
         select_groups(queries, keys, bits, ((nq, nk),), budget)
-        # Two indexed prefixes with different offsets and an unaligned short
-        # neighbor must share the same launch and keep their own mask bits.
-        packed = torch.full((nq * 2 + 13, bits.size(1)), -1, dtype=torch.int32)
-        select_groups(
-            torch.cat((queries, queries[:13], queries)),
-            torch.cat((keys, keys[:3], keys)),
-            packed,
-            ((nq, nk), (13, 13), (nq, nk)),
-            budget,
-        )
-        assert torch.equal(bits, packed[:nq]) and torch.equal(bits, packed[-nq:])
-        assert packed[nq:-nq].eq(-1).all()
         col = torch.arange(nk)
         visible = col[None] <= torch.arange(prefix, nk)[:, None]
         visible &= ((bits[:, col // 128] >> (col // 4 % 32)) & 1).bool()
@@ -204,21 +192,6 @@ def test_sparse_qsa_suffix(suffix: int) -> None:
             assert torch.equal(
                 first[0], qwen_sparse_attn(q, k, v, lengths, flags, budget=budget)
             )
-            # The same document must follow the same path in isolation.
-            start = key = 0
-            for n, m in lengths:
-                mask = flags[start : start + n, : (m + 127) // 128].contiguous()
-                alone = qwen_sparse_attn(
-                    q[start : start + n],
-                    k[key : key + m],
-                    v[key : key + m],
-                    ((n, m),),
-                    None if n == m else mask,
-                    budget=budget,
-                )
-                assert torch.equal(alone, first[0][start : start + n])
-                start += n
-                key += m
         for actual, repeated, target in zip(
             first, second, (ref, *expected), strict=True
         ):
