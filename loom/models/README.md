@@ -68,7 +68,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.1 / 167.5 | 25.05% | 24,049 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 186.4 / 189.4 | 18.49% | 27,780 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 186.4 / 189.5 | 18.08% | 27,168 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 227.4 | 18.93% | 16,491 |
