@@ -60,7 +60,7 @@ def image_batch(
     tokens, features = encoder.encode(ids, _pixels(image))
     mask = torch.zeros_like(tokens, dtype=torch.bool)
     mask[-len(reply) :] = True
-    return Microbatch(tokens[None], loss_mask=mask[None], images=(features,))
+    return Microbatch(tokens[None], loss_mask=mask[None], images=(features,), sr_seed=0)
 
 
 def main() -> None:

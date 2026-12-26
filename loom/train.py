@@ -317,6 +317,7 @@ class Trainer:
         self._optimizer: torch.optim.AdamW | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
+        self._owns_context_group = False
         self.policies: dict[str, ParameterNumerics] | None = None
         self.numerics_unavailable: str | None = None
 
@@ -343,6 +344,7 @@ class Trainer:
         try:
             prepare_model(model, config)
             self.context_group = layout.create_context_group()
+            self._owns_context_group = self.context_group is not None
             try:
                 self.policies = configure_fsdp_transport(
                     model, layout, reduce_scatter=config.fsdp_reduce_scatter
@@ -396,6 +398,9 @@ class Trainer:
                 delattr(self.model, "_moe_graphs")
             if self.config.parallelism.ep > 1 and close is not None:
                 close()
+            if self._owns_context_group and self.context_group is not None:
+                dist.destroy_process_group(self.context_group)
+                self.context_group = self._batch_group = None
 
     @classmethod
     def _from_prepared(

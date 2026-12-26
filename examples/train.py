@@ -7,7 +7,8 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from itertools import count
 from pathlib import Path
 
 # Import Loom before torch to set the CUDA allocator defaults.
@@ -30,6 +31,7 @@ from loom.cli import (
 )
 from loom.engine import Microbatch
 from loom.hardware import resolve_peak
+from loom.kernels.rounding import microstep_seed
 from loom.layers.lora_config import LoRAConfig
 from loom.models import MODEL_NAMES, PRESETS, Model, build_model
 from loom.tracing import add_trace_arguments, capture_trace, validate_trace_arguments
@@ -114,12 +116,18 @@ def _run_steps(
         dist.all_gather_object(peaks, peak)
     known_peaks = [p for p in peaks if p is not None]
     aggregate_peak = sum(known_peaks) if len(known_peaks) == len(peaks) else None
+    # Packing can produce a different number of microbatches each update.
+    microsteps = count()
     for step in range(1, args.steps + 1):
         microbatches = next(batches, None)
         if microbatches is None:
             raise ValueError(
                 f"ShareGPT exhausted before optimizer update {step} could be filled"
             )
+        microbatches = [
+            replace(batch, sr_seed=microstep_seed(args.seed, next(microsteps)))
+            for batch in microbatches
+        ]
         if step == 1:
             warmup(trainer, microbatches)
             # Replay before full AdamW state exists to avoid cloning all its
