@@ -17,7 +17,7 @@ from .paged import compact_pages
 type Lengths = tuple[tuple[int, int], ...]
 
 
-def attention(
+def qwen_sparse_attn(
     q: Tensor,
     k: Tensor,
     v: Tensor,

@@ -11,7 +11,7 @@ from .select import select_groups
 
 @pytest.mark.gpu(sm_min=90)
 def test_qsa_group_selection_and_masked_backward() -> None:
-    from .attention import attention
+    from .attention import qwen_sparse_attn
 
     torch.manual_seed(88)
     nq, nk, budget = 267, 2567, 512
@@ -71,13 +71,17 @@ def test_qsa_group_selection_and_masked_backward() -> None:
     ).transpose(0, 1)
     expected = torch.autograd.grad(ref, (q, k, v), dy)
     with _deterministic_training():
-        out = attention(q, k, v, ((nq, nk), (short, short)), bits, budget=budget)
+        out = qwen_sparse_attn(q, k, v, ((nq, nk), (short, short)), bits, budget=budget)
         grads = torch.autograd.grad(out, (q, k, v), dy, retain_graph=True)
         for a, b in zip((out, *grads), (ref, *expected), strict=True):
             assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
         repeated = torch.autograd.grad(out, (q, k, v), dy)
-        first = attention(q[:nq], k[:nk], v[:nk], ((nq, nk),), bits[:nq], budget=budget)
-        last = attention(q[nq:], k[nk:], v[nk:], ((short, short),), None, budget=budget)
+        first = qwen_sparse_attn(
+            q[:nq], k[:nk], v[:nk], ((nq, nk),), bits[:nq], budget=budget
+        )
+        last = qwen_sparse_attn(
+            q[nq:], k[nk:], v[nk:], ((short, short),), None, budget=budget
+        )
         torch.testing.assert_close(torch.cat((first, last)), out, rtol=0, atol=0)
         assert all(torch.equal(a, b) for a, b in zip(grads, repeated, strict=True))
 
@@ -85,7 +89,7 @@ def test_qsa_group_selection_and_masked_backward() -> None:
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("prefix", [2040, 8185, 32761])
 def test_qsa_prefill_matches_single_query(prefix: int) -> None:
-    from .attention import attention
+    from .attention import qwen_sparse_attn
 
     torch.manual_seed(42)
     # Cross the selection budget, a mask word and FlashTopK's dense scan limit.
@@ -101,7 +105,7 @@ def test_qsa_prefill_matches_single_query(prefix: int) -> None:
         index_k = torch.randn(nk // 4, 128, dtype=torch.bfloat16)
         flags = torch.full((nq, (nk + 127) // 128), -1, dtype=torch.int32)
         select_groups(index_q, index_k, flags, lengths, 512)
-        prefill = attention(q, k, v, lengths, flags, budget=512)
+        prefill = qwen_sparse_attn(q, k, v, lengths, flags, budget=512)
         for i in range(nq):
             end = prefix + i + 1
             suffix = ((1, end),)
@@ -112,7 +116,9 @@ def test_qsa_prefill_matches_single_query(prefix: int) -> None:
                     index_q[i : i + 1], index_k[: end // 4], mask, suffix, 512
                 )
                 assert torch.equal(mask, flags[i : i + 1, : mask.size(1)])
-            single = attention(q[i : i + 1], k[:end], v[:end], suffix, mask, budget=512)
+            single = qwen_sparse_attn(
+                q[i : i + 1], k[:end], v[:end], suffix, mask, budget=512
+            )
             assert torch.equal(
                 prefill[i].view(torch.uint8), single[0].view(torch.uint8)
             )
@@ -120,7 +126,7 @@ def test_qsa_prefill_matches_single_query(prefix: int) -> None:
 
 @pytest.mark.gpu(sm=(100, 103))
 def test_qsa_large_kv_offsets() -> None:
-    from .attention import attention
+    from .attention import qwen_sparse_attn
 
     # The last 16 keys start at element 2**31. Share K and V to keep
     # the allocation to 4 GiB and select only this final fragment.
@@ -131,15 +137,15 @@ def test_qsa_large_kv_offsets() -> None:
         kv[-16:].normal_()
         flags = torch.zeros(16, (n + 127) // 128, dtype=torch.int32)
         flags[:, -1] = 0b1111
-        out = attention(q, kv, kv, ((16, n),), flags, budget=4)
-        expected = attention(q, kv[-16:], kv[-16:], ((16, 16),), None, budget=4)
+        out = qwen_sparse_attn(q, kv, kv, ((16, n),), flags, budget=4)
+        expected = qwen_sparse_attn(q, kv[-16:], kv[-16:], ((16, 16),), None, budget=4)
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.mark.gpu(sm=(100, 103))
 @pytest.mark.parametrize("suffix", [4096, 4113])
 def test_sparse_qsa_suffix(suffix: int) -> None:
-    from .attention import attention
+    from .attention import qwen_sparse_attn
 
     # Exercise both direct dKV stores and two-chunk reduction on CP suffixes
     # with a partial four-token page. Keep some whole key tiles empty.
@@ -183,26 +189,26 @@ def test_sparse_qsa_suffix(suffix: int) -> None:
         budget = max(m for _, m in lengths) // 4
 
         def run() -> tuple[torch.Tensor, ...]:
-            out = attention(q, k, v, lengths, flags, budget=budget)
+            out = qwen_sparse_attn(q, k, v, lengths, flags, budget=budget)
             return out, *torch.autograd.grad(out, (q, k, v), dy)
 
         first = run()
         second = run()
         # A dense prefix needs only four page slots when run alone.
         dense = (q[-13:], k[-13:], v[-13:])
-        out = attention(*dense, ((13, 13),), None, budget=budget)
+        out = qwen_sparse_attn(*dense, ((13, 13),), None, budget=budget)
         grads = torch.autograd.grad(out, dense, dy[-13:])
         for packed, alone in zip(first, (out, *grads), strict=True):
             assert torch.equal(packed[-13:], alone)
         with torch.no_grad():
             assert torch.equal(
-                first[0], attention(q, k, v, lengths, flags, budget=budget)
+                first[0], qwen_sparse_attn(q, k, v, lengths, flags, budget=budget)
             )
             # The same document must follow the same path in isolation.
             start = key = 0
             for n, m in lengths:
                 mask = flags[start : start + n, : (m + 127) // 128].contiguous()
-                alone = attention(
+                alone = qwen_sparse_attn(
                     q[start : start + n],
                     k[key : key + m],
                     v[key : key + m],

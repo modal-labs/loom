@@ -284,7 +284,7 @@ def _packed(rank: int, init: str) -> None:
             patch.object(RMSNorm, "forward", _norm),
             patch("loom.models.qwen4.attention.prepare_index", _prepare),
             patch("loom.models.qwen4.attention.select_groups", _select),
-            patch("loom.kernels.attention.qsa.attention.attention", _reference),
+            patch("loom.kernels.attention.qsa.attention.qwen_sparse_attn", _reference),
         ):
             rotary = rotary_tables(coords[:, :, cols], 4, 1e7, q.dtype)
             delta = attn(q, rotary, layout, coords)

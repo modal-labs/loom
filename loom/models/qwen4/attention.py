@@ -61,7 +61,7 @@ class Attention(GatedAttention):
         layout: TokenLayout,
         image_positions: Tensor | None = None,
     ) -> Tensor:
-        from loom.kernels.attention.qsa.attention import attention
+        from loom.kernels.attention.qsa.attention import qwen_sparse_attn
 
         x, attn_layout = layout.attention_input(x)
         width = (
@@ -154,7 +154,7 @@ class Attention(GatedAttention):
                 )
                 select_groups(index_q, keys.squeeze(1), flags, pairs, budget)
 
-        out = attention(
+        out = qwen_sparse_attn(
             q.flatten(0, 1),
             k.flatten(0, 1),
             v.flatten(0, 1),
