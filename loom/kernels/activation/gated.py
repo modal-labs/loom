@@ -240,6 +240,25 @@ class _GatedNVFP4(Function):
         return dpre, dg, du, None, None, None
 
 
+def _gated_inputs(
+    pre: Tensor, gate: Tensor | None, up: Tensor | None
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    """Prepare interleaved inputs for both eager and checkpointed SwiGLU."""
+    if pre.ndim != 2 or pre.size(1) % 2:
+        raise ValueError("expected interleaved [rows, 2 * intermediate] gate/up")
+    if (gate is None) != (up is None):
+        raise ValueError("gate and up LoRA residuals must be supplied together")
+    if gate is not None and up is not None:
+        shape = (pre.size(0), pre.size(1) // 2)
+        if any(
+            t.shape != shape or t.dtype != pre.dtype or t.device != pre.device
+            for t in (gate, up)
+        ):
+            raise ValueError("gate/up residuals must match the BF16 projection halves")
+        gate, up = gate.contiguous(), up.contiguous()
+    return pre.contiguous(), gate, up
+
+
 def gated_activation(
     pre: Tensor,
     gate_delta: Tensor | None = None,
@@ -248,23 +267,8 @@ def gated_activation(
     activation: str | MoEActivation = MoEActivation.SWIGLU,
 ) -> Tensor:
     """Interleaved BF16 gate/up projection with optional per-projection LoRA residuals."""
-    if (
-        pre.ndim != 2
-        or pre.size(1) % 2
-        or not pre.is_cuda
-        or pre.dtype != torch.bfloat16
-    ):
-        raise ValueError("expected a CUDA BF16 [rows, 2*intermediate] projection")
-    if (gate_delta is None) != (up_delta is None):
-        raise ValueError("gate and up LoRA residuals must be supplied together")
-    if gate_delta is not None and up_delta is not None:
-        shape = (pre.size(0), pre.size(1) // 2)
-        if any(
-            t.shape != shape or t.dtype != pre.dtype or t.device != pre.device
-            for t in (gate_delta, up_delta)
-        ):
-            raise ValueError("gate/up residuals must match the BF16 projection halves")
-        gate_delta, up_delta = gate_delta.contiguous(), up_delta.contiguous()
+    if not pre.is_cuda or pre.dtype != torch.bfloat16:
+        raise ValueError("expected a CUDA BF16 projection")
     return _GatedActivation.apply(
-        pre.contiguous(), gate_delta, up_delta, MoEActivation(activation).value
+        *_gated_inputs(pre, gate_delta, up_delta), MoEActivation(activation).value
     )

@@ -32,7 +32,13 @@ def _relu2(
     base = tl.program_id(0).to(tl.int64) * TILE
     i = base + tl.arange(0, TILE)
     valid = i < size
-    x = tl.load(X + i, valid, 0.0).to(tl.float32)
+    x = tl.load(X + i, valid, 0.0)
+    # Round the up adapter sum to BF16 before both the clamp and the save.
+    if Grad is None and Delta is not None:
+        x += tl.load(Delta + i, valid, 0.0)
+        if Scales is None:
+            tl.store(Values + i, x, valid)
+    x = x.to(tl.float32)
     if Scales is not None:
         if Grad is None:
             a, b = tl.split(x.reshape(TILE // 2, 2))
@@ -72,6 +78,7 @@ class _ReLU2(Function):
         save: DType | None,
         down_a: Tensor | None,
         ends: Tensor | None,
+        up: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
         ctx.round_clamp = round_clamp
         saved, scales = x, None
@@ -80,6 +87,8 @@ class _ReLU2(Function):
                 raise ValueError("MXFP8 activation saves require width divisible by 32")
             saved = torch.empty_like(x, dtype=torch.float8_e4m3fn)
             scales = x.new_empty((x.size(0), x.size(1) // 32), dtype=torch.uint8)
+        elif up is not None:
+            saved = torch.empty_like(x)
         y = torch.empty_like(x)
         with torch.cuda.device(x.device):
             tile = 2048 if scales is not None else 1024
@@ -89,7 +98,7 @@ class _ReLU2(Function):
                 saved,
                 scales,
                 None,
-                None,
+                up,
                 None,
                 x.numel(),
                 round_clamp,
@@ -105,7 +114,7 @@ class _ReLU2(Function):
     @staticmethod
     def backward(
         ctx: _Context, dy: Tensor, dlow: Tensor | None
-    ) -> tuple[Tensor, None, None, Tensor | None, None]:
+    ) -> tuple[Tensor, None, None, Tensor | None, None, Tensor | None]:
         saved, scales, down_a, ends = ctx.saved_tensors
         delta = replay = da = None
         if dlow is not None:
@@ -137,7 +146,7 @@ class _ReLU2(Function):
                 if ends is not None
                 else weight_gradient(dlow, replay)
             )
-        return dx, None, None, da, None
+        return dx, None, None, da, None, dx if ctx.needs_input_grad[5] else None
 
 
 def clamped_relu2(
@@ -147,9 +156,12 @@ def clamped_relu2(
     round_clamp: bool = True,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
+    up: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Optionally round the clamp to the projection dtype before squaring."""
     if not x.is_cuda or x.dtype != torch.bfloat16 or not x.numel():
+        if up is not None:
+            x = x + up
         clamped = 16 * torch.tanh(x.float() / 16)
         if round_clamp:
             clamped = clamped.to(x.dtype)
@@ -160,4 +172,8 @@ def clamped_relu2(
 
             low = grouped_linear(y, down_a, ends) if ends is not None else y @ down_a.T
         return y, low
-    return _ReLU2.apply(x.contiguous(), round_clamp, save, down_a, ends)
+    if up is not None:
+        if up.shape != x.shape or up.device != x.device or up.dtype != x.dtype:
+            raise ValueError("up residual must match the projection")
+        up = up.contiguous()
+    return _ReLU2.apply(x.contiguous(), round_clamp, save, down_a, ends, up)
