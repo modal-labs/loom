@@ -537,6 +537,7 @@ def _run(
         tile,
     )
     warps = 15 if c.const_expr(dim > 512) else 13
+    _kernel.set_name_prefix(f"loom_sparse_fwd_h{heads}_d{dim}", keep_mangled_name=False)
     _kernel(buf, atom, q_atom, writer, width, heads, dim, full_tiles, num / den).launch(
         grid=(t * ((heads + 63) // 64), 1, 1), block=(32 * warps, 1, 1), stream=stream
     )

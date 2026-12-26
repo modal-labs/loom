@@ -79,8 +79,14 @@ def _cast_mx(buffers: tuple, config: c.Constexpr, threads: c.Constexpr) -> None:
 def _launch(
     buffers: tuple, rows: Int32, config: c.Constexpr, stream: cuda.CUstream
 ) -> None:
-    groups = config[0] // 32
+    width, _, record_stride, fp8, _ = config
+    groups = width // 32
     threads = min(256, cute.ceil_div(groups, 32) * 32)
+    fmt = "fp8" if c.const_expr(fp8) else "fp4"
+    suffix = "_packed" if c.const_expr(record_stride) else ""
+    _cast_mx.set_name_prefix(
+        f"loom_cast_mx_{fmt}{suffix}_k{width}", keep_mangled_name=False
+    )
     _cast_mx(buffers, config, threads).launch(
         grid=(rows, cute.ceil_div(groups, threads), 1),
         block=(threads, 1, 1),

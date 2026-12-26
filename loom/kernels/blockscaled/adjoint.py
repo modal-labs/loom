@@ -236,6 +236,9 @@ def _launch(
     p: tuple, experts: Int32, config: c.Constexpr, stream: cuda.CUstream
 ) -> None:
     n, k = config[:2]
+    _cast_transpose.set_name_prefix(
+        f"loom_cast_transpose_{config[3]}_n{n}k{k}", keep_mangled_name=False
+    )
     _cast_transpose(p, config).launch(
         grid=(cute.ceil_div(k, 256), n // 32, experts), block=(128, 1, 1), stream=stream
     )

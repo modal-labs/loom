@@ -43,7 +43,7 @@ from torch import Tensor
 
 from loom.numerics import DType
 
-from ...quack import round_bf16
+from ...quack import named_gemm, round_bf16
 from .nvlink import output_addresses
 
 if TYPE_CHECKING:
@@ -241,6 +241,8 @@ def _compile(
     cls = project._mint(
         tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
     )
+    suffix = "_scatter" if scatter else ""
+    name = f"loom_moe_projection{suffix}_{fmt}_m{tile_m}n{tile_n}"
     if scatter:
         stores_cls = (
             _BlackwellStores
@@ -251,7 +253,7 @@ def _compile(
     arguments = cls.EpilogueArguments
     scale_dtype = Float8E4M3FN if fmt == DType.NVFP4 else Float8E8M0FNU
     fn = compile_gemm_kernel(
-        cls,
+        named_gemm(cls, name),
         a_dtype,
         (tile_m, tile_n),
         (cluster_m, 1, 1),

@@ -209,6 +209,9 @@ def _launch(
     k, experts = config[0], config[3]
     lanes = 4 if c.const_expr(k % 64 == 0) else 2
     blocks = m // 32 + experts if c.const_expr(experts > 0) else cute.ceil_div(m, 32)
+    _cast_activation.set_name_prefix(
+        f"loom_cast_activation_mxfp8_k{k}", keep_mangled_name=False
+    )
     _cast_activation(p, m, config, lanes).launch(
         grid=(blocks * (k // (16 * lanes)), 1, 1),
         block=(32, 1, 1),

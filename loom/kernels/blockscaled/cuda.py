@@ -275,6 +275,7 @@ def _launch_tiled(
     p: tuple, e: Int32, config: c.Constexpr, stream: cuda.CUstream
 ) -> None:
     n, k = config[:2]
+    _tiled_mxfp8.set_name_prefix(f"loom_tiled_mxfp8_n{n}k{k}", keep_mangled_name=False)
     _tiled_mxfp8(p, config).launch(
         grid=(cute.ceil_div(n * k // 1024, 4), 1, e), block=(128, 1, 1), stream=stream
     )
@@ -287,12 +288,16 @@ def _launch(
     config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
-    n, k, _, dst, _, _ = config
+    n, k, src, dst, transpose, _ = config
     fmt, h, w = dst[:3]
     vec = w if c.const_expr(fmt == "dense") else min(4, w)
     lanes = min(256, h * w // vec)
     threads = max(128, lanes)
     grid = groups * cute.ceil_div(n * k // (h * w), threads // lanes)
+    suffix = "_transpose" if c.const_expr(transpose) else ""
+    _convert.set_name_prefix(
+        f"loom_convert{suffix}_{src[0]}_to_{fmt}_n{n}k{k}", keep_mangled_name=False
+    )
     _convert(buffers, config, lanes, threads, vec).launch(
         grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream
     )

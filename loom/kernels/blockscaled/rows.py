@@ -262,7 +262,12 @@ def _launch_nvfp4(
     config: c.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
-    threads = min(256, cute.ceil_div(config[0] // 16, 32) * 32)
+    width, record_stride = config[0], config[-1]
+    threads = min(256, cute.ceil_div(width // 16, 32) * 32)
+    suffix = "_packed" if c.const_expr(record_stride) else ""
+    _cast_nvfp4.set_name_prefix(
+        f"loom_cast_nvfp4_rows{suffix}_k{width}", keep_mangled_name=False
+    )
     _cast_nvfp4(buffers, config, threads).launch(
         grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream
     )
@@ -281,6 +286,10 @@ def _launch_mxfp8(
     stages = min(9 if topk else 2, cute.ceil_div(width, lanes * values))
     tiles = cute.ceil_div(width, lanes * values * stages)
     waves = cute.ceil_div(m, experts * rows)
+    suffix = "_gather" if c.const_expr(topk) else ""
+    _cast_mxfp8.set_name_prefix(
+        f"loom_cast_mxfp8_rows{suffix}_k{width}", keep_mangled_name=False
+    )
     _cast_mxfp8(buffers, m, config, (values, lanes, rows, stages)).launch(
         grid=(tiles * waves * experts, 1, 1), block=(lanes * rows, 1, 1), stream=stream
     )

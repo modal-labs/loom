@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from cutlass import BFloat16, Float32
@@ -27,6 +28,21 @@ if TYPE_CHECKING:
     ) -> Tensor: ...
 else:
     from quack.gemm_interface import gemm as gemm
+
+
+def named_gemm(cls: type, name: str) -> type:
+    """Override just this launcher's options. QuACK shares its CuTe kernel descriptor."""
+
+    base_kernel = getattr(cls, "kernel")
+
+    def kernel(self: object, *args: object, **kwargs: object) -> object:
+        launch = base_kernel(self, *args, **kwargs)
+        launch._name_options = replace(
+            launch._name_options, name_prefix=name, keep_mangled_name=False
+        )
+        return launch
+
+    return type(cls.__name__, (cls,), {"kernel": kernel})
 
 
 def round_bf16[T: (F2, Float32)](x: T) -> T:

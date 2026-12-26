@@ -184,6 +184,7 @@ def _indexed_dq(buf: tuple, words: Int32, heads: c.Constexpr) -> None:
 def _run(
     buf: tuple, batches: Int32, words: Int32, heads: c.Constexpr, stream: cuda.CUstream
 ) -> None:
+    _indexed_dq.set_name_prefix(f"loom_qsa_dq_h{heads}", keep_mangled_name=False)
     _indexed_dq(buf, words, heads).launch(
         grid=(batches * heads, 1, 1), block=(288, 1, 1), stream=stream
     )
