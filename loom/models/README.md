@@ -68,7 +68,7 @@ attention data and MoE/MLP intermediates to avoid recompute.
 | [Qwen3.5-4B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 105.2 / 109.5 | 35.12% | 30,253 |
 | [Qwen3.5-35B-A3B](qwen3_5/) | 2× B300 | CP2 EP2 FSDP2 | 64K / 64K | 162.1 / 167.5 | 25.05% | 24,049 |
 | [Qwen3.8-27B](qwen3_5/) | 4× B300 | CP4 FSDP4 | 64K / 64K | 176.7 / 183.1 | 38.52% | 6,640 |
-| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 205.5 / 208.1 | 18.14% | 27,250 |
+| [Qwen4-35B-A3B](qwen4/) | 2× B300 | CP2 EP2 | 64K / 32K | 186.4 / 189.5 | 18.08% | 27,168 |
 | [Inkling 2 Mini](inkling2/) | 2× B300 | CP2 EP2 | 64K / 32K | 223.8 / 228.5 | 20.32% | 18,295 |
 | [Inkling 2 Small](inkling2/) | 8× B300 | CP8 EP8 | 128K / 32K | 240.6 / 247.9 | 27.85% | 7,584 |
 | [Mistral 5 Nano](mistral5/) | 2× B300 | CP2 EP2 | 64K / 64K | 215.4 / 227.4 | 18.93% | 16,491 |
@@ -84,7 +84,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](qwen3_5/) | 2× B300 | CP2 FSDP2 | 64K / 64K | 64.5 / 71.4 | 30.39% | 5,238 |
-| [DeepSeek V4.1 Flash](deepseek_v41/) | 8× B300 | CP8 EP8 | 512K / 256K | 199.2 / 225.7 | 21.36% | 6,213 |
+| [DeepSeek V4.1 Flash](deepseek_v41/)† | 8× B300 | CP8 EP8 | 512K / 256K | 111.1 / 134.6 | 21.24% | 6,177 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 32K | 216.6 / 243.4 | 28.18% | 3,008 |
 | [Kimi K2.6 NVFP4](kimi_k2/) | 4× B300 | CP4 EP4 FSDP4 | 128K / 128K | 219.1 / 248.7 | 32.71% | 1,600 |
 | [Kimi K3](kimi_k3/)† | 16× GB200 | CP16 EP16 FSDP16 | 256K / 256K | 143.5 / 166.2 | 21.83% | 670 |
@@ -234,7 +234,7 @@ use FA4 for older keys and merge the two ranges using their log normalizers.
 export LOOM_HF_VOLUME=your-hf-cache
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model deepseek-v4.1-flash --weights pretrained --token-file deepseek.npz \
-    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer
+    --cp 8 --ep 8 --microbatch-tokens 524288 --activation-checkpointing layer_offload
 ```
 
 Use the same preset for data preparation and training. The original Flash,
@@ -247,7 +247,9 @@ and the output head. The compressor, indexer, router, mHC and Engram stay frozen
 Loom decodes 32×32 FP8 dense weights to BF16 at load time. The routed
 gate, up and down projections use MXFP4 weights and MXFP8 activations
 (W4A8) with MXFP8 input gradients. Each host shares **189 GiB of pinned
-memory** for the MXFP8 Engram tables.
+memory** for the MXFP8 Engram tables. At 512K tokens with CP8, `layer_offload`
+uses another **1.25 TiB of pinned memory** on the eight-GPU host for layer
+inputs (40 layers × 8 ranks × 4 GiB).
 
 ## Kimi K2.6 NVFP4 ([#18](https://github.com/modal-labs/loom/pull/18))
 

@@ -51,8 +51,7 @@ class Layer(nn.Module):
             update = self.linear_attn(x, layout)
         else:
             update = self.self_attn(x, inputs.rotary, layout, inputs.image_positions)
-        hidden = inject(hidden, update, gates)
-        x, hidden, gates = self.mlp_hyper_connection(hidden)
+        x, hidden, gates = self.mlp_hyper_connection(hidden, update, gates)
         return inject(hidden, self.mlp(x), gates)
 
 

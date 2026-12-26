@@ -13,6 +13,7 @@ from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.residual.hyper_connection import (
     checked_stream_width,
     gate_grad,
+    inject,
     mix,
     normalize,
     stream_grad,
@@ -54,24 +55,30 @@ def _read(
         if fused
         else (x * logits.sigmoid()).unflatten(-1, (streams, -1)).mean(-2)
     )
-    inject = None
+    gates = None
     if layer.block_inject_weight is not None:
-        inject = pre[..., rank : rank + streams].sigmoid() * 2
-    return mixed, inject, pre, inv
+        gates = pre[..., rank : rank + streams].sigmoid() * 2
+    return mixed, gates, pre, inv
 
 
-class _ReadCtx(FunctionCtx[Tensor, Tensor, Tensor]):
+class _ReadCtx(FunctionCtx[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]):
     layer: HyperConnection
 
 
 class _Read(Function):
     @staticmethod
     def forward(
-        ctx: _ReadCtx, layer: HyperConnection, hidden: Tensor, *weights: Tensor
+        ctx: _ReadCtx,
+        layer: HyperConnection,
+        hidden: Tensor,
+        replay: tuple[Tensor, Tensor, Tensor] | None,
+        *weights: Tensor,
     ) -> tuple[Tensor, ...]:
         mixed, gates, pre, inv = _read(layer, hidden, fused=True)
         ctx.layer = layer
-        ctx.save_for_backward(hidden, pre, inv)
+        # The attention read and inject already hold the inputs to the write.
+        # Replay it in backward to avoid saving a second full set of streams.
+        ctx.save_for_backward(pre, inv, *(replay or (hidden, None, None)))
         # Returning the residual through this node lets backward add its
         # gradient while writing the RMSNorm gradient.
         return (mixed, hidden) if gates is None else (mixed, hidden, gates)
@@ -81,7 +88,9 @@ class _Read(Function):
         ctx: _ReadCtx, dm: Tensor, residual: Tensor, di: Tensor | None = None
     ) -> tuple[Tensor | None, ...]:
         """Rebuild the wide mixing logits from the saved low-rank projection."""
-        hidden, pre, inv = ctx.saved_tensors
+        pre, inv, hidden, update, write = ctx.saved_tensors
+        if update is not None:
+            hidden = inject(hidden, update, write)
         layer, streams = ctx.layer, ctx.layer.streams
         rank = layer.input_mix_weight_down.out_features
         gain, up = layer.hc_norm.weight, layer.input_mix_weight_up.weight
@@ -89,7 +98,7 @@ class _Read(Function):
         low = pre[..., :rank]
         act = F.silu(low)
         logits = F.linear(act, up)
-        train = any(ctx.needs_input_grad[2:])
+        train = any(ctx.needs_input_grad[3:])
         dlogits, x = gate_grad(hidden, gain, inv, logits, dm, keep_normalized=train)
         dpre = torch.ops.aten.silu_backward.default(dlogits @ up, low)
         if di is not None:
@@ -106,14 +115,14 @@ class _Read(Function):
             projected,
             dm,
             residual if ctx.needs_input_grad[1] else None,
-            need_gain_grad=ctx.needs_input_grad[2],
+            need_gain_grad=ctx.needs_input_grad[3],
         )
         if x is None:
             return None, dh, *(None,) * (len(ctx.needs_input_grad) - 2)
         ddown = dpre.flatten(0, -2).T @ x.flatten(0, -2)
         dup = dlogits.flatten(0, -2).T @ act.flatten(0, -2)
         grads = (dgain, ddown[:rank], dup, ddown[rank : rank + streams])
-        return None, dh, *grads[: len(ctx.needs_input_grad) - 2]
+        return None, dh, None, *grads[: len(ctx.needs_input_grad) - 3]
 
 
 class HyperConnection(nn.Module):
@@ -130,7 +139,15 @@ class HyperConnection(nn.Module):
             nn.Linear(width, self.streams, bias=False) if use_combine else None
         )
 
-    def forward(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor | None]:
+    def forward(
+        self, hidden: Tensor, update: Tensor | None = None, write: Tensor | None = None
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        replay = None
+        if (update is None) != (write is None):
+            raise ValueError("Expected both an update and its write gates")
+        if update is not None and write is not None:
+            replay = (hidden, update, write)
+            hidden = inject(*replay)
         width = self.input_mix_weight_down.in_features
         if hidden.numel() == 0 or hidden.size(-1) != width:
             raise ValueError(
@@ -150,7 +167,9 @@ class HyperConnection(nn.Module):
             if self.block_inject_weight is not None:
                 weights = (*weights, self.block_inject_weight.weight)
             if hidden.requires_grad or any(w.requires_grad for w in weights):
-                mixed, hidden, *gates = _Read.apply(self, hidden.contiguous(), *weights)
+                mixed, hidden, *gates = _Read.apply(
+                    self, hidden.contiguous(), replay, *weights
+                )
                 return mixed, hidden, gates[0] if gates else None
         mixed, gates, _, _ = _read(
             self, hidden.contiguous() if fused else hidden, fused=fused
