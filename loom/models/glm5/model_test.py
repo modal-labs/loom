@@ -95,10 +95,10 @@ def test_fp8_index_rejects_key_pooling() -> None:
 def test_checkpointed_loop_matches_expanded_attention(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Keep the full loop and checkpoint path on CPU, replacing only cuDNN's
+    # Keep the full loop and checkpoint path on CPU, replacing only the
     # sparse attention kernel. All tokens fit inside the indexer's top-k.
     def sparse(
-        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float
+        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float, *, unique: bool
     ) -> Tensor:
         selected = kv[ids.long()]
         logits = torch.einsum("thd,tkd->thk", q, selected) * scale
@@ -182,7 +182,7 @@ def test_attention_hooks_and_sparse_selection_reuse(
         return ids.masked_fill(ids > torch.arange(len(q))[:, None], -1), None
 
     def sparse(
-        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float
+        q: Tensor, kv: Tensor, ids: Tensor, sinks: Tensor, scale: float, *, unique: bool
     ) -> Tensor:
         visits.append(ids)
         return q.new_zeros(*q.shape[:2], kv.size(1))

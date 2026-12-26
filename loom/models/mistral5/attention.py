@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention.cp.gather import gather_kv
@@ -61,10 +60,6 @@ class Indexer(nn.Module):
         q = self.wq_b(self.q_input_norm(x)).reshape(-1, self.heads, self.width)
         weights = self.weights_proj(x).float() * (self.heads * self.width) ** -0.5
         if q.is_cuda:
-            if torch.cuda.get_device_capability(q.device)[0] == 9:
-                # The Hopper indexer starts at 16 heads.
-                q = F.pad(q, (0, 0, 0, 16 - self.heads))
-                weights = F.pad(weights, (0, 16 - self.heads))
             selected, _ = select_indices(
                 q,
                 keys.contiguous(),
@@ -132,7 +127,7 @@ class Attention(nn.Module):
         else:
             pairs = tuple((n, n) for n in docs)
         ids = self.indexer(x[0], keys[0], pairs)
-        out = sparse_mqa(q, kv[0], ids, regions=pairs)
+        out = sparse_mqa(q, kv[0], ids, regions=pairs, unique=True)
         return self.wo(out.reshape(1, x.size(1), -1))
 
 

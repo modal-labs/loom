@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-from torch.nn import functional as F
 
 from ...autograd import Function, FunctionCtx
+from .attention import sparse_attention
 from .latent_rope import latent_rope
 
 
@@ -63,73 +63,20 @@ def project_heads(x: Tensor, weight: Tensor, rotary: Tensor | None = None) -> Te
 
 
 def sparse_mla(
-    q: Tensor, kv: Tensor, indices: Tensor, sinks: Tensor, scale: float
+    q: Tensor,
+    kv: Tensor,
+    indices: Tensor,
+    sinks: Tensor,
+    scale: float,
+    *,
+    unique: bool = False,
 ) -> Tensor:
-    """Attend from [T,H,D] queries to [S,D] latents.
+    """Attend from [T,H,D] queries to a shared [S,D] key/value latent.
 
-    Each int32 [T,K] row supplies the same key indices to every head. The
-    caller must supply -1 for masked entries and keep every other index in
-    [0,S). The FP32 sink logits contribute only to softmax normalization.
+    Values are the first 512 latent channels. FP32 sink logits participate
+    only in normalization. Set unique=True when each row contains a valid
+    ID at most once, as guaranteed by the indexer.
     """
-    if pad := -indices.size(-1) % 128:
-        indices = F.pad(indices, (0, pad), value=-1)
-    return _SparseMLA.apply(q, kv, indices, sinks, scale)
-
-
-class _SparseMLACtx(FunctionCtx):
-    scale: float
-    deterministic: bool
-
-
-class _SparseMLA(Function):
-    # cuDNN's high-level training API doesn't expose deterministic dKV.
-    @staticmethod
-    def forward(
-        ctx: _SparseMLACtx,
-        q: Tensor,
-        kv: Tensor,
-        indices: Tensor,
-        sinks: Tensor,
-        scale: float,
-    ) -> Tensor:
-        from cudnn.deepseek_sparse_attention import sparse_attention_forward_wrapper
-
-        result = sparse_attention_forward_wrapper(
-            q, kv, indices, attn_sink=sinks, softmax_scale=scale
-        )
-        out = result["out"]
-        ctx.save_for_backward(q, kv, indices, sinks, out, result["lse"])
-        ctx.scale = scale
-        ctx.deterministic = torch.are_deterministic_algorithms_enabled()
-        return out
-
-    @staticmethod
-    def backward(ctx: _SparseMLACtx, dout: Tensor) -> tuple[Tensor | None, ...]:
-        from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
-
-        q, kv, indices, sinks, out, lse = ctx.saved_tensors
-        # Many queries select the same keys. On Blackwell, recording dKV
-        # contributions avoids serializing those writers in cuDNN's chain.
-        mode = "records"
-        if ctx.deterministic:
-            sm = torch.cuda.get_device_capability(q.device)[0]
-            if sm == 9:
-                mode = "shards"
-            elif sm == 10 and q.shape[1:] == (96, 576) and kv.size(0) > 16384:
-                # cuDNN's H96 two-CTA kernel ignores "records" and allocates
-                # private dKV planes (54 GiB at 256K). One masked 64-key tile
-                # selects the generic records kernel without changing attention.
-                indices = F.pad(indices, (0, 64), value=-1)
-        result = sparse_attention_backward_wrapper(
-            q,
-            kv,
-            out,
-            dout,
-            lse,
-            sinks,
-            indices,
-            softmax_scale=ctx.scale,
-            deterministic=ctx.deterministic,
-            deterministic_dkv_mode=mode,
-        )
-        return result["dq"], result["dkv"], None, result["d_sink"], None
+    if kv.size(-1) != q.size(-1):
+        raise ValueError("Expected a shared KV latent of the same width as Q")
+    return sparse_attention(q, kv, indices, sinks, scale, unique=unique)

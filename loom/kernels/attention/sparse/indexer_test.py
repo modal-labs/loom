@@ -6,8 +6,107 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
+from . import indexer
 from .index_quant import pack_index_keys
-from .indexer import _block_scores, _compact, select_indices
+from .indexer import _block_scores, _compact, _positions, select_indices
+
+
+def test_position_order_and_document_offsets() -> None:
+    ids = torch.tensor([[1, 0, -1], [7, 5, 6], [-1, -1, -1]], dtype=torch.int32)
+    starts = torch.tensor([0, 5, 8], dtype=torch.int32)
+    local = _positions(ids, 8, starts)
+    assert local.dtype == torch.int32
+    assert local.tolist() == [[0, 1, -1], [0, 1, 2], [-1, -1, -1]]
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("width", [1, 259, 2048])
+def test_sort_positions(width: int) -> None:
+    rows, keys = 17, 4096
+    torch.manual_seed(41)
+    ids = torch.randint(-512, keys, (rows, width), dtype=torch.int32)
+    ids[0] = -1
+    ids[ids < 0] = -1
+    starts = torch.arange(rows, dtype=torch.int32) * keys
+    packed = torch.where(ids < 0, -1, ids + starts[:, None])
+    expected = _positions(ids.clone(), keys)
+    assert torch.equal(_positions(ids.cuda(), keys).cpu(), expected)
+    assert torch.equal(
+        _positions(packed.cuda(), keys * rows, starts.cuda()).cpu(), expected
+    )
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_long_zero_ties(monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype) -> None:
+    # An explicit 32-head input exercises the regular Selector on identical
+    # scores. The narrower input also tests partial chunks and exact recovery
+    # for a few rows whose entire visible interval has score zero.
+    torch.manual_seed(97)
+    rows, keys, heads, prefix = 1031, 131072, 4, 1025
+    capacity = indexer._tie_capacity(heads, keys)
+    assert 16384 < capacity < keys
+    assert indexer._tie_capacity(8, keys) < 16384
+    monkeypatch.setattr(indexer, "_CANDIDATE_BYTES", 512 * capacity * 8)
+    with torch.device("cuda"):
+        q = torch.randn(rows, 32, 128, dtype=torch.bfloat16)
+        w = torch.randn(rows, 32)
+        q[:, heads:] = 0
+        w[:, heads:] = 0
+        w[::257] = 0
+        w[1::3] = -w[1::3].abs()
+        k = torch.randn(keys + prefix, 128, dtype=torch.bfloat16).to(dtype)
+        if dtype == torch.float8_e4m3fn:
+            k = pack_index_keys(k, torch.ones(len(k)))
+        q = q.to(dtype)
+    ranges = ((prefix - 3, prefix), (keys - rows + 3, keys))
+
+    def select(h: int) -> Tensor:
+        return select_indices(
+            q[:, :h], k, w[:, :h], ratio=1, ranges=ranges, key_lengths=(prefix, keys)
+        )[0]
+
+    with _deterministic_training():
+        expected = select(32)
+        actual = select(heads)
+        replay = select(heads)
+        alone, _ = select_indices(
+            q[:3, :heads], k[:prefix], w[:3, :heads], ratio=1, ranges=ranges[:1]
+        )
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual, replay)
+    assert torch.equal(actual[:3], alone)
+    assert torch.equal(actual[257], torch.arange(512, device="cuda"))
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("heads", [4, 8])
+def test_small_indexer_packed_selection(heads: int) -> None:
+    # Small integer operands give exact scores and frequent ties. An empty
+    # first key prefix and a packed offset exercise compressed CP ranges.
+    torch.manual_seed(13)
+    q = torch.randint(-1, 2, (9, heads, 128), dtype=torch.bfloat16, device="cuda")
+    k = torch.randint(-1, 2, (517, 128), dtype=torch.bfloat16, device="cuda")
+    w = torch.randint(-1, 2, (9, heads), dtype=torch.bfloat16, device="cuda")
+    with _deterministic_training():
+        packed, _ = select_indices(
+            q,
+            k,
+            w,
+            ratio=2,
+            ranges=((0, 1), (0, 4), (1026, 1030)),
+            key_lengths=(0, 2, 515),
+        )
+        alone, _ = select_indices(q[5:], k[2:], w[5:], ratio=2, ranges=((1026, 1030),))
+    assert packed.dtype == torch.int32
+    assert packed[:5, :2].tolist() == [[-1, -1], [-1, -1], [0, -1], [0, -1], [0, 1]]
+    assert (packed[:5, 2:] == -1).all()
+    assert torch.equal(packed[5:], alone)
+    scores = ((q[5:].float() @ k[2:].float().T).relu_() * w[5:, :, None]).sum(1)
+    limits = torch.tensor([513, 514, 514, 515], device="cuda")
+    scores.masked_fill_(torch.arange(515, device="cuda") >= limits[:, None], -torch.inf)
+    expected = scores.argsort(descending=True, stable=True)[:, :512].sort().values
+    assert torch.equal(alone, expected)
 
 
 def test_candidate_blocks_and_short_cp_prefix() -> None:
@@ -21,7 +120,7 @@ def test_candidate_blocks_and_short_cp_prefix() -> None:
 
     # One row only sees a prefix. The other's last block must survive even
     # though every older block has a higher maximum.
-    low, high = -torch.inf, torch.inf
+    low, high = -torch.inf, torch.finfo(torch.float32).max
     scores = torch.tensor([[2, low, low, low, low], [4, 9, 5, 6, 1]])
     maxima = _block_scores(scores, torch.tensor([1, 5]), 2)
     assert maxima.tolist() == [[high, low, low], [9, 6, high]]
@@ -59,7 +158,7 @@ def test_two_level_index_selection() -> None:
             candidate_blocks=candidates,
         )
     assert candidates is not None
-    # A short prefix and a CP suffix with candidate pruning share a THD launch.
+    # A short prefix and a CP suffix share a pack with candidate pruning.
     packed_q, packed_k = torch.cat((q[:3], q)), torch.cat((k[:3], k))
     packed_w = torch.cat((weights[:3], weights))
     packed, blocks = select_indices(
@@ -74,6 +173,18 @@ def test_two_level_index_selection() -> None:
     assert blocks is not None and torch.equal(blocks[3:], candidates)
     assert torch.equal(packed[3:], source)
     assert packed[:3, :3].tolist() == [[0, -1, -1], [0, 1, -1], [0, 1, 2]]
+    assert (blocks[:3, 0] == 0).all() and (blocks[:3, 1:] == -1).all()
+    filtered, _ = select_indices(
+        packed_q,
+        packed_k,
+        -packed_w,
+        ratio=1,
+        ranges=((0, 3), (start, start + rows)),
+        key_lengths=(3, len(k)),
+        candidate_blocks=blocks,
+    )
+    assert torch.equal(filtered[:3], packed[:3])
+    assert torch.equal(filtered[3:], consumer)
 
     def top(scores: Tensor, count: int) -> Tensor:
         order = scores.argsort(descending=True, stable=True)
@@ -158,3 +269,31 @@ def test_packed_fp8_selection_breaks_ties_by_position() -> None:
     )
     # As key 128 becomes visible, key 126 wins the tie with key 127.
     assert picked.tolist() == [[0, 1], [1, 2], [0, -1], [126, 127], [126, 128]]
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("blocks", [2, 3])
+def test_source_topk_with_pinned_last_block(blocks: int) -> None:
+    # Identical strong keys in the first two blocks. The last block is
+    # pinned even though it has a lower score. With two block slots, the
+    # second token winner must come from outside the candidate list.
+    with torch.device("cuda"):
+        q = torch.ones(1, 32, 128, dtype=torch.bfloat16)
+        k = torch.zeros(15, 128, dtype=torch.bfloat16)
+        k[::4] = 1
+        k[-3:] = 0
+        weights = torch.ones(1, 32, dtype=torch.float32)
+    ids, candidates = select_indices(
+        q,
+        k,
+        weights,
+        ratio=1,
+        ranges=((14, 15),),
+        topk=2,
+        produce_candidates=True,
+        block_size=4,
+        topk_blocks=blocks,
+    )
+    assert ids.tolist() == [[0, 4]]
+    assert candidates is not None
+    assert candidates.tolist() == [[*range(blocks - 1), 3]]
