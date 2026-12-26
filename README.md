@@ -1,8 +1,8 @@
 # Loom
 
-Loom is a lightweight LLM training library for [Spindle](https://github.com/modal-labs/spindle) focused on multi-LoRA.
+Loom is a fast, lightweight training engine for LLM post-training.
 
-It's correctness-first and easy to configure. It also happens to be exceptionally fast compared to alternatives like Megatron, for large-scale training of modern MoE architectures.
+It supports supervised fine-tuning and reinforcement learning for large MoE models. Loom is designed around native precision, bitwise determinism, batch-invariance, and efficient multi-LoRA. It's simple and fast from experiment to production.
 
 <p align="center">
   <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
@@ -14,9 +14,9 @@ It's correctness-first and easy to configure. It also happens to be exceptionall
 ## Design principles
 
 - Only support FSDP, EP (MoonEP-style) and CP (AllGather-KV).
-- Training is bitwise deterministic, batch-invariant, and KL0-friendly. Use SR!
+- Training is bitwise deterministic, batch-invariant, and KL0-friendly. Use stochastic rounding.
 - Always LoRA-first. Run frozen base models at native precision.
-- Kernels should be fast by default, and unnecessary options can be removed.
+- Kernels should be fast by default, and unnecessary options should be removed.
 - Focus on Blackwell performance (B200/GB200, B300/GB300).
 
 ## Getting started
@@ -41,6 +41,9 @@ with Trainer(model) as trainer:
     trainer.optim_step(lr=1e-4, max_grad_norm=1.0)
     trainer.save_adapter("adapter")
 ```
+
+> [!NOTE]
+> If you're looking for something higher-level: try [Spindle](https://github.com/modal-labs/spindle), a full training solution that combines Loom and SGLang for distributed reinforcement learning.
 
 ### Supported models
 
