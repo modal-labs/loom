@@ -156,6 +156,36 @@ def test_hyper_connection_replay(trainable: bool, combine: bool) -> None:
         ).norm() < tolerance * expected.float().norm()
 
 
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize("trainable", [False, True])
+@_deterministic_training()
+def test_hyper_connection_fused_update(trainable: bool) -> None:
+    torch.manual_seed(334)
+    config = PRESETS["qwen4-35b-a3b"].config()
+    layer = HyperConnection(config).cuda().bfloat16().requires_grad_(trainable)
+    hidden, update, gates = [
+        torch.randn(1, 97, d, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        for d in (
+            config.hidden_size * config.hc_count,
+            config.hidden_size,
+            config.hc_count,
+        )
+    ]
+    weights = tuple(layer.parameters()) if trainable else ()
+    inputs = (hidden, update, gates, *weights)
+    grads = tuple(torch.randn_like(x) for x in (update, hidden, gates))
+
+    def run(fused: bool) -> tuple[Tensor, ...]:
+        outputs = (
+            layer(hidden, update, gates)
+            if fused
+            else layer(inject(hidden, update, gates))
+        )
+        return *outputs, *torch.autograd.grad(outputs, inputs, grads)
+
+    torch.testing.assert_close(run(True), run(False), atol=0, rtol=0)
+
+
 def _select(
     q: Tensor,
     keys: Tensor,
