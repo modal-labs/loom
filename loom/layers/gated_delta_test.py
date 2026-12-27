@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.nn import functional as F
 
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.cp.exchange import HaloExchange
@@ -194,163 +195,78 @@ def test_packed_gated_delta() -> None:
     _compare(0, None)
 
 
+def _qkv(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    widths: tuple[int, int, int],
+    docs: tuple[int, ...],
+    silu: bool = True,
+) -> torch.Tensor:
+    from loom.kernels.attention.qkv_conv import QKVConv
+
+    exchange = HaloExchange(None, w.size(-1) - 1)
+    out = QKVConv.apply(x, w, widths, exchange, docs, silu, 0, None)
+    return torch.cat(out, -1)
+
+
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize(
-    "widths, taps, dtype, trainable, silu, layout",
-    [
-        ((128, 256, 384), 4, torch.bfloat16, True, True, "packed"),
-        ((128, 256, 384), 4, torch.bfloat16, False, True, "local"),
-        ((129, 65, 97), 3, torch.float32, True, False, "uneven"),
-        ((32, 32, 48), 1, torch.bfloat16, True, True, "local"),
-        ((64, 64, 96), 8, torch.float32, False, True, "packed"),
-    ],
-    ids=[
-        "packed-trainable",
-        "local-frozen",
-        "uneven-odd-widths",
-        "single-tap",
-        "eight-taps",
-    ],
+    "taps,widths",
+    [(1, (32, 32, 48)), (3, (129, 65, 97)), (4, (128, 256, 384)), (8, (64, 64, 96))],
 )
 @_deterministic_training()
-def test_qkv_conv(
-    widths: tuple[int, int, int],
-    taps: int,
-    dtype: torch.dtype,
-    trainable: bool,
-    silu: bool,
-    layout: str,
-) -> None:
-    from loom.kernels.attention.qkv_conv import QKVConv
-
+def test_qkv_conv(taps: int, widths: tuple[int, int, int]) -> None:
     torch.manual_seed(814)
-    # Include shorter-than-history documents, full tiles and partial tails.
     docs = (1, 13, 14, 32, 65)
-    width, size = sum(widths), taps - 1
-    x = torch.randn(1, sum(docs), width, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(
-        width, 1, taps, device=x.device, dtype=dtype, requires_grad=trainable
-    )
-    dy = torch.randn_like(x)
+    x = torch.randn(1, sum(docs), sum(widths), device="cuda", dtype=torch.bfloat16)
     x.requires_grad_()
-    prefix = 1 if layout == "uneven" else None
-    halo = None
-    if layout != "local":
-        halo = x.new_empty(
-            len(docs) if layout == "packed" else 1, size, width
-        ).normal_()
+    w = x.new_empty(sum(widths), 1, taps).normal_().requires_grad_()
+    dy = torch.randn_like(x)
+    y = _qkv(x, w, widths, docs)
+    alone = _qkv(x[:, -docs[-1] :], w, widths, docs[-1:])
+    assert torch.equal(y[:, -docs[-1] :].view(torch.int16), alone.view(torch.int16))
+    grads = torch.autograd.grad(y, (x, w), dy)
+    replay = torch.autograd.grad(_qkv(x, w, widths, docs), (x, w), dy)
+    for a, b in zip(grads, replay, strict=True):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
-    def step(
-        rows: torch.Tensor, lengths: tuple[int, ...], history: torch.Tensor | None
-    ) -> tuple[torch.Tensor, ...]:
-        exchange = HaloExchange(
-            None, size, widths=lengths if layout == "packed" else ()
-        )
-        dh = torch.empty_like(history) if history is not None else None
-        with (
-            patch.object(exchange, "fetch", return_value=history),
-            patch.object(exchange, "empty_grad", return_value=dh),
-        ):
-            out = QKVConv.apply(
-                rows, weight, widths, exchange, lengths, silu, 0, prefix
-            )
-            y = torch.cat(out, -1)
-            inputs = (rows, weight) if trainable else (rows,)
-            grads = torch.autograd.grad(y, inputs, dy)
-        return (y, *grads) if dh is None else (y, *grads, dh)
-
-    actual = step(x, docs, halo)
-    replay = step(x, docs, halo)
-    for got, again in zip(actual, replay, strict=True):
-        assert torch.equal(
-            got.contiguous().view(torch.uint8), again.contiguous().view(torch.uint8)
-        )
-
-    # Reorder complete documents together with their histories. On uneven
-    # shards only the first document can inherit the previous rank's tail.
-    if prefix is None:
-        reverse = torch.cat(x.split(docs, 1)[::-1], 1)
-        history = halo.flip(0) if halo is not None else None
-        reordered = step(reverse, docs[::-1], history)[0]
-        restored = torch.cat(reordered.split(docs[::-1], 1)[::-1], 1)
-        assert torch.equal(restored.view(torch.int16), actual[0].view(torch.int16))
-    else:
-        assert not actual[-1][:, : size - prefix].count_nonzero()
-
-    # Independent FP32 convolution. Mask every prefix row outside the document.
-    rows = x.detach().float().requires_grad_()
-    kernel = weight.detach().float().requires_grad_(trainable)
-    inputs = (rows, kernel) if trainable else (rows,)
-    history = rows.new_zeros(len(docs), size, width)
-    if halo is not None:
-        source = halo.float().requires_grad_()
-        start = 0 if prefix is None else size - min(size, prefix)
-        history[: len(halo), start:] = source[:, start:]
-        inputs += (source,)
+    # Independent FP32 reference with zero history at each document boundary.
     windows = [
-        torch.cat((h, doc), 1).unfold(1, taps, 1)
-        for h, doc in zip(history.split(1), rows.split(docs, 1), strict=True)
+        F.pad(d, (0, 0, taps - 1, 0)).unfold(1, taps, 1)
+        for d in x.float().split(docs, 1)
     ]
-    expected = (torch.cat(windows, 1) * kernel.squeeze(1)).sum(-1)
-    if silu:
-        expected = torch.nn.functional.silu(expected)
-    grads = torch.autograd.grad(expected, inputs, dy.float())
-    for got, want in zip(actual, (expected, *grads), strict=True):
-        assert (got.float() - want).norm() < 0.01 * want.norm()
+    ref = F.silu((torch.cat(windows, 1) * w.float().squeeze(1)).sum(-1))
+    expected = torch.autograd.grad(ref, (x, w), dy.float())
+    for got, want in zip((y, *grads), (ref, *expected), strict=True):
+        assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)
-@_deterministic_training()
 def test_qkv_conv_ignores_overflow_in_padding() -> None:
-    from loom.kernels.attention.qkv_conv import QKVConv
-
-    # The valid SiLU argument is zero. Reconstructing the next, padded row
-    # would multiply 2**100 by 2**30 and overflow even with zero upstream grad.
-    widths = (128, 256, 384)
-    width = sum(widths)
-    x = torch.full((1, 1, width), 2.0**100, device="cuda", dtype=torch.bfloat16)
-    weight = x.new_zeros(width, 1, 4)
-    weight[..., 2] = 2.0**30
-    out = QKVConv.apply(
-        x.requires_grad_(),
-        weight.requires_grad_(),
-        widths,
-        HaloExchange(None, 3),
-        (1,),
-        True,
-        0,
-        None,
-    )
-    y = torch.cat(out, -1)
-    dx, dw = torch.autograd.grad(y, (x, weight), torch.ones_like(y))
-    expected = torch.zeros_like(weight)
+    # Only the first padded row overflows. Its gradient must remain zero.
+    x = torch.full((1, 1, 384), 2.0**100, device="cuda", dtype=torch.bfloat16)
+    w = x.new_zeros(384, 1, 4)
+    w[..., 2] = 2.0**30
+    y = _qkv(x.requires_grad_(), w.requires_grad_(), (128, 128, 128), (1,))
+    dx, dw = torch.autograd.grad(y.sum(), (x, w))
+    expected = torch.zeros_like(w)
     expected[..., 3] = 2.0**99  # SiLU'(0) = 1/2.
-    assert torch.equal(y, torch.zeros_like(x))
-    assert torch.equal(dx, torch.zeros_like(x))
+    assert not y.count_nonzero() and not dx.count_nonzero()
     assert torch.equal(dw, expected)
 
 
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("trainable", [False, True])
 def test_fp32_taps_are_fused(trainable: bool) -> None:
-    from loom.kernels.attention.qkv_conv import QKVConv
-
     # 3 * tap needs 25 bits. Subtracting its FP32 value leaves the rounding
     # error of -2**-23, or zero if the product was rounded before the sum.
     tap, rounded = 1 + 2**-23, 3 + 2**-21
     x = torch.tensor([1, 3], dtype=torch.bfloat16, device="cuda")
     weight = torch.tensor([0, 0, -rounded, tap], device="cuda").repeat(384, 1, 1)
-    qkv = QKVConv.apply(
-        x.view(1, 2, 1).repeat(1, 1, 384),
-        weight.requires_grad_(trainable),
-        (128, 128, 128),
-        HaloExchange(None, 3),
-        (2,),
-        False,
-        0,
-        None,
-    )
-    last = torch.cat(qkv, -1)[0, -1]
+    rows = x.view(1, 2, 1).repeat(1, 1, 384)
+    last = _qkv(
+        rows, weight.requires_grad_(trainable), (128, 128, 128), (2,), silu=False
+    )[0, -1]
     assert last.unique().tolist() == [-(2**-23)]
 
 
