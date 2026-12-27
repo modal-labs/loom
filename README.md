@@ -76,14 +76,14 @@ BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
 `TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
 projections and routed experts in MXFP8.
 
-We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](https://github.com/modal-labs/spindle). Across the last three checkpoints (steps 90, 95, and 100), pass@1 on SWE-bench Pro V2 Hard51 averaged **38.9% with full fine-tuning** and **33.0% with LoRA**. The base model scored 33.3%.
+We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](https://github.com/modal-labs/spindle). Across the last three checkpoints (steps 90, 95, and 100), pass@1 on SWE-Bench Pro V2 Hard51 averaged **38.9% with full fine-tuning** and **33.0% with LoRA**. The base model scored 33.3%.
 
 <p align="center">
   <img src=".github/assets/qwen-rl-100-steps.png" width="840" alt="Over 100 RL steps, the 10-step training pass rate rose from 37.5% to 52.5% for full fine-tuning and from 38.3% to 42.0% for LoRA. Hard51 pass@1 averaged 38.9% and 33.0% over the final three checkpoints. Sampler-to-trainer KL averaged 0.00424 and 0.00365 nats per generated token over the final ten steps."><br>
   <sup><em>Every five steps, we ran four attempts per Hard51 task. Faint lines show raw values.</em></sup>
 </p>
 
-Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at 7.38× Megatron-Core's throughput.
+Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at [7.38× Megatron-Core's throughput](https://github.com/modal-labs/loom/pull/182).
 
 ### Multiple LoRA adapters
 
