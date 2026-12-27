@@ -308,8 +308,9 @@ def test_saved_optimizer_state_resumes_fp32_masters(
         load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
     with pytest.raises(ValueError, match="requires the optimizer"):
         load_adapter(model, tmp_path, optimizer_state=True, **BASE)
-    with pytest.raises(TypeError, match="AdamW"):
-        save_adapter(model, tmp_path, optimizer=torch.optim.SGD(params), **BASE)
+    for cls in (torch.optim.Adam, torch.optim.SGD):
+        with pytest.raises(TypeError, match="AdamW"):
+            save_adapter(model, tmp_path, optimizer=cls(params), **BASE)
     assert all(torch.equal(p, b) for p, b in zip(params, before, strict=True))
     assert all(int(optimizer.state[p]["step"]) == 1 for p in params)
 

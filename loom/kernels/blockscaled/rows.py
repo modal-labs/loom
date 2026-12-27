@@ -244,7 +244,7 @@ def _cast_mxfp8(p: tuple, m: Int32, config: c.Constexpr, tiling: c.Constexpr) ->
                 inv = cute.make_rmem_tensor(8, Int32)
                 inv.fill(((254 - byte) << 7) * 0x10001)
                 # The fused SwiGLU backward uses the same 16-value counter order.
-                store_mxfp8(qout, out_idx, fp, inv, idx // 16, seed, stochastic)
+                store_mxfp8(qout, out_idx, fp, inv, idx, seed, stochastic)
                 if lane % 2 == 0:
                     view(sout, sf_offset(pm, col // 32, width // 32), 1)[0] = c.Uint8(
                         byte

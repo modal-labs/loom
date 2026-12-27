@@ -8,10 +8,10 @@ import cutlass as c
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
-from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
-from ..rounding import PHILOX_ROUNDS, RoundingKey, RoundingStream
+from ..rounding import RoundingKey, RoundingStream
+from ..sr_cute import round_to_fp8_sr
 from .common import dispatch, packed_max, packed_op, quant4, sf_offset, view
 
 if TYPE_CHECKING:
@@ -45,34 +45,26 @@ def store_mxfp8(
     offset: Int64,
     values: cute.Tensor,
     inverse: cute.Tensor,
-    counter: Int64,
+    logical_offset: Int64,
     seed: c.Uint64,
     sr: c.Constexpr,
 ) -> None:
-    codes = cute.make_rmem_tensor(4, Int32)
     if c.const_expr(sr):
-        words = philox(c.Uint64(counter), seed, n_rounds=PHILOX_ROUNDS)
         # E8M0 scaling is a power-of-two shift. Use packed BF16 operations
         # before the stochastic FP32-to-E4M3 conversion.
         scaled = cute.make_rmem_tensor(8, Int32)
         for j in c.range_constexpr(8):
             scaled[j] = packed_op("mul.rn.bf16x2 $0,$1,$2;", values[j], inverse[j])
-        x = cute.recast_tensor(scaled, c.BFloat16)
-        for j in c.range_constexpr(4):
-            i = 4 * j
-            codes[j] = cvt_f32x4_f8x4_rs(
-                Float32(x[i]),
-                Float32(x[i + 1]),
-                Float32(x[i + 2]),
-                Float32(x[i + 3]),
-                words[j],
-                "e4m3",
-            )
+        x = cute.make_rmem_tensor(16, Float32)
+        x.store(cute.recast_tensor(scaled, c.BFloat16).load().to(Float32))
+        codes = round_to_fp8_sr(x, seed, logical_offset)
     else:
+        packed = cute.make_rmem_tensor(4, Int32)
         for j in c.range_constexpr(4):
             i = j * 2
-            codes[j] = quant4(values[i], values[i + 1], inverse[i], inverse[i + 1])
-    cute.autovec_copy(cute.recast_tensor(codes, c.Float8E4M3FN), view(dst, offset, 16))
+            packed[j] = quant4(values[i], values[i + 1], inverse[i], inverse[i + 1])
+        codes = cute.recast_tensor(packed, c.Float8E4M3FN)
+    cute.autovec_copy(codes, view(dst, offset, 16))
 
 
 @cute.kernel
@@ -121,6 +113,8 @@ def _cast_activation(
     # Dense casts assign Philox words in row-major order across a wider
     # tile. Grouped casts always use 32x32 tiles, including the dummy rows.
     width = 128 if c.const_expr(experts == 0 and k % 128 == 0) else 32
+    # Keep the loop stride in whole Philox blocks so we only divide once.
+    counter_step = step * width // 16
     counter = Int64(0)
     seed = c.Uint64(0)
     if c.const_expr(sr):
@@ -162,7 +156,7 @@ def _cast_activation(
                     Int64(row + i * step) * k + col,
                     view(clean.iterator, i * 8, 8),
                     inv,
-                    counter + i * (step * width // 16),
+                    (counter + i * counter_step) * 16,
                     seed,
                     sr,
                 )
@@ -193,7 +187,7 @@ def _cast_activation(
                 (Int64(mb) * 32 + group + i * step) * k + col,
                 view(clean.iterator, i * 8, 8),
                 inv,
-                counter + i * (step * width // 16),
+                (counter + i * counter_step) * 16,
                 seed,
                 sr,
             )
