@@ -11,9 +11,10 @@ import torch.distributed.checkpoint as dcp
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
-from loom import MuonAdamWConfig, Parallelism
+from loom import Parallelism
 from loom._testing import run_cpu_workers
 from loom.models.moe import ExpertBank
+from loom.optimizer import MuonAdamW, MuonAdamWConfig
 from loom.train import training_optimizer
 from loom.training_state import TrainingState
 
@@ -135,7 +136,6 @@ def _cuda_worker(rank: int, store: str) -> None:
     from copy import deepcopy
 
     from loom.engine import _deterministic_training
-    from loom.optimizer import MuonAdamW
 
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)

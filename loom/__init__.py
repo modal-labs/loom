@@ -33,11 +33,9 @@ if TYPE_CHECKING:
     from .kernels.rounding import RoundingKey
     from .layers.lora_config import LoRAConfig
     from .loss import LossChunk, MicrobatchResult
-    from .optimizer import AdamWConfig, MuonAdamWConfig, OptimizerConfig
     from .train import LossReduction, Trainer, TrainingConfig
 
 __all__ = [
-    "AdamWConfig",
     "BlockScaledTensor",
     "DType",
     "IGNORE_INDEX",
@@ -47,8 +45,6 @@ __all__ = [
     "LossReduction",
     "Microbatch",
     "MicrobatchResult",
-    "MuonAdamWConfig",
-    "OptimizerConfig",
     "Trainer",
     "TrainingConfig",
     "Parallelism",
@@ -60,7 +56,6 @@ __all__ = [
 
 # Configuration and Modal launchers can import Loom without loading Torch.
 _LAZY_EXPORTS = {
-    "AdamWConfig": "optimizer",
     "BlockScaledTensor": "block_scaled_tensor",
     "LoRAConfig": "layers.lora_config",
     "LoRASnapshot": "checkpoint",
@@ -68,8 +63,6 @@ _LAZY_EXPORTS = {
     "LossReduction": "train",
     "Microbatch": "engine",
     "MicrobatchResult": "loss",
-    "MuonAdamWConfig": "optimizer",
-    "OptimizerConfig": "optimizer",
     "RoundingKey": "kernels.rounding",
     "Trainer": "train",
     "TrainingConfig": "train",
