@@ -20,7 +20,7 @@ from ._config import AdamWConfig, validate_offload_fraction
 from .sharding import OptimizerShard, buckets, gather_weights, local, refresh_weights
 
 
-def adam_state(
+def optimizer_state(
     param: Tensor,
     group: dict,
     *,
@@ -30,7 +30,7 @@ def adam_state(
     offload_optimizer_state: bool = False,
     moment_dtype: DType | None = None,
 ) -> dict[str, Tensor]:
-    """Allocate live Adam state or a dormant DCP destination with step -1."""
+    """Allocate per-parameter optimizer state or a DCP destination with step -1."""
     offload = offload_optimizer_state and param.is_cuda
     param_device = param.device
     device = param.device if staging is None else staging
@@ -295,7 +295,7 @@ class AdamW(torch.optim.AdamW):
                 initial = self.initial_masters.pop(p, None)
                 if initial is not None and self.discard_after_step:
                     initial = initial.clone()
-                self.state[p] = adam_state(
+                self.state[p] = optimizer_state(
                     self.state_parameter(p),
                     group,
                     master=self.needs_master(p),

@@ -38,7 +38,7 @@ from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .optimizer.adam import AdamW, adam_state, validate_checkpoint_optimizer
+from .optimizer.adam import AdamW, optimizer_state, validate_checkpoint_optimizer
 from .parallelism import ExpertParallel, expert_shards
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
@@ -321,7 +321,7 @@ def _adam_states(
             raise ValueError(f"The optimizer does not train {key}")
         master = isinstance(optimizer, AdamW) and optimizer.needs_master(param)
         if empty:
-            state = adam_state(
+            state = optimizer_state(
                 param,
                 groups[param],
                 master=master,
@@ -332,7 +332,7 @@ def _adam_states(
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.
             # Broadcast zeros from a scalar. Preserve the initial FP32 master.
-            state = adam_state(param.new_empty(()), groups[param], master=master)
+            state = optimizer_state(param.new_empty(()), groups[param], master=master)
             for name, value in state.items():
                 if name == "master":
                     state[name] = param.detach().float()

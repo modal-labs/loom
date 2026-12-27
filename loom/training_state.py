@@ -26,8 +26,8 @@ from .models.base import Model
 from .optimizer.accumulation import full_fine_tuning
 from .optimizer.adam import (
     AdamW,
-    adam_state,
     fresh_optimizer,
+    optimizer_state,
     validate_checkpoint_optimizer,
 )
 from .optimizer.muon import MuonAdamW
@@ -87,7 +87,7 @@ class TrainingState:
                     else param.device
                 )
                 entry.update(
-                    adam_state(
+                    optimizer_state(
                         param,
                         group,
                         master=master,
