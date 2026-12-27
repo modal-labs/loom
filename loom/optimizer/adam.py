@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, overload
 
 import torch
 from torch import Tensor
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.optim.adamw import adamw
 
 from ..host_memory import local_memory
-from ..kernels.adam import adamw_bf16_moments, moment_draws
+from ..kernels.rounding import RoundingDraws
 from ..numerics import DType
 from ._config import AdamWConfig, validate_offload_fraction
 from .sharding import OptimizerShard, buckets, gather_weights, local
@@ -120,7 +123,7 @@ class AdamW(torch.optim.AdamW):
                 if group["amsgrad"] or group["maximize"]:
                     raise ValueError("BF16 moments do not support amsgrad or maximize")
                 for p in group["params"]:
-                    self._draws[p] = moment_draws(
+                    self._draws[p] = _moment_draws(
                         self.state_parameter(p),
                         len(self._draws),
                         expert_offsets.get(p, 0),
@@ -282,10 +285,14 @@ class AdamW(torch.optim.AdamW):
         weights = stage("master") if "master" in states[0] else leaves
         steps = [state["step"] for state in states]
         if self.moment_dtype == DType.BF16:
+            if device.type == "cuda":
+                from ..kernels.adam import adamw_bf16_moments as update
+            else:
+                update = _adamw_bf16_cpu
             torch._foreach_add_(steps, 1)
             m, v = stage("exp_avg"), stage("exp_avg_sq")
             for i, p in enumerate(params):
-                adamw_bf16_moments(
+                update(
                     weights[i],
                     grads[i],
                     m[i],
@@ -381,3 +388,60 @@ class AdamW(torch.optim.AdamW):
         super().load_state_dict({**state_dict, "state": saved})
         for p, entry in restored.items():
             self.state[p].update(entry)
+
+
+def _moment_draws(
+    owner: Tensor, index: int, offset: int
+) -> tuple[int, int, tuple[int, ...]]:
+    """Shard placement and skipped leaves must not change another element's draws."""
+    key = (index + 1) << 32
+    # The caller supplies the start of the contiguous EP interval. Add the
+    # offsets of FSDP and optimizer shards within that interval.
+    if not isinstance(owner, DTensor):
+        return key, offset, ()
+    size, start = compute_local_shape_and_global_offset(
+        owner.shape, owner.device_mesh, owner.placements
+    )
+    strides = tuple(math.prod(owner.shape[i + 1 :]) for i in range(owner.ndim))
+    offset += sum(a * b for a, b in zip(start, strides, strict=True))
+    # Leading-axis shards occupy a contiguous interval of Philox counters.
+    return key, offset, () if size[1:] == owner.shape[1:] else strides
+
+
+def _adamw_bf16_cpu(
+    master: Tensor,
+    grad: Tensor,
+    m: Tensor,
+    v: Tensor,
+    step: Tensor,
+    draws: tuple[int, int, tuple[int, ...]],
+    scale: float | Tensor | None,
+    group: dict,
+) -> None:
+    """Apply the unrounded FP32 update before storing the next moments."""
+    if not master.numel():
+        return
+    key, offset, strides = draws
+    b1, b2 = group["betas"]
+    lr, eps = group["lr"], group["eps"]
+    decay = 1 - lr * group["weight_decay"]
+    scale = 1.0 if scale is None else scale
+    g = grad.float() * scale
+    avg = m.float().lerp_(g, 1 - b1)
+    sq = v.float().mul_(b2).addcmul_(g, g, value=1 - b2)
+    t = int(step.item())
+    denom = sq.sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
+    master.mul_(decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
+    rng = RoundingDraws(step, key)
+    if strides:
+        # Column shards skip the counters belonging to the other ranks.
+        span = 1 + sum((s - 1) * k for s, k in zip(master.shape, strides, strict=True))
+        words = rng.words((span,), offset=offset)
+        noise = words.as_strided(master.shape, strides)
+    else:
+        noise = rng.words(master.shape, offset=offset)
+    for out, value, bits in ((m, avg, noise & 0xFFFF), (v, sq, noise >> 16)):
+        raw = value.view(torch.int32)
+        rounded = (raw >> 16) + (bits < (raw & 0xFFFF))
+        rounded.masked_fill_(value.isnan(), 0x7FC0)
+        out.copy_(rounded.to(torch.int16).view(torch.bfloat16))
