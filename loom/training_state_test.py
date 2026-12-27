@@ -291,7 +291,7 @@ def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
     model = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
     model.register_parameter("tied", model.get_parameter("weight"))
     state = TrainingState(*training_optimizer(model, torch.device("cpu"), 1e-3))
-    model.weight.grad = torch.ones_like(model.weight)
+    model.weight.grad = torch.ones_like(model.weight, dtype=torch.float32)
     state.optimizer.step()  # The bias has no Adam state yet.
     master = state.optimizer.state[model.weight]["master"].clone()
     bias = model.bias.detach().clone()
@@ -330,7 +330,7 @@ def test_dcp_restores_fractional_offload(tmp_path: Path) -> None:
 
     def step(job: TrainingState) -> dict:
         for p in job.model.parameters():
-            p.grad = torch.ones_like(p)
+            p.grad = torch.ones_like(p, dtype=torch.float32)
         job.optimizer.step()
         return job.optimizer.state_dict()
 

@@ -106,7 +106,9 @@ def _parameter_policies(
         else:
             storage = DType.from_torch(param.dtype)
             compute = backward = DType.from_torch(dtype)
-        gradient = storage if param.requires_grad else None
+        gradient = None
+        if param.requires_grad:
+            gradient = DType.FP32 if full else storage
         gathered = parallelism.fsdp > 1 and param not in local
         degree = (
             parallelism.fsdp if gathered else parallelism.ep if param in sharded else 1

@@ -11,7 +11,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     ReduceScatter,
 )
 
-from .kernels.bf16_grad import accumulate_bf16, reduce_bf16
+from .kernels.bf16_grad import pack_bf16, reduce_bf16
 from .kernels.mxfp8_wire import pack_mxfp8, reduce_mxfp8, wire_bytes
 from .kernels.rounding import RoundingKey, RoundingStream
 from .numerics import DType
@@ -71,8 +71,8 @@ class AllToAllReduceScatter(DefaultAllocMixin, ReduceScatter):
                 if self.dtype == DType.MXFP8:
                     part = pack_mxfp8(part, key=key)
                 else:
-                    part = accumulate_bf16(
-                        part, None, key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
+                    part = pack_bf16(
+                        part, key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
                     )
             pieces.append(part.view(torch.uint8))
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)

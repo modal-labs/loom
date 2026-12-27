@@ -35,8 +35,6 @@ class RoundingStream(IntEnum):
     EXPERT_DY = 0x11  # Cast expert projection output gradients to MXFP8.
     LINEAR_DY = 0x12  # Cast dense projection output gradients to MXFP8.
     GRAD_REDUCE_SCATTER = 0x20  # Pack gradients for FSDP or ZeRO-1.
-    GRAD_ACCUMULATION = 0x30  # Round the accumulated gradient to BF16 per microbatch.
-    REPLICA_AVERAGE = 0x31  # Round ZeRO-1 replica averages to BF16.
 
 
 if triton is not None:
@@ -140,7 +138,6 @@ class _SeedInput:
     """Graph input shared by all sites, including hooks on autograd workers."""
 
     value: Tensor
-    replicas: tuple[dist.ProcessGroup, RoundingKey] | None = None
 
 
 class RoundingKey:
@@ -178,15 +175,6 @@ class RoundingKey:
             seed = torch.empty_like(seed)
         dist.broadcast(seed, group=group, group_src=source)
 
-    def share_replica_seed(self, group: dist.ProcessGroup) -> None:
-        # A shard averaged over replicas must round identically on each one.
-        key = RoundingKey(0, self.device, rank=dist.get_global_rank(group, 0))
-        self._input.replicas = group, key
-
-    @property
-    def reduced(self) -> RoundingKey:
-        return self._input.replicas[1] if self._input.replicas else self
-
     def site(self, name: str) -> RoundingKey:
         child = copy(self)
         child._name = f"{self._name}/{name}"
@@ -213,7 +201,3 @@ def bind_rounding_seed(model: nn.Module, seed: int | None) -> None:
         return
     value = key._input.value
     value.fill_(randbits(64) if seed is None else seed)
-    if (shared := key._input.replicas) is not None:
-        group, reduced = shared
-        shared_seed = reduced._input.value.copy_(value)
-        dist.broadcast(shared_seed.view(torch.int64), group=group, group_src=0)

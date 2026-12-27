@@ -52,7 +52,8 @@ def test_training_precision_is_independent_of_storage_and_transport(
         "mlp.experts.down_proj",
     ):
         policy = policies[prefix + name]
-        assert policy.storage == policy.gradient == DType.BF16
+        assert policy.storage == DType.BF16
+        assert policy.gradient == DType.FP32
         assert policy.forward_all_gather == DType.BF16
         assert policy.gradient_reduce_scatter == DType.FP32
         assert policy.gradient_all_reduce is None

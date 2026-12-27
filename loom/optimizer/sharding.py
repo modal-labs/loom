@@ -11,8 +11,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
-from ..kernels.bf16_grad import accumulate_bf16
-from ..kernels.rounding import RoundingKey, RoundingStream, model_rounding_key
+from ..kernels.rounding import RoundingKey, model_rounding_key
 from ..numerics import DType
 
 
@@ -113,7 +112,7 @@ def optimizer_shards(
         )
         reduce_dtype = compressed.get(p, DType.FP32)
         key = None
-        if p.dtype == torch.bfloat16 or reduce_dtype != DType.FP32:
+        if reduce_dtype != DType.FP32:
             key = model_rounding_key(model).site(f"zero:{names[p]}")
         shards[p] = OptimizerShard(mesh, group, dim, start, length, key, reduce_dtype)
     return shards
@@ -159,15 +158,6 @@ def _direct(tensors: list[Tensor], n: int) -> bool:
     )
 
 
-def _unpack_gradient(part: Tensor, target: Tensor, key: RoundingKey | None) -> Tensor:
-    # The replica average has its own stream, separate from local accumulation.
-    value = part[: target.numel()].view_as(target)
-    if target.dtype != torch.bfloat16:
-        return value
-    assert key is not None
-    return accumulate_bf16(value, None, key.draws(RoundingStream.REPLICA_AVERAGE))
-
-
 def reduce_scatter_gradients(
     params: list[Tensor],
     shards: dict[Tensor, OptimizerShard],
@@ -208,10 +198,8 @@ def reduce_scatter_gradients(
         torch._foreach_copy_(
             targets,
             [
-                _unpack_gradient(part, t, key)
-                for part, t, key in zip(
-                    reduced.split(widths), targets, keys, strict=True
-                )
+                part[: t.numel()].view_as(t)
+                for part, t in zip(reduced.split(widths), targets, strict=True)
             ],
         )
         del packed, reduced

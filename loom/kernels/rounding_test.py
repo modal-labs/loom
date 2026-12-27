@@ -27,7 +27,7 @@ def test_microbatch_rounding_is_stateless() -> None:
         for op in RoundingStream
     }
     assert len(ids) == 4 * len(RoundingStream)
-    draws = key.site("layer.1").draws(RoundingStream.GRAD_ACCUMULATION)
+    draws = key.site("layer.1").draws(RoundingStream.GRAD_REDUCE_SCATTER)
     bind_rounding_seed(model, 2**64 - 1)
     expected = draws.uniform((127,))
     assert torch.equal(draws.uniform((4, 3), offset=7), expected[7:19].view(4, 3))

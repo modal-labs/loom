@@ -144,6 +144,7 @@ def test_provider_can_declare_fp32_compute_with_bf16_storage() -> None:
     model = torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
     setattr(model, "weight_operand_dtypes", {"weight": torch.float32})
     policy = configure_parameter_numerics(model)["weight"]
-    assert policy.storage == policy.gradient == DType.BF16
+    assert policy.storage == DType.BF16
+    assert policy.gradient == DType.FP32
     assert policy.master == DType.FP32
     assert policy.forward == policy.backward == DType.FP32
