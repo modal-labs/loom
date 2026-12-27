@@ -1,4 +1,4 @@
-"""Benchmark AdamW updates over a fixed set of microbatches."""
+"""Benchmark optimizer updates over a fixed set of microbatches."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
 from .numerics import DType
+from .optimizer import AdamW
 from .parallelism import ContextLayout, expert_shards
 from .token_file import (
     RaggedRows,
@@ -648,7 +649,7 @@ def _benchmark(
         ]
 
     host = host_fingerprint()
-    # Benchmark warmup advances AdamW so timed steps use steady-state buffers.
+    # Benchmark warmup advances the optimizer so timed steps use steady-state buffers.
     for step in range(args.warmup):
         sft_step(trainer, step_batches(step))
     if world_size > 1:
@@ -815,7 +816,8 @@ def _benchmark(
         "offload_optimizer_state": config.offload_optimizer_state,
         "optimizer": type(config.optimizer).__name__,
         "optimizer_moments": args.optimizer_moments,
-        "fused_optimizer": device.type == "cuda",
+        "fused_optimizer": isinstance(config.optimizer, AdamW)
+        and device.type == "cuda",
         "lr": args.lr,
         "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},
         "torch": str(torch.__version__),

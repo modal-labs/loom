@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
@@ -21,7 +22,7 @@ def local(tensor: Tensor) -> Tensor:
 
 @dataclass(frozen=True)
 class OptimizerShard:
-    """The last mesh axis splits the local compute weight for AdamW."""
+    """The last mesh axis splits the local compute weight for the optimizer."""
 
     mesh: DeviceMesh
     group: dist.ProcessGroup
@@ -44,6 +45,18 @@ class OptimizerShard:
             shape=param.shape,
             stride=param.stride(),
         )
+
+
+def _largest_shard_shape(p: Tensor) -> list[int]:
+    """Use the same upper bound for every rank of an uneven FSDP mesh."""
+    shape = list(p.shape)
+    if isinstance(p, DTensor):
+        for axis, placement in enumerate(p.placements):
+            if isinstance(placement, Shard):
+                n = p.device_mesh.size(axis)
+                dim = placement.dim
+                shape[dim] = (shape[dim] + n - 1) // n
+    return shape
 
 
 def optimizer_shards(
@@ -94,13 +107,7 @@ def optimizer_shards(
 
         # A small expert bank can have fewer experts than replicas. Split
         # projection rows instead. Pick the same dimension on uneven FSDP ranks.
-        shape = list(p.shape)
-        if isinstance(p, DTensor):
-            placement = p.placements[-1]
-            assert isinstance(placement, Shard)
-            shape[placement.dim] = (
-                shape[placement.dim] + mesh.size(0) - 1
-            ) // mesh.size(0)
+        shape = _largest_shard_shape(p)
         n = mesh.size(-1)
         dim = next(
             (i for i, size in enumerate(shape) if size and size % n == 0),
@@ -134,8 +141,9 @@ def buckets(
         group = shard.group if shard is not None else None
         key = group, p.dtype, shard.reduce_dtype if shard else None
         batch, size = pending.get(key, ([], 0))
-        # The FP32 reduction can be twice as large as the compute weight.
-        nbytes = local(p).numel() * 4
+        # Charge FP32 bytes. A smaller last shard must not delay a bucket
+        # flush and reorder Muon collectives relative to a different dtype.
+        nbytes = math.prod(_largest_shard_shape(p)) * 4
         if batch and size + nbytes > limit:
             yield group, batch
             batch, size = [], 0

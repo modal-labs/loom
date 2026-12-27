@@ -243,7 +243,7 @@ Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This fo
 
 EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
-For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
+For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and optimizer state across both hosts while keeping compute weights local to each host.
 
 FSDP and ZeRO-1 reduce gradients in FP32 by default. Set `--fsdp-reduce-scatter` to `bf16_a2a` or `mxfp8_a2a` to stochastically round matrix gradients for all-to-all exchange and sum them in FP32.
 
@@ -270,8 +270,9 @@ Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including
 
 `AdamW()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamW(moment_dtype=DType.BF16))` or `--optimizer-moments bf16` to stochastically round both moments after each FP32 update. This saves four bytes per parameter. LoRA requires FP32 moments.
 
-`--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
-moments in pinned host memory between steps. LoRA offloads only moments.
+For full fine-tuning, `TrainingConfig(optimizer=MuonAdamW())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon scales each matrix update to match AdamW's RMS and keeps one FP32 momentum buffer. AdamW moments also stay in FP32.
+
+`--offload-optimizer-state 0.5` keeps about half the FP32 masters and optimizer buffers in pinned host memory between steps. LoRA offloads only moments.
 The default is `0`. The bare flag means `1`.
 
 ### Mixture of experts

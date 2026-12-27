@@ -14,6 +14,7 @@ from ..host_memory import local_memory
 from ..kernels.adam import adamw_bf16_moments, moment_draws
 from ..numerics import DType
 from ._config import validate_offload_fraction
+from .muon import muon_buckets, muon_update
 from .sharding import OptimizerShard, buckets, gather_weights, local
 
 
@@ -41,8 +42,8 @@ def adam_state(
             (), 0 if staging is None else -1, dtype=step_dtype, device=step_device
         )
     }
-    names = ["exp_avg", "exp_avg_sq"]
-    if group["amsgrad"]:
+    names = ["momentum_buffer"] if group.get("muon") else ["exp_avg", "exp_avg_sq"]
+    if not group.get("muon") and group["amsgrad"]:
         names.append("max_exp_avg_sq")
     with local_memory(param_device) if offload else nullcontext():
         if master:
@@ -152,7 +153,7 @@ class MasterAdamW(torch.optim.AdamW):
                 shard = self.shards.get(p) if self.shards else None
                 weight = shard.view(p) if shard else local(p)
                 master = self.needs_master(p)
-                moments = 3 if group["amsgrad"] else 2
+                moments = 1 if group.get("muon") else 2 + int(group["amsgrad"])
                 item = (
                     2
                     if self.moment_dtype == DType.BF16
@@ -204,7 +205,8 @@ class MasterAdamW(torch.optim.AdamW):
                     )
                 active = [p for p in group["params"] if p.grad is not None]
                 # Bound staging to a bucket or one large leaf.
-                for replicas, params in buckets(active, self.shards):
+                batch = muon_buckets if group.get("muon") else buckets
+                for replicas, params in batch(active, self.shards):
                     copies = self._update(group, params)
                     if self.discard_after_step:
                         # A one-step warmup only needs one bucket of moments.
@@ -283,16 +285,25 @@ class MasterAdamW(torch.optim.AdamW):
             shard = self.shards.get(p) if self.shards else None
             leaves.append(shard.view(p) if shard else local(p))
             grad = shard.view(grad) if shard else local(grad)
-            grads.append(
-                grad
-                if self.moment_dtype == DType.BF16
-                else grad.to(states[-1]["exp_avg"].dtype)
-            )
+            grads.append(grad.to(torch.float32 if self.needs_master(p) else p.dtype))
 
-        # All arithmetic is pointwise on the local shard. Keep DTensors in
-        # optimizer.state so DCP can redistribute the master and both moments.
+        # Keep DTensors in optimizer.state for DCP resharding.
         weights = stage("master") if "master" in states[0] else leaves
-        if self.moment_dtype == DType.BF16:
+        if group.get("muon"):
+            if self.gradient_multiplier is not None:
+                torch._foreach_mul_(grads, self.gradient_multiplier)
+            muon_update(
+                params,
+                weights,
+                grads,
+                stage("momentum_buffer"),
+                self.shards,
+                gate_up=group["muon"] == "gate_up",
+                lr=group["lr"],
+                weight_decay=group["weight_decay"],
+            )
+            torch._foreach_add_([s["step"] for s in states], 1)
+        elif self.moment_dtype == DType.BF16:
             steps = [s["step"] for s in states]
             torch._foreach_add_(steps, 1)
             for p, weight, grad, m, v, step in zip(
@@ -370,6 +381,8 @@ class MasterAdamW(torch.optim.AdamW):
         for group, source in zip(
             self.param_groups, state_dict["param_groups"], strict=True
         ):
+            if group.get("muon") != source.get("muon"):
+                raise ValueError("Incompatible Muon and AdamW checkpoint groups")
             for p, key in zip(group["params"], source["params"], strict=True):
                 entry = saved.get(key)
                 master = self.needs_master(p)

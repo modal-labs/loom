@@ -1,0 +1,187 @@
+"""Muon for hidden projections, with AdamW-matched learning rate scaling."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from itertools import batched
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+from torch.distributed.tensor import DTensor, Replicate, Shard
+
+from .sharding import OptimizerShard, buckets
+
+
+def muon_groups(model: nn.Module, groups: list[dict]) -> list[dict]:
+    """Keep embeddings, the language model head and auxiliary parameters on AdamW."""
+    from ..models.moe import ExpertBank
+
+    head = getattr(model, "lm_head", None)
+    # Tied weights can also appear on a hidden projection.
+    excluded = {m.weight for m in model.modules() if isinstance(m, nn.Embedding)}
+    if isinstance(head, nn.Linear):
+        excluded.add(head.weight)
+    matrices: dict[Tensor, str] = {}
+    for module in model.modules():
+        if isinstance(module, nn.Linear) and module.weight not in excluded:
+            matrices[module.weight] = "matrix"
+        elif isinstance(module, ExpertBank):
+            if hasattr(module, "gate_up_proj"):
+                matrices[module.gate_up_proj] = (
+                    "gate_up" if module.activation.gated else "matrix"
+                )
+            else:
+                matrices[module.gate_proj] = matrices[module.up_proj] = "matrix"
+            matrices[module.down_proj] = "matrix"
+
+    # Preserve the distinction between dense, EP and local parameters. Group
+    # order must also be stable across checkpoint resharding.
+    result = []
+    for group in groups:
+        for kind in (None, "matrix", "gate_up"):
+            params = [p for p in group["params"] if matrices.get(p) == kind]
+            if params:
+                result.append(dict(group, params=params, muon=kind or ""))
+    return result
+
+
+def _orthogonalize(x: Tensor) -> Tensor:
+    """Five quintic Newton-Schulz steps, separately for each matrix."""
+    tall = x.size(-2) > x.size(-1)
+    if tall:
+        x = x.mT
+    x = x / torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True).clamp_min_(1e-7)
+    for _ in range(5):
+        gram = x @ x.mT
+        poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
+        x = torch.baddbmm(x, poly, x, beta=3.4445)
+    return x.mT if tall else x
+
+
+def _direction(x: Tensor, gate_up: bool) -> Tensor:
+    # Each expert has its own matrix. Loom stores the gate and up projections
+    # in alternating rows, which must be separated before normalization.
+    if gate_up:
+        gate, up = x[:, 0::2], x[:, 1::2]
+        result = torch.empty_like(x)
+        result[:, 0::2] = _orthogonalize(gate)
+        result[:, 1::2] = _orthogonalize(up)
+        return result
+    return (
+        _orthogonalize(x.unsqueeze(0)).squeeze(0) if x.ndim == 2 else _orthogonalize(x)
+    )
+
+
+def _local_direction(x: Tensor, owner: Tensor, gate_up: bool) -> Tensor:
+    if not isinstance(owner, DTensor):
+        return _direction(x, gate_up)
+    # EP and sharding over whole experts leave the last two axes intact.
+    # Gather only the BF16 Nesterov direction along axes that split a matrix.
+    placements = tuple(
+        Replicate() if isinstance(p, Shard) and p.dim >= owner.ndim - 2 else p
+        for p in owner.placements
+    )
+    if placements == owner.placements:
+        return _direction(x, gate_up)
+    mesh = owner.device_mesh
+    shape = owner.shape
+    stride = owner.stride()
+    partial = DTensor.from_local(
+        x.contiguous(), mesh, owner.placements, shape=shape, stride=stride
+    )
+    whole = partial.redistribute(placements=placements).to_local()
+    update = DTensor.from_local(
+        _direction(whole, gate_up).contiguous(),
+        mesh,
+        placements,
+        shape=shape,
+        stride=stride,
+    )
+    return update.redistribute(placements=owner.placements).to_local()
+
+
+def _even_rows(p: Tensor, shards: dict[Tensor, OptimizerShard] | None) -> bool:
+    return (
+        isinstance(p, DTensor)
+        and p.ndim == 2
+        and p.placements == (Shard(0),)
+        and p.size(0) % p.device_mesh.size() == 0
+        and (not shards or p not in shards)
+    )
+
+
+def muon_buckets(
+    params: list[Tensor], shards: dict[Tensor, OptimizerShard] | None
+) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
+    """Group even FSDP row shards by shape for parallel orthogonalization."""
+    groups = {}
+    other = []
+    for p in params:
+        if isinstance(p, DTensor) and _even_rows(p, shards):
+            groups.setdefault((p.device_mesh, p.shape, p.dtype), []).append(p)
+        else:
+            other.append(p)
+    for (mesh, _, _), matrices in groups.items():
+        # At most one full matrix per rank. The stacked local shards take
+        # at most the space of a single full matrix too.
+        for batch in batched(matrices, mesh.size()):
+            yield None, list(batch)
+    yield from buckets(other, shards)
+
+
+def _exchange(x: Tensor, group: dist.ProcessGroup) -> Tensor:
+    """Send matrix i to rank i, then return its update to the original owners."""
+    count, rows, cols = x.shape
+    world = group.size()
+    owns_matrix = group.rank() < count
+    send = [1] * count + [0] * (world - count)
+    recv = [int(owns_matrix)] * world
+    parts = x.new_empty((sum(recv), rows, cols))
+    dist.all_to_all_single(parts, x, recv, send, group)
+    if owns_matrix:
+        whole = parts.view(1, world * rows, cols)
+        parts = _orthogonalize(whole).contiguous().view_as(parts)
+    dist.all_to_all_single(x, parts, send, recv, group)
+    return x
+
+
+def muon_update(
+    params: list[Tensor],
+    weights: list[Tensor],
+    grads: list[Tensor],
+    momenta: list[Tensor],
+    shards: dict[Tensor, OptimizerShard] | None,
+    *,
+    gate_up: bool,
+    lr: float,
+    weight_decay: float,
+) -> None:
+    """Update the owned FP32 shards. Only orthogonalization uses BF16."""
+    torch._foreach_lerp_(momenta, grads, 1 - 0.95)
+    first = params[0]
+    if isinstance(first, DTensor) and _even_rows(first, shards):
+        directions = torch.stack(
+            [
+                grad.lerp(buf, 0.95).bfloat16()
+                for grad, buf in zip(grads, momenta, strict=True)
+            ]
+        )
+        updates = _exchange(directions, first.device_mesh.get_group())
+        scale = 0.2 * math.sqrt(max(first.shape))
+        torch._foreach_mul_(weights, 1 - lr * weight_decay)
+        torch._foreach_add_(weights, updates.unbind(), alpha=-lr * scale)
+        return
+
+    for p, weight, grad, buf in zip(params, weights, grads, momenta, strict=True):
+        shard = shards.get(p) if shards else None
+        owner = shard.parameter(p) if shard else p
+        x = grad.lerp(buf, 0.95).bfloat16()
+        update = _local_direction(x, owner, gate_up)
+        rows, cols = p.shape[-2:]
+        if gate_up:
+            rows //= 2
+        # Moonlight RMS matching uses the logical shape, not the local shard.
+        scale = 0.2 * math.sqrt(max(rows, cols))
+        weight.mul_(1 - lr * weight_decay).add_(update, alpha=-lr * scale)

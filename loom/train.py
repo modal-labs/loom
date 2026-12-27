@@ -41,7 +41,7 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import AdamW, validate_offload_fraction
+from .optimizer._config import AdamW, MuonAdamW, validate_offload_fraction
 from .optimizer.adam import MasterAdamW
 from .parallelism import (
     ExpertParallel,
@@ -111,7 +111,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    optimizer: AdamW = AdamW()
+    optimizer: AdamW | MuonAdamW = AdamW()
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
@@ -125,8 +125,8 @@ class TrainingConfig:
             and self.expert_grad_rounding != "stochastic"
         ):
             raise ValueError("MXFP8 training uses stochastic rounding")
-        if not isinstance(self.optimizer, AdamW):
-            raise TypeError("optimizer must be an AdamW configuration")
+        if not isinstance(self.optimizer, (AdamW, MuonAdamW)):
+            raise TypeError("optimizer must be AdamW() or MuonAdamW()")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -716,7 +716,7 @@ class Trainer:
             for i in metrics.skipped_slots:
                 del active[i]
 
-            # AdamW skips leaves with grad=None, including weight decay and the
+            # The optimizer skips leaves with grad=None, including weight decay and the
             # step counter. Keep the same optimizer groups for schedulers and DCP.
             held = [
                 (p, p.grad)
@@ -956,7 +956,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    optimizer: AdamW = AdamW(),
+    optimizer: AdamW | MuonAdamW = AdamW(),
     offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas and initialize the requested optimizer."""
@@ -970,13 +970,18 @@ def training_optimizer(
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
-    if not isinstance(optimizer, AdamW):
-        raise TypeError("optimizer must be an AdamW configuration")
-    moment_dtype = optimizer.moment_dtype
-    if not full and moment_dtype != DType.FP32:
-        raise ValueError(
-            "BF16 optimizer moments require full fine-tuning (lora_rank=0)"
-        )
+    if isinstance(optimizer, MuonAdamW):
+        if not full:
+            raise ValueError("MuonAdamW requires full fine-tuning (lora_rank=0)")
+        moment_dtype = DType.FP32
+    elif isinstance(optimizer, AdamW):
+        moment_dtype = optimizer.moment_dtype
+        if not full and moment_dtype != DType.FP32:
+            raise ValueError(
+                "BF16 optimizer moments require full fine-tuning (lora_rank=0)"
+            )
+    else:
+        raise TypeError("optimizer must be AdamW() or MuonAdamW()")
     configured = getattr(model, "loom_parallelism", None)
     layout = (
         parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
@@ -1019,8 +1024,13 @@ def training_optimizer(
     shards = None
     if full:
         shards = optimizer_shards(model, params, owners, compressed_gradients(model))
+    if isinstance(optimizer, MuonAdamW):
+        from .optimizer.muon import muon_groups
+
+        groups = muon_groups(model, groups)
     if (
-        moment_dtype == DType.BF16
+        isinstance(optimizer, MuonAdamW)
+        or moment_dtype == DType.BF16
         or shards
         or (cuda and offload_optimizer_state)
         or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
@@ -1071,7 +1081,7 @@ def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
 def temporary_update(
     model: nn.Module, optimizer: torch.optim.AdamW
 ) -> Generator[torch.optim.AdamW]:
-    """Run one warmup or trace step without changing weights, AdamW state or RNG."""
+    """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
         for group in optimizer.param_groups

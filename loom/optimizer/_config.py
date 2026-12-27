@@ -19,6 +19,14 @@ class AdamW:
             raise ValueError("AdamW moments must be fp32 or bf16")
 
 
+@dataclass(frozen=True, kw_only=True)
+class MuonAdamW:
+    """RMS-matched Muon for hidden matrices and AdamW for all other weights.
+
+    Full fine-tuning only. Both updates use one learning rate and FP32 state.
+    """
+
+
 def validate_offload_fraction(value: float) -> float:
     """Validate the target fraction of optimizer state to offload.
 

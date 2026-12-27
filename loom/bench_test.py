@@ -129,6 +129,11 @@ def test_phase_trace_cli_passes_real_lengths(
             ["--optimizer-moments", "bf16"],
             "--optimizer-moments bf16 requires --lora-rank 0",
         ),
+        (["--optimizer", "muon"], "--optimizer muon requires --lora-rank 0"),
+        (
+            ["--optimizer", "muon", "--lora-rank", "0", "--optimizer-moments", "bf16"],
+            "only supports FP32 moments",
+        ),
         (["--offload-optimizer-state", "false"], "fraction between 0 and 1"),
         (["--offload-optimizer-state", "1.1"], "fraction between 0 and 1"),
         (["--offload-optimizer-state", "nan"], "fraction between 0 and 1"),
@@ -225,9 +230,16 @@ def test_head_chunk_size_for_full_and_adapter_training(
         bench.parse_args()
 
 
+@pytest.mark.parametrize(
+    ("options", "name", "dtype"),
+    [
+        ("--optimizer-moments bf16", "AdamW", "bf16"),
+        ("--optimizer muon", "MuonAdamW", "fp32"),
+    ],
+)
 @use_small_gpt_oss()
 def test_full_finetuning_optimizer_cli(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, options: str, name: str, dtype: str
 ) -> None:
     from loom import bench
 
@@ -235,15 +247,16 @@ def test_full_finetuning_optimizer_cli(
     command = [
         "bench",
         *"--model gpt-oss-20b --lora-rank 0 --dtype fp32 --seq-len 7".split(),
-        *"--microbatches 1 --warmup 0 --steps 2 --optimizer-moments bf16".split(),
+        *"--microbatches 1 --warmup 0 --steps 2".split(),
+        *options.split(),
         "--output",
         str(output),
     ]
     monkeypatch.setattr(sys, "argv", command)
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(output.read_text())
-    assert report["optimizer"] == "AdamW"
-    assert report["optimizer_moments"] == "bf16"
+    assert report["optimizer"] == name
+    assert report["optimizer_moments"] == dtype
     assert report["lr"] == 1e-5
 
 
