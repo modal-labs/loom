@@ -164,7 +164,7 @@ def _run_steps(
                         requested_moe_cuda_graph_max_tokens=config.moe_cuda_graph_max_tokens,
                         activation_checkpointing=args.activation_checkpointing,
                         optimizer=type(config.optimizer).__name__,
-                        optimizer_moments=args.optimizer_moments,
+                        optimizer_moment_dtype=args.optimizer_moment_dtype,
                         offload_optimizer_state=config.offload_optimizer_state,
                         **precision_metrics,
                         **metrics,

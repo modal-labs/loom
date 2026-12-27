@@ -126,12 +126,19 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--global-batch-tokens", "1024"], "--token-file"),
         (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
         (
-            ["--optimizer-moments", "bf16"],
-            "--optimizer-moments bf16 requires --lora-rank 0",
+            ["--optimizer-moment-dtype", "bf16"],
+            "--optimizer-moment-dtype bf16 requires --lora-rank 0",
         ),
         (["--optimizer", "muon"], "--optimizer muon requires --lora-rank 0"),
         (
-            ["--optimizer", "muon", "--lora-rank", "0", "--optimizer-moments", "bf16"],
+            [
+                "--optimizer",
+                "muon",
+                "--lora-rank",
+                "0",
+                "--optimizer-moment-dtype",
+                "bf16",
+            ],
             "only supports FP32 moments",
         ),
         (["--offload-optimizer-state", "false"], "fraction between 0 and 1"),
@@ -233,7 +240,7 @@ def test_head_chunk_size_for_full_and_adapter_training(
 @pytest.mark.parametrize(
     ("options", "name", "dtype"),
     [
-        ("--optimizer-moments bf16", "AdamW", "bf16"),
+        ("--optimizer-moment-dtype bf16", "AdamW", "bf16"),
         ("--optimizer muon", "MuonAdamW", "fp32"),
     ],
 )
@@ -256,7 +263,7 @@ def test_full_finetuning_optimizer_cli(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(output.read_text())
     assert report["optimizer"] == name
-    assert report["optimizer_moments"] == dtype
+    assert report["optimizer_moment_dtype"] == dtype
     assert report["lr"] == 1e-5
 
 
@@ -287,7 +294,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
     assert baseline["optimizer"] == "AdamW"
-    assert baseline["optimizer_moments"] == "fp32"
+    assert baseline["optimizer_moment_dtype"] == "fp32"
     assert baseline["offload_optimizer_state"] == 0.0
     assert (
         baseline["lora_adapters"]

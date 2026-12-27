@@ -46,7 +46,7 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
         [
             "--fsdp",
             str(fsdp),
-            *(["--fsdp-reduce-scatter", "mxfp8_a2a"] if fsdp > 1 else []),
+            *(["--fsdp-reduce-scatter", "bf16_a2a"] if fsdp > 1 else []),
             "--model",
             "gpt-oss-20b",
             "--lora-rank",
@@ -71,14 +71,14 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
     )
     report = json.loads(output.read_text())
     assert "fsdp_all_gather" not in report
-    assert report["fsdp_reduce_scatter"] == ("mxfp8_a2a" if fsdp > 1 else None)
+    assert report["fsdp_reduce_scatter"] == ("bf16_a2a" if fsdp > 1 else None)
     weights = report["numerics"]
     base = weights["model.layers.0.self_attn.q_proj.weight"]
     adapter = weights["model.layers.0.self_attn.q_proj.lora_A.weight"]
     for weight in (base, adapter):
         assert weight["forward_all_gather"] == (weight["storage"] if fsdp > 1 else None)
     assert base["gradient_reduce_scatter"] is None
-    assert adapter["gradient_reduce_scatter"] == ("mxfp8" if fsdp > 1 else None)
+    assert adapter["gradient_reduce_scatter"] == ("bf16" if fsdp > 1 else None)
     assert adapter["master"] == adapter["gradient"] == "fp32"
     assert report["global_batch_tokens"] == 60
     assert report["real_input_tokens_per_step"] == 57

@@ -245,7 +245,7 @@ EP requires mutual GPU peer access within each group. On two separate eight-GPU 
 
 For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and optimizer state across both hosts while keeping compute weights local to each host.
 
-FSDP and ZeRO-1 reduce gradients in FP32 by default. Set `--fsdp-reduce-scatter` to `bf16_a2a` or `mxfp8_a2a` to stochastically round matrix gradients for all-to-all exchange and sum them in FP32.
+FSDP and ZeRO-1 reduce gradients in FP32 by default. With `--fsdp-reduce-scatter bf16_a2a`, Loom stochastically rounds matrix gradients to BF16 for all-to-all exchange and sums them in FP32.
 
 ### Activation checkpointing
 
@@ -268,7 +268,7 @@ MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer 
 
 Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including when using compressed gradient communication.
 
-`AdamW()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamW(moment_dtype=DType.BF16))` or `--optimizer-moments bf16` to stochastically round both moments after each FP32 update. This saves four bytes per parameter. LoRA requires FP32 moments.
+`AdamW()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamW(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update. This saves four bytes per parameter. LoRA requires FP32 moments.
 
 For full fine-tuning, `TrainingConfig(optimizer=MuonAdamW())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon scales each matrix update to match AdamW's RMS and keeps one FP32 momentum buffer. AdamW moments also stay in FP32.
 

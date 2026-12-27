@@ -37,7 +37,7 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--fsdp-reduce-scatter",
-        choices=("fp32", "bf16_a2a", "mxfp8_a2a"),
+        choices=("fp32", "bf16_a2a"),
         help="FSDP and ZeRO-1 gradient transport, with FP32 accumulation (default: fp32)",
     )
 
@@ -126,7 +126,7 @@ def add_training_arguments(
         help="muon combines RMS-matched Muon and AdamW for full fine-tuning",
     )
     parser.add_argument(
-        "--optimizer-moments",
+        "--optimizer-moment-dtype",
         type=DType,
         choices=(DType.FP32, DType.BF16),
         default=DType.FP32,
@@ -167,12 +167,12 @@ def optimizer_from_args(
     if args.optimizer == "muon":
         if args.lora_rank:
             parser.error("--optimizer muon requires --lora-rank 0")
-        if args.optimizer_moments != DType.FP32:
+        if args.optimizer_moment_dtype != DType.FP32:
             parser.error("--optimizer muon only supports FP32 moments")
         return MuonAdamW()
-    if args.lora_rank and args.optimizer_moments != DType.FP32:
-        parser.error("--optimizer-moments bf16 requires --lora-rank 0")
-    return AdamW(moment_dtype=args.optimizer_moments)
+    if args.lora_rank and args.optimizer_moment_dtype != DType.FP32:
+        parser.error("--optimizer-moment-dtype bf16 requires --lora-rank 0")
+    return AdamW(moment_dtype=args.optimizer_moment_dtype)
 
 
 def add_checkpoint_arguments(

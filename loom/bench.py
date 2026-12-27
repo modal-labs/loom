@@ -815,7 +815,7 @@ def _benchmark(
         "activation_checkpointing": args.activation_checkpointing,
         "offload_optimizer_state": config.offload_optimizer_state,
         "optimizer": type(config.optimizer).__name__,
-        "optimizer_moments": args.optimizer_moments,
+        "optimizer_moment_dtype": args.optimizer_moment_dtype,
         "fused_optimizer": isinstance(config.optimizer, AdamW)
         and device.type == "cuda",
         "lr": args.lr,
