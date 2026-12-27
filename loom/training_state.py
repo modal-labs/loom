@@ -254,6 +254,7 @@ class TrainingState:
         """DCP destination for a weights-only load, with no Adam allocations."""
         weights = get_model_state_dict(self.model)
         if isinstance(self.optimizer, MasterAdamW):
+            self.optimizer.synchronize_offload()
             for name, param, _ in self._masters():
                 if isinstance(local(param), MXFP8Parameter):
                     entry = self.optimizer.state.get(param)

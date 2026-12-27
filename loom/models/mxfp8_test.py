@@ -84,6 +84,16 @@ def test_training_precision_selects_resident_formats(
         assert policies[name].forward == DType.BF16
 
 
+def test_packed_column_shard_is_a_view() -> None:
+    weight = MXFP8Parameter.pack(torch.randn(96, 128))
+    shard = weight.narrow(1, 64, 64)
+    assert isinstance(shard, MXFP8Parameter)
+    assert shard.blocks.is_set_to(weight.blocks[:, 64:])
+    assert shard.scales.is_set_to(weight.scales[:, 2:])
+    with pytest.raises(ValueError, match="align"):
+        weight.narrow(1, 16, 64)
+
+
 def test_mxfp8_requires_full_training() -> None:
     model = build_model("qwen3.5-4b", device="meta", weights="pretrained", lora_rank=8)
     with pytest.raises(ValueError, match="without LoRA"):

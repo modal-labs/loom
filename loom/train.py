@@ -1026,8 +1026,22 @@ def training_optimizer(
     ]
     cuda = device.type == "cuda"
     shards = None
+    block_shapes = {}
     if full:
-        shards = optimizer_shards(model, params, owners, compressed_gradients(model))
+        if getattr(model, "mxfp8_training", False):
+            from .block_scaled_tensor import MXFP8Parameter
+            from .models.mxfp8 import training_weights
+
+            block_shapes = {
+                p: MXFP8Parameter.tile_shape for p in training_weights(model)
+            }
+        shards = optimizer_shards(
+            model,
+            params,
+            owners,
+            compressed_gradients(model),
+            block_shapes=block_shapes,
+        )
     if isinstance(optimizer, MuonAdamW):
         from .optimizer.muon import muon_groups
 
@@ -1053,7 +1067,7 @@ def training_optimizer(
             offload_optimizer_state=offload_optimizer_state if cuda else 0.0,
             shards=shards,
         )
-        if getattr(model, "mxfp8_training", False):
+        if block_shapes:
             from .models.mxfp8 import pack_training_weights
 
             pack_training_weights(model, opt)

@@ -1,4 +1,4 @@
-"""Frozen, block-scaled weights with a single logical parameter per projection."""
+"""Block-scaled weights with a single logical parameter per projection."""
 
 from __future__ import annotations
 
@@ -278,22 +278,24 @@ class BlockScaledTensor(Tensor):
     def storage_bytes(self) -> int:
         return sum(t.nbytes for t in self.parts)
 
-    def _scale_rows(self, rows: int) -> int:
-        height = self.block_shape[0]
-        if rows % height:
-            raise ValueError(f"{self.format} row shards must align to {height} rows")
-        return rows // height
+    def _scale_count(self, size: int, dim: int) -> int:
+        block = self.block_shape[dim - self.ndim]
+        if size % block:
+            raise ValueError(f"{self.format} shards must align to blocks of {block}")
+        return size // block
 
-    def _slice_scale_rows(
+    def _slice_scales(
         self, dim: int, start: int | None = None, stop: int | None = None, step: int = 1
     ) -> Tensor:
         # ATen omits trailing defaults. A single bound is the start, even
         # though Python's one-argument slice() treats it as the stop.
         if step != 1:
-            raise ValueError("multi-row blocks require contiguous row slices")
+            raise ValueError("blocks require contiguous slices")
         start, stop, _ = slice(start, stop).indices(self.size(dim))
         return self.scales.narrow(
-            dim, self._scale_rows(start), self._scale_rows(max(0, stop - start))
+            dim,
+            self._scale_count(start, dim),
+            self._scale_count(max(0, stop - start), dim),
         )
 
     def _checkpoint_suffixes(self) -> tuple[str, ...]:
@@ -372,7 +374,7 @@ class BlockScaledTensor(Tensor):
             return x
         if func in (aten.split.Tensor, aten.split_with_sizes.default):
             dim = (rest[1] if len(rest) > 1 else 0) % x.ndim
-            if dim == x.ndim - 1:
+            if dim == x.ndim - 1 and x.format != DType.MXFP8:
                 raise ValueError("shard block-scaled weights across matrices or rows")
             # Let ATen validate the sections, then reuse the aligned slice path.
             shards = []
@@ -384,15 +386,15 @@ class BlockScaledTensor(Tensor):
             return shards
         if func in (aten.slice.Tensor, aten.select.int):
             dim = (rest[0] if rest else 0) % x.ndim
-            if dim == x.ndim - 1:
+            if dim == x.ndim - 1 and x.format != DType.MXFP8:
                 raise ValueError("shard block-scaled weights across matrices or rows")
             if func == aten.select.int and (dim != 0 or x.ndim != 3):
                 raise ValueError("select an entire block-scaled matrix")
             outer = x.expert_scales
             if outer is not None and dim < outer.ndim:
                 outer = func(outer, dim, *rest[1:])
-            if dim == x.ndim - 2 and x.block_shape[0] > 1:
-                scales = x._slice_scale_rows(dim, *rest[1:])
+            if dim >= x.ndim - 2 and x.block_shape[dim - x.ndim] > 1:
+                scales = x._slice_scales(dim, *rest[1:])
             else:
                 scales = func(x.scales, dim, *rest[1:])
             return cls(
@@ -482,7 +484,7 @@ class BlockScaledTensor(Tensor):
                     outer = outer[:1] if outer.numel() else outer.new_zeros(1)
                 return cls(
                     x.blocks.view(1, shape[1], *x.blocks.shape[2:]),
-                    x.scales.view(1, x._scale_rows(shape[1]), x.scales.size(-1)),
+                    x.scales.view(1, x._scale_count(shape[1], 1), x.scales.size(-1)),
                     outer,
                     format=x.format,
                 )
@@ -550,6 +552,8 @@ class BlockScaledTensor(Tensor):
 class MXFP8Parameter(BlockScaledTensor):
     """Trainable 32×32 codes. Autograd sees a BF16 leaf with dense FP32 gradients."""
 
+    tile_shape = (32, 32)
+
     def requires_grad_(self, requires_grad: bool = True) -> Self:
         Tensor.requires_grad_(self, requires_grad)
         if requires_grad:
@@ -584,7 +588,7 @@ class MXFP8Parameter(BlockScaledTensor):
 
     @classmethod
     def pack(cls, weight: Tensor) -> Self:
-        packed = cls.quantize(weight, DType.MXFP8, block_shape=(32, 32))
+        packed = cls.quantize(weight, DType.MXFP8, block_shape=cls.tile_shape)
         return cls(packed.blocks, packed.scales, format=DType.MXFP8)
 
     def gemm_scales(self, *, transpose: bool = False) -> Tensor:

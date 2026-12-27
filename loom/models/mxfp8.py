@@ -124,7 +124,10 @@ def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
         if shape[shard.dim] % shard.group.size():
             return False
         shape[shard.dim] = shard.length
-    return min(shape) > 0 and shape[-2] % 32 == shape[-1] % 32 == 0
+    return min(shape) > 0 and all(
+        size % block == 0
+        for size, block in zip(shape[-2:], MXFP8Parameter.tile_shape, strict=True)
+    )
 
 
 @torch.no_grad()
