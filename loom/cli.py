@@ -120,7 +120,7 @@ def add_training_arguments(
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
     parser.add_argument(
-        "--optimizer-moments",
+        "--optimizer-moment-dtype",
         type=DType,
         choices=(DType.FP32, DType.BF16),
         default=DType.FP32,
@@ -158,9 +158,9 @@ def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
 def optimizer_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> AdamW:
-    if args.lora_rank and args.optimizer_moments != DType.FP32:
-        parser.error("--optimizer-moments bf16 requires --lora-rank 0")
-    return AdamW(moment_dtype=args.optimizer_moments)
+    if args.lora_rank and args.optimizer_moment_dtype != DType.FP32:
+        parser.error("--optimizer-moment-dtype bf16 requires --lora-rank 0")
+    return AdamW(moment_dtype=args.optimizer_moment_dtype)
 
 
 def add_checkpoint_arguments(
