@@ -11,7 +11,7 @@ try:
     import triton
     import triton.language as tl
 
-    from .rounding import philox_words, round_bf16
+    from .sr_triton import bf16_from_words, philox_words
 except ImportError:
     triton = None
 
@@ -53,8 +53,9 @@ if triton is not None:
         valid = (col >= 0) & (col < cols)
         value = tl.load(Grad + row * stride + col, valid, 0)
         first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
-        words = philox_words(State, first).reshape(BLOCK)
-        result = round_bf16(value, words)
+        seed = tl.load(State[0]) ^ State[1].to(tl.uint64)
+        words = philox_words(seed, first).reshape(BLOCK)
+        result = bf16_from_words(value, words)
         tl.store(Out + row * out_stride + col, result, valid)
 
 
