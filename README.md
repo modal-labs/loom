@@ -72,9 +72,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
 ```
 
-BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
-`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
-projections and routed experts in MXFP8.
+BF16 is the default. On Blackwell, use `--training-precision mxfp8` or `TrainingConfig(training_precision=DType.MXFP8)` for wide decoder projections and routed experts. Loom packs weights directly from the FP32 masters and reuses them for forward and backward. Shards that split a 32×32 tile keep BF16 weights and cast them at runtime.
 
 We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](https://github.com/modal-labs/spindle). Across the last three checkpoints (steps 90, 95, and 100), pass@1 on SWE-Bench Pro V2 Hard51 averaged **38.9% with full fine-tuning** and **33.0% with LoRA**. The base model scored 33.3%.
 

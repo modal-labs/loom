@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -71,6 +72,18 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
     model.mxfp8_training = enabled
 
 
+def training_weights(model: nn.Module) -> Iterator[Tensor]:
+    """Iterate over the projections selected before sharding."""
+    from .moe import ExpertBank
+
+    for module in model.modules():
+        if isinstance(module, Linear) and module.mxfp8_training:
+            yield module.weight
+        elif isinstance(module, ExpertBank) and module.mxfp8_training:
+            yield module.gate_up_proj
+            yield module.down_proj
+
+
 def _rank_major_gather(group: FSDPParamGroup) -> None:
     """Let the extension interleave row shards separately for codes and scales.
 
@@ -108,7 +121,7 @@ def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
             return False
     shape = list(local(p).shape)
     if optimizer.shards and (shard := optimizer.shards.get(p)):
-        if shard.dim == p.ndim - 1 or shape[shard.dim] % shard.group.size():
+        if shape[shard.dim] % shard.group.size():
             return False
         shape[shard.dim] = shard.length
     return min(shape) > 0 and shape[-2] % 32 == shape[-1] % 32 == 0
@@ -117,8 +130,6 @@ def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
 @torch.no_grad()
 def pack_training_weights(model: nn.Module, optimizer: MasterAdamW) -> None:
     """Replace trainable compute leaves once the exact FP32 owners are known."""
-    from .moe import ExpertBank
-
     groups = [
         group
         for module in model.modules()
@@ -160,12 +171,8 @@ def pack_training_weights(model: nn.Module, optimizer: MasterAdamW) -> None:
         else:
             torch.utils.swap_tensors(p, nn.Parameter(packed))
 
-    for module in model.modules():
-        if isinstance(module, Linear) and module.mxfp8_training:
-            pack(module.weight)
-        elif isinstance(module, ExpertBank) and module.mxfp8_training:
-            pack(module.gate_up_proj)
-            pack(module.down_proj)
+    for weight in training_weights(model):
+        pack(weight)
 
     for group in groups:
         _rank_major_gather(group)

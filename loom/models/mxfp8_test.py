@@ -15,7 +15,7 @@ from loom.models import build_model
 from loom.models.moe import ExpertBank
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
-from loom.optimizer import AdamW, MasterAdamW
+from loom.optimizer import AdamW, MasterAdamW, MuonAdamW
 from loom.optimizer.sharding import local
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_parameter_numerics
@@ -95,10 +95,12 @@ def test_mxfp8_requires_full_training() -> None:
 class _Projections(torch.nn.Module):
     """Exercise both expert weights and a dense weight in the same FSDP unit."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(
+        self, device: torch.device, *, width: int = 96, hidden: int = 128
+    ) -> None:
         super().__init__()
-        self.proj = Linear(96, 128, device=device, dtype=torch.bfloat16)
-        self.experts = ExpertBank(128, 96, 2, device=device, dtype=torch.bfloat16)
+        self.proj = Linear(width, hidden, device=device, dtype=torch.bfloat16)
+        self.experts = ExpertBank(hidden, width, 2, device=device, dtype=torch.bfloat16)
         self.mxfp8_training = True
         self.proj.mxfp8_training = self.experts.mxfp8_training = True
         self.requires_grad_(True)
@@ -123,9 +125,16 @@ def _worker(rank: int, store: str) -> None:
         "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
     )
     try:
-        for fsdp in (2, 1):
+        for fsdp, config in (
+            (2, AdamW(moment_dtype=DType.BF16)),
+            (1, AdamW()),
+            (1, MuonAdamW()),
+            (2, MuonAdamW()),
+        ):
             torch.manual_seed(123)
-            model = _Projections(device)
+            # In ZeRO-1 the 96 output rows would split a 32-row tile.
+            width, hidden = (128, 96) if fsdp == 1 else (96, 128)
+            model = _Projections(device, width=width, hidden=hidden)
             # Compare the persistent codes with casting FP32 on each projection.
             reference = deepcopy(model).float()
             _, opt = training_optimizer(
@@ -134,15 +143,15 @@ def _worker(rank: int, store: str) -> None:
                 1e-3,
                 parallelism=Parallelism(num_gpus=2, fsdp=fsdp),
                 offload_optimizer_state=float(fsdp == 2),
-                optimizer=AdamW(moment_dtype=DType.BF16 if fsdp == 2 else DType.FP32),
+                optimizer=config,
             )
             assert isinstance(opt, MasterAdamW)
             assert all(isinstance(local(p), MXFP8Parameter) for p in model.parameters())
             x = torch.randn(
-                147, 96, device=device, dtype=torch.bfloat16, requires_grad=True
+                147, width, device=device, dtype=torch.bfloat16, requires_grad=True
             )
             cu = torch.tensor([0, 43, len(x)], device=device, dtype=torch.int32)
-            dy = torch.randn(147, 128, device=device, dtype=torch.bfloat16)
+            dy = torch.randn(147, hidden, device=device, dtype=torch.bfloat16)
             for _ in range(2):
                 out = model(x, cu)
                 out.backward(dy)

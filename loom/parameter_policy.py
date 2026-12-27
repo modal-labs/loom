@@ -22,7 +22,7 @@ def _parameter_policies(
     wire_dtype: DType | None = None,
 ) -> tuple[dict[str, ParameterNumerics], dict[str, DType]]:
     from .fsdp import local_parameters
-    from .models.moe import ExpertBank
+    from .models.mxfp8 import training_weights
 
     if getattr(model, "loom_replicas", False) and torch.distributed.is_initialized():
         replicas = torch.distributed.get_world_size()
@@ -48,13 +48,9 @@ def _parameter_policies(
     compressed: dict[str, DType] = (
         getattr(model, "_compressed_gradients", {}) if wire_dtype is None else {}
     )
-    mxfp8_weights = set()
+    mxfp8_weights = set(training_weights(model))
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
-        if isinstance(module, Linear) and module.mxfp8_training:
-            mxfp8_weights.add(module.weight)
-        elif isinstance(module, ExpertBank) and module.mxfp8_training:
-            mxfp8_weights.update((module.gate_up_proj, module.down_proj))
         if isinstance(module, LoRALinear):
             for slot in range(module.num_adapters):
                 group = "" if slot == 0 else f"extra_adapters.{slot - 1}."

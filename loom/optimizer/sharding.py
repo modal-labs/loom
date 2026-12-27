@@ -34,7 +34,15 @@ class OptimizerShard:
     reduce_dtype: DType
 
     def view(self, tensor: Tensor) -> Tensor:
-        return local(tensor).narrow(self.dim, self.start, self.length)
+        t = local(tensor)
+        if isinstance(t, MXFP8Parameter) and self.dim == t.ndim - 1:
+            # Keep the full matrix stride when the owner spans tile columns.
+            return MXFP8Parameter(
+                t.blocks.narrow(-1, self.start, self.length),
+                t.scales.narrow(-1, self.start // 32, self.length // 32),
+                format=t.format,
+            )
+        return t.narrow(self.dim, self.start, self.length)
 
     def parameter(self, param: Tensor) -> DTensor:
         # Keep global shapes in DCP, even for a short or empty final chunk.
@@ -92,6 +100,11 @@ def optimizer_shards(
         )
 
     names = {p: name for name, p in model.named_parameters()}
+    packed = set()
+    if getattr(model, "mxfp8_training", False):
+        from ..models.mxfp8 import training_weights
+
+        packed = set(training_weights(model))
     shards = {}
     for p in params:
         if not p.ndim:
@@ -114,6 +127,11 @@ def optimizer_shards(
             (i for i, size in enumerate(shape) if size and size % n == 0),
             max(range(p.ndim), key=shape.__getitem__),
         )
+        if p in packed and dim >= p.ndim - 2 and shape[dim] % (32 * n):
+            # Never split an MXFP8 tile if the other matrix axis works.
+            dim = next(
+                (i for i in (p.ndim - 2, p.ndim - 1) if shape[i] % (32 * n) == 0), dim
+            )
         group = mesh.get_group("replicate")
         length, start = Shard.local_shard_size_and_offset(
             local(p).size(dim), n, group.rank()
