@@ -170,6 +170,9 @@ class KimiK3(RoutedModel):
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.lm_head = Linear(c.hidden_size, c.vocab_size)
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.embed_tokens
+
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.layers)
 

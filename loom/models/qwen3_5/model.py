@@ -171,6 +171,9 @@ class Qwen3_5(Model):
         """Map each split parameter to its checkpoint keys and destination views."""
         return {}
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.backbone.embed_tokens
+
     def decoder_layers(self) -> Sequence[nn.Module]:
         return list(self.backbone.layers)
 

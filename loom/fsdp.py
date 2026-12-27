@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
+from .models.base import Model
 from .optimizer.accumulation import (
     configure_gradient_accumulation,
     full_fine_tuning,
@@ -153,7 +154,7 @@ def _shard_experts(
 def shard_model(
     model: nn.Module, layout: Parallelism, *, defer_replica_sync: bool = False
 ) -> None:
-    """Shard expert banks, decoder blocks and the remaining root parameters."""
+    """Shard the input embedding, expert banks, decoder blocks and root parameters."""
     if not dist.is_initialized():
         raise ValueError("FSDP requires an initialized torch.distributed process group")
     layout.validate_runtime(dist.get_world_size())
@@ -185,6 +186,19 @@ def shard_model(
     if full_fine_tuning(model):
         replicas = mesh.get_group("replicate") if mesh.ndim == 2 else None
         configure_gradient_accumulation(model, ignored, replicas)
+    if isinstance(model, Model):
+        embedding = model.input_embedding()
+        if (
+            embedding is not None
+            and not embedding.weight.requires_grad
+            and embedding.weight not in ignored
+            and embedding.weight is not model.lm_head.weight
+        ):
+            # Reshard after lookup and skip the first block's backward
+            # prefetch. Tied weights stay in the root with the output head.
+            _shard_unit(embedding, mesh, ignored)
+            assert isinstance(embedding, FSDPModule)
+            embedding.set_unshard_in_backward(False)
     for bank in banks:
         prepare = getattr(bank, "prepare_for_fsdp", None)
         if prepare is not None and any(

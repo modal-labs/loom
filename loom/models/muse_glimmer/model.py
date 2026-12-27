@@ -170,6 +170,9 @@ class MuseGlimmer(Model):
     def backbone(self) -> TextDecoder:
         return cast(TextDecoder, self.model.language_model)
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.backbone.embed_tokens
+
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.backbone.layers)
 

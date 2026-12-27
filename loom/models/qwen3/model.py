@@ -98,6 +98,9 @@ class Qwen3(Model):
     def backbone(self) -> Qwen3Backbone:
         return self.model
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.model.embed_tokens
+
     def decoder_layers(self) -> Sequence[PreNormLayer[GatedMLP]]:
         return self.model.layers
 

@@ -58,6 +58,9 @@ class Inkling2(RoutedModel):
     def lm_head(self) -> nn.Linear | LoRALinear:
         return self.backbone.unembed
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.backbone.embed
+
     def decoder_layers(self) -> Sequence[_Layer]:
         return cast(Sequence[_Layer], self.backbone.layers)
 
