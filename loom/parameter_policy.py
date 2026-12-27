@@ -19,8 +19,8 @@ def _parameter_policies(
     model: nn.Module,
     parallelism: Parallelism | None,
     *,
-    compress: bool | None = None,
-) -> tuple[dict[str, ParameterNumerics], set[str]]:
+    wire_dtype: DType | None = None,
+) -> tuple[dict[str, ParameterNumerics], dict[str, DType]]:
     from .fsdp import local_parameters
     from .models.moe import ExpertBank
 
@@ -45,8 +45,8 @@ def _parameter_policies(
     weights = {}
     packed_owners = {}
     # Inspection reuses the paths selected before FSDP replaced the parameters.
-    compressed: set[str] = (
-        set(getattr(model, "_mxfp8_gradients", ())) if compress is None else set()
+    compressed: dict[str, DType] = (
+        getattr(model, "_compressed_gradients", {}) if wire_dtype is None else {}
     )
     mxfp8_weights = set()
     for path, module in model.named_modules(remove_duplicate=False):
@@ -123,14 +123,14 @@ def _parameter_policies(
         )
         reduce_scatter = reduction if gathered or scatter else None
         eligible = reduce_scatter is not None and gradient in (DType.FP32, DType.BF16)
-        if compress and eligible and param.ndim >= 2:
-            compressed.add(path)
+        if wire_dtype in (DType.BF16, DType.MXFP8) and eligible and param.ndim >= 2:
+            compressed[path] = wire_dtype
         if path in compressed:
             if not eligible:
                 raise ValueError(
-                    f"{name}: MXFP8 reduction requires a sharded FP32 or BF16 gradient"
+                    f"{name}: {compressed[path].name} reduction requires a sharded FP32 or BF16 gradient"
                 )
-            reduce_scatter = DType.MXFP8
+            reduce_scatter = compressed[path]
         weights[name] = ParameterNumerics(
             storage=storage,
             forward=compute,
@@ -157,10 +157,11 @@ def configure_parameter_numerics(
     return policies
 
 
-def mxfp8_gradients(model: nn.Module) -> set[torch.Tensor]:
+def compressed_gradients(model: nn.Module) -> dict[torch.Tensor, DType]:
     """Resolve paths after FSDP replaces the model's parameters."""
     return {
-        model.get_parameter(path) for path in getattr(model, "_mxfp8_gradients", ())
+        model.get_parameter(path): dtype
+        for path, dtype in getattr(model, "_compressed_gradients", {}).items()
     }
 
 
@@ -171,7 +172,8 @@ def configure_fsdp_transport(
     reduce_scatter: str | None = None,
 ) -> dict[str, ParameterNumerics]:
     """Select gradient reduction for FSDP and ZeRO-1 before sharding."""
-    if reduce_scatter not in (None, "fp32", "mxfp8_a2a"):
+    formats = {"fp32": DType.FP32, "bf16_a2a": DType.BF16, "mxfp8_a2a": DType.MXFP8}
+    if reduce_scatter is not None and reduce_scatter not in formats:
         raise ValueError(f"unsupported FSDP reduce-scatter strategy: {reduce_scatter}")
     if (
         reduce_scatter is not None
@@ -182,14 +184,16 @@ def configure_fsdp_transport(
             "gradient reduce-scatter requires fsdp > 1 or distributed full fine-tuning"
         )
 
-    compress = reduce_scatter == "mxfp8_a2a"
-    policies, compressed = _parameter_policies(model, layout, compress=compress)
-    if compress and not compressed:
-        raise ValueError("no sharded matrix gradients eligible for MXFP8 all-to-all")
-    if compressed != getattr(model, "_mxfp8_gradients", set()):
+    dtype = formats[reduce_scatter or "fp32"]
+    policies, compressed = _parameter_policies(model, layout, wire_dtype=dtype)
+    if dtype != DType.FP32 and not compressed:
+        raise ValueError(
+            f"no sharded matrix gradients eligible for {dtype.name} all-to-all"
+        )
+    if compressed != getattr(model, "_compressed_gradients", {}):
         if getattr(model, "loom_parallelism", None) is not None:
             raise ValueError("configure gradient reduction before sharding the model")
-        setattr(model, "_mxfp8_gradients", compressed)
+        setattr(model, "_compressed_gradients", compressed)
         if compressed:
             setattr(model, "_fsdp_wire_layout", layout)
         else:

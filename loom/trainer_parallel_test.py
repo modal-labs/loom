@@ -375,7 +375,7 @@ def _uneven_zero_replay(rank: int) -> None:
             ]
             return norm, model.state_dict(), state
 
-    for transport in (None, "mxfp8_a2a"):
+    for transport in (None, "bf16_a2a", "mxfp8_a2a"):
         config = TrainingConfig(
             parallelism=Parallelism(num_gpus=4), fsdp_reduce_scatter=transport
         )

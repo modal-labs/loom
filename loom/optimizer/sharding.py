@@ -13,6 +13,7 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
 from ..kernels.bf16_grad import accumulate_bf16
 from ..kernels.rounding import RoundingKey, RoundingStream, model_rounding_key
+from ..numerics import DType
 
 
 def local(tensor: Tensor) -> Tensor:
@@ -29,7 +30,7 @@ class OptimizerShard:
     start: int
     length: int
     rounding: RoundingKey | None
-    mxfp8_reduce: bool
+    reduce_dtype: DType
 
     def view(self, tensor: Tensor) -> Tensor:
         return local(tensor).narrow(self.dim, self.start, self.length)
@@ -50,7 +51,7 @@ def optimizer_shards(
     model: nn.Module,
     params: list[nn.Parameter],
     experts: set[nn.Parameter],
-    compressed: set[Tensor],
+    compressed: dict[Tensor, DType],
 ) -> dict[Tensor, OptimizerShard]:
     world = dist.group.WORLD
     if world is None or world.size() == 1:
@@ -110,11 +111,11 @@ def optimizer_shards(
         length, start = Shard.local_shard_size_and_offset(
             local(p).size(dim), n, group.rank()
         )
-        reduce = p in compressed
+        reduce_dtype = compressed.get(p, DType.FP32)
         key = None
-        if p.dtype == torch.bfloat16 or reduce:
+        if p.dtype == torch.bfloat16 or reduce_dtype != DType.FP32:
             key = model_rounding_key(model).site(f"zero:{names[p]}")
-        shards[p] = OptimizerShard(mesh, group, dim, start, length, key, reduce)
+        shards[p] = OptimizerShard(mesh, group, dim, start, length, key, reduce_dtype)
     return shards
 
 
@@ -132,7 +133,7 @@ def buckets(
     for p in params:
         shard = shards.get(p)
         group = shard.group if shard is not None else None
-        key = group, p.dtype, shard.mxfp8_reduce if shard else False
+        key = group, p.dtype, shard.reduce_dtype if shard else None
         batch, size = pending.get(key, ([], 0))
         # The FP32 reduction can be twice as large as the compute weight.
         nbytes = local(p).numel() * 4
@@ -193,10 +194,11 @@ def reduce_scatter_gradients(
         ).float()
         reduced = packed.new_empty(packed.numel() // n)
         widths = _widths(grads, n)
-        if shards[bucket[0]].mxfp8_reduce:
-            from ..fsdp_collectives import MXFP8ReduceScatter
+        dtype = shards[bucket[0]].reduce_dtype
+        if dtype != DType.FP32:
+            from ..fsdp_collectives import AllToAllReduceScatter
 
-            scatter = MXFP8ReduceScatter(widths, keys)
+            scatter = AllToAllReduceScatter(widths, keys, dtype)
             scatter(reduced, packed.flatten(), group, dist.ReduceOp.SUM)
         else:
             dist.reduce_scatter_single(reduced, packed.flatten(), group=group)

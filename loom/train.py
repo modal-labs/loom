@@ -961,7 +961,7 @@ def training_optimizer(
         full_fine_tuning,
     )
     from .optimizer.sharding import optimizer_shards
-    from .parameter_policy import mxfp8_gradients
+    from .parameter_policy import compressed_gradients
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
@@ -1006,7 +1006,7 @@ def training_optimizer(
     cuda = device.type == "cuda"
     shards = None
     if full:
-        shards = optimizer_shards(model, params, owners, mxfp8_gradients(model))
+        shards = optimizer_shards(model, params, owners, compressed_gradients(model))
     if (
         shards
         or (cuda and offload_optimizer_state)

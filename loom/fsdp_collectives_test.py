@@ -17,22 +17,30 @@ from torch.distributed.tensor import DTensor, Shard
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.engine import _moe_replay
+from loom.kernels.bf16_grad import accumulate_bf16
 from loom.kernels.mxfp8_wire import pack_mxfp8
-from loom.kernels.rounding import RoundingKey
+from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_fsdp_transport, configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
 
 
-def test_seeded_wire_regions_round_independently() -> None:
-    from loom.fsdp_collectives import MXFP8ReduceScatter
+@pytest.mark.parametrize("dtype", [DType.MXFP8, DType.BF16])
+def test_seeded_wire_regions_round_independently(dtype: DType) -> None:
+    from loom.fsdp_collectives import AllToAllReduceScatter
 
     key = RoundingKey(19)
-    # A partial block forces two separate casts of identical halfway values.
-    scatter = MXFP8ReduceScatter.from_fsdp([(63, True)] * 2, key, "fsdp:layer:0")
-    values = torch.full((1, 126), 1.0625)
+    # Two identical halves of halfway values should round independently.
+    scatter = AllToAllReduceScatter.from_fsdp(
+        [(63, True)] * 2, key, "fsdp:layer:0", dtype
+    )
+    values = torch.full((1, 126), 1.0625 if dtype == DType.MXFP8 else 1 + 1 / 256)
     packed = scatter._pack(values, 1)
+    if dtype == DType.BF16:
+        assert packed.shape == (1, 252)
+        bf16 = packed.view(torch.bfloat16)
+        assert ((bf16 == 1) | (bf16 == 1 + 1 / 128)).all()
     assert not torch.equal(*packed.chunk(2, dim=1))
     assert torch.equal(packed, scatter._pack(values, 1))
 
@@ -156,7 +164,9 @@ def _check_packed_projection(layout: Parallelism, device: torch.device) -> None:
     torch.testing.assert_close(x.grad, dx, rtol=0, atol=0)
 
 
-def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> None:
+def _wire_oracle(
+    rank: int, root: Path, backend: str, world_size: int = 2, dtype: DType = DType.MXFP8
+) -> None:
     device = torch.device("cpu")
     if backend == "nccl":
         device = torch.device("cuda", rank)
@@ -177,12 +187,14 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         model = _Layer().to(device)
         ref = _Layer().to(device)
         ref.load_state_dict(model.state_dict())
-        policies = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+        policies = configure_fsdp_transport(
+            model, layout, reduce_scatter=f"{dtype}_a2a"
+        )
         assert policies["by_row"].forward_all_gather == DType.NVFP4
         assert policies["bias"].forward_all_gather == DType.FP32
         assert policies["bias"].gradient_reduce_scatter == DType.FP32
         assert policies["weight"].forward_all_gather == DType.FP32
-        assert policies["weight"].gradient_reduce_scatter == DType.MXFP8
+        assert policies["weight"].gradient_reduce_scatter == dtype
         assert policies["frozen"].forward_all_gather == DType.BF16
         assert policies["frozen"].gradient_reduce_scatter is None
         _, optimizer = training_optimizer(model, device, 0.001, parallelism=layout)
@@ -210,6 +222,10 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         # The last shard has one padded row. Quantization starts at each shard boundary.
         def exchange_gradient(t: Tensor, key: RoundingKey) -> Tensor:
             rows = nn.functional.pad(t, (0, 0, 0, 1)).view(2, -1)
+            if dtype == DType.BF16:
+                draws = key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
+                rounded = accumulate_bf16(rows, None, draws)
+                return rounded.float().view(-1, t.size(1))[: t.size(0)]
             packed = pack_mxfp8(rows, key=key)
             n = rows.size(1)
             codes = packed[:, :n].view(torch.float8_e4m3fn).float()
@@ -256,11 +272,12 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         pytest.param("nccl", marks=pytest.mark.gpu(count=2, dedicated=True)),
     ],
 )
-def test_mixed_mxfp8_wire_format(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize("dtype", [DType.MXFP8, DType.BF16])
+def test_mixed_wire_format(tmp_path: Path, backend: str, dtype: DType) -> None:
     if backend == "nccl":
-        mp.spawn(_wire_oracle, args=(tmp_path, backend), nprocs=2)
+        mp.spawn(_wire_oracle, args=(tmp_path, backend, 2, dtype), nprocs=2)
     else:
-        run_cpu_workers(_wire_oracle, tmp_path, backend)
+        run_cpu_workers(_wire_oracle, tmp_path, backend, 2, dtype)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")

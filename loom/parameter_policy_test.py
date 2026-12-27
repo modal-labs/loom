@@ -34,14 +34,15 @@ def test_fsdp_wire_formats_follow_storage_and_gradient() -> None:
     assert hybrid["lora_A.weight"].gradient_all_reduce == DType.FP32
 
 
-def test_only_gradient_transport_can_be_overridden() -> None:
+@pytest.mark.parametrize("format", [DType.BF16, DType.MXFP8])
+def test_only_gradient_transport_can_be_overridden(format: DType) -> None:
     model = adapted_layer()
     layout = Parallelism(num_gpus=4, fsdp=2)
     native = configure_parameter_numerics(model, parallelism=layout)
-    scatter = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+    scatter = configure_fsdp_transport(model, layout, reduce_scatter=f"{format}_a2a")
     assert scatter["weight"] == native["weight"]
     assert scatter["lora_A.weight"].forward_all_gather == DType.FP32
-    assert scatter["lora_A.weight"].gradient_reduce_scatter == DType.MXFP8
+    assert scatter["lora_A.weight"].gradient_reduce_scatter == format
     assert scatter["lora_A.weight"].gradient_all_reduce == DType.FP32
     assert configure_parameter_numerics(model) == scatter
     assert configure_fsdp_transport(model, layout) == native
@@ -52,7 +53,7 @@ def test_only_gradient_transport_can_be_overridden() -> None:
         nn.Linear(4, 3, bias=False).requires_grad_(False), 2, num_adapters=2
     )
     with pytest.raises(ValueError, match="no sharded .*gradients"):
-        configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+        configure_fsdp_transport(model, layout, reduce_scatter=f"{format}_a2a")
 
 
 def test_host_embedding_has_one_policy_and_no_collectives() -> None:

@@ -50,13 +50,13 @@ class _Model(nn.Module):
 
 
 def _compare(
-    rank: int, layout: Parallelism, dtype: torch.dtype, *, compress_grads: bool = False
+    rank: int, layout: Parallelism, dtype: torch.dtype, *, transport: str | None = None
 ) -> None:
     model, ref = _Model(dtype), _Model(torch.float32)
     adam = torch.optim.AdamW(ref.parameters(), lr=0.01, foreach=False)
     config = TrainingConfig(
         parallelism=layout,
-        fsdp_reduce_scatter="mxfp8_a2a" if compress_grads else None,
+        fsdp_reduce_scatter=transport,
     )
     with Trainer(model, config, lr=0.01, loss_reduction=LossReduction.SUM) as trainer:
         for _ in range(2):
@@ -74,12 +74,12 @@ def _compare(
             ):
                 norm = trainer.optim_step(max_grad_norm=1.0).grad_norm
             # The gain stays in FP32. Both matrices use the compute weight dtype
-            # even when their gradients are exchanged in MXFP8.
+            # even when their gradients use a compressed wire format.
             assert {call.args[1].dtype for call in gather.call_args_list} == {
                 dtype,
                 torch.float32,
             }
-            assert a2a.call_count == (2 if compress_grads else 0)
+            assert a2a.call_count == (2 if transport else 0)
             expected_norm = nn.utils.clip_grad_norm_(ref.parameters(), 1.0)
             assert norm == pytest.approx(expected_norm.item())
             adam.step()
@@ -123,7 +123,8 @@ def _worker(rank: int, store: str) -> None:
             layout = Parallelism(num_gpus=4, fsdp=2, ep=2)
             _compare(rank, layout, torch.bfloat16)
             for dtype in (torch.bfloat16, torch.float32):
-                _compare(rank, layout, dtype, compress_grads=True)
+                for transport in ("bf16_a2a", "mxfp8_a2a"):
+                    _compare(rank, layout, dtype, transport=transport)
     finally:
         dist.destroy_process_group()
 

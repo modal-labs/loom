@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from .bf16_grad import accumulate_bf16
+from .bf16_grad import accumulate_bf16, reduce_bf16
 from .rounding import RoundingKey, RoundingStream
 
 
@@ -33,3 +33,18 @@ def test_bf16_first_gradient(device: str) -> None:
     out = accumulate_bf16(grad, None, draws)
     assert torch.equal(out[:3].view(torch.int16), grad[:3].bfloat16().view(torch.int16))
     assert out[3].isnan()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_bf16_wire_accumulates_in_rank_order(device: str) -> None:
+    # Column 0 distinguishes FP32 from BF16 accumulation, column 1 detects
+    # reassociation. Include a gap between sources and a short final tile.
+    rows = torch.tensor(
+        [[1, 2**24], [1 / 512, 1], [-1, -(2**24)], [0, 3]],
+        dtype=torch.bfloat16,
+        device=device,
+    ).repeat(1, 515)[:, :1027]
+    out = torch.empty(1027, device=device)
+    reduce_bf16(rows, out)
+    assert torch.all(out[::2] == 1 / 512)
+    assert torch.all(out[1::2] == 3)

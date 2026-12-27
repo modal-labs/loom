@@ -19,6 +19,22 @@ except ImportError:
 if triton is not None:
 
     @triton.jit
+    def _reduce(
+        Rows: tl.tensor,
+        Out: tl.tensor,
+        n: tl.tensor,
+        stride: tl.tensor,
+        SOURCES: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        col = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        acc = tl.full((BLOCK,), 0.0, tl.float32)
+        for i in range(SOURCES):
+            src = Rows + i * stride.to(tl.int64)
+            acc += tl.load(src + col, col < n, 0.0).to(tl.float32)
+        tl.store(Out + col, acc, col < n)
+
+    @triton.jit
     def _offsets(index: tl.tensor, shape: tl.tuple, strides: tl.tuple) -> tl.tensor:
         offset = tl.full(index.shape, 0, tl.int64)
         for i in tl.static_range(len(strides) - 1, 0, -1):
@@ -109,3 +125,28 @@ def accumulate_bf16(
             BLOCK=block,
         )
     return out
+
+
+def reduce_bf16(rows: Tensor, out: Tensor) -> None:
+    """Sum exchanged BF16 rows in fixed source-rank order into an FP32 shard."""
+    if (
+        rows.dtype != torch.bfloat16
+        or rows.ndim != 2
+        or rows.stride(1) != 1
+        or rows.device != out.device
+        or out.dtype != torch.float32
+        or out.shape != (rows.size(1),)
+        or not out.is_contiguous()
+    ):
+        raise ValueError("expected BF16 rows and a contiguous FP32 output shard")
+    if not rows.is_cuda or not rows.numel():
+        out.zero_()
+        for row in rows:
+            out.add_(row)
+        return
+    if triton is None:
+        raise RuntimeError("CUDA gradient reduction requires Triton")
+    with torch.cuda.device(rows.device):
+        _reduce[(triton.cdiv(out.numel(), 1024),)](
+            rows, out, out.numel(), rows.stride(0), rows.size(0), 1024
+        )

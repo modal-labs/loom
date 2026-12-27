@@ -34,7 +34,7 @@ class RoundingStream(IntEnum):
     ADJOINT_WEIGHT = 0x10  # Requantize transposed NVFP4 weights to MXFP8 for dX.
     EXPERT_DY = 0x11  # Cast expert projection output gradients to MXFP8.
     LINEAR_DY = 0x12  # Cast dense projection output gradients to MXFP8.
-    GRAD_REDUCE_SCATTER = 0x20  # Pack gradients as MXFP8 for FSDP or ZeRO-1.
+    GRAD_REDUCE_SCATTER = 0x20  # Pack gradients for FSDP or ZeRO-1.
     GRAD_ACCUMULATION = 0x30  # Round the accumulated gradient to BF16 per microbatch.
     REPLICA_AVERAGE = 0x31  # Round ZeRO-1 replica averages to BF16.
 
