@@ -1,6 +1,6 @@
 """Optimizer implementations for Loom training."""
 
-from ._config import AdamW, MuonAdamW
-from .adam import MasterAdamW, adam_state
+from ._config import AdamWConfig, MuonAdamWConfig
+from .adam import AdamW, adam_state
 
-__all__ = ["AdamW", "MasterAdamW", "MuonAdamW", "adam_state"]
+__all__ = ["AdamWConfig", "AdamW", "MuonAdamWConfig", "adam_state"]

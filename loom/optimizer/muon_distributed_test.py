@@ -11,7 +11,7 @@ import torch.distributed.checkpoint as dcp
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
-from loom import MuonAdamW, Parallelism
+from loom import MuonAdamWConfig, Parallelism
 from loom._testing import run_cpu_workers
 from loom.models.moe import ExpertBank
 from loom.train import training_optimizer
@@ -35,7 +35,11 @@ def _state(
         model = nn.Linear(4, 5, dtype=torch.bfloat16)
     return TrainingState(
         *training_optimizer(
-            model, torch.device("cpu"), 0.01, parallelism=layout, optimizer=MuonAdamW()
+            model,
+            torch.device("cpu"),
+            0.01,
+            parallelism=layout,
+            optimizer=MuonAdamWConfig(),
         )
     )
 
@@ -131,7 +135,7 @@ def _cuda_worker(rank: int, store: str) -> None:
     from copy import deepcopy
 
     from loom.engine import _deterministic_training
-    from loom.optimizer import MasterAdamW
+    from loom.optimizer import AdamW
 
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
@@ -144,18 +148,18 @@ def _cuda_worker(rank: int, store: str) -> None:
         )
     )
     model = deepcopy(reference)
-    _, serial = training_optimizer(reference, device, 1e-4, optimizer=MuonAdamW())
+    _, serial = training_optimizer(reference, device, 1e-4, optimizer=MuonAdamWConfig())
     dist.init_process_group("nccl", init_method=store, rank=rank, world_size=2)
     try:
         sharded, opt = training_optimizer(
             model,
             device,
             1e-4,
-            optimizer=MuonAdamW(),
+            optimizer=MuonAdamWConfig(),
             parallelism=Parallelism(num_gpus=2, fsdp=2),
             offload_optimizer_state=0.5,
         )
-        assert isinstance(opt, MasterAdamW) and opt.offloaded
+        assert isinstance(opt, AdamW) and opt.offloaded
         with _deterministic_training():
             for _ in range(3):
                 for p, q in zip(

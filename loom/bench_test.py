@@ -75,9 +75,16 @@ def test_mfu_uses_sum_of_work_and_peaks_with_elapsed_time() -> None:
     assert summarize_mfu([rank(counts, None)], times)["step_percent"] is None
 
 
+@pytest.mark.parametrize(
+    ("options", "name", "dtype"),
+    [
+        ("--optimizer-moment-dtype bf16", "AdamW", "bf16"),
+        ("--optimizer muon", "MuonAdamW", "fp32"),
+    ],
+)
 @use_small_gpt_oss()
 def test_phase_trace_cli_passes_real_lengths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: str, name: str, dtype: str
 ) -> None:
     from loom import bench
 
@@ -90,6 +97,8 @@ def test_phase_trace_cli_passes_real_lengths(
             "--model",
             "gpt-oss-20b",
             *"--dtype fp32 --microbatches 2 --seq-len 3,5 --pad-to-longest".split(),
+            *"--lora-rank 0".split(),
+            *options.split(),
             *"--seed 17 --warmup 1 --steps 1 --trace-mode phases --trace-activities cpu".split(),
             "--trace-dir",
             str(tmp_path),
@@ -102,7 +111,11 @@ def test_phase_trace_cli_passes_real_lengths(
     assert [call.args[1] for call in bind.call_args_list] == [
         microstep_seed(17, i) for i in range(6)
     ]
-    rank = json.loads(report.read_text())["ranks"][0]
+    result = json.loads(report.read_text())
+    assert result["optimizer"] == name
+    assert result["optimizer_moment_dtype"] == dtype
+    assert result["lr"] == 1e-5
+    rank = result["ranks"][0]
     assert rank["host"]["usable_cpus"] >= 1
     trace = rank["trace"]
     assert trace["mode"] == "phases" and trace["activities"] == ["cpu"]
@@ -235,36 +248,6 @@ def test_head_chunk_size_for_full_and_adapter_training(
     monkeypatch.setattr(sys, "argv", [*base, "-1"])
     with pytest.raises(SystemExit):
         bench.parse_args()
-
-
-@pytest.mark.parametrize(
-    ("options", "name", "dtype"),
-    [
-        ("--optimizer-moment-dtype bf16", "AdamW", "bf16"),
-        ("--optimizer muon", "MuonAdamW", "fp32"),
-    ],
-)
-@use_small_gpt_oss()
-def test_full_finetuning_optimizer_cli(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, options: str, name: str, dtype: str
-) -> None:
-    from loom import bench
-
-    output = tmp_path / "report.json"
-    command = [
-        "bench",
-        *"--model gpt-oss-20b --lora-rank 0 --dtype fp32 --seq-len 7".split(),
-        *"--microbatches 1 --warmup 0 --steps 2".split(),
-        *options.split(),
-        "--output",
-        str(output),
-    ]
-    monkeypatch.setattr(sys, "argv", command)
-    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
-    report = json.loads(output.read_text())
-    assert report["optimizer"] == name
-    assert report["optimizer_moment_dtype"] == dtype
-    assert report["lr"] == 1e-5
 
 
 @use_small_gpt_oss()

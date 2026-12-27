@@ -15,7 +15,7 @@ from loom.models import build_model
 from loom.models.moe import ExpertBank
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
-from loom.optimizer import AdamW, MasterAdamW, MuonAdamW
+from loom.optimizer import AdamW, AdamWConfig, MuonAdamWConfig
 from loom.optimizer.sharding import local
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_parameter_numerics
@@ -136,10 +136,10 @@ def _worker(rank: int, store: str) -> None:
     )
     try:
         for fsdp, config in (
-            (2, AdamW(moment_dtype=DType.BF16)),
-            (1, AdamW()),
-            (1, MuonAdamW()),
-            (2, MuonAdamW()),
+            (2, AdamWConfig(moment_dtype=DType.BF16)),
+            (1, AdamWConfig()),
+            (1, MuonAdamWConfig()),
+            (2, MuonAdamWConfig()),
         ):
             torch.manual_seed(123)
             # In ZeRO-1 the 96 output rows would split a 32-row tile.
@@ -155,7 +155,7 @@ def _worker(rank: int, store: str) -> None:
                 offload_optimizer_state=float(fsdp == 2),
                 optimizer=config,
             )
-            assert isinstance(opt, MasterAdamW)
+            assert isinstance(opt, AdamW)
             assert all(isinstance(local(p), MXFP8Parameter) for p in model.parameters())
             x = torch.randn(
                 147, width, device=device, dtype=torch.bfloat16, requires_grad=True
@@ -209,7 +209,7 @@ def test_mxfp8_masters_survive_warmup_and_checkpoint(tmp_path: Path) -> None:
     model = _Projections(device)
     initial = {name: p.detach().float() for name, p in model.named_parameters()}
     _, opt = training_optimizer(model, device, 0.01)
-    assert isinstance(opt, MasterAdamW)
+    assert isinstance(opt, AdamW)
     state = TrainingState(model, opt)
 
     def check(expected: dict[str, torch.Tensor]) -> None:
