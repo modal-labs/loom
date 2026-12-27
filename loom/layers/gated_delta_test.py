@@ -11,7 +11,6 @@ import torch.multiprocessing as mp
 from torch.nn import functional as F
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.kernels.attention.cp.layout import document_zigzag_spans
 from loom.parallelism import ContextShard, ContiguousShard
 
@@ -199,13 +198,12 @@ def _qkv(
     x: torch.Tensor,
     w: torch.Tensor,
     widths: tuple[int, int, int],
-    docs: tuple[int, ...],
+    docs: tuple[int, ...] | None = None,
     silu: bool = True,
 ) -> torch.Tensor:
     from loom.kernels.attention.qkv_conv import qkv_conv
 
-    exchange = HaloExchange(None, w.size(-1) - 1)
-    out = qkv_conv(x, w, widths, exchange, docs, silu=silu)
+    out = qkv_conv(x, w, widths=widths, documents=docs, silu=silu)
     return torch.cat(out, -1)
 
 
@@ -223,7 +221,7 @@ def test_qkv_conv(taps: int, widths: tuple[int, int, int]) -> None:
     w = x.new_empty(sum(widths), 1, taps).normal_().requires_grad_()
     dy = torch.randn_like(x)
     y = _qkv(x, w, widths, docs)
-    alone = _qkv(x[:, -docs[-1] :], w, widths, docs[-1:])
+    alone = _qkv(x[:, -docs[-1] :], w, widths)
     assert torch.equal(y[:, -docs[-1] :].view(torch.int16), alone.view(torch.int16))
     grads = torch.autograd.grad(y, (x, w), dy)
     replay = torch.autograd.grad(_qkv(x, w, widths, docs), (x, w), dy)
@@ -247,7 +245,7 @@ def test_qkv_conv_ignores_overflow_in_padding() -> None:
     x = torch.full((1, 1, 384), 2.0**100, device="cuda", dtype=torch.bfloat16)
     w = x.new_zeros(384, 1, 4)
     w[..., 2] = 2.0**30
-    y = _qkv(x.requires_grad_(), w.requires_grad_(), (128, 128, 128), (1,))
+    y = _qkv(x.requires_grad_(), w.requires_grad_(), (128, 128, 128))
     dx, dw = torch.autograd.grad(y.sum(), (x, w))
     expected = torch.zeros_like(w)
     expected[..., 3] = 2.0**99  # SiLU'(0) = 1/2.
@@ -264,9 +262,9 @@ def test_fp32_taps_are_fused(trainable: bool) -> None:
     x = torch.tensor([1, 3], dtype=torch.bfloat16, device="cuda")
     weight = torch.tensor([0, 0, -rounded, tap], device="cuda").repeat(384, 1, 1)
     rows = x.view(1, 2, 1).repeat(1, 1, 384)
-    last = _qkv(
-        rows, weight.requires_grad_(trainable), (128, 128, 128), (2,), silu=False
-    )[0, -1]
+    last = _qkv(rows, weight.requires_grad_(trainable), (128, 128, 128), silu=False)[
+        0, -1
+    ]
     assert last.unique().tolist() == [-(2**-23)]
 
 

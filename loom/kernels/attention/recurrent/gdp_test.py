@@ -13,7 +13,6 @@ from torch import Tensor
 
 from loom.engine import _deterministic_training
 
-from ..cp.exchange import HaloExchange
 from .scan import delta_rule
 
 
@@ -35,9 +34,7 @@ def test_gdp_conv_layout(heads: int, trainable: bool) -> None:
     x = torch.randn(1, sum(docs), sum(widths), device="cuda", dtype=torch.bfloat16)
     x.requires_grad_()
     weight = x.new_empty(sum(widths), taps).normal_().requires_grad_(trainable)
-    conv = partial(
-        qkv_conv, x, weight, widths, HaloExchange(None, taps - 1), docs, silu=False
-    )
+    conv = partial(qkv_conv, x, weight, widths=widths, documents=docs, silu=False)
     q, k, v = conv()
 
     def transpose(t: Tensor) -> Tensor:

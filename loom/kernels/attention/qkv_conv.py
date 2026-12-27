@@ -452,10 +452,10 @@ class _QKVConv(Function):
 def qkv_conv(
     x: Tensor,
     weight: Tensor,
-    widths: tuple[int, int, int],
-    exchange: HaloExchange,
-    documents: tuple[int, ...],
     *,
+    widths: tuple[int, int, int],
+    documents: tuple[int, ...] | None = None,
+    exchange: HaloExchange | None = None,
     silu: bool = True,
     gdp_heads: int = 0,
     prefix: int | None = None,
@@ -465,6 +465,10 @@ def qkv_conv(
     With a contiguous CP shard, `prefix` limits how much history the first
     document can read. GDP interleaves multiple updates for each head.
     """
+    if documents is None:
+        documents = (x.size(1),)
+    if exchange is None:
+        exchange = HaloExchange(None, weight.size(-1) - 1)
     return _QKVConv.apply(
         x, weight, widths, exchange, documents, silu, gdp_heads, prefix
     )

@@ -139,9 +139,9 @@ def delta_scan(
     q, k, v = qkv_conv(
         qkv,
         weight,
-        channels,
-        exchange,
-        documents,
+        widths=channels,
+        documents=documents,
+        exchange=exchange,
         silu=num_householder is None,
         gdp_heads=gdp_heads,
         prefix=prefix,
