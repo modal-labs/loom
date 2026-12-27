@@ -387,7 +387,7 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
     --activation-checkpointing layer
 ```
 
-## Amazon Ergo (experimental)
+## Amazon Ergo (experimental) ([#180](https://github.com/modal-labs/loom/pull/180))
 
 The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
 for LoRA on Blackwell.
