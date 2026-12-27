@@ -15,6 +15,7 @@ from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
+from loom.kernels.moe.routing.rows import ExpertOutputNorm
 from loom.kernels.moe.weights.blockscaled import validate_activation_format
 from loom.layers.adapter_routing import AdapterRouting, ExpertBatch, use_expert_batch
 from loom.layers.context import TokenLayout
@@ -363,7 +364,6 @@ class ExpertBank(BlockScaledModule):
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
-                output_norm_eps=self.output_norm_eps,
                 backend=self.local_backend(),
                 save_preactivation=None,
             )
@@ -372,6 +372,10 @@ class ExpertBank(BlockScaledModule):
             if self.expert_lora is not None
             else (None, None)
         )
+        norm = None
+        if self.output_norm is not None:
+            assert self.output_norm_eps is not None
+            norm = ExpertOutputNorm(self.output_norm, self.output_norm_eps)
         out = run_moe(
             plan,
             x.reshape(-1, self.hidden_size),
@@ -380,7 +384,7 @@ class ExpertBank(BlockScaledModule):
             *self.operands(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
-            output_norm=self.output_norm,
+            output_norm=norm,
             lora=factors,
             adapter_slots=slots,
         )
@@ -608,7 +612,6 @@ class RoutedModel(Model):
             group=group,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
-            output_norm_eps=bank.output_norm_eps,
             save_preactivation=self._save_preactivation,
             peer=peer,
             checkpointed_fp4=self._checkpointed_fp4,

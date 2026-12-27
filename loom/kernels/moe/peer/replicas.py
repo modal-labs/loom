@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from loom.layers.moe import _ExpertParams
 
     from ..cute_mlp import ExpertWeight
+    from ..routing.rows import ExpertOutputNorm
 
 
 @triton.jit
@@ -414,7 +415,7 @@ def replicate_experts(
     gate_up_bias: Tensor | None,
     down_bias: Tensor | None,
     lora: tuple[Tensor, ...] | None,
-    output_norm: Tensor | None = None,
+    output_norm: ExpertOutputNorm | None = None,
     *,
     reload: ExpertReload | None = None,
 ) -> _ExpertParams:
@@ -428,7 +429,9 @@ def replicate_experts(
     if reload is None:
         gate_up = replicas.weight("gate", gate_up)
         down = replicas.weight("down", down)
-    parts = [x for x in (gate_up_bias, down_bias, output_norm) if x is not None]
+    parts = [x for x in (gate_up_bias, down_bias) if x is not None]
+    if output_norm is not None:
+        parts.append(output_norm.weight)
     if lora is not None:
         parts.append(_pack_lora(lora))
     params = iter(replicas.parameters(parts))
@@ -437,6 +440,7 @@ def replicate_experts(
         gate_up, down = replicas.parameters([reload.gate_up, reload.down], borrow=True)
     gate_up_bias = next(params) if gate_up_bias is not None else None
     down_bias = next(params) if down_bias is not None else None
-    output_norm = next(params) if output_norm is not None else None
+    if output_norm is not None:
+        output_norm = output_norm._replace(weight=next(params))
     lora = _unpack_lora(lora, next(params)) if lora is not None else None
     return gate_up, down, gate_up_bias, down_bias, lora, output_norm

@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from loom import DType
-from loom.layers import MoEActivation, build_moe_plan, run_moe
+from loom.layers import ExpertOutputNorm, MoEActivation, build_moe_plan, run_moe
 
 
 def test_grouped_routes_accumulate_in_fp32_in_slot_order() -> None:
@@ -46,9 +46,10 @@ def test_run_moe_local_without_distributed(
         factors = (w(rank, h), w(e, i, rank), w(e, rank, i), w(h, rank))
         if activation.gated:
             factors = (w(rank, h), w(e, i, rank), *factors)
-    norm = torch.randn(e, h) if activation is MoEActivation.RELU2 else None
-    eps = 1e-12 if norm is not None else None
-    plan = build_moe_plan(x.device, activation=activation, output_norm_eps=eps)
+    norm = None
+    if activation is MoEActivation.RELU2:
+        norm = ExpertOutputNorm(torch.randn(e, h), 1e-12)
+    plan = build_moe_plan(x.device, activation=activation)
     y = run_moe(
         plan,
         x,
@@ -94,7 +95,7 @@ def test_run_moe_local_without_distributed(
             if factors:
                 out = out + db @ (da[n] @ act)
             if norm is not None:
-                out = F.rms_norm(out, (h,), norm[n], eps)
+                out = F.rms_norm(out, (h,), norm.weight[n], norm.eps)
             outs.append(out * scores[t, slot])
         result.append(torch.stack(outs).sum(dim=0))
     reference = torch.stack(result)
