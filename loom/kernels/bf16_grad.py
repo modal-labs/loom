@@ -39,16 +39,20 @@ if triton is not None:
         Grad: tl.tensor,
         Out: tl.tensor,
         State: tl.tuple,
-        n: tl.tensor,
         cols: tl.tensor,
         stride: tl.tensor,
+        out_stride: tl.tensor,
         BLOCK: tl.constexpr,
     ) -> None:
+        row = tl.program_id(1).to(tl.int64)
+        # Round the logical row start down to a Philox block. Padding the
+        # physical rows must not change the draw assigned to any element.
+        base = row * cols
         start = tl.program_id(0).to(tl.int64) * BLOCK
-        index = start + tl.arange(0, BLOCK)
-        src = (index // cols) * stride + index % cols
-        value = tl.load(Grad + src, index < n, 0)
-        first = start // 4 + tl.arange(0, BLOCK // 4)
+        col = start - base % 4 + tl.arange(0, BLOCK)
+        valid = (col >= 0) & (col < cols)
+        value = tl.load(Grad + row * stride + col, valid, 0)
+        first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
         words = philox_words(State, first).reshape(BLOCK)
         bits = value.to(tl.uint32, bitcast=True)
         # Increment the truncated magnitude with probability low_bits / 2**16.
@@ -56,33 +60,45 @@ if triton is not None:
         rounded = (bits >> 16) + ((words >> 16) < (bits & 0xFFFF))
         rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
         result = rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-        tl.store(Out + index, result, index < n)
+        tl.store(Out + row * out_stride + col, result, valid)
 
 
 @torch.no_grad()
-def pack_bf16(grad: Tensor, rounding: RoundingDraws) -> Tensor:
+def pack_bf16(
+    grad: Tensor, rounding: RoundingDraws, *, out: Tensor | None = None
+) -> Tensor:
     """Pack an FP32 region of the rank-major send buffer, one draw per element."""
     if grad.ndim != 2 or grad.stride(1) != 1 or grad.dtype != torch.float32:
         raise ValueError("expected FP32 gradient rows")
+    if out is None:
+        out = grad.new_empty(grad.shape, dtype=torch.bfloat16)
+    elif (
+        out.shape != grad.shape
+        or out.dtype != torch.bfloat16
+        or out.device != grad.device
+        or out.stride(1) != 1
+    ):
+        raise ValueError("expected matching BF16 output rows")
     if not grad.is_cuda:
         bits = grad.view(torch.int32)
         draws = rounding.uniform(grad.shape)
         rounded = (bits >> 16) + (draws < (bits & 0xFFFF) * (2.0**-16))
         rounded.masked_fill_(grad.isnan(), 0x7FC0)
-        return rounded.to(torch.int16).view(torch.bfloat16)
+        return out.copy_(rounded.to(torch.int16).view(torch.bfloat16))
 
     if triton is None:
         raise RuntimeError("CUDA gradient packing requires Triton")
-    out = grad.new_empty(grad.shape, dtype=torch.bfloat16)
     if grad.numel():
         with torch.cuda.device(grad.device):
-            _pack[(triton.cdiv(grad.numel(), 1024),)](
+            rows, cols = grad.shape
+            pad = 3 if cols % 4 else 0
+            _pack[(triton.cdiv(cols + pad, 1024), rows)](
                 grad,
                 out,
                 rounding.kernel_args(grad.device),
-                grad.numel(),
-                grad.size(1),
+                cols,
                 grad.stride(0),
+                out.stride(0),
                 1024,
             )
     return out

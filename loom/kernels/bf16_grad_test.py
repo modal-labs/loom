@@ -13,9 +13,12 @@ def test_bf16_wire_stochastic_rounding(device: str) -> None:
     stream = RoundingStream.GRAD_REDUCE_SCATTER
     draws = RoundingKey(17).draws(stream).uniform(grad.shape)
     expected = signs.cpu() * (1 + (draws < 0.25) / 128)
-    result = pack_bf16(grad, RoundingKey(17, device).draws(stream))
-    assert result.dtype == torch.bfloat16
+    # Simulate adjacent spans in the send buffer, with odd logical row starts.
+    send = torch.full((2, 1033), 42, device=device, dtype=torch.bfloat16)
+    result = send[:, 3:-3]
+    pack_bf16(grad, RoundingKey(17, device).draws(stream), out=result)
     assert torch.equal(result.cpu(), expected)
+    assert (send[:, :3] == 42).all() and (send[:, -3:] == 42).all()
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
