@@ -226,3 +226,32 @@ def test_adamw_configuration() -> None:
             0.01,
             optimizer=AdamWConfig(moment_dtype=DType.BF16),
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [DType.FP32, DType.BF16])
+def test_batched_adamw_matches_individual_updates(dtype: DType) -> None:
+    params = [nn.Parameter(torch.ones(n, device="cuda")) for n in (1031, 2048, 1057)]
+    single = deepcopy(params)
+    opt = AdamW(params, fused=True, moment_dtype=dtype)
+    ref = AdamW([{"params": [p]} for p in single], fused=True, moment_dtype=dtype)
+    scaler = torch.amp.GradScaler("cuda", init_scale=8)
+    for i in range(4):
+        # The last leaf joins late. The overflow must skip the whole bucket.
+        for j, (p, q) in enumerate(zip(params, single, strict=True)):
+            if i == 0 and j == 2:
+                continue
+            q.grad = torch.randn_like(q)
+            p.grad = scaler.scale(q.grad)
+        if i == 2:
+            assert params[0].grad is not None
+            params[0].grad.fill_(torch.inf)
+        else:
+            ref.step()
+        scaler.step(opt)
+        scaler.update()
+        for p, q in zip(params, single, strict=True):
+            torch.testing.assert_close(p, q, rtol=0, atol=0)
+            torch.testing.assert_close(
+                opt.state.get(p), ref.state.get(q), rtol=0, atol=0
+            )
