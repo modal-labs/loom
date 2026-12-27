@@ -100,7 +100,7 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
     for cls in (torch.optim.Adam, CustomAdamW):
         optimizer = cls(model.parameters())
         with pytest.raises(TypeError, match=cls.__name__ + "$"):
-            TrainingState(model, optimizer)  # ty: ignore[invalid-argument-type]
+            TrainingState(model, optimizer)
         assert not optimizer.state
 
 

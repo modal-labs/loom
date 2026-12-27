@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -13,6 +13,9 @@ from torch import Tensor, nn
 from ..numerics import DType
 from ..parallelism import Parallelism
 from .sharding import OptimizerShard
+
+if TYPE_CHECKING:
+    from .muon import MuonAdamW
 
 
 @dataclass(frozen=True)
@@ -43,7 +46,7 @@ class OptimizerConfig(ABC):
         broadcast_buffers: bool = True,
         parallelism: Parallelism | None = None,
         offload_optimizer_state: float = 0.0,
-    ) -> torch.optim.AdamW:
+    ) -> torch.optim.Optimizer:
         """Set up sharding and replicas, then build the optimizer for this model."""
         from ..fsdp import local_parameters, shard_model
         from ..parallelism import expert_shards
@@ -126,12 +129,14 @@ class OptimizerConfig(ABC):
             from .adam import AdamW
 
             if not isinstance(optimizer, AdamW):
-                raise TypeError("Packed MXFP8 training requires Loom AdamW")
+                raise TypeError(
+                    "Packed MXFP8 training requires Loom AdamW or MuonAdamW"
+                )
             pack_training_weights(model, optimizer)
         return optimizer
 
     @abstractmethod
-    def _build(self, model: nn.Module, setup: _Setup) -> torch.optim.AdamW:
+    def _build(self, model: nn.Module, setup: _Setup) -> torch.optim.Optimizer:
         """Select the update rule for each prepared parameter group."""
 
 
@@ -191,15 +196,13 @@ class MuonAdamWConfig(OptimizerConfig):
     def supports_lora(self) -> bool:
         return False
 
-    def _build(self, model: nn.Module, setup: _Setup) -> torch.optim.AdamW:
-        from .adam import AdamW
-        from .muon import muon_groups
+    def _build(self, model: nn.Module, setup: _Setup) -> MuonAdamW:
+        from .muon import MuonAdamW, muon_groups
 
-        return AdamW(
+        return MuonAdamW(
             muon_groups(model, setup.groups),
             lr=setup.lr,
             fused=setup.cuda,
-            foreach=False,
             offload_optimizer_state=setup.offload,
             shards=setup.shards,
         )

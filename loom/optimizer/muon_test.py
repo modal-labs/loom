@@ -9,7 +9,8 @@ from torch import Tensor, nn
 from loom import AdamWConfig, DType, MuonAdamWConfig, OptimizerConfig, TrainingConfig
 from loom.layers.linear import LoRALinear
 from loom.models.moe import ExpertBank
-from loom.train import training_optimizer
+from loom.optimizer import AdamW, MuonAdamW
+from loom.train import temporary_update, training_optimizer
 
 
 def _reference(params: list[nn.Parameter]) -> torch.optim.Muon:
@@ -111,6 +112,10 @@ def test_optimizer_config_build(config: OptimizerConfig, lora: bool) -> None:
     assert TrainingConfig(optimizer=config).optimizer.supports_lora() is lora
     model = nn.Linear(4, 6, dtype=torch.bfloat16)
     opt = config.build(model, lr=0.01)
+    expected = MuonAdamW if isinstance(config, MuonAdamWConfig) else AdamW
+    assert type(opt) is expected
+    with temporary_update(model, opt) as scratch:
+        assert type(scratch) is expected
     model(torch.ones(1, 4, dtype=torch.bfloat16)).sum().backward()
     opt.step()
     assert opt.state[model.weight]["step"] == 1
