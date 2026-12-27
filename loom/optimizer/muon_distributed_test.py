@@ -135,7 +135,7 @@ def _cuda_worker(rank: int, store: str) -> None:
     from copy import deepcopy
 
     from loom.engine import _deterministic_training
-    from loom.optimizer import AdamW
+    from loom.optimizer import MuonAdamW
 
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
@@ -159,7 +159,7 @@ def _cuda_worker(rank: int, store: str) -> None:
             parallelism=Parallelism(num_gpus=2, fsdp=2),
             offload_optimizer_state=0.5,
         )
-        assert isinstance(opt, AdamW) and opt.offloaded
+        assert isinstance(opt, MuonAdamW) and opt.offloaded
         with _deterministic_training():
             for _ in range(3):
                 for p, q in zip(

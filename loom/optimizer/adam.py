@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from typing import Any, overload
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
@@ -16,7 +17,6 @@ from ..host_memory import local_memory
 from ..kernels.rounding import RoundingDraws
 from ..numerics import DType
 from ._config import AdamWConfig, validate_offload_fraction
-from .muon import muon_buckets, muon_update
 from .sharding import OptimizerShard, buckets, gather_weights, local
 
 
@@ -81,9 +81,11 @@ def validate_checkpoint_optimizer(optimizer: torch.optim.Optimizer) -> None:
         )
 
 
-def fresh_optimizer[T: torch.optim.AdamW](optimizer: T) -> T:
+def fresh_optimizer(optimizer: torch.optim.Optimizer) -> torch.optim.Optimizer:
     """Copy the update policy without sharing live state or parameter groups."""
     groups = [dict(group) for group in optimizer.param_groups]
+    if not isinstance(optimizer, torch.optim.AdamW):
+        raise TypeError(f"Cannot clone {type(optimizer).__qualname__}")
     fresh = type(optimizer)(groups)
     if isinstance(optimizer, AdamW) and isinstance(fresh, AdamW):
         # Reuse the original placement even if group settings have changed.
@@ -210,8 +212,7 @@ class AdamW(torch.optim.AdamW):
                     raise ValueError("AdamW does not support differentiable updates")
                 active = [p for p in group["params"] if p.grad is not None]
                 # Bound staging to a bucket or one large leaf.
-                batch = muon_buckets if group.get("muon") else buckets
-                for replicas, params in batch(active, self.shards):
+                for replicas, params in self._buckets(group, active):
                     copies = self._update(group, params)
                     if self.discard_after_step:
                         # A one-step warmup only needs one bucket of moments.
@@ -242,6 +243,11 @@ class AdamW(torch.optim.AdamW):
                     self._writeback
                 )
         return loss
+
+    def _buckets(
+        self, group: dict, params: list[Tensor]
+    ) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
+        return buckets(params, self.shards)
 
     def _update(self, group: dict, params: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
         copies: list[tuple[Tensor, Tensor]] = []
@@ -295,47 +301,43 @@ class AdamW(torch.optim.AdamW):
         # Keep DTensors in optimizer.state for DCP resharding.
         weights = stage("master") if "master" in states[0] else leaves
         steps = [state["step"] for state in states]
-        if group.get("muon"):
-            if self.gradient_multiplier is not None:
-                torch._foreach_mul_(grads, self.gradient_multiplier)
-            muon_update(
-                params,
-                weights,
-                grads,
-                stage("momentum_buffer"),
-                self.shards,
-                gate_up=group["muon"] == "gate_up",
-                lr=group["lr"],
-                weight_decay=group["weight_decay"],
-            )
-            torch._foreach_add_(steps, 1)
-        else:
-            if device.type == "cuda":
-                from ..kernels.adam import adamw as update
-            else:
-                update = _adamw_cpu
-            found_inf = getattr(self, "found_inf", None)
-            grad_scale = getattr(self, "grad_scale", None)
-            if grad_scale is not None:
-                torch._foreach_div_(grads, grad_scale)
-            torch._foreach_add_(steps, 1)
-            if found_inf is not None:
-                torch._foreach_sub_(steps, found_inf)
-            update(
-                weights,
-                grads,
-                stage("exp_avg"),
-                stage("exp_avg_sq"),
-                steps,
-                [self._draws.get(p) for p in params],
-                self.gradient_multiplier,
-                group,
-                stage("max_exp_avg_sq") if group["amsgrad"] else None,
-                found_inf,
-            )
+        self._step_group(group, params, weights, grads, steps, stage)
         if weights is not leaves:
             torch._foreach_copy_(leaves, weights)
         return copies
+
+    def _step_group(
+        self,
+        group: dict,
+        params: list[Tensor],
+        weights: list[Tensor],
+        grads: list[Tensor],
+        steps: list[Tensor],
+        stage: Callable[[str], list[Tensor]],
+    ) -> None:
+        if params[0].is_cuda:
+            from ..kernels.adam import adamw as update
+        else:
+            update = _adamw_cpu
+        found_inf = getattr(self, "found_inf", None)
+        grad_scale = getattr(self, "grad_scale", None)
+        if grad_scale is not None:
+            torch._foreach_div_(grads, grad_scale)
+        torch._foreach_add_(steps, 1)
+        if found_inf is not None:
+            torch._foreach_sub_(steps, found_inf)
+        update(
+            weights,
+            grads,
+            stage("exp_avg"),
+            stage("exp_avg_sq"),
+            steps,
+            [self._draws.get(p) for p in params],
+            self.gradient_multiplier,
+            group,
+            stage("max_exp_avg_sq") if group["amsgrad"] else None,
+            found_inf,
+        )
 
     def load_state_dict(self, state_dict: dict) -> None:
         self.synchronize_offload()

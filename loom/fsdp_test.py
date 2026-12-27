@@ -145,7 +145,10 @@ def _batches(replica: int) -> list[Microbatch]:
 
 
 def _check_expert_resume(
-    model: torch.nn.Module, optimizer: torch.optim.AdamW, mesh: Parallelism, root: Path
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    mesh: Parallelism,
+    root: Path,
 ) -> None:
     """Reuse the four-rank training oracle to reshard experts in both directions."""
 
