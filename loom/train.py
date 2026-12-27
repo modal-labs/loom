@@ -41,7 +41,7 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import validate_offload_fraction
+from .optimizer._config import AdamW, validate_offload_fraction
 from .optimizer.adam import MasterAdamW
 from .parallelism import (
     ExpertParallel,
@@ -111,6 +111,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
+    optimizer: AdamW = AdamW()
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
@@ -124,6 +125,8 @@ class TrainingConfig:
             and self.expert_grad_rounding != "stochastic"
         ):
             raise ValueError("MXFP8 training uses stochastic rounding")
+        if not isinstance(self.optimizer, AdamW):
+            raise TypeError("optimizer must be an AdamW configuration")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -359,6 +362,7 @@ class Trainer:
                 self._lr,
                 parallelism=layout,
                 broadcast_buffers=self._broadcast_buffers,
+                optimizer=config.optimizer,
                 offload_optimizer_state=config.offload_optimizer_state,
             )
             self._bind(optimizer)
@@ -952,9 +956,10 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
+    optimizer: AdamW = AdamW(),
     offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
-    """Shard or register replicas, keeping AdamW masters and moments in FP32."""
+    """Shard or register replicas and initialize the requested optimizer."""
     from .fsdp import local_parameters, shard_model
     from .optimizer.accumulation import (
         configure_gradient_accumulation,
@@ -965,6 +970,13 @@ def training_optimizer(
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
+    if not isinstance(optimizer, AdamW):
+        raise TypeError("optimizer must be an AdamW configuration")
+    moment_dtype = optimizer.moment_dtype
+    if not full and moment_dtype != DType.FP32:
+        raise ValueError(
+            "BF16 optimizer moments require full fine-tuning (lora_rank=0)"
+        )
     configured = getattr(model, "loom_parallelism", None)
     layout = (
         parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
@@ -1008,12 +1020,19 @@ def training_optimizer(
     if full:
         shards = optimizer_shards(model, params, owners, compressed_gradients(model))
     if (
-        shards
+        moment_dtype == DType.BF16
+        or shards
         or (cuda and offload_optimizer_state)
         or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
     ):
-        optimizer = MasterAdamW(
+        ep = getattr(model, "expert_parallel", None)
+        offsets = None
+        if ep is not None and moment_dtype == DType.BF16:
+            offsets = {p: ep.group.rank() * p.numel() for p in owners}
+        opt = MasterAdamW(
             groups,
+            moment_dtype=moment_dtype,
+            expert_offsets=offsets,
             lr=lr,
             fused=cuda,
             foreach=False,
@@ -1021,8 +1040,8 @@ def training_optimizer(
             shards=shards,
         )
     else:
-        optimizer = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
-    return model, optimizer
+        opt = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
+    return model, opt
 
 
 def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:

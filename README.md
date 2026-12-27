@@ -268,6 +268,12 @@ MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer 
 
 Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including when using compressed gradient communication.
 
+`TrainingConfig(optimizer=AdamW())` uses FP32 moments by default. Full
+fine-tuning also supports `AdamW(moment_dtype=DType.BF16)` or
+`--optimizer-moments bf16`. Loom computes the update in FP32 and stochastically
+rounds both moments for storage, saving four bytes per parameter. LoRA
+requires FP32 moments.
+
 `--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
 moments in pinned host memory between steps. LoRA offloads only moments.
 The default is `0`. The bare flag means `1`.

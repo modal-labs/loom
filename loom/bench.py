@@ -26,6 +26,7 @@ from .cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
+    optimizer_from_args,
     parallelism_from_args,
 )
 from .engine import (
@@ -261,6 +262,7 @@ def parse_args() -> argparse.Namespace:
         args.lora_adapters = [asdict(slot) for slot in slots]
         args.num_adapters = len(slots)
         args.lora_rank = max(slot.rank for slot in slots)
+    args.optimizer = optimizer_from_args(parser, args)
     if args.lr is None:
         args.lr = DEFAULT_LORA_LR if args.lora_rank else 1e-5
     if args.training_precision == DType.MXFP8 and (
@@ -502,6 +504,7 @@ def _benchmark(
         training_precision=args.training_precision,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
+        optimizer=args.optimizer,
         offload_optimizer_state=args.offload_optimizer_state,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -810,7 +813,8 @@ def _benchmark(
         "requested_moe_cuda_graph_max_tokens": config.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,
         "offload_optimizer_state": config.offload_optimizer_state,
-        "optimizer": "AdamW",
+        "optimizer": type(config.optimizer).__name__,
+        "optimizer_moments": args.optimizer_moments,
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
         "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},

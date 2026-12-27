@@ -92,6 +92,9 @@ class RoundingDraws:
         return self.seed, self.stream_id
 
     def uniform(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
+        return (self.words(shape, offset=offset) >> 8).float() * 2.0**-24
+
+    def words(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
         """CPU reference, one word per element starting at the logical offset."""
         if self.seed.device.type != "cpu":
             raise ValueError("expected CPU draws")
@@ -115,7 +118,7 @@ class RoundingDraws:
             k0 = (k0 + 0x9E3779B9) & mask
             k1 = (k1 + 0xBB67AE85) & mask
         bits = torch.stack((a, b, c, d), dim=1).flatten()[skip : skip + n]
-        return ((bits >> 8).float() * 2.0**-24).view(shape)
+        return bits.view(shape)
 
 
 def microstep_seed(run_seed: int, micro_step: int) -> int:
