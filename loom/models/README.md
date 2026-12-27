@@ -26,6 +26,7 @@ Hugging Face revision.
 | [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
+| [Amazon Ergo](ergo/) | `ergo` | 1,048,576 | Text |  |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -93,6 +94,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 146.7 / 165.2 | 18.99% | 5,697 |
 | [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 197.9 | 23.94% | 1,927 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
+| [Amazon Ergo](ergo/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 129.2 / 172.8 | 28.70% | 1,779 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
@@ -384,3 +386,19 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
     --cp 2 --fsdp 2 --seq-len 262144 --microbatches 1 --warmup 2 --steps 3 \
     --activation-checkpointing layer
 ```
+
+## Amazon Ergo ([#180](https://github.com/modal-labs/loom/pull/180))
+
+The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
+for LoRA on Blackwell.
+
+```bash
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model ergo --weights pretrained --token-file ergo-256k-data.npz \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
+    --activation-checkpointing layer_offload
+```
+
+`layer_offload` uses 64 GiB of pinned host memory per GPU (512 GiB per node)
+for the FP32 layer inputs. Use `--activation-checkpointing layer` to keep
+these inputs on GPU.

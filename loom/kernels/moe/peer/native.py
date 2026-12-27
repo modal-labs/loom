@@ -15,7 +15,7 @@ from loom.numerics import DType
 
 from ..cute_mlp import routed_mlp
 from ..lora import pad_shared, validate_factors
-from ..routing.rows import ExpertRoutes
+from ..routing.rows import ExpertOutputNorm, ExpertRoutes
 from ..weights.blockscaled import NativePeerWeight
 from ..weights.mxfp8_training import MXFP8TrainingWeight
 from .nvlink import PeerPlan, peer_routes, prepare_peer_plan
@@ -165,6 +165,7 @@ def peer_moe(
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
+    output_norm: ExpertOutputNorm | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
 ) -> Tensor:
     """Run one routed layer. All ranks participate in each forward and backward."""
@@ -247,4 +248,5 @@ def peer_moe(
         save_preactivation=plan.save_preactivation,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
+        output_norm=output_norm,
     )

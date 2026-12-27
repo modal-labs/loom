@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
+import torch
 from torch import Tensor
 
 from ...autograd import Function, FunctionCtx
@@ -11,6 +12,38 @@ from ...autograd import Function, FunctionCtx
 if TYPE_CHECKING:
     from ....numerics import DType
     from ..peer.native import NativePeerPlan
+
+
+class ExpertOutputNorm(NamedTuple):
+    """Apply the expert's RMSNorm before weighting its contribution to the token."""
+
+    weight: Tensor
+    eps: float
+
+    def __call__(self, outputs: Tensor, ends: Tensor) -> Tensor:
+        if self.weight.shape != (ends.numel(), outputs.size(1)) or not (
+            self.weight.device == ends.device == outputs.device
+        ):
+            raise ValueError(
+                "expected one scale vector per expert on the output device"
+            )
+        rows = torch.arange(outputs.size(0), device=ends.device, dtype=ends.dtype)
+        experts = torch.searchsorted(ends, rows, right=True)
+        if (
+            outputs.is_cuda
+            and outputs.dtype == torch.bfloat16
+            and outputs.numel()
+            and not self.weight.requires_grad
+        ):
+            from ..output_norm import FrozenExpertNorm
+
+            # searchsorted returns the bank size for any unassigned tail rows.
+            torch._assert_async(ends[-1] == outputs.size(0), "unassigned expert rows")
+            return FrozenExpertNorm.apply(outputs, self.weight, experts, self.eps)
+        norm = torch.nn.functional.rms_norm(
+            outputs.float(), (outputs.size(1),), eps=self.eps
+        )
+        return (norm * self.weight.index_select(0, experts)).to(outputs.dtype)
 
 
 class ExpertRoutes(NamedTuple):

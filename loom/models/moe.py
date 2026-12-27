@@ -15,6 +15,7 @@ from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
+from loom.kernels.moe.routing.rows import ExpertOutputNorm
 from loom.kernels.moe.weights.blockscaled import validate_activation_format
 from loom.layers.adapter_routing import AdapterRouting, ExpertBatch, use_expert_batch
 from loom.layers.context import TokenLayout
@@ -138,6 +139,7 @@ class ExpertBank(BlockScaledModule):
     up_proj: nn.Parameter
     gate_up_proj_bias: nn.Parameter | None
     down_proj_bias: nn.Parameter | None
+    output_norm: nn.Parameter | None
 
     def __init__(
         self,
@@ -150,6 +152,7 @@ class ExpertBank(BlockScaledModule):
         activation_format: DType | None = None,
         activation: MoEActivation = MoEActivation.SWIGLU,
         bias: bool = False,
+        output_norm_eps: float | None = None,
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
         zero: bool = False,
@@ -209,6 +212,13 @@ class ExpertBank(BlockScaledModule):
         self.gate_up_proj_bias = bias_param(width)
         self.down_proj = weight(hidden, intermediate)
         self.down_proj_bias = bias_param(hidden)
+        self.output_norm_eps = output_norm_eps
+        self.output_norm = None
+        if output_norm_eps is not None:
+            self.output_norm = nn.Parameter(
+                torch.ones(count, hidden, dtype=torch.float32, device=device),
+                requires_grad=False,
+            )
 
     @property
     def activation_format(self) -> DType:
@@ -362,6 +372,10 @@ class ExpertBank(BlockScaledModule):
             if self.expert_lora is not None
             else (None, None)
         )
+        norm = None
+        if self.output_norm is not None:
+            assert self.output_norm_eps is not None
+            norm = ExpertOutputNorm(self.output_norm, self.output_norm_eps)
         out = run_moe(
             plan,
             x.reshape(-1, self.hidden_size),
@@ -370,6 +384,7 @@ class ExpertBank(BlockScaledModule):
             *self.operands(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
+            output_norm=norm,
             lora=factors,
             adapter_slots=slots,
         )

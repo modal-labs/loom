@@ -265,7 +265,25 @@ def _mla(name: str, full_finetuning: bool) -> RoutedModel:
 
 def _quantized(name: str, device: torch.device, full_finetuning: bool) -> RoutedModel:
     torch.manual_seed(842)
-    if name == "mistral5":
+    if name == "ergo":
+        from .ergo.checkpoint import ErgoConfig
+        from .ergo.model import Ergo
+
+        config = ErgoConfig(
+            vocab_size=1024,
+            hidden_size=512,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            local_attention_window=128,
+            num_experts=16,
+            first_dense_intermediate_size=1024,
+            shared_intermediate_size=512,
+            moe_intermediate_size=256,
+        )
+        with _bf16_init(device):
+            model = Ergo(config)
+    elif name == "mistral5":
         from .mistral5.model import Mistral5
 
         with _bf16_init(device):

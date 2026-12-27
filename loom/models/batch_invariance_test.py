@@ -243,6 +243,7 @@ def test_distributed_packing_and_prefix(
         pytest.param("inkling", marks=_SM100),
         pytest.param("gpt-oss-mxfp4", marks=_BLACKWELL),
         pytest.param("mistral5", marks=_BLACKWELL),
+        pytest.param("ergo", marks=_BLACKWELL),
         pytest.param("gpt-oss-single", marks=_BLACKWELL),
     ],
 )
@@ -273,6 +274,7 @@ def test_packed_adapter_scores(name: str) -> None:
         ),
         pytest.param("glm-5.4", _CP2, marks=_BLACKWELL),
         pytest.param("mistral5", _CP_EP, marks=_BLACKWELL),
+        pytest.param("ergo", _CP_EP, marks=_BLACKWELL),
         *[
             pytest.param(model, _CP_EP, marks=_BLACKWELL)
             for model in ("kimi-k2", "kimi-k3", "glm-5.3", "glm-5.3-flash", "deepseek")
@@ -335,13 +337,17 @@ def test_expert_rounding_seed_controls_only_gradients(rounding: str, name: str) 
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4"])
+@pytest.mark.parametrize("name", ["mistral5", "muse-glimmer-1.5", "glm-5.4", "ergo"])
 @pytest.mark.parametrize(
-    "policy", [ActivationCheckpointing.PREACT_MXFP8, ActivationCheckpointing.LAYER]
+    "policy",
+    [
+        ActivationCheckpointing.PREACT_MXFP8,
+        ActivationCheckpointing.LAYER,
+        ActivationCheckpointing.LAYER_OFFLOAD,
+    ],
 )
 def test_packed_update_replay(name: str, policy: ActivationCheckpointing) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    config = TrainingConfig(microbatch_tokens=512, activation_checkpointing=policy)
     batch = Microbatch(
         input_ids=(torch.arange(386, device=device) * 19 % 1024)[None],
         packed=PackedDocuments.from_lengths((113, 273), device),
@@ -349,7 +355,10 @@ def test_packed_update_replay(name: str, policy: ActivationCheckpointing) -> Non
         sr_seed=123,
     )
 
-    def run() -> tuple[Tensor, ...]:
+    def run(checkpointing: ActivationCheckpointing) -> tuple[Tensor, ...]:
+        config = TrainingConfig(
+            microbatch_tokens=512, activation_checkpointing=checkpointing
+        )
         model = make_model(name, device)
         with Trainer(model, config) as trainer:
             loss = trainer.forward_backward(batch).loss
@@ -362,7 +371,13 @@ def test_packed_update_replay(name: str, policy: ActivationCheckpointing) -> Non
             assert not torch.equal(before, updated)
             return loss, grads, updated
 
-    first, second = run(), run()
+    # Moving layer inputs to the host must also preserve the on-device update.
+    reference = (
+        ActivationCheckpointing.LAYER
+        if policy is ActivationCheckpointing.LAYER_OFFLOAD
+        else policy
+    )
+    first, second = run(reference), run(policy)
     for a, b in zip(first, second, strict=True):
         assert torch.equal(
             a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)

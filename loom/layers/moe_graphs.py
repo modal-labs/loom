@@ -23,7 +23,7 @@ from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
 
 if TYPE_CHECKING:
-    from ..kernels.moe.cute_mlp import ExpertWeight
+    from .moe import _ExpertParams
 
 _SPACING = 1024
 
@@ -128,6 +128,7 @@ class _LayerBuffers:
             w.down,
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
+            output_norm=w.output_norm,
             lora=params or None,
             adapter_slots=self.slots[:n] if factors.mixed else None,
         )
@@ -373,14 +374,11 @@ class MoEGraphs:
         scores: Tensor,
         slots: Tensor | None,
         batch: ExpertBatch,
-        gate_up: ExpertWeight,
-        down: ExpertWeight,
-        gate_up_bias: Tensor | None,
-        down_bias: Tensor | None,
-        lora: tuple[Tensor, ...] | None,
+        params: _ExpertParams,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
-        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias)
+        gate_up, down, gate_up_bias, down_bias, lora, output_norm = params
+        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias, output_norm)
         i = self.index
         if i == 0 and not self.recomputing:
             self._check_storage(plan)
@@ -410,6 +408,8 @@ class MoEGraphs:
             self.sharded or getattr(gate_up, "reload", None) is not None
         ):
             self.staging = ExpertStaging(weights)
+        if self.staging and self.staging.weights.norm_eps != weights.norm_eps:
+            raise RuntimeError("Staged experts must share one output norm epsilon")
         if self.key not in self.buckets:
             if self.staging is not None:
                 weights = self.staging.for_layer(weights)

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ..kernels.moe.cute_mlp import ExpertWeight
+    from ..kernels.moe.routing.rows import ExpertOutputNorm
 
 
 def _master(w: ExpertWeight | None) -> Tensor | None:
@@ -67,12 +68,35 @@ class ExpertWeights:
     down: ExpertWeight
     gate_up_bias: Tensor | None
     down_bias: Tensor | None
+    output_norm: ExpertOutputNorm | None = None
+
+    @property
+    def norm_eps(self) -> float | None:
+        return self.output_norm.eps if self.output_norm is not None else None
+
+    def vectors(self) -> tuple[Tensor | None, ...]:
+        weight = self.output_norm.weight if self.output_norm is not None else None
+        return self.gate_up_bias, self.down_bias, weight
 
     def parameters(self) -> tuple[Tensor, ...]:
         return tuple(
             p
-            for operand in (self.gate_up, self.down, self.gate_up_bias, self.down_bias)
+            for operand in (self.gate_up, self.down, *self.vectors())
             if (p := _master(operand)) is not None and p.requires_grad
+        )
+
+    def map_weights(
+        self,
+        operand: Callable[[ExpertWeight], ExpertWeight],
+        leaf: Callable[[Tensor], Tensor],
+    ) -> ExpertWeights:
+        norm = self.output_norm
+        return ExpertWeights(
+            operand(self.gate_up),
+            operand(self.down),
+            leaf(self.gate_up_bias) if self.gate_up_bias is not None else None,
+            leaf(self.down_bias) if self.down_bias is not None else None,
+            norm._replace(weight=leaf(norm.weight)) if norm is not None else None,
         )
 
     def for_capture(self) -> ExpertWeights:
@@ -86,20 +110,17 @@ class ExpertWeights:
                 return MXFP8TrainingWeight(leaf(w.master), grad_key=w.grad_key)
             return leaf(w) if isinstance(w, Tensor) else w
 
-        return ExpertWeights(
-            operand(self.gate_up),
-            operand(self.down),
-            leaf(self.gate_up_bias) if self.gate_up_bias is not None else None,
-            leaf(self.down_bias) if self.down_bias is not None else None,
-        )
+        return self.map_weights(operand, leaf)
 
     def matches(self, other: ExpertWeights) -> bool:
         # Base experts must keep the addresses used during capture.
         return (
-            _same_operand(self.gate_up, other.gate_up)
+            self.norm_eps == other.norm_eps
+            and _same_operand(self.gate_up, other.gate_up)
             and _same_operand(self.down, other.down)
-            and self.gate_up_bias is other.gate_up_bias
-            and self.down_bias is other.down_bias
+            and all(
+                a is b for a, b in zip(self.vectors(), other.vectors(), strict=True)
+            )
         )
 
 
@@ -169,14 +190,7 @@ class ExpertStaging:
 
     @torch.no_grad()
     def __init__(self, weights: ExpertWeights) -> None:
-        gate, down = weights.gate_up_bias, weights.down_bias
-        self.weights = replace(
-            weights,
-            gate_up=_buffer(weights.gate_up),
-            down=_buffer(weights.down),
-            gate_up_bias=_leaf(gate) if gate is not None else None,
-            down_bias=_leaf(down) if down is not None else None,
-        )
+        self.weights = weights.map_weights(_buffer, _leaf)
 
     def for_layer(self, weights: ExpertWeights) -> ExpertWeights:
         """Share tensor addresses across graphs, but keep each layer's rounding sites."""
@@ -206,7 +220,7 @@ class ExpertStaging:
     def stage(self, weights: ExpertWeights) -> Callable[[], None]:
         """Copy the current all-gather and return work for the pre-backward gather."""
         dst = self.weights
-        gate_bias, down_bias = weights.gate_up_bias, weights.down_bias
+        vectors = weights.vectors()
 
         @torch.no_grad()
         def copy_weights(
@@ -216,12 +230,10 @@ class ExpertStaging:
             _copy_bank(dst.gate_up, gate())
             _copy_bank(dst.down, down())
             # Whole-layer checkpointing can replay the forward again in backward.
-            if gate_bias is not None:
-                assert dst.gate_up_bias is not None
-                dst.gate_up_bias.copy_(gate_bias)
-            if down_bias is not None:
-                assert dst.down_bias is not None
-                dst.down_bias.copy_(down_bias)
+            for target, source in zip(dst.vectors(), vectors, strict=True):
+                if source is not None:
+                    assert target is not None
+                    target.copy_(source)
 
         copy_weights(lambda: weights.gate_up, lambda: weights.down)
         return partial(copy_weights, _loader(weights.gate_up), _loader(weights.down))

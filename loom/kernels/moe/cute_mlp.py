@@ -23,7 +23,7 @@ from .lora import (
     source_weight,
     validate_factors,
 )
-from .routing.rows import ExpertRoutes
+from .routing.rows import ExpertOutputNorm, ExpertRoutes
 from .torch_mlp import (
     empty_expert_output,
     is_dense_weight,
@@ -255,12 +255,13 @@ def routed_mlp(
     activation: str | MoEActivation = MoEActivation.SWIGLU,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
+    output_norm: ExpertOutputNorm | None = None,
 ) -> Tensor:
     """Run the expert MLP on BF16 rows, optionally dispatching and combining them.
 
     ends contains exclusive row ends in expert order. It must be int32,
     nondecreasing, and end at M. Repeated ends denote empty experts. gate_up
-    is [E,2I,H] with interleaved gate/up rows, or [E,I,H] for clamped squared
+    is [E,2I,H] with interleaved gate/up rows, or [E,I,H] for squared
     ReLU. Down is [E,H,I]. Each bank is a BF16 tensor (trainable or
     frozen), a frozen packed weight, or a prepared native block-scaled
     bank. Without routes, the caller supplies and receives expert-sorted rows.
@@ -268,9 +269,10 @@ def routed_mlp(
     source rows and the down projection combines results in top-k order.
 
     Gated experts support standard, clipped, clamped, and softcapped SwiGLU.
-    Clamped squared ReLU omits both gate factors and uses a single up projection.
+    Squared ReLU omits both gate factors and uses a single up projection.
     Optional per-expert gate_up_bias [E,2I] and down_bias [E,H] are added
-    before their BF16 LoRA residuals.
+    before their BF16 LoRA residuals. Optional output normalization follows
+    the down residual, before the weighted sum.
 
     lora contains gate_A [r,H], gate_B [E,I,r], up_A [r,H], up_B [E,I,r],
     down_A [E,r,I], and down_B [H,r], in that order. FP32 master tensors
@@ -387,7 +389,9 @@ def routed_mlp(
         )
 
     expert_ids = None
-    if not peer_projection and (gate_up_bias is not None or down_bias is not None):
+    if (not peer_projection or output_norm is not None) and (
+        gate_up_bias is not None or down_bias is not None
+    ):
         n = rows.size(0) if routes is None else routes.source.numel()
         expert_ids = torch.searchsorted(
             cu[1:], torch.arange(n, device=rows.device, dtype=cu.dtype), right=True
@@ -417,6 +421,7 @@ def routed_mlp(
         save_preactivation,
         lora=adapter,
         bias=down_bias,
+        output_norm=output_norm,
         config=config,
         expert_ids=expert_ids,
     )

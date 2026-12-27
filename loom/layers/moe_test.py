@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from loom import DType
-from loom.layers import MoEActivation, build_moe_plan, run_moe
+from loom.layers import ExpertOutputNorm, MoEActivation, build_moe_plan, run_moe
 
 
 def test_grouped_routes_accumulate_in_fp32_in_slot_order() -> None:
@@ -46,6 +46,9 @@ def test_run_moe_local_without_distributed(
         factors = (w(rank, h), w(e, i, rank), w(e, rank, i), w(h, rank))
         if activation.gated:
             factors = (w(rank, h), w(e, i, rank), *factors)
+    norm = None
+    if activation is MoEActivation.RELU2:
+        norm = ExpertOutputNorm(torch.randn(e, h), 1e-12)
     plan = build_moe_plan(x.device, activation=activation)
     y = run_moe(
         plan,
@@ -56,6 +59,7 @@ def test_run_moe_local_without_distributed(
         down,
         gate_up_bias=bg,
         down_bias=bd,
+        output_norm=norm,
         lora=factors,
     )
     result = []
@@ -70,7 +74,9 @@ def test_run_moe_local_without_distributed(
                     ga, gb = factors[:2]
                     g = g + gb[n] @ (ga @ x[t])
                 u = u + ub[n] @ (ua @ x[t])
-            if g is None:
+            if activation is MoEActivation.RELU2:
+                act = u.relu().square()
+            elif g is None:
                 act = (16 * torch.tanh(u / 16)).relu().square()
             elif activation is MoEActivation.CLIPPED_SWIGLU:
                 g = g.clamp(max=7)
@@ -88,6 +94,8 @@ def test_run_moe_local_without_distributed(
             out = F.linear(act, down[n], bd[n])
             if factors:
                 out = out + db @ (da[n] @ act)
+            if norm is not None:
+                out = F.rms_norm(out, (h,), norm.weight[n], norm.eps)
             outs.append(out * scores[t, slot])
         result.append(torch.stack(outs).sum(dim=0))
     reference = torch.stack(result)
