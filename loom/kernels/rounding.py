@@ -20,12 +20,6 @@ from torch import Tensor, nn
 
 PHILOX_ROUNDS = 7
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
 
 @unique
 class RoundingStream(IntEnum):
@@ -35,45 +29,6 @@ class RoundingStream(IntEnum):
     EXPERT_DY = 0x11  # Cast expert projection output gradients to MXFP8.
     LINEAR_DY = 0x12  # Cast dense projection output gradients to MXFP8.
     GRAD_REDUCE_SCATTER = 0x20  # Pack gradients for FSDP or ZeRO-1.
-
-
-if triton is not None:
-    _ROUNDS = tl.constexpr(PHILOX_ROUNDS)
-
-    @triton.jit
-    def philox_words(key: tl.tuple, block: tl.tensor) -> tl.tensor:
-        seed = tl.load(key[0]) ^ key[1].to(tl.uint64)
-        a, b, c, d = tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
-        # Interleave the counter's four words in logical element order.
-        return tl.join(tl.join(a, c), tl.join(b, d))
-
-    @triton.jit
-    def round_bf16(value: tl.tensor, words: tl.tensor) -> tl.tensor:
-        bits = value.to(tl.uint32, bitcast=True)
-        # Use the high 16 bits as the draw. Adding 65535 - draw carries iff low16 > draw.
-        rounded = (bits + ((~words.to(tl.uint32)) >> 16)) >> 16
-        rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
-        return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-
-    @triton.jit
-    def pack_e4m3_sr(
-        x0: tl.tensor,
-        x1: tl.tensor,
-        x2: tl.tensor,
-        x3: tl.tensor,
-        state: tl.tuple,
-        block: tl.tensor,
-    ) -> tl.tensor:
-        # One Philox block supplies four packed FP8 conversions on Blackwell.
-        words = philox_words(state, block).reshape(x0.shape)
-        return tl.inline_asm_elementwise(
-            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
-            constraints="=r,f,f,f,f,r",
-            args=[x0, x1, x2, x3, words],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
 
 
 @lru_cache(maxsize=32768)

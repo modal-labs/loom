@@ -10,9 +10,7 @@ import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
-from .rounding import PHILOX_ROUNDS, round_bf16
-
-_ROUNDS = tl.constexpr(PHILOX_ROUNDS)
+from .sr_triton import bf16_from_words, philox_word, round_to_bf16_sr
 
 
 @triton.jit
@@ -51,18 +49,6 @@ def _adamw(
     valid = i < n
     step = tl.load(Step).to(tl.float32)
     seed = key.to(tl.uint64) | step.to(tl.uint64)
-    if ALIGNED:
-        # One Philox block supplies both moments of four weights.
-        block = (offset + start) // 4 + tl.arange(0, BLOCK // 4)
-        a, b, c, d = tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
-        noise = tl.join(tl.join(a, c), tl.join(b, d)).reshape(BLOCK)
-    else:
-        # Uneven and column shards can begin in the middle of a block.
-        pos = offset + _offsets(i, shape, strides)
-        a, b, c, d = tl.randint4x(seed, (pos // 4).to(tl.uint64), n_rounds=_ROUNDS)
-        noise = tl.where(
-            pos & 2 != 0, tl.where(pos & 1 != 0, d, c), tl.where(pos & 1 != 0, b, a)
-        )
     wi = _offsets(i, shape, master_strides)
     mi = _offsets(i, shape, moment_strides)
     gi = _offsets(i, shape, grad_strides)
@@ -78,8 +64,16 @@ def _adamw(
     correction = 1.0 / tl.sqrt(-libdevice.expm1(step * log_b2))
     w = w * decay - step_size * m / (tl.sqrt(v) * correction + eps)
     tl.store(Master + wi, w, valid)
-    tl.store(M + mi, round_bf16(m, noise << 16), valid)
-    tl.store(V + mi, round_bf16(v, noise), valid)
+    if ALIGNED:
+        # Each weight owns two consecutive draws, one per moment.
+        offsets = 2 * (offset + start) + 8 * tl.arange(0, BLOCK // 4)
+        m_out, v_out = tl.split(round_to_bf16_sr(tl.join(m, v), seed, offsets))
+    else:
+        noise = philox_word(seed, offset + _offsets(i, shape, strides))
+        m_out = bf16_from_words(m, noise << 16)
+        v_out = bf16_from_words(v, noise)
+    tl.store(M + mi, m_out, valid)
+    tl.store(V + mi, v_out, valid)
 
 
 def adamw_bf16_moments(

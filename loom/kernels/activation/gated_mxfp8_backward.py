@@ -10,7 +10,8 @@ from triton.language.target_info import cuda_capability_geq
 
 from ...layers.moe_config import MoEActivation
 from ..blockscaled.rows import scale_buffer
-from ..rounding import RoundingDraws, pack_e4m3_sr
+from ..rounding import RoundingDraws
+from ..sr_triton import round_to_fp8_sr
 from ..triton_utils import blocked_scale_offset, mxfp8_exponent, next_power_of_2
 from .gated import _decode_blocks, _gate_terms
 
@@ -104,9 +105,8 @@ def _gated_mxfp8_backward(
     pair_off = row[:, None].to(tl.int64) * (2 * WIDTH) + pair[None, :]
     groups = tile_k * (COLS // 16) + tl.arange(0, COLS // 16)
     valid_group = (row < end)[:, None] & (groups < WIDTH // 16)[None, :]
-    values = tl.load(
-        pre + pair_off, (row < end)[:, None] & (pair < 2 * WIDTH)[None, :], 0.0
-    ).to(tl.float32)
+    valid_pair = (row < end)[:, None] & (pair < 2 * WIDTH)[None, :]
+    values = tl.load(pre + pair_off, valid_pair, 0.0).to(tl.float32)
     if pre_scales is not None:
         offsets = row[:, None].to(tl.int64) * (WIDTH // 16) + groups[None, :]
         exponent = tl.load(pre_scales + offsets, valid_group, 0).to(tl.int32)
@@ -137,30 +137,22 @@ def _gated_mxfp8_backward(
     maximum = tl.max(mag.reshape(ROWS, COLS // 16, 16), 2).to(tl.int32)
     power = mxfp8_exponent(maximum << 16)
     inv = ((127 - power) << 7).to(tl.uint16)
-    a = dg.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
-    b = du.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
     if rounding is None:
+        a = dg.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
+        b = du.reshape(ROWS, COLS // 16, 16).to(tl.uint16, bitcast=True)
         q = _encode_pairs(a, b, inv[:, :, None])
         tl.store(
             codes.to(tl.pointer_type(tl.uint16)) + off, q.reshape(ROWS, COLS), valid
         )
     else:
-        group_col = tile_k * (COLS // 2) + tl.arange(0, COLS // 2)
-        group = row[:, None].to(tl.int64) * (WIDTH // 2) + group_col[None, :]
         # Eight gate/up pairs form a row-major 16-element Philox block.
-        block_col = tile_k * (COLS // 8) + tl.arange(0, COLS // 8)
-        block = row[:, None].to(tl.int64) * (WIDTH // 8) + block_col[None, :]
+        block_col = tile_k * (2 * COLS) + 16 * tl.arange(0, COLS // 8)
+        offsets = row[:, None].to(tl.int64) * (2 * WIDTH) + block_col[None, :]
+        seed = tl.load(rounding[0]) ^ rounding[1].to(tl.uint64)
         inv_scale = inv.to(tl.bfloat16, bitcast=True).to(tl.float32)[:, :, None]
-        g = a.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
-        u = b.to(tl.bfloat16, bitcast=True).to(tl.float32) * inv_scale
-        g0, g1 = tl.split(g.reshape(ROWS, COLS // 2, 2))
-        u0, u1 = tl.split(u.reshape(ROWS, COLS // 2, 2))
-        q = pack_e4m3_sr(g0, u0, g1, u1, rounding, block)
-        tl.store(
-            codes.to(tl.pointer_type(tl.uint32)) + group,
-            q,
-            (row < end)[:, None] & (group_col < WIDTH // 2)[None, :],
-        )
+        pairs = tl.join(dg, du).reshape(ROWS, COLS // 16, 32)
+        x = (pairs.to(tl.float32) * inv_scale).reshape(ROWS, 2 * COLS)
+        tl.store(codes + pair_off, round_to_fp8_sr(x, seed, offsets), valid_pair)
     pm = (start // 128 + expert) * 128 + local
     scale_index = blocked_scale_offset(pm[:, None], groups[None, :], tl.cdiv(WIDTH, 64))
     tl.store(scales + scale_index, (power + 127).to(tl.uint8), valid_group)
