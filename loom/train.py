@@ -1020,8 +1020,7 @@ def training_optimizer(
     if full:
         shards = optimizer_shards(model, params, owners, compressed_gradients(model))
     if (
-        moment_dtype == DType.BF16
-        or shards
+        full
         or (cuda and offload_optimizer_state)
         or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
     ):

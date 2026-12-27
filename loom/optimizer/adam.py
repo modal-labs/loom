@@ -11,7 +11,6 @@ import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
-from torch.optim.adamw import adamw
 
 from ..host_memory import local_memory
 from ..kernels.rounding import RoundingDraws
@@ -293,63 +292,29 @@ class AdamW(torch.optim.AdamW):
 
         weights = stage("master") if "master" in states[0] else leaves
         steps = [state["step"] for state in states]
-        if self.moment_dtype == DType.BF16:
-            if device.type == "cuda":
-                from ..kernels.adam import adamw_bf16_moments as update
-            else:
-                update = _adamw_bf16_cpu
-            torch._foreach_add_(steps, 1)
-            m, v = stage("exp_avg"), stage("exp_avg_sq")
-            for i, p in enumerate(params):
-                update(
-                    weights[i],
-                    grads[i],
-                    m[i],
-                    v[i],
-                    steps[i],
-                    self._draws[p],
-                    self.gradient_multiplier,
-                    group,
-                )
+        if device.type == "cuda":
+            from ..kernels.adam import adamw as update
         else:
-            # Splitting a projection inside an expert bank can leave gaps between
-            # experts. Fused AdamW requires dense weights, gradients and moments.
-            if group["fused"] and self.shards:
-                for i, state in enumerate(states):
-                    moment = local(state["exp_avg"])
-                    if weights[i].stride() != moment.stride():
-                        if weights is leaves:
-                            weights = leaves.copy()
-                        weights[i] = torch.empty_like(moment, device=device).copy_(
-                            weights[i]
-                        )
-                    if grads[i].stride() != moment.stride():
-                        grads[i] = torch.empty_like(moment, device=device).copy_(
-                            grads[i]
-                        )
-            beta1, beta2 = group["betas"]
-            if self.gradient_multiplier is not None:
-                torch._foreach_mul_(grads, self.gradient_multiplier)
-            adamw(
-                weights,
-                grads,
-                stage("exp_avg"),
-                stage("exp_avg_sq"),
-                stage("max_exp_avg_sq") if group["amsgrad"] else [],
-                steps,
-                foreach=group["foreach"],
-                capturable=group["capturable"],
-                fused=group["fused"],
-                grad_scale=getattr(self, "grad_scale", None),
-                found_inf=getattr(self, "found_inf", None),
-                amsgrad=group["amsgrad"],
-                beta1=beta1,
-                beta2=beta2,
-                lr=group["lr"],
-                weight_decay=group["weight_decay"],
-                eps=group["eps"],
-                maximize=group["maximize"],
-            )
+            update = _adamw_cpu
+        found_inf = getattr(self, "found_inf", None)
+        grad_scale = getattr(self, "grad_scale", None)
+        if grad_scale is not None:
+            torch._foreach_div_(grads, grad_scale)
+        torch._foreach_add_(steps, 1)
+        if found_inf is not None:
+            torch._foreach_sub_(steps, found_inf)
+        update(
+            weights,
+            grads,
+            stage("exp_avg"),
+            stage("exp_avg_sq"),
+            steps,
+            [self._draws.get(p) for p in params],
+            self.gradient_multiplier,
+            group,
+            stage("max_exp_avg_sq") if group["amsgrad"] else None,
+            found_inf,
+        )
         if weights is not leaves:
             torch._foreach_copy_(leaves, weights)
         return copies
@@ -417,38 +382,59 @@ def _moment_draws(
     return key, offset, () if size[1:] == owner.shape[1:] else strides
 
 
-def _adamw_bf16_cpu(
-    master: Tensor,
-    grad: Tensor,
-    m: Tensor,
-    v: Tensor,
-    step: Tensor,
-    draws: tuple[int, int, tuple[int, ...]],
+def _adamw_cpu(
+    weights: list[Tensor],
+    grads: list[Tensor],
+    ms: list[Tensor],
+    vs: list[Tensor],
+    steps: list[Tensor],
+    draws: list[tuple[int, int, tuple[int, ...]] | None],
     scale: float | Tensor | None,
     group: dict,
+    maxima: list[Tensor] | None,
+    found_inf: Tensor | None,
 ) -> None:
-    """Apply the unrounded FP32 update before storing the next moments."""
-    if not master.numel():
+    if found_inf is not None and found_inf.item():
         return
-    key, offset, strides = draws
     b1, b2 = group["betas"]
     lr, eps = group["lr"], group["eps"]
     decay = 1 - lr * group["weight_decay"]
-    scale = 1.0 if scale is None else scale
-    g = grad.float() * scale
-    avg = m.float().lerp_(g, 1 - b1)
-    sq = v.float().mul_(b2).addcmul_(g, g, value=1 - b2)
-    t = int(step.item())
-    denom = sq.sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
-    master.mul_(decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
+    for i, master in enumerate(weights):
+        if not master.numel():
+            continue
+        g = grads[i] if scale is None else grads[i] * scale
+        if group["maximize"]:
+            g = -g
+        # FP32 moments update in place. BF16 stores round after the master update.
+        avg = ms[i].to(master.dtype).lerp_(g, 1 - b1)
+        sq = vs[i].to(master.dtype).mul_(b2).addcmul_(g, g, value=1 - b2)
+        denom = sq
+        if maxima is not None:
+            denom = torch.maximum(maxima[i], sq, out=maxima[i])
+        t = int(steps[i].item())
+        denom = denom.sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
+        master.mul_(decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
+        if (draw := draws[i]) is not None:
+            _store_bf16_moments(ms[i], vs[i], avg, sq, steps[i], draw)
+
+
+def _store_bf16_moments(
+    m: Tensor,
+    v: Tensor,
+    avg: Tensor,
+    sq: Tensor,
+    step: Tensor,
+    draws: tuple[int, int, tuple[int, ...]],
+) -> None:
+    key, offset, strides = draws
     rng = RoundingDraws(step, key)
     if strides:
         # Column shards skip the counters belonging to the other ranks.
-        span = 1 + sum((s - 1) * k for s, k in zip(master.shape, strides, strict=True))
+        span = 1 + sum((s - 1) * k for s, k in zip(m.shape, strides, strict=True))
         words = rng.words((span,), offset=offset)
-        noise = words.as_strided(master.shape, strides)
+        noise = words.as_strided(m.shape, strides)
     else:
-        noise = rng.words(master.shape, offset=offset)
+        noise = rng.words(m.shape, offset=offset)
     for out, value, bits in ((m, avg, noise & 0xFFFF), (v, sq, noise >> 16)):
         raw = value.view(torch.int32)
         rounded = (raw >> 16) + (bits < (raw & 0xFFFF))
