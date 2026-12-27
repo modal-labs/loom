@@ -394,8 +394,8 @@ for LoRA on Blackwell.
 
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
-    --model ergo --weights pretrained \
-    --cp 8 --ep 8 --fsdp 8 --seq-len 262144 \
+    --model ergo --weights pretrained --token-file ergo-256k-data.npz \
+    --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 262144 \
     --activation-checkpointing layer_offload
 ```
 
