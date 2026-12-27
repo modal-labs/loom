@@ -26,7 +26,7 @@ def _assert_bits(actual: Tensor, expected: Tensor) -> None:
 @pytest.mark.parametrize("heads, trainable", [(2, True), (24, False)])
 @_deterministic_training()
 def test_gdp_conv_layout(heads: int, trainable: bool) -> None:
-    from ..qkv_conv import QKVConv
+    from ..qkv_conv import qkv_conv
 
     torch.manual_seed(651)
     updates, taps = 3, 4
@@ -36,17 +36,17 @@ def test_gdp_conv_layout(heads: int, trainable: bool) -> None:
     x.requires_grad_()
     weight = x.new_empty(sum(widths), taps).normal_().requires_grad_(trainable)
     conv = partial(
-        QKVConv.apply, x, weight, widths, HaloExchange(None, taps - 1), docs, False
+        qkv_conv, x, weight, widths, HaloExchange(None, taps - 1), docs, silu=False
     )
-    q, k, v = conv(0, None)
+    q, k, v = conv()
 
     def transpose(t: Tensor) -> Tensor:
         return t.unflatten(-1, (heads, updates, -1)).transpose(2, 3).flatten(2)
 
     expected = q, transpose(k), transpose(v)
-    actual = conv(heads, None)
+    actual = conv(gdp_heads=heads)
     if not trainable:
-        assert actual[0].grad_fn.saved_tensors[0] is None
+        assert getattr(actual[0].grad_fn, "saved_tensors")[0] is None
     for got, want in zip(actual, expected, strict=True):
         _assert_bits(got, want)
     dy = tuple(torch.randn_like(y) for y in expected)

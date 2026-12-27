@@ -385,9 +385,7 @@ def _run(
     return partial.sum(0).T.flatten().view_as(weight).to(weight.dtype)
 
 
-class QKVConv(Function):
-    """Fuse a packed causal convolution, optional SiLU and Q/K/V layout."""
-
+class _QKVConv(Function):
     @staticmethod
     def forward(
         ctx: _Context,
@@ -449,3 +447,24 @@ class QKVConv(Function):
         )
         ctx.exchange.add_grad(dx, dh)
         return dx, dw, None, None, None, None, None, None
+
+
+def qkv_conv(
+    x: Tensor,
+    weight: Tensor,
+    widths: tuple[int, int, int],
+    exchange: HaloExchange,
+    documents: tuple[int, ...],
+    *,
+    silu: bool = True,
+    gdp_heads: int = 0,
+    prefix: int | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Convolve packed documents and return Q, K and V in scan order.
+
+    With a contiguous CP shard, `prefix` limits how much history the first
+    document can read. GDP interleaves multiple updates for each head.
+    """
+    return _QKVConv.apply(
+        x, weight, widths, exchange, documents, silu, gdp_heads, prefix
+    )

@@ -123,7 +123,7 @@ def delta_scan(
         else:
             lengths = (tokens,)
 
-    from ..kernels.attention.qkv_conv import QKVConv
+    from ..kernels.attention.qkv_conv import qkv_conv
 
     documents, prefix = lengths, None
     if context is not None:
@@ -136,15 +136,15 @@ def delta_scan(
         layout.cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
     )
     gdp_heads = channels[0] // key_dim if num_householder else 0
-    q, k, v = QKVConv.apply(
+    q, k, v = qkv_conv(
         qkv,
         weight,
         channels,
         exchange,
         documents,
-        num_householder is None,
-        gdp_heads,
-        prefix,
+        silu=num_householder is None,
+        gdp_heads=gdp_heads,
+        prefix=prefix,
     )
     q, k, v = (
         q.unflatten(-1, (-1, key_dim)),

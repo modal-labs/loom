@@ -202,10 +202,10 @@ def _qkv(
     docs: tuple[int, ...],
     silu: bool = True,
 ) -> torch.Tensor:
-    from loom.kernels.attention.qkv_conv import QKVConv
+    from loom.kernels.attention.qkv_conv import qkv_conv
 
     exchange = HaloExchange(None, w.size(-1) - 1)
-    out = QKVConv.apply(x, w, widths, exchange, docs, silu, 0, None)
+    out = qkv_conv(x, w, widths, exchange, docs, silu=silu)
     return torch.cat(out, -1)
 
 
