@@ -94,6 +94,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 146.7 / 165.2 | 18.99% | 5,697 |
 | [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 197.9 | 23.94% | 1,927 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
+| [Amazon Ergo](ergo/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 129.2 / 172.8 | 28.70% | 1,779 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 
@@ -389,11 +390,36 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
 ## Amazon Ergo (experimental)
 
 The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
-for LoRA on Blackwell. All runs used 64 layers with **synthetic weights
-and tokens** on 8× B300 with CP8 EP8 FSDP8. Routing can differ with pretrained
-weights. Each step used two microbatches, rank-32 LoRA and AdamW. Results
-average three steps after two warmups. P is the training price in dollars per
-million tokens.
+for LoRA on Blackwell. Both tables use 8× B300 with CP8 EP8 FSDP8, all 64
+layers, rank-32 LoRA and AdamW. Peak HBM shows allocated / reserved memory
+per GPU. P is the training price in dollars per million tokens.
+
+### 256K context with pretrained weights
+
+Each step packs eight Project Gutenberg book excerpts totaling 1,036,740 tokens
+into five microbatches. The longest excerpt has 262,144 tokens. LoRA targets
+attention, dense and shared MLPs, routed experts and the output head. AdamW
+state stays on GPU. Results average two steps after one warmup.
+
+| Checkpointing | Microbatch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU | Revenue ($/GPU-hr) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `layer_offload` | 256K / 256K | 129.2 / 172.8 | 28.70% | 1,779 | 6.40 × P |
+
+```bash
+LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+    --model ergo --weights pretrained --cp 8 --ep 8 --fsdp 8 --lora-rank 32 \
+    --token-file ergo-256k-data.npz --microbatch-tokens 262144 --head-chunk-size 4096 \
+    --activation-checkpointing layer_offload --offload-optimizer-state 0 --warmup 1 --steps 2
+```
+
+`layer_offload` uses 64 GiB of pinned host memory per GPU (512 GiB per node)
+for the FP32 layer inputs. Use `--activation-checkpointing layer` to keep
+these inputs on GPU.
+
+### Earlier benchmarks with synthetic weights and tokens
+
+These runs used two microbatches per step and averaged three steps after two
+warmups. Routing can differ with pretrained weights.
 
 | Checkpointing | Microbatch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU | Revenue ($/GPU-hr) |
 | --- | ---: | ---: | ---: | ---: | ---: |
